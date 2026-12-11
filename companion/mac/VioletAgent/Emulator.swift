@@ -2360,15 +2360,21 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
                 relayRef?.resume()
                 vmPaused = false
 
+                let diskBytes = ((try? fm.attributesOfItem(atPath: storage.diskURL.path)[.size]) as? NSNumber)?.uint64Value ?? 0
+                let pkgBytes = ((try? fm.attributesOfItem(atPath: storage.packagesURL.path)[.size]) as? NSNumber)?.uint64Value ?? 0
+
                 let meta = EmulatorSnapshot.Metadata(
                     schemaVersion: EmulatorSnapshot.schemaVersion,
                     snapshotKey: snapKey,
-                    ramSize: UInt64(Self.ramSize),
-                    vmstateBytes: vmstateBytes,
-                    vmstateSHA256: vmstateSHA,
+                    accel: EmulatorAccelerator.hvf.rawValue,
                     diskSHA256: diskSHA,
+                    diskBytes: diskBytes,
                     packagesSHA256: pkgSHA,
-                    createdAt: Date()
+                    packagesBytes: pkgBytes,
+                    vmstateSHA256: vmstateSHA,
+                    vmstateBytes: vmstateBytes,
+                    ramSize: UInt64(Self.ramSize),
+                    createdAtUnix: Int64(Date().timeIntervalSince1970)
                 )
                 let metaURL = stagingDir.appendingPathComponent("meta.json")
                 try JSONEncoder().encode(meta).write(to: metaURL, options: .atomic)
@@ -5329,7 +5335,7 @@ private struct EmulatorSurfaceView: NSViewRepresentable {
                 emulator?.updateSurfaceDrawableSize(
                     layer: metalLayer,
                     drawableSize: targetSize,
-                    preferredDevice: metalLayer.preferredDevice
+                    preferredLayerDevice: metalLayer.preferredDevice
                 )
             }
             if (sizeChanged || forceSync), currentWindowVisibility() {
