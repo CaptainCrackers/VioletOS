@@ -192,6 +192,26 @@ const FRAME_SIGNAL: u32 = 1 << 25;
 const OVL_INTEN: usize = 0x004;
 const OVL_INTSTA: usize = 0x008;
 const OVL_FRAME_DONE: u32 = 1 << 1;
+/// QEMU (AArch64): the Mac emulator's frame doorbell
+/// (docs/design/doorbell-frame-signaling.md). `BELL_UART` is QEMU `virt`'s
+/// second PL011 (0x09040000), whose characters go to a socket the Violet
+/// Agent waits on instead of polling guest memory; `BELL_PARAM` is the page
+/// (0x49005000, read-only) where the app says whether it gave QEMU that UART
+/// this boot. The UART exists only then: without the word it is never touched
+/// (an access to an absent device is a synchronous external abort).
+#[cfg(frame_doorbell)]
+const BELL_UART: usize = 0x0984_0000;
+#[cfg(frame_doorbell)]
+const BELL_PARAM: usize = 0x0984_1000;
+/// PL011: data, line control (8 bits, FIFO on), interrupt mask, control (UART and TX on).
+#[cfg(frame_doorbell)]
+const UART_DR: usize = 0x000;
+#[cfg(frame_doorbell)]
+const UART_LCR_H: usize = 0x02c;
+#[cfg(frame_doorbell)]
+const UART_CR: usize = 0x030;
+#[cfg(frame_doorbell)]
+const UART_IMSC: usize = 0x038;
 
 extern "C" {
     fn vspace_clean(cap: u32, start: usize, end: usize) -> i32;
@@ -290,6 +310,9 @@ struct Board {
     lit: u32,
     /// (9 Dec) What the last backlight command came to on the G Play (`fg_dcs_brightness`).
     lit_dsi: u32,
+    /// QEMU: the host armed the frame doorbell this boot (`bell_probe`).
+    #[cfg(frame_doorbell)]
+    bell: bool,
 }
 
 fn mdss_r32(addr: usize) -> u32 {
@@ -480,6 +503,24 @@ fn ovl(reg: usize) -> u32 {
         unsafe { ((OVL + reg) as *const u32).read_volatile() }
     } else {
         0
+    }
+}
+
+#[cfg(frame_doorbell)]
+impl Board {
+    /// Arm the frame doorbell if the host asked for it this boot: the word
+    /// `display::BELL_MAGIC` at the start of the parameter page (the app
+    /// always writes it, 0 when QEMU has no second UART). The UART is set up
+    /// to send (no interrupts: nothing is ever read from it).
+    fn bell_probe(&mut self) {
+        self.bell = unsafe { (BELL_PARAM as *const u32).read_volatile() } == display::BELL_MAGIC;
+        if self.bell {
+            let uart = |off: usize, v: u32| unsafe { ((BELL_UART + off) as *mut u32).write_volatile(v) };
+            uart(UART_CR, 0);
+            uart(UART_IMSC, 0);
+            uart(UART_LCR_H, 0x70);
+            uart(UART_CR, 0x101);
+        }
     }
 }
 
@@ -1235,6 +1276,21 @@ impl Hardware for Board {
             a = next;
         }
     }
+    #[cfg(frame_doorbell)]
+    fn doorbell_armed(&self) -> bool {
+        self.bell
+    }
+    #[cfg(frame_doorbell)]
+    fn ring_doorbell(&mut self) {
+        // The record (normal memory) before the UART store (device memory):
+        // a host woken by the byte reads it whole, under TCG or HVF alike.
+        // One store: no FR read (each MMIO access is a trap), and a full
+        // FIFO drops the byte, which is harmless (a ring is pending then).
+        unsafe {
+            core::arch::asm!("dmb oshst", options(nostack, preserves_flags));
+            ((BELL_UART + UART_DR) as *mut u32).write_volatile(b'F' as u32);
+        }
+    }
     fn glyph(&self, c: u8) -> Option<[u8; 5]> {
         let (alphabet, glyphs) = font::tables();
         alphabet.iter().position(|&a| a == c).and_then(|i| glyphs.get(i)).copied()
@@ -1916,7 +1972,11 @@ pub fn run() -> ! {
         lit: 0,
         lit_dsi: 0,
         shm: shm_touch::ShmTouch::new(),
+        #[cfg(frame_doorbell)]
+        bell: false,
     };
+    #[cfg(frame_doorbell)]
+    board.bell_probe();
     board.probe();
     let boot_now = board.now_ns();
     board.shm.publish(&d, boot_now);

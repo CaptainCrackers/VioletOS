@@ -2547,3 +2547,82 @@ fn fogona_alpha_blended_dma0_full_vig0_and_decoupled_flips() {
     assert_eq!(b.fb[b.fb_front & 1][(120 * W + 360) as usize], 0x0000_0000);
     assert_eq!(b.shown_pixel(360, 120), 0xff22_4488);
 }
+
+#[test]
+fn doorbell_rings_only_when_host_caught_up_and_publishes_capability() {
+    struct BellFake {
+        inner: Fake,
+        armed: bool,
+        rings: usize,
+    }
+    impl Hardware for BellFake {
+        fn classic_row(&mut self, client: u32, y: usize, out: &mut [u32; CLASSIC_W]) {
+            self.inner.classic_row(client, y, out)
+        }
+        fn scanout(&mut self) -> &mut [u32] {
+            self.inner.scanout()
+        }
+        fn ticks(&mut self) -> u32 {
+            self.inner.ticks()
+        }
+        fn ticks_per_ms(&mut self) -> u32 {
+            self.inner.ticks_per_ms()
+        }
+        fn open_rows(&mut self, buf: usize, r: Rect) {
+            self.inner.open_rows(buf, r)
+        }
+        fn clean(&mut self, y0: u32, y1: u32) {
+            self.inner.clean(y0, y1)
+        }
+        fn doorbell_armed(&self) -> bool {
+            self.armed
+        }
+        fn ring_doorbell(&mut self) {
+            self.rings += 1;
+        }
+    }
+
+    // Unarmed: never rings, tail[5..=6] stays 0.
+    let mut c = Compositor::new();
+    let mut hw = BellFake { inner: Fake::new(), armed: false, rings: 0 };
+    hw.inner.screen[PIXELS..].fill(0);
+    c.finish(&mut hw, 0, 100, 10, 20);
+    assert_eq!(hw.rings, 0);
+    assert_eq!(hw.inner.tail()[display::BELL_AT], 0);
+    assert_eq!(hw.inner.tail()[display::BELL_AT + 1], 0);
+    assert_eq!(hw.inner.tail()[3], 1);
+
+    // Armed: first commit (old=0, seen=0) rings once and publishes BEL1 + protocol 1.
+    let mut hw = BellFake { inner: Fake::new(), armed: true, rings: 0 };
+    hw.inner.screen[PIXELS..].fill(0);
+    c.finish(&mut hw, 0, 100, 10, 20);
+    assert_eq!(hw.rings, 1);
+    assert_eq!(hw.inner.tail()[display::BELL_AT], display::BELL_MAGIC);
+    assert_eq!(hw.inner.tail()[display::BELL_AT + 1], display::BELL_PROTOCOL);
+    assert_eq!(hw.inner.tail()[1], 10);
+    assert_eq!(hw.inner.tail()[2], 20);
+    assert_eq!(hw.inner.tail()[3], 1);
+
+    // Host has not acked (seen=0 != seq=1): subsequent commits suppress rings and merge rows.
+    c.finish(&mut hw, 0, 100, 50, 90);
+    c.finish(&mut hw, 0, 100, 5, 15);
+    assert_eq!(hw.rings, 1, "suppressed while host unacked");
+    assert_eq!(hw.inner.tail()[1], 5);
+    assert_eq!(hw.inner.tail()[2], 90);
+    assert_eq!(hw.inner.tail()[3], 3);
+
+    // Host catches up (seen=3): next commit rings once and resets row span.
+    hw.inner.screen[PIXELS + 4] = 3;
+    c.finish(&mut hw, 0, 100, 200, 240);
+    assert_eq!(hw.rings, 2);
+    assert_eq!(hw.inner.tail()[1], 200);
+    assert_eq!(hw.inner.tail()[2], 240);
+    assert_eq!(hw.inner.tail()[3], 4);
+
+    // Sequence wrap u32::MAX -> 0: caught-up host still gets rung.
+    hw.inner.screen[PIXELS + 3] = u32::MAX;
+    hw.inner.screen[PIXELS + 4] = u32::MAX;
+    c.finish(&mut hw, 0, 100, 0, 10);
+    assert_eq!(hw.rings, 3);
+    assert_eq!(hw.inner.tail()[3], 0);
+}

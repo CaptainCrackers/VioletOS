@@ -226,7 +226,10 @@ def machine(image=None, watchdog=False, scenario=0, disk=None, catalogs=(None,No
         for offset in range(0, len(payload), 4):
             value = int.from_bytes(payload[offset:offset + 4], "little")
             cmd += ["-device", f"loader,addr={0x49001400 + offset},data={value},data-len=4"]
-    for address, value in [("0x49001000",1),("0x49002000",85),("0x49000000", int(watchdog)), ("0x49000010", scenario)]:
+    # 0x49005000: the frame doorbell's parameter word, explicitly 0 (this QEMU has no
+    # second UART; only the Mac app arms it: docs/design/doorbell-frame-signaling.md).
+    for address, value in [("0x49001000",1),("0x49002000",85),("0x49000000", int(watchdog)), ("0x49000010", scenario),
+                           ("0x49005000", 0)]:
         cmd += ["-device", f"loader,addr={address},data={value},data-len=4"]
     return cmd
 

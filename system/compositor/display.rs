@@ -34,6 +34,12 @@ pub const TAIL_WORDS: usize = 32;
 /// Runtime keeps the same one, runtime/open/scanout.rs), then the frame
 /// budget record (scene.rs `Budget::words`).
 const DIRTY_MAGIC: u32 = 0x5452_4944; // "DIRT"
+/// Tail word 5: the frame doorbell is armed (the host waits for rings, not a
+/// timer), and word 6 its protocol: bit 0, at most one ring outstanding
+/// (a ring only when `seen` equals the sequence before the bump).
+pub const BELL_AT: usize = 5;
+pub const BELL_MAGIC: u32 = 0x314C_4542; // "BEL1"
+pub const BELL_PROTOCOL: u32 = 1;
 pub const STATS_AT: usize = 16;
 
 /// A built-in app's surface, in its own pixels.
@@ -158,6 +164,15 @@ pub trait Hardware {
     /// over it reads it back (the band's ink, the liquid pouring over what is shown): what the
     /// commit would copy anyway, copied before rather than after.
     fn scanout_sync_back(&mut self) {}
+    /// The emulator's frame doorbell is wired (QEMU's second UART, armed by
+    /// the host for this boot: docs/design/doorbell-frame-signaling.md). Only
+    /// then is `ring_doorbell` called, and only then is `BELL_MAGIC` published.
+    fn doorbell_armed(&self) -> bool {
+        false
+    }
+    /// Tell the host the viewer's record changed (one byte to the doorbell).
+    /// Called only when the host had caught up and may be asleep; never spins.
+    fn ring_doorbell(&mut self) {}
 }
 
 /// The panel's scan line, as a board reads it (server.rs `Board::scan_line`): the line now and
@@ -785,8 +800,14 @@ impl Compositor {
             if clean {
                 hw.clean(y0, y1.min(H));
             }
-            if let Some(tail) = hw.scanout().get_mut(PIXELS..) {
-                mark_dirty(tail, y0, y1);
+            let armed = hw.doorbell_armed();
+            let ring = hw.scanout().get_mut(PIXELS..).is_some_and(|tail| {
+                publish_bell(tail, armed);
+                let old = mark_dirty(tail, y0, y1);
+                armed && old.is_some_and(|old| host_caught_up(tail, old))
+            });
+            if ring {
+                hw.ring_doorbell();
             }
         }
         let (t1, rate) = (hw.ticks(), hw.ticks_per_ms());
@@ -839,10 +860,11 @@ fn draw(hw: &mut impl Hardware, y: u32, x0: u32, x1: u32, row: &[u32]) {
 
 /// Tell the QEMU viewer rows y0..y1 changed, merged with any it has not
 /// copied yet. The viewer reads these words while they are written, so they
-/// are written in this order and the sequence number last.
-fn mark_dirty(tail: &mut [u32], y0: u32, y1: u32) {
+/// are written in this order and the sequence number last. The sequence
+/// number before the bump, if the record was written.
+fn mark_dirty(tail: &mut [u32], y0: u32, y1: u32) -> Option<u32> {
     if tail.len() < 5 {
-        return;
+        return None;
     }
     let dirty = tail.as_mut_ptr();
     unsafe {
@@ -857,5 +879,38 @@ fn mark_dirty(tail: &mut [u32], y0: u32, y1: u32) {
         dirty.write_volatile(DIRTY_MAGIC);
         core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
         dirty.add(3).write_volatile(seq.wrapping_add(1));
+        Some(seq)
+    }
+}
+
+/// Whether the host had copied every frame before the bump from `old`: then
+/// it may be asleep waiting for the doorbell, and must be rung. Otherwise a
+/// ring is still outstanding (or the host is copying) and it will see the
+/// new sequence number itself: at most one ring is ever in flight.
+///
+/// The guest half of the handshake (docs/design/doorbell-frame-signaling.md
+/// §4): the sequence number is stored before `seen` is read again, across a
+/// full barrier (StoreLoad). The host stores `seen`, fences and reads the
+/// sequence number again, so either this read sees the host caught up and the
+/// doorbell rings, or the host's read sees the bump: no commit is left
+/// unannounced, whatever the interleaving.
+fn host_caught_up(tail: &[u32], old: u32) -> bool {
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    tail.get(4).is_some_and(|seen| unsafe { core::ptr::read_volatile(seen) } == old)
+}
+
+/// Say in tail words 5 and 6 whether the doorbell is armed, before the
+/// sequence number that goes with it (written only when it changes).
+fn publish_bell(tail: &mut [u32], armed: bool) {
+    let (Some(&magic), Some(&protocol)) = (tail.get(BELL_AT), tail.get(BELL_AT + 1)) else {
+        return;
+    };
+    let want = if armed { (BELL_MAGIC, BELL_PROTOCOL) } else { (0, 0) };
+    if (magic, protocol) != want {
+        let at = tail.as_mut_ptr();
+        unsafe {
+            at.add(BELL_AT + 1).write_volatile(want.1);
+            at.add(BELL_AT).write_volatile(want.0);
+        }
     }
 }

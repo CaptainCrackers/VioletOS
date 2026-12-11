@@ -129,6 +129,18 @@ class Supervisor(unittest.TestCase):
                                     f"{w['pa']:#x} for {w['owner']} is mapped after {highest.get(block, 0):#x}")
             highest[block] = max(highest.get(block, 0), w["pa"])
 
+    def test_the_frame_doorbell_is_displays_alone(self):
+        # QEMU virt's second PL011 (the Mac emulator's frame doorbell) and the
+        # page that arms it: mapped into Display and nothing else, so no open
+        # app or other service can ring the host (docs/design/doorbell-frame-signaling.md).
+        windows = boards.supervisor_windows(boards.SUPERVISOR.read_text())["qemu"]
+        for pa in (0x09040000, 0x49005000):
+            self.assertEqual(sorted(w["owner"] for w in windows if w["pa"] == pa), ["display"], hex(pa))
+        # The QEMU table's device untypeds are consumed in ascending physical order.
+        table = [w["pa"] for w in windows if w["pa"] in (0x09010000, 0x09040000, 0x0a000000, 0x49003000, 0x49005000, 0x49100000)]
+        self.assertEqual(table, sorted(table))
+        self.assertEqual(boards.load("qemu")["devices"]["frame_doorbell"]["pa"], "0x09040000")
+
     def test_windows_are_read_from_each_boards_part_of_the_source(self):
         windows = boards.supervisor_windows(SOURCE)
         key = lambda pa, owner, va, bits=12, frames=1, rights="rw": (pa, owner, va, bits, frames, rights)

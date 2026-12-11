@@ -1077,12 +1077,25 @@ struct device_page {
 };
 static struct device_page devices[] = {
     {TOUCH, 0x09000000, 0x09003000, 0},   {RADIO, 0x09010000, 0x09004000, 0},
+#if VM_AARCH64 && !defined(VIOLET_FOGONA)
+    // The Mac emulator's frame doorbell (docs/design/doorbell-frame-signaling.md):
+    // QEMU virt's second PL011, for Display alone. QEMU has it only when the
+    // host gives it a second -serial, and says so in the parameter page below;
+    // Display never touches it otherwise (services/display/process.rs BELL_UART).
+    {DISPLAY, 0x09040000, 0x09840000, 0},
+#endif
     {STORAGE, 0x0a000000, 0x0a000000, 0}, {RADIO, 0x0a001000, 0x09001000, 0},
     {RADIO, 0x0a002000, 0x09003000, 0},   {0, 0x0a003000, 0x0a003000, 0},
     {TOUCH, 0x49000000, 0x09005000, 0},   {RADIO, 0x49001000, 0x09000000, 0},
     {POWER, 0x49002000, 0x09000000, 0},
     // The device root key blob (tools/root_key.py), for Storage alone.
     {STORAGE, 0x49003000, 0x0b004000, 0},
+#if VM_AARCH64 && !defined(VIOLET_FOGONA)
+    // The frame doorbell's parameter page (Display, read-only): word 0 is
+    // "BEL1" when the host armed the doorbell this boot, 0 otherwise. Nothing
+    // else is in the page and nothing else reads it.
+    {DISPLAY, 0x49005000, 0x09841000, 0},
+#endif
 #if VM_AARCH64 && !defined(VIOLET_FOGONA)
     // Not on Fogona, whose socket pages are at 0x09400000-0x0964d000.
     // Installs from the Mac (tools/emulator_push.py, run.py
@@ -2557,10 +2570,12 @@ static void wire(void) {
     if (d.id == OPEN_RT && bt_page(d.va)) t = bt_task(t);
     if (!t || !t->pd)
       continue;
-    // The root key blob (crypt cluster) and host-to-guest VSHM rings are
-    // read-only to their guest processes so a bug cannot overwrite them.
-    bool ro = d.pa == 0x49003000 || d.pa == 0x49120000 || d.pa == 0x49121000 ||
-              d.pa == 0x49124000 || (d.pa >= 0x49140000 && d.pa <= 0x49180000);
+    // The root key blob (crypt cluster), the doorbell parameter page (0x49005000),
+    // and host-to-guest VSHM rings are read-only to their guest processes so a bug
+    // cannot overwrite them.
+    bool ro = d.pa == 0x49003000 || d.pa == 0x49005000 || d.pa == 0x49120000 ||
+              d.pa == 0x49121000 || d.pa == 0x49124000 ||
+              (d.pa >= 0x49140000 && d.pa <= 0x49180000);
     seL4_CapRights_t rights = ro ? seL4_CanRead : seL4_AllRights;
 #if VM_AARCH64
     seL4_ARM_VMAttributes attrs = seL4_ARM_ExecuteNever;

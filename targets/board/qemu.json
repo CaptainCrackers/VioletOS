@@ -89,6 +89,19 @@
         }
       ]
     },
+    "frame_doorbell": {
+      "kind": "pl011 (QEMU virt UART1: the Mac emulator's frame doorbell, docs/design/doorbell-frame-signaling.md)",
+      "pa": "0x09040000",
+      "size": "0x1000",
+      "windows": [
+        {
+          "owner": "display",
+          "va": "0x09840000",
+          "frames": 1,
+          "rights": "rw"
+        }
+      ]
+    },
     "storage": {
       "kind": "virtio-mmio block",
       "pa": "0x0a000000",
@@ -169,6 +182,14 @@
       "owner": "storage",
       "pa": "0x49003000",
       "va": "0x0b004000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "display",
+      "pa": "0x49005000",
+      "va": "0x09841000",
       "bits": 12,
       "frames": 1,
       "rights": "rw"

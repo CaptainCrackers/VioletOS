@@ -3660,3 +3660,79 @@ fn fingerprint_unlock_respects_cold_boot_lockout_and_enable_toggle() {
     d.tick(&mut p);
     assert_eq!(mode(&mut d, &mut p), Mode::Lock, "disabled fingerprint unlock refuses match");
 }
+
+#[test]
+fn every_scanout_pixel_mutation_bumps_seq_and_covers_changed_rows() {
+    // M2 invariant: in bell mode there is no 0.5 s forced refresh to mask
+    // scanout writes that bypass mark_dirty. Verify that every compositor
+    // server step that alters any pixel bumps tail[3] (seq) and records
+    // [y0, y1) covering every mutated row.
+    let mut d = Display::new();
+    let mut p = Phone::new();
+    let mut snap = p.screen[..PIXELS].to_vec();
+    let mut last_seq = p.screen[PIXELS + 3];
+
+    let check_step = |label: &str, p: &mut Phone, snap: &mut Vec<u32>, last_seq: &mut u32| {
+        let mut min_y = H;
+        let mut max_y = 0u32;
+        for y in 0..H {
+            let off = (y * W) as usize;
+            if p.screen[off..off + W as usize] != snap[off..off + W as usize] {
+                min_y = min_y.min(y);
+                max_y = max_y.max(y + 1);
+            }
+        }
+        if min_y < max_y {
+            let seq = p.screen[PIXELS + 3];
+            let y0 = p.screen[PIXELS + 1];
+            let y1 = p.screen[PIXELS + 2];
+            assert_ne!(seq, *last_seq, "{label}: pixels changed in rows {min_y}..{max_y} without bumping seq");
+            assert!(y0 <= min_y && y1 >= max_y, "{label}: dirty rows {y0}..{y1} do not cover mutated rows {min_y}..{max_y}");
+            // Ack like the host so the next step starts a fresh dirty range.
+            p.screen[PIXELS + 4] = seq;
+            *last_seq = seq;
+            snap.copy_from_slice(&p.screen[..PIXELS]);
+        }
+    };
+
+    // 1. Initial sync + focus + band render.
+    let mut sync = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP);
+    sync.put_text(b"Home");
+    call(&mut d, &mut p, sync);
+    check_step("initial sync", &mut p, &mut snap, &mut last_seq);
+
+    // 2. Open app frame present.
+    p.surfaces[0].fill(0xff11_2233);
+    let mut show = Message::new(EXECUTE, SCREEN_SHOW, 0);
+    show.arg = (H << 16) | W;
+    call(&mut d, &mut p, show);
+    check_step("open show", &mut p, &mut snap, &mut last_seq);
+
+    // 3. Partial open app update (middle band).
+    for y in 300..500 {
+        let off = (y * W) as usize;
+        p.surfaces[1][off..off + W as usize].fill(0xff44_5566);
+    }
+    let mut show2 = Message::new(EXECUTE, SCREEN_SHOW, 0);
+    show2.arg = (200 << 16) | W;
+    show2.data[0] = 1;
+    show2.data[1] = 0;
+    show2.data[2..4].copy_from_slice(&0u16.to_le_bytes());
+    show2.data[4..6].copy_from_slice(&300u16.to_le_bytes());
+    call(&mut d, &mut p, show2);
+    check_step("partial open show", &mut p, &mut snap, &mut last_seq);
+
+    // 4. Band title update.
+    let mut sync2 = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP);
+    sync2.put_text(b"Calculator");
+    call(&mut d, &mut p, sync2);
+    check_step("band update", &mut p, &mut snap, &mut last_seq);
+
+    // 5. Lock overlay + screen off (clear) + wake redraw.
+    call(&mut d, &mut p, Message::new(EXECUTE, SCREEN_LOCK, 0));
+    check_step("lock overlay", &mut p, &mut snap, &mut last_seq);
+    call(&mut d, &mut p, Message::new(EXECUTE, SCREEN_LOCK, POWER_LOCK_SCREEN_OFF));
+    check_step("screen off clear", &mut p, &mut snap, &mut last_seq);
+    call(&mut d, &mut p, Message::new(EXECUTE, SCREEN_LOCK, 0));
+    check_step("wake lock redraw", &mut p, &mut snap, &mut last_seq);
+}

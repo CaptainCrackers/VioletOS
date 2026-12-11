@@ -472,6 +472,9 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             *(["--cfg", "bt_fault_probe"] if name in ("open", "bluetooth") and target == "qemu" and arch == "aarch64"
               and env_snapshot.get("VIOLET_RELEASE") != "1" else []),
             *(["--cfg", "bt_service"] if name == "display" and arch == "aarch64" else []),
+            # The Mac emulator's frame doorbell (docs/design/doorbell-frame-signaling.md):
+            # QEMU virt's second PL011, armed at boot by the host's parameter word.
+            *(["--cfg", "frame_doorbell"] if target == "qemu" and arch == "aarch64" and name == "display" else []),
             *(["--cfg", "files_fault_probe"] if name in ("open", "files") and target == "qemu" and arch == "aarch64"
               and env_snapshot.get("VIOLET_RELEASE") != "1" else []),
             *(["--cfg", "boot_trace", "--cfg", "package_catalog"] if target == "moto" and name == "storage" else []),
