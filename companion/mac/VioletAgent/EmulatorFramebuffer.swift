@@ -1585,9 +1585,13 @@ final class EmulatorFramebufferPipeline {
         lock.unlock()
     }
 
+    private static let frameDumpEnvPath: String? = {
+        guard let raw = ProcessInfo.processInfo.environment["VIOLET_EMULATOR_FRAME"], !raw.isEmpty else { return nil }
+        return raw
+    }()
+
     private func maybeDumpFrameForEnv(source: FrameSource, now: Date) {
-        guard let out = ProcessInfo.processInfo.environment["VIOLET_EMULATOR_FRAME"],
-              !out.isEmpty else { return }
+        guard let out = Self.frameDumpEnvPath else { return }
         lock.lock()
         let elapsed = now.timeIntervalSince(lastFrameDumpAt)
         if elapsed <= 3.0 {

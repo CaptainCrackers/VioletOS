@@ -93,7 +93,8 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
     @Published private(set) var activeAccelerator: EmulatorAccelerator = .tcg
     @Published private(set) var configuredAccelPolicy: EmulatorAccelPolicy = .auto
     @Published private(set) var accelFallbackReason: String?
-    @Published private(set) var pollFPS: Double = 0
+    /// Rolling presented frame rate (non-@Published so per-frame updates never trigger 60 Hz SwiftUI diffs).
+    private(set) var pollFPS: Double = 0
     @Published private(set) var bootMetrics: EmulatorBootMetrics?
     @Published private(set) var lastHotSwap: EmulatorHotSwapResult?
     @Published private(set) var hotswapRollbackNotice: String?
@@ -2155,6 +2156,11 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
 
     // MARK: - Frame & Watchdog Tick
 
+    private static let frameDumpEnvPath: String? = {
+        guard let raw = ProcessInfo.processInfo.environment["VIOLET_EMULATOR_FRAME"], !raw.isEmpty else { return nil }
+        return raw
+    }()
+
     private static func elapsedMs(from start: DispatchTime, to end: DispatchTime) -> Int {
         guard end >= start else { return 0 }
         let ns = end.uptimeNanoseconds &- start.uptimeNanoseconds
@@ -2259,7 +2265,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
                 bootMetrics?.firstFrameMs = Self.elapsedMs(from: bootStartUptime, to: firstAt)
                 NSLog("Violet emulator: first frame (%@, %d ms)", activeAccelerator.rawValue, bootMetrics?.firstFrameMs ?? -1)
             }
-            if let out = ProcessInfo.processInfo.environment["VIOLET_EMULATOR_FRAME"],
+            if let out = Self.frameDumpEnvPath,
                now.timeIntervalSince(lastWritten) > 3 {
                 lastWritten = now
                 let rep = NSBitmapImageRep(cgImage: polled.image)
