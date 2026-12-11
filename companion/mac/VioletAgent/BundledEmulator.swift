@@ -793,21 +793,28 @@ enum BundledEmulatorCommand {
         VirtualNetwork(name: "VIOLET HOME", password: "violet-home"),
     ]
 
+    static let doorbellParamAddress: UInt64 = 0x4900_5000
+    static let doorbellMagic: UInt32 = 0x314C_4542 // "BEL1"
+
     static func arguments(
         source: BundledEmulatorSource,
         storage: EmulatorStorage.Prepared,
         ramURL: URL,
         qmpSocketURL: URL,
+        doorbellSocketURL: URL? = nil,
         networks: [VirtualNetwork] = defaultNetworks,
-        accelerator: EmulatorAccelerator = .tcg
+        accelerator: EmulatorAccelerator = .tcg,
+        incomingDefer: Bool = false
     ) -> [String] {
         arguments(
             resolved: ResolvedEmulatorSource(stock: source),
             storage: storage,
             ramURL: ramURL,
             qmpSocketURL: qmpSocketURL,
+            doorbellSocketURL: doorbellSocketURL,
             networks: networks,
-            accelerator: accelerator
+            accelerator: accelerator,
+            incomingDefer: incomingDefer
         )
     }
 
@@ -854,8 +861,10 @@ enum BundledEmulatorCommand {
         storage: EmulatorStorage.Prepared,
         ramURL: URL,
         qmpSocketURL: URL,
+        doorbellSocketURL: URL? = nil,
         networks: [VirtualNetwork] = defaultNetworks,
-        accelerator: EmulatorAccelerator = .tcg
+        accelerator: EmulatorAccelerator = .tcg,
+        incomingDefer: Bool = false
     ) -> [String] {
         func esc(_ url: URL) -> String {
             url.path.replacingOccurrences(of: ",", with: ",,")
@@ -886,72 +895,91 @@ enum BundledEmulatorCommand {
             "-device", "virtio-blk-device,drive=violetdisk,bus=virtio-mmio-bus.0",
             "-drive", "if=none,id=packages,format=raw,file=\(esc(storage.packagesURL))",
             "-device", "virtio-blk-device,drive=packages,bus=virtio-mmio-bus.24",
-            "-device", String(format: "loader,file=%@,addr=0x%llx,force-raw=on", esc(storage.rootKeyURL), EmulatorStorage.rootKeyAddress),
-            "-device", String(format: "loader,file=%@,addr=0x%llx,force-raw=on", esc(resolved.imageBinary), resolved.plan.load),
-            "-device", String(format: "loader,addr=0x%llx,cpu-num=0", resolved.plan.entry),
         ]
 
-        if let floor = resolved.rollbackFloor {
-            // Verified boot rollback floor (tools/boot_manifest.py: FLOOR_ADDRESS 0x47870000, FLOOR_MAGIC "VBFL")
-            let floorMagic: UInt32 = 0x4C46_4256 // "VBFL"
-            let clamped = UInt32(clamping: floor)
-            let inverse = clamped ^ 0xFFFF_FFFF
-            args += ["-device", "loader,addr=0x47870000,data=\(floorMagic),data-len=4"]
-            args += ["-device", "loader,addr=0x47870004,data=\(clamped),data-len=4"]
-            args += ["-device", "loader,addr=0x47870008,data=\(inverse),data-len=4"]
-        }
+        if !incomingDefer {
+            args += [
+                "-device", String(format: "loader,file=%@,addr=0x%llx,force-raw=on", esc(storage.rootKeyURL), EmulatorStorage.rootKeyAddress),
+                "-device", String(format: "loader,file=%@,addr=0x%llx,force-raw=on", esc(resolved.imageBinary), resolved.plan.load),
+                "-device", String(format: "loader,addr=0x%llx,cpu-num=0", resolved.plan.entry),
+            ]
 
-        args += [
-            "-device", "loader,file=\(esc(resolved.initfs)),addr=0x4a000000,force-raw=on",
-        ]
+            if let floor = resolved.rollbackFloor {
+                // Verified boot rollback floor (tools/boot_manifest.py: FLOOR_ADDRESS 0x47870000, FLOOR_MAGIC "VBFL")
+                let floorMagic: UInt32 = 0x4C46_4256 // "VBFL"
+                let clamped = UInt32(clamping: floor)
+                let inverse = clamped ^ 0xFFFF_FFFF
+                args += ["-device", "loader,addr=0x47870000,data=\(floorMagic),data-len=4"]
+                args += ["-device", "loader,addr=0x47870004,data=\(clamped),data-len=4"]
+                args += ["-device", "loader,addr=0x47870008,data=\(inverse),data-len=4"]
+            }
 
-        // Discoverable virtual Wi-Fi networks (matching tools/run.py)
-        for (i, network) in networks.prefix(8).enumerated() {
-            let nameBytes = Array(network.name.utf8.prefix(16))
-            let rawCrc = crc32(nameBytes)
-            let identity: UInt32 = rawCrc == 0 ? 2 : rawCrc
-            var record = Data(count: 20)
-            var leID = identity.littleEndian
-            withUnsafeBytes(of: &leID) { record.replaceSubrange(0..<4, with: $0) }
-            record.replaceSubrange(4..<(4 + nameBytes.count), with: nameBytes)
+            args += [
+                "-device", "loader,file=\(esc(resolved.initfs)),addr=0x4a000000,force-raw=on",
+            ]
 
-            if let password = network.password, password.count >= 8, password.count <= 63 {
-                let pmk = pbkdf2SHA1(password: password, salt: network.name, iterations: 4096, keyLength: 32)
-                let flags: UInt32 = 1 | (network.stalls ? 2 : 0)
-                var keyData = Data(count: 36)
-                var leFlags = flags.littleEndian
-                withUnsafeBytes(of: &leFlags) { keyData.replaceSubrange(0..<4, with: $0) }
-                keyData.replaceSubrange(4..<36, with: pmk)
-                for offset in stride(from: 0, to: 36, by: 4) {
-                    let value = loadLE32(keyData, at: offset)
-                    let addr = 0x4900_1200 + i * 36 + offset
+            // Discoverable virtual Wi-Fi networks (matching tools/run.py)
+            for (i, network) in networks.prefix(8).enumerated() {
+                let nameBytes = Array(network.name.utf8.prefix(16))
+                let rawCrc = crc32(nameBytes)
+                let identity: UInt32 = rawCrc == 0 ? 2 : rawCrc
+                var record = Data(count: 20)
+                var leID = identity.littleEndian
+                withUnsafeBytes(of: &leID) { record.replaceSubrange(0..<4, with: $0) }
+                record.replaceSubrange(4..<(4 + nameBytes.count), with: nameBytes)
+
+                if let password = network.password, password.count >= 8, password.count <= 63 {
+                    let pmk = pbkdf2SHA1(password: password, salt: network.name, iterations: 4096, keyLength: 32)
+                    let flags: UInt32 = 1 | (network.stalls ? 2 : 0)
+                    var keyData = Data(count: 36)
+                    var leFlags = flags.littleEndian
+                    withUnsafeBytes(of: &leFlags) { keyData.replaceSubrange(0..<4, with: $0) }
+                    keyData.replaceSubrange(4..<36, with: pmk)
+                    for offset in stride(from: 0, to: 36, by: 4) {
+                        let value = loadLE32(keyData, at: offset)
+                        let addr = 0x4900_1200 + i * 36 + offset
+                        args += ["-device", "loader,addr=\(addr),data=\(value),data-len=4"]
+                    }
+                }
+                for offset in stride(from: 0, to: 20, by: 4) {
+                    let value = loadLE32(record, at: offset)
+                    let addr = 0x4900_1100 + i * 20 + offset
                     args += ["-device", "loader,addr=\(addr),data=\(value),data-len=4"]
                 }
             }
-            for offset in stride(from: 0, to: 20, by: 4) {
-                let value = loadLE32(record, at: offset)
-                let addr = 0x4900_1100 + i * 20 + offset
+
+            // Boot registers: Wi-Fi on, battery 85%, watchdog off, scenario 0, VSHM DBL1,
+            // and the frame doorbell parameter word (BEL1 when the second PL011 is wired, 0 otherwise).
+            let bellParam: UInt32 = doorbellSocketURL != nil ? doorbellMagic : 0
+            for (addr, value) in [
+                ("0x49001000", UInt32(1)),
+                ("0x49002000", UInt32(85)),
+                ("0x49000000", UInt32(0)),
+                ("0x49000010", UInt32(0)),
+                ("0x4900003c", EmulatorShmRing.dblMagic),
+                ("0x49005000", bellParam),
+            ] {
                 args += ["-device", "loader,addr=\(addr),data=\(value),data-len=4"]
             }
-        }
-
-        // Boot registers: Wi-Fi on, battery 85%, watchdog off, scenario 0
-        for (addr, value) in [
-            ("0x49001000", 1),
-            ("0x49002000", 85),
-            ("0x49000000", 0),
-            ("0x49000010", 0),
-            ("0x4900003c", Int(EmulatorShmRing.dblMagic)),
-        ] {
-            args += ["-device", "loader,addr=\(addr),data=\(value),data-len=4"]
         }
 
         args += [
             "-object", "memory-backend-file,id=ram,size=\(resolved.manifest.memory),mem-path=\(esc(ramURL)),share=on",
             "-machine", "memory-backend=ram",
             "-serial", "stdio",
+        ]
+        if let bellURL = doorbellSocketURL {
+            args += [
+                "-chardev", "socket,id=bell,path=\(esc(bellURL)),server=off,reconnect-ms=1000",
+                "-serial", "chardev:bell",
+            ]
+        }
+        args += [
             "-qmp", "unix:\(esc(qmpSocketURL)),server=on,wait=off",
         ]
+        if incomingDefer {
+            args += ["-incoming", "defer"]
+        }
         return args
     }
 

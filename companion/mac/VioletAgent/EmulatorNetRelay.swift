@@ -63,6 +63,8 @@ final class EmulatorNetRelay {
     private var thread: Thread?
     private let stopLock = NSLock()
     private var shouldStop = false
+    private let pauseCondition = NSCondition()
+    private var isPaused = false
     private let doneSemaphore = DispatchSemaphore(value: 0)
 
     private var fds = [Int32](repeating: -1, count: slots)
@@ -109,7 +111,7 @@ final class EmulatorNetRelay {
         return info
     }
 
-    func start() throws {
+    func start(resetOrphanedSlots: Bool = false, startPaused: Bool = false) throws {
         let fd = Darwin.open(ramURL.path, O_RDWR)
         guard fd >= 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .ENOENT)
@@ -124,6 +126,15 @@ final class EmulatorNetRelay {
         mem = mapped
         shouldStop = false
 
+        if resetOrphanedSlots {
+            resetOrphanedSlotsInMemory()
+        }
+        publishHeader()
+
+        pauseCondition.lock()
+        isPaused = startPaused
+        pauseCondition.unlock()
+
         let t = Thread { [weak self] in
             self?.runLoop()
         }
@@ -132,11 +143,52 @@ final class EmulatorNetRelay {
         t.start()
     }
 
+    /// Pause the relay polling loop (0 wakeups/s while VM is paused / drawer closed).
+    func pause() {
+        pauseCondition.lock()
+        isPaused = true
+        pauseCondition.unlock()
+    }
+
+    /// Resume the relay polling loop when the VM resumes (`QMP cont`).
+    func resume() {
+        pauseCondition.lock()
+        isPaused = false
+        pauseCondition.broadcast()
+        pauseCondition.unlock()
+    }
+
+    /// Transition any guest slot left in `stateOpen` or `stateConnecting` from a restored
+    /// VM snapshot to `statePeerClosed` so guest sockets reconnect cleanly after `QMP cont`.
+    private func resetOrphanedSlotsInMemory() {
+        for slot in 0..<Self.slots {
+            let st = word(slot, 3)
+            if st == Self.stateOpen || st == Self.stateConnecting {
+                put(slot, 3, Self.statePeerClosed)
+            }
+        }
+        OSMemoryBarrier()
+    }
+
+    private func publishHeader() {
+        writeHeaderUInt32(at: 4, value: 3)
+        writeHeaderUInt32(at: 8, value: UInt32(Self.slots))
+        writeHeaderUInt32(at: 12, value: UInt32(Self.txSize))
+        writeHeaderUInt32(at: 16, value: UInt32(Self.rxSize))
+        OSMemoryBarrier()
+        writeHeaderUInt32(at: 0, value: Self.magic)
+    }
+
     func stop() {
         stopLock.lock()
         let wasRunning = thread != nil && !shouldStop
         shouldStop = true
         stopLock.unlock()
+
+        pauseCondition.lock()
+        isPaused = false
+        pauseCondition.broadcast()
+        pauseCondition.unlock()
 
         if wasRunning {
             _ = doneSemaphore.wait(timeout: .now() + 1.5)
@@ -208,19 +260,24 @@ final class EmulatorNetRelay {
 
     private func runLoop() {
         defer { doneSemaphore.signal() }
-        // Publish layout words first, then MAGIC last.
-        writeHeaderUInt32(at: 4, value: 3)
-        writeHeaderUInt32(at: 8, value: UInt32(Self.slots))
-        writeHeaderUInt32(at: 12, value: UInt32(Self.txSize))
-        writeHeaderUInt32(at: 16, value: UInt32(Self.rxSize))
-        OSMemoryBarrier()
-        writeHeaderUInt32(at: 0, value: Self.magic)
+        publishHeader()
+
+        var lastActivity = Date.distantPast
 
         while !isStopped() {
+            pauseCondition.lock()
+            while isPaused && !isStopped() {
+                pauseCondition.wait()
+            }
+            pauseCondition.unlock()
+            if isStopped() { break }
+
+            var hadActivity = false
             takeFinished()
             for slot in 0..<Self.slots {
                 let seq = word(slot, 0)
                 if seq != word(slot, 2) {
+                    hadActivity = true
                     let command = word(slot, 1)
                     drop(slot)
                     for i in [8, 9, 12, 13, 15] {
@@ -243,9 +300,20 @@ final class EmulatorNetRelay {
                     OSMemoryBarrier()
                     put(slot, 2, seq)
                 }
+                if fds[slot] >= 0 {
+                    hadActivity = true
+                }
                 pump(slot)
             }
-            usleep(2000)
+            let now = Date()
+            if hadActivity {
+                lastActivity = now
+                usleep(2000) // 2 ms active poll
+            } else if now.timeIntervalSince(lastActivity) < 0.25 {
+                usleep(2000) // 250 ms tail after activity
+            } else {
+                usleep(16000) // 16 ms idle backoff
+            }
         }
     }
 

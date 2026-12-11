@@ -5,6 +5,7 @@
 import AppKit
 import Combine
 import Foundation
+import Metal
 import QuartzCore
 import SwiftUI
 
@@ -70,6 +71,20 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
         init(_ layer: CALayer) { self.layer = layer }
     }
     private var surfaceLayers: [ObjectIdentifier: WeakLayer] = [:]
+    private let framebufferPipeline = EmulatorFramebufferPipeline()
+    var isLegacyRenderer: Bool { framebufferPipeline.effectiveTier == .legacyCGImage }
+
+    private let doorbellQueue = DispatchQueue(label: "violet.emulator.doorbell", qos: .userInteractive)
+    private lazy var doorbellSession = FrameDoorbellSession(queue: doorbellQueue)
+    private var activeDoorbellURL: URL?
+    private var activeDoorbellNeedsCleanup = false
+
+    private let snapshotQueue = DispatchQueue(label: "violet.emulator.snapshot", qos: .utility)
+    private var activeSnapshotKey: String?
+    private var activeStorage: EmulatorStorage.Prepared?
+    private var snapshotCaptureInFlight = false
+    private var snapshotCapturedForGen = -1
+    private var snapshotRestoredThisBoot = false
     @Published private(set) var osStatus: EmulatorOSStatus
     @Published private(set) var compositorTelemetry: EmulatorCompositorTelemetry?
     @Published private(set) var powerState: EmulatorPowerState?
@@ -607,28 +622,56 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
         }
     }
 
-    // MARK: - Direct CALayer presentation
+    // MARK: - Direct Metal/IOSurface & CALayer presentation
 
-    func attachSurface(_ layer: CALayer) {
+    func configureMetalLayer(_ layer: CAMetalLayer, scale: CGFloat) {
+        framebufferPipeline.configureMetalLayer(layer, scale: scale)
+    }
+
+    func attachSurface(_ layer: CALayer, isVisible: Bool = true, drawableSize: CGSize = .zero) {
         let id = ObjectIdentifier(layer)
         surfaceLayers[id] = WeakLayer(layer)
+        if let metalLayer = layer as? CAMetalLayer, !isLegacyRenderer {
+            framebufferPipeline.attachSurface(layer: metalLayer, isVisible: isVisible, drawableSize: drawableSize)
+            return
+        }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         layer.contents = frame
         CATransaction.commit()
     }
 
+    func attachDisplayLink(for view: NSView, layer: CAMetalLayer, isVisible: Bool) -> CADisplayLink? {
+        framebufferPipeline.attachDisplayLink(for: view, layer: layer, isVisible: isVisible)
+    }
+
+    func updateSurfaceVisibility(layer: CALayer, isVisible: Bool, displayLink: CADisplayLink?) {
+        framebufferPipeline.updateVisibility(layer: layer, isVisible: isVisible, displayLink: displayLink)
+    }
+
+    func updateSurfaceDrawableSize(layer: CAMetalLayer, drawableSize: CGSize, preferredLayerDevice: MTLDevice?) {
+        framebufferPipeline.updateDrawableSize(layer: layer, drawableSize: drawableSize, preferredLayerDevice: preferredLayerDevice)
+    }
+
+    func syncPresentIfReady(layer: CAMetalLayer) {
+        framebufferPipeline.syncPresentIfReady(layer: layer)
+    }
+
     func detachSurface(_ layer: CALayer) {
         surfaceLayers.removeValue(forKey: ObjectIdentifier(layer))
+        framebufferPipeline.detachSurface(layer: layer)
     }
 
     private func pushFrameToSurfaces(_ image: CGImage?) {
+        guard isLegacyRenderer || image == nil else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         var stale: [ObjectIdentifier] = []
         for (id, weakBox) in surfaceLayers {
             if let layer = weakBox.layer {
-                layer.contents = image
+                if !(layer is CAMetalLayer) || isLegacyRenderer {
+                    layer.contents = image
+                }
             } else {
                 stale.append(id)
             }
@@ -656,6 +699,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
         _ = bumpStopEpoch()
         stopping = true
         setStoppingSnapshot(true)
+        framebufferPipeline.stopForTermination(timeoutSeconds: 0.1)
         let oldProcess = process
         teardown(deactivateHost: true)
         state = .off
@@ -1172,32 +1216,78 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
                 AppDelegate.shared.registerProvisionedEmulator(publicKeyHex: existingState.emulatorPublicKeyHex)
             }
 
-            let ramURL = dir.appendingPathComponent("guest.ram")
-            let ramFD = Darwin.open(ramURL.path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
-            guard ramFD >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-            let truncRes = ftruncate(ramFD, Self.ramSize)
-            Darwin.close(ramFD)
-            guard truncRes == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            // Prepare same-volume session directory for APFS CoW snapshot clonefile(2).
+            let sessionInfo = try? EmulatorSnapshot.makeSessionDirectory(in: storage.directory)
+            let sessionDir = sessionInfo?.dir ?? dir
+            let ramURL = sessionInfo?.ramURL ?? dir.appendingPathComponent("guest.ram")
 
-            _ = EmulatorShmRing.prepareGuestRAMBeforeLaunch(ramURL: ramURL)
+            // Check if a valid HVF APFS CoW snapshot exists for instant-resume.
+            var snapshotKeyForSession: String? = nil
+            var snapshotVMStateToRestore: URL? = nil
+            if resolved.layer == .stock,
+               !needsProvisioning,
+               chosenAccel == .hvf,
+               resolved.usesBundledQemu,
+               let stockSource = bundled,
+               let computed = try? EmulatorSnapshot.computeSnapshotKey(
+                   source: stockSource,
+                   storage: storage,
+                   accelerator: chosenAccel
+               ) {
+                snapshotKeyForSession = computed.key
+                if case .valid(_, _, let snapRAM, let snapVMState) = EmulatorSnapshot.validate(
+                    in: storage.directory,
+                    snapshotKey: computed.key,
+                    storage: storage,
+                    expectedRamSize: UInt64(Self.ramSize)
+                ) {
+                    do {
+                        try EmulatorSnapshot.cloneRAMFile(from: snapRAM, to: ramURL)
+                        snapshotVMStateToRestore = snapVMState
+                        NSLog("Violet emulator: APFS CoW snapshot hit (%@) — restoring instant-resume", computed.key)
+                    } catch {
+                        NSLog("Violet emulator: snapshot RAM clone failed (%@); falling back to cold boot", error.localizedDescription)
+                        try? fm.removeItem(at: ramURL)
+                    }
+                }
+            }
+
+            let isSnapshotRestore = (snapshotVMStateToRestore != nil)
+            if !isSnapshotRestore {
+                let ramFD = Darwin.open(ramURL.path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+                guard ramFD >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                let truncRes = ftruncate(ramFD, Self.ramSize)
+                Darwin.close(ramFD)
+                guard truncRes == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                _ = EmulatorShmRing.prepareGuestRAMBeforeLaunch(ramURL: ramURL)
+            }
 
             let relay = EmulatorNetRelay(ramURL: ramURL, localCompanionDirectory: AppDelegate.shared.localCompanionDirectory)
-            try relay.start()
+            try relay.start(resetOrphanedSlots: isSnapshotRestore, startPaused: isSnapshotRestore)
             netRelay = relay
 
-            let preferredQMP = dir.appendingPathComponent("power.sock")
+            let preferredQMP = sessionDir.appendingPathComponent("power.sock")
             let qmpURL = AgentIsolation.shortSocketURL(preferred: preferredQMP, prefix: "vq")
             let qmpRelocated = qmpURL.standardizedFileURL != preferredQMP.standardizedFileURL
             if qmpRelocated {
                 try? fm.removeItem(at: qmpURL)
             }
 
+            // Bind event-driven BEL1 frame doorbell listener on a short AF_UNIX socket.
+            let preferredBell = sessionDir.appendingPathComponent("bell.sock")
+            let bellURL = AgentIsolation.shortSocketURL(preferred: preferredBell, prefix: "vb")
+            let bellRelocated = bellURL.standardizedFileURL != preferredBell.standardizedFileURL
+            let bellListener = try? DoorbellSocketListener(socketURL: bellURL)
+            let effectiveBellURL: URL? = (bellListener != nil) ? bellURL : nil
+
             let qemuArgs = BundledEmulatorCommand.arguments(
                 resolved: resolved,
                 storage: storage,
                 ramURL: ramURL,
                 qmpSocketURL: qmpURL,
-                accelerator: chosenAccel
+                doorbellSocketURL: effectiveBellURL,
+                accelerator: chosenAccel,
+                incomingDefer: isSnapshotRestore
             )
 
             let p = Process()
@@ -1286,10 +1376,15 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
             try? readEndToCloseInParent?.close()
 
             process = p
-            folder = dir
+            folder = sessionDir
             ramPath = ramURL.path
             activeQMPURL = qmpURL
             activeQMPNeedsCleanup = qmpRelocated
+            activeDoorbellURL = effectiveBellURL
+            activeDoorbellNeedsCleanup = bellRelocated
+            activeSnapshotKey = snapshotKeyForSession
+            activeStorage = storage
+            snapshotRestoredThisBoot = isSnapshotRestore
             activeSessionUUID = sessionUUID
             activeUsesSupervisor = usingSupervisor
             activeLayer = resolved.layer
@@ -1308,6 +1403,60 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
             intentionalRestart = false
             state = .starting
             refreshCachedHostMetadata()
+
+            framebufferPipeline.prepareForGeneration(gen, ramPath: ramURL.path, folder: sessionDir)
+
+            if let bellListener {
+                let expectedPID: pid_t? = usingSupervisor ? nil : p.processIdentifier
+                doorbellQueue.async { [weak self] in
+                    guard let self else { return }
+                    self.doorbellSession.onDoorbell = { [weak self] in
+                        DispatchQueue.main.async {
+                            self?.tick()
+                        }
+                    }
+                    self.doorbellSession.start(listener: bellListener, expectedPeerPID: expectedPID)
+                }
+            }
+
+            if let vmstateURL = snapshotVMStateToRestore, let snapKey = snapshotKeyForSession {
+                let qmpURLSnap = qmpURL
+                let ramURLSnap = ramURL
+                let storageDirSnap = storage.directory
+                snapshotQueue.async { [weak self] in
+                    guard let self else { return }
+                    let qmp = EmulatorQMP(socketURL: qmpURLSnap)
+                    defer { qmp.close() }
+                    do {
+                        try qmp.connect(timeout: 3.0)
+                        try qmp.setMigrateCapability("x-ignore-shared", enabled: true, timeout: 1.5)
+                        try qmp.migrateIncoming(fromFile: vmstateURL, timeout: 3.0)
+                        _ = EmulatorSnapshot.writeResumeInfo(ramURL: ramURLSnap)
+                        try qmp.cont(timeout: 1.5)
+                        relay.resume()
+                        DispatchQueue.main.async {
+                            guard self.currentLaunchGeneration() == gen, !self.stopping else { return }
+                            let nowUp = DispatchTime.now()
+                            self.firstFrameAtUptime = nowUp
+                            self.bootMetrics?.firstFrameMs = Self.elapsedMs(from: self.bootStartUptime, to: nowUp)
+                            self.state = .running
+                            NSLog("Violet emulator: APFS CoW instant-resume complete (%d ms)", self.bootMetrics?.firstFrameMs ?? -1)
+                            self.tick()
+                        }
+                    } catch {
+                        NSLog("Violet emulator: instant-resume failed (%@); purging snapshot and falling back to cold boot", error.localizedDescription)
+                        EmulatorSnapshot.deleteSnapshot(in: storageDirSnap, key: snapKey)
+                        DispatchQueue.main.async {
+                            guard self.currentLaunchGeneration() == gen, !self.stopping else { return }
+                            Task { @MainActor [weak self] in
+                                guard let self else { return }
+                                await self.stopAndWait(deactivateHost: false)
+                                self.startNow(accelOverride: policy)
+                            }
+                        }
+                    }
+                }
+            }
 
             if !usingSupervisor {
                 let qPid = p.processIdentifier
@@ -2143,6 +2292,93 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
                 }
             }
             checkBootWatchdog()
+            maybeCaptureSnapshotAfterHealthyBoot()
+        }
+    }
+
+    private func maybeCaptureSnapshotAfterHealthyBoot() {
+        let gen = currentLaunchGeneration()
+        guard bootHealthyRecorded,
+              state == .running,
+              !stopping,
+              !awaitingProvisioning,
+              activeAccelerator == .hvf,
+              activeLayer == .stock,
+              !snapshotRestoredThisBoot,
+              !snapshotCaptureInFlight,
+              snapshotCapturedForGen != gen,
+              let snapKey = activeSnapshotKey,
+              let storage = activeStorage,
+              let qmpURL = activeQMPURL,
+              let ramPathStr = ramPath,
+              EmulatorSnapshot.hasSufficientDiskSpace(at: storage.directory) else {
+            return
+        }
+        snapshotCaptureInFlight = true
+        snapshotCapturedForGen = gen
+        let ramURL = URL(fileURLWithPath: ramPathStr)
+        let relayRef = netRelay
+        snapshotQueue.async { [weak self] in
+            defer {
+                DispatchQueue.main.async {
+                    self?.snapshotCaptureInFlight = false
+                }
+            }
+            guard let self, !self.isLaunchCancelled(expectedGen: gen) else { return }
+            let fm = FileManager.default
+            let stagingDir = storage.directory.appendingPathComponent("snapshots/.staging-\(UUID().uuidString.prefix(8))", isDirectory: true)
+            let qmp = EmulatorQMP(socketURL: qmpURL)
+            var vmPaused = false
+            defer {
+                if vmPaused {
+                    try? qmp.cont(timeout: 1.5)
+                    relayRef?.resume()
+                }
+                qmp.close()
+                try? fm.removeItem(at: stagingDir)
+            }
+            do {
+                try EmulatorSnapshot.ensureDirectories(in: storage.directory)
+                try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                try qmp.connect(timeout: 2.0)
+                try qmp.stop(timeout: 1.5)
+                vmPaused = true
+                relayRef?.pause()
+
+                let stagingVMState = stagingDir.appendingPathComponent("state.vmstate")
+                let stagingRAM = stagingDir.appendingPathComponent("ram.bin")
+                try qmp.setMigrateCapability("x-ignore-shared", enabled: true, timeout: 1.5)
+                try qmp.migrate(toFile: stagingVMState, timeout: 5.0)
+                try EmulatorSnapshot.cloneRAMFile(from: ramURL, to: stagingRAM)
+
+                let vmstateSHA = try EmulatorSnapshot.sha256Hex(of: stagingVMState)
+                let diskSHA = try EmulatorSnapshot.sha256Hex(of: storage.diskURL)
+                let pkgSHA = try EmulatorSnapshot.sha256Hex(of: storage.packagesURL)
+                let vmstateBytes = ((try? fm.attributesOfItem(atPath: stagingVMState.path)[.size]) as? NSNumber)?.uint64Value ?? 0
+
+                try qmp.cont(timeout: 1.5)
+                relayRef?.resume()
+                vmPaused = false
+
+                let meta = EmulatorSnapshot.Metadata(
+                    schemaVersion: EmulatorSnapshot.schemaVersion,
+                    snapshotKey: snapKey,
+                    ramSize: UInt64(Self.ramSize),
+                    vmstateBytes: vmstateBytes,
+                    vmstateSHA256: vmstateSHA,
+                    diskSHA256: diskSHA,
+                    packagesSHA256: pkgSHA,
+                    createdAt: Date()
+                )
+                let metaURL = stagingDir.appendingPathComponent("meta.json")
+                try JSONEncoder().encode(meta).write(to: metaURL, options: .atomic)
+                let targetDir = EmulatorSnapshot.snapshotDirectory(in: storage.directory, key: snapKey)
+                try EmulatorSnapshot.publishAtomically(stagingDir: stagingDir, to: targetDir)
+                EmulatorSnapshot.pruneStaleSnapshots(in: storage.directory, keepingKey: snapKey)
+                NSLog("Violet emulator: captured APFS CoW snapshot (%@, vmstate=%llu bytes)", snapKey, vmstateBytes)
+            } catch {
+                NSLog("Violet emulator: snapshot capture skipped (%@)", error.localizedDescription)
+            }
         }
     }
 
@@ -2160,6 +2396,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
         }
         guard let path else { return }
         _ = ramInspector.attach(ramURL: URL(fileURLWithPath: path))
+        framebufferPipeline.updateRamPath(path, generation: currentLaunchGeneration())
     }
 
     private func checkBootWatchdog() {
@@ -2591,6 +2828,18 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
     private func teardown(deactivateHost: Bool = true) {
         timer?.invalidate()
         timer = nil
+        doorbellQueue.async { [weak self] in
+            self?.doorbellSession.stop()
+        }
+        framebufferPipeline.resetGeneration()
+        if activeDoorbellNeedsCleanup, let bell = activeDoorbellURL {
+            try? FileManager.default.removeItem(at: bell)
+        }
+        activeDoorbellURL = nil
+        activeDoorbellNeedsCleanup = false
+        activeSnapshotKey = nil
+        activeStorage = nil
+        snapshotRestoredThisBoot = false
         if ramInspector.isAttached {
             ramInspector.drainRuntimeLog(to: runtimeLogURL, maxLogBytes: Self.maxLogFileBytes)
         }
@@ -4952,52 +5201,207 @@ private struct PromotionStagingPopover: View {
     }
 }
 
-/// Direct `CALayer` surface for 60 Hz emulator frames — avoids SwiftUI diffing and `Image` churn.
+/// Zero-copy Metal/IOSurface `CAMetalLayer` surface (with `CALayer` fallback) for emulator frames.
 private struct EmulatorSurfaceView: NSViewRepresentable {
     let emulator: Emulator
 
     final class SurfaceNSView: NSView {
         weak var emulator: Emulator?
-        override init(frame frameRect: NSRect) {
-            super.init(frame: frameRect)
+        private var displayLink: CADisplayLink?
+        private var windowObservers: [NSObjectProtocol] = []
+        private var hasInitialSyncPresent = false
+        private var isDetached = false
+
+        init(emulator: Emulator) {
+            self.emulator = emulator
+            super.init(frame: .zero)
             wantsLayer = true
             layerContentsRedrawPolicy = .never
         }
         required init?(coder: NSCoder) { fatalError() }
+
+        private func currentBackingScale() -> CGFloat {
+            window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        }
+
+        private func currentWindowVisibility() -> Bool {
+            guard let window else { return false }
+            return window.occlusionState.contains(.visible) && !window.isMiniaturized
+        }
+
         override func makeBackingLayer() -> CALayer {
-            let l = CALayer()
-            l.contentsGravity = .resizeAspect
-            l.magnificationFilter = .trilinear
-            l.minificationFilter = .trilinear
-            l.actions = ["contents": NSNull()]
+            if emulator?.isLegacyRenderer == true {
+                let l = CALayer()
+                l.contentsGravity = .resizeAspect
+                l.magnificationFilter = .trilinear
+                l.minificationFilter = .trilinear
+                l.actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull()]
+                return l
+            }
+            let l = CAMetalLayer()
+            emulator?.configureMetalLayer(l, scale: currentBackingScale())
             return l
         }
-        deinit {
-            if let l = layer {
-                emulator?.detachSurface(l)
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            removeWindowObservers()
+            invalidateDisplayLink()
+
+            let scale = currentBackingScale()
+            layer?.contentsScale = scale
+
+            guard let window else {
+                if let layer {
+                    emulator?.updateSurfaceVisibility(layer: layer, isVisible: false, displayLink: nil)
+                }
+                return
             }
+
+            let center = NotificationCenter.default
+            let names: [Notification.Name] = [
+                NSWindow.didChangeOcclusionStateNotification,
+                NSWindow.didMiniaturizeNotification,
+                NSWindow.didDeminiaturizeNotification,
+                NSWindow.didChangeScreenNotification,
+            ]
+            for name in names {
+                let obs = center.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
+                    self?.handleWindowStateChange()
+                }
+                windowObservers.append(obs)
+            }
+
+            let visible = currentWindowVisibility()
+            if let metalLayer = layer as? CAMetalLayer, emulator?.isLegacyRenderer == false {
+                displayLink = emulator?.attachDisplayLink(for: self, layer: metalLayer, isVisible: visible)
+            } else if let layer {
+                emulator?.updateSurfaceVisibility(layer: layer, isVisible: visible, displayLink: nil)
+            }
+            updateDrawableSizeAndSyncPresent(forceSync: visible)
+        }
+
+        override func viewDidChangeBackingProperties() {
+            super.viewDidChangeBackingProperties()
+            let scale = currentBackingScale()
+            layer?.contentsScale = scale
+            if let fallback = layer?.sublayers?.first(where: { $0.name == "violetLegacyFallback" }) {
+                fallback.contentsScale = scale
+            }
+            updateDrawableSizeAndSyncPresent(forceSync: true)
+        }
+
+        override func layout() {
+            super.layout()
+            if let layer, let fallback = layer.sublayers?.first(where: { $0.name == "violetLegacyFallback" }) {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                fallback.frame = layer.bounds
+                CATransaction.commit()
+            }
+            updateDrawableSizeAndSyncPresent(forceSync: !hasInitialSyncPresent)
+        }
+
+        private func handleWindowStateChange() {
+            let visible = currentWindowVisibility()
+            if let layer {
+                emulator?.updateSurfaceVisibility(layer: layer, isVisible: visible, displayLink: displayLink)
+            }
+            if visible {
+                updateDrawableSizeAndSyncPresent(forceSync: false)
+            }
+        }
+
+        private func updateDrawableSizeAndSyncPresent(forceSync: Bool) {
+            guard let metalLayer = layer as? CAMetalLayer,
+                  emulator?.isLegacyRenderer == false,
+                  bounds.width > 0,
+                  bounds.height > 0 else { return }
+            let scale = currentBackingScale()
+            metalLayer.contentsScale = scale
+            let targetSize = CGSize(
+                width: max(1, round(bounds.width * scale)),
+                height: max(1, round(bounds.height * scale))
+            )
+            let sizeChanged = (metalLayer.drawableSize != targetSize)
+            if sizeChanged {
+                metalLayer.drawableSize = targetSize
+                emulator?.updateSurfaceDrawableSize(
+                    layer: metalLayer,
+                    drawableSize: targetSize,
+                    preferredDevice: metalLayer.preferredDevice
+                )
+            }
+            if (sizeChanged || forceSync), currentWindowVisibility() {
+                hasInitialSyncPresent = true
+                emulator?.syncPresentIfReady(layer: metalLayer)
+            }
+        }
+
+        private func removeWindowObservers() {
+            let center = NotificationCenter.default
+            for obs in windowObservers {
+                center.removeObserver(obs)
+            }
+            windowObservers.removeAll()
+        }
+
+        private func invalidateDisplayLink() {
+            displayLink?.invalidate()
+            displayLink = nil
+        }
+
+        func attach(to emulator: Emulator) {
+            isDetached = false
+            self.emulator = emulator
+            let scale = currentBackingScale()
+            let drawableSize = CGSize(
+                width: max(1, round(bounds.width * scale)),
+                height: max(1, round(bounds.height * scale))
+            )
+            if let layer {
+                emulator.attachSurface(layer, isVisible: currentWindowVisibility(), drawableSize: drawableSize)
+            }
+            if let window, let metalLayer = layer as? CAMetalLayer, !emulator.isLegacyRenderer {
+                invalidateDisplayLink()
+                displayLink = emulator.attachDisplayLink(
+                    for: self,
+                    layer: metalLayer,
+                    isVisible: window.occlusionState.contains(.visible) && !window.isMiniaturized
+                )
+            }
+        }
+
+        func detach() {
+            guard !isDetached else { return }
+            isDetached = true
+            removeWindowObservers()
+            invalidateDisplayLink()
+            if let layer {
+                emulator?.detachSurface(layer)
+            }
+        }
+
+        deinit {
+            detach()
         }
     }
 
     func makeNSView(context: Context) -> SurfaceNSView {
-        let view = SurfaceNSView()
-        view.emulator = emulator
-        if let layer = view.layer {
-            emulator.attachSurface(layer)
-        }
+        let view = SurfaceNSView(emulator: emulator)
+        view.attach(to: emulator)
         return view
     }
 
     func updateNSView(_ nsView: SurfaceNSView, context: Context) {
         if nsView.emulator !== emulator {
-            if let layer = nsView.layer {
-                nsView.emulator?.detachSurface(layer)
-                nsView.emulator = emulator
-                emulator.attachSurface(layer)
-            } else {
-                nsView.emulator = emulator
-            }
+            nsView.detach()
+            nsView.attach(to: emulator)
         }
+    }
+
+    static func dismantleNSView(_ nsView: SurfaceNSView, coordinator: ()) {
+        nsView.detach()
     }
 }
 

@@ -1117,13 +1117,13 @@ def add_cc_test(
 
 def add_swift_test(
     dag: DAGRunner, cas: CompileCAS, name: str, srcs: list[Path], out_bin: Path,
-    priority: int = 15,
+    priority: int = 15, flags: list[str] | None = None,
 ) -> None:
     """Register compile + run nodes for a Darwin Swift host test."""
     comp_name = f"compile:swift:{name}"
 
     def do_compile() -> tuple[bool, str]:
-        ok, err, _ = cas.compile_swift(srcs, out_bin)
+        ok, err, _ = cas.compile_swift(srcs, out_bin, flags=flags)
         return ok, err
 
     dag.add(comp_name, do_compile, priority=priority)
@@ -1683,7 +1683,7 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
         ("MacTypedAudioHost", [va / "AgentIsolation.swift", va / "LocalModelsStatus.swift", va / "VoiceBackend.swift", va / "BroAgent.swift", ts / "MacTypedAudioHost.swift"], REPO / "build/tests/companion-mac-typed-audio/host", 8),
         ("BroGatingHost", [va / "AgentIsolation.swift", va / "LocalModelsStatus.swift", va / "VoiceBackend.swift", va / "BroAgent.swift", ts / "BroGatingHost.swift"], REPO / "build/tests/companion-bro-gating/host", 8),
         # 9 newly wired pure-Foundation standalone host tests:
-        ("BundledEmulatorHost", [va / "AgentIsolation.swift", va / "Secure.swift", va / "Store.swift", va / "PhoneApps.swift", va / "BuyViolet.swift", va / "Direct.swift", va / "Relay.swift", va / "PhoneLink.swift", va / "LocalRelayServer.swift", va / "EmulatorNetRelay.swift", va / "EmulatorCPIO.swift", va / "EmulatorOSStore.swift", va / "EmulatorShmRing.swift", va / "BundledEmulator.swift", ts / "BundledEmulatorHost.swift"], REPO / "build/tests/companion-emulator/bundled", 1),
+        ("BundledEmulatorHost", [va / "AgentIsolation.swift", va / "Secure.swift", va / "Store.swift", va / "PhoneApps.swift", va / "BuyViolet.swift", va / "Direct.swift", va / "Relay.swift", va / "PhoneLink.swift", va / "LocalRelayServer.swift", va / "EmulatorNetRelay.swift", va / "EmulatorCPIO.swift", va / "EmulatorOSStore.swift", va / "EmulatorShmRing.swift", va / "BundledEmulator.swift", va / "EmulatorQMP.swift", va / "EmulatorSnapshot.swift", ts / "BundledEmulatorHost.swift"], REPO / "build/tests/companion-emulator/bundled", 1),
         ("EmulatorControlHost", [va / "AgentIsolation.swift", va / "Secure.swift", va / "Store.swift", va / "PhoneApps.swift", va / "BuyViolet.swift", va / "Direct.swift", va / "Relay.swift", va / "PhoneLink.swift", va / "LocalRelayServer.swift", va / "EmulatorNetRelay.swift", va / "EmulatorCPIO.swift", va / "EmulatorOSStore.swift", va / "EmulatorShmRing.swift", va / "BundledEmulator.swift", va / "EmulatorProcessGuard.swift", va / "EmulatorQMP.swift", va / "EmulatorRAMInspector.swift", ts / "EmulatorControlHost.swift"], REPO / "build/tests/companion-emulator/control", 0),
         ("CapabilityRuntimeHost", [va / "AgentIsolation.swift", va / "Secure.swift", va / "Store.swift", va / "PhoneApps.swift", va / "BuyViolet.swift", va / "Direct.swift", va / "Relay.swift", va / "PhoneLink.swift", va / "LocalRelayServer.swift", va / "EmulatorNetRelay.swift", va / "EmulatorCPIO.swift", va / "EmulatorOSStore.swift", va / "EmulatorShmRing.swift", va / "BundledEmulator.swift", va / "EmulatorProcessGuard.swift", va / "EmulatorQMP.swift", va / "EmulatorRAMInspector.swift", va / "CapabilityCatalog.swift", va / "CapabilityRuntime.swift", va / "EmulatorControlServer.swift", ts / "CapabilityRuntimeHost.swift"], REPO / "build/tests/companion-emulator/capability-runtime", 0),
         ("PromotionServiceHost", [va / "PromotionService.swift", ts / "PromotionServiceHost.swift"], REPO / "build/tests/companion-promotion/host", 8),
@@ -1701,6 +1701,20 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
         swift_specs.append(("HermeticToolchainHost", [va / "HermeticToolchain.swift", ts / "HermeticToolchainHost.swift"], REPO / "build/tests/companion-hermetic/host", 8))
     for sname, srcs, out_bin, prio in swift_specs:
         add_swift_test(dag, cas, sname, srcs, out_bin, priority=prio)
+    add_swift_test(
+        dag, cas, "EmulatorFramebufferHost",
+        [va / "EmulatorFramebuffer.swift", ts / "EmulatorFramebufferHost.swift"],
+        REPO / "build/tests/companion-emulator/framebuffer",
+        priority=1,
+        flags=["-import-objc-header", str(va / "FrameAtomics.h")],
+    )
+    add_swift_test(
+        dag, cas, "FrameDoorbellHost",
+        [va / "FrameDoorbell.swift", ts / "FrameDoorbellHost.swift"],
+        REPO / "build/tests/companion-emulator/frame-doorbell",
+        priority=1,
+        flags=["-import-objc-header", str(va / "FrameAtomics.h")],
+    )
 
 
 def main() -> None:

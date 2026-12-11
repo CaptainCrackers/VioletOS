@@ -92,6 +92,7 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         PRODUCT_BUNDLE_IDENTIFIER: com.immortal.violet.agent
         CODE_SIGN_ENTITLEMENTS: VioletAgent/VioletAgent.entitlements
+        SWIFT_OBJC_BRIDGING_HEADER: VioletAgent/FrameAtomics.h
         ENABLE_HARDENED_RUNTIME: YES
         MARKETING_VERSION: "1.3.5"
         CURRENT_PROJECT_VERSION: "13"
