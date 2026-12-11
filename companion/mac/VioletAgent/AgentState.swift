@@ -310,7 +310,9 @@ struct LiveConversation: View {
 
     private var state: ConversationState {
         var s = ConversationState()
-        s.agentName = model.agentName
+        s.agentName = AgentBackendKind.resolved(model.backendKind, hasBroPairToken: BroAgent.hasPairToken()) == .bro
+            ? "Bro"
+            : model.agentName
         s.phoneName = model.phone?.displayName ?? "your phone"
         s.online = model.online
         s.discreet = discreet
@@ -695,7 +697,9 @@ struct DeviceLiveChatView: View {
 
     private var state: ConversationState {
         var s = ConversationState()
-        s.agentName = model.agentName
+        s.agentName = AgentBackendKind.resolved(model.backendKind, hasBroPairToken: BroAgent.hasPairToken()) == .bro
+            ? "Bro"
+            : model.agentName
         s.phoneName = model.phone?.displayName ?? "Violet"
         s.online = model.online
         s.discreet = discreet
