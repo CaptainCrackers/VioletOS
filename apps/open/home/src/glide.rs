@@ -187,6 +187,48 @@ pub fn cut(stage: &mut Stage, from: &Canvas, r: Rect) -> Canvas {
     c
 }
 
+/// Non-tile chrome above the tile grid that lies inside `area`: the always-visible search field,
+/// official update card, personal "From your Mac" offer card, and active build card.
+fn top_chrome_rects(home: &Home, s: &State, area: Rect) -> [Option<Rect>; 4] {
+    if home.searching {
+        return [None, None, None, None];
+    }
+    let field = if crate::bento::bar_always() {
+        let r = crate::bento::field()
+            .union(crate::bento::mic())
+            .offset(0, -violet::faceplate::px(home.scroll))
+            .intersect(area);
+        (!r.is_empty()).then_some(r)
+    } else {
+        None
+    };
+    let update = s
+        .update
+        .is_some()
+        .then(|| home.update_rect().map(|r| r.intersect(area)).filter(|r| !r.is_empty()))
+        .flatten();
+    let mac_offer = s
+        .mac_offer
+        .is_some()
+        .then(|| home.mac_offer_rect().map(|r| r.intersect(area)).filter(|r| !r.is_empty()))
+        .flatten();
+    let build = s
+        .build
+        .is_some()
+        .then(|| home.build_rect().map(|r| r.intersect(area)).filter(|r| !r.is_empty()))
+        .flatten();
+    [field, update, mac_offer, build]
+}
+
+fn paint_base(base: &mut Canvas, home: &Home, s: &State, fonts: &violet::Fonts, area: Rect, ground: u32, chrome: [Option<Rect>; 4]) {
+    base.set_clip(area);
+    base.fill(area, ground);
+    for r in chrome.into_iter().flatten() {
+        home.draw(base, fonts, s, r);
+    }
+    base.reset_clip();
+}
+
 impl Glide {
     /// The tiles have just taken their new places (`home.cells`); `from` is where each stood
     /// on the glass a moment ago. `still`: edit mode's still picture of that moment, if there
@@ -239,20 +281,15 @@ impl Glide {
                 sized.push(n);
             }
         }
-        // the ground the tiles move over, and the field when it is always there
+        // the ground the tiles move over, plus the always-visible field and any top banner cards
         let (w, h) = (violet::W, violet::H);
         let base = stage.base.get_or_insert_with(|| Canvas::new(w, h));
         let ground = violet::faceplate::g().chassis;
-        let field = crate::bento::field().union(crate::bento::mic()).offset(0, -violet::faceplate::px(home.scroll)).intersect(area);
-        let plain = !(crate::bento::bar_always() && !home.searching && !field.is_empty());
+        let chrome = top_chrome_rects(home, s, area);
+        let plain = chrome.iter().all(Option::is_none);
         // (the ground alone, as it was laid for the last glide: as it stands)
         if !(plain && stage.plain == Some((area, ground))) {
-            base.set_clip(area);
-            base.fill(area, ground);
-            if !plain {
-                home.draw(base, fonts, s, field);
-            }
-            base.reset_clip();
+            paint_base(base, home, s, fonts, area, ground, chrome);
             stage.plain = plain.then_some((area, ground));
         }
         // (the still picture's canvas is drawn into from here on: it is not allocated anew; one
@@ -325,17 +362,14 @@ impl Glide {
                 self.sprites.insert(app.name.clone(), c);
             }
         }
-        if crate::bento::bar_always() && !home.searching {
-            stage.plain = None;
+        let chrome = top_chrome_rects(home, s, area);
+        let plain = chrome.iter().all(Option::is_none);
+        if !plain || stage.plain.is_none() {
+            let ground = violet::faceplate::g().chassis;
             if let Some(base) = stage.base.as_mut() {
-                base.set_clip(area);
-                base.fill(area, violet::faceplate::g().chassis);
-                let field = crate::bento::field().union(crate::bento::mic()).offset(0, -violet::faceplate::px(home.scroll)).intersect(area);
-                if !field.is_empty() {
-                    home.draw(base, fonts, s, field);
-                }
-                base.reset_clip();
+                paint_base(base, home, s, fonts, area, ground, chrome);
             }
+            stage.plain = plain.then_some((area, ground));
         }
     }
 
@@ -767,5 +801,165 @@ mod tests {
         let still = g.frame(&mut out, &mut stage, &home, &s, area, &[], 0.0, Instant::now() + std::time::Duration::from_secs(2)).expect("over");
         let (cx, cy) = ((to.x0 + to.x1) / 2, ((to.y0 + to.y1) / 2).min(area.y1 - 1));
         assert_ne!(still.canvas.get(cx, cy), violet::faceplate::g().chassis, "the tile is in the still picture");
+    }
+
+    /// Regression test: deleting an app in edit mode while a "From your Mac" install card sits at
+    /// the top of Home must never erase the top card during the closing glide or in the still
+    /// picture handed back at the end of the glide.
+    #[test]
+    fn top_install_card_survives_app_delete_glide_and_still() {
+        struct BannerReset;
+        impl Drop for BannerReset {
+            fn drop(&mut self) {
+                let _ = crate::update_card::show(None);
+                let _ = crate::mac_offer::show(None);
+                let _ = crate::build::show(None);
+            }
+        }
+        let _reset = BannerReset;
+        let _look = violet::faceplate::look::hold_worn();
+        violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[]));
+
+        let mut s = crate::pull::tests::state();
+        s.apps = crate::carrysim::apps();
+        s.mac_offer = crate::mac_offer::Offer::parse_setting("app|ready|0|Pomodoro");
+        let _ = crate::mac_offer::show(s.mac_offer.as_ref());
+
+        let mut home = Home::new();
+        home.layout = Default::default();
+        home.editing = true;
+        home.arrange(&s.apps);
+        let fonts = violet::Fonts::faceplate();
+        let area = Rect::new(0, violet::faceplate::px(crate::bento::FIELD_Y), violet::W as i32, violet::H as i32);
+
+        let card_rect = home.mac_offer_rect().expect("mac_offer card rect").intersect(area);
+        assert!(!card_rect.is_empty());
+
+        // Initial edit-mode still picture (before app delete)
+        let mut stage = Stage::default();
+        let mut initial = stage.screen();
+        home.still = true;
+        home.draw(&mut initial, &fonts, &s, area);
+        home.still = false;
+        let still = Still { canvas: initial, rects: home.rects(&s.apps) };
+
+        // Delete the first non-protected app and start the closing glide, just like main.rs.
+        let from = home.rects(&s.apps);
+        let removed_idx = s.apps.iter().position(|a| !crate::edit::protected(&a.name)).expect("removable app");
+        let removed_id = s.apps[removed_idx].name.clone();
+        home.layout.take_off(&removed_id);
+        s.apps.remove(removed_idx);
+        home.arrange(&s.apps);
+
+        // Reference pixels of the top install card on Home after the delete.
+        let mut reference = Canvas::new(violet::W, violet::H);
+        home.still = true;
+        home.draw(&mut reference, &fonts, &s, area);
+        home.still = false;
+        let ground = violet::faceplate::g().chassis;
+        let mut non_ground = 0usize;
+        for y in card_rect.y0..card_rect.y1 {
+            for x in card_rect.x0..card_rect.x1 {
+                if reference.get(x, y) != ground {
+                    non_ground += 1;
+                }
+            }
+        }
+        assert!(non_ground > 500, "reference install card must be visibly rendered ({non_ground} non-ground px)");
+
+        let t0 = Instant::now();
+        let mut g = Glide::start(&home, &s, &fonts, &mut stage, area, from, None, Some(still), None, t0);
+        let phases = home.phases_of(&s.apps);
+        let mut out = Canvas::new(violet::W, violet::H);
+
+        let assert_card_intact = |canvas: &Canvas, label: &str| {
+            for y in card_rect.y0..card_rect.y1 {
+                for x in card_rect.x0..card_rect.x1 {
+                    assert_eq!(
+                        canvas.get(x, y),
+                        reference.get(x, y),
+                        "top install card pixel ({x}, {y}) disappeared during {label}"
+                    );
+                }
+            }
+        };
+
+        // Check mid-glide frames: the install card must stay painted on every single frame.
+        for ms in [30u64, 120, 260] {
+            let done = g.frame(&mut out, &mut stage, &home, &s, area, &phases, ms as f64, t0 + std::time::Duration::from_millis(ms));
+            assert!(done.is_none(), "glide should still be running at {ms}ms");
+            assert_card_intact(&out, &format!("mid-glide {ms}ms"));
+        }
+
+        // Check final frame and the Still handed back for the rest of edit mode / leave_edit.
+        let post_still = g
+            .frame(&mut out, &mut stage, &home, &s, area, &phases, 2000.0, t0 + std::time::Duration::from_secs(2))
+            .expect("glide finishes");
+        assert_card_intact(&out, "final glide frame");
+        assert_card_intact(&post_still.canvas, "post-glide still picture");
+    }
+
+    /// Regression test: official update and active build top banners also survive edit-mode glides
+    /// and scroll shifts during a glide without flickering out.
+    #[test]
+    fn top_update_and_build_cards_survive_glide_and_shift() {
+        struct BannerReset;
+        impl Drop for BannerReset {
+            fn drop(&mut self) {
+                let _ = crate::update_card::show(None);
+                let _ = crate::mac_offer::show(None);
+                let _ = crate::build::show(None);
+            }
+        }
+        let _reset = BannerReset;
+        let _look = violet::faceplate::look::hold_worn();
+        violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[]));
+
+        let mut s = crate::pull::tests::state();
+        s.apps = crate::carrysim::apps();
+        s.update = Some(crate::update_card::Banner::Available(17));
+        let _ = crate::update_card::show(s.update.as_ref());
+        s.mac_offer = crate::mac_offer::Offer::parse_setting("app|ready|0|Timer");
+        let _ = crate::mac_offer::show(s.mac_offer.as_ref());
+
+        let mut home = Home::new();
+        home.layout = Default::default();
+        home.editing = true;
+        home.arrange(&s.apps);
+        let fonts = violet::Fonts::faceplate();
+        let area = Rect::new(0, violet::faceplate::px(crate::bento::FIELD_Y), violet::W as i32, violet::H as i32);
+
+        let mut stage = Stage::default();
+        let t0 = Instant::now();
+        let mut g = Glide::start(&home, &s, &fonts, &mut stage, area, home.rects(&s.apps), None, None, None, t0);
+
+        // Scroll slightly while gliding and verify both top cards shift cleanly in `base` and `out`.
+        let scroll_pt = 20.0f32;
+        let shift_px = violet::faceplate::px(scroll_pt);
+        home.scroll = scroll_pt;
+        g.shift(-shift_px, &home, &s, &fonts, &mut stage, area, t0 + std::time::Duration::from_millis(40));
+
+        let mut reference = Canvas::new(violet::W, violet::H);
+        home.still = true;
+        home.draw(&mut reference, &fonts, &s, area);
+        home.still = false;
+
+        let mut out = Canvas::new(violet::W, violet::H);
+        let phases = home.phases_of(&s.apps);
+        let post_still = g
+            .frame(&mut out, &mut stage, &home, &s, area, &phases, 2000.0, t0 + std::time::Duration::from_secs(2))
+            .expect("glide finishes");
+
+        for (label, rect) in [
+            ("update_card", home.update_rect().expect("update_rect").intersect(area)),
+            ("mac_offer", home.mac_offer_rect().expect("mac_offer_rect").intersect(area)),
+        ] {
+            assert!(!rect.is_empty());
+            for y in rect.y0..rect.y1 {
+                for x in rect.x0..rect.x1 {
+                    assert_eq!(post_still.canvas.get(x, y), reference.get(x, y), "{label} pixel ({x}, {y}) mismatch after glide+shift");
+                }
+            }
+        }
     }
 }
