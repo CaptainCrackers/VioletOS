@@ -91,6 +91,7 @@ pub mod waitset;
 pub mod vma;
 pub mod signal;
 pub mod entropy;
+pub mod resume;
 /// App memory is the process manager's (component 27, system/procmgr):
 /// memory.rs asks it, under the names procmgr.rs gave the same calls.
 #[path = "memory.rs"]
@@ -364,6 +365,8 @@ pub struct Runtime {
     /// The apps frozen when the waits were last looked at (a change looks at all of them).
     frozen_seen: u32,
     usb_serial: u32,
+    #[cfg(all(qemu_board, target_arch = "aarch64"))]
+    resume_gen: u32,
     /// Audio is installed, so its PCM ring is mapped at 0x09100000.
     pub audio: bool,
     /// The Camera service's page and frames are mapped.
@@ -648,6 +651,8 @@ impl Runtime {
             meter: meter::Meter { current: meter::OTHER, ..Default::default() },
             waits: waitset::WaitSet::default(),
             frozen_seen: 0,
+            #[cfg(all(qemu_board, target_arch = "aarch64"))]
+            resume_gen: 0,
             audio: false,
             camera: false,
             fp: false,
@@ -2258,7 +2263,44 @@ impl Runtime {
     #[cfg(not(any(moto_board, fogona_board, all(qemu_board, target_arch = "aarch64"))))]
     fn usb_installs(&mut self) {}
 
+    /// Poll the QEMU AArch64 shared-RAM `RSM1` resume control block (`0x0950_0F00`,
+    /// PA `0x4910_0F00`). Strictly gated to `qemu_board + aarch64` so Fogona's
+    /// overlapping socket page is never touched. Fast-path cost when unchanged
+    /// is a single volatile `u32` load.
+    #[cfg(all(qemu_board, target_arch = "aarch64"))]
+    pub fn poll_resume_info(&mut self) {
+        let base = resume::RSM1_VA as *const u32;
+        let magic = unsafe { base.read_volatile() };
+        if magic != resume::RSM1_MAGIC {
+            return;
+        }
+        let gen = unsafe { base.add(1).read_volatile() };
+        if gen == 0 || gen == self.resume_gen {
+            return;
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+        let mut raw = [0u8; resume::RSM1_SIZE];
+        let src = resume::RSM1_VA as *const u8;
+        for (i, b) in raw.iter_mut().enumerate() {
+            *b = unsafe { src.add(i).read_volatile() };
+        }
+        if let Some(payload) = resume::parse_block(&raw, self.resume_gen) {
+            self.entropy.reseed(&payload.entropy);
+            timesync::set_wall_ns(sys::now_ns(), payload.wall_unix_ns);
+            self.publish_clock();
+            self.resume_gen = payload.generation;
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+            unsafe {
+                ((resume::RSM1_VA + resume::RSM1_ACK_OFFSET) as *mut u32)
+                    .write_volatile(payload.generation);
+            }
+        }
+    }
+    #[cfg(not(all(qemu_board, target_arch = "aarch64")))]
+    pub fn poll_resume_info(&mut self) {}
+
     fn poll_runtime(&mut self) {
+        self.poll_resume_info();
         let w = sys::now_ns();
         // Do not synchronously ping FILES on every 4/8/16 ms touch poll when
         // write-back is idle; run when work is active or periodically (250 ms)

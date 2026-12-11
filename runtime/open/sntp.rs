@@ -221,6 +221,14 @@ impl Wall {
     pub fn now_ns(&self, mono_ns: u64) -> u64 {
         self.base_ns.saturating_add(mono_ns)
     }
+    /// Unconditionally set CLOCK_REALTIME from a trusted host clock (e.g. QEMU
+    /// `RSM1` resume block) without perturbing CLOCK_MONOTONIC.
+    pub fn set_wall_ns(&mut self, mono_ns: u64, wall_unix_ns: u64) {
+        self.held = None;
+        self.base_ns = wall_unix_ns.saturating_sub(mono_ns);
+        self.synced = true;
+        self.synced_at_ns = mono_ns;
+    }
     pub fn apply(&mut self, base_ns: u64, mono_ns: u64) -> Applied {
         if self.synced && base_ns.abs_diff(self.base_ns) > SUSPICIOUS_NS {
             let confirmed = self.held.is_some_and(|h| h.abs_diff(base_ns) <= AGREE_NS);

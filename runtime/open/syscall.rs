@@ -208,6 +208,9 @@ impl Runtime {
         saved[8] = mrs[MR_FAULT_IP].wrapping_add(4);
         let number = mrs[7];
         self.meter.current = number;
+        // Apply any pending VM snapshot resume entropy + wall clock before any
+        // syscall (getrandom, clock_gettime, /dev/urandom) executes.
+        self.poll_resume_info();
         // When calls arrive is a little unpredictable: it goes into the random generator.
         self.entropy.stir(sys::counter() as u32);
         // An app the lifecycle froze: a thread that called before it was
@@ -1182,6 +1185,7 @@ impl Runtime {
                 if !self.apps[i].as_ref().unwrap().space.writable(v[0], len as usize) {
                     return Done(EFAULT);
                 }
+                self.poll_resume_info();
                 let mut chunk = [0u8; 256];
                 let mut done = 0;
                 while done < len {

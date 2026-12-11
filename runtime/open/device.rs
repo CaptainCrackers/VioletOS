@@ -3100,6 +3100,7 @@ impl Runtime {
             Kind::Null | Kind::Log => Vec::new(),
             Kind::Random => {
                 // The same generator as getrandom (entropy.rs); at most 64 KiB a read.
+                self.poll_resume_info();
                 let mut v = alloc::vec![0u8; (len as usize).min(65536)];
                 if !self.entropy.fill(&mut v) {
                     return EIO;

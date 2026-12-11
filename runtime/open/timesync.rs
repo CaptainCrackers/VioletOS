@@ -42,6 +42,11 @@ pub fn base_ns() -> u64 {
     wall_ns(0)
 }
 
+/// Set CLOCK_REALTIME from a trusted host clock (e.g. QEMU `RSM1` resume block).
+pub fn set_wall_ns(mono_ns: u64, wall_unix_ns: u64) {
+    state().client.wall.set_wall_ns(mono_ns, wall_unix_ns);
+}
+
 /// A round's socket and the random generator, as sntp.rs asks for them.
 struct Link<'a> {
     net: &'a mut Net,

@@ -1479,6 +1479,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
         ("motion_draw", "runtime/open/motion_draw.rs", "build/tests/motion_draw", [], [], None, 15),
         ("intf_beam", "targets/moto-g-play-2024/test_intf_beam.rs", "build/tests/intf_beam", [], [], None, 15),
         ("powerctl_host", "runtime/open/tests/powerctl_host.rs", "build/tests/powerctl_host", ["-A", "dead_code"], [], None, 15),
+        ("resume_host", "runtime/open/tests/resume_host.rs", "build/tests/resume_host", ["-A", "dead_code"], [], None, 15),
         ("power_tables", "targets/moto-g-pure/test_power_tables.rs", "build/tests/power2/power_tables_test", [], [], None, 15),
         ("cpufreq", "targets/moto-g-pure/test_cpufreq.rs", "build/tests/power2/cpufreq_test", [], [], None, 15),
         ("charger", "targets/moto-g-pure/test_charger.rs", "build/tests/power2/charger_test", [], [], None, 15),
