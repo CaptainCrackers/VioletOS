@@ -58,6 +58,7 @@ pub enum Action {
     City(usize),
     /// Delete these applications (by name): the dialog has been answered.
     Uninstall(Vec<String>),
+    RestoreHome(String),
     /// "passcode set" or "passcode off": the system's own keypad takes the screen.
     Passcode(&'static str),
     PowerOff,
@@ -169,6 +170,7 @@ enum Act {
     Passcode(&'static str),
     /// Ask first (a dialog): delete one application, all of them, power off.
     AskDelete(usize),
+    RestoreHome(usize),
     AskDeleteAll,
     AskPowerOff,
     /// "Build one": the agent is asked for an application.
@@ -673,10 +675,13 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
             Part::Empty("No applications yet"),
             Part::Key { word: "Build one", glyph: "plus", tone: Tone::Accent, act: Act::Build },
         ],
-        Page::Apps => vec![
-            rows(Some("On this phone"), st.installed.iter().enumerate().map(|(i, a)| (Row::new(a.title.clone()).value(kb(a.bytes)).trail(Trail::Chevron), Act::OpenApp(i))).collect()),
-            rows(None, vec![(Row::new(format!("Delete all {}", st.installed.len())).icon("trash"), Act::AskDeleteAll)]),
-        ],
+        Page::Apps => {
+            let mut parts = vec![rows(Some("On this phone"), st.installed.iter().enumerate().map(|(i, a)| (Row::new(a.title.clone()).value(kb(a.bytes)).trail(Trail::Chevron), Act::OpenApp(i))).collect())];
+            if !studio::on() {
+                parts.push(rows(None, vec![(Row::new(format!("Delete all {}", st.installed.len())).icon("trash"), Act::AskDeleteAll)]));
+            }
+            parts
+        },
         Page::App => app_page(st),
         // (round 40, settings.js `studioType`) the faces of the design system: the phone carries
         // one, Inter, and its big figures are thin and round
@@ -738,12 +743,11 @@ fn root_rest(st: &Status) -> Vec<Part> {
         Part::Rows {
             lamps: Vec::new(),
             label: None,
-            // (9 Dec, faceplate 8332971, the owner: "remove the Look setting and the Colour setting
-            // for now, because they're not working yet; and Applications too") not in Studio
+            // Applications includes hidden apps so removal and restoration stay reachable.
             rows: [
                 // (settings.js: the agent On or Off; on the phone it always answers the power key)
                 Some(nav("Agent", "mic", "On".into(), Act::Open(Page::Agent))),
-                (!studio::on()).then(|| nav("Applications", "grid", st.installed.len().to_string(), Act::Open(Page::Apps))),
+                Some(nav("Applications", "grid", st.installed.len().to_string(), Act::Open(Page::Apps))),
             ]
             .into_iter()
             .flatten()
@@ -817,7 +821,7 @@ fn app_page(st: &Status) -> Vec<Part> {
         })
         .collect();
     vec![
-        rows(None, vec![info_row("Size", &kb(a.bytes))]),
+        rows(None, vec![info_row("Size", &kb(a.bytes)), (Row::new("Show on Home").icon("home"), Act::RestoreHome(i))]),
         rows(Some("It may use"), uses),
         Part::Note("An application asks the first time it needs one of these. What you allow stands here until you take it back."),
         rows(None, vec![(Row::new(format!("Delete {}", a.title)).icon("trash"), Act::AskDelete(i))]),
@@ -3029,9 +3033,10 @@ impl Menu {
             Act::NewCode => Some(Action::NewCode),
             Act::City(i) => Some(Action::City(i)),
             Act::Passcode(kind) => Some(Action::Passcode(kind)),
+            Act::RestoreHome(i) => st.installed.get(i).map(|a| Action::RestoreHome(a.name.clone())),
             Act::AskDelete(i) => {
                 let a = st.installed.get(i)?;
-                let ask = Dialog::new(format!("Delete {}?", a.title), format!("{}. It cannot be brought back; the agent can build it again.", kb(a.bytes)), "Delete", Tone::Fault);
+                let ask = Dialog::new(format!("Delete {}?", a.title), format!("This deletes the app and its saved data from this phone. {} will be freed.", kb(a.bytes)), "Delete", Tone::Fault);
                 self.dialog = Some((ask, Action::Uninstall(vec![a.name.clone()])));
                 None
             }
@@ -3812,6 +3817,24 @@ mod tests {
         assert!(shown > 0.45, "{shown}");
     }
 
+    #[test]
+    fn studio_applications_allow_individual_management_without_bulk_delete() {
+        let _held = look::hold_worn();
+        look::wear(look::settings_from(&[("form", "studio"), ("look", "Studio"), ("theme", "studio")]));
+        let mut st = Status { installed: super::pages::parse_installed("tide\t421888\tTide table\n"), ..Status::default() };
+        let acts = |parts: Vec<Part>| -> Vec<Act> {
+            parts.into_iter().flat_map(|part| match part { Part::Rows { rows, .. } => rows.into_iter().map(|(_, act)| act).collect(), _ => Vec::new() }).collect()
+        };
+        assert!(acts(page(Page::Root, &st)).contains(&Act::Open(Page::Apps)));
+        let app_list = acts(page(Page::Apps, &st));
+        assert!(app_list.contains(&Act::OpenApp(0)));
+        assert!(!app_list.contains(&Act::AskDeleteAll));
+        st.uses = Some(super::pages::Uses { name: "tide".into(), may: None });
+        let management = acts(app_page(&st));
+        assert!(management.contains(&Act::RestoreHome(0)), "hidden apps can be restored");
+        assert!(management.contains(&Act::AskDelete(0)), "deletion requires confirmation");
+    }
+
     /// The row of the application's own page that deletes asks first, in a dialog, and nothing
     /// is deleted until its answer (handset.js `confirm`, `appdel`); Cancel deletes nothing.
     #[test]
@@ -3841,7 +3864,7 @@ mod tests {
         assert_eq!(touch_at(&mut menu, &st, TOUCH_UP, 100.0, row), None, "nothing is deleted yet");
         let (dialog, then) = menu.dialog.as_ref().expect("a dialog");
         assert_eq!((dialog.heading.as_str(), dialog.yes, then), ("Delete Tide table?", "Delete", &Action::Uninstall(vec!["tide".into()])));
-        assert_eq!(dialog.message, "412 KB. It cannot be brought back; the agent can build it again.");
+        assert_eq!(dialog.message, "This deletes the app and its saved data from this phone. 412 KB will be freed.");
         let (_, keys) = dialog.frames(&menu.fonts);
         // Cancel: it falls away, nothing done
         assert_eq!(touch_at(&mut menu, &st, TOUCH_DOWN, 100.0, keys[1] + 10.0), None);
@@ -4673,8 +4696,8 @@ mod tests {
         assert_eq!(dev, "Violet phone");
     }
 
-    /// (9 Dec, faceplate 8332971, the owner's item 50) In Studio the first page has no Look,
-    /// Colours or Applications; Bluetooth and Hotspot open the page of what is not built yet, whose
+    /// Studio keeps Applications available. Look and Colours stay hidden.
+    /// Bluetooth and Hotspot open the page of what is not built yet, whose
     /// name says so and whose one key hands it to the agent.
     #[test]
     fn studio_leaves_out_what_does_not_work_yet() {
@@ -4682,9 +4705,10 @@ mod tests {
         look::wear(look::settings_from(&[("form", "studio"), ("look", "Studio"), ("theme", "studio")]));
         let st = Status::default();
         let acts: Vec<Act> = page(Page::Root, &st).into_iter().flat_map(|p| match p { Part::Rows { rows, .. } => rows.into_iter().map(|(_, a)| a).collect(), _ => Vec::new() }).collect();
-        for gone in [Page::Look, Page::Colours, Page::Apps] {
+        for gone in [Page::Look, Page::Colours] {
             assert!(!acts.contains(&Act::Open(gone)), "{gone:?} is not on Studio's first page");
         }
+        assert!(acts.contains(&Act::Open(Page::Apps)), "Applications remains reachable in Studio");
         assert!(acts.contains(&Act::Open(Page::Bluetooth)) && acts.contains(&Act::Open(Page::Hotspot)));
         for (at, name) in [(Page::Bluetooth, "Bluetooth"), (Page::Hotspot, "Hotspot")] {
             assert_eq!(heading(at, &st), format!("{name} is not built yet."));

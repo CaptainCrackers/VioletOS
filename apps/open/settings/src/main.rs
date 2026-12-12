@@ -274,13 +274,24 @@ impl App {
                     println!("settings: time city {}", CITIES[i]);
                 }
             }
+            Action::RestoreHome(name) => {
+                let answer = violet::sys(&format!("set home.restore {name}"));
+                if answer == "ok" {
+                    let opened = violet::sys("home");
+                    if opened != "ok" {
+                        self.menu.tell("Could not open Home", opened.trim());
+                    }
+                } else {
+                    self.menu.tell("Could not show the app on Home", answer.trim());
+                }
+            }
             Action::Uninstall(names) => {
                 for name in &names {
                     let answer = violet::sys(&format!("uninstall {name}"));
                     println!("settings: uninstall {name} -> {answer}");
                     if answer != "ok" {
                         let title = self.status.installed.iter().find(|a| &a.name == name).map_or(name.clone(), |a| a.title.clone());
-                        self.menu.tell(format!("Could not delete {title}"), "");
+                        self.menu.tell(format!("Could not delete {title}"), answer.trim());
                     }
                 }
                 self.refresh();
