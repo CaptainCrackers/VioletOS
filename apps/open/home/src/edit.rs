@@ -364,9 +364,34 @@ impl Layout {
         self.publish_names();
     }
 
+    // An absent tile alone doesn't prove deletion. Check the complete store list
+    // before dropping a hidden app's preferences, including after a Settings uninstall.
+    fn forget_removed(&mut self, installed: &[App], sys: &mut impl FnMut(&str) -> String) {
+        if installed.is_empty() { return; }
+        let Some(known) = &self.known_installed else { return };
+        let missing: Vec<_> = known.iter()
+            .filter(|id| !installed.iter().any(|app| app.name == **id))
+            .cloned().collect();
+        if missing.is_empty() { return; }
+        let store = sys("installed");
+        if !store.lines().last().is_some_and(|row| row.starts_with(".free\t")) { return; }
+        for id in missing {
+            if store.lines().any(|row| row.split('\t').next() == Some(id.as_str())) { continue; }
+            self.hidden.remove(&id);
+            self.order.retain(|item| item != &id);
+            self.sizes.remove(&id);
+            self.recent.retain(|item| item != &id);
+            self.names.remove(&id);
+            if !id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c)) {
+                sys(&format!("set fp.names.{id} -"));
+            }
+        }
+    }
+
     /// Persist a catalog change and tell Home whether an app moved to the top.
     pub fn record_installations(&mut self, installed: &[App]) -> bool {
         let image = read_image_apps();
+        self.forget_removed(installed, &mut violet::sys);
         let (changed, added) = self.update_installations(installed, &image);
         if changed {
             if let Err(err) = self.save() {
@@ -702,6 +727,31 @@ mod tests {
         layout.games = crate::games::with(&layout.games, "chess", false);
         assert_eq!(names(&layout), ["music", "arcade", "meld", "settings"]);
         assert!(!layout.hidden.contains("chess"), "a game taken off Home is not hidden: it stays in the Arcade");
+    }
+
+    #[test]
+    fn reinstall_after_settings_deletion_does_not_inherit_hidden_tile() {
+        let image = image_apps("@settings\n");
+        let both = crate::ui::apps("settings\tSettings\nexample\tExample\n");
+        let remaining = crate::ui::apps("settings\tSettings\n");
+        let mut layout = Layout::default();
+        layout.update_installations(&both, &image);
+        layout.order = vec!["settings".into(), "example".into()];
+        layout.take_off("example");
+        for answer in ["error", "example\t60\tExample\n.free\t100\t\n"] {
+            layout.forget_removed(&remaining, &mut |_| answer.to_string());
+            assert!(layout.hidden.contains("example"));
+        }
+        layout.forget_removed(&remaining, &mut |cmd| match cmd {
+            "installed" => ".free\t160\t\n".into(),
+            "set fp.names.example -" => "ok".into(),
+            _ => panic!("unexpected command {cmd}"),
+        });
+        layout.update_installations(&remaining, &image);
+        assert_eq!(layout.order, ["settings"]);
+        assert_eq!(layout.update_installations(&both, &image), (true, true));
+        assert!(!layout.hidden.contains("example"));
+        assert!(layout.new_apps.contains("example"));
     }
 
     #[test]

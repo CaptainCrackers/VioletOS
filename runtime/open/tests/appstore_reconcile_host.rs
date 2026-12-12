@@ -264,6 +264,39 @@ fn ota_reconciles_superseded_bundle_without_mounting_or_pending_verification() {
 }
 
 #[test]
+fn deleting_a_bundle_from_full_store_frees_a_durable_slot() {
+    let image = leaked_cpio(&[("apps", &[], 0o040755), ("apps/.home", b"", 0o100644)]);
+    let mut medium = HostMedium::new(4096);
+    let mut fs = fs::Fs::new(image);
+    let mut store = appstore::Store::load(&mut fs, &mut medium);
+    let notes = bundle::encode("notes", "", &[("notes", 0o755, b"\x7fELF notes")]).unwrap();
+    let digest = sha256(&notes);
+    assert_eq!(store.push_bundle_chunk(&mut fs, &mut medium, "notes", "Notes", 0, &notes, 1), Ok(false));
+    assert_eq!(store.push_bundle_finish_verified(&mut fs, &mut medium, "notes", notes.len() as u32, digest, 1), Ok(()));
+    let program = b"\x7fELF game".to_vec();
+    let hash = hex_lower(&sha256(&program));
+    let staged = format!("/tmp/get-{hash}");
+    for n in 0..30 {
+        *fs.writable(&staged, true, true, 0).unwrap() = program.clone();
+        assert_eq!(store.add_app(&mut fs, &mut medium, &format!("game{n}"), "Game", &hash, 1), Ok(true));
+    }
+    assert_eq!(store.entries.len(), 31);
+    *fs.writable(&staged, true, true, 0).unwrap() = program.clone();
+    assert_eq!(store.add_app(&mut fs, &mut medium, "dots", "Dots", &hash, 1), Err("too many installed apps"));
+    assert_eq!(store.remove(&mut fs, &mut medium, "notes"), Ok(()));
+    assert_eq!(store.entries.len(), 30);
+    assert!(fs.stat("/apps/notes").is_none());
+    assert_eq!(store.add_app(&mut fs, &mut medium, "dots", "Dots", &hash, 2), Ok(true));
+
+    let mut rebooted_fs = fs::Fs::new(image);
+    let rebooted_store = appstore::Store::load(&mut rebooted_fs, &mut medium);
+    assert_eq!(rebooted_store.entries.len(), 31);
+    assert!(!rebooted_store.entries.iter().any(|e| e.name == "notes"));
+    assert!(rebooted_fs.stat("/apps/notes").is_none());
+    assert_eq!(rebooted_fs.contents("/apps/dots"), Some(program.as_slice()));
+}
+
+#[test]
 fn remove_unshadows_image_app_via_unshadow_and_never_hides_it() {
     let mut medium = HostMedium::new(2048);
     let builtin_compass = b"\x7fELF builtin-compass";

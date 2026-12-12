@@ -1496,6 +1496,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
         ("wifi_pmf", "targets/moto-g-pure/test_pmf.rs", "build/tests/wifi-pmf", [], [], None, 15),
         ("hci_host", "runtime/open/tests/hci_host.rs", "build/tests/bt-wifi/hci_host", [], [], None, 15),
         ("sae", "targets/moto-g-pure/test_sae.rs", "build/tests/bt-wifi/sae", [], [], None, 15),
+        ("appstore_reconcile", "runtime/open/tests/appstore_reconcile_host.rs", "build/tests/appstore_reconcile", [], [], None, 15),
         ("sysui_host", "runtime/open/tests/sysui_host.rs", "build/tests/trustedui/sysui_host", [], [], None, 15),
         ("display_host", "system/compositor/tests/host.rs", "build/tests/display/host", [], [], None, 10),
         ("display_band", "system/compositor/tests/host.rs", "build/tests/display/host-phone-band", ["--cfg", "band_over_app"], [], None, 10),

@@ -1,4 +1,5 @@
 //! Home: installed applications, search, and the voice agent on the Faceplate tile grid.
+mod app_remove;
 mod bento;
 mod build;
 mod carry;
@@ -1271,6 +1272,7 @@ fn main() {
     // (rename.rs); the menu's Edit Home: edit mode begins
     let mut hold: Option<hold::Menu> = None;
     let mut renaming: Option<rename::Rename> = None;
+    let mut removing: Option<app_remove::Remove> = None;
     let mut edit_now = false;
     // a touch on the keyboard of the Rename sheet, until it lifts
     let mut rename_keys = false;
@@ -1350,6 +1352,7 @@ fn main() {
         };
         let timeout = home.keyboard.next_tick().filter(|_| home.searching).map_or(timeout, |at| timeout.min(at.saturating_duration_since(Instant::now())));
         let timeout = renaming.as_ref().and_then(|r| r.keyboard.next_tick()).map_or(timeout, |at| timeout.min(at.saturating_duration_since(Instant::now())));
+        let timeout = if removing.is_some() { Duration::from_secs(1) } else { timeout };
         // Paint the latest finger position. Keep the release, next press or
         // lifecycle event in order, even when several moves arrive during a draw.
         let mut event = deferred_event.take().map_or_else(|| events.recv_timeout(timeout), Ok);
@@ -1361,6 +1364,58 @@ fn main() {
         // drawn whole again under the finger, and a key (the power key's sheet is laid over
         // Home as it stands; the side sensor under the thumb holding the phone) changes nothing
         // of it (each was Home drawn whole, 50 ms on the phone).
+        // A remove dialog owns the touch stream, so a confirmation cannot also hit a tile.
+        if removing.is_some() {
+            if matches!(&event, Ok(e) if e.kind == violet::device::LIFECYCLE || e.kind == KEY_POWER) {
+                removing = None;
+                owe_draw = true;
+            } else {
+                let choice = match &event {
+                    Ok(e) => removing.as_mut().and_then(|r| r.touch(e.kind,e.x,e.y)),
+                    _ => None,
+                };
+                if let Some(choice) = choice {
+                    let id = removing.as_ref().unwrap().id.clone();
+                    let result = match choice {
+                        app_remove::Choice::Delete => {
+                            let answer = violet::sys(&format!("uninstall {id}"));
+                            if answer.trim() == "ok" { Ok(()) } else { Err(answer) }
+                        }
+                        app_remove::Choice::Hide => {
+                            let previous = home.layout.clone();
+                            home.layout.take_off(&id);
+                            home.layout.save().map_err(|err| { home.layout=previous; err.to_string() })
+                        }
+                        app_remove::Choice::Cancel => Ok(()),
+                    };
+                    if let Err(error) = result {
+                        removing.as_mut().unwrap().failed(&error);
+                    } else {
+                        removing = None;
+                        if choice == app_remove::Choice::Delete {
+                            installed.retain(|a| a.name != id);
+                            s.apps.retain(|a| a.name != id);
+                            apps_epoch = apps_epoch.wrapping_add(1);
+                        }
+                        s.apps = home.layout.visible(&installed,visit);
+                        drop_still(&mut flat,&mut stage);
+                        drop_still(&mut was_flat,&mut stage);
+                        if let Some(g) = gliding.take() { let _=g.finish(&mut stage,&home,&s,Rect::new(0,violet::faceplate::px(bento::FIELD_Y),violet::W as i32,violet::H as i32)); }
+                        home.arrange_for(&s.apps,&s);
+                        let all=c.bounds();
+                        home.draw(&mut c,&fonts,&s,all);
+                        show(&mut c,&mut screen,all,&home,&s);
+                    }
+                }
+                if matches!(&event, Ok(e) if matches!(e.kind,TOUCH_DOWN|TOUCH_MOVE|TOUCH_UP)) {
+                    if let Some(r) = removing.as_ref() {
+                        r.draw(&mut c,&home.fonts);
+                        screen.show(&c,c.bounds());
+                    }
+                }
+                continue;
+            }
+        }
         let lifecycle = matches!(&event, Ok(e) if e.kind == violet::device::LIFECYCLE);
         if event.is_ok() && (!home.editing || lifecycle) {
             if let Some(f) = flat.take() {
@@ -1464,8 +1519,17 @@ fn main() {
                 }
                 let restore=violet::sys("get home.restore");
                 let restore_id=restore.trim();
-                if !restore_id.is_empty() && home.layout.hidden.remove(restore_id){if let Err(err)=home.layout.save(){println!("home: layout save: {err}")}}
-                if !matches!(restore_id,""|"empty"|"-") && !restore_id.starts_with("error"){let _=violet::sys("set home.restore -");}
+                if !matches!(restore_id,""|"empty"|"-") && !restore_id.starts_with("error") {
+                    let previous=home.layout.clone();
+                    home.layout.hidden.remove(restore_id);
+                    if games::is_game(restore_id) {
+                        home.layout.games=games::with(&home.layout.games,restore_id,true);
+                    }
+                    match home.layout.save() {
+                        Ok(()) => { if !games::is_game(restore_id) || games::write(&home.layout.games) { let _=violet::sys("set home.restore -"); } }
+                        Err(err) => { home.layout=previous;println!("home: restore save: {err}"); }
+                    }
+                }
                 s.apps=home.layout.visible(&installed,visit);
                 // (the names given in the hold menu's Rename or in My Violet)
                 home.layout.read_names(s.apps.iter().map(|a| a.name.as_str()));
@@ -2515,26 +2579,18 @@ fn main() {
                         })
                         .flatten();
                     if let Some(i) = rm {
-                        let now = Instant::now();
                         let id = s.apps[i].name.clone();
-                        // (one still shrinking is taken off now, and the others begin to close up)
+                        let title = edit::renamed(&s.apps[i].name).unwrap_or_else(|| ui::display_label(&s.apps[i]).to_string());
                         if swallow.is_some() {
-                            bin_before_pick(&mut home, &mut s, &installed, visit, &mut swallow, &mut gliding, &mut flat, &mut was_flat, &mut stage, &fonts, tiles, None, now);
+                            bin_before_pick(&mut home,&mut s,&installed,visit,&mut swallow,&mut gliding,&mut flat,&mut was_flat,&mut stage,&fonts,tiles,None,Instant::now());
                         }
-                        let Some(i) = s.apps.iter().position(|a| a.name == id) else { continue };
-                        let Some(r) = home.tile_rect(i) else { continue };
-                        violet::haptic("commit");
-                        // it shrinks away where it stands, its key with it; then the others close
-                        // up (edit mode's frames: the gap closes `seconds` after the press)
-                        if let Some(sprite) = glide::draw_alone_in(&home, &s, i, stage.canvas(r.width().max(1) as usize, r.height().max(1) as usize)) {
-                            if let Some(st) = flat.as_mut() {
-                                st.canvas.reset_clip();
-                                st.canvas.fill(r.intersect(tiles), violet::faceplate::g().chassis);
-                            }
-                            swallow = Some(glide::Swallow { id: id.clone(), sprite, from: ((r.x0 + r.x1) as f32 / 2.0, (r.y0 + r.y1) as f32 / 2.0), closed: false });
-                            home.gone = Some(id);
-                            home.foot.drop(now);
-                        }
+                        let deletable = app_remove::can_delete(&id,&violet::sys("installed"),&std::fs::read_to_string("/apps/.manifests").unwrap_or_default());
+                        let mut under = stage.screen();
+                        under.copy_rows(&c,0,c.h as i32);
+                        let dialog = app_remove::Remove::open(id,title,deletable,under);
+                        dialog.draw(&mut c,&home.fonts);
+                        screen.show(&c,c.bounds());
+                        removing = Some(dialog);
                         s.pressed = None;
                         continue;
                     }

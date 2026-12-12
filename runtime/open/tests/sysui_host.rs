@@ -724,3 +724,18 @@ fn agent_unpair_requires_unlocked_foreground_settings() {
     assert!(sysui::agent_command_setting_allowed("home:talk"));
     assert!(sysui::agent_command_setting_allowed("settings:mute"));
 }
+
+#[test]
+fn home_delete_requires_unlocked_foreground_home() {
+    let home = Caller { home: true, system: true, front: true, ..Default::default() };
+    assert!(may("uninstall", Some("notes"), &home).is_ok());
+    for caller in [
+        Caller { front: false, ..home },
+        Caller { locked: true, ..home },
+        Caller { covered: true, ..home },
+    ] {
+        assert!(may("uninstall", Some("notes"), &caller).is_err());
+    }
+    // The independent capability check still authorizes existing installers.
+    assert!(may("uninstall", Some("notes"), &Caller { system: true, ..Default::default() }).is_ok());
+}

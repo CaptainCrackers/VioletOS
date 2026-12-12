@@ -282,6 +282,9 @@ pub fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str
         // Screen-share revocation is always allowed from the app in front or system/USB.
         ("screenshot", Some("display")) => SYSTEM,
         ("agent-unpair", _) => return if c.settings && c.front && !c.locked && !c.covered { Ok(()) } else { Err("error not allowed\n") },
+        // Home's delete confirmation is meaningful only while Home is visible.
+        // Agent and Settings keep their existing capability-checked install path.
+        ("uninstall", _) if c.home => return if c.front && !c.locked && !c.covered { Ok(()) } else { Err("error not allowed\n") },
         ("screen-access", Some("on" | "off")) => return if c.settings && c.front && !c.locked { Ok(()) } else { Err("error not allowed\n") },
         ("screen-share", Some("stop")) => FRONT | SYSTEM | USB,
         ("screen-share", _) => SYSTEM | USB,
