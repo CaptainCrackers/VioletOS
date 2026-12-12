@@ -109,7 +109,7 @@ struct AgentShell<PhonePage: View>: View {
     @ObservedObject private var host = AppDelegate.shared
 
     private var showBuyViolet: Bool {
-        showBuyVioletOverride ?? DeviceCoexistence.shouldShowBuyViolet(phones: host.saved.phones)
+        showBuyVioletOverride ?? (!host.requiresPhysicalPhoneSelection && DeviceCoexistence.shouldShowBuyViolet(phones: host.saved.phones))
     }
 
     @ObservedObject private var updater = AppUpdater.shared
@@ -474,7 +474,13 @@ struct AgentShell<PhonePage: View>: View {
     /// showing a pairing QR only when no physical Violet is saved.
     private var phoneTab: some View {
         ScrollView {
-            switch host.violetTabState {
+            if host.requiresPhysicalPhoneSelection {
+                PhysicalPhoneSelection(host: host, pair: pair)
+                    .padding(.top, 100)
+                    .padding(.horizontal, 40)
+                    .padding(.bottom, 40)
+            } else {
+                switch host.violetTabState {
             case .unpairedShowQR:
                 VStack(spacing: 22) {
                     PairingGuide(host: AppDelegate.shared, preview: PreviewScreen.requested != nil || onboarding.fixture.fresh)
@@ -486,6 +492,7 @@ struct AgentShell<PhonePage: View>: View {
                 .padding(.horizontal, 40)
             case .pairedPhysical(let physical, let online):
                 pairedPhysicalPhone(physical, online: online)
+                }
             }
         }
         .scrollIndicators(.never)
@@ -507,7 +514,7 @@ struct AgentShell<PhonePage: View>: View {
                             .accessibilityIdentifier("violet_tab.physical.status")
                     }
                     .padding(.top, 8)
-                    Text("Your physical Violet phone. Build and test in the emulator by default, then choose Send to Violet when you want an app on your phone.")
+                    Text("Your paired Violet. Preview on this Mac follows its Home screen.")
                         .font(Violet.text(14.5)).foregroundStyle(Violet.inkSoft).lineSpacing(3)
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.top, 14)
@@ -1086,7 +1093,7 @@ struct Shortcut: View {
 private struct PairedPhoneEmulatorScreen: View {
     @ObservedObject private var emulator = Emulator.shared
     var body: some View {
-        EmulatorScreen(emulator: emulator, still: !emulator.on)
+        EmulatorScreen(emulator: emulator, still: !emulator.on, accessibilityScope: "violet_tab.preview")
     }
 }
 

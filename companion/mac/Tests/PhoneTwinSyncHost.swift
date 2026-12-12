@@ -19,7 +19,9 @@ private func expect(_ cond: @autoclosure () -> Bool, _ msg: String, file: Static
 // MARK: - Simulated Phone (Contract #48)
 
 private final class SimulatedPhone: PhoneTwinTransport, @unchecked Sendable {
-    let phoneKey = "deadbeef01020304"
+    let phoneKey: String
+    init(key: String = "deadbeef01020304") { phoneKey = key }
+    var injectUnrelatedResponses = false
     weak var engine: PhoneTwinSyncEngine?
 
     private let lock = NSLock()
@@ -45,6 +47,10 @@ private final class SimulatedPhone: PhoneTwinTransport, @unchecked Sendable {
         switch t {
         case "twin_manifest":
             let resp = buildManifestJSON(reqID: reqID)
+            if injectUnrelatedResponses {
+                engine?.handleManifestResponse(phoneKey: "old", json: ["id": Int(reqID)])
+                engine?.handleManifestResponse(phoneKey: phoneKey, json: ["id": Int(reqID) + 77])
+            }
             let delayMs = lock.withLock { manifestDelayMs }
             if delayMs > 0 {
                 DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
@@ -60,6 +66,9 @@ private final class SimulatedPhone: PhoneTwinTransport, @unchecked Sendable {
             return true
 
         case "twin_fetch":
+            if injectUnrelatedResponses {
+                engine?.handleFetchEnd(phoneKey: "old", json: ["id": Int(reqID)])
+            }
             let path = payload["path"] as? String
             let kind = payload["kind"] as? String
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -197,8 +206,10 @@ private final class MockPreviewApplier: PhoneTwinPreviewApplier, @unchecked Send
     var applyCount = 0
     var diskState: TwinDiskState? = nil
 
+    var beforeDiskRead: (() -> Void)?
     func readPersistedTwinDiskState() async -> TwinDiskState? {
-        lock.withLock { diskState }
+        beforeDiskRead?()
+        return lock.withLock { diskState }
     }
 
     func writePersistedTwinDiskState(_ state: TwinDiskState?) async {
@@ -493,11 +504,55 @@ struct PhoneTwinSyncHost {
             try FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: tmpRoot) }
 
+            // Phones can have identical generation counters and OS versions.
+            // Only the selected key may supply a response or restore a cached Home.
+            do {
+                let old = SimulatedPhone(key: "old")
+                let next = SimulatedPhone(key: "new")
+                let mirror = PhoneTwinSyncEngine(supportDirectory: tmpRoot.appendingPathComponent("replacement"))
+                let guest = MockPreviewApplier()
+                mirror.applier = guest
+                mirror.requestTimeoutSeconds = 1
+                old.engine = mirror
+                next.engine = mirror
+                old.apps = ["/apps/old": Data("only A".utf8)]
+                old.prefs = Data("prefs A".utf8)
+                next.apps = ["/apps/new": Data("only B".utf8)]
+                next.injectUnrelatedResponses = true
+                mirror.transport = old
+                mirror.selectHandset(old.phoneKey)
+                try await mirror.syncNow(phoneKey: old.phoneKey)
+                let before = guest.applyCount
+                guest.diskState = nil
+                guest.beforeDiskRead = { mirror.selectHandset(next.phoneKey) }
+                await mirror.reapplyCachedMirrorIfNeeded()
+                guest.beforeDiskRead = nil
+                try expect(guest.applyCount == before && guest.diskState == nil, "stale cache replay canceled during disk read")
+                try expect(mirror.awaitingHandsetMirror, "old frame hidden until replacement is applied")
+                mirror.transport = next
+                try await mirror.syncNow(phoneKey: next.phoneKey)
+                try expect(!mirror.awaitingHandsetMirror && guest.prefsBlob == nil, "replacement clears prior preferences")
+                try expect(Set(guest.installedApps.keys) == ["new"], "replacement removes only prior mirror apps")
+                next.manifestDelayMs = 300
+                let pending = Task { try? await mirror.syncNow(phoneKey: next.phoneKey) }
+                try await expectEventually("manifest request in progress") { mirror.statusSnapshot().syncing }
+                mirror.selectHandset(nil)
+                _ = await pending.value
+                mirror.handlePhoneHello(phoneKey: old.phoneKey, baseCommit: old.baseCommit, stateGeneration: 2, twinSupported: true)
+                await mirror.reapplyCachedMirrorIfNeeded()
+                do {
+                    try await mirror.syncNow(phoneKey: next.phoneKey, force: true)
+                    throw TestFailure("unpaired handset sync succeeded")
+                } catch is CancellationError {}
+                try expect(mirror.statusSnapshot().phoneKey == nil && guest.applyCount == before + 1, "no replay after unpair")
+            }
+
             let supportDir = tmpRoot.appendingPathComponent("support", isDirectory: true)
             let phone = SimulatedPhone()
             let applier = MockPreviewApplier()
             let promotions = PromotionService(supportDirectory: supportDir)
             let engine = PhoneTwinSyncEngine(supportDirectory: supportDir)
+            engine.selectHandset(phone.phoneKey)
             engine.transport = phone
             engine.applier = applier
             engine.isPreviewDirty = { !promotions.activePromotions.isEmpty }
@@ -746,6 +801,7 @@ struct PhoneTwinSyncHost {
             let benchPhone = SimulatedPhone()
             let benchApplier = MockPreviewApplier()
             let benchEngine = PhoneTwinSyncEngine(supportDirectory: benchSupport)
+            benchEngine.selectHandset(benchPhone.phoneKey)
             benchEngine.transport = benchPhone
             benchEngine.applier = benchApplier
             benchPhone.engine = benchEngine
@@ -780,6 +836,7 @@ struct PhoneTwinSyncHost {
             let scopedApplier = MockPreviewApplier()
             let scopedPromos = PromotionService(supportDirectory: scopedSupport)
             let scopedEngine = PhoneTwinSyncEngine(supportDirectory: scopedSupport)
+            scopedEngine.selectHandset(scopedPhone.phoneKey)
             scopedEngine.transport = scopedPhone
             scopedEngine.applier = scopedApplier
             scopedPhone.engine = scopedEngine

@@ -22,6 +22,10 @@ struct PairedPhone: Codable, Equatable, Identifiable {
     var id: String { key }
     var displayName: String { label ?? Self.normalizedName(name) }
     var discreet: Bool { discreetOnMac ?? true }
+    /// The emulator identity is defined by its local relay, never its display name.
+    var isEmulator: Bool {
+        relay.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "http://agent-relay.violet"
+    }
 
     static let defaultHandsetName = "Violet phone"
 
@@ -54,6 +58,74 @@ struct Saved: Codable {
     var phonesWithFirstApp: Set<String>?
     var legacyWorkspaceOwner: String?
     var appModel: Bool?  // legacy setting migrated into the original phone profile
+    /// Preserved legacy identities, disconnected until the user explicitly keeps one.
+    var inactivePhysicalPhones: [PairedPhone]?
+
+    var physicalPhoneCandidates: [PairedPhone] {
+        phones.filter { !$0.isEmulator } + (inactivePhysicalPhones ?? [])
+    }
+
+    var requiresPhysicalPhoneSelection: Bool {
+        !phones.contains { !$0.isEmulator } && !(inactivePhysicalPhones ?? []).isEmpty
+    }
+
+    /// Older releases could connect several handsets. Do not guess which identity
+    /// owns this instance, even if a legacy record says it is primary.
+    @discardableResult
+    mutating func migratePhysicalPhoneBinding() -> Bool {
+        let physical = phones.filter { !$0.isEmulator }
+        guard physical.count > 1 else { return false }
+        var archived = inactivePhysicalPhones ?? []
+        for phone in physical where !archived.contains(where: { $0.key == phone.key }) {
+            archived.append(phone)
+        }
+        inactivePhysicalPhones = archived
+        phones.removeAll { !$0.isEmulator }
+        return true
+    }
+
+    @discardableResult
+    mutating func choosePhysicalPhone(_ key: String) -> PairedPhone? {
+        guard let selected = physicalPhoneCandidates.first(where: { $0.key == key }),
+              !selected.isEmulator else { return nil }
+        var archived = physicalPhoneCandidates.filter { $0.key != key }
+        // Selection retains every other profile for recovery without connecting it.
+        archived = archived.reduce(into: []) { result, p in
+            if !result.contains(where: { $0.key == p.key }) { result.append(p) }
+        }
+        inactivePhysicalPhones = archived.isEmpty ? nil : archived
+        phones.removeAll { !$0.isEmulator }
+        var phone = selected
+        phone.isPrimary = true
+        phone.discreetOnMac = false
+        phones.append(phone)
+        return phone
+    }
+
+    static let legacyReplacementAuthorization = "legacy-selection-approved"
+
+    func canAcceptPhysicalPairing(_ incoming: PairedPhone, replacing key: String?) -> Bool {
+        guard !incoming.isEmulator else { return true }
+        let physical = phones.filter { !$0.isEmulator }
+        guard !requiresPhysicalPhoneSelection || key == Self.legacyReplacementAuthorization else { return false }
+        return physical.isEmpty || (physical.count == 1 &&
+            (physical[0].key == incoming.key || physical[0].key == key))
+    }
+
+    /// Called only after the user approved replacement and the new handshake completed.
+    mutating func acceptPairing(_ incoming: PairedPhone, replacing key: String?) -> PairedPhone? {
+        guard canAcceptPhysicalPairing(incoming, replacing: key) else { return nil }
+        if !incoming.isEmulator {
+            var archived = inactivePhysicalPhones ?? []
+            for outgoing in phones where !outgoing.isEmulator && outgoing.key != incoming.key {
+                if !archived.contains(where: { $0.key == outgoing.key }) { archived.append(outgoing) }
+            }
+            archived.removeAll { $0.key == incoming.key }
+            inactivePhysicalPhones = archived.isEmpty ? nil : archived
+            phones.removeAll { !$0.isEmulator && $0.key != incoming.key }
+        }
+        return paired(incoming)
+    }
 
     mutating func migrateSinglePhone() {
         guard phones.count == 1, phones[0].isPrimary == nil, phones[0].addedAt == nil else { return }
@@ -118,7 +190,8 @@ struct Saved: Codable {
         if emulatorActive, let emu = phones.first(where: { $0.relay == emulatorRelay }) {
             return emu
         }
-        return phones.first { $0.isPrimary == true } ?? phones.first
+        let physical = phones.filter { !$0.isEmulator }
+        return physical.count == 1 ? physical[0] : nil
     }
 
     /// True when the local emulator entry is already registered with the exact expected metadata
@@ -187,7 +260,8 @@ enum Store {
     private static func loadFile() -> Saved? {
         guard let file else { return nil }
         if let data = try? Data(contentsOf: file), var saved = try? JSONDecoder().decode(Saved.self, from: data) {
-            if saved.migrateLegacyNames() { writeFile(saved) }
+            let renamed = saved.migrateLegacyNames()
+            if saved.migratePhysicalPhoneBinding() || renamed { writeFile(saved) }
             return saved
         }
         let fresh = Saved(seed: Curve25519.Signing.PrivateKey().rawRepresentation.hex, phones: [])
@@ -245,14 +319,17 @@ enum Store {
         let legacyProfile = saved.legacyWorkspaceOwner
         saved.migrateSinglePhone()
         let renamed = saved.migrateLegacyNames()
-        if !migrated.isEmpty || legacyProfile != saved.legacyWorkspaceOwner || renamed { update(saved) }
+        let bindingChanged = saved.migratePhysicalPhoneBinding()
+        if !migrated.isEmpty || legacyProfile != saved.legacyWorkspaceOwner || renamed || bindingChanged { update(saved) }
         return saved
     }
 
-    static func save(_ saved: Saved) {
-        guard initial != nil else { return }
-        if fromKeychain == nil { writeFile(saved); return }
-        if update(saved) == errSecItemNotFound { add(saved) }
+    @discardableResult
+    static func save(_ saved: Saved) -> Bool {
+        guard initial != nil else { return false }
+        if fromKeychain == nil { return writeFile(saved) }
+        let result = update(saved)
+        return result == errSecSuccess || (result == errSecItemNotFound && add(saved) == errSecSuccess)
     }
 
     @discardableResult

@@ -409,6 +409,63 @@ final class HostModel: ObservableObject {
         }
     }
 
+    private var physicalReplacementKey: String?
+    var physicalPhoneCandidates: [PairedPhone] { saved.physicalPhoneCandidates }
+    var requiresPhysicalPhoneSelection: Bool { saved.requiresPhysicalPhoneSelection }
+    var canPairPhysicalPhone: Bool {
+        pairingKeysAvailable && (!requiresPhysicalPhoneSelection || physicalReplacementKey != nil)
+            && (physicalPhone == nil || physicalReplacementKey == physicalPhone?.key)
+    }
+
+    func choosePhysicalPhone(_ key: String) {
+        endPairing()
+        var next = saved
+        guard let phone = next.choosePhysicalPhone(key) else { return }
+        guard Store.save(next) else {
+            issue = "Could not save the phone selection. Try again."
+            return
+        }
+        saved = next
+        reconcilePhysicalBinding()
+        attach(phone)
+    }
+
+    func beginPhysicalPhoneReplacement() {
+        endPairing()
+        physicalReplacementKey = physicalPhone?.key
+            ?? (requiresPhysicalPhoneSelection ? Saved.legacyReplacementAuthorization : nil)
+    }
+
+    func cancelPhysicalPhoneReplacement() {
+        endPairing()
+        physicalReplacementKey = nil
+    }
+
+    func unpairPhysicalPhone() {
+        endPairing()
+        physicalReplacementKey = nil
+        guard let phone = physicalPhone else { return }
+        if let tenant = tenants[phone.key] { tenant.unpair() }
+        else { forget(phone.key) }
+    }
+
+    /// Restrict transport and sync to the binding before any replacement attaches.
+    private func reconcilePhysicalBinding() {
+        phoneTwinSync.selectHandset(physicalPhone?.key)
+        for key in Array(tenants.keys) {
+            guard let tenant = tenants[key], tenant.phone?.isEmulator == false,
+                  key != physicalPhone?.key else { continue }
+            tenant.sendPhoneJSON(["t": "unpair"])
+            tenant.detach()
+            tenants.removeValue(forKey: key)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { tenant.close() }
+            configureAppModel(nil, for: key, label: "", login: nil)
+        }
+        if let target = commandTarget, tenants[target]?.phone?.isEmulator != true,
+           target != physicalPhone?.key { commandTarget = nil }
+        refreshEmulatorContextSnapshot()
+    }
+
     /// The paired physical Violet phone, if any (never the local emulator).
     var physicalPhone: PairedPhone? {
         DeviceCoexistence.physicalPhone(in: saved.phones)
@@ -1163,7 +1220,10 @@ final class HostModel: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async {
             _ = try? HermeticToolchain.shared.osWorkspace.syncIfSeeded()
         }
-        for p in saved.phones { attach(p, refreshModels: false) }
+        phoneTwinSync.selectHandset(physicalPhone?.key)
+        for p in saved.phones where p.isEmulator || p.key == physicalPhone?.key {
+            attach(p, refreshModels: false)
+        }
         let key: URL? = ProcessInfo.processInfo.environment["VIOLET_SHIELD_KEY"].map { URL(fileURLWithPath: $0) }
             ?? (hasLocalCheckout ? repo.appendingPathComponent("build/shield/companion-signing.pem") : nil)
         Shield.shared.start(emulatorKey: key, dataDirectory: support.appendingPathComponent("phones/emulator-socks/shield"))
@@ -1213,6 +1273,7 @@ final class HostModel: ObservableObject {
     }
 
     private func attach(_ p: PairedPhone, refreshModels: Bool = true) {
+        guard p.isEmulator || p.key == physicalPhone?.key else { return }
         guard p.key.count == 64, Data(hex: p.key)?.count == 32 else {
             issue = "A saved phone has an invalid pairing key."
             return
@@ -1282,16 +1343,28 @@ final class HostModel: ObservableObject {
         Store.save(saved)
     }
 
-    func forget(_ key: String) {
-        guard let tenant = tenants.removeValue(forKey: key) else { return }
-        saved.forget(key)
-        Store.save(saved)
+    @discardableResult
+    func forget(_ key: String, notifyPhone: Bool = false) -> Bool {
+        var next = saved
+        next.forget(key)
+        guard Store.save(next) else {
+            issue = "Could not save the unpairing. Try again."
+            return false
+        }
+        saved = next
+        guard let tenant = tenants.removeValue(forKey: key) else {
+            phoneTwinSync.selectHandset(physicalPhone?.key)
+            return true
+        }
+        if notifyPhone { tenant.sendPhoneJSON(["t": "unpair"]) }
+        phoneTwinSync.selectHandset(physicalPhone?.key)
         refreshEmulatorContextSnapshot()
         // Give a locally requested encrypted unpair a chance to leave via HTTP polling.
         tenant.detach()
         configureAppModel(nil, for: key, label: "", login: nil)
         refreshLocalModels()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { tenant.close() }
+        return true
     }
 
     func locomoChanged(_ url: URL?) { tenants.values.forEach { $0.setLocomo(url) } }
@@ -1335,7 +1408,8 @@ final class HostModel: ObservableObject {
     }
 
     private func newPairingLink(targetForCommands: Bool = false) -> PhoneLink {
-        endPairing()
+        endPairing(clearReplacement: false)
+        let replacement = physicalReplacementKey
         let id = UUID()
         invitationID = id
         let link = PhoneLink(identity: identity) { [weak self] event in
@@ -1355,8 +1429,21 @@ final class HostModel: ObservableObject {
                     atPath: self.support.appendingPathComponent("phones").appendingPathComponent(incoming.key).path)
                 let known = self.saved.phones.map(\.key) + (hadFolder ? [incoming.key] : [])
                 let before = self.shownPhone?.key
-                let phone = self.saved.paired(incoming)
-                Store.save(self.saved)
+                var next = self.saved
+                guard let phone = next.acceptPairing(incoming, replacing: replacement) else {
+                    self.issue = "This Mac app is already paired. Choose Replace phone to pair another Violet."
+                    self.physicalReplacementKey = nil
+                    retiring?.stop()
+                    return
+                }
+                self.physicalReplacementKey = nil
+                guard Store.save(next) else {
+                    self.issue = "Could not save this pairing. Your previous phone is still selected."
+                    retiring?.stop()
+                    return
+                }
+                self.saved = next
+                self.reconcilePhysicalBinding()
                 if targetForCommands { self.commandTarget = phone.key }
                 self.attach(phone)
                 self.onboarding.paired(key: phone.key, known: known, emulator: phone.relay == PhoneLink.emulatorRelay,
@@ -1371,7 +1458,7 @@ final class HostModel: ObservableObject {
     }
 
     func pair(_ invitation: Invitation) {
-        guard pairingKeysAvailable, !invitation.fromMac else { return }
+        guard canPairPhysicalPhone, !invitation.fromMac else { return }
         scanning = false
         let link = newPairingLink()
         link.pair(invitation)
@@ -1387,7 +1474,7 @@ final class HostModel: ObservableObject {
     }
 
     func showCode() {
-        guard pairingKeysAvailable else { return }
+        guard canPairPhysicalPhone else { return }
         let relay: String
         if let i = args.firstIndex(of: "--relay"), i + 1 < args.count { relay = args[i + 1] }
         else { relay = ProcessInfo.processInfo.environment["VIOLET_AGENT_RELAY"] ?? Store.productionRelay }
@@ -1418,7 +1505,8 @@ final class HostModel: ObservableObject {
         }
     }
 
-    private func endPairing() {
+    private func endPairing(clearReplacement: Bool = false) {
+        if clearReplacement { physicalReplacementKey = nil }
         invitationID = nil
         pairingLink?.stop()
         pairingLink = nil

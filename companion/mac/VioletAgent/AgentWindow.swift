@@ -10,7 +10,7 @@ struct AgentWindow: View {
     @AppStorage("appearance") private var appearance: Appearance = .system
     @ObservedObject private var onboarding = AppDelegate.shared.onboarding
 
-    /// your phone: the primary one, else the first paired
+    /// The active conversation is scoped to this instance’s selected phone or emulator.
     private var phone: PairedPhone? { host.shownPhone }
 
     var body: some View {
@@ -33,7 +33,14 @@ struct AgentWindow: View {
         .ignoresSafeArea()
         .preferredColorScheme(appearance.scheme)
         .sheet(isPresented: $pairing) { PairSheet(host: host, close: { pairing = false }) }
-        .onChange(of: host.saved.phones.count) { old, now in if now > old { pairing = false } }
+        .onChange(of: host.physicalPhone?.key) { _, key in
+            if key != nil { pairing = false }
+        }
+        .onChange(of: host.canPairPhysicalPhone) { wasAllowed, allowed in
+            if wasAllowed && !allowed, host.physicalPhone != nil {
+                pairing = false
+            }
+        }
     }
 
     private static let noChats = ChatStore(preview: [])
@@ -113,6 +120,9 @@ struct PhoneDetails: View {
     @ObservedObject var model: AgentModel
     let phone: PairedPhone
     let pair: () -> Void
+    @ObservedObject private var host = AppDelegate.shared
+    @State private var confirmingUnpair = false
+    @State private var confirmingReplace = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -130,15 +140,43 @@ struct PhoneDetails: View {
                     Button("Sign in to ChatGPT", action: model.signInToCodex).buttonStyle(Pill())
                         .accessibilityIdentifier("phone_details.signin_chatgpt")
                 }
-                Button("Pair another phone", action: pair).buttonStyle(Pill())
-                    .accessibilityIdentifier("phone_details.pair_another")
             }
             .padding(.top, 4)
+            if !phone.isEmulator {
+                Divider().overlay(Violet.inkFaint.opacity(0.15))
+                Text("One Violet is paired with this app.")
+                    .font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
+                HStack(spacing: 8) {
+                    Button("Replace phone") { confirmingReplace = true }
+                        .buttonStyle(Pill())
+                        .accessibilityIdentifier("phone_details.replace")
+                    Button("Unpair") { confirmingUnpair = true }
+                        .buttonStyle(Pill())
+                        .accessibilityIdentifier("phone_details.unpair")
+                }
+            }
         }
         .padding(18)
         .frame(maxWidth: 440, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: Violet.card, style: .continuous).fill(Violet.raised))
         .padding(.top, 10)
+        .alert("Unpair \(phone.displayName)?", isPresented: $confirmingUnpair) {
+            Button("Cancel", role: .cancel) {}
+            Button("Unpair", role: .destructive) { host.unpairPhysicalPhone() }
+                .accessibilityIdentifier("phone_details.confirm_unpair")
+        } message: {
+            Text("This Mac will stop connecting to this phone. Your apps and data stay on the phone, and your chats and Preview edits stay on this Mac.")
+        }
+        .alert("Replace \(phone.displayName)?", isPresented: $confirmingReplace) {
+            Button("Cancel", role: .cancel) {}
+            Button("Pair new phone") {
+                host.beginPhysicalPhoneReplacement()
+                pair()
+            }
+            .accessibilityIdentifier("phone_details.confirm_replace")
+        } message: {
+            Text("Pair the Violet you want to use with this app. Your current phone stays paired until the new pairing succeeds. Apps, chats and Preview edits are kept.")
+        }
     }
 
     private func row(_ name: String, _ value: String) -> some View {
@@ -146,58 +184,106 @@ struct PhoneDetails: View {
     }
 }
 
+/// Old pairings stay available until the user explicitly chooses a phone for this app.
+struct PhysicalPhoneSelection: View {
+    @ObservedObject var host: HostModel
+    let pair: () -> Void
+    @State private var selected: PairedPhone?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 22) {
+            Text("Choose your Violet")
+                .font(Violet.display(30)).foregroundStyle(Violet.ink)
+                .accessibilityIdentifier("phone_selection.heading")
+            Text("This app remembers more than one phone. Choose the one to connect and sync with Preview.")
+                .font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
+                .fixedSize(horizontal: false, vertical: true)
+            VStack(spacing: 0) {
+                ForEach(host.physicalPhoneCandidates) { phone in
+                    Button { selected = phone } label: {
+                        HStack(spacing: 14) {
+                            Image(systemName: "iphone").font(.system(size: 22))
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(phone.displayName).font(Violet.text(15))
+                                if let date = phone.addedAt {
+                                    Text("Paired \(date.formatted(date: .abbreviated, time: .shortened))")
+                                        .font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
+                                }
+                                Text("Pairing \(phone.key.suffix(6))")
+                                    .font(Violet.text(11.5)).foregroundStyle(Violet.inkFaint)
+                            }
+                            Spacer(minLength: 12)
+                            Image(systemName: "chevron.right").foregroundStyle(Violet.inkFaint)
+                        }
+                        .foregroundStyle(Violet.ink)
+                        .padding(16)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("phone_selection.choose.\(phone.key)")
+                    if phone.id != host.physicalPhoneCandidates.last?.id {
+                        Divider().padding(.horizontal, 16)
+                    }
+                }
+            }
+            .background(RoundedRectangle(cornerRadius: Violet.card).fill(Violet.raised))
+            Text("Other saved pairings will be disconnected from this app. Their apps, chats and files are kept.")
+                .font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
+                .fixedSize(horizontal: false, vertical: true)
+            Button("Pair this phone again") {
+                host.beginPhysicalPhoneReplacement()
+                pair()
+            }
+            .buttonStyle(Pill())
+            .accessibilityIdentifier("phone_selection.pair_again")
+        }
+        .frame(maxWidth: 440, alignment: .leading)
+        .frame(maxWidth: .infinity)
+        .alert("Use \(selected?.displayName ?? "this Violet")?", isPresented: Binding(
+            get: { selected != nil }, set: { if !$0 { selected = nil } }
+        )) {
+            Button("Cancel", role: .cancel) { selected = nil }
+            if let phone = selected {
+                Button("Use this phone") {
+                    host.choosePhysicalPhone(phone.key)
+                    selected = nil
+                }
+                .accessibilityIdentifier("phone_selection.confirm")
+            }
+        } message: {
+            Text("Preview and Send to Violet will use this phone. The other saved phones will be disconnected from this app. Their apps, chats and files are kept.")
+        }
+    }
+}
+
 /// Pairing: the Mac shows a code, the phone scans it. If the relay can't be reached, it says so.
 struct PairSheet: View {
     @ObservedObject var host: HostModel
     let close: () -> Void
-    @State private var shownAt = Date()
-    @State private var now = Date()
-    private let tick = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
     var preview: Bool = false
 
-    private var relayDown: Bool { !preview && !host.relayUp && now.timeIntervalSince(shownAt) > 12 }
-
     var body: some View {
-        VStack(spacing: 18) {
-            Text("Scan this with your phone").font(Violet.display(26)).foregroundStyle(Violet.ink)
-            ZStack {
-                RoundedRectangle(cornerRadius: Violet.card, style: .continuous).fill(Color.white)
-                if let code = host.showingCode ?? (preview ? "violet-agent:preview" : nil),
-                   let png = qrPNG(code), let image = NSImage(data: png) {
-                    Image(nsImage: image).interpolation(.none).resizable().padding(18)
-                        .opacity(relayDown ? 0.15 : 1)
-                        .transition(.resolve)
-                } else {
-                    AgentRing(mode: .load, colour: .black).frame(width: 40, height: 40)
-                }
+        VStack(spacing: 24) {
+            if host.canPairPhysicalPhone || preview {
+                PairingGuide(host: host, preview: preview)
+            } else {
+                Text("Choose your Violet first")
+                    .font(Violet.display(26)).foregroundStyle(Violet.ink)
+                Text("Open Violet in the sidebar to choose a saved phone or replace the current pairing.")
+                    .font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .frame(width: 236, height: 236)
-            .animation(Violet.resolve, value: host.showingCode)
-            Text(relayDown ? "This Mac can’t reach the relay. Check the internet connection; the phone and the Mac don’t need the same Wi-Fi."
-                           : "On the phone, open Agent and tap Scan the Mac’s code. The code works once.")
-                .font(Violet.text(13.5))
-                .foregroundStyle(relayDown ? Violet.ink : Violet.inkSoft)
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(width: 300)
-            HStack(spacing: 6) {
-                if relayDown { Button("Try again", action: retry).buttonStyle(Pill(kind: .dark)) }
-                Button("Cancel", action: close).buttonStyle(Pill()).keyboardShortcut(.cancelAction)
-            }
+            Button("Cancel", action: close)
+                .buttonStyle(Pill()).keyboardShortcut(.cancelAction)
+                .accessibilityIdentifier("pairing.cancel")
         }
         .padding(30)
-        .frame(width: 400)
+        .frame(width: 420)
         .background(Violet.ground)
-        .onAppear { if !preview { shownAt = Date(); if host.showingCode == nil { host.showCode() } } }
-        .onDisappear { if !preview { host.cancelCode() } }
-        .onReceive(tick) { now = $0 }
-    }
-
-    private func retry() {
-        host.cancelCode()
-        shownAt = Date()
-        now = Date()
-        host.showCode()
+        .onDisappear {
+            if !preview { host.cancelPhysicalPhoneReplacement() }
+        }
     }
 }
 
@@ -227,6 +313,11 @@ struct PairingGuide: View {
             switch mode {
             case .showCode:
                 PairingCode(host: host, preview: preview)
+                Text("On your Violet, open Agent and choose Scan the Mac’s code. Or use the Mac camera to scan the code on your phone.")
+                    .font(Violet.text(13.5)).foregroundStyle(Violet.inkSoft)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 340)
             case .camera:
                 ScannerView(onCode: host.pair, onCancel: { mode = .showCode })
             }

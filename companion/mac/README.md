@@ -1,6 +1,6 @@
 # Violet Agent for macOS
 
-The Mac companion for VioletOS. Choose **Pair Phone…**. Either this Mac shows a one-time code and the phone reads it (**Scan the Mac's code** in Agent on the phone), or you show the phone's code to this Mac's camera. Then talk: the phone streams its microphone here, Violet hears it, answers, and speaks on the phone. Ask for an app and Violet first searches GitHub for public repositories with the `violetos` topic (`get_github_app`, [GitHubApps.swift](VioletAgent/GitHubApps.swift)), builds it and installs it on the phone. When nothing fits ("Make me a simple scorekeeper"), Violet starts a build task, compiles it in the app workspace, installs it on the phone, and announces when it is ready.
+The Mac companion for VioletOS. Open **Violet** in the sidebar to pair one physical phone. Either this Mac shows a one-time code and the phone reads it (**Scan the Mac's code** in Agent on the phone), or you show the phone's code to this Mac's camera. Then talk: the phone streams its microphone here, Violet hears it, answers, and speaks on the phone. Ask for an app and Violet first searches GitHub for public repositories with the `violetos` topic (`get_github_app`, [GitHubApps.swift](VioletAgent/GitHubApps.swift)), builds it and installs it on the phone. When nothing fits ("Make me a simple scorekeeper"), Violet starts a build task, compiles it in the app workspace, installs it on the phone, and announces when it is ready.
 
 ```sh
 cd companion/mac
@@ -19,7 +19,7 @@ The window is your agent ([Sidebar.swift](VioletAgent/Sidebar.swift), [AgentView
 - **Missions** ([Missions.swift](VioletAgent/Missions.swift)): the **Leaderboard** on top (the top three with their GitHub faces and points, then you, once you give your GitHub name; **See everyone** for the rest), then the website's missions (apps, OS, security) with their points large. A mission opens in place on a spring (what taking it on means, its prompt, the repository) without its row moving. **Build** shows the ring a moment and starts a chat with the mission: a card with a flag stays at its top while the chat scrolls under it, with the mission, its points and where it stands; your agent builds an app mission, and plans the others with you for Claude or Codex.
 - **The bar on top:** **Agent** and **Violet phone**, the **phone** key (⌘3) that opens the phone on the right, **Settings**, and light, dark or as the Mac is.
 - **The phone on the right** ([Emulator.swift](VioletAgent/Emulator.swift)): the VioletOS emulator, live, in a panel that opens by itself when your agent starts building. It is the same QEMU phone `make phone` opens (`tools/run.py`, the handset's look), with this app as its viewer: a small script stands in for the SDL viewer, the app reads the 720 × 1600 frame straight from the guest's RAM and sends your clicks as touches. It needs the emulator built once (`make qemu-image`; the panel offers it, or a VioletOS folder that has it; `VIOLET_EMULATOR_ROOT` names one). `--emulator` starts it with the app; `VIOLET_EMULATOR_FRAME=FILE.png` writes the frame the app reads every few seconds, to check the viewer without a screen.
-- **Violet phone:** with no phone yet, one centred flow, one way at a time (Your phone or The emulator): the code, the two keys to press on the phone (Ask the agent, then Scan the Mac’s code, as the phone names them), and, under an or, the emulator on this Mac (then Ask the agent and Connect to this Mac on it). Paired, the phone itself, live on the left (the emulator), and on the right how it is connected, the apps your agent put on it and its Shield.
+- **Violet phone** shows the paired phone’s connection and apps alongside the local Preview. Preview mirrors Home layout and supported app changes. It does not stream the physical screen.
 - **Your apps** ([BuilderView.swift](VioletAgent/BuilderView.swift)): what your agent made (open one to follow it, **Test it** on the phone, or share it) and the apps Violet comes with.
 - **Grounds** (Settings): aluminium, or Sage, Paper, Mist or Olive, taken from photographs with extract-taste ([taste/grounds](taste/grounds)): each keeps its photo's hue, lifted to a window's lightness, with ink tinted toward it (ink 13:1, soft 4.6:1, faint 3:1 on every surface), light and dark; and Slate, Graphite, Felt and Night, from dark photographs, where the dark tone is the photo's own. **Texture** lays a fine grain or a felt-like pile over the window at a few percent, drawn in code (no image files). Coloured grounds have no glass: solid surfaces and hairlines.
 - **Real builds:** an app asked for in the chat, or an app mission's **Build**, goes to the phone's real builder (`AgentModel.buildApp`: the Codex builder writes and checks it in the phone's app workspace and Violet Agent installs it, as a mission from the phone's Missions app is). It needs a paired phone; the emulator is one (on its Home, Ask the agent, then Connect to this Mac). The build's steps are what the builder says it did, and **Writing it** / **Wrote it** open the source as it is written. While it builds the ring works with its comet.
@@ -39,15 +39,29 @@ The window is your agent ([Sidebar.swift](VioletAgent/Sidebar.swift), [AgentView
 
 Building from a checkout on an iCloud-synced Desktop: codesign refuses the Finder information iCloud adds to new bundle folders, so give `xcodebuild` a `-derivedDataPath` outside it. Without `build/shield`, xcodegen still lists the Core ML packages and the build fails; run `make shield-train` first, or generate from a copy of `project.yml` without those three entries.
 
-## Several phones on one Mac
+## One handset per app instance
 
-Choose **Pair Phone…** for each handset. Pairing uses a temporary link. Each paired device keeps its own encrypted session and direct path while another phone joins. QEMU can connect to the same Mac alongside either Moto model.
+The Mac can keep a local emulator and one physical Violet connected. The same physical pairing owns the connection indicator, Home sync and Send destination. A phone going offline never selects another phone.
 
-**Connected Phones** shows names, connectivity, architecture, activity and Shield status. Select a phone and choose **Inspect Phone…** to open its private tabs. On a discreet phone, reveal a message to read it. Revealing another message hides the first. Switching away from the phone locks it again. Mac Settings can require Touch ID or the macOS password for inspection.
+- A single existing pairing carries over. If an older installation remembers multiple handsets, open **Violet** and explicitly choose the one to keep connected. The other saved records stay inactive. No phone is picked by connection order.
+- **Replace phone** keeps the current pairing until a new handshake succeeds and is saved. Cancel to leave it alone.
+- **Unpair** on the Mac or **Settings → Agent → Unpair Mac** on the phone removes local trust after confirmation. When the other device is offline it may still show the old pairing. Remove it there too. Unpairing keeps apps and local files. It also revokes the handset’s screen access permission when the phone processes the unpair.
 
-The first phone paired opens directly to its chat and is marked **My phone**, with discreet mode off. Later pairings start discreet. To change which phone is yours, inspect it and choose **Manage → Make this my phone on this Mac**. Upgrading an existing one-phone installation preserves that view, its agent identity, its projects and its conversation history. With multiple phones, the Mac opens on the overview.
+### Testing three phones on one Mac
 
-The companion keeps a directory per phone under `~/Library/Application Support/Violet Agent/phones/<public-key>/`. Each phone has its own agent name, voice, journal, transcript, Shield history, app catalog, build workspace and device commands. The Mac shares its model weights, Codex and GitHub accounts, and Locomo library. **Manage → Allow publishing** controls whether a phone can use the publishing tools.
+Use separate support directories and launch a new process for each. The example uses the installed app. Substitute the path to a test bundle for pre-release testing.
+
+```sh
+for number in 1 2 3; do
+    directory="$HOME/Library/Application Support/Violet Test $number"
+    mkdir -p -m 700 "$directory"
+    open -n "/Applications/Violet Agent.app" --args --support-dir "$directory"
+done
+```
+
+Pair one phone per window, and reuse the same directories on subsequent launches. Quit the test instances before running the loop again. Each directory holds a separate identity, chats, app workspace and Preview disk. The test identity lives in a private file in that directory instead of the login Keychain. Never copy pairing files between instances. These are development profiles under the same macOS account. They do not isolate mutually untrusted users.
+
+To check routing, change **Home screen → Layout** on one phone, verify only its visible Mac window changes, quit that instance, restore the layout while it’s closed, then relaunch it. Check that it reconnects and restores the layout without another scan. Test Cancel and confirm separately on both unpair dialogs. Verify physical taps on the handset as well as software-driven UI tests.
 
 Choose **Set up GitHub** to publish and share your app’s source code. While GitHub is signed out, a gold-outlined card appears above the conversation when you scroll past the setup carousel. GitHub is also available in **Advanced Options** and the selected phone’s **Settings** tab. Finish GitHub sign-in in Terminal. Violet Agent bundles GitHub CLI 2.106.0 and shares the publishing account with the voice server.
 

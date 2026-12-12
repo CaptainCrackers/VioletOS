@@ -5052,6 +5052,7 @@ struct PhonePanel: View {
         case .starting: return "Starting…"
         case .failed: return "Couldn’t start"
         case .running:
+            if phoneTwin.awaitingHandsetMirror { return "Waiting for your Violet" }
             if working { return "Updating Preview…" }
             if phoneTwin.status.pendingChange != nil { return "Changes on your phone" }
             if phoneTwin.status.lastError != nil { return "Sync paused" }
@@ -5105,11 +5106,11 @@ struct PhonePanel: View {
                 EmulatorFallbackBanner(reason: rollback) { emulator.clearHotSwapNotice() }
                     .padding(.bottom, 6)
             }
-            EmulatorScreen(emulator: emulator)
+            EmulatorScreen(emulator: emulator, accessibilityScope: "phone_panel.preview")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .layoutPriority(-1)
                 .padding(.vertical, 4)
-            if emulator.state == .running {
+            if emulator.state == .running && !phoneTwin.awaitingHandsetMirror && !host.requiresPhysicalPhoneSelection {
                 EmulatorQuickControlsRow(emulator: emulator, typing: $typing, problem: $problem)
                     .padding(.vertical, 8)
             }
@@ -5174,7 +5175,7 @@ struct PhonePanel: View {
                     .accessibilityIdentifier("phone_twin.sync_now")
             }
             Divider()
-            if emulator.state == .running {
+            if emulator.state == .running && !phoneTwin.awaitingHandsetMirror && !host.requiresPhysicalPhoneSelection {
                 Button(typing ? "Hide Text Entry" : "Enter Text…") { typing.toggle() }
                     .accessibilityIdentifier("phone_panel.keyboard")
                 Button(emulator.displayStatus.asleep ? "Wake Screen" : "Lock Screen") { powerKey() }
@@ -5685,10 +5686,85 @@ private struct EmulatorSurfaceView: NSViewRepresentable {
 }
 
 /// The phone's screen, live: the emulator's frame in a phone's body, taps passed through; before it runs, what to do
+/// A different handset's cached pixels cannot stand in for the selected Violet.
+private struct HandsetMirrorPending: View {
+    let scope: String
+    @ObservedObject private var host = AppDelegate.shared
+    @ObservedObject private var twin = AppDelegate.shared.phoneTwinSync
+    @State private var confirming = false
+    @State private var reviewPhoneKey: String?
+    @State private var reviewGeneration: UInt64?
+    @State private var busy = false
+    @State private var issue: String?
+
+    var body: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "iphone").font(.system(size: 30)).foregroundStyle(.white.opacity(0.8))
+            Text(host.requiresPhysicalPhoneSelection ? "Choose your Violet" : "Waiting for your Violet")
+                .font(Violet.text(17).weight(.medium)).foregroundStyle(.white)
+                .accessibilityIdentifier("\(scope).waiting")
+            Text(host.requiresPhysicalPhoneSelection
+                 ? "Open Violet in the sidebar to choose the phone for this app."
+                 : "Preview will appear after this phone’s apps and Home have synced. Your local edits are kept for review.")
+                .font(Violet.text(12.5)).foregroundStyle(.white.opacity(0.7))
+                .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+            if !host.requiresPhysicalPhoneSelection, host.physicalPhone != nil {
+                if twin.status.syncing || busy {
+                    ProgressView().controlSize(.small).tint(.white)
+                } else if twin.status.pendingChange != nil {
+                    Button("Review phone changes") {
+                        reviewPhoneKey = host.physicalPhone?.key
+                        reviewGeneration = twin.status.pendingChange?.generation
+                        confirming = true
+                    }
+                        .buttonStyle(Pill(kind: .raised, height: 32))
+                        .accessibilityIdentifier("\(scope).review")
+                } else {
+                    Button("Sync from Phone") { sync(force: false) }
+                        .buttonStyle(Pill(kind: .raised, height: 32))
+                        .accessibilityIdentifier("\(scope).sync")
+                }
+            }
+            if let issue {
+                Text(issue).font(Violet.text(12)).foregroundStyle(.white.opacity(0.7))
+                    .multilineTextAlignment(.center)
+            }
+        }
+        .padding(22)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityElement(children: .contain)
+        .onChange(of: host.physicalPhone?.key) { _, _ in confirming = false }
+        .alert("Replace conflicting Preview edits?", isPresented: $confirming) {
+            Button("Cancel", role: .cancel) {}
+            Button("Replace in Preview", role: .destructive) { sync(force: true) }
+        } message: {
+            Text("This copies the selected phone’s apps and settings into Preview. Conflicting local edits may be replaced. The phone is unchanged.")
+        }
+    }
+
+    private func sync(force: Bool) {
+        guard !busy, let key = host.physicalPhone?.key else { return }
+        if force, reviewPhoneKey != key || reviewGeneration != twin.status.pendingChange?.generation {
+            issue = "The phone’s changes were updated. Review them again."
+            return
+        }
+        busy = true
+        issue = nil
+        Task { @MainActor in
+            defer { busy = false }
+            do { _ = try await twin.syncNow(phoneKey: key, force: force) }
+            catch { if twin.status.pendingChange == nil { issue = "Sync paused. Check that your Violet is connected and try again." } }
+        }
+    }
+}
+
 /// (or, with `still`, Violet's Home as the emulator showed it, for a page that shows the phone before it is paired).
 struct EmulatorScreen: View {
     @ObservedObject var emulator: Emulator
     var still = false
+    var accessibilityScope = "preview"
+    @ObservedObject private var phoneTwin = AppDelegate.shared.phoneTwinSync
+    @ObservedObject private var host = AppDelegate.shared
     @FocusState private var screenFocused: Bool
     @State private var optionMultiTouchActive = false
     @State private var pinchActive = false
@@ -5708,7 +5784,9 @@ struct EmulatorScreen: View {
                     )
                 ZStack {
                     Color(white: 0.09)
-                    if emulator.state == .running || emulator.frame != nil {
+                    if phoneTwin.awaitingHandsetMirror || host.requiresPhysicalPhoneSelection {
+                        HandsetMirrorPending(scope: accessibilityScope)
+                    } else if emulator.state == .running || emulator.frame != nil {
                         EmulatorSurfaceView(emulator: emulator)
                             .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .local)
                                 .onChanged { v in
@@ -5778,7 +5856,8 @@ struct EmulatorScreen: View {
             .focusEffectDisabled()
             .focused($screenFocused)
             .onKeyPress { press in
-                guard emulator.state == .running, emulator.ramInspector.shmRing.isGuestReady else { return .ignored }
+                guard !phoneTwin.awaitingHandsetMirror, !host.requiresPhysicalPhoneSelection,
+                      emulator.state == .running, emulator.ramInspector.shmRing.isGuestReady else { return .ignored }
                 guard press.modifiers.isDisjoint(with: [.command, .control]) else { return .ignored }
                 // Some Mac keyboards report forward Delete as a private function-key scalar.
                 // Violet's text fields expose one delete operation (Backspace).

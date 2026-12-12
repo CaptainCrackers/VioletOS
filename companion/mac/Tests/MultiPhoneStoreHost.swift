@@ -3,6 +3,16 @@ import Foundation
 @main
 enum MultiPhoneStoreHost {
     static func main() throws {
+        if CommandLine.arguments.contains("--test-pairing-save-failure") {
+            guard let initial = Store.initial,
+                  let support = AgentIsolation.requestedSupportDirectory else { fatalError("isolated store missing") }
+            precondition(Store.save(initial))
+            let fm = FileManager.default
+            try fm.removeItem(at: support)
+            try Data("block writes".utf8).write(to: support)
+            precondition(!Store.save(initial), "A failed pairing write must be reported to the caller")
+            return
+        }
         let alice = String(repeating: "a", count: 64)
         let bob = String(repeating: "b", count: 64)
         var fresh = Saved(seed: alice, phones: [])
@@ -85,6 +95,49 @@ enum MultiPhoneStoreHost {
         precondition(PairedPhone.normalizedName("Violet phone") == "Violet phone")
         let updatedExisting = migrated.paired(PairedPhone(key: alice, name: "Moto G Pure", relay: "https://relay.chariots.sh"))
         precondition(updatedExisting.name == "Violet phone" && updatedExisting.displayName == "Violet phone")
+        // A legacy primary cannot silently pick another person's handset.
+        var legacyMany = Saved(seed: alice, phones: [
+            PairedPhone(key: alice, name: "Alice", relay: "https://relay.chariots.sh", isPrimary: true),
+            PairedPhone(key: bob, name: "Bob", relay: "https://relay.chariots.sh"),
+            PairedPhone(key: charlie, name: "VioletOS emulator", relay: "http://agent-relay.violet")])
+        precondition(legacyMany.migratePhysicalPhoneBinding())
+        precondition(!legacyMany.migratePhysicalPhoneBinding())
+        precondition(legacyMany.requiresPhysicalPhoneSelection)
+        precondition(legacyMany.phones.map(\.key) == [charlie])
+        precondition(Set(legacyMany.physicalPhoneCandidates.map(\.key)) == [alice, bob])
+        let pendingMigration = try JSONDecoder().decode(Saved.self, from: JSONEncoder().encode(legacyMany))
+        precondition(pendingMigration.requiresPhysicalPhoneSelection)
+        let newPhone = PairedPhone(key: dave, name: "New phone", relay: "https://relay.chariots.sh")
+        precondition(legacyMany.acceptPairing(newPhone, replacing: nil) == nil)
+        precondition(legacyMany.choosePhysicalPhone(bob)?.key == bob)
+        precondition(!legacyMany.requiresPhysicalPhoneSelection)
+        precondition(legacyMany.phones.map(\.key) == [charlie, bob])
+        precondition(legacyMany.inactivePhysicalPhones?.map(\.key) == [alice])
+        // Canceling a replacement makes no change to the stored binding.
+        let beforeReplace = try JSONEncoder().encode(legacyMany)
+        precondition(!legacyMany.canAcceptPhysicalPairing(newPhone, replacing: nil))
+        precondition(legacyMany.phones.map(\.key) == [charlie, bob])
+        precondition(legacyMany.canAcceptPhysicalPairing(newPhone, replacing: bob))
+        precondition(legacyMany.acceptPairing(newPhone, replacing: bob)?.key == dave)
+        precondition(legacyMany.phones.map(\.key) == [charlie, dave])
+        precondition(legacyMany.inactivePhysicalPhones?.map(\.key) == [alice, bob])
+        precondition(!beforeReplace.isEmpty)
+        // Forgetting a handset never selects an archived phone as a fallback.
+        legacyMany.forget(dave)
+        precondition(legacyMany.phones.map(\.key) == [charlie])
+        precondition(legacyMany.requiresPhysicalPhoneSelection)
+        precondition(legacyMany.acceptPairing(newPhone, replacing: Saved.legacyReplacementAuthorization)?.key == dave)
+        let solo = Saved(seed: alice, phones: [PairedPhone(key: alice, name: "Violet", relay: "remote")])
+        var one = solo
+        precondition(!one.migratePhysicalPhoneBinding() && one.phones == solo.phones)
+        // Exercise the actual persistence boundary in a process whose identity is isolated.
+        let blockedSupport = root.appendingPathComponent("blocked-pairing-store")
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+        child.arguments = ["--support-dir", blockedSupport.path, "--test-pairing-save-failure"]
+        try child.run()
+        child.waitUntilExit()
+        precondition(child.terminationStatus == 0)
         print("Multi-phone store, preferences and private profile migration passed")
     }
 }

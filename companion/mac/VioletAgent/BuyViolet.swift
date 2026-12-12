@@ -31,13 +31,6 @@ enum BuyVioletVisibility {
     }
 }
 
-extension PairedPhone {
-    /// True when this saved pairing is the local VioletOS emulator rather than a physical Violet handset.
-    var isEmulator: Bool {
-        BuyVioletVisibility.isEmulator(self)
-    }
-}
-
 // MARK: checkout configuration
 
 enum BuyVioletCheckout {

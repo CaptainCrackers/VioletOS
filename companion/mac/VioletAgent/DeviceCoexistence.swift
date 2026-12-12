@@ -93,10 +93,10 @@ enum DeviceCoexistence {
         return result.reversed()
     }
 
-    /// The paired physical Violet phone (primary physical phone first, else first physical phone).
+    /// Exactly one handset owns this instance. Legacy ambiguity cannot route traffic.
     static func physicalPhone(in phones: [PairedPhone]) -> PairedPhone? {
-        phones.first { !$0.isEmulator && $0.isPrimary == true }
-            ?? phones.first { !$0.isEmulator }
+        let physical = phones.filter { !$0.isEmulator }
+        return physical.count == 1 ? physical[0] : nil
     }
 
     /// The paired local VioletOS emulator, if any.

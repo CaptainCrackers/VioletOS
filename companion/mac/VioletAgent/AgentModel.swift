@@ -2497,8 +2497,7 @@ final class AgentModel: ObservableObject {
     func unpair() {
         handsetDictation.cancel()
         guard let key = phone?.key else { return }
-        link.send(["t": "unpair"])
-        host.forget(key)
+        host.forget(key, notifyPhone: true)
     }
 
     func close() {

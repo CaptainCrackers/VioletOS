@@ -13,6 +13,7 @@ enum DeviceCoexistenceHost {
         try testBothPairedEmulatorRunningAndStopped()
         try testOfflinePairedPhysicalPhone()
         try testEmulatorOnly()
+        testAmbiguousLegacyPhonesNeverRoute()
         testAssistantSelectionTargets()
         testConversationContextIsolation()
         try testAssistantSelectionPersistsAndReconnects()
@@ -38,6 +39,18 @@ enum DeviceCoexistenceHost {
         e.isPrimary = false
         e.discreetOnMac = false
         return e
+    }
+
+    private static func testAmbiguousLegacyPhonesNeverRoute() {
+        let first = makePhysical()
+        var other = first
+        other.key = String(repeating: "c", count: 64)
+        other.isPrimary = false
+        let phones = [first, other, makeEmulator()]
+        precondition(DeviceCoexistence.physicalPhone(in: phones) == nil)
+        precondition(DeviceCoexistence.explicitSendToVioletTarget(phones: phones) == nil)
+        precondition(DeviceCoexistence.defaultChatTarget(phones: [first, other], hasEmulatorCapability: false) == nil)
+        precondition(DeviceCoexistence.defaultChatTarget(phones: phones, hasEmulatorCapability: true)?.key == emulatorKey)
     }
 
     private static func testBothPairedEmulatorRunningAndStopped() throws {

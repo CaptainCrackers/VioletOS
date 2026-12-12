@@ -714,6 +714,15 @@ final class PhoneTwinStore: @unchecked Sendable {
 final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
     @Published private(set) var status: TwinSyncStatus
 
+    // Both selection and mirror commits publish status. Read ownership under the
+    // same lock so even an already-queued status update cannot expose old frames.
+    var awaitingHandsetMirror: Bool {
+        stateLock.withLock {
+            guard let selectedHandset, let old = persisted.phoneKey else { return false }
+            return old != selectedHandset && persisted.mode == .mirrored
+        }
+    }
+
     let store: PhoneTwinStore
     weak var transport: PhoneTwinTransport?
     weak var applier: PhoneTwinPreviewApplier?
@@ -740,6 +749,7 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
     private var persisted: PhoneTwinStore.PersistedState
     private var nextReqID: UInt32 = 1
     private var syncInFlight = false
+    private var selectedHandset: String?
     private var resetEpoch: UInt64 = 0
     private var syncCompletionWaiters: [CheckedContinuation<Void, Never>] = []
     private var pendingFollowUp: (phoneKey: String, generation: UInt64, baseCommit: String)? = nil
@@ -818,6 +828,37 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
         self.status = initial
     }
 
+    /// The Mac owns the binding. A reconnect is never authority to change it.
+    /// Keep the previous manifest as a removal list, never as the new phone's baseline.
+    func selectHandset(_ key: String?) {
+        stateLock.lock()
+        guard selectedHandset != key || lockedStatus.phoneKey != key else {
+            stateLock.unlock()
+            return
+        }
+        let previous = selectedHandset
+        selectedHandset = key
+        resetEpoch &+= 1
+        pendingFollowUp = nil
+        let matches = key != nil && persisted.phoneKey == key
+        stateLock.unlock()
+        if let previous { handlePhoneOffline(phoneKey: previous) }
+        publishStatus {
+            $0.phoneKey = key
+            $0.pendingChange = nil
+            $0.lastError = nil
+            if !matches {
+                $0.mode = .stock
+                $0.appliedGeneration = 0
+                $0.appliedBaseCommit = nil
+                $0.appliedAppCount = 0
+                $0.hasPrefsBlob = false
+                $0.lastSyncedAt = nil
+                $0.lastMetrics = nil
+            }
+        }
+    }
+
     // MARK: - PhoneLink Event Entry Points
 
     /// Called when a physical phone's `hello` advertises `twin: true`, `base_commit`, and `state_generation`.
@@ -833,12 +874,13 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
 
     private func handleRemoteGeneration(phoneKey: String, generation: UInt64, baseCommit: String, reason: String) {
         stateLock.lock()
+        guard selectedHandset == phoneKey else { stateLock.unlock(); return }
         let samePhone = (persisted.phoneKey == nil || persisted.phoneKey == phoneKey)
         let alreadyApplied = samePhone
             && persisted.mode == .mirrored
             && persisted.appliedGeneration == generation
             && persisted.appliedBaseCommit == baseCommit
-        let pausedAtSameGen = (persisted.mode == .stock) && (persisted.pausedAtGeneration == generation)
+        let pausedAtSameGen = samePhone && (persisted.mode == .stock) && (persisted.pausedAtGeneration == generation)
         let inFlight = syncInFlight
         if inFlight && !alreadyApplied && !pausedAtSameGen {
             if let existing = pendingFollowUp,
@@ -918,14 +960,11 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
     func handleManifestResponse(phoneKey: String, json: [String: Any]) {
         stateLock.lock()
         let reqID = Self.parseUInt32(json["id"])
-        let waiter: ManifestWaiter?
-        if let reqID, let exact = manifestWaiters.removeValue(forKey: reqID) {
-            waiter = exact
-        } else if let firstKey = manifestWaiters.first(where: { $0.value.phoneKey == phoneKey })?.key {
-            waiter = manifestWaiters.removeValue(forKey: firstKey)
-        } else {
-            waiter = nil
+        guard let reqID, manifestWaiters[reqID]?.phoneKey == phoneKey else {
+            stateLock.unlock()
+            return
         }
+        let waiter = manifestWaiters.removeValue(forKey: reqID)
         stateLock.unlock()
 
         guard let waiter else { return }
@@ -1018,7 +1057,8 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
     func handleFetchEnd(phoneKey: String, json: [String: Any]) {
         guard let reqID = Self.parseUInt32(json["id"]) else { return }
         stateLock.lock()
-        guard let transfer = fetchTransfers.removeValue(forKey: reqID), transfer.phoneKey == phoneKey else {
+        guard fetchTransfers[reqID]?.phoneKey == phoneKey,
+              let transfer = fetchTransfers.removeValue(forKey: reqID) else {
             stateLock.unlock()
             return
         }
@@ -1080,7 +1120,8 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
 
     @discardableResult
     private func syncNowInternal(phoneKey: String, force: Bool, recordDirtyError: Bool) async throws -> TwinSyncStatus {
-        let (alreadyInFlight, startResetEpoch): (TwinSyncStatus?, UInt64) = stateLock.withLock {
+        let (alreadyInFlight, startResetEpoch): (TwinSyncStatus?, UInt64) = try stateLock.withLock {
+            guard selectedHandset == phoneKey else { throw CancellationError() }
             if syncInFlight {
                 return (lockedStatus, resetEpoch)
             }
@@ -1092,36 +1133,7 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
         }
         publishStatus { $0.syncing = true; $0.lastError = nil }
 
-        defer {
-            let (followUp, waiters): ((phoneKey: String, generation: UInt64, baseCommit: String)?, [CheckedContinuation<Void, Never>]) = stateLock.withLock {
-                syncInFlight = false
-                let f = pendingFollowUp
-                pendingFollowUp = nil
-                let ws = syncCompletionWaiters
-                syncCompletionWaiters.removeAll()
-                guard let f, resetEpoch == startResetEpoch else { return (nil, ws) }
-                let alreadySatisfied = (persisted.mode == .mirrored)
-                    && (persisted.phoneKey == f.phoneKey)
-                    && (persisted.appliedGeneration >= f.generation)
-                    && (persisted.appliedBaseCommit == f.baseCommit)
-                return (alreadySatisfied ? nil : f, ws)
-            }
-            for waiter in waiters {
-                waiter.resume()
-            }
-            publishStatus { $0.syncing = false }
-
-            if let followUp {
-                Task.detached(priority: .utility) { [weak self] in
-                    await self?.runAutoSync(
-                        phoneKey: followUp.phoneKey,
-                        expectedGeneration: followUp.generation,
-                        baseCommit: followUp.baseCommit,
-                        reason: "follow_up"
-                    )
-                }
-            }
-        }
+        defer { finishSync() }
 
         do {
             let metrics = try await performSyncAttempt(
@@ -1133,6 +1145,7 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
             let cache = store.cacheStats()
             let p = stateLock.withLock { persisted }
             publishStatus {
+                guard $0.phoneKey == phoneKey else { return }
                 $0.mode = p.mode
                 $0.phoneKey = p.phoneKey
                 $0.appliedGeneration = p.appliedGeneration
@@ -1154,8 +1167,39 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
             throw dirtyErr
         } catch {
             let msg = error.localizedDescription
-            publishStatus { $0.lastError = msg }
+            publishStatus { if $0.phoneKey == phoneKey { $0.lastError = msg } }
             throw error
+        }
+    }
+
+    private func finishSync() {
+        let (followUp, waiters): ((phoneKey: String, generation: UInt64, baseCommit: String)?, [CheckedContinuation<Void, Never>]) = stateLock.withLock {
+            syncInFlight = false
+            let f = pendingFollowUp
+            pendingFollowUp = nil
+            let ws = syncCompletionWaiters
+            syncCompletionWaiters.removeAll()
+            guard let f, f.phoneKey == selectedHandset else { return (nil, ws) }
+            let alreadySatisfied = (persisted.mode == .mirrored)
+                && (persisted.phoneKey == f.phoneKey)
+                && (persisted.appliedGeneration >= f.generation)
+                && (persisted.appliedBaseCommit == f.baseCommit)
+            return (alreadySatisfied ? nil : f, ws)
+        }
+        for waiter in waiters {
+            waiter.resume()
+        }
+        publishStatus { $0.syncing = false }
+
+        if let followUp {
+            Task.detached(priority: .utility) { [weak self] in
+                await self?.runAutoSync(
+                    phoneKey: followUp.phoneKey,
+                    expectedGeneration: followUp.generation,
+                    baseCommit: followUp.baseCommit,
+                    reason: "follow_up"
+                )
+            }
         }
     }
 
@@ -1192,6 +1236,14 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
         return isPreviewDirty() ? "Preview has unpromoted edits. Use Refresh to sync from phone." : nil
     }
 
+    private func saveSyncState(_ next: PhoneTwinStore.PersistedState, epoch: UInt64) throws {
+        try stateLock.withLock {
+            guard epoch == resetEpoch else { throw CancellationError() }
+            try store.saveState(next)
+            persisted = next
+        }
+    }
+
     private func ensureNotReset(_ expectedEpoch: UInt64) throws {
         let current = stateLock.withLock { resetEpoch }
         if current != expectedEpoch {
@@ -1215,6 +1267,8 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
         let manifestMs = durationMs(since: manifestStart)
         try ensureNotReset(startResetEpoch)
 
+        let oldMirror = stateLock.withLock { persisted }
+        let switching = oldMirror.phoneKey != nil && oldMirror.phoneKey != phoneKey
         // 2. Compute delta against currently applied manifest (if same phone and mirrored)
         let (prevManifest, prefsOverrideSha, prefsClearedOverride): (TwinManifest?, String?, Bool) = stateLock.withLock {
             guard persisted.mode == .mirrored && persisted.phoneKey == phoneKey else {
@@ -1234,11 +1288,19 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
             : (prefsOverrideSha ?? prevManifest?.prefsSha256)
         let effectiveNeedsPrefs = (manifest.prefsSha256 != nil) && (manifest.prefsSha256 != effectivePrevPrefs)
         let effectiveClearPrefs = (effectivePrevPrefs != nil) && (manifest.prefsSha256 == nil)
+        // Fetch the complete replacement, including same-named apps. Also remove
+        // old-only apps, except local drafts which belong to this Mac.
+        var removals = baseDelta.removedAppNames
+        if switching {
+            let drafts = previewDirtyScope?().dirtyUserApps ?? []
+            removals = PhoneTwinStore.computeDelta(previous: oldMirror.appliedManifest, next: manifest)
+                .removedAppNames.filter { !drafts.contains($0) }
+        }
         let delta = TwinDelta(
             addedOrUpdatedApps: baseDelta.addedOrUpdatedApps,
-            removedAppNames: baseDelta.removedAppNames,
+            removedAppNames: removals,
             needsPrefsFetch: effectiveNeedsPrefs,
-            clearPrefs: effectiveClearPrefs,
+            clearPrefs: effectiveClearPrefs || (switching && manifest.prefsSha256 == nil),
             unchangedAppCount: baseDelta.unchangedAppCount
         )
 
@@ -1246,7 +1308,7 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
         //    If `/apps/*` is blocked, still sync `prefs.blob` (`twin.home_layout`, `fp.names.*`) safely,
         //    surface `pendingChange`, and keep `appliedGeneration` at the last fully synced generation.
         if !force, let blockReason = dirtyBlockReason(for: delta, scope: previewDirtyScope?()) {
-            if delta.needsPrefsFetch || delta.clearPrefs {
+            if !switching && (delta.needsPrefsFetch || delta.clearPrefs) {
                 do {
                     try await applyPrefsOnlyWhileAppsDeferred(
                         phoneKey: phoneKey,
@@ -1404,10 +1466,7 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
             appliedPrefsSha256Override: nil,
             appliedPrefsClearedOverride: false
         )
-        try store.saveState(nextState)
-        stateLock.withLock {
-            persisted = nextState
-        }
+        try saveSyncState(nextState, epoch: startResetEpoch)
 
         let totalMs = durationMs(since: totalStart)
         let filesTotal = manifest.apps.count + (manifest.prefsSha256 != nil ? 1 : 0)
@@ -1474,10 +1533,7 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
             nextState.appliedPrefsSha256Override = prefsSha
             nextState.appliedPrefsClearedOverride = false
         }
-        try store.saveState(nextState)
-        stateLock.withLock {
-            persisted = nextState
-        }
+        try saveSyncState(nextState, epoch: startResetEpoch)
         let cache = store.cacheStats()
         let hasPrefs = !nextState.appliedPrefsClearedOverride
             && ((nextState.appliedPrefsSha256Override ?? nextState.appliedManifest?.prefsSha256) != nil)
@@ -1495,19 +1551,20 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
     /// When Preview's virtual disk (`emulator.disk`) already holds this exact `(phoneKey, generation, baseCommit)`,
     /// skips all redundant VSHM binary re-pushes (0 ms no-op).
     func reapplyCachedMirrorIfNeeded() async {
-        let (mode, phoneKey, manifest, inFlight, prefsOverrideSha, prefsClearedOverride) = stateLock.withLock {
-            (
-                persisted.mode,
-                persisted.phoneKey,
-                persisted.appliedManifest,
-                syncInFlight,
-                persisted.appliedPrefsSha256Override,
-                persisted.appliedPrefsClearedOverride
-            )
+        guard let applier else { return }
+        let snapshot: (PhoneTwinStore.PersistedState, UInt64)? = stateLock.withLock {
+            guard !syncInFlight, persisted.mode == .mirrored,
+                  selectedHandset != nil, selectedHandset == persisted.phoneKey,
+                  persisted.appliedManifest != nil else { return nil }
+            syncInFlight = true
+            return (persisted, resetEpoch)
         }
-        guard mode == .mirrored, let manifest, !inFlight, let applier else {
-            return
-        }
+        guard let (mirror, epoch) = snapshot else { return }
+        defer { finishSync() }
+        guard let manifest = mirror.appliedManifest else { return }
+        let phoneKey = mirror.phoneKey
+        let prefsOverrideSha = mirror.appliedPrefsSha256Override
+        let prefsClearedOverride = mirror.appliedPrefsClearedOverride
         let scope = previewDirtyScope?()
         if let phoneKey,
            let diskState = await applier.readPersistedTwinDiskState(),
@@ -1522,6 +1579,7 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
                 let item = TwinAppApplyItem(name: ".home", path: home.path, fileURL: store.blobURL(for: home.sha256),
                                             sha256: home.sha256, size: home.size)
                 do {
+                    try ensureNotReset(epoch)
                     try await applier.applyTwinDelta(addedOrUpdatedApps: [item], removedAppNames: [],
                         preservingDrafts: scope.dirtyUserApps, prefsFileURL: nil, clearPrefs: false)
                 } catch {
@@ -1558,6 +1616,7 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
                 let itemsToApply = scope?.hasFullOSOverride == true ? [] :
                     staging.appItems.filter { !protected.contains($0.name) }
                 let skippedApps = itemsToApply.count != staging.appItems.count
+                try ensureNotReset(epoch)
                 try await applier.applyTwinDelta(
                     addedOrUpdatedApps: itemsToApply,
                     removedAppNames: [],
@@ -1565,6 +1624,7 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
                     prefsFileURL: staging.prefsURL,
                     clearPrefs: prefsClearedOverride
                 )
+                try ensureNotReset(epoch)
                 if !skippedApps, let phoneKey {
                     await applier.writePersistedTwinDiskState(TwinDiskState(
                         phoneKey: phoneKey,
@@ -1572,6 +1632,7 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
                         baseCommit: manifest.baseCommit
                     ))
                 }
+                try ensureNotReset(epoch)
                 try store.commitStaging(staging)
                 onLog?("Phone Twin: re-applied cached mirror (gen \(manifest.stateGeneration), \(itemsToApply.count) apps) into Preview.")
             } catch {
@@ -1659,6 +1720,11 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
 
         return try await withCheckedThrowingContinuation { cont in
             stateLock.lock()
+            guard selectedHandset == phoneKey else {
+                stateLock.unlock()
+                cont.resume(throwing: CancellationError())
+                return
+            }
             manifestWaiters[reqID] = ManifestWaiter(phoneKey: phoneKey, continuation: cont)
             stateLock.unlock()
 
@@ -1709,6 +1775,11 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
                 continuation: cont
             )
             stateLock.lock()
+            guard selectedHandset == phoneKey else {
+                stateLock.unlock()
+                cont.resume(throwing: CancellationError())
+                return
+            }
             fetchTransfers[reqID] = transfer
             stateLock.unlock()
 
@@ -1742,7 +1813,7 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
 
     private func setPendingChange(_ change: TwinPendingChange, phoneKey: String) {
         publishStatus {
-            $0.phoneKey = phoneKey
+            guard $0.phoneKey == phoneKey else { return }
             $0.pendingChange = change
         }
     }
@@ -1762,7 +1833,8 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
             status = snapshot
         } else {
             DispatchQueue.main.async { [weak self] in
-                self?.status = snapshot
+                guard let self else { return }
+                self.status = self.statusSnapshot()
             }
         }
     }
