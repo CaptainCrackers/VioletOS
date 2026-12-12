@@ -264,6 +264,11 @@ pub fn screen_share_target_allowed(owner: &str, image: bool, privileged_caps: bo
     !(image && privileged_caps)
 }
 
+/// Unpair is authorized as a command from Settings, never a general setting.
+pub fn agent_command_setting_allowed(value: &str) -> bool {
+    !value.split_once(':').is_some_and(|(_, verb)| verb == "unpair")
+}
+
 /// Ok, or the answer that refuses the command.
 pub fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str> {
     let rule = match (verb, arg) {
@@ -276,6 +281,7 @@ pub fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str
         ("location", _) => FRONT | NOT_LOCKED | NOT_COVERED,
         // Screen-share revocation is always allowed from the app in front or system/USB.
         ("screenshot", Some("display")) => SYSTEM,
+        ("agent-unpair", _) => return if c.settings && c.front && !c.locked && !c.covered { Ok(()) } else { Err("error not allowed\n") },
         ("screen-access", Some("on" | "off")) => return if c.settings && c.front && !c.locked { Ok(()) } else { Err("error not allowed\n") },
         ("screen-share", Some("stop")) => FRONT | SYSTEM | USB,
         ("screen-share", _) => SYSTEM | USB,

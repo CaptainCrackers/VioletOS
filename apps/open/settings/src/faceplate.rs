@@ -42,6 +42,7 @@ use violet::{
 pub enum Action {
     System(Section),
     OpenAgent,
+    UnpairAgent,
     Sound,
     Brightness(u8),
     /// Violet Shield's link to the Mac, on or off.
@@ -154,6 +155,7 @@ enum Act {
     SavePreset,
     DropPreset(String),
     OpenAgent,
+    AskUnpairAgent,
     TryAgent,
     /// Hand the search that found nothing to the agent: "Add a setting: …".
     Ask,
@@ -506,7 +508,11 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
         // the power key. Screen access is a separate permission for its paired Mac.
         Page::Agent => {
             let mac = if st.agent_paired {
-                vec![(Row::new("Your Mac").caption("Paired"), Act::OpenAgent, Lamp::On), (Row::new("Relay").value(st.relay_at.clone()), Act::None, Lamp::None)]
+                vec![
+                    (Row::new("Your Mac").caption("Paired"), Act::OpenAgent, Lamp::On),
+                    (Row::new("Relay").value(st.relay_at.clone()), Act::None, Lamp::None),
+                    (Row::new("Unpair Mac").icon("close"), Act::AskUnpairAgent, Lamp::None),
+                ]
             } else {
                 vec![
                     (Row::new("Pair with your Mac").icon("qr").trail(Trail::Chevron), Act::OpenAgent, Lamp::None),
@@ -3008,6 +3014,14 @@ impl Menu {
                 None
             }
             Act::OpenAgent => Some(Action::OpenAgent),
+            Act::AskUnpairAgent => {
+                self.dialog = Some((Dialog::new(
+                    "Unpair this Mac?",
+                    "This Mac will lose access to your Violet. Your apps and files stay on the phone. You can pair again with a new code.",
+                    "Unpair", Tone::Fault,
+                ), Action::UnpairAgent));
+                None
+            }
             Act::Shield(on) => Some(Action::Shield(on)),
             Act::Relay(on) => Some(Action::Relay(on)),
             Act::Cellular(on) => Some(Action::Cellular(on)),
@@ -3911,6 +3925,38 @@ mod tests {
         n.drop.advance(later + std::time::Duration::from_secs(1));
         assert!(menu.tick());
         assert!(menu.notice.is_none());
+    }
+
+    #[test]
+    fn unpair_mac_is_visible_and_requires_confirmation() {
+        use std::time::Duration;
+        use violet::device::{TOUCH_DOWN, TOUCH_UP};
+        let _held = look::hold_worn();
+        look::wear(Settings::default());
+        let st = Status { agent_paired: true, ..Status::default() };
+        let mut menu = Menu::new();
+        menu.stack.push((Page::Agent, 0.0));
+        let (_, _, row) = row_middle(&menu, &st, |_, _, act| *act == Act::AskUnpairAgent);
+        assert_eq!(touch_at(&mut menu, &st, TOUCH_DOWN, 100.0, row), None);
+        assert_eq!(touch_at(&mut menu, &st, TOUCH_UP, 100.0, row), None);
+        let (d, action) = menu.dialog.as_ref().expect("the visible row opens confirmation");
+        assert_eq!(action, &Action::UnpairAgent);
+        assert_eq!(d.heading, "Unpair this Mac?");
+        d.rise.borrow_mut().advance(Instant::now() + Duration::from_secs(2));
+        let (_, keys) = d.frames(&menu.fonts);
+        touch_at(&mut menu, &st, TOUCH_DOWN, 100.0, keys[1] + 10.0);
+        assert_eq!(touch_at(&mut menu, &st, TOUCH_UP, 100.0, keys[1] + 10.0), None);
+        assert_eq!(fall_away(&mut menu), None, "Cancel sends no unpair command");
+        touch_at(&mut menu, &st, TOUCH_DOWN, 100.0, row);
+        touch_at(&mut menu, &st, TOUCH_UP, 100.0, row);
+        let d = &menu.dialog.as_ref().unwrap().0;
+        d.rise.borrow_mut().advance(Instant::now() + Duration::from_secs(2));
+        let (_, keys) = d.frames(&menu.fonts);
+        touch_at(&mut menu, &st, TOUCH_DOWN, 100.0, keys[0] + 10.0);
+        touch_at(&mut menu, &st, TOUCH_UP, 100.0, keys[0] + 10.0);
+        assert_eq!(fall_away(&mut menu), Some(Action::UnpairAgent));
+        let unpaired = page(Page::Agent, &Status::default());
+        assert!(!unpaired.iter().any(|part| matches!(part, Part::Rows { rows, .. } if rows.iter().any(|(_, a)| *a == Act::AskUnpairAgent))));
     }
 
     /// The dialog stands 12 from the foot and the sides, its keys 64 high and 2 apart

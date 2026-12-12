@@ -3499,6 +3499,10 @@ impl Runtime {
                 return self.sys_ui_tree();
             }
             // Explicit screen-share control: revoke immediately or query active share.
+            Some("agent-unpair") => {
+                self.ephemeral_settings.insert(String::from("agent.cmd"), alloc::format!("settings{}:unpair", sys::now_ns()));
+                String::from("ok\n")
+            }
             Some("screen-access") => {
                 let app = self.apps[i].as_ref().unwrap();
                 let image = !app.new_hash
@@ -4166,6 +4170,11 @@ impl Runtime {
         };
         if value.len() > 64 || words.next().is_some() {
             return String::from("error\n");
+        }
+        // Revocation must come through Settings' authorized command, never a
+        // generic setting another foreground application can write.
+        if key == "agent.cmd" && !super::sysui::agent_command_setting_allowed(value) {
+            return String::from("error use agent-unpair\n");
         }
         if is_ephemeral_setting(key) {
             self.ephemeral_settings.insert(String::from(key), String::from(value));

@@ -191,6 +191,14 @@ impl App {
             Action::OpenAgent => {
                 let _ = violet::sys("open /apps/agent");
             }
+            Action::UnpairAgent => {
+                let answer = violet::sys("agent-unpair");
+                if answer.trim() == "ok" {
+                    let _ = violet::sys("open /apps/agent");
+                } else {
+                    self.menu.tell("Could not unpair", "Try again in a moment");
+                }
+            }
             Action::Sound => self.refresh(),
             Action::Shield(on) => {
                 let answer = violet::sys(if on { "shield-link on" } else { "shield-link off" });

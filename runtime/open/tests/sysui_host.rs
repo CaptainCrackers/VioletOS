@@ -703,3 +703,24 @@ fn band_look_resolves_studio_elfenbein_dark_and_classic_ground_policy() {
     assert!(paper.non_classic && paper.ground.is_some());
 }
 
+
+#[test]
+fn agent_unpair_requires_unlocked_foreground_settings() {
+    use sysui::{Caller, may};
+    let mut settings = Caller { settings: true, system: true, front: true, ..Default::default() };
+    assert!(may("agent-unpair", None, &settings).is_ok());
+    settings.front = false;
+    assert!(may("agent-unpair", None, &settings).is_err());
+    settings.front = true;
+    settings.locked = true;
+    assert!(may("agent-unpair", None, &settings).is_err());
+    settings.locked = false;
+    settings.covered = true;
+    assert!(may("agent-unpair", None, &settings).is_err());
+    for c in [Caller::default(), Caller { front: true, ..Default::default() }, Caller { system: true, ..Default::default() }, Caller { usb: true, ..Default::default() }] {
+        assert!(may("agent-unpair", None, &c).is_err());
+    }
+    assert!(!sysui::agent_command_setting_allowed("forged:unpair"));
+    assert!(sysui::agent_command_setting_allowed("home:talk"));
+    assert!(sysui::agent_command_setting_allowed("settings:mute"));
+}

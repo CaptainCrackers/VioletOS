@@ -85,6 +85,7 @@ enum Msg {
 }
 
 /// What the phone remembers: its identity and the Mac it trusts.
+#[derive(Clone)]
 struct Saved {
     seed: [u8; 32],
     peer: Option<[u8; 32]>,
@@ -99,7 +100,11 @@ struct Saved {
 
 impl Saved {
     fn load() -> Saved {
-        let text = std::fs::read_to_string(SAVED).unwrap_or_default();
+        Self::load_from(SAVED)
+    }
+
+    fn load_from(path: &str) -> Saved {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
         let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(k).map(|v| v.trim().to_string()));
         let key = |k: &str| get(k).and_then(|h| secure::unhex(&h)).and_then(|v| <[u8; 32]>::try_from(v).ok());
         let mut s = Saved {
@@ -123,7 +128,7 @@ impl Saved {
             s.pairing = Some(secure::random());
         }
         if new_seed || old_pairing || legacy_relay {
-            s.save();
+            let _ = s.save_to(path);
         }
         s
     }
@@ -132,6 +137,12 @@ impl Saved {
     }
 
     fn save(&self) {
+        if let Err(e) = self.save_to(SAVED) {
+            println!("agent: could not save: {e}");
+        }
+    }
+
+    fn save_to(&self, path: &str) -> std::io::Result<()> {
         let mut t = format!("seed {}\nname {}\n", secure::hex(&self.seed), self.name.replace('\n', " "));
         if let Some(p) = self.peer {
             t += &format!("peer {}\npeer_name {}\n", secure::hex(&p), self.peer_name.replace('\n', " "));
@@ -142,9 +153,22 @@ impl Saved {
                 t += &format!("relay {}\n", r.replace('\n', ""));
             }
         }
-        if let Err(e) = std::fs::write(SAVED, t) {
-            println!("agent: could not save: {e}");
-        }
+        let next = format!("{path}.next");
+        std::fs::write(&next, t)?;
+        std::fs::rename(next, path)
+    }
+
+    /// Commit revocation before the running agent forgets its session. A failed
+    /// write leaves the trusted peer intact and reports failure to the person.
+    fn forget_peer_to(&mut self, path: &str) -> std::io::Result<()> {
+        let mut cleared = self.clone();
+        cleared.peer = None;
+        cleared.pairing = None;
+        cleared.peer_name.clear();
+        cleared.relay = None;
+        cleared.save_to(path)?;
+        *self = cleared;
+        Ok(())
     }
 }
 
@@ -1237,21 +1261,26 @@ impl Agent {
     }
 
     fn unpair(&mut self, tell: bool) {
+        if let Err(e) = self.saved.forget_peer_to(SAVED) {
+            println!("agent: could not unpair: {e}");
+            self.composer.message = "Could not unpair. Try again.".into();
+            self.dirty = true;
+            return;
+        }
         self.locomo = locomo::Locomo::default();
         self.locomo.status("Pair Violet Agent with the Mac to make songs.");
         if tell {
-            self.send_json(json!({"t": "unpair"}));
-            std::thread::sleep(Duration::from_millis(300));
+            self.send_json_sure(json!({"t": "unpair"}));
         }
         self.end_voice_session(false);
         println!("agent: unpaired");
         self.phone_epoch.fetch_add(1, Ordering::Relaxed);
         violet::sys("screen-access forget");
-        self.saved.peer = None;
-        self.saved.pairing = None;
-        self.saved.relay = None;
-        self.saved.peer_name.clear();
-        self.saved.save();
+        self.invitation = None;
+        self.composer = faceplate::Composer::new();
+        self.clear_staged_offer();
+        self.home_build = None;
+        let _ = violet::sys("set agent.build -");
         self.lines.clear();
         self.built = None;
         self.pending_send = None;
@@ -1403,6 +1432,10 @@ impl Agent {
             }
             "end" => {
                 self.end_voice_session(true);
+                true
+            }
+            "unpair" => {
+                self.unpair(true);
                 true
             }
             "offer_accept" => {
@@ -2868,6 +2901,42 @@ mod tests {
     use serde_json::Value;
 
     use crate::{link, secure, Activity, Agent};
+
+    #[test]
+    fn unpair_persists_without_network_and_survives_reload() {
+        let dir = std::env::temp_dir().join(format!("violet-unpair-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("agent");
+        let path = path.to_str().unwrap();
+        let mut saved = super::test_agent().saved;
+        saved.peer = Some([22; 32]);
+        saved.pairing = Some([23; 16]);
+        saved.peer_name = "Studio Mac".into();
+        saved.relay = Some("https://example.test".into());
+        saved.save_to(path).unwrap();
+        saved.forget_peer_to(path).unwrap();
+        let loaded = super::Saved::load_from(path);
+        assert_eq!(loaded.seed, saved.seed);
+        assert_eq!(loaded.name, saved.name);
+        assert!(loaded.peer.is_none());
+        assert!(loaded.pairing.is_none());
+        assert!(loaded.relay.is_none());
+        assert!(loaded.peer_name.is_empty());
+        assert!(!std::path::Path::new(&format!("{path}.next")).exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unpair_does_not_claim_success_if_revocation_cannot_be_saved() {
+        let mut saved = super::test_agent().saved;
+        saved.peer = Some([22; 32]);
+        saved.pairing = Some([23; 16]);
+        saved.peer_name = "Studio Mac".into();
+        assert!(saved.forget_peer_to("/dev/null/agent").is_err());
+        assert_eq!(saved.peer, Some([22; 32]));
+        assert_eq!(saved.pairing, Some([23; 16]));
+        assert_eq!(saved.peer_name, "Studio Mac");
+    }
 
     fn paired_sessions() -> (secure::Session, secure::Session, secure::Identity, [u8; 16]) {
         let phone = secure::Identity::from_seed([7; 32]);
