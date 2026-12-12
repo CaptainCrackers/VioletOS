@@ -245,6 +245,30 @@ class Bundle(unittest.TestCase):
         struct.pack_into("<I", hdr, 40, 4)
         return bytes(hdr) + bytes(kernel) + trailing
 
+    def test_fogona_requires_verified_touch(self):
+        import fogona_firmware
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "chipone_firmware.bin"
+            with self.assertRaises(FileNotFoundError):
+                fogona_firmware.require_touch(path)
+            for data in (b"", bytes(81076)):
+                path.write_bytes(data)
+                with self.assertRaises(ValueError):
+                    fogona_firmware.require_touch(path)
+
+    def test_fogona_refuses_missing_touch_before_signing(self):
+        firmware = b"known-good-controller-firmware"
+        with tempfile.TemporaryDirectory() as directory:
+            boot = Path(directory) / "boot.img"
+            out = Path(directory) / "out.vota"
+            boot.write_bytes(self._make_fogona_boot_v4(trailing=firmware))
+            with mock.patch("fogona_firmware.require_touch", return_value=firmware), \
+                    mock.patch.object(sign, "config") as signer:
+                with self.assertRaisesRegex(ValueError, "touchscreen firmware"):
+                    ota_bundle.main(["fogona", "--image", str(boot), "-o", str(out)])
+                signer.assert_not_called()
+                self.assertFalse(out.exists())
+
     def test_fogona_v4_bundle_and_cross_target_refusals(self):
         v4 = self._make_fogona_boot_v4(version=5, trailing=b"\x00" * 4096)
         self.assertEqual(phone_image.v4_payload_length(v4), 2 * phone_image.V4_PAGE_SIZE)

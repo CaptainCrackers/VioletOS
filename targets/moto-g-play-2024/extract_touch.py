@@ -1,12 +1,14 @@
 """Recover the Chipone firmware from the XT2413-2 RETUS U1TFS34.100-35-14-1-21 factory ZIP."""
 import argparse
-import hashlib
+import sys
 from pathlib import Path
 from zipfile import ZipFile
 
 
-DEST = Path(__file__).resolve().parents[2] / "build/moto-fogona/touch-ref/fw/chipone_firmware.bin"
-SHA256 = "ef7e85b58e73bad39121bb346ea268274a4ebbe9550d30c2cb8fe7dc802e8c2f"
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+from fogona_firmware import SHA256, touch_path, validate_touch
+
+DEST = touch_path()
 
 
 def extract(factory_zip):
@@ -28,8 +30,7 @@ def extract(factory_zip):
             if not 0 < remaining <= 4096:
                 raise ValueError("unexpected size of the compressed Chipone firmware blocks")
             data.extend(stream.read(remaining))  # the final block is uncompressed
-    if len(data) != 81076 or hashlib.sha256(data).hexdigest() != SHA256:
-        raise ValueError("extracted Chipone firmware does not match the handset trial")
+    validate_touch(data)
     return data
 
 

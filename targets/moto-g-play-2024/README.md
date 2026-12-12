@@ -47,7 +47,9 @@ curl -fL --retry 3 -C - -o "$factory_zip.part" \
 | Speaker amplifier profile | `service-ref/vendor-files/firmware/aw882xx_acf.bin` |
 | Speaker calibration | `service-ref/vendor-files/etc/acdbdata/bengal_idp/IDP_acdb_cal.acdb` |
 
-After the shared build prerequisites below, run the extractors for any missing inputs. Touch goes into the **current checkout** where the builder looks for it. WLAN and audio can be shared across worktrees. If the touch binary is already cached, a worktree can copy it to the same relative path under its own `build/moto-fogona/`.
+After the shared build prerequisites below, run the extractors for any missing inputs. Touch, WLAN and audio use the primary checkout's shared cache. The builder requires the verified Chipone firmware and checks that the kernel contains it. The OTA signer checks the kernel again.
+
+Before release, boot the exact candidate on a handset. Verify the controller reports a valid firmware ID and revision. Have a person swipe Home and tap an app on the glass. Confirm the screen responds, hardware press and release register, and touch errors stay at zero. USB-injected taps bypass the controller and cannot pass this check.
 
 ```sh
 py=build/sel4/venv/bin/python

@@ -233,6 +233,10 @@ def main(argv=None):
         layout = LAYOUT_QEMU
     elif a.target == "fogona":
         image = fogona_image(a.image or ROOT / "build/sel4/fogona/boot.img")
+        from fogona_firmware import require_touch, touch_path, verify_touch
+        from phone_image import V4_PAGE_SIZE
+        kernel_size, = struct.unpack_from("<I", image, 8)
+        verify_touch(image[V4_PAGE_SIZE:V4_PAGE_SIZE + kernel_size], require_touch(touch_path()))
         layout = LAYOUT_ANDROID_V4
     else:
         image = moto_image(a.image or ROOT / "build/sel4/moto/boot.img")

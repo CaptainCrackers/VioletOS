@@ -31,6 +31,7 @@ REPO = HERE.parents[1]
 if str(REPO / "tools") not in sys.path:
     sys.path.insert(0, str(REPO / "tools"))
 import violet_toolchain as tc
+from fogona_firmware import firmware_cache, require_touch, touch_path, verify_touch
 ARCH = "aarch64"
 ROOT_PA = 0xc0400000
 ROOT_BYTES = 0x200000
@@ -45,16 +46,6 @@ FOGONA_ABL_DTB_RESERVE = 0x00200000
 FOGONA_ABL_PAGE_GUARD = 4096
 FOGONA_ABL_BOOTCONFIG_RESERVE = 4096
 FOGONA_ABL_FDT_SAFETY_MARGIN = 8192
-
-
-def firmware_cache():
-    """build/moto-fogona in the primary checkout, shared by every worktree."""
-    try:
-        common = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
-                                cwd=REPO, capture_output=True, text=True, check=True).stdout.strip()
-        return Path(common).parent / "build/moto-fogona"
-    except (OSError, subprocess.CalledProcessError):
-        return REPO / "build/moto-fogona"
 
 
 CACHED = {
@@ -358,6 +349,8 @@ def make_vrk(path):
 
 
 def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmware=None, speaker_acdb=None, speaker_profile=None, audio_bench=False, cores=8, fp_probe=False, fp_service=False, fp_radio_raw=None, gpu_firmware=None, gpu_zap_dir=None, ipa_firmware=None, firmware_source="ufs", allow_any_signed_modem=True, initfs_layout="auto"):
+    touch_fw_path = touch_path()
+    touch_bytes = require_touch(touch_fw_path)
     if firmware_source not in ("ufs", "embed"):
         raise ValueError(f"unsupported firmware_source: {firmware_source!r}")
     if initfs_layout not in ("auto", "image", "ramdisk"):
@@ -594,16 +587,10 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
                 shutil.copy2(built_gputest, out / "gputest")
 
     # 4. Link the fogona ARM64 Image loader embedding kernel.elf, root.bin, initfs.cpio, vrk.bin,
-    #    and (when extracted from stock firmware) the Chipone ICNL9916C SRAM touch firmware.
+    #    and the Chipone ICNL9916C SRAM touch firmware.
     vrk_path = out / "vrk.bin"
     make_vrk(vrk_path)
-    touch_fw_path = REPO / "build/moto-fogona/touch-ref/fw/chipone_firmware.bin"
-    if touch_fw_path.exists():
-        touch_fw_inc = f'touch_fw_blob: .incbin "{touch_fw_path}"\ntouch_fw_blob_end:\n'
-    else:
-        print("Building without physical touch firmware. See targets/moto-g-play-2024/README.md.",
-              file=sys.stderr)
-        touch_fw_inc = 'touch_fw_blob:\ntouch_fw_blob_end:\n'
+    touch_fw_inc = f'touch_fw_blob: .incbin "{touch_fw_path}"\ntouch_fw_blob_end:\n'
     has_dsp_fw = (wlan_firmware is not None or audio_firmware is not None)
     use_ufs_fw = has_dsp_fw and firmware_source == "ufs"
     use_embed_lz4 = has_dsp_fw and firmware_source == "embed"
@@ -893,6 +880,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         ramdisk_bytes = b""
 
     image_bytes = image_bytes[:72] + hashlib.sha256(image_bytes).digest() + image_bytes[104:]
+    verify_touch(image_bytes, touch_bytes)
     pack_boot_v4(image_bytes, boot_img, ramdisk_bytes=ramdisk_bytes)
     pack_empty_init_boot_v4(out / "empty_init_boot.img")
     print(
