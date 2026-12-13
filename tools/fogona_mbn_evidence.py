@@ -105,7 +105,7 @@ def verify(data, reference, directory):
               'Certificate differs from reference trust anchors')
         for filename, cert in zip(('leaf', 'issuer', 'root'), chain):
             (directory / filename).write_bytes(openssl('x509', '-inform', 'DER', data=cert))
-        # Reference date for the SLQF cohort, 18 June 2025 UTC.
+        # Reference date for the 98d43 cohort, 18 June 2025 UTC.
         when = datetime.datetime(2025, 6, 18, tzinfo=datetime.timezone.utc)
         validation = subprocess.run(['openssl', 'verify', '-attime', str(int(when.timestamp())),
                                      '-CAfile', directory/'root', '-untrusted', directory/'issuer',
