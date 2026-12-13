@@ -7,7 +7,11 @@
 //!
 //!   update info               "slot=SECTORS running=a|b trial=0|1", or "slot=0"
 //!                             (no updates); trial=1: the running slot is not yet
-//!                             marked successful, and Storage refuses to write
+//!                             marked successful, and Storage refuses to write.
+//!                             Then " try=no" (this board cannot only try a system),
+//!                             "can", "checking" (this start is a try, not yet known to
+//!                             run well) or "on" (it runs well and can be kept). "error
+//!                             the slots cannot be read now": nothing is known by it
 //!   update manifest           the 512-byte manifest (Storage holds it until apply)
 //!   update check              the supervisor checks the manifest: "ok version=V system=S
 //!                             sectors=N key=K" (the image's sectors; the key ID)
@@ -18,12 +22,21 @@
 //!   update ask                for a system the phone's owner built (key ID 3), which
 //!                             the check refuses with 10 until the person has said yes:
 //!                             "ok pending", Display's prompt is up for the manifest held
+//!   update ask try            the same, but to try it: the next boot is that system, and
+//!                             the one after it this one again unless it is kept
+//!   update keep               "ok pending": Display asks about keeping the system that is
+//!                             being tried (Home and Settings). Its yes is the act: the
+//!                             answer "allowed" means that it is kept
 //!   update answer             "none", "pending", "allowed" or "denied": what came of the
 //!                             prompt this app raised
 //!   update can-back           "ok yes|no": the other slot holds a system that ran well
 //!   update back               "ok pending": Display asks about going back to it
 //!   update back-apply         the next boot is that system, once the person has said yes
 //!                             to this app
+//!
+//! While a system is only being tried (try=checking or on) the other slot is
+//! the one a restart goes back to: manifest, write, apply, ask and back answer
+//! "error trying a system" until it is kept or the phone has restarted.
 //!
 //! A refusal answers "error refused=N system=S sectors=N key=K" (N as in
 //! ota_verify, supervisor.c). The answer to a prompt is only told here: what
@@ -38,6 +51,7 @@
 use crate::protocol::*;
 use alloc::string::String;
 
+use super::sysui::System;
 use super::{trusted_ui, Files};
 
 /// Where `app` (/apps/NAME) stages each piece: /data/NAME.ota-staging.
@@ -60,7 +74,7 @@ mod slot {
     fn storage(op: u32, value: u32, count: u32) -> Message {
         super::super::data::app_call(op, value, count)
     }
-    pub fn info() -> u32 {
+    pub fn word() -> u32 {
         let r = storage(GET, SLOT, 0);
         if r.op == OK { r.value } else { 0 }
     }
@@ -92,10 +106,11 @@ mod slot {
 mod slot {
     use super::*;
     use super::super::data::{proto, update};
-    pub fn info() -> u32 {
+    pub fn word() -> u32 {
         match update(proto::UPDATE_INFO, "", &[]) {
             Ok((r, _)) if r.op == OK => r.value,
-            _ => 0,
+            Ok(_) => 0,
+            Err(_) => super::UNREAD,
         }
     }
     pub fn hash(first: u32, count: u32) -> Option<u32> {
@@ -129,6 +144,34 @@ pub fn allowed(path: &str) -> bool {
     path == super::wifi::SETTINGS_APP || path == super::appstore::INSTALLER || path == "/apps/home"
 }
 
+/// Of the slot's word (services/storage/slotwrite.rs INFO_*).
+const TRY: u32 = 1 << 29;
+const HELD: u32 = 1 << 28;
+const CAN_TRY: u32 = 1 << 27;
+const SIZE: u32 = CAN_TRY - 1;
+/// The whole word when Storage could not read the slots' records.
+const UNREAD: u32 = 1 << 30;
+fn try_state(info: u32) -> &'static str {
+    if info & TRY == 0 {
+        if info & CAN_TRY == 0 { "no" } else { "can" }
+    } else if info & HELD == 0 {
+        "checking"
+    } else {
+        "on"
+    }
+}
+/// The slot's word, 0 with no second slot. None: it cannot be told now.
+fn info() -> Option<u32> {
+    Some(slot::word()).filter(|&w| w != UNREAD)
+}
+/// The running system is only being tried: a restart goes back to the one before.
+/// None: it cannot be told now, which is not a no.
+pub fn trying() -> Option<bool> {
+    info().map(|w| w & TRY != 0)
+}
+pub const TRYING: &str = "error trying a system\n";
+pub const NOT_READ: &str = "error the slots cannot be read now\n";
+
 fn number(w: Option<&str>) -> Option<u32> {
     w.and_then(|w| w.parse::<u32>().ok()).filter(|&v| v < HASH)
 }
@@ -156,13 +199,14 @@ impl Verdict {
 }
 
 /// Put up `path`'s prompt about a whole system, unless it is up already.
-fn raise(path: &str, back: bool) -> String {
-    let up = if trusted_ui::system_ask(|a| a.asking(path, back)) { OK } else { trusted_ui::ask_system(path, back) };
-    String::from(match up {
-        OK => "ok pending\n",
-        INVALID if back => "error no previous system\n",
+fn raise(path: &str, what: System) -> String {
+    let up = if trusted_ui::system_ask(|a| a.asking(path, what)) { OK } else { trusted_ui::ask_system(path, what) };
+    String::from(match (up, what) {
+        (OK, _) => "ok pending\n",
+        (INVALID, System::Back) => "error no previous system\n",
+        (INVALID, System::Keep) => "error nothing to keep\n",
         // (the check went by the one an earlier update left in the slot)
-        INVALID => "error no manifest\n",
+        (INVALID, _) => "error no manifest\n",
         _ => "error busy\n",
     })
 }
@@ -194,21 +238,24 @@ pub fn command<'a>(path: &str, replaced: bool, fs: &mut Files, mut words: impl I
     if !allowed(path) {
         return String::from("error only Settings and the agent update the system\n");
     }
-    let info = slot::info;
     let chunk = staging(path);
-    const SIZE: u32 = !(3 << 30);
-    let r = match words.next() {
+    let verb = words.next();
+    if matches!(verb, Some("manifest" | "apply" | "ask" | "back" | "back-apply")) && trying() == Some(true) {
+        return String::from(TRYING);
+    }
+    let r = match verb {
         Some("info") => {
-            let v = info();
+            let Some(v) = info() else { return String::from(NOT_READ) };
             return if v & SIZE == 0 {
                 String::from("slot=0\n")
             } else {
-                alloc::format!("slot={} running={} trial={}\n", v & SIZE, if v >> 31 == 0 { 'a' } else { 'b' }, v >> 30 & 1)
+                alloc::format!("slot={} running={} trial={} try={}\n", v & SIZE, if v >> 31 == 0 { 'a' } else { 'b' }, v >> 30 & 1, try_state(v))
             };
         }
-        Some("manifest") => match info() & SIZE {
-            0 => Err("no slot"),
-            cap => {
+        Some("manifest") => match info().map(|v| v & SIZE) {
+            None => return String::from(NOT_READ),
+            Some(0) => Err("no slot"),
+            Some(cap) => {
                 let r = write(fs, &chunk, cap - 1, Some(512));
                 if r.is_ok() {
                     trusted_ui::system_replaced();
@@ -221,7 +268,12 @@ pub fn command<'a>(path: &str, replaced: bool, fs: &mut Files, mut words: impl I
                 if let Err(answer) = may_install(path, replaced) {
                     return answer;
                 }
-                write(fs, &chunk, sector, None)
+                let r = write(fs, &chunk, sector, None);
+                // (asked of Storage only then: an image is a thousand pieces)
+                if r.is_err() && trying() == Some(true) {
+                    return String::from(TRYING);
+                }
+                r
             }
             None => Err("usage: update write SECTOR"),
         },
@@ -243,23 +295,35 @@ pub fn command<'a>(path: &str, replaced: bool, fs: &mut Files, mut words: impl I
             return r.line();
         }
         Some("ask") => {
+            let what = match words.next() {
+                None => System::Install,
+                Some("try") => match info() {
+                    None => return String::from(NOT_READ),
+                    Some(v) if v & CAN_TRY != 0 => System::Try,
+                    Some(_) => return String::from("error this phone cannot try a system\n"),
+                },
+                Some(_) => return String::from("error usage: update ask [try]\n"),
+            };
             let held = Verdict::ask(CHECK);
             return if !held.owners() {
                 if held.ok() { String::from("error a release needs no approval\n") } else { held.line() }
-            } else if held.ok() && !trusted_ui::system_ask(|a| a.up()) {
-                // Approved already, and still the one held.
+            } else if what == System::Install && held.ok() && trusted_ui::system_ask(|a| a.may_install() && !a.up()) {
+                // Approved already, to be installed, and still the one held.
                 trusted_ui::system_ask(|a| {
-                    a.raised(path, false);
+                    a.raised(path, what);
                     a.closed(true);
                 });
                 String::from("ok pending\n")
             } else {
-                raise(path, false)
+                raise(path, what)
             };
         }
         Some("answer") => return String::from(trusted_ui::system_ask(|a| a.answer(path))) + "\n",
+        // Not the Agent: it speaks for a Mac, and this is for the person in front of the phone.
+        Some("keep") if path == super::appstore::INSTALLER => Err("only Settings and Home keep a system"),
+        Some("keep") => return raise(path, System::Keep),
         Some("can-back") => return String::from(if trusted_ui::can_go_back() { "ok yes\n" } else { "ok no\n" }),
-        Some("back") => return raise(path, true),
+        Some("back") => return raise(path, System::Back),
         Some("back-apply") => {
             if !trusted_ui::system_ask(|a| a.may_go_back(path)) {
                 return String::from("error not approved\n");
@@ -272,7 +336,7 @@ pub fn command<'a>(path: &str, replaced: bool, fs: &mut Files, mut words: impl I
             trusted_ui::system_ask(|a| a.used());
             return String::from("ok\n");
         }
-        _ => Err("usage: update info|manifest|check|write|hash|apply|ask|answer|can-back|back|back-apply"),
+        _ => Err("usage: update info|manifest|check|write|hash|apply|ask|keep|answer|can-back|back|back-apply"),
     };
     match r {
         Ok(n) => alloc::format!("ok {}\n", n),

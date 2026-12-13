@@ -239,18 +239,17 @@ pub fn screen_off() {
     s.system.closed(false);
     call(Message::new(EXECUTE, SCREEN_SYNC, SYNC_ASLEEP));
 }
-/// Ask the person, for the app at `by`, about the owner's system whose
-/// manifest Storage holds, or (`back`) about going back to the previous one.
+/// Ask the person, for the app at `by`, about a whole system (`what`): the
+/// owner's whose manifest Storage holds, the one being tried or the previous one.
 /// Display words the prompt and tells Storage of a yes; `system_ask` only
 /// hears of it. OK, DENIED (not now) or INVALID (nothing to ask about).
-pub fn ask_system(by: &str, back: bool) -> u32 {
-    let cap = if back { sysui::CAP_OS_BACK } else { sysui::CAP_OWNER_OS };
+pub fn ask_system(by: &str, what: sysui::System) -> u32 {
     if st().consent.prompt.is_some() {
         return DENIED;
     }
-    let r = call(Message::new(EXECUTE, SCREEN_PROMPT, cap).with_arg(sysui::SystemAsk::PID));
+    let r = call(Message::new(EXECUTE, SCREEN_PROMPT, what.cap()).with_arg(sysui::SystemAsk::PID));
     if r.op == OK {
-        st().system.raised(by, back);
+        st().system.raised(by, what);
         note("system prompt");
     }
     r.op
@@ -840,6 +839,10 @@ impl Runtime {
             let allow = events & EV_ALLOW != 0;
             st().system.closed(allow);
             note(if allow { "system approved" } else { "system not approved" });
+            if st().system.kept() && self.overlay.left_alone {
+                // Its slot is marked: what was left alone for the system before is this one's now.
+                self.overlay_load();
+            }
         } else if events & EV_ANSWER != 0 && st().enroll_prompt.as_ref().is_some_and(|(p, _, _)| *p == answered) {
             let (_, pubkey, mac_name) = st().enroll_prompt.take().unwrap();
             let allow = events & EV_ALLOW != 0;

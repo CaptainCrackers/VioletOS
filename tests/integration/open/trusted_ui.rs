@@ -99,14 +99,13 @@ pub fn screen_off() {
     crate::display::blank();
 }
 /// trusted_ui.rs `ask_system`, `system_ask`, `system_replaced` and `can_go_back`.
-pub fn ask_system(by: &str, back: bool) -> u32 {
-    let cap = if back { sysui::CAP_OS_BACK } else { sysui::CAP_OWNER_OS };
+pub fn ask_system(by: &str, what: sysui::System) -> u32 {
     if with(|s| s.consent.prompt.is_some()) {
         return DENIED;
     }
-    let r = call(Message::new(EXECUTE, SCREEN_PROMPT, cap).with_arg(sysui::SystemAsk::PID));
+    let r = call(Message::new(EXECUTE, SCREEN_PROMPT, what.cap()).with_arg(sysui::SystemAsk::PID));
     if r.op == OK {
-        with(|s| s.system.raised(by, back));
+        with(|s| s.system.raised(by, what));
         crate::log!("trusted ui: system prompt");
     }
     r.op

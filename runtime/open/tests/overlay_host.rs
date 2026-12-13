@@ -417,6 +417,23 @@ fn base_os_digest_mismatch_and_os_update_auto_invalidation() {
     assert_eq!(plan.invalidated_os_update, vec![String::from("home")]);
     assert!(plan.to_mount.is_empty());
     assert!(!rebooted.is_authentic("/apps/home", &v1_meta.sha256));
+
+    // While that system is only being tried, what is there is the other one's: none of it runs,
+    // none of it is dropped, and the Mac and its floors are as they were.
+    let mut trying = State::parse_state(&saved, os_v2);
+    assert!(!trying.leave_alone(Some(false)) && !trying.left_alone, "kept, or an ordinary update");
+    // (a slot's record that cannot be read at the start is no reason to drop them)
+    let mut untold = State::parse_state(&saved, os_v2);
+    assert!(untold.leave_alone(None) && untold.left_alone);
+    assert!(trying.leave_alone(Some(true)) && trying.left_alone);
+    assert!(trying.active.is_empty() && !trying.is_authentic("/apps/home", &v1_meta.sha256));
+    assert!(trying.enrolled.is_some() && trying.last_seq_for("home") == 1);
+    let plan = trying.reconcile_on_boot(Arch::Aarch64);
+    assert!(plan.invalidated_os_update.is_empty() && plan.rollback_probation.is_none() && plan.to_mount.is_empty());
+    // Back on the system before, its app is there; a try of that same system runs it too.
+    let mut back = State::parse_state(&saved, os_v1);
+    assert!(!back.leave_alone(Some(true)) && !back.leave_alone(None) && !back.left_alone);
+    assert_eq!(back.reconcile_on_boot(Arch::Aarch64).to_mount, vec![String::from("home")]);
 }
 
 #[test]

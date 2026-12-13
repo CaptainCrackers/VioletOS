@@ -647,12 +647,43 @@ copy second, and flushes and rereads each change. It checks both header
 and entry CRCs. An interrupted update can resume from the valid copy.
 The data volume stays on LUN 4. In USB status, `mark_attempts` counts
 requests. `mark_result` is 0 before a request finishes, 1 for an already
-healthy slot, 2 for a completed write, and 3 for a refused or failed mark.
+healthy slot, 2 for a completed write, 3 for a refused or failed mark, and 4
+for a try that ran well and was left unmarked.
 
 On November 30 the first installed mark changed both GPT copies. Bootloader
 Fastboot reported `slot-successful:b: yes` and six retries. After another
 normal boot, Storage reported result 1 and Fastboot still reported six
 retries. Slot A also remained successful.
+
+## Trying a system first
+
+A system that its owner only tries (`update ask try`) is switched to like any
+other, with two bytes written differently: its slot gets one boot try
+(byte 54 is `0x0f`, not `0x37`) and the proven slot priority 1, not 2
+([slot_health.rs](slot_health.rs) `TRY_ATTR`). Its first start spends the try.
+The bootloader finds none left at the next one, makes the slot unbootable and
+starts the other slot, with no code of VioletOS involved.
+
+A start is a try while the running slot is active, not successful and has at
+most one try left, and the other slot is successful, not active and has
+priority 1. Every other switch writes priority 2, a kept slot is successful,
+and the bootloader gives a slot it goes back to seven tries and clears its
+successful bit, so it is on trial itself until its next mark.
+
+The supervisor’s mark request then writes nothing and answers “held”. If the
+other slot’s record cannot be read, it fails rather than marks. The owner’s
+yes on Display marks the slot as above, and both GPT copies are read back.
+
+- An older system knows no tries and marks itself, so it stays without asking.
+  The other slot is untouched, and Settings still goes back.
+- A start in the bootloader’s charger mode ignores tries: a phone that was off
+  and is started by its charger may start the tried system once more.
+- After going back, updates are refused for about 20 s, until the mark.
+
+`tests/integration/storage/fogona_slot.rs` checks the records with the power
+cut at every write, and `tests/integration/scenarios/try_first.rs` the phone.
+One try and priority 1 come from reading the bootloader’s code and have not
+been tried on a handset yet.
 
 ## Going back by itself
 
@@ -667,7 +698,8 @@ that in every build:
    `wlan/bootstrap.c`, `fp_probe.c`) leave it armed if the loader did.
 2. The supervisor's health check serves it every 100 ms, not the timekeeper,
    which would go on if the supervisor were stuck.
-3. The mark switches it off for good, about 20 s after the components start.
+3. The mark switches it off for good, about 20 s after the components start,
+   and so does a try that would have been marked then (`mark_result` 4).
    So does a refused mark if the slot is not known to be on trial, as for a
    RAM trial. On a known trial a refused mark (a disk that cannot be written)
    leaves it on: Storage is asked again, and the limit below ends the start.
@@ -687,7 +719,8 @@ marked, so on a trial the limit ends it too.
 It is not served for life, because then every long wait of the supervisor
 (the digest of an update, a flush, a sleep added later) could reset a phone
 that works. A kernel halt resets through PSCI in any case. The price is that
-a marked system that freezes later stays frozen.
+a marked system that freezes later stays frozen, and so does a try; holding
+Power restarts it, and a try then goes back.
 
 `--timeout-sec` builds serve it from the timekeeper with a 12 s bite and
 never switch it off.

@@ -476,6 +476,8 @@ pub struct State {
     pub rollback_count: u32,
     pub last_rollback_reason: String,
     pub allow_agent_recovery: bool,
+    /// What is kept in /data is another system's and is not touched (`leave_alone`).
+    pub left_alone: bool,
 }
 
 impl State {
@@ -798,6 +800,21 @@ impl State {
         plan
     }
 
+    /// While a system is only being tried (`trying`), or while that cannot be
+    /// told (None): what is kept was made for the one that a restart goes back
+    /// to, so nothing of it is mounted, dropped or saved. False, and nothing
+    /// changed, when all of it is for this very system.
+    pub fn leave_alone(&mut self, trying: Option<bool>) -> bool {
+        if trying == Some(false) || self.active.values().all(|ov| ov.meta.base_os_digest == self.base_os_digest) {
+            return false;
+        }
+        self.active.clear();
+        self.probation_active = false;
+        self.probation_app = None;
+        self.left_alone = true;
+        true
+    }
+
     /// Revert a single app overlay back to stock `initfs`. Preserves `last_seq` floor.
     pub fn revert_app(&mut self, app_name: &str) -> bool {
         let path = app_path(app_name);
@@ -933,7 +950,7 @@ impl State {
 #[cfg(target_os = "none")]
 mod runtime_impl {
     use super::*;
-    use super::super::{sentinel, sys, trusted_ui, MAX_APPS};
+    use super::super::{sentinel, sys, trusted_ui, update, MAX_APPS};
     use crate::log;
 
     extern "C" {
@@ -947,6 +964,9 @@ mod runtime_impl {
     impl super::super::Runtime {
         /// Persist `/data/.overlays/state` (creating `/data/.overlays` if needed).
         fn overlay_save_state(&mut self) {
+            if self.overlay.left_alone {
+                return;
+            }
             if !self.fs.is_dir(OVERLAY_DIR) {
                 let _ = self.fs.mkdir(OVERLAY_DIR);
             }
@@ -960,6 +980,10 @@ mod runtime_impl {
             let raw = self.fs.with(STATE_FILE, |d| core::str::from_utf8(d).ok().map(String::from)).flatten();
             let Some(text) = raw else { return };
             self.overlay = State::parse_state(&text, base);
+            if self.overlay.leave_alone(update::trying()) {
+                log!("overlay: the apps of the system before are left alone");
+                return;
+            }
             let plan = self.overlay.reconcile_on_boot(Arch::current());
             let mut dirty = false;
 
@@ -1126,7 +1150,18 @@ mod runtime_impl {
         /// `/dev/violet/sys` command handler for `overlay ...`.
         pub fn overlay_command<'a>(&mut self, caller_slot: usize, mut words: impl Iterator<Item = &'a str>) -> String {
             let caller_path = self.apps[caller_slot].as_ref().map_or(String::new(), |a| a.path.clone());
-            match words.next() {
+            let verb = words.next();
+            if matches!(verb, Some("enroll" | "revoke" | "revert" | "revert-all" | "apply")) {
+                match update::trying() {
+                    // What is kept in /data belongs to the system a restart goes back to.
+                    Some(true) => return String::from(update::TRYING),
+                    None => return String::from(update::NOT_READ),
+                    // (left alone only because that could not be told at the start)
+                    Some(false) if self.overlay.left_alone => self.overlay_load(),
+                    Some(false) => {}
+                }
+            }
+            match verb {
                 Some("status") => {
                     let enrolled = self.overlay.enrolled.as_ref();
                     let mac = enrolled.map_or("none", |k| k.mac_name.as_str());

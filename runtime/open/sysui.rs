@@ -129,53 +129,99 @@ impl Consent {
     }
 }
 
-/// The prompt about a whole system (update.rs `update ask` and `update back`):
+/// What a prompt about a whole system asks for (update.rs): installing the
+/// owner's that waits, only trying it, keeping the one being tried, or going
+/// back to the one before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum System {
+    Install,
+    Try,
+    Keep,
+    Back,
+}
+impl System {
+    pub fn cap(self) -> u32 {
+        match self {
+            System::Install => CAP_OWNER_OS,
+            System::Try => CAP_OWNER_TRY,
+            System::Keep => CAP_OS_KEEP,
+            System::Back => CAP_OS_BACK,
+        }
+    }
+    /// It is about the manifest that waits in Storage.
+    fn waits(self) -> bool {
+        matches!(self, System::Install | System::Try)
+    }
+}
+
+/// The prompt about a whole system (update.rs `update ask`, `keep` and `back`):
 /// which app raised it and what came of it, for that app alone to hear. It
 /// decides nothing: Display records the person's yes in Storage itself.
 #[derive(Default)]
 pub struct SystemAsk {
     by: String,
-    back: bool,
-    /// None: never asked, or what was asked about is no longer there.
+    /// What was asked, and what came of it. None: never asked, or what was
+    /// asked about is no longer there.
+    what: Option<System>,
     answer: Option<Decision>,
+    /// The last yes that Storage holds for the manifest waiting there, and to
+    /// which of the two it was: an install is not asked about twice, but a yes
+    /// to a try is none to an install.
+    yes: Option<System>,
 }
 impl SystemAsk {
     /// The pid Display shows the prompt for: no app's.
     pub const PID: u32 = 0x7fff_fffd;
-    pub fn raised(&mut self, by: &str, back: bool) {
-        *self = SystemAsk { by: String::from(by), back, answer: Some(Decision::Prompt) };
+    pub fn raised(&mut self, by: &str, what: System) {
+        // (asked anew, only the answer to come counts)
+        let yes = self.yes.filter(|_| !what.waits());
+        *self = SystemAsk { by: String::from(by), what: Some(what), answer: Some(Decision::Prompt), yes };
     }
     pub fn up(&self) -> bool {
         self.answer == Some(Decision::Prompt)
     }
     /// `by`'s own prompt is up already.
-    pub fn asking(&self, by: &str, back: bool) -> bool {
-        self.up() && self.by == by && self.back == back
+    pub fn asking(&self, by: &str, what: System) -> bool {
+        self.up() && self.by == by && self.what == Some(what)
     }
     /// The prompt is gone, with the person's yes or without it.
     pub fn closed(&mut self, allow: bool) {
         if self.up() {
             self.answer = Some(if allow { Decision::Allow } else { Decision::Deny });
+            if allow && self.what.is_some_and(System::waits) {
+                self.yes = self.what;
+            }
         }
+    }
+    /// The person said yes to installing the system that waits, and it still waits.
+    pub fn may_install(&self) -> bool {
+        self.yes == Some(System::Install)
+    }
+    /// The prompt just answered was a yes to keeping the system being tried.
+    pub fn kept(&self) -> bool {
+        self.what == Some(System::Keep) && self.answer == Some(Decision::Allow)
     }
     /// Another manifest took the place of the one asked about. True: its
     /// prompt is still up and has to go.
     pub fn replaced(&mut self) -> bool {
-        let up = self.up() && !self.back;
+        let waited = self.what.is_some_and(System::waits);
+        let up = self.up() && waited;
         if up {
             self.closed(false);
-        } else if !self.back {
+        } else if waited {
             self.answer = None;
         }
+        self.yes = None;
         up
     }
     /// The yes was used: the next system is asked about again.
     pub fn used(&mut self) {
         self.answer = None;
+        self.yes = None;
     }
     /// `by` asked to go back, and the person said yes.
     pub fn may_go_back(&self, by: &str) -> bool {
-        self.back && self.by == by && self.answer == Some(Decision::Allow)
+        self.what == Some(System::Back) && self.by == by && self.answer == Some(Decision::Allow)
     }
     pub fn answer(&self, by: &str) -> &'static str {
         match self.answer.filter(|_| self.by == by) {
