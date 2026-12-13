@@ -451,6 +451,38 @@
       "rights": "rw"
     },
     {
+      "owner": "audio",
+      "pa": "0x491a0000",
+      "va": "0x09100000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "audio",
+      "pa": "0x491a4000",
+      "va": "0x09104000",
+      "bits": 12,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "audio",
+      "pa": "0x491b0000",
+      "va": "0x09110000",
+      "bits": 16,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
+      "owner": "audio",
+      "pa": "0x491c0000",
+      "va": "0x09120000",
+      "bits": 16,
+      "frames": 1,
+      "rights": "rw"
+    },
+    {
       "owner": "storage",
       "pa": "0x49200000",
       "va": "0x0b000000",

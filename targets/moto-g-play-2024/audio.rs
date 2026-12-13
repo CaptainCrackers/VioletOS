@@ -229,3 +229,7 @@ pub fn request() -> Option<u32> {
     Some(read(25))
 }
 pub fn debug(_: u32, _: u32) {}
+
+pub fn full_range() -> bool {
+    false
+}
