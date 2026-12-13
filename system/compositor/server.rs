@@ -703,6 +703,7 @@ pub struct Display {
     /// (9 Dec) The agent's key stands at the foot of Home and Home is in front (SYNC tail[7] bit
     /// 2): no droplet there.
     key_home: bool,
+    chat_tab: bool,
     agent_was_front: bool,
     /// Notifications and Shield warnings, the lock screen's counts.
     counts: (u32, u32),
@@ -826,6 +827,7 @@ impl Display {
             drop_top: false,
             words: trusted::Words::NONE,
             key_home: false,
+            chat_tab: false,
             agent_was_front: false,
             counts: (0, 0),
             focused: false,
@@ -1527,6 +1529,7 @@ impl Display {
         self.island.update([m.data[28], m.data[29], m.data[30], m.data[31]], m.tail[4] & VOICE_ACTIVE != 0);
         self.drop_top = m.tail[7] & 1 != 0;
         self.key_home = m.tail[7] & 4 != 0;
+        self.chat_tab = m.value & SYNC_CHAT_TAB != 0;
         // (never while a prompt or the screenshot's confirmation is up: its keys stay where
         // they were drawn)
         if self.ui.prompt.is_none() && !self.ui.snapshot_prompt {
@@ -2208,13 +2211,11 @@ impl Display {
     #[inline(never)]
     fn settle_droplet(&mut self, mode: Mode, now: u64, fresh: bool) {
         let agent_front = &self.band.title[..self.band.len] == b"AGENT";
-        // (the agent gone, it waits for the liquid round the screen to drain back into it: one
-        // movement into the edge)
-        // (9 Dec: not on Home while the agent's key stands at its foot, Faceplate os/agentkey.js:
-        // the key says what the agent does there, and a tap on it opens the agent)
-        let want = self.over_app && self.focused && !self.off && mode == Mode::App && (self.voice.active || self.edge.draining()) && !agent_front && !self.key_home;
+        let bottom = self.chat_tab && !self.voice.active;
+        let want = self.over_app && self.focused && !self.off && mode == Mode::App && !agent_front
+            && (self.chat_tab || ((self.voice.active || self.edge.draining()) && !self.key_home));
         let before = (self.droplet.phase, self.droplet.visible(), self.droplet.waiting());
-        self.droplet.set_top(self.drop_top);
+        let placed = self.droplet.place(bottom, self.drop_top);
         // the agent's page has left (its key, or the power key pressed twice): it runs back into
         // the liquid in one movement, and the liquid with it into the edge if the agent has gone
         // too (rounds 33 and 34)
@@ -2223,8 +2224,8 @@ impl Display {
         let lip_closing = self.droplet.phase == ui::droplet::CLOSING;
         if self.agent_was_front && !agent_front && !lip_closing && self.over_app && self.focused && !self.off && mode == Mode::App {
             match self.droplet.tracked() {
-                Some((p, v)) => self.droplet.close_from(!self.voice.active, p, v),
-                None => self.droplet.close(!self.voice.active),
+                Some((p, v)) => self.droplet.close_from(!self.voice.active && !bottom, p, v),
+                None => self.droplet.close(!self.voice.active && !bottom),
             }
             // held until the app now in front has handed over a frame (what is given back around
             // the liquid comes from its surface, which until then holds the agent's last frame),
@@ -2246,14 +2247,14 @@ impl Display {
         }
         self.agent_was_front = agent_front;
         self.droplet.set_answered(self.island.answered);
-        if !self.voice.active {
+        if !self.voice.active && !bottom {
             self.droplet.go_too();
         }
         // (the liquid edge its form: calm from its first frame out, os/agent.js `show`; Studio's
         // dots white)
         self.droplet.calm = self.edge_on || self.edge.visible();
         self.droplet.dots_ink = if self.band.studio { 0xffff_ffff } else { ui::DOTS_ACCENT };
-        if want {
+        if want && placed {
             self.droplet.show();
         } else if !self.droplet.covers() {
             self.droplet.hide();
@@ -2384,7 +2385,7 @@ impl Display {
         match m.value {
             LIP_HOLD if able && (agent_front || held) => {
                 now_print |= self.droplet.phase != ui::droplet::TRACK;
-                let _ = self.droplet.track(x.clamp(-2.0, 2.0), !self.voice.active);
+                let _ = self.droplet.track(x.clamp(-2.0, 2.0), !self.voice.active && !self.chat_tab);
             }
             LIP_BACK if held => self.droplet.track_back(x, m.data[0] != 0),
             LIP_CLOSE if held => {
@@ -2507,7 +2508,7 @@ impl Display {
         }
         let drawn_now = self.droplet.visible() && !self.droplet.waiting();
         let was = printed().visible() && printed().alpha() > 0.0;
-        let top_drop = (drawn_now && self.droplet.top()) || (was && printed().top());
+        let top_drop = (drawn_now && self.droplet.horizontal()) || (was && printed().horizontal());
         let (band_want, drop_want) = (self.band_dirty || top, self.drop_dirty || force || ring_left);
         let job = job_buf();
         // (pouring, the band's rows are not given back: the surface holds the agent's page by
@@ -2564,6 +2565,11 @@ impl Display {
         let height = rows_rendered.max(drop_span.1).min(H);
         if alpha_layer {
             hw.set_overlay_height(height);
+            // A stationary tab still needs a full-height plane, but changing
+            // the header alone must not dirty all the rows down to the tab.
+            if !jd && left.is_empty() && !ring_left && self.comp.ring == [0; 4] {
+                drop_span = (H, 0);
+            }
         }
         if !replace {
             hw.scanout_sync_back();
@@ -2880,17 +2886,17 @@ impl Display {
             let walpha = if j.was { printed().alpha() } else { 0.0 };
             let side = |o: &ui::droplet::Outline, on: bool| if on && !j.top { o.at((y as f32 + 0.5) / 2.0) * 2.0 } else { 0.0 };
             let (sn, sw) = (side(&j.on, j.now), side(&j.ow, j.was));
-            let cover = |x: u32, reach: f32, col: Option<&[f32]>| match col {
-                Some(c) => (c.get(x as usize).copied().unwrap_or(0.0) - y as f32).clamp(0.0, 1.0),
+            let cover = |x: u32, reach: f32, col: Option<&[f32]>, depth: u32| match col {
+                Some(c) => (c.get(x as usize).copied().unwrap_or(0.0) - depth as f32).clamp(0.0, 1.0),
                 None => (x as f32 + 1.0 - (W as f32 - reach)).clamp(0.0, 1.0),
             };
             for x in a..b {
-                let now = if j.now { cover(x, sn, cn) } else { 0.0 };
+                let now = if j.now { cover(x, sn, cn, self.droplet.row_depth(y)) } else { 0.0 };
                 row[x as usize] = if now >= 1.0 {
                     0xff00_0000 | colour
                 } else {
                     let cur = hw.scanout().get((y * W + x) as usize).copied().unwrap_or(0);
-                    if now <= 0.0 { cur } else { ui::regrow(cur, was_colour, if j.was { cover(x, sw, cw) * walpha } else { 0.0 }, colour, now) }
+                    if now <= 0.0 { cur } else { ui::regrow(cur, was_colour, if j.was { cover(x, sw, cw, printed().row_depth(y)) * walpha } else { 0.0 }, colour, now) }
                 };
             }
             // On copied scanout the old page is already visible, including its

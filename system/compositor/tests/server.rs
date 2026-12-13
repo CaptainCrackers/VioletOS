@@ -4140,3 +4140,58 @@ fn in_studio_dark_a_prompt_keeps_light_band_ink() {
     let bright: usize = (16..48).map(|y| (30..130).filter(|&x| ui::luma(p.pixel(x, y)) > 200).count()).sum();
     assert!(bright > 150, "Studio dark prompt band must keep light ink ({bright})");
 }
+
+#[test]
+fn idle_chat_pulls_up_returns_down_and_trades_edges_with_voice() {
+    if !cfg!(band_over_app) { return; }
+    let (mut d, mut p) = phone(None);
+    let bg = 0xfff3_f2ed;
+    p.surface.fill(bg);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    let tick = |d: &mut Display, p: &mut Phone, title: &str, voice, n| {
+        let mut events = 0;
+        for _ in 0..n {
+            p.now += 16_700_000;
+            events |= sync_voice(d, p, SYNC_APP | SYNC_FOCUSED | SYNC_CHAT_TAB, title, voice, 0, 0).arg;
+            assert!(p.pixel(360, 1596) == bg || p.pixel(716, 595) == bg || title == "AGENT");
+        }
+        events
+    };
+    tick(&mut d, &mut p, "Home", 0, 60);
+    assert_eq!(p.pixel(360, 1596), 0xff00_0000);
+    assert_eq!(p.pixel(716, 595), bg);
+    let count = p.put_px;
+    tick(&mut d, &mut p, "Home", 0, 10);
+    assert_eq!(p.put_px, count, "no constant idle repaint");
+    assert!(!tap(&mut d, &mut p, 360, 1530).is_empty());
+    assert!(!tap(&mut d, &mut p, 70, 1595).is_empty());
+    tick(&mut d, &mut p, "Home", VOICE_ACTIVE, 70);
+    assert_eq!(p.pixel(360, 1596), bg);
+    assert_eq!(p.pixel(716, 595), 0xff00_0000);
+    tick(&mut d, &mut p, "Home", 0, 70);
+    for (distance, opens) in [(48, false), (550, true)] {
+        for k in 0..=12 {
+            p.now += 25_000_000;
+            assert!(finger(&mut d, &mut p, 360, 1594 - distance * k / 12, true).is_empty());
+        }
+        p.now += 200_000_000;
+        finger(&mut d, &mut p, 360, 1594 - distance, false);
+        let events = tick(&mut d, &mut p, "Home", 0, if opens { 1 } else { 60 });
+        assert_eq!(events & EV_AGENT_OPEN != 0, opens);
+        assert_eq!(events & EV_AGENT_AWAY, 0);
+    }
+    agent_page(&mut p);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    tick(&mut d, &mut p, "AGENT", 0, 60);
+    assert_eq!(p.pixel(360, 1596), AGENT_PAGE);
+    lip(&mut d, &mut p, LIP_HOLD, -0.4, false);
+    p.surface.fill(bg);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    assert_eq!(p.pixel(360, 300), bg);
+    assert_ne!(p.pixel(360, 1450), bg);
+    lip(&mut d, &mut p, LIP_CLOSE, -2.0, true);
+    tick(&mut d, &mut p, "Home", 0, 65);
+    assert_eq!(p.pixel(360, 1596), 0xff00_0000);
+    assert_eq!(p.pixel(360, 1450), bg);
+    assert_eq!(p.pixel(716, 595), bg);
+}

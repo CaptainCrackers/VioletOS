@@ -1419,6 +1419,7 @@ pub mod droplet {
         pub phase: u8,
         /// At the top edge (round 33) rather than beside the power key.
         top: bool,
+        bottom: bool,
         out: Spr,
         plateau: Spr,
         cy: Spr,
@@ -1545,7 +1546,7 @@ pub mod droplet {
     impl Droplet {
         pub const fn new() -> Self {
             Droplet {
-                phase: HIDDEN, top: false, out: Spr::at(0.0), plateau: Spr::at(SIDE.plateau), cy: Spr::at(KEY_Y), wobble: Spr::at(0.0),
+                phase: HIDDEN, top: false, bottom: false, out: Spr::at(0.0), plateau: Spr::at(SIDE.plateau), cy: Spr::at(KEY_Y), wobble: Spr::at(0.0),
                 pour: Spr::at(0.0), from: (0.0, 0.0, KEY_Y, SIDE.shoulder), alpha: 1.0, arrived: false, fade_t: 0.0, late: false,
                 close_t: 0.0, going: false, waiting: false, close_p: 1.0, close_tau: CLOSE_TAU, lip_base: 1.0, page_wait: false, leaving: false, leave_t: 0.0, leave_tau: CLOSE_TAU, leave_from: (0.0, 0.0),
                 hint: Spr::at(0.0), answered: false, start: (0.0, 0.0), held_cy: KEY_Y,
@@ -1554,24 +1555,25 @@ pub mod droplet {
         }
 
         fn g(&self) -> Shape {
-            if self.top { TOP } else { SIDE }
+            if self.bottom { Shape { mid: W / 2.0, ..SIDE } } else if self.top { TOP } else { SIDE }
         }
         /// The edge's length and the screen's depth from it (logical px).
         fn along(&self) -> f32 {
-            if self.top { W } else { H }
+            if self.horizontal() { W } else { H }
         }
         fn depth(&self) -> f32 {
-            if self.top { H } else { W }
+            if self.horizontal() { H } else { W }
         }
         /// A logical point in the edge's terms: (along it, in from it).
         fn edge_xy(&self, x: f32, y: f32) -> (f32, f32) {
-            if self.top { (x, y) } else { (y, W - x) }
+            if self.bottom { (x, H - y) } else if self.top { (x, y) } else { (y, W - x) }
         }
 
         /// A new droplet that keeps what is not its own movement: the tone, the edge it is on,
         /// its clock and whether the agent had answered.
         fn fresh(&self) -> Droplet {
             let mut d = Droplet::new();
+            d.bottom = self.bottom;
             (d.tone, d.top, d.t, d.answered, d.calm, d.dots_ink) = (self.tone, self.top, self.t, self.answered, self.calm, self.dots_ink);
             d
         }
@@ -1593,6 +1595,28 @@ pub mod droplet {
                 self.phase = SHOWN;
                 self.out = Spr { x: 0.0, v: 0.0, to: g.out };
             }
+        }
+
+        /// Change edges only once the old tab has fully retracted. A
+        /// release, launch or dismissal keeps its original coordinate system.
+        pub fn place(&mut self, bottom: bool, top: bool) -> bool {
+            if self.bottom != bottom {
+                if self.visible() {
+                    if self.phase == SHOWN { self.hide(); }
+                    return self.phase == HELD;
+                }
+                self.bottom = bottom;
+            }
+            self.set_top(top && !bottom);
+            true
+        }
+
+        pub fn horizontal(&self) -> bool {
+            self.top || self.bottom
+        }
+
+        pub fn row_depth(&self, y: u32) -> u32 {
+            if self.bottom { super::super::H - 1 - y } else { y }
         }
 
         pub fn top(&self) -> bool {
@@ -1812,7 +1836,7 @@ pub mod droplet {
             // The lip switches surfaces at the same progress on either edge.
             // Scale its overscan with depth so even the bottom corners are
             // hidden at 0.865. Opening keeps its own original sweep.
-            let sweep = if self.top && self.lip_p().is_some() { SWEEP * (H / W) } else { SWEEP };
+            let sweep = if self.horizontal() && self.lip_p().is_some() { SWEEP * (H / W) } else { SWEEP };
             let pour = |(o, half, cy, sh): (f32, f32, f32, f32), p: f32| {
                 (
                     lerp(o, self.depth() + sweep, p),
@@ -1825,7 +1849,7 @@ pub mod droplet {
                 return pour(self.from, self.pour.x.clamp(0.0, 1.05));
             }
             let g = self.g();
-            let breath = BREATH * sinf(self.t * BREATH_RATE);
+            let breath = if self.bottom { 0.0 } else { BREATH * sinf(self.t * BREATH_RATE) };
             if let Some(p) = self.lip_p() {
                 // the outline of opening, run back from the whole screen to the liquid at rest,
                 // breathing as it will at rest (agent.js keeps `idle` while it closes: the liquid
@@ -1873,7 +1897,7 @@ pub mod droplet {
             }
             let (a, d) = self.edge_xy(x, y);
             let (o, half, cy, sh) = self.shape();
-            if d > o + 30.0 || (a - cy).abs() > half + sh * 0.5 + 24.0 {
+            if d > o + self.hit_slop() || (a - cy).abs() > half + sh * 0.5 + 24.0 {
                 return false;
             }
             self.phase = HELD;
@@ -1939,7 +1963,7 @@ pub mod droplet {
                 self.launch();
                 return OPEN;
             }
-            if self.pull <= -PUSH_AWAY + 0.5 {
+            if !self.bottom && self.pull <= -PUSH_AWAY + 0.5 {
                 // into the edge at the speed it was pushed (it moved at half the finger's)
                 self.leave((-self.speed * 0.5).max(0.0));
                 return AWAY;
@@ -2068,7 +2092,7 @@ pub mod droplet {
                 if self.phase == SHOWN {
                     // it says it can be pulled: once every few seconds it bulges in
                     self.beckon_in -= dt;
-                    if self.beckon_in <= 0.0 && !self.calm {
+                    if self.beckon_in <= 0.0 && !self.calm && !self.bottom {
                         self.beckon_in = BECKON_EVERY;
                         self.wobble.v += BECKON;
                     }
@@ -2088,7 +2112,7 @@ pub mod droplet {
                 moving = true;
             }
             // it breathes while it is out: always a frame to draw
-            moving || self.phase == HELD || self.phase == SHOWN
+            moving || self.phase == HELD || (self.phase == SHOWN && !self.bottom)
         }
 
         /// It moves on its own (a frame would print it differently): out and breathing, pouring,
@@ -2096,6 +2120,8 @@ pub mod droplet {
         /// a closing waits for the app under it, or it waits at 1 for the agent's page.
         pub fn animates(&self) -> bool {
             self.visible()
+                && !(self.bottom && self.phase == SHOWN && !self.out.moving() && !self.plateau.moving()
+                    && !self.cy.moving() && !self.wobble.moving() && !self.hint.moving())
                 && self.phase != TRACK
                 && !self.waiting()
                 && !(self.phase == BACK && self.page_wait && !self.pour.moving())
@@ -2115,7 +2141,9 @@ pub mod droplet {
         fn device(&self, a0: f32, a1: f32, d: f32) -> (u32, u32, u32, u32) {
             let (a0, a1) = (a0.max(0.0), a1.min(self.along()));
             let d = d.min(self.depth());
-            if self.top {
+            if self.bottom {
+                ((a0 * SCALE) as u32, super::super::H - (d * SCALE) as u32, (a1 * SCALE) as u32, super::super::H)
+            } else if self.top {
                 ((a0 * SCALE) as u32, 0, (a1 * SCALE) as u32, (d * SCALE) as u32)
             } else {
                 (((W - d) * SCALE) as u32, (a0 * SCALE) as u32, (W * SCALE) as u32, (a1 * SCALE) as u32)
@@ -2129,6 +2157,11 @@ pub mod droplet {
             (x0, y0, x1.max(x0), y1.max(y0))
         }
 
+        // Keep the space bar and controls just above the bottom edge reachable.
+        fn hit_slop(&self) -> f32 {
+            if self.bottom { 6.0 } else { 30.0 }
+        }
+
         /// The hit area for a finger, device px (x0, y0, x1, y1), while it can be taken.
         pub fn hit(&self) -> Option<(u32, u32, u32, u32)> {
             if self.phase != SHOWN {
@@ -2136,12 +2169,12 @@ pub mod droplet {
             }
             let (o, half, cy, sh) = self.shape();
             let half = half + sh * 0.5 + 24.0;
-            Some(self.device(cy - half, cy + half, o + 30.0))
+            Some(self.device(cy - half, cy + half, o + self.hit_slop()))
         }
 
         /// How much of the device pixel (px, py) the droplet covers, 0 to 1.
         pub fn cover(&self, px: u32, py: u32) -> f32 {
-            let (a, d) = if self.top { (px, py) } else { (py, (W * SCALE) as u32 - 1 - px) };
+            let (a, d) = if self.horizontal() { (px, self.row_depth(py)) } else { (py, (W * SCALE) as u32 - 1 - px) };
             let reach = self.reach_at((a as f32 + 0.5) / SCALE) * SCALE;
             ((reach - d as f32).clamp(0.0, 1.0)) * self.alpha
         }
@@ -2170,7 +2203,7 @@ pub mod droplet {
                 LAUNCH | FADE => (self.pour.x, (self.from.0, self.from.2), 1.0),
                 CLOSING | TRACK | BACK => {
                     let p = self.lip_p().unwrap_or(0.0);
-                    if self.going { (p, (g.out * p, g.mid), p) } else { (p, (g.out + BREATH * sinf(self.t * BREATH_RATE), g.mid), 1.0) }
+                    if self.going { (p, (g.out * p, g.mid), p) } else { (p, (g.out + if self.bottom { 0.0 } else { BREATH * sinf(self.t * BREATH_RATE) }, g.mid), 1.0) }
                 }
                 _ => return,
             };
@@ -2182,9 +2215,9 @@ pub mod droplet {
             let d = if self.top { TOP_DOTS_AT + (o - g.out) } else { (o / 2.0 + 0.5).max(5.0) };
             for i in 0..3 {
                 let a = cy + (i as f32 - 1.0) * DOT_GAP;
-                let u = 0.5 + 0.5 * sinf((self.t / DOT_PERIOD - i as f32 * 0.18) * core::f32::consts::TAU);
+                let u = if self.bottom { 1.0 } else { 0.5 + 0.5 * sinf((self.t / DOT_PERIOD - i as f32 * 0.18) * core::f32::consts::TAU) };
                 let r = DOT_R * (DOT_LOW + (1.0 - DOT_LOW) * u) * seen;
-                let (x, y) = if self.top { (a, d) } else { (W - d, a) };
+                let (x, y) = if self.bottom { (a, H - d) } else if self.top { (a, d) } else { (W - d, a) };
                 f(x * SCALE, y * SCALE, r * SCALE);
             }
         }
@@ -2242,7 +2275,7 @@ pub fn paint_droplet(p: &mut Pen<impl Hardware>, d: &droplet::Droplet, o: &dropl
     let weight = (alpha.clamp(0.0, 1.0) * 256.0) as u32;
     let clip = p.clip;
     for py in y0.max(clip.y0)..y1.min(super::H).min(clip.y1) {
-        if d.top() {
+        if d.horizontal() {
             let Some((first, row)) = p.span(py, x0, x1) else { continue };
             for (i, px) in row.iter_mut().enumerate() {
                 let x = first as usize + i;
@@ -2250,7 +2283,7 @@ pub fn paint_droplet(p: &mut Pen<impl Hardware>, d: &droplet::Droplet, o: &dropl
                     Some(c) => c.get(x).copied().unwrap_or(0.0),
                     None => o.at((x as f32 + 0.5) / 2.0) * 2.0,
                 };
-                let cover = (reach - py as f32).clamp(0.0, 1.0);
+                let cover = (reach - d.row_depth(py) as f32).clamp(0.0, 1.0);
                 if cover >= 1.0 {
                     *px = if alpha >= 1.0 { solid } else { mix_w(*px, colour, weight) };
                 } else if cover > 0.0 {
@@ -2291,18 +2324,18 @@ pub fn droplet_row(d: &droplet::Droplet, o: &droplet::Outline, y: u32, cols: Opt
     if y < y0 || y >= y1 {
         return None;
     }
-    if d.top() {
+    if d.horizontal() {
         let c = cols?;
         let (mut a, mut b) = (x1, x0);
         // (the reach rises to the middle and falls after it: the first and last columns over y)
         for x in x0..x1.min(c.len() as u32) {
-            if c[x as usize] > y as f32 {
+            if c[x as usize] > d.row_depth(y) as f32 {
                 a = x;
                 break;
             }
         }
         for x in (x0..x1.min(c.len() as u32)).rev() {
-            if c[x as usize] > y as f32 {
+            if c[x as usize] > d.row_depth(y) as f32 {
                 b = x + 1;
                 break;
             }

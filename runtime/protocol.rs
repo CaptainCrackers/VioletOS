@@ -664,6 +664,8 @@ pub const SYNC_MIC: u32 = 8;
 pub const SYNC_CAM: u32 = 16;
 pub const SYNC_ASLEEP: u32 = 32;
 pub const SYNC_HAS_GROUND: u32 = 1 << 6;
+/// The runtime can open chat directly from the idle bottom tab.
+pub const SYNC_CHAT_TAB: u32 = 1 << 7;
 
 /// Pack an active theme ground color (`0xAARRGGBB` / `0x00RRGGBB`) into `SCREEN_SYNC` `value`
 /// bits 6 and 8..=31 (`SYNC_*` flags keep bits 0..=5).

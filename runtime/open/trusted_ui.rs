@@ -605,6 +605,9 @@ impl Runtime {
         let (title, installed) = app.map_or((String::new(), false), |f| self.app_title(f));
         if app.is_some() {
             flags |= SYNC_APP | (installed as u32) * SYNC_INSTALLED;
+            if cfg!(band_over_app) && self.home.is_some() {
+                flags |= SYNC_CHAT_TAB;
+            }
         }
         let counts = (st().notes.list.len() as u32).min(0xffff) | (self.sentinel.warnings.min(0xffff) as u32) << 16;
         let key = sysui::band_key(Mode::App, app.and_then(|f| self.apps[f].as_ref()).map_or(0, |a| a.pid), title.as_bytes(), flags);
@@ -865,13 +868,13 @@ impl Runtime {
         }
     }
 
-    /// The top strip pulled down (EV_AGENT_OPEN) or pushed up (EV_AGENT_AWAY) while the agent
-    /// is there (Faceplate 0.22: "the island is a sign, not the only handle").
+    /// Pulling the idle tab opens chat without starting voice. Only a live
+    /// voice session can be dismissed by pushing its tab away.
     fn agent_pull(&mut self, events: u32, now: u64) {
-        if !self.focused || covers() || !st().voice.active {
+        if !self.focused || covers() {
             return;
         }
-        if events & EV_AGENT_AWAY != 0 {
+        if events & EV_AGENT_AWAY != 0 && st().voice.active {
             self.dispatch_voice_action(now, VoiceAction::ToggleStop, "top strip");
         } else if events & EV_AGENT_OPEN != 0 {
             let path = "/apps/agent";
