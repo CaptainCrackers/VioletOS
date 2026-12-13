@@ -509,6 +509,12 @@ final class PromotionService: ObservableObject {
         return payload
     }
 
+    /// An `offer_status` that ends an offer with the reason in both fields: the phone's card shows
+    /// `message`, and `error` is what this Mac reads.
+    static func endedPayload(offerId: String, state: String = "failed", reason: String) -> [String: Any] {
+        ["t": "offer_status", "offer_id": offerId, "state": state, "pct": 0, "error": reason, "message": reason]
+    }
+
     /// Sends a `staged_offer` to the physical phone when online, or queues it cleanly when offline.
     @discardableResult
     func offerToPhone(
@@ -617,12 +623,8 @@ final class PromotionService: ObservableObject {
                 return true
             case .superseded:
                 if let phoneKey {
-                    _ = sendPhoneJSON?(phoneKey, [
-                        "t": "offer_status",
-                        "offer_id": offerId,
-                        "state": "superseded",
-                        "error": "A newer revision is available."
-                    ])
+                    _ = sendPhoneJSON?(phoneKey, Self.endedPayload(
+                        offerId: offerId, state: "superseded", reason: "A newer revision is available."))
                 }
                 return true
             case .ready(let effectivePhoneKey):
@@ -644,7 +646,9 @@ final class PromotionService: ObservableObject {
         case "offer_status":
             guard let offerId = payload["offer_id"] as? String else { return true }
             let rawState = (payload["state"] as? String ?? "").lowercased()
-            let errorText = (payload["error"] as? String) ?? "Promotion failed on phone."
+            let errorText = [payload["error"], payload["message"]]
+                .compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty } ?? "Promotion failed on phone."
             mutateStore {
                 guard let idx = lockedItems.firstIndex(where: { $0.id == offerId }) else { return (false, ()) }
                 switch rawState {
@@ -742,12 +746,7 @@ final class PromotionService: ObservableObject {
         guard let handler = onExecuteAcceptedOffer ?? releaseDeployHandler else {
             let err = "Accepted offer execution handler is not configured."
             markFailed(id: id, error: err)
-            _ = sendPhoneJSON?(phoneKey, [
-                "t": "offer_status",
-                "offer_id": id,
-                "state": "failed",
-                "error": err,
-            ])
+            _ = sendPhoneJSON?(phoneKey, Self.endedPayload(offerId: id, reason: err))
             done(false, err)
             return
         }
@@ -766,12 +765,7 @@ final class PromotionService: ObservableObject {
                 }
             } else {
                 self.markFailed(id: id, error: message)
-                _ = self.sendPhoneJSON?(phoneKey, [
-                    "t": "offer_status",
-                    "offer_id": id,
-                    "state": "failed",
-                    "error": message,
-                ])
+                _ = self.sendPhoneJSON?(phoneKey, Self.endedPayload(offerId: id, reason: message))
             }
             done(ok, message)
         }

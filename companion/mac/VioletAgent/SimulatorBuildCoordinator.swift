@@ -391,13 +391,8 @@ final class SimulatorBuildCoordinator {
                 await MainActor.run {
                     if self.promotionService.promotion(id: offerId)?.state == .offered {
                         self.promotionService.markFailed(id: offerId, error: error.localizedDescription)
-                        _ = self.promotionService.sendPhoneJSON?(phoneKey, [
-                            "t": "offer_status",
-                            "offer_id": offerId,
-                            "state": "failed",
-                            "pct": 0,
-                            "error": error.localizedDescription,
-                        ])
+                        _ = self.promotionService.sendPhoneJSON?(
+                            phoneKey, PromotionService.endedPayload(offerId: offerId, reason: error.localizedDescription))
                     }
                 }
             }

@@ -150,6 +150,25 @@ private func runAll() throws {
     try check(reloaded.promotion(id: d4.id)?.state == .failed, "rolled_back offer_status must set .failed")
     try check(reloaded.promotion(id: d4.id)?.lastError == "First-frame timeout", "lastError mismatch")
 
+    // The phone says why in `message`; an older one, or this Mac, in `error`.
+    let saidWhy = reloaded.stage(kind: .app, targetName: "notes", title: "Notes", summary: "Notes app")
+    reloaded.handlePhoneMessage(
+        ["t": "offer_status", "offer_id": saidWhy.id, "state": "failed", "pct": 0, "message": "No room on the phone"],
+        fromPhoneKey: "phone-abc"
+    )
+    try check(reloaded.promotion(id: saidWhy.id)?.lastError == "No room on the phone", "A failure told only in message must be kept")
+
+    // A failure on this Mac reaches the phone with its reason in both fields.
+    let savedHandler = reloaded.onExecuteAcceptedOffer
+    reloaded.onExecuteAcceptedOffer = { _, _, _, done in done(false, "The build stopped") }
+    reloaded.handlePhoneMessage(["t": "accept_offer", "offer_id": saidWhy.id], fromPhoneKey: "phone-abc")
+    try check(reloaded.promotion(id: saidWhy.id)?.lastError == "The build stopped", "Handler failure must be recorded")
+    let told = sentPayloads.last?.1 ?? [:]
+    try check(told["state"] as? String == "failed" && told["offer_id"] as? String == saidWhy.id, "The phone must hear of the failure")
+    try check(told["error"] as? String == "The build stopped" && told["message"] as? String == "The build stopped",
+              "The reason must be in both error and message")
+    reloaded.onExecuteAcceptedOffer = savedHandler
+
     // 5. Physical-phone artifact safety gate (blocks emu-fast & VBDL1)
     var emuFastBlocked = false
     do {
