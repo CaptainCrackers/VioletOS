@@ -9,6 +9,9 @@ use crate::open::{sysui, trusted_ui};
 use crate::protocol::*;
 use crate::world::*;
 
+#[path = "../../../services/usb-diagnostics/gate.rs"]
+mod moto_g_pure;
+
 extern "C" {
     fn violet_fogona_usb_may(bm: u32, b: u32, value: u32, word: u32, test: bool) -> i32;
     fn violet_fogona_usb_lift(sample: u32, word: u32, test: bool) -> u32;
@@ -163,6 +166,37 @@ fn only_finding_checking_and_restarting_the_phone_are_open() {
         let want = matches!(b, 0x49 | 0x4a | 0x4b | 0x5e | 0x5f);
         assert_eq!(may(0x40, b, 1, setup) == YES, want, "{b:#x}");
         assert_eq!(may(0xc0, b, 1, setup) == YES, b == 0x48, "{b:#x}");
+    }
+}
+
+#[test]
+fn the_moto_g_pure_keeps_to_the_same_switch() {
+    let open = |bm: u8, b: u8| match bm {
+        0xc0 => [0x46, 0x4b, 0x51, 0x52, 0x53, 0x56, 0x57, 0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x62, 0x64, 0x6d].contains(&b),
+        0x40 => [0x65, 0x6e, 0x70].contains(&b),
+        _ => false,
+    };
+    let installs = |bm: u8, b: u8| bm == 0xc0 && b == 0x48 || bm == 0x40 && matches!(b, 0x49 | 0x4a | 0x4b);
+    for bm in (0..=255u8).filter(|bm| bm & 0x60 != 0) {
+        for b in 0..=255u8 {
+            let may = |word| moto_g_pure::may(bm, b, word);
+            for word in [0, u32::MAX, ALL, 0x5553_4300 | ALL, USB_TAG, USB_TAG | USB_ON, USB_TAG | USB_UNLOCKED, USB_TAG | USB_CLEAR, USB_TAG | USB_SETUP, USB_TAG | USB_ON | USB_CLEAR] {
+                assert_eq!(may(word), open(bm, b), "{bm:#x}/{b:#x} word {word:#x}");
+            }
+            assert_eq!(may(USB_TAG | USB_UNLOCKED | USB_SETUP | USB_CLEAR), open(bm, b) || installs(bm, b));
+            // a question or the pad is up: everything but the screen
+            assert_eq!(may(USB_TAG | USB_ON | USB_UNLOCKED), (bm, b) != (0xc0, 0x47));
+            assert!(may(USB_TAG | USB_ON | USB_UNLOCKED | USB_CLEAR));
+        }
+    }
+    assert!(moto_g_pure::may(0x80, 6, 0) && moto_g_pure::may(0, 9, 0), "the computer finds the phone");
+    // Display's frame counters would give away each key of the pad: zeros, but for the word
+    // that says what to turn on, and the supervisor's record on the page after.
+    for word in [0, USB_TAG, USB_TAG | USB_UNLOCKED | USB_CLEAR, USB_TAG | USB_ON | USB_CLEAR, USB_TAG | USB_ON | USB_UNLOCKED, USB_TAG | ALL] {
+        for index in 0..513 {
+            let open = word == USB_TAG | ALL || index == USB_WORD || index == 512;
+            assert_eq!(moto_g_pure::status_word(index, 7, word), if open { 7 } else { 0 }, "{word:#x}: word {index}");
+        }
     }
 }
 
