@@ -95,7 +95,8 @@ On the release machine, the existing `codex exec --sandbox read-only` flow
 selects up to three newly reachable Mac features, corresponding Studio pictures,
 short titles and single sentences. A second model invocation challenges each
 claim against shipping code, exact UI labels, packaging and the public baseline.
-The complete Mac commit history in that range is supplied. Claude is the fallback
+If the checked copy fails validation, the checker gets one more pass with the
+validation errors. No text is silently truncated. The complete Mac commit history in that range is supplied. Claude is the fallback
 if Codex is missing, fails, times out, or produces invalid notes. Each invocation
 has a ten minute timeout. Oversized history stops with an explicit error so a
 reviewer can provide notes with a verified range rather than silently truncate it.
