@@ -100,6 +100,19 @@ class MacWhatsNewTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'No provider'):
                 wn.generate('1.3.7','15','12 December',self.source,self.notes['baseline'],repo=self.repo)
 
+    def test_invalid_fact_check_receives_one_bounded_recheck(self):
+        valid = json.dumps({'features': self.notes['features']})
+        bad = json.dumps({'features': [dict(self.notes['features'][0], line='x' * 78 + '.')]})
+        with mock.patch.object(wn, 'run_llm_cli', side_effect=[valid, bad, valid]) as run:
+            self.assertEqual(self.prepare(), self.notes)
+            self.assertIn('validation_errors', run.call_args.args[1])
+            self.assertIn('1..75', run.call_args.args[1])
+        with mock.patch.object(wn, 'run_llm_cli', return_value=bad) as run:
+            with self.assertRaisesRegex(ValueError, 'No provider'):
+                wn.generate('1.3.7', '15', '12 December', self.source, self.notes['baseline'],
+                            provider='codex', repo=self.repo)
+            self.assertEqual(run.call_count, 3)
+
     def test_empty_generation_is_saved_and_packaged_without_padding(self):
         with mock.patch.object(wn,'run_llm_cli',return_value='{"features": []}'):
             notes = self.prepare()

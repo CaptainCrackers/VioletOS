@@ -131,14 +131,15 @@ def prompts(version: str, date: str, commits: str, baseline: dict, source: str) 
     rules = f'''Write What's new for Violet Agent for Mac {version} ({date}).
 Select UP TO 3 NEW owner-visible Mac features strictly introduced since public Mac {baseline['version']} at {baseline['source_commit']} through source {source}.
 Zero, one or two items are valid. Never pad with previously shipped, internal, test, phone-only or unreleased draft changes. Inspect actual shipping Mac code and exact reachable UI labels, including packaging. The checkout is the exact target source.
-Use plain sentence case, title 1..4 words, line ONE concise sentence at most {MAX_LINE_CHARS} characters. Choose a corresponding Studio illustration mark from {', '.join(sorted(MAC_MARKS))}.
-Output ONLY JSON {{"features":[{{"title":"...","line":"...","mark":"settings"}}]}}.
+Prefer separate actions over multiple descriptions of the same change. Skip a self-referential announcement of the notes screen.
+Use plain sentence case, title 1..4 words, line ONE complete sentence ending with a period. Aim for 50 characters. Count spaces and the period towards the hard limit of {MAX_LINE_CHARS} characters. Choose a corresponding Studio illustration mark from {', '.join(sorted(MAC_MARKS))}.
+Output ONLY JSON {{"features":[{{"title":"...","line":"A short sentence.","mark":"settings"}}]}}.
 Full Mac commit history in the verified range follows. Inspect files/diffs for details, do not assume commit messages prove shipped behavior.
 {commits}
 '''
     check = f'''Act as an adversarial second-pass fact checker. {rules}
 Refute each proposed feature against the shipping source and labels and the verified public baseline. Drop anything old, unreachable, unsupported or phone-only. Do not invent replacement features. Output only the final JSON object.
-Draft follows.\n'''
+Correct any validation_errors while rechecking the draft. Shorten long lines without changing the facts. Draft follows.\n'''
     return rules, check
 
 
@@ -156,14 +157,21 @@ def generate(version: str, build: str, date: str, source: str, baseline: dict,
             candidate = extract_json(run_llm_cli(selected, draft, timeout=600, repo=repo, codex_model=model))
             if not isinstance(candidate, dict):
                 raise ValueError('Draft must be an object')
-            checked = extract_json(run_llm_cli(selected, check + json.dumps(candidate), timeout=600, repo=repo, codex_model=model))
-            if not isinstance(checked, dict):
-                raise ValueError('Fact check must be an object')
-            data = dict(schema=1, product='mac', version=version, build=build, date=date,
-                        source_commit=source, baseline=baseline, features=checked.get('features'))
-            errors = validate_notes(data, version=version, build=build, source=source, baseline=baseline)
-            if errors:
-                raise ValueError('; '.join(errors))
+            for attempt in range(2):
+                checked = extract_json(run_llm_cli(selected, check + json.dumps(candidate), timeout=600,
+                                                   repo=repo, codex_model=model))
+                if not isinstance(checked, dict):
+                    raise ValueError('Fact check must be an object')
+                data = dict(schema=1, product='mac', version=version, build=build, date=date,
+                            source_commit=source, baseline=baseline, features=checked.get('features'))
+                errors = validate_notes(data, version=version, build=build, source=source, baseline=baseline)
+                if not errors:
+                    break
+                if attempt:
+                    raise ValueError('; '.join(errors))
+                # Ask the fact checker to repair its own response. Do not truncate or pad it.
+                print('[mac-whats-new] Rechecking invalid copy: ' + '; '.join(errors), flush=True)
+                candidate = dict(checked, validation_errors=errors)
             if source_identity(repo) != source:
                 raise ValueError('Source changed during generation')
             return data
