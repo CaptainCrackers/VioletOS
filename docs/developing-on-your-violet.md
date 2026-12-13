@@ -68,6 +68,7 @@ When the build comes from Violet Agent on the Mac, the phone's card offers **Ins
 - After the restart, the card on Home says **Trying it. Restart to go back**. Any restart, also after an empty battery, starts the system from before again. If the build freezes, hold Power to restart.
 - To stay on it, tap **Keep** on the card or **Keep this system** in **Settings > Updates**. Both can be used about 20 seconds after the start, when the phone has found that the system runs well. **Go back now** restarts the phone.
 - **Files stay.** What you write, change or delete while trying is the same `/data` both systems use, and it is not undone. A build that changes how data is stored can leave it in a form the older system does not read, so back up first if you test that.
+- **USB access** works as usual while you try a system, and it is one switch for both: turn it on or off during a try, and it stays so after going back. **Install**, **Try it first**, **Keep** and **Go back** need a tap by hand: for a minute after a computer on the cable touched the screen they only say **A computer tapped this**.
 - While you try a system the phone takes no update, no other build and nothing from **Review & Send** on the Mac. An app the agent makes for you still installs, and it stays like any other file.
 - Afterwards the phone says **Back on the system from before**. If the build stopped before it was found to run well, it says that it stopped early.
 

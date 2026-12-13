@@ -2117,7 +2117,9 @@ fn main() {
                             Some(act @ (mac_offer::Act::GoBack | mac_offer::Act::Keep)) => {
                                 violet::haptic("commit");
                                 s.offer_sheet = None;
-                                ask_display(act, s.mac_offer.as_ref());
+                                if hand::here() {
+                                    ask_display(act, s.mac_offer.as_ref());
+                                }
                             }
                             Some(mac_offer::Act::Settings) => {
                                 violet::haptic("commit");
@@ -2127,9 +2129,12 @@ fn main() {
                             }
                             Some(mac_offer::Act::Restart) => {
                                 violet::haptic("commit");
-                                println!("home: the system being tried is left -> power reboot");
                                 s.offer_sheet = None;
-                                restart();
+                                // (the keys of one sheet say the same; a computer may restart the phone anyway)
+                                if hand::here() {
+                                    println!("home: the system being tried is left -> power reboot");
+                                    restart();
+                                }
                             }
                             Some(act @ (mac_offer::Act::Install | mac_offer::Act::Try)) => {
                                 violet::haptic("commit");
@@ -2867,7 +2872,7 @@ fn main() {
                             }
                             Some(update_card::Banner::Available(v)) | Some(update_card::Banner::Failed(v)) => {
                                 // (asked now: the feed is fetched first, and that takes its time)
-                                if hand::wanted(&violet::sys("update hand")) {
+                                if !hand::here() {
                                     s.pressed = None;
                                     draw(&mut c, &mut s, &home, &glance, &mut screen);
                                     break 'up_arm;
@@ -2891,7 +2896,9 @@ fn main() {
                     // Personal "From your Mac" staged offer card (`mac_offer.rs`)
                     if i == ui::MAC_OFFER_DISMISS && s.mac_offer.as_ref().is_some_and(|o| o.keeps()) {
                         violet::haptic("commit");
-                        ask_display(mac_offer::Act::Keep, s.mac_offer.as_ref());
+                        if hand::here() {
+                            ask_display(mac_offer::Act::Keep, s.mac_offer.as_ref());
+                        }
                         s.pressed = None;
                         draw(&mut c, &mut s, &home, &glance, &mut screen);
                         break 'up_arm;

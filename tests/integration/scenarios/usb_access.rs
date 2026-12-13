@@ -26,7 +26,7 @@ const ALL: u32 = USB_ON | USB_UNLOCKED | USB_CLEAR | USB_SETUP;
 fn may(bm: u32, b: u32, value: u32, word: u32) -> i32 {
     unsafe { violet_fogona_usb_may(bm, b, value, word, false) }
 }
-fn word() -> u32 {
+pub(super) fn word() -> u32 {
     crate::display::with(|_, b| b.usb_word)
 }
 
@@ -37,7 +37,7 @@ fn sample(x: i32, y: i32, down: bool) -> u32 {
 thread_local!(static MAILBOX: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
 
 /// A computer on the cable: each request asks the gate with the word as it stands.
-struct Cable;
+pub(super) struct Cable;
 #[derive(Debug, PartialEq)]
 enum Push {
     Stalled,
@@ -49,7 +49,7 @@ impl Cable {
     fn ok(bm: u32, b: u32) -> bool {
         may(bm, b, 0, word()) == YES
     }
-    fn touch(&self, x: i32, y: i32, down: bool) -> bool {
+    pub(super) fn touch(&self, x: i32, y: i32, down: bool) -> bool {
         if !Cable::ok(0x40, 0x54) {
             return false;
         }
@@ -70,7 +70,7 @@ impl Cable {
         Cable::finger(0);
     }
     /// One row of the screen: read, and the word asked for again.
-    fn row(&self, y: usize) -> Option<Vec<u32>> {
+    pub(super) fn row(&self, y: usize) -> Option<Vec<u32>> {
         let before = word();
         if may(0xc0, 0x55, y as u32, before) != YES {
             return None;
@@ -88,13 +88,13 @@ impl Cable {
         if w.rt.usb_may_install(name, offset, data) { Push::Done } else { Push::Refused }
     }
     /// The whole of what nobody but the owner may have.
-    fn shut(&self) -> bool {
+    pub(super) fn shut(&self) -> bool {
         (0..1600).step_by(200).all(|y| self.row(y).is_none())
             && !self.touch(360, 800, true)
             && [(0xc0, 0x52), (0xc0, 0x57), (0x40, 0x4e), (0x40, 0x56)].iter().all(|&(bm, b)| !Cable::ok(bm, b))
             && may(0xc0, 0x51, 0, word()) == HEALTH
     }
-    fn open(&self) -> bool {
+    pub(super) fn open(&self) -> bool {
         self.row(800).is_some() && Cable::ok(0x40, 0x54) && Cable::ok(0xc0, 0x52) && may(0xc0, 0x51, 0, word()) == YES
     }
 }
@@ -115,7 +115,7 @@ fn phone(code: Option<&str>) -> World {
     w
 }
 /// Settings › USB access, the switch turned on; the person's answer, and the passcode.
-fn turn_on(w: &mut World, code: Option<&str>) {
+pub(super) fn turn_on(w: &mut World, code: Option<&str>) {
     let settings = w.open_app("settings");
     assert_eq!(w.app(settings).sys("usb on"), "ok pending");
     w.answer_prompt(true);
@@ -514,16 +514,21 @@ fn an_install_is_not_agreed_to_with_a_touch_from_the_cable() {
     let refused = |w: &mut World| {
         // (this phone has no slot to write: only whether the command may run)
         let update = w.rt.ui_may(settings, "update manifest") == Err("error touch the phone\n");
-        for (app, line) in [(settings, "update hand"), (home, "update hand"), (home, "update manifest")] {
+        let asks = ["update hand", "update manifest", "update keep", "update back"];
+        for (app, line) in asks.iter().flat_map(|l| [(settings, *l), (home, *l)]) {
             w.front(Some(app));
             assert_eq!(update, w.rt.ui_may(app, line) == Err("error touch the phone\n"), "{line}");
         }
-        assert_eq!(update, w.app(home).sys("set agent.cmd home1:offer_accept") == "error touch the phone");
+        for verb in ["offer_accept", "offer_try"] {
+            assert_eq!(update, w.app(home).sys(&format!("set agent.cmd home1:{verb}")) == "error touch the phone", "{verb}");
+        }
         // the rest of what either says is not the install
         assert_eq!(w.app(home).sys("set agent.cmd home1:talk"), "ok");
         assert_eq!(w.rt.ui_may(settings, "update info"), Ok(()));
         // nor are the Agent's systems, which wait for Display's question
-        assert_eq!(w.rt.ui_may(agent, "update manifest"), Ok(()));
+        for line in ["update manifest", "update ask", "update ask try"] {
+            assert_eq!(w.rt.ui_may(agent, line), Ok(()), "{line}");
+        }
         update
     };
     assert!(!refused(&mut w), "no computer has touched it");
@@ -531,7 +536,7 @@ fn an_install_is_not_agreed_to_with_a_touch_from_the_cable() {
     assert!(!refused(&mut w));
     assert!(Cable.touch(360, 800, true) && Cable.touch(360, 800, false));
     w.settle();
-    assert!(refused(&mut w) && w.logged("refused: the last touch came from the cable") == 5, "{}", w.log());
+    assert!(refused(&mut w) && w.logged("refused: the last touch came from the cable") == 11, "{}", w.log());
     w.advance_secs(58);
     assert!(refused(&mut w));
     w.advance_secs(3);

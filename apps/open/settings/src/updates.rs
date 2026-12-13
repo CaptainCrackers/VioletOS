@@ -86,10 +86,9 @@ pub fn refusal(code: u32) -> &'static str {
 const TRYING: &str = "You are trying this system. Keep it or restart first, then update";
 /// Why "update manifest" was refused.
 fn not_staged(answer: &str) -> String {
-    if answer == violet::TOUCH_THE_PHONE { A_HAND.into() } else { refusal(8).into() }
+    if answer == violet::TOUCH_THE_PHONE { violet::A_HAND.into() } else { refusal(8).into() }
 }
 
-const A_HAND: &str = "A computer just touched the screen. Wait a minute, then tap again";
 const ON_TRIAL: &str = "Finish starting this system first: it can be updated once it has run without trouble for a moment";
 
 /// Where the bundle comes from: the download, or a test's bytes.
@@ -713,6 +712,22 @@ impl App {
     pub fn moving(&self) -> bool {
         self.presses.moving()
     }
+    /// Asked as a key is tapped: the last touch did not come from a computer on the cable. Else
+    /// the page says so, until a hand taps.
+    fn by_hand(&self) -> bool {
+        self.heard(&violet::sys("update hand"))
+    }
+    fn heard(&self, answer: &str) -> bool {
+        let by_hand = answer != violet::TOUCH_THE_PHONE;
+        let mut phase = self.phase.lock().unwrap();
+        let said = Phase::Failed(violet::A_HAND.into());
+        if !by_hand {
+            *phase = said;
+        } else if *phase == said {
+            *phase = Phase::Idle;
+        }
+        by_hand
+    }
     pub fn start(&mut self) {
         let Some(url) = URL else { return };
         if self.animating() || self.trying.is_some() {
@@ -723,8 +738,7 @@ impl App {
             return;
         }
         // (asked now: the feed is fetched first, and that takes its time)
-        if violet::sys("update hand") == violet::TOUCH_THE_PHONE {
-            *self.phase.lock().unwrap() = Phase::Failed(A_HAND.into());
+        if !self.by_hand() {
             return;
         }
         let over_the_macs = self.whole();
@@ -962,6 +976,8 @@ impl App {
                     }
                 } else if let Some(key) = self.mac_pressed.filter(|k| self.on_mac_key(x, y) == Some(*k)) {
                     match key {
+                        // (one rule for these keys, though a computer may restart the phone anyway)
+                        MacKey::Keep | MacKey::Restart | MacKey::GoBack if !self.by_hand() => {}
                         MacKey::Keep => self.ask_display(true),
                         MacKey::Restart => self.restart(),
                         MacKey::GoBack => self.ask_display(false),
@@ -1227,16 +1243,23 @@ mod build {
             Phase::Checking | Phase::Downloading { .. } | Phase::Verifying { .. } => ("", "the phone keeps working meanwhile".into(), "ring"),
             Phase::Failed(e) if e == super::UPDATE_STORAGE_UNAVAILABLE =>
                 ("Update storage unavailable", "Connect to a Mac for repair".into(), "download"),
+            Phase::Failed(e) if e == violet::A_HAND => a_hand("download"),
             Phase::Failed(e) => ("Not updated", e.clone(), "download"),
             Phase::Idle if server => ("Download and install", "Violet OS, installed on this phone".into(), "download"),
             _ => ("Up to date", "Violet OS, installed on this phone".into(), "tick"),
         }
     }
 
+    /// A computer tapped the key: the words Home has for it.
+    fn a_hand(mark: &'static str) -> (&'static str, String, &'static str) {
+        (violet::A_HAND_LINES.0, violet::A_HAND_LINES.1.into(), mark)
+    }
+
     /// The same of a system being tried, which `runs` well or is not known to yet.
     fn trying_words(phase: &Phase, runs: bool) -> (&'static str, String, &'static str) {
         match phase {
             _ if !runs => ("Making sure it runs well", "The next restart goes back".into(), "ring"),
+            Phase::Failed(e) if e == violet::A_HAND => a_hand("tick"),
             Phase::Failed(e) => ("Not kept", e.clone(), "tick"),
             _ => ("The next restart goes back", "Files you change stay".into(), "tick"),
         }
@@ -1441,7 +1464,7 @@ mod build {
         #[test]
         fn what_is_said_of_a_try_fits() {
             let f = Typography::load();
-            for words in [trying_words(&Phase::Idle, false), trying_words(&Phase::Idle, true), trying_words(&Phase::Failed("The phone cannot keep it now".into()), true)] {
+            for words in [trying_words(&Phase::Idle, false), trying_words(&Phase::Idle, true), trying_words(&Phase::Failed("The phone cannot keep it now".into()), true), trying_words(&Phase::Failed(violet::A_HAND.into()), true)] {
                 assert!(f.width(title_style(), words.0) <= card_w() && f.width(what_style(), &words.1) <= card_w(), "{words:?}");
             }
             let (_, _, w, _) = custom_cards(2)[0];
@@ -1457,6 +1480,11 @@ mod build {
             let (title, hint, _) = card_words(&failed, true);
             assert_eq!(title, "Update storage unavailable");
             assert_eq!(hint, "Connect to a Mac for repair");
+            // the last touch came from a computer: both lines whole, on either page
+            let hand = Phase::Failed(violet::A_HAND.into());
+            for (title, line, _) in [card_words(&hand, true), trying_words(&hand, true)] {
+                assert_eq!((title, line.as_str()), violet::A_HAND_LINES);
+            }
             assert_eq!(card_words(&Phase::Idle, false).0, "Up to date");
             assert_eq!(card_words(&Phase::UpToDate(2), true).0, "Up to date");
             assert_eq!(card_words(&Phase::Idle, true).0, "Download and install");
@@ -1693,7 +1721,7 @@ mod tests {
         // the last touch came from a computer: that is what it says, not that storage failed
         let mut phone = Phone::new();
         phone.by_cable = true;
-        assert_eq!(run(&mut phone, bundle(10)), Err(A_HAND.into()));
+        assert_eq!(run(&mut phone, bundle(10)), Err(violet::A_HAND.into()));
         assert_eq!(phone.log, ["update info", "update manifest"]);
     }
 
@@ -2192,6 +2220,21 @@ mod tests {
             app.custom_build = CustomBuild::parse_setting("Studio~Mac|Blue~Home");
             assert_eq!(press(&app), [Some(MacKey::Official)]);
         }
+    }
+
+    /// Keep, Go back and Go back now after a touch from the cable: the page says so until a hand
+    /// taps, whether it runs a try or not, and what else went wrong is not taken away by that.
+    #[test]
+    fn a_key_tapped_by_a_computer_says_so_until_a_hand_taps() {
+        let mut app = App::new();
+        for trying in [None, Some(true)] {
+            app.trying = trying;
+            assert!(!app.heard(violet::TOUCH_THE_PHONE));
+            assert_eq!(app.line(&app.phase()), (violet::A_HAND.into(), true));
+            assert!(app.heard("ok") && app.phase() == Phase::Idle);
+        }
+        *app.phase.lock().unwrap() = Phase::Failed("The phone cannot keep it now".into());
+        assert!(app.heard("ok") && matches!(app.phase(), Phase::Failed(_)));
     }
 
     #[test]

@@ -269,8 +269,8 @@ pub fn usb_install(name: &str, offset: usize, len: usize, s: UsbState) -> bool {
     (offset, len) == (65, 0) || (offset, len) == (0, 65) && (!s.key_there || s.same_key)
 }
 
-/// Touches a computer sent over the cable: two installs are agreed to on a
-/// page an app draws, and not with one of those.
+/// Touches a computer sent over the cable: what an app's own page agrees to
+/// (`needs_a_hand`) is not agreed to with one of those.
 #[derive(Default)]
 pub struct CableTouches {
     count: u32,
@@ -291,15 +291,17 @@ impl CableTouches {
     }
 }
 
-/// The commands that agree to an install with no question of Display's: the
-/// official update in Settings and on Home, and an offer on Home. Not the
-/// Agent's update: its systems wait for Display's question (update.rs). Both
-/// apps ask "update hand" as the key is tapped, before anything is fetched.
+/// The commands a tap on an app's page gives about the system: the official
+/// update in Settings and on Home, an offer on Home, to install or only to
+/// try, and Display's questions as those two raise them (keeping the system
+/// being tried, going back to the one before). Not the Agent's update: its
+/// systems were agreed to on Home, and wait for Display's question (update.rs).
+/// Both apps ask "update hand" as the key is tapped, before anything is fetched.
 pub fn needs_a_hand(line: &str, agent: bool) -> bool {
     let mut w = line.split_whitespace();
     match (w.next(), w.next(), w.next()) {
-        (Some("update"), Some("hand" | "manifest"), _) => !agent,
-        (Some("set"), Some("agent.cmd"), Some(value)) => value.split_once(':').is_some_and(|(_, verb)| verb == "offer_accept"),
+        (Some("update"), Some("hand" | "manifest" | "ask" | "keep" | "back"), _) => !agent,
+        (Some("set"), Some("agent.cmd"), Some(value)) => value.split_once(':').is_some_and(|(_, verb)| matches!(verb, "offer_accept" | "offer_try")),
         _ => false,
     }
 }

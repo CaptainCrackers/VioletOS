@@ -782,17 +782,20 @@ fn installs_over_the_cable_need_usb_access() {
     }
 }
 
-/// The two installs an app's own page agrees to, and how long the cable's last touch counts.
+/// What an app's own page agrees to about the system, and how long the cable's last touch counts.
 #[test]
 fn the_cable_does_not_agree_to_an_install() {
     use sysui::{needs_a_hand, CableTouches, CABLE_TOUCH_NS};
-    // Settings and Home both install an official update from one tap. (The Agent's systems
-    // wait for Display's own question.)
-    for line in ["update hand", "update manifest"] {
+    // Settings and Home both install an official update from one tap, keep the system being
+    // tried and go back to the one before. (The Agent's systems wait for Display's own question.)
+    for line in ["update hand", "update manifest", "update ask", "update ask try", "update keep", "update back"] {
         assert!(needs_a_hand(line, false) && !needs_a_hand(line, true), "{line}");
     }
-    assert!(needs_a_hand("set agent.cmd home7:offer_accept", false) && needs_a_hand("set agent.cmd home7:offer_accept", true));
-    for line in ["update info", "update", "set agent.cmd home7:talk", "set agent.cmd offer_accept", "set other x:offer_accept", "get agent.cmd", ""] {
+    for line in ["set agent.cmd home7:offer_accept", "set agent.cmd home7:offer_try"] {
+        assert!(needs_a_hand(line, false) && needs_a_hand(line, true), "{line}");
+    }
+    // (back-apply only follows the person's yes to Display)
+    for line in ["update info", "update answer", "update can-back", "update back-apply", "update", "set agent.cmd home7:talk", "set agent.cmd offer_accept", "set other x:offer_accept", "get agent.cmd", ""] {
         assert!(!needs_a_hand(line, false), "{line}");
     }
     let mut t = CableTouches::default();

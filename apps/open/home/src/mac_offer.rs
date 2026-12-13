@@ -477,6 +477,10 @@ fn draw_dashed_round_rect(cv: &mut Canvas, r: Rect, radius_pt: f32, ink: Color) 
     }
 }
 
+fn title_style() -> Style {
+    Style { size: 14.0, line: 19.0, ..st::text_style() }
+}
+
 fn sub_style() -> Style {
     Style { size: 13.0, line: 18.0, ..st::text_style() }
 }
@@ -517,7 +521,7 @@ pub fn draw(
 
     let text_w = words_w(r);
     let eyebrow_style = Style { size: 10.5, line: 14.0, tracking_em: 0.06, ..st::text_style() };
-    let title_style = Style { size: 14.0, line: 19.0, ..st::text_style() };
+    let title_style = title_style();
     let line = offer.line(|s| f.width(sub_style(), s) <= text_w);
     let hand = crate::hand::words().filter(|_| matches!(offer.tap(), Tap::Accept | Tap::Sheet));
     let (title, line) = hand.unwrap_or((offer.title.as_str(), line.as_str()));
@@ -956,6 +960,9 @@ mod tests {
             let line = o.line(|s| f.width(sub_style(), s) <= words_w(r));
             assert!(f.width(sub_style(), &line) <= words_w(r), "{line}");
             assert_eq!(line, o.subtitle(), "whole");
+            // and so does what it says when a computer tapped it (hand.rs)
+            let (title, under) = violet::A_HAND_LINES;
+            assert!(f.width(title_style(), title) <= words_w(r) && f.width(sub_style(), under) <= words_w(r), "{setting}");
             (line, o.tap(), o.dismissible(), o.keeps(), o.holds_the_slot(), dismiss_rect(r).width() as f32 / fp::SCALE)
         };
         assert_eq!(card("os|restart_ready|100|My~system"), ("Ready to try \u{00B7} Tap to restart".into(), Tap::Restart, false, false, true, DISMISS_SIZE));

@@ -13,7 +13,8 @@
 //!                             run well) or "on" (it runs well and can be kept). "error
 //!                             the slots cannot be read now": nothing is known by it
 //!   update hand               "ok", or "error touch the phone": the last touch came from a
-//!                             computer (sysui.rs `needs_a_hand`; the manifest is refused too)
+//!                             computer. manifest, ask, keep and back then answer the
+//!                             same to Home and Settings (sysui.rs `needs_a_hand`)
 //!   update manifest           the 512-byte manifest (Storage holds it until apply)
 //!   update check              the supervisor checks the manifest: "ok version=V system=S
 //!                             sectors=N key=K" (the image's sectors; the key ID)

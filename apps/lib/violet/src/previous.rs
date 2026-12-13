@@ -29,7 +29,11 @@ pub fn keep() -> Result<bool, &'static str> {
 }
 
 fn keep_by(sys: &mut dyn FnMut(&str) -> String, every: Duration) -> Result<bool, &'static str> {
-    if !sys("update keep").starts_with("ok") {
+    let asked = sys("update keep");
+    if asked == crate::TOUCH_THE_PHONE {
+        return Err(crate::A_HAND);
+    }
+    if !asked.starts_with("ok") {
         // (Keep tapped twice, or here and in Settings: there is nothing left to ask)
         let info = sys("update info");
         let kept = trying(&info).is_none() && crate::fields(&info).get("trial").is_some_and(|t| t == "0");
@@ -57,8 +61,9 @@ pub fn go_back() -> Result<bool, &'static str> {
 }
 
 fn go_back_by(sys: &mut dyn FnMut(&str) -> String, every: Duration) -> Result<bool, &'static str> {
-    if !sys("update back").starts_with("ok") {
-        return Err("The phone cannot go back now");
+    let asked = sys("update back");
+    if !asked.starts_with("ok") {
+        return Err(if asked == crate::TOUCH_THE_PHONE { crate::A_HAND } else { "The phone cannot go back now" });
     }
     if !allowed(sys, every) {
         return Ok(false);
@@ -112,6 +117,9 @@ mod tests {
     #[test]
     fn what_could_not_be_done_is_said() {
         assert!(run(&[("update back", "error no system to go back to")]).0.is_err());
+        // the last touch came from a computer: it is said, and nothing more is asked
+        assert_eq!(run(&[("update back", "error touch the phone")]), (Err(crate::A_HAND), vec!["update back".into()]));
+        assert_eq!(run_by(keep_by, &[("update keep", "error touch the phone")]), (Err(crate::A_HAND), vec!["update keep".into()]));
         let refused = [("update back", "ok pending"), ("update answer", "allowed"), ("update back-apply", "error refused=8 system=4"), ("power reboot", "ok")];
         let (r, asked) = run(&refused);
         assert!(r.is_err() && !asked.iter().any(|l| l == "power reboot"));

@@ -1048,7 +1048,14 @@ pub struct Handset<S: Slots = (Disk, Updater)> {
     pub w: crate::world::World,
     files: crate::filebridge::Runtime,
     pub slots: std::rc::Rc<std::cell::RefCell<S>>,
-    _guard: SlotHandlerGuard,
+    _guard: (SlotHandlerGuard, OwnerOsGuard),
+}
+/// The same for Storage's side of Display's questions.
+struct OwnerOsGuard;
+impl Drop for OwnerOsGuard {
+    fn drop(&mut self) {
+        crate::storage::set_owner_os(None);
+    }
 }
 /// The QEMU phone's slots, always run from A.
 pub fn factory() -> (Disk, Updater) {
@@ -1062,14 +1069,17 @@ impl Handset {
 impl<S: Slots> Handset<S> {
     /// A phone that has started with these slots.
     pub fn with(slots: S) -> Handset<S> {
+        use crate::world::{Image, World};
+        Handset::over(World::boot(Image::new().app("settings", "caps: system\n").app("agent", "caps: system\n").app("home", "caps: system\n").app("notes", "")), slots)
+    }
+    fn over(w: crate::world::World, slots: S) -> Handset<S> {
         use crate::filebridge::App;
         use crate::protocol::*;
-        use crate::world::{serve_through_runtime, Image, World};
+        use crate::world::serve_through_runtime;
         let slots = std::rc::Rc::new(std::cell::RefCell::new(slots));
-        let w = World::boot(Image::new().app("settings", "caps: system\n").app("agent", "caps: system\n").app("home", "caps: system\n").app("notes", ""));
         let app = |name: &str| Some(App { owner: name.into(), origin: 0, manifest: "caps: system\n".into() });
         let (files, _) = crate::filebridge::phone(vec![app("settings"), app("agent"), app("home")]);
-        let _guard = attach_slot_handler(slots.clone());
+        let handler = attach_slot_handler(slots.clone());
         let supervisor = slots.clone();
         serve_through_runtime(move |m| {
             let slots = &mut *supervisor.borrow_mut();
@@ -1118,7 +1128,7 @@ impl<S: Slots> Handset<S> {
                 }
             }
         })));
-        Handset { w, files, slots, _guard }
+        Handset { w, files, slots, _guard: (handler, OwnerOsGuard) }
     }
     pub fn sys(&mut self, app: &str, line: &str) -> String {
         let path = format!("/apps/{app}");
@@ -1146,15 +1156,12 @@ impl<S: Slots> Handset<S> {
         }
         self.sys(app, &format!("update hash 0 {}", image.len().div_ceil(512)))
     }
+    /// The system of the slot that starts next, over the same /data and key block.
     pub fn reboot(self) -> Handset<S> {
         let slots = self.slots.borrow_mut().restarted();
-        drop(self);
-        Handset::with(slots)
-    }
-}
-impl<S: Slots> Drop for Handset<S> {
-    fn drop(&mut self) {
-        crate::storage::set_owner_os(None);
+        let Handset { w, _guard, .. } = self;
+        drop(_guard);
+        Handset::over(w.reboot(), slots)
     }
 }
 

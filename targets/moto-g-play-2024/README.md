@@ -551,10 +551,14 @@ answers everything, as it did. After a restart `tools/moto.py` and
 they may not read the log, and say that Home was not checked. `tools/moto.py install`
 then writes the image only with `--seen-home`: you saw Home on the phone.
 
-Two installs are agreed to on an app's page and not on Display's: an official
-update, in Settings or on Home, and an offer on Home. Neither is accepted within
-a minute of a touch from the cable, or of the cable letting go of a finger it held
-(`error touch the phone`); the app then asks for a tap by hand a minute later.
+Home and Settings also have keys of their own about the system: **Install** and
+**Try it first** on an offer, the official update, **Keep** and **Go back**. None is
+accepted within a minute of a touch from the cable, or of the cable letting go of
+a finger it held (`error touch the phone`); the app then asks for a tap by hand a
+minute later. **Go back now**, for a system that is only tried, says the same,
+though it is an ordinary restart, which a computer may ask for anyway. What
+Display asks afterwards, to install, try, keep or go back, the cable neither
+sees nor answers.
 
 The USB worker makes one check for every vendor request
 ([usb_access.h](usb_access.h)), against a word Display writes in its status
@@ -768,6 +772,8 @@ The supervisor’s mark request then writes nothing and answers “held”. If t
 other slot’s record cannot be read, it fails rather than marks, and
 `update info` answers an error, not that the system is kept. The owner’s
 yes on Display marks the slot as above, and both GPT copies are read back.
+[USB access](#usb-access) is in the key block, which belongs to no slot: both
+systems have one switch, and a change made during a try stays after going back.
 
 - An older system knows no tries and marks itself, so it stays without asking.
   The other slot is untouched, and Settings still goes back.

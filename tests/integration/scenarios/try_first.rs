@@ -5,6 +5,7 @@
 //! each write is storage/fogona_slot.rs's.
 use super::corewait::fogona_start;
 use super::ota::{fixture, p256, Handset, Slots};
+use super::usb_access::{turn_on, word, Cable};
 use crate::open::sysui::Mode;
 use crate::ota::{self, Mark, Refusal};
 use crate::protocol::*;
@@ -343,4 +344,77 @@ fn a_phone_without_tries_says_so() {
     assert_eq!((h.sys("agent", "update ask now"), h.w.mode()), ("error usage: update ask [try]".into(), Mode::App));
     assert_eq!(h.sys("settings", "update keep"), "error nothing to keep");
     assert_eq!(h.sys("agent", "update ask"), "ok pending");
+}
+
+/// Trying and keeping are Display's questions like any other: with USB access on, a computer on
+/// the cable neither sees them nor taps them, and it does not raise Keep or Go back in the
+/// person's place either.
+#[test]
+fn a_computer_on_the_cable_neither_tries_nor_keeps_a_system() {
+    const HAND: &str = "error touch the phone";
+    let closed = |h: &Handset<Phone>| {
+        assert_eq!((h.w.mode(), word() & USB_CLEAR), (Mode::Prompt, 0), "{}", h.w.log());
+        assert!((0..1600).step_by(100).all(|y| Cable.row(y).is_none()) && !Cable.touch(540, 1400, true));
+    };
+    let mut h = phone();
+    turn_on(&mut h.w, None);
+    assert!(Cable.open());
+    assert_eq!(h.put("agent", &fixture(OWNERS), "update manifest"), "ok 1");
+    // (what Home tapped for the Mac's system is refused before this: scenarios/usb_access.rs)
+    assert_eq!(h.sys("agent", "update ask try"), "ok pending");
+    closed(&h);
+    h.w.advance_secs(5);
+    closed(&h);
+    h.w.answer_prompt(true);
+    assert_eq!(h.sys("agent", "update answer"), "allowed");
+    assert!(Cable.row(800).is_none(), "its last frame may still be there");
+    h.w.advance_ms(500);
+    assert!(Cable.open());
+    assert_eq!(h.send("agent", &fixture("try.bin")), "ok 16");
+    assert!(h.sys("agent", "update apply").starts_with("ok version=5"));
+
+    let mut h = h.reboot();
+    run(&h, HOUR, NEVER);
+    h.w.advance_ms(500);
+    assert_eq!(state(&mut h), "running=b trial=1 try=on");
+    assert!(Cable.touch(540, 1400, true) && Cable.touch(540, 1400, false), "{:#x}", word());
+    for app in ["home", "settings"] {
+        for line in ["update hand", "update keep", "update back"] {
+            assert_eq!((h.sys(app, line).as_str(), h.w.mode()), (HAND, Mode::App), "{app}: {line}");
+        }
+    }
+    assert_eq!(state(&mut h), "running=b trial=1 try=on");
+    h.w.advance_secs(61);
+    assert_eq!((h.sys("home", "update hand"), h.sys("home", "update keep")), ("ok".into(), "ok pending".into()));
+    closed(&h);
+    h.w.answer_prompt(true);
+    assert_eq!((h.sys("home", "update answer"), state(&mut h).as_str()), ("allowed".into(), "running=b trial=0 try=can"));
+}
+
+/// USB access is in the key block that both systems open, so a try shows the switch as ever, and
+/// what is changed there is not undone by going back.
+#[test]
+fn usb_access_changed_during_a_try_lasts_after_going_back() {
+    let mut h = trying();
+    run(&h, HOUR, NEVER);
+    assert_eq!(h.sys("settings", "usb"), "on=0 busy=0 here=1");
+    turn_on(&mut h.w, None);
+    assert!(Cable.open());
+    let mut h = h.reboot();
+    assert_eq!(state(&mut h), "running=a trial=1 try=can");
+    h.w.advance_ms(500);
+    assert_eq!(h.sys("settings", "usb"), "on=1 busy=0 here=1");
+    assert!(Cable.open());
+    run(&h, HOUR, NEVER);
+
+    send(&mut h, "update ask try");
+    let mut h = h.reboot();
+    assert_eq!(state(&mut h), "running=b trial=1 try=checking");
+    let settings = h.w.open_app("settings");
+    assert_eq!(h.w.app(settings).sys("usb off"), "ok");
+    let mut h = h.reboot();
+    assert_eq!(state(&mut h), "running=a trial=1 try=can");
+    h.w.advance_ms(500);
+    assert_eq!(h.sys("settings", "usb"), "on=0 busy=0 here=1");
+    assert!(Cable.shut());
 }
