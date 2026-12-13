@@ -254,32 +254,12 @@ final class SimulatorBuildCoordinator {
         let hermeticPython = env["VIOLET_HOST_PYTHON"].flatMap { FileManager.default.isExecutableFile(atPath: $0) ? $0 : nil }
         let pythonPath = hermeticPython ?? "/usr/bin/python3"
 
-        let result: (exitCode: Int32, stdout: String, stderr: String) = try await withCheckedThrowingContinuation { cont in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let proc = Process()
-                proc.executableURL = URL(fileURLWithPath: pythonPath)
-                proc.arguments = [script.path, "build-app", name, "--arch", arch, "--profile", "release"]
-                proc.currentDirectoryURL = localRepo
-                proc.environment = env
-                let outPipe = Pipe()
-                let errPipe = Pipe()
-                proc.standardOutput = outPipe
-                proc.standardError = errPipe
-                do {
-                    try proc.run()
-                    let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-                    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-                    proc.waitUntilExit()
-                    cont.resume(returning: (
-                        proc.terminationStatus,
-                        String(data: outData, encoding: .utf8) ?? "",
-                        String(data: errData, encoding: .utf8) ?? ""
-                    ))
-                } catch {
-                    cont.resume(throwing: error)
-                }
-            }
-        }
+        let result = try await Emulator.runSubprocess(
+            executableURL: URL(fileURLWithPath: pythonPath),
+            arguments: [script.path, "build-app", name, "--arch", arch, "--profile", "release"],
+            currentDirectoryURL: localRepo,
+            environment: env
+        )
 
         guard result.exitCode == 0 else {
             let tail = (result.stderr.isEmpty ? result.stdout : result.stderr)

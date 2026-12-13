@@ -4921,7 +4921,8 @@ extension Emulator {
         try JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys])
     }
 
-    private static func runSubprocess(
+    /// Reads both outputs while it runs: a child that fills one unread pipe never ends.
+    static func runSubprocess(
         executableURL: URL,
         arguments: [String],
         currentDirectoryURL: URL?,
