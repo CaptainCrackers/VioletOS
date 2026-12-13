@@ -68,6 +68,7 @@ A plaintext is a kind byte and a body:
 | `0x24` | Mac → phone | speech as `0x21`, but G.711 µ-law samples (half the bytes); only to a phone whose hello has `"speech_mulaw": true` |
 | `0x30` | Mac → phone | app install data: offset (u32 LE), then bytes |
 | `0x33` | Mac → device | Locomo MP3 data: offset (u32 LE), then bytes |
+| `0x34` | Mac → phone | a piece of a whole system: offset (u32 LE), then bytes |
 | `0x40` | phone → Mac | an image for an app's `llm` request: request id (u32 LE), image index (u8), offset (u32 LE), then up to 12 KB |
 | `0x41` | phone → Mac | Phone Twin `twin_fetch` binary chunk: request id (u32 LE), offset (u32 LE), then up to 12 KB |
 
@@ -130,6 +131,28 @@ Datagram, every one tagged with the session's direct key:
 Records stay sealed with the session's keys; the tag only keeps others from injecting, acknowledging or probing on the path. STUN replies arrive on the same socket and are told apart by their first byte (0 or 1).
 
 **Turning it off.** `@sys set stun off` on the phone (or `@sys set stun HOST:PORT` for another STUN server), `--no-direct` or `VIOLET_AGENT_STUN=off` on the Mac. In QEMU `VIOLET_NET_UDP=0` makes the host relay refuse UDP, as a network that blocks it would; `make test-agent` checks both: an install over the direct path, then a boot on which only the relay works.
+
+## A system from the Mac
+
+The Mac can build a whole system from its checkout, sign it as the phone's owner and install it over the link. The phone's `hello` says whether it can: `owner_os` 1 when its system asks the owner before it takes one, `system_version` (the version a build has to have) and `slot_sectors` (the room for it, in 512-byte sectors).
+
+| Message | Direction | Meaning |
+| --- | --- | --- |
+| `staged_offer` `{offer_id, kind: "os_full", title, mac_name}` | Mac → phone | The card on Home. Continue answers with `accept_offer`, and only then does the Mac build. While the Mac has not sent the system, the phone repeats `accept_offer` at each session with `again: true`, which counts only for an offer the Mac has not heard an answer to |
+| `offer_status` `{offer_id, state: "building", pct, message}` | Mac → phone | The build's stages |
+| `os_install` `{offer_id, title, mac_name, size, manifest}` | Mac → phone | The system is built: bytes 0 to 224 of its signed manifest as hex, and its size in bytes |
+| `os_need` `{offer_id, offset, len}` | phone → Mac | Asks for a range, which comes as `0x34` records: at most 256 KiB at once on the direct path, 64 KiB through the relay |
+| `os_cancel` `{offer_id}` | both | Called off |
+| `offer_status` `{offer_id, state, pct, message}` | phone → Mac | `approving`, `installing`, `verifying`, `restart_ready`, `installed`, `rolled_back` or `failed`. A failure's words are in `message` and in `error` |
+| `os_ack` `{offer_id}` | Mac → phone | The Mac knows the result |
+
+The phone takes `os_install` only for the offer its owner tapped. One that was not approved needs another tap. It writes the manifest, has the supervisor check it, and asks for no data before the owner has allowed it on Display's own prompt, which names the Mac and its key's code. A locked phone keeps the question until it is unlocked, for up to 10 minutes; once it is up, the owner has two minutes. The phone then writes the pieces in order into the boot slot that does not run, has Storage read them back, and makes that slot the next start.
+
+Data that was not asked for is ignored. After 30 s without any, the phone asks for the same range again, three times, then fails. When the link is lost it keeps its place for 10 minutes: the same manifest in a new `os_install`, or just a new session, goes on from the last piece written without asking the owner again.
+
+While a system is on its way, or waits for the restart, another `staged_offer` is answered with `failed` and is not kept. A system is also refused while an official update is downloading or waits for the restart.
+
+`installed` and `rolled_back` are sent only after the restart. Before it the Agent writes `/data/agent.os_install.json`; afterwards it compares the slot that runs, and says `installed` once that slot is no longer on trial. It repeats the result at each `hello` until `os_ack`. A system that ran but was left for another before the Mac heard of it is reported as `rolled_back` as well. The file keeps a record for each boot slot, so a build that runs is still known as the Mac's after a newer one did not start.
 
 ## Chariot publishing over the paired link
 
