@@ -60,7 +60,11 @@ def load_baseline(path: pathlib.Path, version: str, build: str, source: str,
         raise ValueError('Refresh verified public baseline. Release build must exceed the verified public build number.')
     subprocess.run(['git', 'merge-base', '--is-ancestor', data['source_commit'], source], cwd=repo, check=True)
     if verify_live:
-        with urllib.request.urlopen(LATEST, timeout=30) as response:
+        # The download endpoint refuses urllib's generic client identification.
+        request = urllib.request.Request(LATEST, headers={
+            'User-Agent': 'Violet-Agent-Mac-Release/1.0', 'Accept': 'application/json',
+        })
+        with urllib.request.urlopen(request, timeout=30) as response:
             latest = json.load(response)
         for key in ('version', 'build', 'source_commit'):
             if str(latest.get(key)) != str(data.get(key)):

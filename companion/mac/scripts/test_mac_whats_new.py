@@ -71,9 +71,12 @@ class MacWhatsNewTests(unittest.TestCase):
 
     def test_live_release_drift_blocks_default_baseline(self):
         from io import BytesIO
-        with mock.patch.object(wn.urllib.request, 'urlopen', return_value=BytesIO(json.dumps(self.baseline | dict(version='1.3.8')).encode())):
+        with mock.patch.object(wn.urllib.request, 'urlopen', return_value=BytesIO(json.dumps(self.baseline | dict(version='1.3.8')).encode())) as fetch:
             with self.assertRaisesRegex(ValueError,'Public Mac release changed'):
                 wn.load_baseline(self.receipt,'1.3.7','15',self.source,repo=self.repo,verify_live=True)
+            request = fetch.call_args.args[0]
+            self.assertEqual(request.full_url, wn.LATEST)
+            self.assertEqual(request.get_header('User-agent'), 'Violet-Agent-Mac-Release/1.0')
 
     def test_actual_two_pass_generation_and_claude_failure_fallback(self):
         response = json.dumps({'features': self.notes['features']})
