@@ -348,7 +348,7 @@ impl World {
                 let open_ota = who == OPEN_APPS
                     && m.op == EXECUTE
                     && m.key == INSTALL
-                    && (m.value == 0x3141_544f || m.value == 0x3241_544f);
+                    && matches!(m.value, 0x3141_544f | 0x3241_544f | 0x3441_544f);
                 assert!(
                     index == who && owner == who && (launcher_pkg || open_ota),
                     "package access violated launcher/OTA/lock policy"

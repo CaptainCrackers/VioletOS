@@ -11,7 +11,7 @@
 //! slot switch across a real reboot stays in targets/qemu/test_system.py.
 use crate::ota::{self, Mark, Refusal};
 use crate::storage::slotwrite::slot::{Control, ACTIVE_TRIES};
-use crate::storage::slotwrite::{Error, Geometry, Medium, Sector, Updater, HASH_STEP};
+use crate::storage::slotwrite::{Approvals, Error, Geometry, Medium, Sector, Updater, HASH_STEP};
 use std::collections::BTreeMap;
 
 include!(env!("VIOLET_PACKAGE_KEYS_RS"));
@@ -252,6 +252,8 @@ extern "C" {
     /// apply" (the digest Storage read back). Built by run.sh with
     /// VIOLET_SYSTEM_VERSION=4, the image's own rollback floor.
     fn ota_verify(manifest: *const u8, slot_sectors: u32, digest: *const u8, sectors: *mut u32, why: *mut u32) -> u32;
+    /// The same for a manifest that carries its owner's key (supervisor.c `ota_checked`).
+    fn ota_verify_owner(manifest: *const u8, slot_sectors: u32, digest: *const u8, approved: *const u8, sectors: *mut u32, why: *mut u32) -> u32;
 }
 /// (version, sectors, why) from the shipped entry.
 fn shipped_verify(manifest: &[u8], digest: Option<[u8; 32]>) -> (u32, u32, u32) {
@@ -288,6 +290,164 @@ fn the_supervisors_own_check_applies_the_builds_floor_and_the_read_back_digest()
                          (fixture("version0.manifest"), 5), (vec![0u8; 512], 1)] {
         assert_eq!(shipped_verify(&bytes, None).2, why);
     }
+}
+
+fn shipped_owner_verify(manifest: &Sector, digest: Option<[u8; 32]>, approved: Option<[u8; 32]>) -> (u32, u32, u32) {
+    let (mut sectors, mut why) = (u32::MAX, u32::MAX);
+    let at = |d: &Option<[u8; 32]>| d.as_ref().map_or(core::ptr::null(), |d| d.as_ptr());
+    let version = unsafe { ota_verify_owner(manifest.as_ptr(), GEO.sectors, at(&digest), at(&approved), &mut sectors, &mut why) };
+    (version, sectors, why)
+}
+
+/// One boot where the supervisor is the shipped check (its floor is 4, run.sh)
+/// and the person answers on Display.
+struct Phone {
+    disk: Disk,
+    updater: Updater,
+}
+impl Phone {
+    fn start(mut disk: Disk) -> Phone {
+        assert!(disk.bootloader().is_some());
+        let updater = Updater::from_control(Some(GEO), &mut disk);
+        Phone { disk, updater }
+    }
+    fn write(&mut self, first: u32, bytes: &[u8]) -> Result<(), Error> {
+        let mut sectors: Vec<Sector> = bytes.chunks(512).map(|c| {
+            let mut s = [0u8; 512];
+            s[..c.len()].copy_from_slice(c);
+            s
+        }).collect();
+        self.updater.write(&mut self.disk, first, &mut sectors)
+    }
+    fn manifest(&mut self, name: &str) {
+        self.write(GEO.sectors - 1, &fixture(name)).unwrap();
+    }
+    /// supervisor.c `ota_request`: the version, or the refusal.
+    fn request(&mut self, apply: bool) -> Result<u32, u32> {
+        let checked = |phone: &mut Phone, m: &Sector, digest| {
+            let approved = Approvals::<Disk>::staged(&mut phone.updater).approved();
+            let (version, sectors, why) = if m[4] == 3 { shipped_owner_verify(m, digest, approved) } else { shipped_verify(m, digest) };
+            if version == 0 { Err((why, sectors)) } else { Ok((version, sectors)) }
+        };
+        let m = self.updater.manifest(&mut self.disk).map_err(|_| 8u32)?;
+        let (version, sectors) = checked(self, &m, None).map_err(|e| e.0)?;
+        if !apply {
+            return Ok(version);
+        }
+        let digest = self.updater.digest(sectors).map_err(|_| 8u32)?;
+        checked(self, &m, Some(digest)).map_err(|e| e.0)?;
+        self.updater.switch(&mut self.disk, sectors, &digest).map_err(|_| 9u32)?;
+        Ok(version)
+    }
+    /// The person's yes to what Display read from Storage.
+    fn approve(&mut self) {
+        let staged = Approvals::<Disk>::staged(&mut self.updater);
+        let digest = crate::open::sha256(staged.owner().unwrap());
+        staged.approve(&digest).unwrap();
+    }
+    fn image(&mut self, image: &[u8]) -> Result<(), Error> {
+        self.write(0, image)?;
+        self.updater.hash(&mut self.disk, 0, image.len().div_ceil(512) as u32).map(|_| ())
+    }
+}
+
+#[test]
+fn an_owners_system_is_installed_only_with_the_persons_approval() {
+    let image = fixture("image.bin");
+    let mut p = Phone::start(Disk::factory());
+    let untouched = p.disk.sectors.clone();
+    // Everything else is checked first: too old (5), another board's (2), no key in it (1).
+    for (name, why) in [("owner-old.manifest", 5), ("owner-target.manifest", 2), ("owner-fogona.manifest", 2), ("owner-bare.manifest", 1)] {
+        p.manifest(name);
+        assert_eq!(p.request(false), Err(why), "{name}");
+    }
+    let mut forged = fixture("owner.manifest");
+    forged[132..197].copy_from_slice(&fixture("owner-other-key.manifest")[132..197]);
+    p.write(GEO.sectors - 1, &forged).unwrap();
+    p.approve();
+    assert_eq!(p.request(false), Err(4), "an approval does not make up for a signature");
+
+    // The running version again is fine (4, the build's floor), and waits for a yes.
+    p.manifest("owner.manifest");
+    assert_eq!(p.request(false), Err(10));
+    assert_eq!(p.request(true), Err(10));
+    assert_eq!(p.image(&image), Err(Error::Approval));
+    assert_eq!(p.disk.sectors, untouched, "the fallback is as it was");
+    // A yes to it does not cover the one that takes its place: not another
+    // version, nor the same system under another key or name.
+    p.approve();
+    assert_eq!(p.request(false), Ok(4));
+    for other in ["owner-new.manifest", "owner-other-key.manifest"] {
+        p.manifest(other);
+        assert_eq!(p.request(false), Err(10), "{other}");
+    }
+    let mut renamed = fixture("owner.manifest");
+    renamed[198] = b'X';
+    p.write(GEO.sectors - 1, &renamed).unwrap();
+    assert_eq!(p.request(false), Err(10));
+
+    p.manifest("owner.manifest");
+    p.approve();
+    // Another image than the one signed: the digest read back differs (7).
+    let mut other = image.clone();
+    other[700] ^= 1;
+    p.image(&other).unwrap();
+    assert_eq!(p.request(true), Err(7));
+    p.image(&image).unwrap();
+    assert_eq!(p.request(true), Ok(4));
+    assert_eq!(p.disk.control().slot(1).tries, ACTIVE_TRIES);
+
+    // It starts as a trial, marks itself, and the next one needs its own yes.
+    let mut b = Phone::start(p.disk);
+    assert_eq!(b.updater.running(), Some(1));
+    b.updater.mark_successful(&mut b.disk).unwrap();
+    b.manifest("owner.manifest");
+    assert_eq!(b.request(false), Err(10));
+
+    // Official updates are as they were, from an owner's system too.
+    b.manifest("release.manifest");
+    assert_eq!(b.request(false), Ok(7));
+    b.image(&image).unwrap();
+    assert_eq!(b.request(true), Ok(7));
+    assert_eq!(b.disk.bootloader(), Some(0));
+}
+
+#[test]
+fn an_approval_is_gone_after_a_restart() {
+    let image = fixture("image.bin");
+    let mut p = Phone::start(Disk::factory());
+    p.manifest("owner.manifest");
+    p.approve();
+    p.image(&image).unwrap();
+    // Cut the power before the switch: the same manifest must be approved again.
+    let mut p = Phone::start(p.disk);
+    assert_eq!(p.updater.running(), Some(0));
+    p.manifest("owner.manifest");
+    assert_eq!(p.request(false), Err(10));
+    assert_eq!(p.image(&image), Err(Error::Approval));
+}
+
+#[test]
+fn the_previous_system_starts_again_once_approved() {
+    let image = fixture("image.bin");
+    let mut a = Phone::start(Disk::factory());
+    assert_eq!(a.updater.can_go_back(&mut a.disk), Ok(false), "nothing ran before");
+    a.manifest("release.manifest");
+    a.image(&image).unwrap();
+    assert_eq!(a.request(true), Ok(7));
+    let mut b = Phone::start(a.disk);
+    assert_eq!(b.updater.can_go_back(&mut b.disk), Ok(false), "still a trial");
+    b.updater.mark_successful(&mut b.disk).unwrap();
+    assert_eq!(b.updater.can_go_back(&mut b.disk), Ok(true));
+    assert_eq!(b.updater.go_back(&mut b.disk), Err(Error::Approval));
+    b.updater.approve_back(&mut b.disk).unwrap();
+    b.updater.go_back(&mut b.disk).unwrap();
+    // A starts as a counted trial and, healthy, stays.
+    let mut a = Phone::start(b.disk);
+    assert_eq!((a.updater.running(), a.disk.control().slot(0).tries), (Some(0), ACTIVE_TRIES - 1));
+    a.updater.mark_successful(&mut a.disk).unwrap();
+    assert_eq!(a.disk.bootloader(), Some(0));
+    assert_eq!(a.updater.can_go_back(&mut a.disk), Ok(true), "and the other way round");
 }
 
 /// RAII guard so every test clears its thread-local slot handler on exit.
@@ -793,4 +953,17 @@ fn cross_board_and_layout_refusal_matrix() {
     assert_eq!(ota::check(&fogo_dev, TARGET_MOTO, KEYS, 1, GEO.sectors, crate::open::sha256, p256), Err(Refusal::Target));
     assert_eq!(ota::check(&fixture("good.manifest"), TARGET_MOTO, KEYS, 1, GEO.sectors, crate::open::sha256, p256), Err(Refusal::Target));
     assert_eq!(ota::check(&fixture("moto-v4-layout.manifest"), TARGET_MOTO, KEYS, 1, GEO.sectors, crate::open::sha256, p256), Err(Refusal::Format));
+}
+
+#[test]
+fn the_supervisor_and_storage_number_their_requests_alike() {
+    let supervisor = include_str!("../../../system/supervisor/supervisor.c");
+    let storage = include_str!("../../../services/storage/storage.rs");
+    for (name, number) in [("INFO", "4149"), ("MANIFEST", "414d"), ("DIGEST", "4144"), ("SWITCH", "4153"), ("APPROVED", "4150"), ("BACK", "4142")] {
+        assert!(supervisor.contains(&format!("ota_storage(0x4f54{number}, ")), "{name}");
+        // Once for each slot writer.
+        assert_eq!(storage.matches(&format!("pub const {name}: u32 = 0x4f54_{number};")).count(), 2, "{name}");
+    }
+    assert_eq!(crate::storage::slotwrite::OWNER_KEY_ID, ota::OWNER_KEY_ID);
+    assert_eq!(crate::storage::slotwrite::OWNER_BLOCK, ota::OWNER_BLOCK);
 }

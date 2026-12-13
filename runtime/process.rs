@@ -216,16 +216,19 @@ mod tests {
                 }
             }
         }
-        // The Open Runtime may ask for exactly two things: check a full-system
-        // update and switch to it. The supervisor decides both.
+        // The Open Runtime may ask for exactly three things: check a
+        // full-system update, switch to it, and switch back to the previous
+        // system. The supervisor decides them all.
         let mut rt = runtime(ALL, OPEN_APPS);
         assert_eq!(lane_of(&mut rt, OPEN_APPS, EXECUTE, INSTALL, 0x3141_544f), Some(9));
         assert_eq!(lane_of(&mut rt, OPEN_APPS, EXECUTE, INSTALL, 0x3241_544f), Some(9));
-        for value in [0, 1, 0x3041_544f, 0x3341_544f, u32::MAX] {
+        assert_eq!(lane_of(&mut rt, OPEN_APPS, EXECUTE, INSTALL, 0x3441_544f), Some(9));
+        for value in [0, 1, 0x3041_544f, 0x3341_544f, 0x3541_544f, u32::MAX] {
             assert!(denied(&mut rt, OPEN_APPS, EXECUTE, INSTALL, value));
         }
         for app in [WATCH, 11, APP_LAST] {
             assert!(denied(&mut rt, app, EXECUTE, INSTALL, 0x3241_544f), "an app cannot switch the system");
+            assert!(denied(&mut rt, app, EXECUTE, INSTALL, 0x3441_544f), "nor switch it back");
         }
     }
 
