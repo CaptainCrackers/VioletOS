@@ -27,5 +27,6 @@ mod hotswap;
 mod integrity;
 mod time;
 mod trusted_ui;
+mod usb_access;
 mod wifi;
 mod voice_header;

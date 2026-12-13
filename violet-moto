@@ -264,6 +264,9 @@ def prepare_image(directory, *, rebuild):
     with BUILD_CACHE.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         key = checkout_key()
+        # A test image (usb_access.h) is made for one command, and never kept for another.
+        test_image = os.environ.get("VIOLET_TEST_USB_PROMPTS", "") not in ("", "0")
+        rebuild = rebuild or test_image
         if not rebuild:
             try:
                 cached = json.loads(BUILD_CACHE.read_text(encoding="utf-8"))
@@ -283,6 +286,9 @@ def prepare_image(directory, *, rebuild):
         staged = stage_image(DEFAULT_IMAGE, directory)
         if checkout_key() != key:
             raise CliError("VioletOS sources changed during the build. Run the command again.")
+        if test_image:
+            BUILD_CACHE.unlink(missing_ok=True)
+            return staged
         with tempfile.TemporaryDirectory(dir=BUILD_CACHE.parent) as cache_dir:
             record = Path(cache_dir) / BUILD_CACHE.name
             record.write_text(json.dumps({"checkout": key, "image_sha256": staged[2]}) + "\n", encoding="utf-8")
