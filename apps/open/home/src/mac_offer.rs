@@ -639,7 +639,8 @@ impl ConfirmSheet {
     pub fn draw(&self, cv: &mut Canvas, f: &Typography) {
         let s = fp::SCALE;
         let full = Rect::new(0, 0, W as i32, H as i32);
-        cv.fill(full, SCRIM);
+        // (`fill` writes the colour as it is, opaque on the screen)
+        cv.round_rect_alpha(full, 0.0, SCRIM | 0xff00_0000, (SCRIM >> 24) as f32 / 255.0);
 
         let card = self.card_rect();
         cv.round_rect(card, 24.0 * s, FILL);
