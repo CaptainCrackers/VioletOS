@@ -2,18 +2,20 @@
 //! owner-building-ring, owner-building-plant): while the Mac builds an app for the phone, Home shows
 //! one black tile first, with the app's name and the stage the Mac reports.
 //!
-//! The stages reach the phone as the agent's `mission_build` message (PR 208: queued, building,
-//! ready, installing, installed, failed). Only the agent hears them, so it tells Home through the
-//! runtime's shared settings, as it tells Home its voice (`agent.ui`): `agent.build` is
-//! "STAGE|TITLE", the title's spaces as `~` (a setting is one word of at most 64 bytes), or "-"
-//! when there is nothing to show (installed: the app itself arrives on Home). It is kept in
-//! memory only (`agent.*` settings never reach storage), so a restart shows no stale build.
+//! The Mac tells the agent of every build (agent/builds.rs); only the agent hears it, so it tells
+//! Home through the runtime's shared settings, as it tells Home its voice (`agent.ui`):
+//! `agent.build` is "STAGE|TITLE", the title's spaces as `~` (a setting is one word of at most 64
+//! bytes), or "-" when nothing is going on. Home shows builds only while they go on: how one
+//! ended is the chat's and the Mac's to say, and an app that was installed arrives on Home itself.
+//! It is kept in memory only (`agent.*` settings never reach storage).
 use super::interactions::building;
 
 /// The shared setting the agent writes and Home reads.
 pub const KEY: &str = "agent.build";
-/// Nothing is being built (or the build was installed).
+/// Nothing is being built.
 pub const NONE: &str = "-";
+/// What a build says whose Mac has not been heard from: it may go on, or have ended.
+pub const WAITING: &str = "Waiting for your Mac";
 /// The runtime's limit for a setting's value (runtime/open/device.rs `set`).
 const MOST: usize = 64;
 
@@ -24,19 +26,21 @@ pub enum Stage {
     /// built on the Mac, on its way to the phone
     Ready,
     Installing,
-    Failed,
+    /// the Mac is not connected, so nobody knows how far it is
+    Waiting,
+    /// it was going on and is installed: no tile, but the agent's key says so for a moment
+    Installed,
 }
 
 impl Stage {
-    /// The word on the wire (the agent's `mission_build` stage); `installed` is no stage of the
-    /// tile: it goes.
     pub fn wire(self) -> &'static str {
         match self {
             Stage::Queued => "queued",
             Stage::Building => "building",
             Stage::Ready => "ready",
             Stage::Installing => "installing",
-            Stage::Failed => "failed",
+            Stage::Waiting => "waiting",
+            Stage::Installed => "installed",
         }
     }
 
@@ -46,20 +50,21 @@ impl Stage {
             "building" => Stage::Building,
             "ready" => Stage::Ready,
             "installing" => Stage::Installing,
-            "failed" => Stage::Failed,
+            "waiting" => Stage::Waiting,
+            "installed" => Stage::Installed,
             _ => return None,
         })
     }
 
     /// Which of the design's three steps it is (0, 1, 2): waiting its turn, creating the app,
     /// installing it. Built and on its way to the phone is the last step already (the design has
-    /// three; delivery is part of putting it on the phone). None when it failed.
+    /// three; delivery is part of putting it on the phone). None while its Mac is away, and at its end.
     pub fn step(self) -> Option<usize> {
         match self {
             Stage::Queued => Some(0),
             Stage::Building => Some(1),
             Stage::Ready | Stage::Installing => Some(2),
-            Stage::Failed => None,
+            Stage::Waiting | Stage::Installed => None,
         }
     }
 }
@@ -94,34 +99,45 @@ impl Build {
         (!title.is_empty()).then_some(Build { title, stage })
     }
 
-    /// The tile's first line: "Building Rounds".
+    /// The tile's first line: "Building Rounds", or only its name while nobody can say that it is.
     pub fn heading(&self) -> String {
-        format!("Building {}", self.title)
+        if self.moving() { format!("Building {}", self.title) } else { self.title.clone() }
     }
 
-    /// Its second line: "Waiting its turn · 1 of 3", or why there is nothing to wait for.
+    /// Its second line: "Waiting its turn · 1 of 3", or that its Mac is away.
     pub fn says(&self) -> String {
         match self.stage.step() {
             Some(i) => format!("{} · {} of {}", building::STEPS[i], i + 1, building::STEPS.len()),
-            None => building::FAILED.to_string(),
+            None => WAITING.to_string(),
         }
     }
 
     /// How far the line at the tile's foot is filled (os/shell.js: the middle of the step's
-    /// share); None when it failed (no line).
+    /// share); None while its Mac is away (no line).
     pub fn filled(&self) -> Option<f32> {
         self.stage.step().map(|i| (i as f32 + 0.5) / building::STEPS.len() as f32)
     }
 
-    /// The picture moves while the build goes on, and stands still when it failed.
+    /// The picture moves while the build is known to go on, and stands still otherwise.
     pub fn moving(&self) -> bool {
-        self.stage != Stage::Failed
+        self.stage.step().is_some()
+    }
+
+    /// As Home may show it: without the agent running nobody hears the Mac, and what the agent
+    /// said last is no longer news. `running` is the runtime's list; one that does not even name
+    /// Home is no answer.
+    fn heard(mut self, running: &str) -> Self {
+        let runs = |app: &str| running.split_whitespace().any(|r| r == app);
+        if self.moving() && runs("/apps/home") && !runs("/apps/agent") {
+            self.stage = Stage::Waiting;
+        }
+        self
     }
 }
 
 /// The build the agent last told Home of (read from the shared settings).
 pub fn read() -> Option<Build> {
-    Build::parse(&crate::sys(&format!("get {KEY}")))
+    Build::parse(&crate::sys(&format!("get {KEY}"))).map(|b| b.heard(&crate::sys("running")))
 }
 
 #[cfg(test)]
@@ -136,12 +152,13 @@ mod tests {
         assert_eq!(Build::parse("queued|Rounds\n").map(|b| b.stage), Some(Stage::Queued));
         assert_eq!(Build::parse("ready|Rounds").map(|b| b.stage), Some(Stage::Ready));
         assert_eq!(Build::parse("installing|Rounds").map(|b| b.stage), Some(Stage::Installing));
-        assert_eq!(Build::parse("failed|Rounds").map(|b| b.stage), Some(Stage::Failed));
+        assert_eq!(Build::parse("waiting|Rounds").map(|b| b.stage), Some(Stage::Waiting));
+        assert_eq!(Build::parse("installed|Rounds").map(|b| b.stage), Some(Stage::Installed));
     }
 
     #[test]
     fn nothing_and_what_cannot_be_read_show_no_tile() {
-        for v in ["", "-", "error", "installed|Rounds", "building|", "building|~~", "Rounds"] {
+        for v in ["", "-", "error", "failed|Rounds", "building|", "building|~~", "Rounds"] {
             assert_eq!(Build::parse(v), None, "{v:?}");
         }
     }
@@ -164,11 +181,19 @@ mod tests {
         assert_eq!(at(Stage::Building).says(), "Creating the app · 2 of 3");
         assert_eq!(at(Stage::Ready).says(), "Installing it · 3 of 3");
         assert_eq!(at(Stage::Installing).says(), "Installing it · 3 of 3");
-        assert_eq!(at(Stage::Failed).says(), "Did not build · see Builds on your Mac");
+        assert_eq!((at(Stage::Waiting).heading(), at(Stage::Waiting).says()), ("Rounds".into(), "Waiting for your Mac".into()));
         // the line: the middle of each step's third (owner-building-ring 50 of 296, -plant 246)
         assert_eq!(at(Stage::Queued).filled(), Some(0.5 / 3.0));
         assert_eq!(at(Stage::Installing).filled(), Some(2.5 / 3.0));
-        assert_eq!(at(Stage::Failed).filled(), None);
-        assert!(!at(Stage::Failed).moving() && at(Stage::Building).moving());
+        assert_eq!(at(Stage::Waiting).filled(), None);
+        assert!(!at(Stage::Waiting).moving() && !at(Stage::Installed).moving() && at(Stage::Building).moving());
+    }
+
+    #[test]
+    fn without_the_agent_nobody_knows_how_far_it_is() {
+        let b = Build { title: "Rounds".into(), stage: Stage::Building };
+        assert_eq!(b.clone().heard("/apps/home /apps/agent\n").stage, Stage::Building);
+        assert_eq!(b.clone().heard("/apps/home /apps/notes\n").stage, Stage::Waiting);
+        assert_eq!(b.heard("").stage, Stage::Building, "no answer is no news");
     }
 }

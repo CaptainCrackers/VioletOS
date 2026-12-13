@@ -217,16 +217,25 @@ The Moto G Pure runs it too: `make moto64` builds a boot image whose header asks
 
 ### Moto G Play 2024
 
-The supported model is the **XT2413-2** (board **fogona**, RETUS). The daily image plays Music through the built-in speakers while connected to Wi-Fi. Get the [factory ZIP or cached firmware](targets/moto-g-play-2024/README.md#factory-zip-and-extracted-firmware) for touch, WLAN, audio DSP and speaker calibration. A dedicated VioletOS install replaces Android on slot A (or runs VioletOS on both slots A and B for A/B OTA once slot B's bootloader firmware is populated) and combines the 500 MiB `violetdata` UFS logical partition with physical `userdata` to provide 10 GB for installed apps and approximately 45.5 GB for encrypted files on the tested 64 GB model. Optional bring-up dual-boot keeps stock Android on slot A and boots VioletOS from slot B inside `violetdata`. See the [large-storage install procedure](targets/moto-g-play-2024/README.md#violetos-only-first-install-on-a-64-gb-g-play). See the [build instructions](targets/moto-g-play-2024/README.md), the [migration procedure for existing files and saved Wi-Fi](targets/moto-g-play-2024/storage-migration.md), and [Developing on your Violet](docs/developing-on-your-violet.md) (release vs. local dev builds, key pinning, and OTA channels).
+The supported model is the **XT2413-2** (board **fogona**, RETUS). The daily image plays Music through the built-in speakers while connected to Wi-Fi. Get the [factory ZIP or cached firmware](targets/moto-g-play-2024/README.md#factory-zip-and-extracted-firmware) for touch, WLAN, audio DSP and speaker calibration. A dedicated VioletOS install runs VioletOS on both A and B for A/B OTA and combines the 500 MiB `violetdata` UFS logical partition with physical `userdata` to provide 10 GB for installed apps and approximately 45.5 GB for encrypted files on the tested 64 GB model. Optional bring-up dual-boot keeps stock Android on slot A and boots VioletOS from slot B inside `violetdata`. See the [large-storage install procedure](targets/moto-g-play-2024/README.md#violetos-only-first-install-on-a-64-gb-g-play). See the [build instructions](targets/moto-g-play-2024/README.md), the [migration procedure for existing files and saved Wi-Fi](targets/moto-g-play-2024/storage-migration.md), and [Developing on your Violet](docs/developing-on-your-violet.md) (release vs. local dev builds, key pinning, and OTA channels).
 
 #### Build and flash with `violet-moto`
 
-**For new dedicated handsets and existing phones with update errors, start with
-[factory acceptance and USB recovery](docs/fogona-factory-and-repair.md).** Check
-both boot chains before setup. A working A slot alone leaves the first OTA to B unproven.
+**New stock phones start with [guided setup](docs/fogona-factory-and-repair.md#new-dedicated-units).**
+After setting the variables in the guide, preview with
+
+```sh
+./violet-moto setup --serial "$serial" --firmware "$factory_zip" --release-bundle "$bundle" --out "build/setup-$serial"
+```
+
+Keep Android A until the separate conversion checkpoint. Require both stored
+boot checks and [update acceptance](docs/fogona-acceptance.md) before handoff.
+For a previously used Violet, start with [USB diagnosis](docs/fogona-factory-and-repair.md#existing-phones).
 Public OS 18 cannot apply the new checks to its own first upgrade.
 
-Run the CLI from the repository root with Python 3.11 or newer and Android Platform-Tools on your PATH. Prepare the [build dependencies and factory firmware](targets/moto-g-play-2024/README.md#reproduce-the-image). For a first install, follow the [board storage guide](targets/moto-g-play-2024/README.md#storage) to set up `violetdata`. Install `libusb` and `pkg-config` for the storage preflight. Before writing a boot image, `flash --apply` boots a read-only check of the storage map, UFS selection, slot attributes and firmware headers, then returns to Fastboot. Missing or invalid storage blocks installation. Both legacy and large storage layouts are supported. If you plan to provision a Chariot key, build the USB helper.
+#### Existing development handsets
+
+Run the CLI from the repository root with Python 3.11 or newer and Android Platform-Tools on your PATH. Prepare the [build dependencies and factory firmware](targets/moto-g-play-2024/README.md#reproduce-the-image). Install `libusb` and `pkg-config` for the storage preflight. Before writing a boot image, `flash --apply` boots a read-only check of the storage map, UFS selection, slot attributes and firmware headers, then returns to Fastboot. Missing or invalid storage blocks installation. Both legacy and large storage layouts are supported. If you plan to provision a Chariot key, build the USB helper.
 
 ```sh
 mkdir -p build/sel4/fogona
@@ -239,7 +248,7 @@ Connect one unlocked XT2413-2 RETUS in bootloader Fastboot. For an already provi
 ./violet-moto flash --apply
 ```
 
-**The default replaces Android's boot image on active slot A.** To keep Android on A, use `--slot b` on a phone with a working slot B bootloader. Use `./violet-moto trial` to test the image in RAM before installing on B. Run `./violet-moto flash` to preview the operation.
+**The default updates an existing Violet image on active slot A.** To keep Android on A, use `--slot b` on a phone with a working slot B bootloader. Use `./violet-moto trial` to test the image in RAM before installing on B. Run `./violet-moto flash` to preview the operation.
 
 To update VioletOS on an active slot B that Fastboot marks successful, run `./violet-moto flash --apply --slot b`. This updates B in place and leaves slot A and `violetdata` intact.
 

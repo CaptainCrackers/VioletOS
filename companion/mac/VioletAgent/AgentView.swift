@@ -495,9 +495,9 @@ struct AgentScreen: View {
         case .build(let build):
             BuildRow(id: item.id, build: build, screen: state.screen,
                      stop: { actions.stopBuild(item.id) },
-                     retry: { actions.retryBuild(item.id) },
+                     retry: { _ = actions.retryBuild(item.id) },
                      share: { draft = "Share \(build.title) to the store"; focused = true },
-                     open: build.appName.map { name in { actions.openApp(name) } })
+                     open: build.appName.map { name in { actions.openApp(name, build.deviceID) } })
                 .padding(.leading, textInset)
                 .transition(.resolve)
         case .plan(let steps):
@@ -1292,14 +1292,19 @@ private struct BuildRow: View {
             .padding(.bottom, 4)
             // the work as one plan: what is done, what it is on, what comes; the code opens inside its step
             PlanCard(steps: plan, open: $codeOpen) { CodeBlock(code: build.code ?? "", live: running) }
-            if build.status == .failed || build.status == .stopped, !build.detail.isEmpty {
+            // (without a Mac plan the last step above says it already)
+            if build.macPlan, build.status == .failed || build.status == .stopped, !build.detail.isEmpty {
                 Text(build.detail).font(Violet.text(13)).foregroundStyle(Violet.inkSoft).padding(.top, 2)
             }
             HStack(spacing: 6) {
                 switch build.status {
                 case .done:
                     if build.installed {
-                        Button { showPhone(); open?() } label: { Label(openLabel, systemImage: buildDevice?.isEmulator == true ? "play.rectangle" : "iphone") }.buttonStyle(Pill(kind: .dark, height: 40))
+                        Button {
+                            // (the panel is the emulator's: opening on a phone must not start it)
+                            if buildDevice?.isEmulator != false { showPhone() }
+                            open?()
+                        } label: { Label(openLabel, systemImage: buildDevice?.isEmulator == true ? "play.rectangle" : "iphone") }.buttonStyle(Pill(kind: .dark, height: 40))
                             .help(buildDevice.map { $0.isEmulator ? "Open in Preview" : "Open on \($0.displayName)" } ?? "Open this app")
                         if buildDevice?.isEmulator != false, let appName = build.appName {
                             PromoteToPhoneButton(
@@ -1382,7 +1387,7 @@ private struct BuildRow: View {
     private var plan: [PlanStep] {
         let failed = build.status == .failed || build.status == .stopped
         func state(done: Bool, now: Bool) -> PlanState { done ? .done : now ? (failed ? .failed : .now) : .next }
-        guard build.appName != nil else {
+        guard build.macPlan else {
             var out = build.steps.enumerated().map { PlanStep(id: $0.offset, text: $0.element, state: .done, opens: Self.writes($0.element) && build.code != nil) }
             if running || failed { out.append(PlanStep(id: out.count, text: liveStep, state: failed ? .failed : .now, opens: Self.writes(liveStep) && build.code != nil)) }
             if build.status == .done { out.append(PlanStep(id: out.count, text: build.installed ? installedLabel : "Waiting to install in Preview", state: build.installed ? .done : .next)) }
@@ -1430,6 +1435,8 @@ private struct BuildRow: View {
     private var label: String {
         switch build.status {
         case .queued: return "Waiting"
+        case .running where build.position == 3.5: return "Ready"
+        case .running where build.position > 3.5 && build.position < 4: return "Installing"
         case .running: return build.installed ? "Building" : "Writing"
         case .done: return build.installed ? "Built" : "Written"
         case .failed: return "Needs you"

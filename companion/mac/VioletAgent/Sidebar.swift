@@ -231,7 +231,7 @@ struct AgentShell<PhonePage: View>: View {
     }
 
     private func openPairedApp(_ appName: String) {
-        actions.openApp(appName)
+        actions.openApp(appName, nil)
         if emulatorOnly { showPhone() }
     }
 
@@ -322,7 +322,8 @@ struct AgentShell<PhonePage: View>: View {
                 Sidebar(chats: chats.chats, hasCurrent: hasCurrentChat,
                         currentTitle: currentChatTitle,
                         currentSubtitle: currentChatSubtitle,
-                        currentMission: current.mission, builders: builders, place: $place,
+                        currentMission: current.mission, builders: builders,
+                        buildsProblem: host.tenants.values.compactMap(\.missionBuildError).first, place: $place,
                         newChat: newChat, hide: toggle,
                         rename: { chats.rename($0, to: $1) },
                         delete: { id in withAnimation(Violet.spring) { chats.delete(id); if place == .chat(id) { place = .current } } },
@@ -353,7 +354,7 @@ struct AgentShell<PhonePage: View>: View {
                 // on Violet phone the phone is the page itself, so the panel slides away; back on Agent it slides in
                 ZStack {
                     if panelShown {
-                        PhonePanel(emulator: Emulator.shared, building: runningBuild, close: hidePhone, pair: { tab = .phone })
+                        PhonePanel(emulator: Emulator.shared, close: hidePhone, pair: { tab = .phone })
                             .id(stamp)
                             .transition(.move(edge: .trailing).combined(with: .opacity))
                     }
@@ -464,7 +465,9 @@ struct AgentShell<PhonePage: View>: View {
                             studioWorkspace: host.emulatorTenant?.studioWorkspaceURL,
                             canSendToViolet: b.origin.isEmulator && b.build.installed && b.build.appName != nil && host.physicalPhone != nil,
                             stop: { actions.stopBuild(rawID) },
-                            retry: { actions.retryBuild(rawID) },
+                            retry: {
+                                if !actions.retryBuild(rawID) { place = .current }
+                            },
                             share: { draft = "Share \(b.build.title) to the store"; place = .current })
             }
         }
@@ -699,6 +702,8 @@ struct Sidebar: View {
     var currentSubtitle: String = "Now"
     var currentMission: Mission? = nil
     let builders: [BuilderSummary]
+    /// The saved builds could not all be read, or saved.
+    var buildsProblem: String? = nil
     @Binding var place: AgentPlace
     let newChat: () -> Void
     let hide: () -> Void
@@ -757,6 +762,12 @@ struct Sidebar: View {
                 }
                 .help("Open it to follow it, stop it or try again.")
                 .transition(.opacity)
+            }
+            if let buildsProblem {
+                Text(buildsProblem).font(Violet.text(11.5)).foregroundStyle(Violet.inkSoft)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, 38).padding(.trailing, 12).padding(.vertical, 4)
+                    .accessibilityIdentifier("sidebar.builds_problem")
             }
             Spacer().frame(height: 16)
             ScrollView {

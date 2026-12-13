@@ -176,11 +176,16 @@ fn daily_maps_only_explicitly_claimed_userdata_and_excludes_the_claim_block() {
     let sum = crc32(&header[..92]);
     le32(header, 16, sum);
 
+    let unclaimed = |d: &Lun| crate::fogona_layout::unclaimed_userdata(
+        |s| Ok(d.0.get(&s).copied().unwrap_or([0; 512])), capacity as u32,
+    ).unwrap();
+    assert!(unclaimed(&disk));
     let daily = |d: &Lun| find_daily(|s| Ok(d.0.get(&s).copied().unwrap_or([0; 512])), capacity as u32).unwrap();
     assert_eq!(daily(&disk).address(SECTORS as usize), None);
     let mut marker = [0; 512];
     marker[..CLAIM.len()].copy_from_slice(CLAIM);
     disk.0.insert(start * 8, marker);
+    assert!(!unclaimed(&disk));
     let map = daily(&disk);
     let count = (last - start) * 8;
     let data = start * 8 + 8 + (map.data_offset() as u64 - SECTORS);
@@ -201,4 +206,46 @@ fn daily_maps_only_explicitly_claimed_userdata_and_excludes_the_claim_block() {
     assert_eq!(v1.userdata(), Some(((start * 8 + 8) as u32, count as u32)));
     disk.0.get_mut(&(start * 8)).unwrap()[CLAIM.len()] = 1;
     assert_eq!(daily(&disk).userdata(), None);
+    assert!(!unclaimed(&disk)); // damaged claim still excludes new-stock setup
+}
+
+#[test]
+fn stock_requires_all_logical_metadata_copies_to_agree_on_absence() {
+    fn stock(start: u64) -> [u8; 4096] {
+        let mut page = metadata(start);
+        let (header, body) = page.split_at_mut(256);
+        body[52..62].copy_from_slice(b"product_a\0");
+        header[48..80].copy_from_slice(&sha(&body[..288]));
+        header[12..44].fill(0);
+        let sum = sha(header);
+        header[12..44].copy_from_slice(&sum);
+        page
+    }
+    let mut disk = Lun::new();
+    let missing = |disk: &Lun| {
+        find(|n| Ok(disk.0.get(&n).copied().unwrap_or([0; 512])), CAPACITY).unwrap_err()
+    };
+    for slot in [0, 1, 3, 4] {
+        disk.set_slot(slot, &stock(2048));
+    }
+    assert_eq!(missing(&disk), b"NO VIOLETDATA");
+    for slot in 1..6 {
+        disk.set_slot(slot, &metadata(2048));
+        assert_eq!(missing(&disk), b"UFS PARTITION MAP");
+        if slot % 3 == 2 {
+            disk.set_slot(slot, &[0; 4096]);
+        } else {
+            disk.set_slot(slot, &stock(2048));
+        }
+    }
+    disk.set_slot(3, &stock(2056)); // valid backup, different allocation
+    assert_eq!(missing(&disk), b"UFS PARTITION MAP");
+    disk.set_slot(3, &stock(2048));
+    let error = find(|n| {
+        if n == SUPER + 24 + 5 * 128 + 7 {
+            return Err(());
+        }
+        Ok(disk.0.get(&n).copied().unwrap_or([0; 512]))
+    }, CAPACITY).unwrap_err();
+    assert_eq!(error, b"UFS READ");
 }
