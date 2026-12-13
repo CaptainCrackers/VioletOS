@@ -11,7 +11,7 @@ struct WhatsNewPresentation: ViewModifier {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var window: NSWindow?
     @State private var previousResponder: NSResponder?
-
+    @Environment(\.appearsActive) private var active
 
     func body(content: Content) -> some View {
         content
@@ -26,6 +26,7 @@ struct WhatsNewPresentation: ViewModifier {
             }
             .animation(reduceMotion ? nil : .timingCurve(0.16, 1, 0.3, 1, duration: controller.presented ? 0.38 : 0.32), value: controller.presented)
             .background(WhatsNewWindowReader { found in
+                guard let found else { return }
                 DispatchQueue.main.async { window = found; evaluate() }
             })
             .onAppear { evaluate() }
@@ -37,11 +38,12 @@ struct WhatsNewPresentation: ViewModifier {
                 }
             }
             .onChange(of: onboarding) { _, _ in evaluate() }
+            .onChange(of: active) { _, _ in evaluate() }
             .onChange(of: pairing) { _, _ in evaluate() }
             .onChange(of: updater.showUpdateSheet) { _, _ in evaluate() }
-            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in evaluate() }
-            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEndSheetNotification)) { _ in evaluate() }
-            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in evaluate() }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification).receive(on: RunLoop.main)) { _ in evaluate() }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEndSheetNotification).receive(on: RunLoop.main)) { _ in evaluate() }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification).receive(on: RunLoop.main)) { _ in evaluate() }
 
     }
 
@@ -67,6 +69,7 @@ struct WhatsNewView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AccessibilityFocusState private var headingFocused: Bool
+    @FocusState private var actionFocused: Bool
     private var ink: Color { colorScheme == .dark ? Color(white: 0.92) : .black }
     private var ground: Color { colorScheme == .dark ? Color(white: 0.043) : .white }
 
@@ -76,7 +79,7 @@ struct WhatsNewView: View {
                 VStack(alignment: .leading, spacing: 0) {
                     HStack(alignment: .center) {
                         Text("What’s new")
-                            .font(.custom("Inter-Light", size: 34)).tracking(-0.68)
+                            .font(.custom("VioletInter-Light", size: 34)).tracking(-0.68)
                             .accessibilityAddTraits(.isHeader)
                             .accessibilityFocused($headingFocused)
                             .accessibilityIdentifier("whatsnew.heading")
@@ -85,7 +88,7 @@ struct WhatsNewView: View {
                             .frame(width: 36, height: 36).accessibilityHidden(true)
                     }
                     Text("Violet for Mac \(controller.version)\(controller.notes.map { " · \($0.date)" } ?? "")")
-                        .font(.custom("Inter-Regular", size: 14)).foregroundStyle(ink.opacity(0.56))
+                        .font(.custom("VioletInter-Regular", size: 14)).foregroundStyle(ink.opacity(0.56))
                         .padding(.top, 5)
                     VStack(alignment: .leading, spacing: 34) {
                         if let notes = controller.notes {
@@ -95,21 +98,23 @@ struct WhatsNewView: View {
                             ForEach(Array(notes.features.enumerated()), id: \.offset) { _, feature in
                                 HStack(alignment: .center, spacing: 20) {
                                     VStack(alignment: .leading, spacing: 4) {
-                                        Text(feature.title).font(.custom("Inter-Medium", size: 17))
-                                        Text(feature.line).font(.custom("Inter-Regular", size: 14))
+                                        Text(feature.title).font(.custom("VioletInter-Medium", size: 17))
+                                        Text(feature.line).font(.custom("VioletInter-Regular", size: 14))
                                             .foregroundStyle(ink.opacity(0.56)).lineSpacing(3)
                                             .fixedSize(horizontal: false, vertical: true)
                                     }
                                     .frame(maxWidth: .infinity, alignment: .leading)
-                                    Image("whats-new-\(feature.mark)")
-                                        .renderingMode(.template).resizable().interpolation(.high)
-                                        .frame(width: 48, height: 48).accessibilityHidden(true)
+                                    if let image = controller.images[feature.mark] {
+                                        Image(nsImage: image).renderingMode(.template).resizable()
+                                            .interpolation(.high).foregroundStyle(ink)
+                                            .frame(width: 48, height: 48).accessibilityHidden(true)
+                                    }
                                 }
                                 .accessibilityElement(children: .combine)
                             }
                         } else {
                             Text("Release notes aren’t available in this build.")
-                                .font(.custom("Inter-Regular", size: 14)).foregroundStyle(ink.opacity(0.56))
+                                .font(.custom("VioletInter-Regular", size: 14)).foregroundStyle(ink.opacity(0.56))
                         }
                     }
                     .padding(.top, 45)
@@ -119,16 +124,18 @@ struct WhatsNewView: View {
                 .frame(maxWidth: .infinity)
             }
             Button("Go to Violet") { controller.dismiss() }
-                .font(.custom("Inter-Medium", size: 17))
+                .font(.custom("VioletInter-Medium", size: 17))
                 .buttonStyle(WhatsNewAction(ink: ink, ground: ground))
+                .frame(maxWidth: 460)
+                .focused($actionFocused)
                 .keyboardShortcut(.defaultAction)
                 .accessibilityIdentifier("whatsnew.dismiss")
                 .padding(12)
         }
         .foregroundStyle(ink).background(ground)
+        .ignoresSafeArea(.container, edges: .top)
         .onExitCommand { controller.dismiss() }
-        .onAppear { headingFocused = true }
-        .accessibilityIdentifier("whatsnew.screen")
+        .onAppear { actionFocused = true; headingFocused = true }
     }
 }
 
