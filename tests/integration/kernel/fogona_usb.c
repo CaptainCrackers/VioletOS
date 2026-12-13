@@ -29,3 +29,27 @@ unsigned violet_fogona_usb_health(unsigned char *dst, unsigned cap, unsigned wor
   h.healthy = h.has_previous = h.has_previous_usb = h.has_battery = h.has_heat = 1;
   return fg_usb_health_text(dst, cap, &h);
 }
+// The shipped care of the control endpoint's transfers, on a model of the controller: one
+// transfer resource for each direction, numbered from 0.
+#define FG_DEPCMD_FAILED ((0xfu << 12) | (1u << 10))
+static _Bool usb_taken[2], usb_broken;
+static unsigned fg_depcmd(unsigned ep, unsigned cmd, unsigned p0, unsigned p1, unsigned p2) {
+  (void)p0, (void)p1, (void)p2;
+  if ((cmd & 0xfu) == 6) {
+    if (usb_taken[ep] || usb_broken) return 1u << 12;
+    usb_taken[ep] = 1;
+    return ep << 16;
+  }
+  if ((cmd & 0xfu) == 8 && ((cmd >> 16) & 0x7fu) == ep) usb_taken[ep] = 0;
+  return 0;
+}
+static void fg_usb_delay_us(unsigned us) { (void)us; }
+#include "usb_ep0.h"
+void violet_fogona_ep0_reset(_Bool broken) {
+  usb_broken = broken;
+  usb_taken[0] = usb_taken[1] = 0;
+  fg_ep0_active[0] = fg_ep0_active[1] = 0;
+}
+_Bool violet_fogona_ep0_start(unsigned ep) { return fg_ep0_start(ep, 0, 0), fg_ep0_active[ep]; }
+void violet_fogona_ep0_end(unsigned ep) { fg_ep0_end(ep); }
+_Bool violet_fogona_ep0_stuck(_Bool idle) { return fg_ep0_stuck(idle); }

@@ -607,6 +607,13 @@ failed endpoint command. Bits 31–24 contain the endpoint, bits 19–16 contain
 the command, and bits 15–12 and 10 contain the DWC3 status and busy flag.
 The trace holds only numeric boot state.
 
+When the computer drops a request half way, the phone ends that transfer and
+waits for the next request ([usb_ep0.h](usb_ep0.h)). If the controller refuses
+that four times in two seconds, the phone resets its USB controller: the Mac
+sees it leave and come back, and the upper half of `usb_reinit` counts it.
+In `usb_ep0`, bits 8 and 9 are the transfers under way, bits 16–19 the stage of
+the request, and bits 20–27 and 28 up the last transfer index of EP0 OUT and IN.
+
 If the installed image shows Home while the Mac sees no USB device, note
 whether a finger tap opens Settings. After a warm return to bootloader
 Fastboot, temporarily boot the same build and sample `fogona-host status` for

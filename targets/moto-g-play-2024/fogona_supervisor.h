@@ -336,7 +336,6 @@ static volatile unsigned *fg_evt_buf;
 static volatile struct fg_dwc3_trb *fg_ep0_trbs;
 static volatile unsigned char *fg_setup_buf, *fg_ep0_data_buf;
 static unsigned fg_evt_pos, fg_ep0_state, fg_ep0_tx_len;
-static unsigned fg_ep0_rsc[2], fg_ep0_active[2];
 static unsigned long long fg_ep0_busy_since;
 static volatile unsigned fg_usb_ep0_err, fg_usb_erratic, fg_usb_reinit_count;
 enum fg_usb_phase {
@@ -419,15 +418,7 @@ static void fg_ep0_cfg(unsigned mps, unsigned action) {
   fg_depcmd(0, 1, p0, (0u << 25) | (1u << 8) | (1u << 10), 0);
   fg_depcmd(1, 1, p0, (1u << 25) | (1u << 8) | (1u << 10), 0);
 }
-static void fg_ep0_end(unsigned ep) {
-  if (!fg_ep0_active[ep]) return;
-  if (fg_ep0_rsc[ep]) {
-    fg_depcmd(ep, 8 | (1u << 11) | (fg_ep0_rsc[ep] << 16), 0, 0, 0);
-    fg_usb_delay_us(100);
-  }
-  fg_ep0_active[ep] = 0;
-  fg_ep0_rsc[ep] = 0;
-}
+#include "usb_ep0.h"
 static void fg_ep0_trb(unsigned ep, unsigned long buf_pa, unsigned len, unsigned type) {
   volatile struct fg_dwc3_trb *t = &fg_ep0_trbs[ep];
   t->bpl = (unsigned)buf_pa;
@@ -436,9 +427,7 @@ static void fg_ep0_trb(unsigned ep, unsigned long buf_pa, unsigned len, unsigned
   t->ctrl = (type << 4) | (1u << 11) | (1u << 10) | (1u << 1) | 1u;
   __asm__ volatile("dsb sy" ::: "memory");
   unsigned long trb_pa = fg_pa_ep0 + (unsigned long)ep * sizeof(struct fg_dwc3_trb);
-  unsigned r = fg_depcmd(ep, 6, (unsigned)(trb_pa >> 32), (unsigned)trb_pa, 0);
-  fg_ep0_rsc[ep] = (r >> 16) & 0x7fu;
-  fg_ep0_active[ep] = !(r & FG_DEPCMD_FAILED);
+  fg_ep0_start(ep, (unsigned)(trb_pa >> 32), (unsigned)trb_pa);
 }
 static void fg_ep0_arm_setup(void) {
   fg_ep0_state = 0;
@@ -959,6 +948,8 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap, unsigned word)
     p = fg_append_kv(dst, p, cap, "usb_dctl     ", fg_rd32(FG_R_DCTL));
     p = fg_append_kv(dst, p, cap, "usb_gusb2    ", fg_rd32(FG_R_GUSB2PHYCFG));
     p = fg_append_kv(dst, p, cap, "usb_ep0      ",
+                     ((unsigned long)fg_ep0_rsc[1] << 28) |
+                     ((unsigned long)fg_ep0_rsc[0] << 20) |
                      ((unsigned long)fg_ep0_state << 16) |
                      ((unsigned long)fg_ep0_active[1] << 9) |
                      ((unsigned long)fg_ep0_active[0] << 8) |
@@ -1935,7 +1926,6 @@ static void fg_dwc3_poll(void) {
       if (type == 1u) {
         if (ep < 2u) {
           fg_ep0_active[ep] = 0;
-          fg_ep0_rsc[ep] = 0;
         }
         if (ep == 0u && fg_ep0_state == 0u) {
           fg_trace->usb_setup++;
@@ -2054,7 +2044,6 @@ static void fg_usb_main(void) {
     if (!fg_usb_ready && (!last_attempt || now - last_attempt > 2 * hz)) {
       fg_trace->usb_cmd_error = 0;
       fg_ep0_active[0] = fg_ep0_active[1] = 0;
-      fg_ep0_rsc[0] = fg_ep0_rsc[1] = 0;
       fg_ep0_state = 0;
       fg_ep0_busy_since = 0;
       fg_bulk_active = fg_bulk_rsc = fg_bulk_ready = fg_commit_waiting = 0;
@@ -2080,8 +2069,13 @@ static void fg_usb_main(void) {
           fg_usb_reinit_count++;
           fg_usb_ready = 0;
           last_attempt = 0;
-        } else if (fg_ep0_state == 0 && !fg_ep0_active[0]) {
-          fg_ep0_arm_setup();
+        } else {
+          if (fg_ep0_state == 0 && !fg_ep0_active[0]) fg_ep0_arm_setup();
+          if (fg_ep0_stuck(fg_ep0_state == 0)) {
+            fg_usb_reinit_count++;
+            fg_usb_ready = 0;
+            last_attempt = 0;
+          }
         }
       }
     }

@@ -573,3 +573,45 @@ fn touches_are_counted_however_they_end() {
     }
     assert!(!touched(up, 0, false) && !touched(0, 0, false));
 }
+
+extern "C" {
+    fn violet_fogona_ep0_reset(broken: bool);
+    fn violet_fogona_ep0_start(ep: u32) -> bool;
+    fn violet_fogona_ep0_end(ep: u32);
+    fn violet_fogona_ep0_stuck(idle: bool) -> bool;
+}
+
+/// The Moto G Play's control endpoint (targets/moto-g-play-2024/usb_ep0.h): a request the
+/// computer drops half way, or a cable pulled out then, must not be the last one answered.
+#[test]
+fn fogona_usb_answers_again_after_a_request_that_was_cut_short() {
+    let (reset, start) = (|broken| unsafe { violet_fogona_ep0_reset(broken) }, |ep| unsafe { violet_fogona_ep0_start(ep) });
+    let end = |ep| unsafe { violet_fogona_ep0_end(ep) };
+    let stuck = |idle| unsafe { violet_fogona_ep0_stuck(idle) };
+    reset(false);
+    for ep in [0, 1] {
+        assert!(start(ep));
+        // Cut short: ended before the next one, which the controller then takes.
+        end(ep);
+        assert!(start(ep), "endpoint {ep} never gave its transfer back");
+        end(ep);
+        end(ep); // nothing under way: nothing to end
+    }
+    // Waiting for a request, or busy with one: never a reset.
+    assert!(start(0));
+    assert!((0..100).all(|_| !stuck(true)));
+    end(0);
+    assert!((0..100).all(|_| !stuck(false)));
+    // A controller that refuses each start: a reset after two seconds, and again two seconds
+    // later if that did not help.
+    reset(true);
+    let resets: Vec<usize> = (1..=8).filter(|_| !start(0) && stuck(true)).collect();
+    assert_eq!(resets, [4, 8]);
+    // One refusal between good starts is not a stuck controller.
+    for _ in 0..8 {
+        reset(true);
+        assert!(!start(0) && !stuck(true));
+        reset(false);
+        assert!(start(0) && !stuck(true));
+    }
+}
