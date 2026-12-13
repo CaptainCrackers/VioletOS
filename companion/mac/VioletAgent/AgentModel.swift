@@ -41,7 +41,10 @@ final class AgentModel: ObservableObject {
 
     func prepareTypedChat() {
         syncTypedChat(typedChat.lines)
-        typedChat.setConversationContext(activeConversationContext)
+        typedChat.setConversationContext(handsetTexts.conversation != nil ? handsetTexts.history.compactMap { row in
+            guard let user = row["user"] as? Bool, let text = row["text"] as? String else { return nil }
+            return SavedLine(user: user, text: text)
+        } : activeConversationContext)
     }
 
     /// Use the private cloud thread only when speech is unavailable. Startup of
@@ -51,8 +54,22 @@ final class AgentModel: ObservableObject {
     func activateVoiceConversation() {
         guard backendKind == .codex else { return }
         typedChat.pause()
-        (agent as? VoiceAgent)?.setConversation(activeConversationContext.map { ["user": $0.user, "text": $0.text] })
+        (agent as? VoiceAgent)?.setConversation(handsetTexts.conversation != nil ? handsetTexts.history : activeConversationContext.map { ["user": $0.user, "text": $0.text] })
     }
+
+    private lazy var handsetTexts = HandsetTextQueue(file: support.appendingPathComponent("handset-text-queue.json"))
+    private var activeHandsetText: String?
+    private var handsetTextReplyID: String?
+    private var abandonedHandsetReplyIDs = Set<String>()
+    private var handsetTypedPeer = false
+    private var handsetTextTimeout: DispatchWorkItem?
+
+    private var chatModelRevision = UUID().uuidString
+    private var chatModelSequence: UInt64 = 0
+    private var chatModelFingerprint: Data?
+    private var modelPickerReplyInFlight = false
+    private var modelSelectionReceipts: [String: (id: String, revision: String, error: String?)] = [:]
+    private var modelSelectionReceiptOrder: [String] = []
 
     private let handsetDictation = HandsetDictation()
     enum CodexSignIn { case checking, required, inBrowser, signedIn }
@@ -506,6 +523,7 @@ final class AgentModel: ObservableObject {
             dictation: handsetDictation.statusSnapshot()
         )
         let updated = LocalModelInventory.build(input)
+        sendChatModels()
         if updated != localModels {
             localModels = updated
             if notifyHost { host.refreshLocalModels() }
@@ -911,6 +929,8 @@ final class AgentModel: ObservableObject {
         reconcilingBroAvailability = true
         defer { reconcilingBroAvailability = wasReconciling }
         let previousAgent = agent
+        modelPickerReplyInFlight = false
+        abandonedHandsetReplyIDs = []
         agent = VoiceAgent()
         voiceReady = false
         voiceStarting = false
@@ -1004,10 +1024,12 @@ final class AgentModel: ObservableObject {
             guard let self, let target, self.started, self.phone != nil, self.agent === target else { return }
             let wasReady = self.voiceReady
             self.voiceReady = false
+            self.modelPickerReplyInFlight = false
             if wasReady {
                 self.sendPhoneVoiceNotice("Voice stopped. Check Violet on your Mac.")
             }
             self.voiceStarting = false
+            self.failHandsetTexts("The assistant stopped on your Mac. Try again after restarting it.")
             self.refreshVoiceInstructions()
             self.speechState = why
             self.log("\(label): \(why)")
@@ -1059,7 +1081,7 @@ final class AgentModel: ObservableObject {
         if voice.start(repo: repo, support: host.support, workspace: workspace, profile: voiceProfile, name: agentName, voice: phone?.voice,
                        log: support.appendingPathComponent("voice.log"), login: login, assistant: backendKind, nanoPort: nanoPort,
                        emulatorTools: emulatorTools) {
-            voice.setConversation(activeConversationContext.map { ["user": $0.user, "text": $0.text] })
+            voice.setConversation(handsetTexts.conversation != nil ? handsetTexts.history : activeConversationContext.map { ["user": $0.user, "text": $0.text] })
             voice.phone(online: online)
             voice.setSpeakMacReplies(phoneSpeakMacReplies)
         }
@@ -1081,6 +1103,19 @@ final class AgentModel: ObservableObject {
 
     /// Clears transient active-chat state when starting or deleting the unified current chat.
     func clearActiveChatState() {
+        if handsetTypedPeer {
+            let scope = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+            do {
+                if try handsetTexts.reset(scope) {
+                    handsetTextTimeout?.cancel()
+                    activeHandsetText = nil
+                    handsetTextReplyID = nil
+                    link.send(["t": "new_conversation", "conversation_id": scope])
+                    resetVoiceBackend(to: backendKind)
+                    if backendKind == .bro { startBro() } else { startVoiceModels() }
+                }
+            } catch { log("Could not reset handset conversation: \(error.localizedDescription)") }
+        }
         buildReceiptGeneration = UUID()
         installedTaskApps.removeAll()
         let wasActive = textTurnStatus != .idle
@@ -1108,6 +1143,8 @@ final class AgentModel: ObservableObject {
 
     /// An event on the active backend's bus.
     private func bus(_ m: [String: Any]) {
+        if ["assistant_partial", "assistant_turn"].contains(m["kind"] as? String ?? ""),
+           abandonedHandsetReplyIDs.contains("\(m["id"] ?? "")") { return }
         switch m["kind"] as? String {
         case "conversation_history":
             guard !didRestoreConversation, let rows = m["lines"] as? [[String: Any]] else { return }
@@ -1125,6 +1162,9 @@ final class AgentModel: ObservableObject {
         case "instruction_error":
             voiceInstructionError = m["message"] as? String
         case "ready":
+            if backendKind != .bro || (agent as? BroAgent)?.hasActiveCall == false {
+                modelPickerReplyInFlight = false
+            }
             modelStartupDetail = nil
             voiceStarting = false
             voiceReady = true
@@ -1145,6 +1185,7 @@ final class AgentModel: ObservableObject {
                 log("Violet voice server ready")
             }
             sayPending()
+            drainHandsetTexts()
             refreshLocalModels()
         case "status":
             if m["state"] as? String == "loading", let detail = m["detail"] as? String {
@@ -1158,8 +1199,12 @@ final class AgentModel: ObservableObject {
             case "sending": textTurnStatus = .sending
             case "working": textTurnStatus = .working(m["detail"] as? String ?? "")
             case "interrupted":
+                modelPickerReplyInFlight = false
+                failHandsetTexts("The assistant connection ended before this reply finished. Send a new message to try again.")
                 textTurnStatus = suppressInterruptedAssistantTurn ? .idle : .interrupted
-            default: textTurnStatus = .idle
+            default:
+                if m["state"] as? String == "idle" { modelPickerReplyInFlight = false }
+                textTurnStatus = .idle
             }
         case "assistant_audio_start":
             let origin = m["origin"] as? String ?? TurnOrigin.phone.rawValue
@@ -1171,11 +1216,18 @@ final class AgentModel: ObservableObject {
         case "partial":
             heard = m["text"] as? String ?? ""
         case "user_turn":
+            modelPickerReplyInFlight = true
             suppressInterruptedAssistantTurn = false
             let t = m["text"] as? String ?? ""
             heard = ""
             lines.append(Line(user: true, text: t))
-            link.send(["t": "transcript", "who": "user", "text": t, "final": true])
+            if let active = activeHandsetText, m["origin"] as? String == TurnOrigin.phoneText.rawValue {
+                handsetTextReplyID = "\(m["id"] ?? "")"
+                sendHandsetTranscript(user: true, text: t, final: true, messageID: active)
+            } else {
+                if let active = activeHandsetText { finishHandsetText(active, error: "Reply interrupted. Please send again.") }
+                sendHandsetTranscript(user: true, text: t, final: true)
+            }
             log("user: \(t)")
             if requestAt == nil || activity == "listening" {
                 requestAt = Date()
@@ -1185,8 +1237,9 @@ final class AgentModel: ObservableObject {
         case "assistant_partial":
             let t = m["text"] as? String ?? ""
             replyText["\(m["id"] ?? "")"] = t
-            link.send(["t": "transcript", "who": "agent", "text": t, "final": false])
+            sendHandsetTranscript(user: false, text: t, final: false, messageID: handsetMessageID(for: m))
         case "assistant_turn":
+            modelPickerReplyInFlight = false
             let heardText = (m["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let full = (replyText.removeValue(forKey: "\(m["id"] ?? "")") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let interrupted = m["interrupted"] as? Bool ?? false
@@ -1201,7 +1254,15 @@ final class AgentModel: ObservableObject {
                 pendingBuildLink = nil
                 lines.append(Line(user: false, text: t, linkURL: link?.url, linkLabel: link?.label))
             }
-            link.send(["t": "transcript", "who": "agent", "text": t, "final": true])
+            let messageID = handsetMessageID(for: m)
+            // A final transcript is terminal on the phone. An unfinished
+            // answer must have just one outcome, even if it streamed words.
+            if let messageID, let error = HandsetTextQueue.replyError(text: t, interrupted: interrupted) {
+                finishHandsetText(messageID, error: error)
+            } else {
+                sendHandsetTranscript(user: false, text: t, final: true, messageID: messageID)
+                if let messageID { finishHandsetText(messageID, reply: t) }
+            }
             log("agent: \(t)\(interrupted ? " (interrupted; heard: \"\(heardText)\")" : "")")
         case "task":
             if let t = m["task"] as? [String: Any], let id = t["id"] as? Int {
@@ -1215,15 +1276,19 @@ final class AgentModel: ObservableObject {
             let n = m["name"] as? String ?? agentName
             agentName = n
             updateProfile { $0.agentName = n }
-            link.send(["t": "hello", "name": Host.current().localizedName ?? "Mac", "agent_name": n, "shield": true])
+            link.send(["t": "hello", "name": Host.current().localizedName ?? "Mac", "agent_name": n, "shield": true, "typed_status": true])
             log("the agent is now called \(n)")
         case "voice":
             updateProfile { $0.voice = m["voice"] as? String }
         case "barge", "speech_start", "turn_end", "warning":
             log("Voice \(m["kind"] ?? ""): \(m["stage"] ?? m["text"] ?? m["message"] ?? "") \(m["reason"] ?? "")")
         case "inkling_unavailable":
+            modelPickerReplyInFlight = false
+            failHandsetTexts("The local model is unavailable. Check Violet on your Mac.")
             inklingUnavailable()
         case "error":
+            modelPickerReplyInFlight = false
+            failHandsetTexts(m["message"] as? String ?? "The assistant could not finish this reply.")
             log("Voice: \(m["message"] ?? "")")
             if !voiceReady {
                 voiceStarting = false
@@ -1323,15 +1388,28 @@ final class AgentModel: ObservableObject {
         if let error {
             codexSignIn = .required
             reportCodexConnection(error)
-        } else if building != nil {
+            return
+        }
+        host.chatGPTDidSignIn(home: codexHome, source: self)
+        if building != nil {
             refreshBuilderAfterBuild = true
-            host.onboarding.connectedChatGPT()
             codexSignIn = .checking
             reportCodexConnection("You’re signed in. ChatGPT will be used for your next build.")
         } else {
-            host.onboarding.connectedChatGPT()
             reportCodexConnection("Connecting ChatGPT…")
             startBuilder()
+        }
+    }
+
+    func refreshSharedChatGPTLogin() {
+        switch ChatGPTLoginRefresh.action(started: started, localOnly: forceLocalInkling,
+            signingIn: browserLogin != nil, connected: codexSignIn == .signedIn && activeLogin != nil,
+            building: building != nil) {
+        case .skip: return
+        case .afterBuild: refreshBuilderAfterBuild = true
+        case .probe:
+            // Replace the pre-login probe, preserving any active local conversation.
+            startBuilder(preserveLocalVoice: backendKind == .local && (voiceReady || voiceStarting))
         }
     }
 
@@ -1371,7 +1449,7 @@ final class AgentModel: ObservableObject {
 
     /// Check the shared account with a short-lived connection. Only an actual
     /// phone build opens a builder thread and its private workspace.
-    private func startBuilder() {
+    private func startBuilder(preserveLocalVoice: Bool = false) {
         accountCheck?.stop()
         accountCheck = nil
         reapBuilder()
@@ -1379,7 +1457,7 @@ final class AgentModel: ObservableObject {
             codexSignIn = .required
             activeLogin = nil
             appCodex = nil
-            startLocalInklingStack()
+            if !preserveLocalVoice || backendKind != .local { startLocalInklingStack() }
             return
         }
         codexInstalled = true
@@ -1393,7 +1471,7 @@ final class AgentModel: ObservableObject {
             accountCheck = nil
             activeLogin = nil
             appCodex = nil
-            startLocalInklingStack()
+            if !preserveLocalVoice || backendKind != .local { startLocalInklingStack() }
             return
         }
         probe.start(login: login, accountOnly: true, account: { [weak self, weak probe] signedIn in
@@ -1411,13 +1489,14 @@ final class AgentModel: ObservableObject {
                 self.dismissCodexBuildOffer()
                 if self.codexConnectionMessage != nil { self.reportCodexConnection("ChatGPT connected.") }
                 if self.speechEnabled && self.backendKind == .codex { self.startChatGPTVoice(login: login) }
-                else if self.speechEnabled && self.backendKind == .local { self.startLocalInklingStack() }
+                else if !preserveLocalVoice && self.speechEnabled && self.backendKind == .local { self.startLocalInklingStack() }
             } else {
                 self.activeLogin = nil
                 self.appCodex = nil
                 self.codexSignIn = .required
-                self.startLocalInklingStack()
+                if !preserveLocalVoice || self.backendKind != .local { self.startLocalInklingStack() }
             }
+            self.sendChatModels()
             self.runQueuedMission()
         })
     }
@@ -2572,15 +2651,17 @@ final class AgentModel: ObservableObject {
             }
             agent.phone(online: up)
             if up {
+                chatModelRevision = UUID().uuidString
                 let locomoActive = Self.locomoFeatureEnabled && self.phone?.relay != PhoneLink.emulatorRelay && locomoApp != nil
                 var hello: [String: Any] = ["t": "hello", "name": Host.current().localizedName ?? "Mac",
-                                            "agent_name": agentName, "shield": true, "locomo": locomoActive,
+                                            "agent_name": agentName, "shield": true, "locomo": locomoActive, "typed_status": true,
                                             "llm": appModelAvailable]
                 if locomoActive {
                     hello["locomo_lan"] = LocomoServer.shared.urls
                     hello["locomo_token"] = locomoToken
                 }
                 link.send(hello)
+                sendChatModels(force: true)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
                     self?.refreshPhoneApps()
                 }
@@ -2829,6 +2910,200 @@ final class AgentModel: ObservableObject {
         link.send(["t": "locomo_end", "id": id], bulk: true)
     }
 
+    var handsetModelPickerBusy: Bool {
+        activeHandsetText != nil || handsetTexts.next != nil || typedChat.busy
+            || modelPickerReplyInFlight || building?.running == true
+    }
+
+    private var handsetChatModelOptions: [HandsetModelPickerPolicy.Option] {
+        let localReady = speechEnabled && voiceModelsDownloaded && inklingAssetsInstalled
+        let localReason = !speechEnabled ? "Enable Violet on your Mac first."
+            : (!voiceModelsDownloaded ? "Finish voice model setup on your Mac first."
+               : (!inklingAssetsInstalled ? "Set up Inkling in Models on your Mac first." : ""))
+        let broReady = BroAgent.hasPairToken()
+        let cloudReady = codexInstalled && codexSignIn == .signedIn && activeLogin != nil
+        return [
+            .init(id: "local", label: "Violet", available: localReady, reason: localReason),
+            .init(id: "bro", label: "Bro", available: broReady, reason: broReady ? "" : "Set up Bro on your Mac first."),
+            .init(id: "codex", label: "ChatGPT", available: cloudReady, reason: cloudReady ? "" : "Sign in to ChatGPT on your Mac first.")
+        ]
+    }
+
+    /// Snapshot belongs to this authenticated tenant and this Mac profile.
+    /// A fresh opaque revision invalidates requests prepared against older choices.
+    func sendChatModels(force: Bool = false, requestID: String? = nil, error: String? = nil) {
+        guard phone != nil else { return }
+        let options = handsetChatModelOptions.map { option -> [String: Any] in
+            ["id": option.id, "label": option.label, "available": option.available, "reason": option.reason]
+        }
+        let state: [String: Any] = ["selected": backendKind.rawValue, "options": options]
+        let fingerprint = try? JSONSerialization.data(withJSONObject: state, options: .sortedKeys)
+        let changed = fingerprint != chatModelFingerprint
+        if changed {
+            chatModelFingerprint = fingerprint
+            chatModelRevision = UUID().uuidString
+        }
+        guard online, force || changed || requestID != nil || error != nil else { return }
+        var packet = state
+        packet["t"] = "chat_models"
+        packet["revision"] = chatModelRevision
+        // The relay and direct path can overlap. Keep the most recent snapshot.
+        chatModelSequence += 1
+        packet["sequence"] = chatModelSequence
+        if let requestID { packet["request_id"] = requestID }
+        if let error { packet["error"] = error }
+        link.send(packet)
+    }
+
+    private func selectHandsetChatModel(_ packet: [String: Any]) {
+        let id = packet["id"] as? String ?? ""
+        let revision = packet["revision"] as? String ?? ""
+        let requestID = packet["request_id"] as? String ?? ""
+        sendChatModels()
+        guard let key = phone?.key, online, host.tenants[key] === self else {
+            sendChatModels(force: true, requestID: requestID, error: "Check your pairing on the Mac.")
+            return
+        }
+        if let receipt = modelSelectionReceipts[requestID] {
+            let error = receipt.id == id && receipt.revision == revision ? receipt.error
+                : "This request identifier was already used for another model choice."
+            sendChatModels(force: true, requestID: requestID, error: error)
+            return
+        }
+        let targetKeys = DeviceCoexistence.assistantSelectionTargets(sourceKey: key, phones: host.saved.phones)
+        let busy = targetKeys.contains { host.tenants[$0]?.handsetModelPickerBusy == true }
+        var error = HandsetModelPickerPolicy.validate(id: id, revision: revision, requestID: requestID,
+            currentRevision: chatModelRevision, options: handsetChatModelOptions, busy: busy,
+            identityBound: !targetKeys.isEmpty && targetKeys.contains(key))
+        if error == nil, let kind = AgentBackendKind(rawValue: id) {
+            error = host.setConversationBackend(kind, source: self)
+        }
+        // Invalid IDs never occupy the receipt cache. The profile revision changes
+        // whenever a saved choice changes, including across process restarts.
+        if requestID.utf8.count == 32 && requestID.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) {
+            modelSelectionReceipts[requestID] = (id, revision, error)
+            modelSelectionReceiptOrder.append(requestID)
+            if modelSelectionReceiptOrder.count > 256 {
+                let old = modelSelectionReceiptOrder.removeFirst()
+                modelSelectionReceipts.removeValue(forKey: old)
+            }
+        }
+        sendChatModels(force: true, requestID: requestID, error: error)
+    }
+
+    private func sendHandsetReceipt(_ id: String, scope: String, error: String? = nil) {
+        var packet: [String: Any] = ["t": "typed_status", "message_id": id, "conversation_id": scope, "status": error == nil ? "accepted" : "error"]
+        if let error { packet["error"] = error }
+        link.send(packet)
+    }
+
+    private func sendHandsetTranscript(user: Bool, text: String, final: Bool, messageID: String? = nil) {
+        var packet: [String: Any] = ["t": "transcript", "who": user ? "user" : "agent", "text": text, "final": final]
+        if handsetTypedPeer, let scope = handsetTexts.conversation { packet["conversation_id"] = scope }
+        if let messageID { packet["message_id"] = messageID }
+        link.send(packet)
+    }
+
+    private func handsetMessageID(for event: [String: Any]) -> String? {
+        guard let active = activeHandsetText else { return nil }
+        if backendKind == .bro { return active }
+        let eventID = "\(event["id"] ?? "")"
+        guard handsetTextReplyID == eventID else { return nil }
+        return active
+    }
+
+    private func replayHandsetTurn(_ turn: HandsetTextQueue.Turn, scope: String) {
+        sendHandsetReceipt(turn.id, scope: scope, error: turn.error)
+        if turn.state == "complete", let reply = turn.reply {
+            sendHandsetTranscript(user: true, text: turn.text, final: true, messageID: turn.id)
+            sendHandsetTranscript(user: false, text: reply, final: true, messageID: turn.id)
+        }
+    }
+
+    private func replayHandsetTexts(ids: [String]) {
+        guard let scope = handsetTexts.conversation else { return }
+        let requested = Set(ids.prefix(64))
+        for turn in handsetTexts.turns where requested.contains(turn.id) { replayHandsetTurn(turn, scope: scope) }
+    }
+
+    private func finishHandsetText(_ id: String, reply: String? = nil, error: String? = nil) {
+        guard activeHandsetText == id else { return }
+        do { try handsetTexts.update(id, state: error == nil ? "complete" : "error", reply: reply, error: error) }
+        catch { log("Could not save handset reply: \(error.localizedDescription)") }
+        if let error, let scope = handsetTexts.conversation {
+            if let replyID = handsetTextReplyID, !replyID.isEmpty { abandonedHandsetReplyIDs.insert(replyID) }
+            sendHandsetReceipt(id, scope: scope, error: error)
+        }
+        handsetTextTimeout?.cancel()
+        activeHandsetText = nil
+        handsetTextReplyID = nil
+        DispatchQueue.main.async { [weak self] in self?.drainHandsetTexts() }
+    }
+
+    private func failHandsetTexts(_ reason: String) {
+        if let id = activeHandsetText { finishHandsetText(id, error: reason) }
+        guard let scope = handsetTexts.conversation else { return }
+        for turn in handsetTexts.turns where turn.state == "queued" {
+            try? handsetTexts.update(turn.id, state: "error", error: reason)
+            sendHandsetReceipt(turn.id, scope: scope, error: reason)
+        }
+    }
+
+    private func drainHandsetTexts() {
+        guard started, phone != nil, activeHandsetText == nil, let turn = handsetTexts.next else { return }
+        let cloudText = backendKind == .codex && usesTypedChat
+        guard canCompose || cloudText else {
+            if voiceStarting || downloadingVoiceModels || workspacePreparing {
+                // Accepted turns remain durable while the selected runtime starts.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.drainHandsetTexts() }
+            } else { failHandsetTexts(phoneVoiceUnavailable ?? "The assistant is unavailable on your Mac.") }
+            return
+        }
+        if cloudText, codexSignIn != .signedIn {
+            failHandsetTexts("Sign in to ChatGPT on your Mac.")
+            return
+        }
+        do { try handsetTexts.update(turn.id, state: "working") }
+        catch {
+            failHandsetTexts("The Mac could not save this message. Check its available storage.")
+            return
+        }
+        activeHandsetText = turn.id
+        handsetTextReplyID = nil
+        let scope = handsetTexts.conversation
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self, self.handsetTexts.conversation == scope, self.activeHandsetText == turn.id else { return }
+            self.finishHandsetText(turn.id, error: "Reply timed out. Please send again.")
+            self.typedChat.pause()
+            self.resetVoiceBackend(to: self.backendKind)
+            if self.backendKind == .bro { self.startBro() } else { self.startVoiceModels() }
+        }
+        handsetTextTimeout?.cancel()
+        handsetTextTimeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 180, execute: timeout)
+        if let mission = AppMission(brief: turn.text) {
+            // Mission submission owns its existing build/status presentation.
+            sendHandsetTranscript(user: true, text: turn.text, final: true, messageID: turn.id)
+            submitMission(mission)
+            let reply = "Your mission was submitted. Its progress will appear here."
+            sendHandsetTranscript(user: false, text: reply, final: true, messageID: turn.id)
+            finishHandsetText(turn.id, reply: reply)
+        } else if cloudText {
+            typedChat.setConversationContext(handsetTexts.history.compactMap { row in
+                guard let user = row["user"] as? Bool, let text = row["text"] as? String else { return nil }
+                return SavedLine(user: user, text: text)
+            })
+            bus(["kind": "user_turn", "text": turn.text, "origin": TurnOrigin.phoneText.rawValue])
+            typedChat.ask(turn.text) { [weak self] partial, final in
+                guard let self, self.handsetTexts.conversation == scope, self.activeHandsetText == turn.id else { return }
+                if let partial { self.bus(["kind": "assistant_partial", "text": partial]) }
+                if let final { self.bus(["kind": "assistant_turn", "text": final]) }
+            }
+        } else {
+            agent.text(turn.text, origin: .phoneText)
+        }
+    }
+
     private var phoneVoiceUnavailable: String? {
         guard !voiceReady else { return nil }
         if inklingStartupError != nil { return "Inkling 2 Mini is unavailable. Check Violet on your Mac." }
@@ -2978,6 +3253,16 @@ final class AgentModel: ObservableObject {
             guard online, let peer = phone?.key, let id = o["id"] as? String else { return }
             MainActor.assumeIsolated { publisher.receive(peer: peer, id: id, proof: o["proof"] as? String) }
         case "hello":
+            sendChatModels(force: true)
+            if o["typed_status"] as? Bool == true, let scope = o["conversation_id"] as? String {
+                handsetTypedPeer = true
+                if (try? handsetTexts.establish(scope)) == true {
+                    replayHandsetTexts(ids: o["message_ids"] as? [String] ?? [])
+                    drainHandsetTexts()
+                } else if o["reset_pending"] as? Bool != true, let currentScope = handsetTexts.conversation {
+                    link.send(["t": "new_conversation", "conversation_id": currentScope])
+                }
+            }
             if online, let peer = phone?.key, o["version"] != nil {
                 MainActor.assumeIsolated {
                     publisher.connect(peer: peer, workspace: o["publisher_workspace"] as? String)
@@ -3112,10 +3397,61 @@ final class AgentModel: ObservableObject {
             case "cancel": handsetDictation.cancel(id)
             default: break
             }
+        case "chat_models":
+            sendChatModels(force: true, requestID: o["request_id"] as? String)
+        case "select_chat_model":
+            selectHandsetChatModel(o)
+        case "new_conversation":
+            guard let scope = o["conversation_id"] as? String else { return }
+            let changed = scope != handsetTexts.conversation
+            do {
+                guard try handsetTexts.reset(scope) else {
+                    link.send(["t": "conversation_status", "conversation_id": scope, "status": "error", "error": "That conversation has already ended."])
+                    return
+                }
+                if changed {
+                    handsetTextTimeout?.cancel()
+                    activeHandsetText = nil
+                    handsetTextReplyID = nil
+                    typedChat.pause()
+                    typedChat.setConversationContext([])
+                    // Replacing the worker also invalidates every queued callback from the old chat.
+                    resetVoiceBackend(to: backendKind)
+                    heard = ""
+                    replyText = [:]
+                    if backendKind == .bro { startBro() }
+                    else { startVoiceModels() }
+                }
+                link.send(["t": "conversation_status", "conversation_id": scope, "status": "accepted"])
+            } catch {
+                link.send(["t": "conversation_status", "conversation_id": scope, "status": "error", "error": "The Mac could not save the new conversation."])
+            }
         case "typed":
-            if let text = o["text"] as? String, !text.isEmpty, text.utf8.count <= 4096 {
+            if let id = o["message_id"] as? String, let scope = o["conversation_id"] as? String, let text = o["text"] as? String {
+                handsetTypedPeer = true
+                _ = try? handsetTexts.establish(scope)
+                switch handsetTexts.submit(id: id, scope: scope, text: text) {
+                case .queued:
+                    sendHandsetReceipt(id, scope: scope)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 180) { [weak self] in
+                        guard let self, self.handsetTexts.conversation == scope,
+                              self.handsetTexts.turns.contains(where: { $0.id == id && $0.state == "queued" }) else { return }
+                        let why = "Could not start. Check your Mac."
+                        try? self.handsetTexts.update(id, state: "error", error: why)
+                        self.sendHandsetReceipt(id, scope: scope, error: why)
+                    }
+                    drainHandsetTexts()
+                case .replay(let turn): replayHandsetTurn(turn, scope: scope)
+                case .rejected(let why): sendHandsetReceipt(id, scope: scope, error: why)
+                }
+            } else if o["message_id"] != nil || o["conversation_id"] != nil {
+                sendHandsetReceipt(o["message_id"] as? String ?? "", scope: o["conversation_id"] as? String ?? "", error: "The message could not be identified. Start a new conversation to try again.")
+            } else if let text = o["text"] as? String, !text.isEmpty, text.utf8.count <= 4096 {
+                // Older phone builds have no receipt support. Keep their existing mission route
+                // and show a useful response if the selected assistant is still starting.
                 if let mission = AppMission(brief: text) { submitMission(mission) }
-                else { agent.text(text, origin: .phone) }
+                else if canCompose { agent.text(text, origin: .phone) }
+                else { sendPhoneVoiceNotice(phoneVoiceUnavailable ?? "The assistant is starting on your Mac. Try again shortly.") }
             }
         case "mic":
             if let listening = o["listening"] as? Bool {
@@ -3339,6 +3675,8 @@ final class AgentModel: ObservableObject {
         if state == "listening" && building != nil { state = "building" }
         activity = state
         var msg: [String: Any] = ["t": "state", "state": state]
+        if handsetTypedPeer, let scope = handsetTexts.conversation { msg["conversation_id"] = scope }
+        if let activeHandsetText { msg["message_id"] = activeHandsetText }
         if let origin { msg["origin"] = origin }
         link.send(msg)
         macRunner.updateAgentState(ui: hostAgentUIString(), line: hostAgentLineString())

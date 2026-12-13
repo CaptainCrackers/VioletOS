@@ -204,6 +204,8 @@ enum TurnOrigin: String {
     case macText = "mac_text"
     /// Spoken or typed on the paired VioletOS phone.
     case phone = "phone"
+    /// Typed in the handset composer, with a durable request receipt.
+    case phoneText = "phone_text"
 }
 
 protocol VoiceBackend: AnyObject {

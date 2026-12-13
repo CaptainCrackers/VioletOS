@@ -82,6 +82,15 @@ enum MacTypedAudioHost {
         assertTrue(controls.dropFirst(controlsBeforeOff).contains { ($0["type"] as? String) == "stop" },
                    "disabling opt-in mid-speech must stop phone playback")
 
+        // Handset composer turns retain a distinct origin for receipt routing,
+        // and keep phone speech enabled when Mac reply speech is disabled.
+        let beforeHandsetText = pcmChunks.count
+        bro.text("Receipt origin probe", origin: .phoneText)
+        bro.handleMessage(jsonString(["type": "session.output_audio.delta", "delta": loudAudio]))
+        assertTrue(busEvents.contains { ($0["kind"] as? String) == "user_turn" && ($0["origin"] as? String) == "phone_text" },
+                   "handset typed turn must retain its origin for receipt binding")
+        assertTrue(pcmChunks.count > beforeHandsetText, "handset typed replies must still play phone speech")
+
         bro.terminate()
         print("MacTypedAudioHost: ok")
     }
