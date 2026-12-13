@@ -258,7 +258,10 @@ final class PairingStore {
             lastError = "Choose Try again and approve Violet Agent if macOS asks. If your login keychain is locked, unlock it first."
         case errSecDuplicateItem:
             lastError = "More than one Keychain record matches this Mac’s pairing identity. Contact Violet support. No records were changed."
-        case errSecAuthFailed, errSecUserCanceled:
+        case errSecAuthFailed:
+            // Legacy macOS keychains also report this when the keychain is locked.
+            lastError = "Violet Agent couldn’t access its pairing keys. Unlock your login keychain if needed, then try again and approve access if macOS asks."
+        case errSecUserCanceled:
             lastError = "Keychain access was not approved. Try again and approve Violet Agent when macOS asks."
         case errSecNotAvailable:
             lastError = "The login keychain is unavailable. Open Keychain Access, check that your login keychain is available and unlocked, then try again."

@@ -1488,6 +1488,13 @@ final class HostModel: ObservableObject {
             pairingError = "This Mac’s saved identity changed while Violet was open. Quit and reopen Violet to load it safely."
             return false
         }
+        // Restoring previously inaccessible tenants can replace the conversation
+        // view. Keep the user on the Violet tab to see the recovered phone.
+        if shownPhone?.key != DeviceCoexistence.defaultChatTarget(
+            phones: restored.phones, hasEmulatorCapability: hasEmulatorCapability
+        )?.key {
+            ShellRouter.shared.carry = true
+        }
         identity = Store.identity(restored)
         saved = restored
         pairingKeysAvailable = true
