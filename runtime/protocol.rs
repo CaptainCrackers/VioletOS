@@ -654,6 +654,27 @@ pub const SCREEN_FP: u32 = 0x5c0e;
 /// (STORAGE_OWNER_OS). They are INVALID when that is nothing to ask about,
 /// and DENIED when the prompt cannot come up now.
 pub const SCREEN_OS_BACK: u32 = 0x5c0f;
+/// USB access off, now and from now on (value 0, the only one): asked by
+/// Settings, and never a question. Reply INVALID: off, but Storage could not
+/// keep it, so a restart may find it on. Turning it on is SCREEN_PROMPT with
+/// trusted.rs CAP_USB: the person's answer, and the passcode, on Display
+/// (INVALID: there is no disk to keep it on).
+pub const SCREEN_USB: u32 = 0x5c10;
+/// What Display says a computer on the cable may do, in one word of its
+/// status page: USB_TAG and the USB_* bits. Each bit is a permission, so a
+/// blank page, a word from something else or a Display that has not got there
+/// yet all mean no. Display alone writes it; the USB worker reads it for
+/// every request (targets/moto-g-play-2024/usb_access.h has the same numbers).
+pub const USB_WORD: usize = 451;
+pub const USB_TAG: u32 = 0x5553_4200;
+/// USB access is on, and /data is open (before that nobody knows).
+pub const USB_ON: u32 = 1;
+/// The phone is not locked behind a passcode.
+pub const USB_UNLOCKED: u32 = 2;
+/// No passcode pad and no question of Display's is, or just was, on the glass.
+pub const USB_CLEAR: u32 = 4;
+/// /data is open and no passcode is set: a phone being set up may look like this.
+pub const USB_SETUP: u32 = 8;
 pub const SNAPSHOT_BEGIN: u32 = 0;
 pub const SNAPSHOT_STATUS: u32 = 1;
 pub const SNAPSHOT_READ: u32 = 2;
@@ -723,6 +744,8 @@ pub const ST_MULTI: u32 = 1 << 17;
 pub const ST_SCREEN_SHARE: u32 = 1 << 18;
 /// Lock-screen fingerprint attempts exhausted until unlocked by passcode.
 pub const ST_FP_LOCKOUT: u32 = 1 << 19;
+/// USB access is on, /data is open and the phone is not locked.
+pub const ST_USB: u32 = 1 << 24;
 /// The passcode was set, changed or removed (ST_PIN_SET says which).
 pub const EV_CHANGED: u32 = 1;
 /// The passcode opened the volume just now: load /data.

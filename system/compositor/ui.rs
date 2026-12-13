@@ -393,7 +393,7 @@ impl<'a, B: Hardware> Pen<'a, B> {
     }
 }
 
-/// MIC, CAM, and SCR in the band while active.
+/// MIC, CAM, and SCR in the band while active, and USB while USB access is on.
 fn lamps<B: Hardware>(p: &mut Pen<B>, indicators: u32, mic_x: u32, cam_x: u32) {
     if indicators & 1 != 0 {
         p.text(mic_x, 44, b"MIC", 3, OK_GREEN);
@@ -403,6 +403,8 @@ fn lamps<B: Hardware>(p: &mut Pen<B>, indicators: u32, mic_x: u32, cam_x: u32) {
     }
     if indicators & 4 != 0 {
         p.text(cam_x + 72, 44, b"SCR", 3, AMBER);
+    } else if indicators & 8 != 0 {
+        p.text(cam_x + 72, 44, b"USB", 3, AMBER);
     }
 }
 
@@ -429,7 +431,7 @@ pub fn band_system_on<B: Hardware>(p: &mut Pen<B>, mode: Mode, indicators: u32, 
     };
     p.text(W - 16 - what.len() as u32 * 18, 44, what, 3, BG);
     if indicators != 0 {
-        let w = if indicators & 4 != 0 { 216 } else { 144 };
+        let w = if indicators & 12 != 0 { 216 } else { 144 };
         p.rect(282, 40, w, 28, BG);
     }
     lamps(p, indicators, 290, 362);
@@ -651,7 +653,8 @@ fn pair_prompt<B: Hardware>(p: &mut Pen<B>, ask: &Ask) {
 }
 
 /// Installing a system the owner built (the Mac it comes from and its key's
-/// code, as the Mac shows it) or going back to the one before, and what it does.
+/// code, as the Mac shows it), going back to the one before or turning USB access on, and what
+/// it does.
 fn system_prompt<B: Hardware>(p: &mut Pen<B>, ask: &Ask) {
     let y = PROMPT_Y;
     if ask.cap == trusted::CAP_OWNER_OS {
@@ -660,6 +663,12 @@ fn system_prompt<B: Hardware>(p: &mut Pen<B>, ask: &Ask) {
         p.centered(y + 195, b"CODE", 3, INK);
         p.centered(y + 230, &ask.key, 7, ACCENT);
         p.centered(y + 310, b"IT REPLACES VIOLETOS ON THIS PHONE.", 2, INK);
+    } else if ask.cap == trusted::CAP_USB {
+        p.centered(y + 120, b"TURN ON", 4, INK);
+        p.centered(y + 170, b"USB ACCESS", 4, INK);
+        p.centered(y + 260, b"A COMPUTER CAN THEN SEE AND TAP", 3, INK);
+        p.centered(y + 300, b"THE SCREEN AND INSTALL APPS.", 3, INK);
+        return prompt_keys(p, b"DENY", b"ALLOW");
     } else {
         p.centered(y + 120, b"GO BACK TO THE", 4, INK);
         p.centered(y + 170, b"PREVIOUS SYSTEM", 4, INK);
@@ -740,6 +749,9 @@ fn studio_prompt<B: Hardware>(p: &mut Pen<B>, ask: &Ask, scrim: bool, lift: u32)
     if ask.cap == trusted::CAP_OWNER_OS {
         let n = join(&mut line, &[b"Install a system from ", mac_name(ask), b"?"]);
         return studio_card(p, false, &line[..n], b"It replaces VioletOS on this phone. Your files stay.", None, Some(&ask.key), [b"Allow", DONT_ALLOW], lift);
+    }
+    if ask.cap == trusted::CAP_USB {
+        return studio_card(p, false, b"Turn on USB access?", b"A computer on the cable can then see the screen, tap it and install apps.", None, None, [b"Allow", DONT_ALLOW], lift);
     }
     if ask.cap == trusted::CAP_OS_BACK {
         return studio_card(p, false, b"Go back to the previous system?", b"The phone restarts. Your files stay.", None, None, [b"Allow", DONT_ALLOW], lift);
