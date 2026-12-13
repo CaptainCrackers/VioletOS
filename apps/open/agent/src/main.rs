@@ -1549,6 +1549,7 @@ impl Agent {
     pub(crate) fn receive_offer_status(&mut self, v: &Value) {
         let state = v["state"].as_str().unwrap_or("").trim();
         let incoming_id = v["offer_id"].as_str().unwrap_or("");
+        let said = said(v);
         let Some(cur) = self.staged_offer.as_mut() else {
             return;
         };
@@ -1561,8 +1562,8 @@ impl Agent {
                 if let Some(p) = v["pct"].as_u64() {
                     cur.pct = (p.min(100)) as u8;
                 }
-                if let Some(msg) = v["message"].as_str().filter(|s| !s.trim().is_empty()) {
-                    cur.summary = msg.trim().to_string();
+                if let Some(msg) = said {
+                    cur.summary = msg;
                 }
                 cur.persist();
                 self.offer_pub = Some(cur.compact_setting());
@@ -1572,8 +1573,8 @@ impl Agent {
                 if let Some(p) = v["pct"].as_u64() {
                     cur.pct = (p.min(100)) as u8;
                 }
-                if let Some(msg) = v["message"].as_str().filter(|s| !s.trim().is_empty()) {
-                    cur.summary = msg.trim().to_string();
+                if let Some(msg) = said {
+                    cur.summary = msg;
                 }
                 cur.persist();
                 self.offer_pub = Some(cur.compact_setting());
@@ -1599,8 +1600,8 @@ impl Agent {
             "failed" => {
                 cur.state = "failed".into();
                 cur.pct = 0;
-                if let Some(msg) = v["message"].as_str().filter(|s| !s.trim().is_empty()) {
-                    cur.summary = msg.trim().to_string();
+                if let Some(msg) = said {
+                    cur.summary = msg;
                 }
                 cur.persist();
                 self.offer_pub = Some(cur.compact_setting());
@@ -3770,6 +3771,14 @@ mod tests {
         let msgs = drain_json(&rx, &mut mac_s);
         assert!(msgs.iter().any(|m| m["t"] == "dismiss_offer" && m["offer_id"] == "app-pomo-1"));
 
+        // The Mac's reason for a failure is shown whichever field it came in.
+        for (field, why) in [("error", "No phone image to send"), ("message", "The build stopped")] {
+            a.on_json(json!({"t": "staged_offer", "offer_id": "app-pomo-3", "kind": "app", "title": "Pomodoro"}));
+            a.on_json(json!({"t": "offer_status", "offer_id": "app-pomo-3", "state": "failed", field: why}));
+            let offer = a.staged_offer.as_ref().unwrap();
+            assert_eq!((offer.state.as_str(), offer.summary.as_str()), ("failed", why));
+        }
+
         // Dismissing a failed offer also clears it immediately.
         a.on_json(json!({
             "t": "staged_offer",
@@ -4067,6 +4076,11 @@ fn persist_custom_os(
 fn clear_custom_os() {
     let _ = std::fs::remove_file(CUSTOM_OS_DATA_PATH);
     let _ = violet::sys(&format!("set {CUSTOM_OS_KEY} -"));
+}
+
+/// What an `offer_status` says in words: the Mac puts a failure in "error", progress in "message".
+fn said(v: &Value) -> Option<String> {
+    ["message", "error"].iter().filter_map(|k| v[*k].as_str()).map(str::trim).find(|s| !s.is_empty()).map(String::from)
 }
 
 /// The `agent.custom_os` value for the build kept in `CUSTOM_OS_DATA_PATH`.
