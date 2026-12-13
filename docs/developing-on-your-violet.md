@@ -94,10 +94,10 @@ The bootloader counts starts, so going back needs the phone to restart each time
 
 - the loader, the kernel or the supervisor stops, or the phone freezes: it restarts within 30 seconds;
 - the kernel halts, or the components keep crashing: it restarts at once, or after 20 seconds;
-- the system runs but Storage never starts to serve: it restarts after 15 minutes. A first start that is only slow has that long.
+- the system runs but Storage never starts to serve, or the Open Runtime, which runs Home and every app, crashes for good: it restarts after 15 minutes. A first start that is only slow has that long.
 - the slot cannot be marked because Storage cannot open or write the disk: it restarts after 15 minutes too.
 
-With six tries, a system that freezes at once is gone after a few minutes, and one whose Storage never serves after about an hour and a half.
+With six tries, a system that freezes at once is gone after a few minutes, and one that only waits for something after about an hour and a half.
 
 It does **not** go back by itself when:
 

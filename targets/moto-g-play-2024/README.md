@@ -679,6 +679,8 @@ not yet marked. The loader looks while it reads the modem’s firmware from UFS
 cannot open the disk does not hide a trial. Storage looks too, before it opens
 the data volume, for builds without that firmware. A marked slot, a RAM trial
 or slot tables that neither can read have no limit.
+A system whose Open Runtime was stopped after repeated faults is never
+marked, so on a trial the limit ends it too.
 [trial_watchdog.h](trial_watchdog.h) holds the decision, and
 `tests/integration/scenarios/corewait.rs` checks it.
 

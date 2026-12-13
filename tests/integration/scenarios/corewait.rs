@@ -594,7 +594,7 @@ fn a_storage_still_starting_never_stops_the_supervisors_heartbeat() {
     let guard = call.find("if (!storage_serving()) return seL4_MessageInfo_new(0, 0, 0, 0);").unwrap();
     assert!(guard < call.find("seL4_Call(procs[STORAGE].ep").unwrap());
     // The mark is not even counted as a try before Storage serves.
-    assert_eq!(sup.matches("procs[STORAGE].package && storage_serving() && ota_mark_due(settled, ticks())").count(), 2);
+    assert_eq!(sup.matches("procs[STORAGE].package && storage_serving() && ota_mark_due(settled && !open_stopped, ticks())").count(), 2);
     // Every other call of the loop's that a start-up can make long: the
     // flush before a reset is refused (nothing suspended) until Storage serves.
     assert!(sup.contains("} else if (key == 0x65 && storage_serving()) {"));

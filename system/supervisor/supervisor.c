@@ -3726,6 +3726,7 @@ void root_main(seL4_BootInfo *bi) {
     volatile unsigned *health = (void *)LANE_BASE;
     unsigned healthy_since = ticks();
     bool settled = false;
+    bool open_stopped = false; // Home and every app are gone: not a slot to keep
     ota_mark_restart();
     health[1021] = healthy_since;
     unsigned limit = freq * (report[5] == 1 ? 2 : 20);
@@ -3790,10 +3791,10 @@ void root_main(seL4_BootInfo *bi) {
             // before Storage serves (storage_call): its start can take
             // minutes, and this loop must not wait in it.
 #if defined(VIOLET_MOTO) && VM_AARCH64
-            if (procs[STORAGE].package && storage_serving() && ota_mark_due(settled, ticks()))
+            if (procs[STORAGE].package && storage_serving() && ota_mark_due(settled && !open_stopped, ticks()))
               ota_mark_result(mark_running_slot(), ticks(), freq);
 #else
-            if (procs[STORAGE].package && storage_serving() && ota_mark_due(settled, ticks())) {
+            if (procs[STORAGE].package && storage_serving() && ota_mark_due(settled && !open_stopped, ticks())) {
 #ifdef VIOLET_FOGONA
               unsigned result[12] = {0};
               fg_mark_attempts++;
@@ -3826,6 +3827,9 @@ void root_main(seL4_BootInfo *bi) {
 #endif
         if (open_warm_restart()) continue; // contained: the runtime closes one app and goes on
         check(seL4_TCB_Suspend(procs[OPEN_RT].task.thread));
+#ifndef VIOLET_TEST_ISOLATION
+        open_stopped = true;
+#endif
         continue;
       }
       if (badge >= 16) {
