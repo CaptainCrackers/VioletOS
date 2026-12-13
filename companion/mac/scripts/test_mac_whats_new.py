@@ -103,7 +103,9 @@ class MacWhatsNewTests(unittest.TestCase):
     def test_invalid_fact_check_receives_one_bounded_recheck(self):
         valid = json.dumps({'features': self.notes['features']})
         bad = json.dumps({'features': [dict(self.notes['features'][0], line='x' * 78 + '.')]})
-        with mock.patch.object(wn, 'run_llm_cli', side_effect=[valid, bad, valid]) as run:
+        when = wn.datetime.datetime(2026, 12, 12)
+        with mock.patch.object(wn, 'run_llm_cli', side_effect=[valid, bad, valid]) as run, mock.patch.object(wn.datetime, 'datetime') as clock:
+            clock.now.return_value = when
             self.assertEqual(self.prepare(), self.notes)
             self.assertIn('validation_errors', run.call_args.args[1])
             self.assertIn('1..75', run.call_args.args[1])
