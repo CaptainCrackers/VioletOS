@@ -20,7 +20,7 @@ def mission(session):
 
 
 # (9 Dec, Faceplate e5e53c9) A mission taken on is being built: Built lists it in progress, and
-# its page says "Building Focus Timer." over the key "Open Violet" (owner-built-open). The phone
+# its page says "Focus Timer." and "taken on" over the key "Open Violet" (owner-built-open). The phone
 # keeps what was taken on in /data/missions/started.json; Focus Timer is mission 178.
 def taken(*numbers):
     folder = Path(tempfile.mkdtemp(prefix="fph-missions-"))

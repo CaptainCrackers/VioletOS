@@ -24,7 +24,7 @@ application, the system's own screens and the gestures are ported from the Facep
 
 ## The screens (in `screens/`)
 
-- **Home**: `home`, `edit`, `hold-menu`, `rename`, `not-built`, `building-ring`, `building-plant`, `akey-*` (the agent's key, three forms, four states)
+- **Home**: `home`, `edit`, `hold-menu`, `rename`, `not-built`, `building-ring`, `building-plant`, `akey-*` (the agent's key, three forms, four states; on the phone the key does not repeat a build, which only the tile first on Home shows)
 - **The system**: `ask-*` (the eight questions an app can ask), `pair`, `power`, `band-*` (the status bar: LTE, low battery, no SIM, charging)
 - **Applications**: `missions*`, `music*`, `recorder*`, `compass`, `calculator`, `notes`, `arcade`, `health`, `store*`, `myviolet*`, `open-source`, `agent`, `agent-typing`, `keyboard`
 - **Settings**: `settings*`, `cell` (Mobile data), `nettest` (the connection test), `privacy`

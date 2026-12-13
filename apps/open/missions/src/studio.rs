@@ -596,11 +596,13 @@ impl App {
         let worth = m.points.map_or("\u{2013}".to_string(), |p| format!("+{}", data::pts(p)));
         // (9 Dec, faceplate e5e53c9, the owner: "on Built, when you click Build with Violet it
         // should say Open Violet and take you to that chat where you are building it") a mission
-        // already taken on is being built: its title says so, and its key opens the agent
+        // already taken on opens the agent. Missions knows only that it was taken on: whether it
+        // is being built, failed or never reached the Mac is the agent's to say, so no "Building"
         let going = self.is_taken(m);
-        let title = if going { format!("Building {}.", m.name) } else { format!("Take on {}.", m.name) };
+        let title = if going { format!("{}.", m.name) } else { format!("Take on {}.", m.name) };
+        let about = format!("{} · {}{}", m.kind, m.size, if going { " · taken on" } else { "" });
         // (9 Dec, the owner: "Missions: remove the share key"; faceplate aa0385b) nothing at the top right
-        let mut p = Page::new(f, title, (worth, "pt"), format!("{} · {}", m.kind, m.size), KEYS_TOP);
+        let mut p = Page::new(f, title, (worth, "pt"), about, KEYS_TOP);
         let boxed = |label, ink, text: &str, icon: Option<&'static str>| {
             let w = 282.0 - if icon.is_some() { 34.0 + 16.0 } else { 0.0 };
             let lines = wrap(f, body(), text, w);
@@ -798,8 +800,8 @@ impl App {
             Body::Going(n) => {
                 let Some(m) = self.get(*n) else { return };
                 let second = match m.points {
-                    Some(p) => format!("Building · +{} pt", data::pts(p)),
-                    None => "Building".to_string(),
+                    Some(p) => format!("Taken on · +{} pt", data::pts(p)),
+                    None => "Taken on".to_string(),
                 };
                 lines(cv, &[(&m.name, INK), (&second, SOFT_ON_TILE)], left, room(44.0));
                 ring::draw(cv, PIC_X - 22.0, y + h / 2.0, 44.0, Mode::Hand, self.ring_t(), INK);
@@ -986,7 +988,7 @@ impl App {
             Hit::Person(i) => Some(Ask::Open(Scr::Person(i))),
             Hit::SeeAll(k) => Some(Ask::Open(Scr::Kind(k))),
             Hit::NotNow => Some(Ask::Close),
-            // already being built: back to the agent, where it is being built; nothing asked
+            // already taken on: back to the agent, which knows how its build stands; nothing asked
             // anew (os/apps/missions.js `take`: `os.agent.write()`)
             Hit::Take(n) if self.get(n).is_some_and(|m| self.is_taken(m)) => {
                 fp::feel::haptic("tick");
@@ -1032,7 +1034,7 @@ enum Ask {
     Close,
     /// Build with Violet: the mission's number.
     Agent(u64),
-    /// Open Violet: the agent, as it is (a mission already being built).
+    /// Open Violet: the agent, as it is (a mission already taken on).
     OpenAgent,
     /// Fetch the leaderboard again.
     Retry,
@@ -1430,6 +1432,21 @@ mod tests {
         // Back to the leaderboard: the dark key at the foot
         assert_eq!(app.hit(&f, 180.0, 756.0), Some((Hit::NotNow, false)));
         assert!(matches!(tap(&mut app, &f, 180.0, 756.0), Some(Ask::Close)));
+    }
+
+    /// A mission taken on may have failed or never been built: its page must not say it is building.
+    #[test]
+    fn a_mission_taken_on_does_not_claim_to_be_building() {
+        let _look = hold_worn();
+        let (mut app, f) = studio();
+        let m = app.missions.iter().find(|m| !m.closed).unwrap();
+        let (n, name) = (m.number, m.name.clone());
+        assert_eq!(app.mission(&f, n).name, format!("Take on {name}."));
+        app.started.insert(n);
+        let p = app.mission(&f, n);
+        assert_eq!(p.name, format!("{name}."));
+        assert!(p.say.concat().ends_with("taken on"), "{:?}", p.say);
+        assert_eq!(p.keys[0].word, "Open Violet");
     }
 
     /// owner-missions-person.json and -you (faceplate 3c69650): the picture 96 at (132, 60); the

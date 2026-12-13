@@ -977,12 +977,19 @@ fn take_build(home: &mut bento::Home, s: &mut ui::State, build: Option<violet::f
     if let Some(title) = key::installed(s.build.as_ref(), build.as_ref()) {
         s.built = Some((title, Instant::now()));
     }
-    s.build = build;
+    // (that it was installed is no tile: the app itself is on Home)
+    s.build = build.filter(|b| b.stage != violet::faceplate::building::Stage::Installed);
     let moved = build::show(s.build.as_ref());
     if moved {
         home.arrange_for(&s.apps, s);
     }
     moved
+}
+
+/// The same from a poll. One read before Home itself read it again (an app was installed since: `epochs`, the poll's
+/// and Home's) would bring an ended build back.
+fn take_polled_build(home: &mut bento::Home, s: &mut ui::State, build: Option<violet::faceplate::building::Build>, epochs: (u64, u64), boot_at: Instant) -> bool {
+    epochs.0 == epochs.1 && take_build(home, s, build, boot_at)
 }
 
 fn take_update(home: &mut bento::Home, s: &mut ui::State, banner: Option<update_card::Banner>) -> bool {
@@ -1157,6 +1164,8 @@ fn main() {
     status_with_nonvisual(&mut s, false);
     update_card::show(s.update.as_ref());
     mac_offer::show(s.mac_offer.as_ref());
+    // (one installed before Home started is not announced)
+    s.build = s.build.take().filter(|b| b.stage != violet::faceplate::building::Stage::Installed);
     build::show(s.build.as_ref());
     let mut installed=s.apps.clone();
     record_home_installations(&mut home.layout, &installed);
@@ -3775,7 +3784,7 @@ fn main() {
                 dirty = dirty.union(r);
             }
             // (9 Dec) the agent's key: all of it when what it says changed (the agent's voice,
-            // a build, an app built a moment ago), else its ring while it moves
+            // an app built a moment ago), else its ring while it moves
             let says = home.key_stands(&s).then(|| key::doing(&s, Instant::now()));
             if says != key_said {
                 // what it says changed: it moves there from where it stands (key.rs `Motion`)
@@ -3788,7 +3797,7 @@ fn main() {
                 home.draw(&mut c, &fonts, &s, r);
                 dirty = dirty.union(r);
             } else if let Some(r) = home.key_moving(&s) {
-                // while it moves (its width, its words, its line, its pulse): every frame
+                // while it moves (its width, its words, its pulse): every frame
                 unblur_if_touched(&mut c, r);
                 home.draw(&mut c, &fonts, &s, r);
                 dirty = dirty.union(r);
@@ -3846,7 +3855,7 @@ fn main() {
             let mut moved = take_mac_offer(&mut home, &mut s, next_offer);
             if full {
                 moved |= take_update(&mut home, &mut s, update.update);
-                moved |= take_build(&mut home, &mut s, update.build, boot_at);
+                moved |= take_polled_build(&mut home, &mut s, update.build, (snap_epoch, apps_epoch), boot_at);
                 if snap_epoch == apps_epoch {
                     installed = update.apps;
                     s.apps = home.layout.visible(&installed, visit);
@@ -4471,8 +4480,8 @@ mod preview {
         home.draw(&mut cv, &fonts, &s, tile);
         assert_eq!(cv.get(fp::px(300.0), fp::px(50.0)) & 0xFFFFFF, 0x262626);
         s.pressed = None;
-        // failed: no line
-        s.build = Some(Build { title: "Rounds".into(), stage: Stage::Failed });
+        // its Mac away: no line
+        s.build = Some(Build { title: "Rounds".into(), stage: Stage::Waiting });
         home.draw(&mut cv, &fonts, &s, tile);
         assert_eq!(cv.get(fp::px(40.0), fp::px(110.0)) & 0xFFFFFF, 0x000000);
         // it scrolls with the tiles
@@ -4484,8 +4493,24 @@ mod preview {
         assert_ne!(home.hit_with(&s, x, y), Some(ui::BUILD));
         home.editing = false;
         // installed: the tile goes and the tiles stand where they did
-        assert!(super::take_build(&mut home, &mut s, None, at));
+        let done = Build { title: "Rounds".into(), stage: Stage::Installed };
+        assert!(super::take_build(&mut home, &mut s, Some(done.clone()), at));
         assert_eq!(home.build_rect(), None);
+        assert_eq!(s.built.as_ref().map(|(title, _)| title.as_str()), Some("Rounds"));
+        // the agent still says so at the next look: it is not announced again
+        s.built = None;
+        assert!(!super::take_build(&mut home, &mut s, Some(done), at));
+        assert!(s.built.is_none());
+        // a poll from before the install comes in after it: it brings nothing back
+        let late = || Some(Build { title: "Rounds".into(), stage: Stage::Installing });
+        assert!(!super::take_polled_build(&mut home, &mut s, late(), (4, 5), at));
+        assert_eq!(home.build_rect(), None);
+        assert!(super::take_polled_build(&mut home, &mut s, late(), (5, 5), at));
+        assert!(super::take_polled_build(&mut home, &mut s, None, (5, 5), at));
+        // failed or stopped, the tile goes and nothing is announced
+        assert!(super::take_build(&mut home, &mut s, Some(Build { title: "Rounds".into(), stage: Stage::Building }), at));
+        assert!(super::take_build(&mut home, &mut s, None, at));
+        assert!(s.built.is_none());
         assert_eq!(home.tile_rect(0).unwrap(), first);
     }
 

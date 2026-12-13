@@ -5,7 +5,7 @@
 //! picture moving (48 square, 20 in, 18 down: the agent's ring drawn by a pen, or a plant that
 //! grows, `buildIcon`), "Building <Name>" and under it the stage the Mac reported (14/20, white
 //! and white at 60 %, 84 in; one line each, cut with an ellipsis), and a 3 high line 20 in from each side, 12 over the foot, white at
-//! 22 % filled in white by stage. Failed: the picture still, no line, its words at 82 %. A tap opens the agent.
+//! 22 % filled in white by stage. While its Mac is away: the picture still, no line, its words at 82 %. A tap opens the agent.
 //!
 //! What it says comes from the agent (violet::faceplate::building, the shared setting
 //! `agent.build`); when the app is installed the tile goes and the app arrives on Home as any
@@ -30,10 +30,10 @@ const BLACK: Color = 0xFF00_0000;
 /// os/looks.css `.os-building:active`
 const PRESSED: Color = 0xFF26_2626;
 const WHITE: Color = 0xFFFF_FFFF;
-/// white at 60 % and at 22 % on black; a failed build's words at 82 % (`.os-building.is-failed`)
+/// white at 60 % and at 22 % on black; the words of one that stands still at 82 % (`.os-building.is-failed`)
 const SAYS: Color = 0xFF99_9999;
 const TRACK: Color = 0xFF38_3838;
-const FAILED: Color = 0xFFD1_D1D1;
+const STILL: Color = 0xFFD1_D1D1;
 
 thread_local! {
     /// Whether the tile stands on Home: the tiles stand under it (bento.rs `grid_y`). Kept apart
@@ -67,7 +67,7 @@ pub fn picture() -> &'static str {
 
 /// The picture's frame `ms` after the tile appeared: as the design plays `<fp-dots playing>`
 /// (marks::at), the picture at rest for an interval, the drawing once, then its film for as long
-/// as the build goes on; still on its rest picture when the build failed, and with reduced motion.
+/// as the build goes on; still on its rest picture while its Mac is away, and with reduced motion.
 pub fn frame(build: &Build, ms: f64) -> usize {
     let Some((fps, count, from, _)) = marks::film(picture()) else { return 0 };
     if !build.moving() || count < 2 || fp::look().settings.is("reduce", "on") {
@@ -111,7 +111,7 @@ pub fn draw(canvas: &mut Canvas, f: &Typography, build: &Build, r: Rect, visible
     let room = width - WORDS_X - WORDS_RIGHT;
     let top = y0 + (HEIGHT - 2.0 * words.line) / 2.0;
     f.label(canvas, words, &f.fit(words, &build.heading(), room), x0 + WORDS_X, top, WHITE);
-    let says = if build.moving() { SAYS } else { FAILED };
+    let says = if build.moving() { SAYS } else { STILL };
     f.label(canvas, words, &f.fit(words, &build.says(), room), x0 + WORDS_X, top + words.line, says);
     if let Some(share) = build.filled() {
         let line = fp::bounds(x0 + LINE_IN, y0 + HEIGHT - LINE_UP - LINE, width - 2.0 * LINE_IN, LINE);
@@ -143,9 +143,9 @@ mod tests {
     }
 
     #[test]
-    fn the_picture_draws_itself_once_then_turns_and_stands_still_when_it_failed() {
+    fn the_picture_draws_itself_once_then_turns_and_stands_still_while_its_mac_is_away() {
         let going = Build { title: "Rounds".into(), stage: Stage::Building };
-        let failed = Build { title: "Rounds".into(), stage: Stage::Failed };
+        let waiting = Build { title: "Rounds".into(), stage: Stage::Waiting };
         let Some((fps, count, from, turns)) = marks::film("build") else { panic!("marks.bin has build") };
         assert!(turns && count > from && from > 1);
         let at = |k: f64| (k + 0.5) * 1000.0 / fps;
@@ -158,8 +158,8 @@ mod tests {
         // round and round: after the film it starts again where the drawing ended
         assert_eq!(frame(&going, at(count as f64)), from);
         assert_ne!(frame(&going, at(3.0)), frame(&going, at(4.0)));
-        assert_eq!(frame(&failed, at(5.0)), 0);
-        assert_eq!(next(&failed, 100.0), None);
+        assert_eq!(frame(&waiting, at(5.0)), 0);
+        assert_eq!(next(&waiting, 100.0), None);
         assert!(next(&going, 0.0).is_some_and(|ms| ms > 0.0 && ms <= 1000.0 / fps));
         assert!(marks::film("plant").is_some_and(|(_, n, _, turns)| turns && n > 2));
     }

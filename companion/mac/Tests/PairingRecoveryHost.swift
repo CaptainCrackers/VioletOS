@@ -121,6 +121,16 @@ private func check(_ value: @autoclosure () -> Bool, _ message: String) throws {
                                    room: sessionRoom, answering: Data(count: 32))
         relay.receive(.message(reconnectOffer.message))
         try check(resumed.online && paired.count == 2, "Trusted automatic reconnect required new pairing")
+        // A phone that restarts takes its place in the room before the relay misses it: nobody says it was gone.
+        online = []
+        let restarted = Offer(identity: phone, role: Wire.phone, mode: Wire.session,
+                              room: sessionRoom, answering: Data(count: 32))
+        relay.receive(.message(restarted.message))
+        try check(online == [false, true] && resumed.online, "What belonged to the replaced connection was kept for the new one")
+        // The relay delivers the same offer again: the session that came of it stays.
+        let sent = relay.outgoing.count
+        relay.receive(.message(restarted.message))
+        try check(online == [false, true] && resumed.online && relay.outgoing.count == sent, "A repeated offer replaced a working session")
         resumed.stop()
         var invalidRelayStates: [Bool] = []
         let invalid = PhoneLink(identity: mac, openRelay: { _, _, _ in nil }) {

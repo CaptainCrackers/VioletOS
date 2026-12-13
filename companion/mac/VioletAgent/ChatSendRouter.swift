@@ -349,6 +349,14 @@ final class HandsetTextQueue {
         turns[i].error = error
         do { try save() } catch { turns[i] = old; throw error }
     }
+    /// It ended badly and the phone is told so. That holds also when the disk cannot take it: it must not run later.
+    func fail(_ id: String, _ why: String) {
+        guard let i = turns.firstIndex(where: { $0.id == id }) else { return }
+        turns[i].state = "error"
+        turns[i].reply = nil
+        turns[i].error = why
+        try? save()
+    }
     private func save() throws {
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let data = try JSONEncoder().encode(Snapshot(conversation: conversation, retired: retired, turns: turns))

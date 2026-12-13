@@ -6,6 +6,7 @@
 //! path when the networks allow one, and encrypt end to end:
 //! docs/agent-protocol.md.
 mod code;
+mod builds;
 mod chat;
 mod models;
 #[cfg(test)]
@@ -278,11 +279,8 @@ struct Agent {
     /// The agent's own voice now, 0 to 1 (what is being played).
     out_level: f32,
     lines: Vec<(bool, String)>,
-    mission_builds: std::collections::HashMap<u64, faceplate::MissionStage>,
-    /// (9 Dec) The build Home shows as its first tile, as the shared setting `agent.build` says it
-    /// (violet::faceplate::building): the last stage the Mac reported, "-" once installed. None
-    /// until a build is heard of (a restarted agent leaves what Home was told alone).
-    home_build: Option<String>,
+    /// What the Mac is building for this phone (builds.rs): Home's tile and the chat's cards.
+    builds: builds::Builds,
     /// Active personal "From your Mac" staged offer persisted at `/data/agent.offer.json`.
     staged_offer: Option<StagedOffer>,
     /// Compact `agent.offer` value (`KIND|STATE|PCT|TITLE` or `-`) to publish to Home.
@@ -386,8 +384,7 @@ pub(crate) fn test_agent() -> Agent {
         level: 0.0,
         out_level: 0.0,
         lines: Vec::new(),
-        mission_builds: Default::default(),
-        home_build: None,
+        builds: Default::default(),
         staged_offer: None,
         offer_pub: None,
         partial: None,
@@ -446,6 +443,7 @@ impl Agent {
         self.phone_epoch.fetch_add(1, Ordering::Relaxed);
         self.session = None;
         self.invalidate_chat_models();
+        self.builds.lost(Instant::now());
         self.typed_status_supported = false;
         self.typed_retry_at = None;
         self.twin.on_disconnected();
@@ -644,6 +642,15 @@ impl Agent {
         self.relay_send(m);
     }
 
+    /// No session while the relay is up: offer again every 4 s (a message lost on the way). With one, and a newer
+    /// offer not answered, the Mac may have gone over to that one and no longer hear this: also again, but later, so
+    /// that a slow answer still finds the offer it is for.
+    fn should_offer_again(&self, now: Instant) -> bool {
+        let wait = if self.session.is_some() { 15 } else { 4 };
+        (self.session.is_none() || self.offer.is_some()) && self.relay_up
+            && now.saturating_duration_since(self.offered) > Duration::from_secs(wait)
+    }
+
     fn offer_hello(&mut self) {
         let mode = if self.paired() { secure::SESSION } else { secure::PAIRING };
         // Pairing with a code the Mac showed: prove we read its secret.
@@ -668,6 +675,7 @@ impl Agent {
                 self.phone_epoch.fetch_add(1, Ordering::Relaxed);
                 self.session = None;
                 self.invalidate_chat_models();
+        self.builds.lost(Instant::now());
         self.twin.on_disconnected();
                 self.offer = None;
                 self.stop_direct();
@@ -690,6 +698,7 @@ impl Agent {
                 self.phone_epoch.fetch_add(1, Ordering::Relaxed);
                 self.session = None;
                 self.invalidate_chat_models();
+        self.builds.lost(Instant::now());
         self.twin.on_disconnected();
                 self.offer = None;
                 self.stop_direct();
@@ -756,7 +765,7 @@ impl Agent {
             self.saved.save();
             self.chat.path = Some(chat::PATH.into());
             self.persist_chat();
-            self.mission_builds.clear();
+            self.builds = Default::default();
             // the screen closes into the conversation; a notice says so (handset.js: 2.4 s)
             self.notice = Some(faceplate::Notice::new(format!("Paired with {}", self.mac_name()), "Say hello", 2400));
             // Both sides move to the session room now.
@@ -766,6 +775,7 @@ impl Agent {
         self.phone_epoch.fetch_add(1, Ordering::Relaxed);
         self.session = Some(session);
         self.invalidate_chat_models();
+        self.builds.lost(Instant::now());
         self.typed_status_supported = false;
         self.typed_retry_at = None;
         self.shield_requested = false;
@@ -775,6 +785,24 @@ impl Agent {
         self.speech_origin_mac = false;
         self.shield_checked = Some(Instant::now());
         self.status = self.connected();
+        self.say_hello();
+        if !self.muted && (self.pending_mic_wake || self.home_session) {
+            println!("agent: waking Mac voice session after handshake");
+            self.send_json(json!({"t": "mic", "listening": true}));
+        }
+        self.pending_mic_wake = false;
+        self.pending_mic_since = None;
+        self.flush_pending_send();
+        self.python_requested = None;
+        self.ensure_python();
+        self.update_mic();
+        self.sync_wakelock();
+        self.direct_fails = 0;
+        self.start_direct();
+    }
+
+    /// What this phone is and can do. The Mac asks for it again (`hello_again`) when it was lost on the way.
+    fn say_hello(&mut self) {
         let listening = !self.muted;
         let device = handshake_device_name(self.emulator);
         let (overlay_enrolled, overlay_base) = self.overlay_status();
@@ -795,6 +823,7 @@ impl Agent {
             "arch": if cfg!(target_pointer_width = "64") { "aarch64" } else { "aarch32" },
             "board": board_name(self.emulator),
             "staged_offers": true,
+            "build_snapshot": 1,
             "custom_os_ota": custom_os_ota_supported(),
             "overlay_enrolled": overlay_enrolled,
             "overlay_base": overlay_base,
@@ -805,19 +834,6 @@ impl Agent {
             "shield": self.shield_on,
             "speak_mac_replies": self.speak_mac_replies
         }));
-        if !self.muted && (self.pending_mic_wake || self.home_session) {
-            println!("agent: waking Mac voice session after handshake");
-            self.send_json(json!({"t": "mic", "listening": true}));
-        }
-        self.pending_mic_wake = false;
-        self.pending_mic_since = None;
-        self.flush_pending_send();
-        self.python_requested = None;
-        self.ensure_python();
-        self.update_mic();
-        self.sync_wakelock();
-        self.direct_fails = 0;
-        self.start_direct();
     }
 
     fn ensure_python(&mut self) {
@@ -1033,7 +1049,19 @@ impl Agent {
                 }
             }
             "dictation" => self.dictation_reply(&v),
-            "mission_build" => self.receive_mission_build(&v),
+            "hello_again" => self.say_hello(),
+            "builds" => {
+                if let Some(sequence) = self.builds.take(&v) {
+                    self.tell_failed_builds();
+                    self.send_json(json!({"t": "builds_applied", "sequence": sequence}));
+                    self.dirty = true;
+                }
+            }
+            // a Violet Agent from before `builds`
+            "mission_build" => {
+                self.dirty |= self.builds.take_one(&v);
+                self.tell_failed_builds();
+            }
             "staged_offer" => self.receive_staged_offer(&v),
             "offer_status" => self.receive_offer_status(&v),
             "clear_offer" | "staged_offer_clear" => self.clear_staged_offer(),
@@ -1267,7 +1295,7 @@ impl Agent {
         }
         self.activity = Activity::Listening;
         let error = r.strip_prefix("error ").unwrap_or("").to_string();
-        self.send_json(json!({"t": "installed", "name": i.name, "request": i.request, "ok": ok, "error": error, "ms": ms, "restart": restart}));
+        self.send_json_sure(json!({"t": "installed", "name": i.name, "request": i.request, "ok": ok, "error": error, "ms": ms, "restart": restart}));
         if ok {
             self.poll_twin(true);
         }
@@ -1322,8 +1350,7 @@ impl Agent {
         self.invitation = None;
         self.composer = faceplate::Composer::new();
         self.clear_staged_offer();
-        self.home_build = None;
-        let _ = violet::sys("set agent.build -");
+        self.builds = Default::default();
         self.lines.clear();
         let path = self.chat.path.clone();
         self.chat = chat::Chat::new();
@@ -2462,8 +2489,7 @@ fn main() {
         level: 0.0,
         out_level: 0.0,
         lines: Vec::new(),
-        mission_builds: Default::default(),
-        home_build: None,
+        builds: Default::default(),
         staged_offer: None,
         offer_pub: None,
         partial: None,
@@ -2520,6 +2546,9 @@ fn main() {
         a.offer_pub = Some("-".into());
     }
     hydrate_custom_os_setting();
+    if a.paired() {
+        a.builds = builds::Builds::resume(&violet::sys(&format!("get {}", violet::faceplate::building::KEY)));
+    }
     a.receive_handoff();
     let mut touch_start=None;
     a.connect();
@@ -2789,13 +2818,12 @@ fn main() {
                 last_isle = isle.clone();
                 let _ = violet::sys(&format!("set agent.isle {isle}"));
             }
-            // (9 Dec) the build on Home: the stage the Mac reported last (faceplate::building)
-            if a.home_build.is_some() && a.home_build != last_home_build {
-                last_home_build = a.home_build.clone();
-                if let Some(value) = &a.home_build {
-                    let _ = violet::sys(&format!("set {} {value}", violet::faceplate::building::KEY));
-                }
+            // (9 Dec) the build on Home (faceplate::building), the one place that tells it
+            let build = a.builds.home(Instant::now());
+            if last_home_build.as_ref() != Some(&build) {
+                a.dirty = true; // its card in the chat says the same
             }
+            builds::publish(&mut last_home_build, violet::faceplate::building::KEY, &build, violet::sys);
             if ui_pub != last_ui_pub {
                 last_ui_pub = ui_pub.clone();
                 let _ = violet::sys(&format!("set agent.ui {ui_pub}"));
@@ -2854,8 +2882,7 @@ fn main() {
             a.direct_next = None;
             a.start_direct();
         }
-        // No session while the relay is up: offer again every 4 s (a message lost on the way).
-        if a.session.is_none() && a.relay_up && a.offered.elapsed() > Duration::from_secs(4) {
+        if a.should_offer_again(Instant::now()) {
             a.offer_hello();
         }
         if a.since.elapsed() > Duration::from_secs(20) {
@@ -2979,7 +3006,7 @@ fn agent_focus_lost(a: &mut Agent) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::{atomic::Ordering, Arc, Mutex};
     use std::sync::mpsc::{self, Receiver};
     use std::time::{Duration, Instant};
@@ -3038,7 +3065,7 @@ mod tests {
         (phone_s, mac_s, mac, room)
     }
 
-    fn connected_agent() -> (Agent, Receiver<Vec<u8>>, secure::Session, secure::Identity, [u8; 16], Arc<Mutex<Vec<bool>>>) {
+    pub(crate) fn connected_agent() -> (Agent, Receiver<Vec<u8>>, secure::Session, secure::Identity, [u8; 16], Arc<Mutex<Vec<bool>>>) {
         let mut a = super::test_agent();
         let (phone_s, mac_s, mac, room) = paired_sessions();
         let (tx, rx) = mpsc::channel();
@@ -3056,7 +3083,7 @@ mod tests {
         (a, rx, mac_s, mac, room, locks)
     }
 
-    fn drain_json(rx: &Receiver<Vec<u8>>, mac_s: &mut secure::Session) -> Vec<Value> {
+    pub(crate) fn drain_json(rx: &Receiver<Vec<u8>>, mac_s: &mut secure::Session) -> Vec<Value> {
         let mut out = Vec::new();
         while let Ok(raw) = rx.try_recv() {
             if let Some(plain) = mac_s.open(&raw) {
@@ -3305,6 +3332,49 @@ mod tests {
         let messages = drain_json(&rx, &mut mac_session);
         assert!(messages.iter().any(|m| m["t"] == "hello" && m["listening"] == false));
         assert!(!messages.iter().any(|m| m["t"] == "mic" && m["listening"] == true));
+    }
+
+    #[test]
+    fn a_new_connection_is_offered_until_the_mac_answers_it() {
+        let (mut a, ..) = connected_agent();
+        let later = || Instant::now() + Duration::from_secs(16);
+        assert!(!a.should_offer_again(later()), "connected");
+        a.on_net(link::Net::PeerUp);
+        assert!(a.session.is_some() && a.should_offer_again(later()), "the Mac came back, and may only hear the new one");
+        assert!(!a.should_offer_again(Instant::now()));
+        a.relay_up = false;
+        assert!(!a.should_offer_again(later()));
+    }
+
+    /// The whole way of a build whose Mac goes away in the middle: what Home is told at each step.
+    #[test]
+    fn a_build_waits_for_its_mac_and_takes_what_it_says_next() {
+        use serde_json::json;
+        let (mut a, rx, mut mac_s, mac, room, _) = connected_agent();
+        let list = |n: u64, stage: &str| json!({"t": "builds", "sequence": n, "builds": [{"id": 178, "title": "Focus Timer", "stage": stage}]});
+        a.on_json(list(40, "building"));
+        assert!(drain_json(&rx, &mut mac_s).iter().any(|m| m["t"] == "builds_applied" && m["sequence"] == 40));
+        a.on_net(link::Net::PeerDown);
+        let gone = Instant::now() + Duration::from_secs(60);
+        assert_eq!(a.builds.home(Instant::now()), "building|Focus~Timer");
+        assert_eq!(a.builds.home(gone), "waiting|Focus~Timer");
+        // Violet Agent was restarted meanwhile: its numbers begin again
+        a.offer_hello();
+        let hp = secure::parse_hello(&rx.try_recv().unwrap(), &room).unwrap();
+        let answer = secure::answer(&mac, secure::MAC, secure::SESSION, &room, None, &hp.x);
+        let message = answer.message.clone();
+        let mut mac_s = secure::complete(answer, &hp, secure::MAC, &room, &a.me.public(), &mac.public()).unwrap();
+        a.on_hello(&message);
+        assert!(drain_json(&rx, &mut mac_s).iter().any(|m| m["t"] == "hello" && m["build_snapshot"] == 1));
+        assert_eq!(a.builds.home(gone), "waiting|Focus~Timer", "connected is not yet told");
+        a.on_json(list(1, "failed"));
+        assert_eq!(a.builds.home(gone), "-");
+        // its `hello` was lost: the Mac asks for it again
+        a.on_json(json!({"t": "hello_again"}));
+        let said: Vec<_> = drain_json(&rx, &mut mac_s);
+        assert_eq!(said.iter().filter(|m| m["t"] == "hello" && m["build_snapshot"] == 1).count(), 1);
+        a.on_json(json!({"t": "builds"}));
+        assert!(!drain_json(&rx, &mut mac_s).iter().any(|m| m["t"] == "builds_applied" && m["sequence"] != 1));
     }
 
     #[test]
@@ -3726,15 +3796,17 @@ mod tests {
         }));
         let _ = drain_json(&rx, &mut mac_s);
         let offer = a.staged_offer.as_ref().unwrap();
-        // Matches case-insensitively on target_name, title, or offer_id.
+        // By the name it installs as, whatever its case, or its offer_id.
         assert!(offer.matches_app_install("pomodoro", "Other", None));
-        assert!(offer.matches_app_install("other_slug", "pomodoro", None));
+        assert!(!offer.matches_app_install("other_slug", "pomodoro", None), "another app with its title");
         assert!(offer.matches_app_install("other_slug", "Other", Some("app-pomo-1")));
         assert!(!offer.matches_app_install("other_slug", "Other", Some("other-id")));
 
         // Transition to installing (20%) and verify offer_dismiss clears it immediately.
         a.accept_staged_offer();
         assert_eq!(a.staged_offer.as_ref().unwrap().state, "installing");
+        assert!(!a.staged_offer.as_ref().unwrap().matches_app_install("focustimer", "Focus Timer", None),
+            "a build installed meanwhile is not this offer");
         let _ = drain_json(&rx, &mut mac_s);
 
         a.handle_agent_cmd("offer_dismiss");
@@ -3965,15 +4037,17 @@ impl StagedOffer {
         })
     }
 
-    /// True when an incoming app install (`install` / `install_end`) corresponds to this staged
-    /// app offer, tolerating case differences in `target_name` or `title` as well as active
-    /// `installing` state or matching `offer_id`.
+    /// True when an incoming app install (`install` / `install_end`) is this staged app offer's: by its `offer_id`, or
+    /// the name it installs as. Only an offer without one goes by its title: another app can be installed (a build of
+    /// the Mac's) while this one waits, and two apps can have one title.
     pub(crate) fn matches_app_install(&self, name: &str, title: &str, request: Option<&str>) -> bool {
         self.kind == "app"
-            && (self.state == "installing"
-                || (!self.target_name.is_empty() && self.target_name.eq_ignore_ascii_case(name))
-                || (!self.title.is_empty() && self.title.eq_ignore_ascii_case(title))
-                || (!self.offer_id.is_empty() && request == Some(self.offer_id.as_str())))
+            && ((!self.offer_id.is_empty() && request == Some(self.offer_id.as_str()))
+                || if self.target_name.is_empty() {
+                    !self.title.is_empty() && self.title.eq_ignore_ascii_case(title)
+                } else {
+                    self.target_name.eq_ignore_ascii_case(name)
+                })
     }
 
     /// Compact ephemeral setting value `KIND|STATE|PCT|TITLE` (whitespace-free).
