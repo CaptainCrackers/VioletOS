@@ -126,8 +126,11 @@ That clears A's success mark, so A must boot and pass again. If `current-slot` i
 afterwards, or was `a` before it, the partition types may be half written. Keep the phone powered
 in Fastboot and stop, because no restart is safe. If any reply warns that bootloader
 images are not valid, stop. If the phone shows nothing at all, B's firmware failed before its
-bootloader and it needs a factory service tool. This behaviour was read from the bootloader's
-code and has not all been seen on a phone.
+bootloader and it needs a factory service tool. The failure cases were read from the
+bootloader's code and have not been seen on a phone. The normal path has: on December 13, 2026
+one XT2413-2 with `U1TF34.100-35-14` firmware and an entirely blank B was filled from its own A,
+entered B's Fastboot with `_b/_b`, `2` and 7 tries left, booted B from storage, and then took
+signed Settings updates from B to A and back with both success marks.
 
 ## Reading an older release offline
 
