@@ -670,8 +670,14 @@ passcode with protection on, a mistyped recovery code and the right one on the
 lock screen, CANCEL on the code page, a new passcode before the finishing
 restart (protection goes off and says so), and off and on again. An older image
 left the volume locked and wrote no sector. While a recovery code is on the
-glass, `fogona-host screenshot` gets black rows. Not tried: the other slot (B
-was empty), an over-the-air update, and another handset.
+glass, `fogona-host screenshot` gets black rows, also right after a restart of
+the services (Display stopped on purpose in a test image); `status` leaves out
+`touch_xy` while the system's keys are up (a real finger not tried). Not tried:
+the other slot (B was empty), an over-the-air update, and another handset.
+
+Known, not from this: with the radio firmware, a restart of the services is
+followed about 6 s after USB returns by a reset of the whole phone. Without the
+radio the same restart keeps running.
 
 ## Marking a healthy slot B
 
