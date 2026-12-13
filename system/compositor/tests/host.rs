@@ -2020,7 +2020,7 @@ fn fogona_alpha_blended_dma0_full_vig0_and_decoupled_flips() {
             if self.zc_target.is_some() {
                 let copy_limit = self.alpha_clean_h[front].min(max_h);
                 if max_h > copy_limit {
-                    let y0 = trusted::BAND_H.min(max_h).max(copy_limit);
+                    let y0 = planes::alpha_clear_start(trusted::BAND_H, copy_limit, self.alpha_clean_h[back], self.fb_dirty);
                     if y0 < max_h {
                         let clear_r = Rect::new(0, y0, W, max_h);
                         self.fb[back][(y0 * W) as usize..(max_h * W) as usize].fill(0);
@@ -2333,6 +2333,35 @@ fn fogona_alpha_blended_dma0_full_vig0_and_decoupled_flips() {
             protocol::OK
         }
         fn kdf_iterations(&mut self) -> u32 { 1 }
+    }
+
+    // When the tab grows, sync prepares the newly visible rows before
+    // painting. Commit syncs again. It must preserve the fresh paint, but
+    // a later shrink and regrowth must not resurrect the old tab.
+    {
+        let mut b = ZcAlphaBoard::new();
+        b.zc_target = Some((SCREEN, 0));
+        let mark = (640 * W + 710) as usize;
+        for (height, paint) in [(720, true), (840, false), (128, false), (720, false)] {
+            b.set_overlay_height(height);
+            b.scanout_sync_back();
+            if height == 720 {
+                assert_eq!(b.scanout()[mark], 0, "newly exposed rows must start transparent");
+            }
+            if paint {
+                b.scanout()[mark] = 0xff00_0000;
+            }
+            b.scanout_wrote(Rect::new(0, 0, W, height));
+            b.scanout_commit();
+            let (front, _) = b.fb_pending.take().unwrap();
+            b.fb_front = front;
+            b.fb_back = 1 - front;
+            b.zc_pending = None;
+            if height > 640 {
+                let expected = if paint || height == 840 { 0xff00_0000 } else { 0 };
+                assert_eq!(b.fb[front][mark], expected, "overlay height {height}");
+            }
+        }
     }
 
     let mut b = ZcAlphaBoard::new();

@@ -633,7 +633,7 @@ impl Board {
                 // `fb_front` was not maintained transparent past `copy_limit` (e.g. Lock/Prompt
                 // or earlier shrunk DMA0 window): zero stale rows on `fb_back` instead of copying,
                 // and mark them stale on `fb_front` so `fb_front` syncs when it later becomes back.
-                let clear_y0 = trusted::BAND_H.min(max_h).max(copy_limit);
+                let clear_y0 = planes::alpha_clear_start(trusted::BAND_H, copy_limit, self.alpha_clean_h[back], self.fb_dirty);
                 if clear_y0 < max_h {
                     let clear_r = Rect::new(0, clear_y0, W, max_h);
                     self.zero_fb_rows(back, clear_y0, max_h);
