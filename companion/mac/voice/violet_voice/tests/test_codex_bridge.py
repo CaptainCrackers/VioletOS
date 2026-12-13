@@ -498,10 +498,12 @@ class StoppedCodexTests(unittest.TestCase):
         c.start_phone = Mock(side_effect=RuntimeError("ran"))
         for resent in (False, True):
             with self.subTest(resent=resent):
-                chat, done = self.chat, len(self.replies())
+                chat, done, sent = self.chat, len(self.replies()), len(self.codex.turns())
+                self.codex.set(slow_on="thread/start")
                 with chat.lock:  # the call waits behind another one
                     self.say("question")
-                    self.assertTrue(_wait_for(lambda: chat.text, 15))
+                    # this reply's text: the one before may still show while its chat is opened again
+                    self.assertTrue(_wait_for(lambda: len(self.codex.turns()) > sent and chat.text, 15))
                     time.sleep(0.3)
                     old = chat.thread
                     self.stop()
