@@ -326,6 +326,9 @@ struct UpdateSettingsSection: View {
                         .buttonStyle(Pill(height: 26))
                 }
             }
+            Button("What’s new") { AppDelegate.shared.whatsNew.reopen() }
+                .buttonStyle(Pill(height: 26))
+                .accessibilityIdentifier("settings.updates.whatsnew")
         }
     }
 

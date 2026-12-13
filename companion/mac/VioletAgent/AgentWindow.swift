@@ -31,6 +31,7 @@ struct AgentWindow: View {
         }
         .frame(minWidth: 760, minHeight: 560)
         .ignoresSafeArea()
+        .modifier(WhatsNewPresentation(controller: host.whatsNew, onboarding: onboarding.needed, pairing: pairing))
         .preferredColorScheme(appearance.scheme)
         .sheet(isPresented: $pairing) { PairSheet(host: host, close: { pairing = false }) }
         .onChange(of: host.physicalPhone?.key) { _, key in

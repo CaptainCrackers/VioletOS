@@ -112,7 +112,7 @@ enum Violet {
         Look.current == .studio ? .system(size: size, weight: .light, design: .rounded) : .custom("SpaceGrotesk-Light", size: size)
     }
 
-    /// Registers the bundled Space Grotesk (SIL Open Font License, Fonts/) for this process.
+    /// Registers the bundled Inter and Space Grotesk (SIL Open Font License, Fonts/) for this process.
     static func registerFonts() {
         for url in Bundle.main.urls(forResourcesWithExtension: "ttf", subdirectory: nil) ?? [] {
             CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)

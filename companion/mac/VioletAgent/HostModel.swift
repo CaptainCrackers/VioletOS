@@ -36,6 +36,7 @@ final class HostModel: ObservableObject {
     var onboarding: Onboarding { setup }
 
     let support: URL
+    let whatsNew: WhatsNewController
     let repo: URL
     let hasLocalCheckout: Bool
     let workspaceTemplate: URL
@@ -81,6 +82,7 @@ final class HostModel: ObservableObject {
         let explicitSupport = AgentIsolation.requestedSupportDirectory
         let profile = Store.profile
         support = explicitSupport ?? base.appendingPathComponent(profile.isEmpty ? "Violet Agent" : "Violet Agent \(profile)")
+        whatsNew = WhatsNewController(support: support)
         codexHome = env["VIOLET_AGENT_CODEX_HOME"].map { URL(fileURLWithPath: $0) }
             ?? (AgentIsolation.isIsolated ? support : base.appendingPathComponent("Violet Agent"))
                 .appendingPathComponent("Codex")
