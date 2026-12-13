@@ -542,3 +542,20 @@ fn reboot_during_probation_auto_rollback_and_revert_to_stock() {
     assert!(!after_reboot.is_authentic("/apps/home", &home2.sha256));
     assert!(!after_reboot.is_authentic("/apps/music", &music1.sha256));
 }
+
+#[test]
+fn apply_reads_only_the_callers_own_staging_file() {
+    let (base, sha) = ([0x11u8; 32], [0x22u8; 32]);
+    let line = format!("home aarch64 {} 7 {} 3045", encode_hex(&base), encode_hex(&sha));
+    let meta = parse_apply(line.split_whitespace()).unwrap();
+    assert_eq!((meta.app_name.as_str(), meta.arch, meta.local_seq), ("home", Arch::Aarch64, 7));
+    assert_eq!((meta.base_os_digest, meta.sha256, meta.p256_sig.as_slice()), (base, sha, &[0x30u8, 0x45][..]));
+    // A path after the signature changes nothing: the command takes none.
+    assert_eq!(parse_apply(format!("{line} /data/notes").split_whitespace()), Ok(meta));
+    assert_eq!(staging_path("/apps/agent"), "/data/agent.overlay-staging");
+    let source = include_str!("../overlay.rs");
+    assert!(source.contains("let staged = staging_path(&caller_path);"));
+    for bad in ["home aarch64", &line.replace("aarch64", "mips"), &line.replace(" 7 ", " x "), &line.replace("3045", "30z5")] {
+        assert!(parse_apply(bad.split_whitespace()).is_err(), "{bad}");
+    }
+}

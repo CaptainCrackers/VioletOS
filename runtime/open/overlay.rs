@@ -214,6 +214,23 @@ pub fn staging_path(caller_path: &str) -> String {
     format!("/data/{}.overlay-staging", caller_path.trim_start_matches("/apps/"))
 }
 
+/// What `overlay apply APP ARCH BASE_HEX SEQ SHA256_HEX SIG_HEX` says of the
+/// staged program. Where it is staged is not the caller's to say: it is always
+/// the caller's own `staging_path`, and any word after the signature is ignored.
+pub fn parse_apply<'a>(mut words: impl Iterator<Item = &'a str>) -> Result<OverlayMeta, &'static str> {
+    let (Some(app_name), Some(arch), Some(base), Some(seq), Some(sha), Some(sig)) =
+        (words.next(), words.next(), words.next(), words.next(), words.next(), words.next())
+    else {
+        return Err("usage: overlay apply APP ARCH BASE_HEX SEQ SHA256_HEX SIG_HEX");
+    };
+    let (Some(arch), Some(base_os_digest), Ok(local_seq), Some(sha256), Some(p256_sig)) =
+        (Arch::parse(arch), decode_hex_32(base), seq.parse::<u64>(), decode_hex_32(sha), decode_hex(sig))
+    else {
+        return Err("invalid overlay metadata fields");
+    };
+    Ok(OverlayMeta { app_name: String::from(app_name), arch, base_os_digest, local_seq, sha256, p256_sig })
+}
+
 /// Validate an app name for `/apps/<name>` overlay.
 /// Explicitly blocks `agent` unless `allow_agent_recovery` is true.
 pub fn validate_app_name(name: &str, allow_agent_recovery: bool) -> Result<(), OverlayError> {
@@ -1160,36 +1177,20 @@ mod runtime_impl {
                     String::from("ok\n")
                 }
                 Some("apply") => {
-                    let (Some(app_name), Some(arch_s), Some(base_s), Some(seq_s), Some(sha_s), Some(sig_s)) =
-                        (words.next(), words.next(), words.next(), words.next(), words.next(), words.next())
-                    else {
-                        return String::from("error usage: overlay apply APP ARCH BASE_HEX SEQ SHA256_HEX SIG_HEX [STAGED]\n");
+                    let meta = match parse_apply(words) {
+                        Ok(meta) => meta,
+                        Err(reason) => return format!("error {}\n", reason),
                     };
+                    let (name, local_seq, sha256) = (meta.app_name.clone(), meta.local_seq, meta.sha256);
+                    let app_name = name.as_str();
                     if self.overlay.pending.is_some() || self.overlay.probation.is_some() {
                         return format!("error {}\n", OverlayError::Busy.as_str());
                     }
-                    let (Some(arch), Some(base_os_digest), Ok(local_seq), Some(sha256), Some(p256_sig)) = (
-                        Arch::parse(arch_s),
-                        decode_hex_32(base_s),
-                        seq_s.parse::<u64>(),
-                        decode_hex_32(sha_s),
-                        decode_hex(sig_s),
-                    ) else {
-                        return String::from("error invalid overlay metadata fields\n");
-                    };
-                    let staged = words.next().map(String::from).unwrap_or_else(|| staging_path(&caller_path));
+                    let staged = staging_path(&caller_path);
                     let Some(bytes) = self.fs.with(&staged, |d| d.to_vec()) else {
                         return String::from("error staged overlay binary not found\n");
                     };
                     let _ = self.fs.unlink(&staged, false);
-                    let meta = OverlayMeta {
-                        app_name: String::from(app_name),
-                        arch,
-                        base_os_digest,
-                        local_seq,
-                        sha256,
-                        p256_sig,
-                    };
                     let is_builtin = self.fs.local().has_image_app(app_name);
                     if let Err(e) = self.overlay.verify_candidate(
                         &meta,
