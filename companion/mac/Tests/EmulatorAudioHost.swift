@@ -293,6 +293,7 @@ struct EmulatorAudioHost {
         try testUnmuteWhilePlayingFadesBackIn()
         try testMuteReachesDrainWhenWakesCoalesce()
         try testDetachClearsVMPauseAndHostReady()
+        try testMuteCyclesDoNotAddLatency()
         try testLiveAudioQueueSinkCreationAndFDLeaks()
         print("EmulatorAudioHost: ALL TESTS PASSED")
     }
@@ -810,7 +811,47 @@ struct EmulatorAudioHost {
         engine.detachSync()
     }
 
-    // 12. LiveAudioQueueSink smoke check + FD leak check across repeated start/stop cycles.
+    // 12. Mute/unmute cycles leave no latency behind
+    private static func testMuteCyclesDoNotAddLatency() throws {
+        let harness = GuestVaudHarness(fileSize: VaudABI.regionSize, offset: 0)
+        let sink = MockAudioOutputSink()
+        let clock = SimulatedClock()
+        let engine = EmulatorAudioEngine(regionOffset: 0, sink: sink, clockNowNs: { clock.nowNs() }, useWallClockTimers: false)
+        harness.initGuestSession(id: 0x100C)
+        engine.attach(ramURL: harness.url)
+        harness.pushFrames(count: 1_440) { _, _ in (12_000, 12_000) }
+        engine.stepEvaluationSync()
+        precondition(engine.telemetrySnapshotSync().state == .playing)
+
+        for cycle in 1...4 {
+            engine.setMuted(true)
+            var wakes = 0
+            while engine.telemetrySnapshotSync().state == .playing && wakes < 12 {
+                sink.drainOneBuffer(engine: engine)
+                wakes += 1
+            }
+            precondition(engine.telemetrySnapshotSync().state == .mutedDrain)
+
+            // Nothing reads the ring for 75 ms while the queue is parked; after that the
+            // drain only keeps pace with the guest.
+            harness.pushFrames(count: 3_600) { _, _ in (12_000, 12_000) }
+            for _ in 0..<20 {
+                harness.pushFrames(count: 480) { _, _ in (12_000, 12_000) }
+                clock.advanceMs(10)
+                engine.stepMuteDrainSync()
+            }
+
+            engine.setMuted(false)
+            let snap = engine.telemetrySnapshotSync()
+            let behind = Int(snap.unreadFrames) + sink.inFlightBuffers.reduce(0) { $0 + $1.count / 2 }
+            precondition(snap.state == .playing, "unmute must resume playback")
+            precondition(behind <= 1_440, "unmute \(cycle) must resume at the target lead, got \(behind) frames behind")
+            precondition(snap.overruns == 0, "the skip on unmute is not an overrun")
+        }
+        engine.detachSync()
+    }
+
+    // 13. LiveAudioQueueSink smoke check + FD leak check across repeated start/stop cycles.
     // Only zeros reach CoreAudio, so the test is silent.
     private static func testLiveAudioQueueSinkCreationAndFDLeaks() throws {
         let baseFDs = openFDCount()

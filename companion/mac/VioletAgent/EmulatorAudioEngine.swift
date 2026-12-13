@@ -1125,6 +1125,7 @@ final class EmulatorAudioEngine {
             }
             if mapping != nil, !vmPaused {
                 if state == .mutedDrain {
+                    if let map = mapping { skipMutedBacklogLocked(map: map) }
                     state = .idlePaused
                     idleEnteredNs = clockNowNs()
                 }
@@ -1355,6 +1356,16 @@ final class EmulatorAudioEngine {
 
         scheduleIdleCheckTimerIfNeeded()
         scheduleDisposeTimerIfNeeded()
+    }
+
+    /// On unmute, drops what piled up while muted so it does not stay as latency: for about
+    /// 80 ms after a mute nothing reads the ring, and the muted drain never catches up.
+    private func skipMutedBacklogLocked(map: VaudMapping) {
+        let lead = UInt64(map.guestTargetLeadFrames() == 0 ? UInt32(VaudABI.defaultTargetLeadFrames) : map.guestTargetLeadFrames())
+        let writeFrame = map.guestWriteFrame()
+        guard writeFrame > localReadFrame &+ 2 * lead else { return }
+        localReadFrame = writeFrame &- lead
+        map.setHostReadFrame(localReadFrame)
     }
 
     private func startPlaybackFromIdle(map: VaudMapping) {
