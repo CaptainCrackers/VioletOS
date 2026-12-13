@@ -449,6 +449,16 @@ pub fn clean_mac_name(name: &str) -> String {
     }
 }
 
+/// `name` as Display's prompt shows it: at most `max` bytes, cut between
+/// characters (a Mac's name may hold any).
+pub fn prompt_name(name: &str, max: usize) -> &str {
+    let mut n = name.len().min(max);
+    while !name.is_char_boundary(n) {
+        n -= 1;
+    }
+    &name[..n]
+}
+
 /// Overlay runtime state (pure, host-testable).
 #[derive(Default)]
 pub struct State {

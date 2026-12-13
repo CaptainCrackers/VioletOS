@@ -559,3 +559,16 @@ fn apply_reads_only_the_callers_own_staging_file() {
         assert!(parse_apply(bad.split_whitespace()).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn a_mac_name_is_shortened_between_characters() {
+    assert_eq!(prompt_name("Studio Mac", 24), "Studio Mac");
+    assert_eq!(prompt_name("abcdefghijklmnopqrstuvwxyz", 24), "abcdefghijklmnopqrstuvwx");
+    // Byte 24 falls inside a character: that one is left out whole.
+    for lead in 18..24 {
+        let name = format!("{}\u{1f4bb}\u{e9}\u{e9}", "m".repeat(lead));
+        let short = prompt_name(&clean_mac_name(&name), 24).to_string();
+        assert!(short.len() <= 24 && name.starts_with(&short), "{lead}: {short}");
+    }
+    assert_eq!(prompt_name("\u{e9}", 1), "");
+}
