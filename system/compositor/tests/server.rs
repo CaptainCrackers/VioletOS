@@ -4172,6 +4172,7 @@ fn right_pull_follows_the_contact_and_leaves_bottom_navigation_alone() {
         assert_eq!(finger(&mut d, &mut p, 6, y, true), vec![(6, y, true)]);
         assert_eq!(finger(&mut d, &mut p, 230, y, true), vec![(230, y, true)]);
         finger(&mut d, &mut p, 230, y, false);
+        let end_y = if y < 800 { 1500 } else { 100 };
         for distance in [60, 300] {
             for k in 0..=10 {
                 p.now += 25_000_000;
@@ -4182,11 +4183,19 @@ fn right_pull_follows_the_contact_and_leaves_bottom_navigation_alone() {
             let other = if y < 800 { 1370 } else { 250 };
             assert_eq!(p.pixel(708, other), bg);
             assert_eq!(p.pixel(8, y as u32), bg);
+            // Keep the same contact and depth through a full sweep and reversal.
+            for row in [100, 1500, 100, end_y] {
+                p.now += 25_000_000;
+                assert!(finger(&mut d, &mut p, 714 - distance, row, true).is_empty());
+                tick(&mut d, &mut p, "Home", 1);
+                assert_eq!(p.pixel(708, row as u32), 0xff00_0000);
+                assert_eq!(p.pixel(708, (1600 - row) as u32), bg);
+            }
             p.now += 200_000_000;
-            finger(&mut d, &mut p, 714 - distance, y, false);
+            finger(&mut d, &mut p, 714 - distance, end_y, false);
             let ev = tick(&mut d, &mut p, "Home", if distance == 60 { 40 } else { 1 });
             assert_eq!(ev & EV_AGENT_OPEN != 0, distance == 300);
-            if distance == 60 { assert_eq!(p.pixel(708, y as u32), bg); }
+            if distance == 60 { assert_eq!(p.pixel(708, end_y as u32), bg); }
         }
         agent_page(&mut p);
         show(&mut d, &mut p, Rect::new(0, 0, W, H));
@@ -4195,10 +4204,11 @@ fn right_pull_follows_the_contact_and_leaves_bottom_navigation_alone() {
         lip(&mut d, &mut p, LIP_HOLD, -0.8, false);
         p.surface.fill(bg);
         show(&mut d, &mut p, Rect::new(0, 0, W, H));
-        assert_ne!(p.pixel(710, y as u32), bg);
+        assert_ne!(p.pixel(710, end_y as u32), bg);
+        assert_eq!(p.pixel(710, (1600 - end_y) as u32), bg);
         assert_eq!(p.pixel(8, y as u32), bg);
         lip(&mut d, &mut p, LIP_CLOSE, -2.0, true);
         tick(&mut d, &mut p, "Home", 60);
-        assert_eq!(p.pixel(718, y as u32), bg);
+        assert_eq!(p.pixel(718, end_y as u32), bg);
     }
 }

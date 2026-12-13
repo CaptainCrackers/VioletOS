@@ -1419,7 +1419,7 @@ pub mod droplet {
         pub phase: u8,
         /// At the top edge (round 33) rather than beside the power key.
         top: bool,
-        // The touch origin also anchors the return from chat.
+        // The last thumb height also anchors the return from chat.
         chat_y: Option<f32>,
         out: Spr,
         plateau: Spr,
@@ -1924,7 +1924,7 @@ pub mod droplet {
 
         /// The finger moved: the droplet follows it in, one to one (pushed back toward the edge
         /// it gives half as much and keeps 3, agent.js onMove); its middle follows it along the
-        /// edge by half, and its plateau grows by a quarter of the pull.
+        /// edge by half for voice and one to one for chat.
         pub fn drag(&mut self, x: f32, y: f32, t: f32) {
             if self.phase != HELD {
                 return;
@@ -1940,9 +1940,14 @@ pub mod droplet {
                 self.speed = self.speed * 0.4 + v * 0.6;
                 self.last = (d, t);
             }
-            let follow = (a - self.start.0).clamp(-70.0, 70.0) * FOLLOWS;
+            let center = if let Some(mid) = &mut self.chat_y {
+                *mid = a;
+                a
+            } else {
+                self.held_cy + (a - self.start.0).clamp(-70.0, 70.0) * FOLLOWS
+            };
             let out = if self.chat_pull() { d } else if self.pull >= 0.0 { g.out + self.pull } else { (g.out + self.pull * 0.5).max(3.0) };
-            for (s, to) in [(&mut self.out, out), (&mut self.plateau, g.plateau + self.pull.max(0.0) / 4.0), (&mut self.cy, self.held_cy + follow)] {
+            for (s, to) in [(&mut self.out, out), (&mut self.plateau, g.plateau + self.pull.max(0.0) / 4.0), (&mut self.cy, center)] {
                 s.to = to;
                 s.x = to;
                 s.v = 0.0;
