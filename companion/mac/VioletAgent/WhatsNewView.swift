@@ -134,9 +134,42 @@ struct WhatsNewView: View {
         }
         .foregroundStyle(ink).background(ground)
         .ignoresSafeArea(.container, edges: .top)
-        .onExitCommand { controller.dismiss() }
+        .background(WhatsNewKeys { controller.dismiss() })
         .onAppear { actionFocused = true; headingFocused = true }
     }
+}
+
+/// Route dismissal keys only while this window owns the notes. An existing
+/// text editor (or Preview) can otherwise handle Escape before SwiftUI does.
+private struct WhatsNewKeys: NSViewRepresentable {
+    let dismiss: () -> Void
+
+    final class View: NSView {
+        var dismiss: (() -> Void)?
+        var monitor: Any?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            stop()
+            guard let window else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self, weak window] event in
+                guard let self, let window, event.window === window, window.isKeyWindow,
+                      window.attachedSheet == nil, event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+                      event.keyCode == 53 || event.keyCode == 36 || event.keyCode == 76 else { return event }
+                if !event.isARepeat { self.dismiss?() }
+                return nil
+            }
+        }
+
+        func stop() {
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            monitor = nil
+        }
+    }
+
+    func makeNSView(context: Context) -> View { View() }
+    func updateNSView(_ view: View, context: Context) { view.dismiss = dismiss }
+    static func dismantleNSView(_ view: View, coordinator: ()) { view.stop() }
 }
 
 private struct WhatsNewAction: ButtonStyle {
