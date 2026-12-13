@@ -1476,7 +1476,7 @@ mod tests {
         /// The phone starts again, from `slot`: this process and RAM are gone, its files are not.
         fn restart(&mut self, slot: char, trial: u8, linked: bool) {
             let (record, stage) = (self.a.os_files.record.clone(), self.a.os_files.stage.clone());
-            let card = self.a.staged_offer.clone();
+            let card = self.a.staged_offer.as_ref().and_then(|o| crate::StagedOffer::from_json(&o.to_json(), "Your Mac"));
             let (a, rx, mac, ..) = crate::tests::connected_agent();
             (self.a, self.rx, self.mac) = (a, rx, mac);
             self.a.os_files = Files { record, stage };
@@ -1688,6 +1688,28 @@ mod tests {
             b.a.show_os("o2", &Stand { state, pct, message: String::new() });
             b.restart('b', 0, true);
             assert_eq!((b.card(), b.a.os_label().as_deref()), ("failed".into(), LABEL), "{state}");
+        }
+    }
+
+    #[test]
+    fn a_build_still_on_the_mac_is_taken_after_the_phone_restarted() {
+        let mut b = Bench::new();
+        let card = |b: &Bench| b.a.staged_offer.clone().unwrap();
+        b.offer("o1");
+        let before = card(&b);
+        b.restart('a', 0, true);
+        assert_eq!(card(&b), before);
+        b.a.on_json(message("o1", &image(8)));
+        assert!(b.a.os_install.is_some() && b.card() == "approving");
+        // the Mac can call it off, and what it was is kept for an app and for apps over the system too
+        b.restart('a', 0, true);
+        b.a.on_json(json!({"t": "os_cancel", "offer_id": "o1"}));
+        assert_eq!(b.card(), "");
+        for kind in ["app", "os_overlay"] {
+            b.a.on_json(json!({"t": "staged_offer", "offer_id": kind, "kind": kind, "title": "Timer"}));
+            let before = card(&b);
+            b.restart('a', 0, true);
+            assert_eq!((card(&b), before.raw_kind.as_str()), (before.clone(), kind));
         }
     }
 

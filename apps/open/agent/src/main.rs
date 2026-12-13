@@ -4048,7 +4048,8 @@ impl StagedOffer {
         if offer_id.is_empty() {
             return None;
         }
-        let raw_kind = v["kind"].as_str().unwrap_or("app").trim().to_string();
+        // (`raw_kind`: our own file's, see `to_json`; the Mac has only "kind")
+        let raw_kind = v["raw_kind"].as_str().or(v["kind"].as_str()).unwrap_or("app").trim().to_string();
         let kind = match raw_kind.as_str() {
             "os" | "os_overlay" | "os_full" => "os".to_string(),
             _ => "app".to_string(),
