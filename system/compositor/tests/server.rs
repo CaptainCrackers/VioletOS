@@ -2362,6 +2362,25 @@ fn held_from_the_bottom_edge_the_agents_screen_is_the_outline_at_the_fingers_p()
 }
 
 #[test]
+fn both_lips_hide_the_surface_switch_at_every_corner() {
+    for top in [false, true] {
+        for going in [false, true] {
+            let mut d = ui::Droplet::new();
+            d.set_top(top);
+            for p in [0.865, 0.872, 0.88] {
+                d.track(p - 1.0, going);
+                assert_eq!(d.alpha(), 1.0);
+                for x in [0, W - 1] {
+                    for y in [0, H - 1] {
+                        assert_eq!(d.cover(x, y), 1.0, "top={top} going={going} p={p} ({x},{y})");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn let_go_it_closes_from_where_it_stands_at_the_hands_speed() {
     use ui::{droplet, Droplet};
     // slow (the hand slower than the curve begins): the closing's own tau 0.075 from p, no jump
