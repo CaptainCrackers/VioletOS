@@ -56,6 +56,8 @@ pub struct Board {
     pub ring: VecDeque<(i32, i32, bool)>,
     pub ring_live: bool,
     window: Vec<u8>,
+    /// What Display last told the USB worker (its status page's word 451).
+    pub usb_word: u32,
 }
 
 impl Hardware for Board {
@@ -136,6 +138,9 @@ impl server::Board for Board {
     fn owner_os(&mut self, m: Message) -> Message {
         crate::storage::serve_owner_os(crate::protocol::DISPLAY_COMPONENT, m)
     }
+    fn usb_access(&mut self, word: u32) {
+        self.usb_word = word;
+    }
     fn kdf_iterations(&mut self) -> u32 {
         // The phone times kdf::PROBE iterations on its clock; this clock
         // stands still, so the key block's least count.
@@ -181,6 +186,7 @@ pub fn start() {
         ring: VecDeque::new(),
         ring_live: false,
         window: vec![0; 4096],
+        usb_word: 0,
     };
     DISPLAY.with(|d| *d.borrow_mut() = Some((server::Display::new(), board)));
     crate::kernel::ipc::serve(SLOT_DISPLAY, |m| with(|d, b| d.call(b, server::OPEN, m)));

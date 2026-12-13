@@ -36,7 +36,7 @@ impl Model {
             Some((_, salt, n, a)) => (true, salt, n, a),
             None => (false, [0; 16], 0, false),
         };
-        Info { state, pin_set, alnum, failures: self.failures, iterations, wait: backoff_secs(self.failures), salt }
+        Info { state, pin_set, alnum, failures: self.failures, iterations, wait: backoff_secs(self.failures), salt, usb: false }
     }
     fn check(&mut self, secret: Option<&[u8; 32]>) -> Result<(), Info> {
         if self.broken {
@@ -738,4 +738,69 @@ fn home_delete_requires_unlocked_foreground_home() {
     }
     // The independent capability check still authorizes existing installers.
     assert!(may("uninstall", Some("notes"), &Caller { system: true, ..Default::default() }).is_ok());
+}
+
+/// USB access: Settings on screen asks for the question or turns it off, nobody else, and not
+/// the cable in its name; anybody may know how it stands.
+#[test]
+fn usb_access_is_settings_to_ask_for() {
+    let settings = Caller { front: true, system: true, settings: true, ..Caller::default() };
+    for arg in ["on", "off", "anything"] {
+        assert!(may("usb", Some(arg), &settings).is_ok());
+        for c in [
+            Caller { front: false, covered: true, ..settings },
+            Caller { usb: true, ..settings },
+            Caller { front: true, system: true, home: true, opener: true, ..Caller::default() },
+            Caller { front: true, ..Caller::default() },
+            Caller { usb: true, ..Caller::default() },
+        ] {
+            assert!(may("usb", Some(arg), &c).is_err());
+            assert!(may("usb", None, &c).is_ok());
+        }
+    }
+}
+
+/// With USB access off, only a phone nobody has set up takes its two publishing keys.
+#[test]
+fn installs_over_the_cable_need_usb_access() {
+    use sysui::{usb_install, UsbState};
+    let fresh = UsbState { opened: true, ..UsbState::default() };
+    for name in ["data/.publish-key", "data/.publish-code"] {
+        assert!(usb_install(name, 0, 65, fresh) && usb_install(name, 65, 0, fresh));
+        assert!(!usb_install(name, 0, 65, UsbState { key_there: true, ..fresh }));
+        // the same key again, when the cable went before the phone's answer came
+        let again = UsbState { key_there: true, same_key: true, ..fresh };
+        assert!(usb_install(name, 0, 65, again) && !usb_install(name, 0, 64, again));
+        assert!(!usb_install(name, 0, 65, UsbState { pin_set: true, ..again }));
+        for s in [UsbState::default(), UsbState { pin_set: true, ..fresh }, UsbState { paired: true, ..fresh }] {
+            assert!(!usb_install(name, 0, 65, s) && !usb_install(name, 65, 0, s));
+        }
+    }
+    for name in ["notes", "bundle/notes", "data/notes", "data/.lock", "data/.publish-key\0x", ""] {
+        assert!(!usb_install(name, 0, 65, fresh));
+        assert!(usb_install(name, 0, 65, UsbState { on: true, ..UsbState::default() }));
+    }
+}
+
+/// The two installs an app's own page agrees to, and how long the cable's last touch counts.
+#[test]
+fn the_cable_does_not_agree_to_an_install() {
+    use sysui::{needs_a_hand, CableTouches, CABLE_TOUCH_NS};
+    // Settings and Home both install an official update from one tap. (The Agent's systems
+    // wait for Display's own question.)
+    for line in ["update hand", "update manifest"] {
+        assert!(needs_a_hand(line, false) && !needs_a_hand(line, true), "{line}");
+    }
+    assert!(needs_a_hand("set agent.cmd home7:offer_accept", false) && needs_a_hand("set agent.cmd home7:offer_accept", true));
+    for line in ["update info", "update", "set agent.cmd home7:talk", "set agent.cmd offer_accept", "set other x:offer_accept", "get agent.cmd", ""] {
+        assert!(!needs_a_hand(line, false), "{line}");
+    }
+    let mut t = CableTouches::default();
+    t.seen(0, 5);
+    assert!(!t.recent(5));
+    t.seen(2, 100);
+    t.seen(2, 100 + CABLE_TOUCH_NS / 2);
+    assert!(t.recent(100) && t.recent(99 + CABLE_TOUCH_NS) && !t.recent(100 + CABLE_TOUCH_NS));
+    t.seen(0, 1000 + CABLE_TOUCH_NS); // another generation of the page
+    assert!(t.recent(1000 + CABLE_TOUCH_NS));
 }

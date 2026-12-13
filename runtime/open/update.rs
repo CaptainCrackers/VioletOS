@@ -8,6 +8,8 @@
 //!   update info               "slot=SECTORS running=a|b trial=0|1", or "slot=0"
 //!                             (no updates); trial=1: the running slot is not yet
 //!                             marked successful, and Storage refuses to write
+//!   update hand               "ok", or "error touch the phone": the last touch came from a
+//!                             computer (sysui.rs `needs_a_hand`; the manifest is refused too)
 //!   update manifest           the 512-byte manifest (Storage holds it until apply)
 //!   update check              the supervisor checks the manifest: "ok version=V system=S
 //!                             sectors=N key=K" (the image's sectors; the key ID)
@@ -206,6 +208,8 @@ pub fn command<'a>(path: &str, replaced: bool, fs: &mut Files, mut words: impl I
                 alloc::format!("slot={} running={} trial={}\n", v & SIZE, if v >> 31 == 0 { 'a' } else { 'b' }, v >> 30 & 1)
             };
         }
+        // (refused before it comes here: sysui.rs `needs_a_hand`)
+        Some("hand") => return String::from("ok\n"),
         Some("manifest") => match info() & SIZE {
             0 => Err("no slot"),
             cap => {
@@ -272,7 +276,7 @@ pub fn command<'a>(path: &str, replaced: bool, fs: &mut Files, mut words: impl I
             trusted_ui::system_ask(|a| a.used());
             return String::from("ok\n");
         }
-        _ => Err("usage: update info|manifest|check|write|hash|apply|ask|answer|can-back|back|back-apply"),
+        _ => Err("usage: update info|hand|manifest|check|write|hash|apply|ask|answer|can-back|back|back-apply"),
     };
     match r {
         Ok(n) => alloc::format!("ok {}\n", n),
