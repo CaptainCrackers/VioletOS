@@ -312,6 +312,10 @@ def _chat_stream(port: int, payload: dict, on_delta: Callable[[str], None], canc
     raise RuntimeError("Inkling stream retries exhausted")
 
 
+class InklingBusy(RuntimeError):
+    """The single inference slot is occupied, but the worker is healthy."""
+
+
 class InklingUnavailable(RuntimeError):
     pass
 
@@ -490,6 +494,11 @@ class LocalInklingChat:
                                     break
                                 on_piece(piece)
                 except Exception as exc:
+                    if cancelled():
+                        return ""
+                    if isinstance(exc, urllib.error.HTTPError) and exc.code in (429, 503):
+                        if _models_healthy(self.port, self.model):
+                            raise InklingBusy from exc
                     self.ready.clear()
                     raise InklingUnavailable("Inkling 2 Mini could not complete the turn") from exc
 

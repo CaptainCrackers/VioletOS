@@ -10,7 +10,7 @@ from pathlib import Path
 
 from . import instructions
 from .codex_conductor import CodexConductor, PhoneTaskError, TaskAnnouncement, tool
-from .local_inkling import InklingUnavailable
+from .local_inkling import InklingBusy, InklingUnavailable
 from .tasks import Task
 from .transcripts import redact
 
@@ -198,6 +198,14 @@ class VioletConductor(CodexConductor):
             if lc is None:
                 raise InklingUnavailable("Inkling 2 Mini is not configured")
             reply = lc.turn(text, piece, s.cancelled.is_set)
+        except InklingBusy:
+            if said["utterance"] is not None:
+                said["utterance"].cancel()
+            if not s.cancelled.is_set() and not self._stopped.is_set():
+                self.bus.emit("assistant_turn", id=s.rid, interrupted=False, retryable=True,
+                              text="Violet is busy. Try again shortly.")
+                self.bus.emit("status", state="listening")
+            return
         except InklingUnavailable:
             if said["utterance"] is not None:
                 said["utterance"].cancel()

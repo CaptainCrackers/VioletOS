@@ -1257,7 +1257,9 @@ final class AgentModel: ObservableObject {
             let messageID = handsetMessageID(for: m)
             // A final transcript is terminal on the phone. An unfinished
             // answer must have just one outcome, even if it streamed words.
-            if let messageID, let error = HandsetTextQueue.replyError(text: t, interrupted: interrupted) {
+            if let messageID, m["retryable"] as? Bool == true {
+                finishHandsetText(messageID, error: t)
+            } else if let messageID, let error = HandsetTextQueue.replyError(text: t, interrupted: interrupted) {
                 finishHandsetText(messageID, error: error)
             } else {
                 sendHandsetTranscript(user: false, text: t, final: true, messageID: messageID)

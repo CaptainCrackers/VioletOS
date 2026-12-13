@@ -197,6 +197,36 @@ class TestLocalChatAvailability(unittest.TestCase):
                                             text="Inkling couldn’t finish that reply. Please try again.",
                                             interrupted=False)
 
+    def test_busy_worker_preserves_session_and_recovers_without_cloud(self):
+        for code, healthy in [(429, True), (503, True), (503, False)]:
+            conductor = VioletConductor(phone=Mock(), bus=Mock(), speaker=None,
+                                        transcripts=Mock(), client_factory=Mock())
+            session = Session("conversation")
+            conductor.sessions["conversation"] = session
+            chat = LocalInklingChat(lambda: "")
+            conductor.local = chat
+            chat.ready.set()
+            failure = HTTPError("http://localhost", code, "busy", {}, None)
+            with patch.object(CodexConductor, "_submit") as cloud, patch(
+                "violet_voice.local_inkling._models_healthy", return_value=healthy
+            ), patch("violet_voice.local_inkling._chat_stream", side_effect=failure):
+                conductor._submit(session, "Hello")
+                cloud.assert_not_called()
+            self.assertEqual(chat.ready.is_set(), healthy)
+            self.assertFalse(chat.history)
+            if healthy:
+                events = conductor.bus.emit.call_args_list
+                self.assertEqual(events[-2].args, ("assistant_turn",))
+                self.assertTrue(events[-2].kwargs["retryable"])
+                self.assertEqual(events[-2].kwargs["id"], session.rid)
+                def recovered(port, payload, emit, cancelled, **kwargs):
+                    emit("route: chat\nFour.")
+                    return "route: chat\nFour.", []
+                with patch("violet_voice.local_inkling._chat_stream", side_effect=recovered):
+                    self.assertEqual(chat.turn("Two plus two", lambda _: None, lambda: False), "Four.")
+            else:
+                conductor.bus.emit.assert_called_with("inkling_unavailable")
+
     def test_inkling_connection_failure_does_not_submit_to_codex(self):
         conductor = VioletConductor(phone=Mock(), bus=Mock(), speaker=None,
                                    transcripts=Mock(), client_factory=Mock())
