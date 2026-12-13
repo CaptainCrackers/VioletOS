@@ -29,6 +29,9 @@ use crate::protocol::*;
 
 #[path = "../../services/storage/vfsproto.rs"]
 pub mod vfsproto;
+/// An owner's update, as its manifest says whose it is (`Display::ask_system`).
+#[path = "../package-manager/ota.rs"]
+mod ota;
 
 /// The Open Runtime, as the scene and the badges know it.
 pub const OPEN: u32 = OPEN_COMPONENT;
@@ -206,6 +209,10 @@ pub trait Board: Hardware {
     /// Send Storage the request in the first `len` bytes of the window: its
     /// answer's code (OK, OFFLINE when there is no disk, ...).
     fn key_send(&mut self, len: usize) -> u32;
+    /// Storage's answer to one of STORAGE_OWNER_OS's requests.
+    fn owner_os(&mut self, _m: Message) -> Message {
+        Message::error(DENIED)
+    }
     /// PBKDF2 iterations for a new passcode on this device (kdf.rs
     /// `iterations_for` over a timed kdf::PROBE).
     fn kdf_iterations(&mut self) -> u32;
@@ -627,6 +634,29 @@ impl VoiceState {
     }
 }
 
+/// Where the prompt for a system of the owner's, or for the one before it, has got to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SystemStage {
+    /// The prompt is up.
+    Asked,
+    /// Allowed on it: the passcode is next, if there is one.
+    Allowed,
+    /// The pad is up for the passcode.
+    Passcode,
+    /// The passcode was right.
+    Confirmed,
+    Refused,
+}
+
+/// That prompt (`Display::ask_system`).
+#[derive(Clone, Copy)]
+struct SystemAsk {
+    pid: u32,
+    /// The SHA-256 of the manifest the prompt was worded from; None: going back.
+    manifest: Option<[u8; 32]>,
+    stage: SystemStage,
+}
+
 pub struct Display {
     pub comp: Compositor,
     pub ui: Ui,
@@ -772,6 +802,8 @@ pub struct Display {
     brightness: u8,
     /// Ephemeral user-authorized screen share grant bound to a foreground pid.
     screen_share: Option<ScreenShare>,
+    /// The person is being asked about a whole system (CAP_OWNER_OS, CAP_OS_BACK).
+    system: Option<SystemAsk>,
     snapshot: Snapshot,
     /// Biometric unlock state (user toggle persisted in Settings, enabled when unlocked).
     fp_unlock: bool,
@@ -862,6 +894,7 @@ impl Display {
             bt_state: 0,
             brightness: 100,
             screen_share: None,
+            system: None,
             snapshot: Snapshot { id: 0, until: 0, state: SnapshotState::Idle, offset: 0, armed: false, mode: Mode::App, front: 0, requester: 0, grant_prompt: false },
             fp_unlock: false,
             fp_available: false,
@@ -1108,9 +1141,13 @@ impl Display {
             SCREEN_TOUCH => self.touches(hw, &m, now),
             SCREEN_TOUCH_SLOTS => self.touch_slots(),
             SCREEN_PASSCODE => self.passcode(hw, &m),
+            SCREEN_PROMPT if trusted::is_system_cap(m.value) => match self.ask_system(hw, m.arg, m.value) {
+                Ok(()) => Message::result(0),
+                Err(why) => Message::error(why),
+            },
             SCREEN_PROMPT => {
                 let ok = if m.value == 0 {
-                    self.ui.withdraw(m.arg);
+                    self.withdraw(m.arg);
                     true
                 } else if m.value == trusted::CAP_PAIR && self.pair_by != OPEN {
                     // The Bluetooth service asks for its own pairings: a
@@ -1137,6 +1174,10 @@ impl Display {
             }
             SCREEN_PROMPT_WHY => {
                 if self.words.take(m.arg, m.value, &m.data) { Message::result(0) } else { Message::error(DENIED) }
+            }
+            SCREEN_OS_BACK => {
+                let r = hw.owner_os(Message::new(STORAGE_OWNER_OS + 2, 0, 0));
+                Message::result(0).with_arg((r.op == OK && r.value == 1) as u32)
             }
             SCREEN_SHARE => match m.value {
                 SHARE_REVOKE => {
@@ -2012,6 +2053,95 @@ impl Display {
         if acts & trusted::REDRAW != 0 {
             self.dirty = true;
         }
+        if acts & trusted::APPROVED != 0 {
+            if let Some(s) = self.system.as_mut() {
+                s.stage = SystemStage::Confirmed;
+            }
+        }
+    }
+
+    /// The prompt to install the owner's system that waits in Storage, or to go back to the one
+    /// before. The Open Runtime has no say in what it says: the Mac's name and the key's code are
+    /// read from the manifest in Storage, and the yes is for that manifest alone. DENIED: not now
+    /// (locked, asleep, another prompt or the pad is up); INVALID: Storage holds nothing to ask about.
+    fn ask_system(&mut self, hw: &mut impl Board, pid: u32, cap: u32) -> Result<(), u32> {
+        if pid == 0 || !self.focused || self.off || self.system.is_some() || self.ui.mode() != Mode::App {
+            return Err(DENIED);
+        }
+        let (ask, manifest) = if cap == trusted::CAP_OWNER_OS {
+            let mut bytes = [0u8; ota::OWNER_BLOCK];
+            // (40 bytes a message: the last starts early enough to end with the manifest)
+            for k in 0..bytes.len().div_ceil(40) {
+                let at = (k * 40).min(bytes.len() - 40);
+                let r = hw.owner_os(Message::new(STORAGE_OWNER_OS, 0, at as u32));
+                if r.op != OK {
+                    return Err(INVALID);
+                }
+                bytes[at..at + 40].copy_from_slice(&r.text());
+            }
+            let sha256 = |b: &[u8]| trusted::sha256(&[b]);
+            let owner = ota::owner_block(&bytes).ok_or(INVALID)?;
+            (Ask::owner_os(pid, owner.name().as_bytes(), owner.code(sha256)), Some(sha256(&bytes)))
+        } else {
+            let r = hw.owner_os(Message::new(STORAGE_OWNER_OS + 2, 0, 0));
+            if r.op != OK || r.value != 1 {
+                return Err(INVALID);
+            }
+            (Ask::new(pid, cap, b"", false), None)
+        };
+        if !self.ui.ask(ask) {
+            return Err(DENIED);
+        }
+        self.system = Some(SystemAsk { pid, manifest, stage: SystemStage::Asked });
+        // The answer to the prompt before, not collected yet, is not this one's.
+        if self.answered == pid {
+            self.answered = 0;
+            self.events &= !(EV_ANSWER | EV_ALLOW);
+        }
+        Ok(())
+    }
+
+    /// The Open Runtime takes `pid`'s prompt down (0: whoever's), and the pad that followed it.
+    fn withdraw(&mut self, pid: u32) {
+        self.ui.withdraw(pid);
+        if self.system.is_some_and(|s| s.pid == pid || pid == 0) {
+            self.system = None;
+            self.ui.pass.approve_off();
+        }
+    }
+
+    /// The prompt about a whole system, from its answer on: the passcode, then Storage is told,
+    /// and only when Storage took it does the Open Runtime hear yes. Storage takes it only for the
+    /// manifest the prompt was worded from. The phone locking, the screen going off, a built-in
+    /// app in front or the pad's CANCEL is a no.
+    fn settle_system(&mut self, hw: &mut impl Board) {
+        let Some(s) = self.system.as_mut() else { return };
+        let here = !self.ui.pass.locked && self.focused && !self.off;
+        let step = self.ui.pass.step;
+        if here && s.stage == SystemStage::Asked && step.is_none() && self.ui.prompt.is_some_and(|p| trusted::is_system_cap(p.cap)) {
+            return;
+        }
+        if here && s.stage == SystemStage::Allowed && self.ui.pass.approve() {
+            s.stage = SystemStage::Passcode;
+            return;
+        }
+        if here && s.stage == SystemStage::Passcode && step == Some(trusted::Step::Approve) {
+            return;
+        }
+        let yes = match s.stage {
+            SystemStage::Allowed => !self.ui.pass.is_set(),
+            SystemStage::Confirmed => true,
+            _ => false,
+        };
+        let s = *s;
+        self.withdraw(s.pid);
+        let allow = here && yes && {
+            let mut m = Message::new(STORAGE_OWNER_OS + if s.manifest.is_some() { 1 } else { 3 }, 0, 0);
+            m.data = s.manifest.unwrap_or_default();
+            hw.owner_os(m).op == OK
+        };
+        self.events = self.events & !EV_ALLOW | EV_ANSWER | if allow { EV_ALLOW } else { 0 };
+        self.answered = s.pid;
     }
 
     /// After every request: overlays coming and going (covering the client
@@ -2031,6 +2161,10 @@ impl Display {
             if self.ui.answer_by == BLUETOOTH {
                 // The Bluetooth service's: its next SYNC hears it, the Open Runtime never.
                 self.bt_state = if allow { PROMPT_ALLOWED } else { PROMPT_REFUSED };
+            } else if trusted::is_system_cap(cap) {
+                if let Some(s) = self.system.as_mut() {
+                    s.stage = if allow { SystemStage::Allowed } else { SystemStage::Refused };
+                }
             } else {
                 if trusted::is_screen_share_cap(cap) {
                     if allow && self.screen_share_prompt_allowed(pid) {
@@ -2045,6 +2179,7 @@ impl Display {
                 self.answered = pid;
             }
         }
+        self.settle_system(hw);
         // The Bluetooth service's prompt goes when its app leaves the front,
         // the phone locks, the pad comes up or the screen goes off.
         if self.ui.prompt.is_some_and(|p| p.by == BLUETOOTH) && !self.pairing_allowed() {

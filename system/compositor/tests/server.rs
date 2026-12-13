@@ -23,6 +23,19 @@ struct KeyBlock {
     requests: Vec<(u32, usize)>,
 }
 
+/// What Storage holds of a system of the owner's (storage.rs `ota::display`).
+#[derive(Default)]
+struct Systems {
+    /// What an approval covers of the manifest that waits for one.
+    manifest: Option<[u8; 224]>,
+    approved: Option<[u8; 32]>,
+    /// The system before can be gone back to, and the person said so.
+    back: bool,
+    back_approved: bool,
+    /// Every request's number, in order.
+    asked: Vec<u32>,
+}
+
 struct Phone {
     screen: Vec<u32>,
     /// What the Open Runtime draws (its next frame), and its two surfaces:
@@ -37,6 +50,7 @@ struct Phone {
     finger: Option<(i32, i32)>,
     window: Vec<u8>,
     keys: KeyBlock,
+    systems: Systems,
     /// Storage has no disk at all.
     no_disk: bool,
     /// The board has the hardware layer (planes.rs), and the rows it shows
@@ -115,6 +129,7 @@ impl Phone {
             finger: None,
             window: vec![0; 4096],
             keys: KeyBlock::default(),
+            systems: Systems::default(),
             no_disk: false,
             layer_capable: false,
             layer_alpha: false,
@@ -354,6 +369,27 @@ impl Board for Phone {
         info.encode(&mut self.window[vfsproto::REPLY..vfsproto::REPLY + vfsproto::KEYINFO]);
         vfsproto::reply(&mut self.window, 0, 0, state, vfsproto::KEYINFO, false);
         OK
+    }
+    fn owner_os(&mut self, m: Message) -> Message {
+        let s = &mut self.systems;
+        s.asked.push(m.op - STORAGE_OWNER_OS);
+        match (m.op - STORAGE_OWNER_OS, s.manifest) {
+            (0, Some(b)) if m.value <= 184 => {
+                let mut r = Message::result(0);
+                r.put_text(&b[m.value as usize..][..40]);
+                r
+            }
+            (1, Some(b)) if trusted::sha256(&[&b]) == m.data => {
+                s.approved = Some(m.data);
+                Message::result(0)
+            }
+            (2, _) => Message::result(s.back as u32),
+            (3, _) if s.back => {
+                s.back_approved = true;
+                Message::result(0)
+            }
+            _ => Message::error(DENIED),
+        }
     }
     fn kdf_iterations(&mut self) -> u32 {
         N
@@ -726,6 +762,198 @@ fn settings_sets_a_passcode_on_displays_pad_and_the_screen_going_off_locks_on(la
     // An all-zero salt (no random generator) is refused.
     let (mut d, mut p) = phone_with(None, layer);
     assert_eq!(d.call(&mut p, OPEN, Message::new(EXECUTE, SCREEN_PASSCODE, 1)).op, INVALID);
+}
+
+/// An owner's manifest as far as an approval covers it (system/package-manager/ota.rs).
+fn owners_manifest(name: &str, key: u8) -> [u8; 224] {
+    let mut b = [0u8; 224];
+    b[..4].copy_from_slice(b"VOT1");
+    b[4] = 3;
+    b[128..132].copy_from_slice(b"OWN1");
+    b[132..197].fill(key);
+    b[132] = 4;
+    b[197] = name.len() as u8;
+    b[198..198 + name.len()].copy_from_slice(name.as_bytes());
+    b
+}
+const SYSTEM_PID: u32 = 77;
+/// The Open Runtime asks for one of the prompts about a whole system, with words of its own that
+/// count for nothing.
+fn ask_system(d: &mut Display, p: &mut Phone, cap: u32) -> u32 {
+    let mut m = Message::new(EXECUTE, SCREEN_PROMPT, cap).with_arg(SYSTEM_PID);
+    m.put_text(b"VIOLET SYSTEM UPDATE");
+    call(d, p, m).op
+}
+/// A tap on a prompt's button; the events the next SYNC gives.
+fn press(d: &mut Display, p: &mut Phone, button: u8) -> u32 {
+    let [x, y, w, h] = trusted::prompt_rect(button);
+    assert!(tap(d, p, (x + w / 2) as i32, (y + h / 2) as i32).is_empty());
+    heard(d, p)
+}
+/// What the Open Runtime hears of the prompt's answer.
+fn heard(d: &mut Display, p: &mut Phone) -> u32 {
+    let r = sync(d, p, SYNC_FOCUSED, "");
+    if r.arg & EV_ANSWER != 0 {
+        assert_eq!(u32::from_le_bytes(r.data[..4].try_into().unwrap()), SYSTEM_PID);
+    }
+    r.arg & (EV_ANSWER | EV_ALLOW)
+}
+const YES: u32 = EV_ANSWER | EV_ALLOW;
+
+#[test]
+fn an_owners_system_is_asked_about_in_storages_words_and_approved_by_display() {
+    let (mut d, mut p) = phone(None);
+    // Nothing waits in Storage: nothing to ask about.
+    assert_eq!(ask_system(&mut d, &mut p, trusted::CAP_OWNER_OS), INVALID);
+    let own = owners_manifest("Studio Mac", 7);
+    p.systems.manifest = Some(own);
+    assert_eq!(ask_system(&mut d, &mut p, trusted::CAP_OWNER_OS), OK);
+    let ask = d.ui.prompt.unwrap();
+    let key = trusted::sha256(&[&own[132..197]]);
+    assert_eq!(ask.title(), b"Studio Mac");
+    assert_eq!(std::str::from_utf8(&ask.key).unwrap(), format!("{:02X}{:02X}-{:02X}{:02X}", key[0], key[1], key[2], key[3]));
+    assert!(ask.why().is_empty() && p.pixel(50, trusted::PROMPT_Y + 20) == ui::PANEL);
+    // One at a time, and nothing is approved before the answer.
+    assert_eq!(ask_system(&mut d, &mut p, trusted::CAP_OWNER_OS), DENIED);
+    assert_eq!(call(&mut d, &mut p, Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_MIC).with_arg(SYSTEM_PID)).op, DENIED);
+    assert_eq!((heard(&mut d, &mut p), p.systems.approved), (0, None));
+    // No passcode is set: the answer is enough.
+    assert_eq!(press(&mut d, &mut p, trusted::ALLOW), YES);
+    assert_eq!(p.systems.approved, Some(trusted::sha256(&[&own])));
+    assert_eq!((heard(&mut d, &mut p), mode(&mut d, &mut p)), (0, Mode::App));
+
+    // Refused, and replaced in Storage while the prompt is up: not approved, whatever changed.
+    p.systems.approved = None;
+    assert_eq!(ask_system(&mut d, &mut p, trusted::CAP_OWNER_OS), OK);
+    assert_eq!((press(&mut d, &mut p, trusted::DENY), p.systems.approved), (EV_ANSWER, None));
+    for other in [Some(owners_manifest("Other Mac", 7)), Some(owners_manifest("Studio Mac", 8)), None] {
+        p.systems.manifest = Some(own);
+        assert_eq!(ask_system(&mut d, &mut p, trusted::CAP_OWNER_OS), OK);
+        p.systems.manifest = other;
+        assert_eq!((press(&mut d, &mut p, trusted::ALLOW), p.systems.approved), (EV_ANSWER, None));
+    }
+    // A manifest that is not a well-formed owner's one raises nothing; one with no name says so.
+    let mut bad = own;
+    bad[4] = 1;
+    p.systems.manifest = Some(bad);
+    assert_eq!(ask_system(&mut d, &mut p, trusted::CAP_OWNER_OS), INVALID);
+    p.systems.manifest = Some(owners_manifest("", 7));
+    assert_eq!(ask_system(&mut d, &mut p, trusted::CAP_OWNER_OS), OK);
+    assert!(d.ui.prompt.unwrap().title().is_empty());
+}
+
+#[test]
+fn an_answer_not_collected_is_not_the_next_systems() {
+    let (mut d, mut p) = phone(None);
+    for button in [trusted::ALLOW, trusted::DENY] {
+        p.systems.manifest = Some(owners_manifest("Studio Mac", 7));
+        assert_eq!(ask_system(&mut d, &mut p, trusted::CAP_OWNER_OS), OK);
+        let [x, y, w, h] = trusted::prompt_rect(button);
+        tap(&mut d, &mut p, (x + w / 2) as i32, (y + h / 2) as i32);
+        // Before the Open Runtime's next SYNC another manifest takes its place and is asked about.
+        assert_eq!(call(&mut d, &mut p, Message::new(EXECUTE, SCREEN_PROMPT, 0).with_arg(SYSTEM_PID)).op, OK);
+        p.systems.manifest = Some(owners_manifest("Studio Mac", 8));
+        p.systems.approved = None;
+        assert_eq!(ask_system(&mut d, &mut p, trusted::CAP_OWNER_OS), OK);
+        assert_eq!((heard(&mut d, &mut p), mode(&mut d, &mut p)), (0, Mode::Prompt));
+        assert_eq!((press(&mut d, &mut p, trusted::DENY), p.systems.approved), (EV_ANSWER, None));
+    }
+}
+
+#[test]
+fn a_system_is_approved_only_with_the_passcode_where_there_is_one() {
+    let (mut d, mut p) = phone(Some("4826"));
+    let own = owners_manifest("Studio Mac", 7);
+    p.systems.manifest = Some(own);
+    assert_eq!(ask_system(&mut d, &mut p, trusted::CAP_OWNER_OS), DENIED, "locked");
+    enter(&mut d, &mut p, "4826");
+    assert_eq!(mode(&mut d, &mut p), Mode::App);
+    let begin = |d: &mut Display, p: &mut Phone| {
+        assert_eq!(ask_system(d, p, trusted::CAP_OWNER_OS), OK);
+        assert_eq!(press(d, p, trusted::ALLOW), 0, "Allow alone is no answer yet");
+        assert_eq!((mode(d, p), d.ui.pass.title()), (Mode::Entry, "PASSCODE TO ALLOW"));
+        assert_eq!(p.systems.approved, None);
+    };
+    // Wrong, the pad asks again; right, it is approved, and the phone's passcode is as it was.
+    begin(&mut d, &mut p);
+    let ev = enter(&mut d, &mut p, "1111");
+    assert_eq!((ev & EV_WRONG, ev & EV_ANSWER, mode(&mut d, &mut p)), (EV_WRONG, 0, Mode::Entry));
+    assert_eq!((p.systems.approved, p.keys.failures), (None, 1));
+    let ev = enter(&mut d, &mut p, "4826");
+    assert_eq!(ev & (YES | EV_CHANGED | EV_OPENED), YES);
+    assert_eq!((p.systems.approved, mode(&mut d, &mut p)), (Some(trusted::sha256(&[&own])), Mode::App));
+
+    // CANCEL on the pad; the screen going off; a lock; a built-in app in front; the Open Runtime
+    // taking it down; the manifest replaced while the pad is up.
+    let mut off = |how: &dyn Fn(&mut Display, &mut Phone), answer: u32| {
+        sync(&mut d, &mut p, SYNC_FOCUSED, "");
+        if d.ui.pass.locked {
+            enter(&mut d, &mut p, "4826");
+        }
+        p.systems.manifest = Some(own);
+        p.systems.approved = None;
+        begin(&mut d, &mut p);
+        how(&mut d, &mut p);
+        assert_eq!((heard(&mut d, &mut p), p.systems.approved), (answer, None));
+        assert!(d.ui.prompt.is_none() && d.ui.pass.step != Some(trusted::Step::Approve));
+    };
+    off(&|d, p| key(d, p, 12), EV_ANSWER);
+    off(&|d, p| assert_eq!(d.call(p, RUNTIME_BADGE, Message::new(EXECUTE, POWER, 1)).op, OK), EV_ANSWER);
+    off(&|d, p| assert_eq!(call(d, p, Message::new(EXECUTE, SCREEN_LOCK, 0)).op, OK), EV_ANSWER);
+    off(&|d, p| assert_eq!(sync(d, p, 0, "").arg & YES, EV_ANSWER), 0);
+    off(&|d, p| assert_eq!(call(d, p, Message::new(EXECUTE, SCREEN_PROMPT, 0).with_arg(SYSTEM_PID)).op, OK), 0);
+    off(&|d, p| {
+        p.systems.manifest = Some(owners_manifest("Studio Mac", 8));
+        assert_eq!(enter(d, p, "4826") & YES, EV_ANSWER);
+    }, 0);
+
+    // Five wrong passcodes are five here too: the pad waits as the lock screen does.
+    p.systems.manifest = Some(own);
+    begin(&mut d, &mut p);
+    for _ in 0..trusted::FREE_ATTEMPTS {
+        enter(&mut d, &mut p, "1111");
+    }
+    let tried = p.keys.requests.len();
+    assert_eq!(enter(&mut d, &mut p, "4826") & EV_ANSWER, 0);
+    assert_eq!((p.keys.requests.len(), p.systems.approved, d.ui.pass.note), (tried, None, "WAIT"));
+    p.now += 31_000_000_000;
+    assert_eq!(enter(&mut d, &mut p, "4826") & YES, YES);
+}
+
+#[test]
+fn without_a_passcode_the_screen_going_off_is_a_no() {
+    let (mut d, mut p) = phone(None);
+    p.systems.manifest = Some(owners_manifest("Studio Mac", 7));
+    assert_eq!(ask_system(&mut d, &mut p, trusted::CAP_OWNER_OS), OK);
+    assert_eq!(d.call(&mut p, RUNTIME_BADGE, Message::new(EXECUTE, POWER, 1)).op, OK);
+    assert_eq!(ask_system(&mut d, &mut p, trusted::CAP_OWNER_OS), DENIED, "asleep");
+    assert_eq!((heard(&mut d, &mut p), mode(&mut d, &mut p)), (EV_ANSWER, Mode::App));
+    assert_eq!(p.systems.approved, None);
+    // The passcode pad of Settings is not this one: the prompt goes when it comes up.
+    assert_eq!(ask_system(&mut d, &mut p, trusted::CAP_OWNER_OS), OK);
+    let mut m = Message::new(EXECUTE, SCREEN_PASSCODE, 1);
+    m.put_text(&core::array::from_fn::<u8, 32, _>(|i| i as u8 * 7 + 1));
+    assert_eq!(call(&mut d, &mut p, m).op, OK);
+    assert!(d.ui.prompt.is_none() && mode(&mut d, &mut p) == Mode::Entry);
+    assert_eq!(ask_system(&mut d, &mut p, trusted::CAP_OWNER_OS), DENIED, "the pad is up");
+    assert_eq!(heard(&mut d, &mut p), EV_ANSWER);
+}
+
+#[test]
+fn going_back_is_asked_only_when_there_is_a_system_to_go_back_to() {
+    let (mut d, mut p) = phone(Some("4826"));
+    sync(&mut d, &mut p, SYNC_FOCUSED, "");
+    enter(&mut d, &mut p, "4826");
+    let can = |d: &mut Display, p: &mut Phone| call(d, p, Message::new(EXECUTE, SCREEN_OS_BACK, 0)).arg;
+    assert_eq!(can(&mut d, &mut p), 0);
+    assert_eq!(ask_system(&mut d, &mut p, trusted::CAP_OS_BACK), INVALID);
+    p.systems.back = true;
+    assert_eq!(can(&mut d, &mut p), 1);
+    assert_eq!(ask_system(&mut d, &mut p, trusted::CAP_OS_BACK), OK);
+    assert_eq!(press(&mut d, &mut p, trusted::ALLOW), 0);
+    assert!(!p.systems.back_approved);
+    assert_eq!(enter(&mut d, &mut p, "4826") & YES, YES);
+    assert!(p.systems.back_approved && !p.systems.asked.contains(&1));
 }
 
 #[test]

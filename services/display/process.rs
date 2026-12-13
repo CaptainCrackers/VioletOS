@@ -1923,6 +1923,9 @@ impl server::Board for Board {
     fn key_send(&mut self, len: usize) -> u32 {
         Message::new(STORAGE_APPS + 1, 0, server::vfsproto::VFS).with_arg(len as u32).call(SLOT_STORAGE).op
     }
+    fn owner_os(&mut self, m: Message) -> Message {
+        m.call(SLOT_STORAGE)
+    }
     fn kdf_iterations(&mut self) -> u32 {
         let t = self.now_ns();
         let _ = trusted::kdf::pbkdf2(b"calibrate", &[0x5a; 16], trusted::kdf::PROBE);

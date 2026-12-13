@@ -647,6 +647,13 @@ pub const SCREEN_SNAPSHOT: u32 = 0x5c0c;
 /// Enable or disable fingerprint lock-screen unlock (value 1 on, 0 off).
 /// Refused (`DENIED`) while locked or in passcode entry. Reply arg is 1 if on.
 pub const SCREEN_FP: u32 = 0x5c0e;
+/// Whether the system before this one can be gone back to, for an app that
+/// would offer it: the reply's arg is 1 or 0. SCREEN_PROMPT then asks the
+/// person (trusted.rs CAP_OS_BACK; CAP_OWNER_OS for a system of their own).
+/// Those two take only `arg`: Display words them from what Storage holds
+/// (STORAGE_OWNER_OS). They are INVALID when that is nothing to ask about,
+/// and DENIED when the prompt cannot come up now.
+pub const SCREEN_OS_BACK: u32 = 0x5c0f;
 pub const SNAPSHOT_BEGIN: u32 = 0;
 pub const SNAPSHOT_STATUS: u32 = 1;
 pub const SNAPSHOT_READ: u32 = 2;

@@ -199,6 +199,14 @@ fn pictures() {
             }
         }
     }
+    // a system of the owner's, with the longest name a manifest holds, and going back to the last
+    for (ask, name) in [
+        (Ask::owner_os(7, b"Wilhelmina's MacBook Pro", *b"1A2B-3C4D"), "owner-os"),
+        (Ask::new(7, trusted::CAP_OS_BACK, b"", false), "os-back"),
+    ] {
+        draw(&ask, Some(true), &format!("studio-{name}"));
+        draw(&ask, None, &format!("old-{name}"));
+    }
     // the scrim lies over the app once: the white Home under it is 18 % darker
     assert_eq!(a.px[(300 * W + 4) as usize], ui_mix_check());
     assert_eq!(CAP_PAIR, trusted::CAP_PAIR);
