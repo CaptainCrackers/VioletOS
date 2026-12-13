@@ -483,6 +483,18 @@ impl CustomBuild {
     }
 }
 
+/// Take the Mac's apps off the system they cover, and have the Agent forget them and tell the Mac.
+fn revert_overlays(sys: &mut dyn FnMut(&str) -> String, seq: u32) -> Result<(), String> {
+    let answer = sys("overlay revert-all");
+    if !answer.starts_with("ok") {
+        return Err(answer);
+    }
+    sys("set agent.custom_os -");
+    // (the Agent does a command once: the process's number keeps one from a later Settings new)
+    sys(&format!("set agent.cmd {}-{seq}:revert_custom_os", std::process::id()));
+    Ok(())
+}
+
 pub struct App {
     pub exit: bool,
     phase: Arc<Mutex<Phase>>,
@@ -688,12 +700,17 @@ impl App {
 
     fn revert_custom_os(&mut self) {
         self.cmd_seq = self.cmd_seq.wrapping_add(1);
-        println!("settings: returning to official VioletOS (cmd_seq={})", self.cmd_seq);
-        let _ = violet::sys("overlay revert");
-        let _ = violet::sys("set agent.custom_os -");
-        let _ = violet::sys(&format!("set agent.cmd {}:revert_custom_os", self.cmd_seq));
-        self.custom_build = None;
-        violet::faceplate::feel::haptic("success");
+        match revert_overlays(&mut |line| violet::sys(line), self.cmd_seq) {
+            Ok(()) => {
+                println!("settings: the Mac's apps are gone, the system's own are back");
+                self.custom_build = None;
+                violet::faceplate::feel::haptic("success");
+            }
+            Err(e) => {
+                println!("settings: overlay revert-all -> {e}");
+                violet::faceplate::feel::haptic("error");
+            }
+        }
     }
 
     fn restart(&mut self) {
@@ -1717,6 +1734,16 @@ mod tests {
             assert!(!cell.borrow().wakelock_held);
         }
         assert_eq!(&phone.slot[..300 * 512], &b[512..]);
+    }
+
+    #[test]
+    fn the_macs_apps_are_taken_off_before_the_build_is_forgotten() {
+        let mut log = vec![];
+        assert_eq!(revert_overlays(&mut |l| { log.push(l.to_string()); "ok".into() }, 2), Ok(()));
+        assert_eq!(log, ["overlay revert-all".into(), "set agent.custom_os -".into(), format!("set agent.cmd {}-2:revert_custom_os", std::process::id())]);
+        let mut log = vec![];
+        assert!(revert_overlays(&mut |l| { log.push(l.to_string()); "error not allowed".into() }, 3).is_err());
+        assert_eq!(log, ["overlay revert-all"], "refused: still the Mac's build");
     }
 
     #[test]
