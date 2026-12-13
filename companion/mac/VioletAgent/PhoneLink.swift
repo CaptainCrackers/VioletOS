@@ -45,6 +45,8 @@ final class PhoneLink {
     private var pairing: Invitation?
     /// Showing our own code: its secret and relay.
     private var inviting: (secret: Data, relay: String)?
+    /// Paired in this room: the phone, and the secret our answers prove (none for our own code).
+    private var settled: (phone: Data, secret: Data?)?
     private var direct: DirectPath?
     private(set) var phone: PairedPhone?
     var localRelayPort: UInt16?
@@ -124,6 +126,7 @@ final class PhoneLink {
         relayGeneration = UUID()
         pairing = nil
         inviting = nil
+        settled = nil
         relay?.stop()
         relay = nil
         session = nil
@@ -163,6 +166,14 @@ final class PhoneLink {
 
     private func onHello(_ m: Data) {
         guard let h = Hello(m, room: room), h.role == Wire.phone else { return }
+        if let done = settled {
+            // The phone offers again until an answer to its latest offer reaches it: without one
+            // it goes on showing its code while this Mac already counts it as paired.
+            guard h.mode == Wire.pairing, h.ed == done.phone else { return }
+            relay?.send(Offer(identity: identity, role: Wire.mac, mode: Wire.pairing, room: room,
+                              secret: done.secret, answering: h.x).message)
+            return
+        }
         if let inv = inviting {
             // Our code: the phone proves it read the secret; its key is new to us.
             guard h.mode == Wire.pairing, proofOK(secret: inv.secret, hello: h) else {
@@ -175,6 +186,7 @@ final class PhoneLink {
             let name = inv.relay == Self.emulatorRelay ? "VioletOS emulator" : PairedPhone.defaultHandsetName
             let p = PairedPhone(key: h.ed.hex, name: name, relay: inv.relay)
             inviting = nil
+            settled = (h.ed, nil)
             onEvent(.note(inv.relay == Self.emulatorRelay ? "paired with the local emulator" : "paired: the phone read this Mac's code"))
             onEvent(.paired(p))
             return
@@ -194,6 +206,7 @@ final class PhoneLink {
         guard let s = Session(ours: o, theirs: h, role: Wire.mac, room: room, phone: h.ed, mac: macKey) else { return }
         if let inv = pairing {
             pairing = nil
+            settled = (h.ed, inv.secret)
             let p = PairedPhone(key: inv.phoneKey.hex, name: PairedPhone.normalizedName(inv.name), relay: inv.relay)
             onEvent(.paired(p))
             return

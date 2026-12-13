@@ -68,6 +68,8 @@ final class HostModel: ObservableObject {
     private var local: LocalCompanion?
     private var localPort: UInt16?
     private var pairingLink: PhoneLink?
+    /// The last one that paired: it stays in the pairing room a while, for a phone our answer has not reached.
+    private var settledLink: PhoneLink?
     private var invitationID: UUID?
     private var timer: Timer?
     private var modelDownload: AgentModel?
@@ -453,6 +455,7 @@ final class HostModel: ObservableObject {
 
     func unpairPhysicalPhone() {
         endPairing()
+        leavePairingRoom()
         physicalReplacementKey = nil
         guard let phone = physicalPhone else { return }
         if let tenant = tenants[phone.key] { tenant.unpair() }
@@ -1459,6 +1462,7 @@ final class HostModel: ObservableObject {
 
     private func newPairingLink(targetForCommands: Bool = false, userFacing: Bool = true) -> PhoneLink {
         endPairing()
+        if userFacing { leavePairingRoom() }
         let replacement = physicalReplacementKey
         let id = UUID()
         invitationID = id
@@ -1476,7 +1480,7 @@ final class HostModel: ObservableObject {
                     self.pairingError = "The relay connection was interrupted. Check both internet connections and try again."
                 }
             case .paired(let incoming):
-                // Both peers change rooms after the final handshake has left the relay outbox.
+                // This Mac changes rooms now; the phone does once our answer reaches it.
                 let retiring = self.pairingLink
                 self.invitationID = nil
                 self.pairingLink = nil
@@ -1510,7 +1514,12 @@ final class HostModel: ObservableObject {
                 if userFacing { self.pairingCompletion = UUID() }
                 self.onboarding.paired(key: phone.key, known: known, emulator: phone.relay == PhoneLink.emulatorRelay,
                                        shown: self.shownPhone?.key == phone.key, swaps: self.shownPhone?.key != before)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { retiring?.stop() }
+                self.settledLink?.stop()
+                self.settledLink = retiring
+                DispatchQueue.main.asyncAfter(deadline: .now() + 90) { [weak self, weak retiring] in
+                    guard let self, let retiring, self.settledLink === retiring else { return }
+                    self.leavePairingRoom()
+                }
             default: break
             }
         }
@@ -1619,6 +1628,11 @@ final class HostModel: ObservableObject {
         for file in ["pairing-code.txt", "pairing-code.png"] {
             try? FileManager.default.removeItem(at: support.appendingPathComponent(file))
         }
+    }
+
+    private func leavePairingRoom() {
+        settledLink?.stop()
+        settledLink = nil
     }
 
     private func endPairing(clearReplacement: Bool = false) {

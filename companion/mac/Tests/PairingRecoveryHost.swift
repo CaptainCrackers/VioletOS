@@ -55,6 +55,16 @@ private func check(_ value: @autoclosure () -> Bool, _ message: String) throws {
         let answer = Hello(first.outgoing.last!, room: room)!
         try check(answer.ed == mac.publicKey.rawRepresentation && answer.answer == valid.x,
                   "Pairing answer did not authenticate the existing Mac identity")
+        // That answer may be lost or late: the phone offers again, and only its latest offer counts.
+        let again = { (key: Curve25519.Signing.PrivateKey, room: Data, secret: Data?) in
+            Offer(identity: key, role: Wire.phone, mode: Wire.pairing, room: room, secret: secret, answering: Data(count: 32))
+        }
+        let later = again(phone, room, invite.secret)
+        first.receive(.message(later.message))
+        try check(first.outgoing.count == 2 && Hello(first.outgoing[1], room: room)?.answer == later.x,
+                  "A phone our answer did not reach was left waiting")
+        first.receive(.message(again(stranger, room, invite.secret).message))
+        try check(first.outgoing.count == 2 && paired.count == 1, "A paired room answered another phone or paired twice")
         link.stop()
 
         // The Mac scans a phone code, rejects other identities, and recovers after a relay failure.
@@ -82,7 +92,14 @@ private func check(_ value: @autoclosure () -> Bool, _ message: String) throws {
         try check(paired.count == 2, "Phone-code retry failed")
         let scanAnswer = Hello(retry.outgoing.last!, room: scanRoom)!
         try check(proofOK(secret: secret, hello: scanAnswer), "Scan response lost QR-secret authentication")
+        let repeated = again(phone, scanRoom, nil)
+        retry.receive(.message(repeated.message))
+        let scanAgain = Hello(retry.outgoing.last!, room: scanRoom)!
+        try check(scanAgain.answer == repeated.x && proofOK(secret: secret, hello: scanAgain) && paired.count == 2,
+                  "A scanned phone our answer did not reach was left waiting")
         link.stop()
+        retry.receive(.message(again(phone, scanRoom, nil).message))
+        try check(retry.outgoing.count == 2, "A stopped link still answered")
 
         // Closing a shown QR must invalidate callbacks immediately.
         let cancelled = Invitation(link.invite(relay: "https://example.test", name: "Test Mac"))!
