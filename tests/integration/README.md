@@ -1,6 +1,6 @@
 # Host integration tests
 
-`make test-integration` (also the first step of `make test-unit`, so CI runs it). It builds the test binary twice in parallel, with the 4 KiB pages `runtime/open/sys.rs` ships and with 64 KiB pages (`--cfg page64`, the other configuration `procmgr.rs` supports), and runs each (407 and 405 tests, in parallel): about 6 seconds on an Apple Silicon Mac including both compiles, 1.2 seconds per run.
+`make test-integration` (also the first step of `make test-unit`, so CI runs it). It builds the test binary twice in parallel, with the 4 KiB pages `runtime/open/sys.rs` ships and with 64 KiB pages (`--cfg page64`, the other configuration `procmgr.rs` supports), and runs each (about 670 tests, in parallel): about 6 seconds on an Apple Silicon Mac including both compiles, 1.2 seconds per run.
 
 These tests replace the QEMU suites that waves 1 and 2 of the security work added. [docs/test-map.md](../../docs/test-map.md) says where each of their assertions went.
 

@@ -134,16 +134,16 @@ Records stay sealed with the session's keys; the tag only keeps others from inje
 
 ## A system from the Mac
 
-The Mac can build a whole system from its checkout, sign it as the phone's owner and install it over the link. The phone's `hello` says whether it can: `owner_os` 1 when its system asks the owner before it takes one, `system_version` (the version a build has to have) and `slot_sectors` (the room for it, in 512-byte sectors).
+The Mac can build a whole system from its checkout, sign it as the phone's owner and install it over the link. The phone's `hello` says whether it can: `owner_os` 1 when its system asks the owner before it takes one, `system_version` (the version a build has to have) and `slot_sectors` (the room for it, in 512-byte sectors). `owner_try` 1 is there when it can also run a system for one start only, to be tried first.
 
 | Message | Direction | Meaning |
 | --- | --- | --- |
-| `staged_offer` `{offer_id, kind: "os_full", title, mac_name}` | Mac → phone | The card on Home. Continue answers with `accept_offer`, and only then does the Mac build. While the Mac has not sent the system, the phone repeats `accept_offer` at each session with `again: true`, which counts only for an offer the Mac has not heard an answer to |
+| `staged_offer` `{offer_id, kind: "os_full", title, mac_name, can_try}` | Mac → phone | The card on Home. `can_try` 1 offers *Try it first* beside *Install*; the Mac sends it only to a phone with `owner_try`, for a checkout whose `tools/owner_os.py source` says `"tries": true`. The key on its sheet (*Continue*, or with `can_try` *Install* or *Try it first*) answers with `accept_offer`, and only then does the Mac build. While the Mac has not sent the system, the phone repeats `accept_offer` at each session with `again: true`, which counts only for an offer the Mac has not heard an answer to. `try: 1` in `accept_offer` says that the owner chose to try it |
 | `offer_status` `{offer_id, state: "building", pct, message}` | Mac → phone | The build's stages |
 | `os_install` `{offer_id, title, mac_name, size, manifest}` | Mac → phone | The system is built: bytes 0 to 224 of its signed manifest as hex, and its size in bytes |
 | `os_need` `{offer_id, offset, len}` | phone → Mac | Asks for a range, which comes as `0x34` records: at most 256 KiB at once on the direct path, 64 KiB through the relay |
 | `os_cancel` `{offer_id}` | both | Called off |
-| `offer_status` `{offer_id, state, pct, message}` | phone → Mac | `approving`, `installing`, `verifying`, `restart_ready`, `installed`, `rolled_back` or `failed`. A failure's words are in `message` and in `error` |
+| `offer_status` `{offer_id, state, pct, message}` | phone → Mac | `approving`, `installing`, `verifying`, `restart_ready`, `trying`, `installed`, `rolled_back`, `went_back` or `failed`. A failure's words are in `message` and in `error` |
 | `os_ack` `{offer_id}` | Mac → phone | The Mac knows the result |
 
 The phone takes `os_install` only for the offer its owner tapped. One that was not approved needs another tap. It writes the manifest, has the supervisor check it, and asks for no data before the owner has allowed it on Display's own prompt, which names the Mac and its key's code. A locked phone keeps the question until it is unlocked, for up to 10 minutes; once it is up, the owner has two minutes. The phone then writes the pieces in order into the boot slot that does not run, has Storage read them back, and makes that slot the next start.
@@ -152,7 +152,9 @@ Data that was not asked for is ignored. After 30 s without any, the phone asks f
 
 While a system is on its way, or waits for the restart, another `staged_offer` is answered with `failed` and is not kept. A system is also refused while an official update is downloading or waits for the restart.
 
-`installed` and `rolled_back` are sent only after the restart. Before it the Agent writes `/data/agent.os_install.json`; afterwards it compares the slot that runs, and says `installed` once that slot is no longer on trial. It repeats the result at each `hello` until `os_ack`. A system that ran but was left for another before the Mac heard of it is reported as `rolled_back` as well. The file keeps a record for each boot slot, so a build that runs is still known as the Mac's after a newer one did not start.
+**Trying it first.** The new system then has one start (`update ask try` on the phone), and any restart goes back to the one before unless the owner keeps it, on Home or in Settings > Updates. The phone says `trying` at each `hello` until then, which the Mac does not acknowledge, and answers every other `staged_offer` and `os_install` with `failed`; the Mac holds such offers back until the try ends. An ordinary `install` of an app is taken as always, and the app stays. Kept is `installed`. `went_back` is the planned end and no failure; a try that stopped before the phone found it healthy is `rolled_back`. A phone that cannot try a system fails such an accept and never installs it for good instead. Messages without these fields mean what they always did.
+
+`installed`, `rolled_back` and `went_back` are sent only after the restart. Before it the Agent writes `/data/agent.os_install.json`; afterwards it compares the slot that runs, and says `installed` once that slot is no longer on trial. The record of a try also has `try`, and `tried` once it was healthy. It repeats the result at each `hello` until `os_ack`. A system that ran but was left for another before the Mac heard of it is reported as `rolled_back` as well. The file keeps a record for each boot slot, so a build that runs is still known as the Mac's after a newer one did not start.
 
 ## Chariot publishing over the paired link
 

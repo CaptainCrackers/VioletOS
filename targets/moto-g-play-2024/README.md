@@ -664,6 +664,13 @@ other, with two bytes written differently: its slot gets one boot try
 The bootloader finds none left at the next one, makes the slot unbootable and
 starts the other slot, with no code of VioletOS involved.
 
+Every switch moves `bBootLunEn` before it writes the records. If the records
+name another slot than the one whose bootloader runs, that bootloader ignores
+the successful bit, uses up the named slot’s tries in resets, and then gives it
+seven tries and starts it: a try would no longer go back by itself. A switch
+that fails puts the boot LUN back, unless the new slot’s record is written
+already.
+
 A start is a try while the running slot is active, not successful and has at
 most one try left, and the other slot is successful, not active and has
 priority 1. Every other switch writes priority 2, a kept slot is successful,
@@ -671,7 +678,8 @@ and the bootloader gives a slot it goes back to seven tries and clears its
 successful bit, so it is on trial itself until its next mark.
 
 The supervisor’s mark request then writes nothing and answers “held”. If the
-other slot’s record cannot be read, it fails rather than marks. The owner’s
+other slot’s record cannot be read, it fails rather than marks, and
+`update info` answers an error, not that the system is kept. The owner’s
 yes on Display marks the slot as above, and both GPT copies are read back.
 
 - An older system knows no tries and marks itself, so it stays without asking.
@@ -679,6 +687,14 @@ yes on Display marks the slot as above, and both GPT copies are read back.
 - A start in the bootloader’s charger mode ignores tries: a phone that was off
   and is started by its charger may start the tried system once more.
 - After going back, updates are refused for about 20 s, until the mark.
+
+On screen, Home’s sheet for a system from the Mac has *Try it first*, and its
+card and Settings > Updates have *Keep* while it is tried. They go by
+`update info` (`try=checking`, then `try=on` once it can be kept). What the
+owner sees is in the
+[developer guide](../../docs/developing-on-your-violet.md#try-it-first), and what
+the phone tells the Mac in the
+[protocol](../../docs/agent-protocol.md#a-system-from-the-mac).
 
 `tests/integration/storage/fogona_slot.rs` checks the records with the power
 cut at every write, and `tests/integration/scenarios/try_first.rs` the phone.

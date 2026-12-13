@@ -57,6 +57,19 @@ python3 tools/ota_bundle.py fogona --owner-key key.pem --owner-name "Studio Mac"
 - It starts as a trial like any update and your `/data` stays. [What goes back by itself](#what-goes-back-by-itself-moto-g-play-2024) covers a system that does not get through about its first 20 seconds, which can pass before you unlock it. After that it is kept, also when Home or an app does not work.
 - From then on going back to the system in the other slot is in **Settings > Updates**, again after asking on the phone's screen. If neither Home nor Settings opens, it needs the cable: select the other slot in Fastboot (`fastboot set_active a` or `b`) and reboot.
 
+#### Try it first
+
+When the build comes from Violet Agent on the Mac, the phone's card offers **Install** and **Try it first**. Install stays the default. A build you only try goes back by itself:
+
+- It asks for the same approval and passcode as installing.
+- After the restart, the card on Home says **Trying it. Restart to go back**. Any restart, also after an empty battery, starts the system from before again. If the build freezes, hold Power to restart.
+- To stay on it, tap **Keep** on the card or **Keep this system** in **Settings > Updates**. Both can be used about 20 seconds after the start, when the phone has found that the system runs well. **Go back now** restarts the phone.
+- **Files stay.** What you write, change or delete while trying is the same `/data` both systems use, and it is not undone. A build that changes how data is stored can leave it in a form the older system does not read, so back up first if you test that.
+- While you try a system the phone takes no update, no other build and nothing from **Review & Send** on the Mac. An app the agent makes for you still installs, and it stays like any other file.
+- Afterwards the phone says **Back on the system from before**. If the build stopped before it was found to run well, it says that it stopped early.
+
+It needs a system that knows about trying on both sides: the one the phone runs, and the build. Violet Agent offers it only then. An older build would keep itself without asking. One exception is known: a phone that is off and is started by plugging in its charger may start the tried system once more.
+
 ---
 
 ## Key Pinning & Security Model
@@ -101,7 +114,7 @@ With six tries, a system that freezes at once is gone after a few minutes, and o
 
 It does **not** go back by itself when:
 
-- the system got through its first 20 seconds: it is marked then, and the timer that restarts the phone is off. A later freeze needs the power button, and a Home, touch or Wi-Fi that does not work needs **Settings > Updates** or the cable;
+- the system got through its first 20 seconds and was installed, not only [tried](#try-it-first): it is marked then, and the timer that restarts the phone is off. A later freeze needs the power button, and a Home, touch or Wi-Fi that does not work needs **Settings > Updates** or the cable;
 - neither the loader nor Storage can read the slot tables: the phone cannot tell that this is a trial, so it has no time limit;
 - the other slot does not hold a system that starts.
 
