@@ -508,6 +508,23 @@ private func runAll() throws {
     try check(started.isEmpty && hygieneSvc.promotion(id: repeated.id)?.state == .dismissed, "A discarded system must not be built")
     try check(cancelled == [repeated.id, repeated.id, "long gone"], "The phone must hear that it is off: \(cancelled)")
 
+    // The phone does not take an offer while a system on it waits to start: the draft says so and can be sent again.
+    let busy = "Restart the phone first. Another build waits to start"
+    for (kind, target) in [(PromotionKind.app, "notes"), (.osOverlay, "home"), (.osFull, "os")] {
+        let draft = hygieneSvc.stage(kind: kind, targetName: target, title: "T", summary: "")
+        let sent = PromotionNotice(text: "Continue on Violet.", offerID: draft.id)
+        for _ in 0..<2 {
+            let open = try hygieneSvc.offerToPhone(id: draft.id, phoneKey: "phone", macName: "Mac", isPhoneOnline: true)
+            try check(open.state == .offered && open.lastError == nil, "\(kind): it can be sent, also after a refusal")
+            try check(sent.message(in: hygieneSvc.items) == (kind == .app ? "Tap Install on your phone to add T." : sent.text), "\(kind): where to go on")
+            hygieneSvc.handlePhoneMessage(["t": "offer_status", "offer_id": draft.id, "state": "failed", "pct": 0, "error": busy, "message": busy],
+                                          fromPhoneKey: "phone")
+            let refused = hygieneSvc.promotion(id: draft.id)
+            try check(refused?.state == .failed && refused?.lastError == busy && refused?.targetPhoneKey == "phone", "\(kind): refused, with the reason")
+            try check(sent.message(in: hygieneSvc.items) == busy, "\(kind): the notice no longer says to go on at the phone")
+        }
+    }
+
     print("PromotionServiceHost: ALL PASSED")
 }
 

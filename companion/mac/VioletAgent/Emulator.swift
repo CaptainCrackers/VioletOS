@@ -5259,7 +5259,7 @@ struct PreviewChanges: View {
 
     var body: some View {
         let items = promotions.activePromotions
-        let ready = items.contains { $0.state == .staged || $0.state == .failed }
+        let ready = items.contains { [.staged, .failed, .rolledBack].contains($0.state) }
         let label = ready ? "Review & Send" : "View Progress"
         VStack(spacing: 6) {
             if !items.isEmpty || showingReview {
@@ -5290,12 +5290,13 @@ struct PreviewChanges: View {
                         }, notice: $notice)
                 }
             }
-            if let notice = notice?.message(in: promotions.items), !showingReview {
+            let remark = notice?.message(in: promotions.items)
+            if let says = remark ?? promotions.installedNotice, !showingReview {
                 HStack {
-                    Text(notice).font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
-                        .lineLimit(3).help(notice)
+                    Text(says).font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
+                        .lineLimit(4).help(says)
                     Spacer(minLength: 0)
-                    Button { self.notice = nil } label: { Image(systemName: "xmark") }
+                    Button { if remark == nil { promotions.installedID = nil } else { notice = nil } } label: { Image(systemName: "xmark") }
                         .buttonStyle(.plain).help("Dismiss message")
                 }
             }
@@ -5323,6 +5324,7 @@ private struct PromotionStagingPopover: View {
     }
 
     var body: some View {
+        let says = notice?.message(in: promotions.items) ?? promotions.installedNotice
         VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 6) {
@@ -5346,7 +5348,7 @@ private struct PromotionStagingPopover: View {
                     .accessibilityIdentifier("promotion.review.close")
             }
             if promotions.activePromotions.isEmpty {
-                if notice?.message(in: promotions.items) == nil { Text("No pending changes.").foregroundStyle(.secondary) }
+                if says == nil { Text("No pending changes.").foregroundStyle(.secondary) }
             } else {
                 ViewThatFits(in: .vertical) {
                     candidates.fixedSize(horizontal: false, vertical: true)
@@ -5354,9 +5356,9 @@ private struct PromotionStagingPopover: View {
                 }
                 .frame(maxHeight: 310, alignment: .top).fixedSize(horizontal: false, vertical: true)
             }
-            if let notice = notice?.message(in: promotions.items) {
-                Text(notice).font(Violet.text(12)).foregroundStyle(.secondary)
-                    .lineLimit(4).help(notice).accessibilityIdentifier("promotion.review.notice")
+            if let says {
+                Text(says).font(Violet.text(12)).foregroundStyle(.secondary)
+                    .lineLimit(4).help(says).accessibilityIdentifier("promotion.review.notice")
             } else if host.physicalPhone != nil && !promotions.activePromotions.isEmpty {
                 Text(online ? "Send one change at a time. Finish installing on your phone."
                             : "Queued changes send automatically when your phone reconnects.")
@@ -5400,8 +5402,11 @@ private struct PromotionStagingPopover: View {
 
     private func candidate(_ item: StagedPromotion) -> some View {
         let bound = item.targetPhoneKey == nil || item.targetPhoneKey == host.physicalPhone?.key
-        let ready = item.state == .staged || item.state == .failed
+        let failed = item.state == .failed || item.state == .rolledBack
+        let ready = item.state == .staged || failed
         let active = item.state == .promoting || busyID == item.id
+        let progress = promotions.progress[item.id]
+        let sendingOS = item.kind == .osFull && item.state == .promoting
         let pending = promotions.activePromotions.contains { $0.state == .offered || $0.state == .promoting || $0.state == .queued }
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
@@ -5412,7 +5417,7 @@ private struct PromotionStagingPopover: View {
                     Text(item.title).font(Violet.text(14).weight(.semibold))
                         .fixedSize(horizontal: false, vertical: true)
                     Text(bound ? status(item) : "For \(destination(item))")
-                        .font(Violet.text(12)).foregroundStyle(item.state == .failed ? Violet.problemInk : Violet.inkSoft)
+                        .font(Violet.text(12)).foregroundStyle(failed ? Violet.problemInk : Violet.inkSoft)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 0)
@@ -5428,17 +5433,29 @@ private struct PromotionStagingPopover: View {
                         notice = nil
                         host.promoteDraftToPhysicalPhone(id: item.id) { ok, message in
                             busyID = nil
-                            notice = PromotionNotice(text: message, offerID: ok && item.kind == .app ? item.id : nil)
+                            notice = PromotionNotice(text: message, offerID: ok ? item.id : nil)
                         }
                     } label: {
-                        Text(online ? (item.state == .failed ? "Retry" : "Send") : "Queue")
+                        Text(online ? (failed ? "Retry" : "Send") : "Queue")
                             .fixedSize().frame(height: 30)
                     }
                     .buttonStyle(PreviewActionStyle())
                     .disabled(busyID != nil || pending)
                     .accessibilityIdentifier("promotion.send.\(item.id)")
                 }
-                if !active && item.state != .offered {
+                if sendingOS {
+                    Button("Stop") { host.ownerOS.cancel(id: item.id) }
+                        .buttonStyle(.link)
+                        .accessibilityIdentifier("promotion.stop.\(item.id)")
+                } else if item.state == .awaitingRestart || item.state == .rolledBack {
+                    Button { promotions.stopWaiting(id: item.id) } label: {
+                        Image(systemName: "minus.circle").font(.system(size: 15)).frame(width: 24, height: 28)
+                    }
+                    .buttonStyle(.plain).foregroundStyle(.secondary)
+                    .help(failed ? "Remove from List" : "Remove from List. Your phone still starts this system at its next restart.")
+                    .accessibilityLabel("Remove from List")
+                    .accessibilityIdentifier("promotion.remove.\(item.id)")
+                } else if !active && item.state != .offered {
                     Button { removing = item } label: {
                         Image(systemName: "minus.circle").font(.system(size: 15)).frame(width: 24, height: 28)
                     }
@@ -5447,6 +5464,21 @@ private struct PromotionStagingPopover: View {
                     .accessibilityLabel(item.kind == .app ? "Remove from List" : "Restore Preview")
                     .disabled(busyID != nil)
                     .accessibilityIdentifier("promotion.remove.\(item.id)")
+                }
+            }
+            if sendingOS, let code = progress?.keyCode {
+                if progress?.stage == "approving" {
+                    HStack(spacing: 8) {
+                        Text(code).font(.system(size: 17, weight: .semibold, design: .monospaced)).textSelection(.enabled)
+                        Text("Allow it only if your phone shows this code.")
+                            .font(Violet.text(12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("promotion.code.\(item.id)")
+                }
+                ForEach(progress?.warnings ?? [], id: \.self) { warning in
+                    Text(warning).font(Violet.text(12)).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             if let error = item.lastError, !error.isEmpty {

@@ -239,9 +239,21 @@ private func wholeWay() throws {
     try check(b.state(id) == .awaitingRestart, "The wait survives")
     b.phone.says(["t": "accept_offer", "offer_id": id])
     try check(b.state(id) == .awaitingRestart, "It is not built again")
+    try check(b.promotions.installedNotice == nil, "Nothing to say yet")
     b.phone.status("installed")
+    let says = b.promotions.installedNotice ?? ""
+    try check(says.contains("was installed on your phone") && says.contains("Settings > Updates"), "The list says how it ended: \(says)")
+    try check(PromotionNotice(text: "", offerID: id).message(in: b.promotions.items) == nil, "It is said once")
+    b.promotions.installedID = nil
     b.phone.status("installed")
     try check(b.state(id) == .promoted && b.phone.told("os_ack").count == 2, "Installed, and the phone knows we know")
+    try check(b.promotions.installedNotice == nil, "Once closed it stays closed")
+    b.promotions.installedID = id
+    let app = b.promotions.stage(kind: .app, targetName: "timer", title: "Timer", summary: "")
+    try check(b.promotions.installedNotice == nil, "Something else is staged")
+    b.promotions.installedID = id
+    _ = try b.promotions.offerToPhone(id: app.id, phoneKey: "phone", macName: "Mac", isPhoneOnline: false)
+    try check(b.promotions.installedNotice == nil, "Something else is sent")
 }
 
 private func rollsBack() throws {

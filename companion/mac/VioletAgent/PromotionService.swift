@@ -271,15 +271,15 @@ struct PromotionNotice {
         guard let offerID else { return text }
         guard let item = items.first(where: { $0.id == offerID }) else { return nil }
         switch item.state {
-        case .promoted: return "Installed \(item.title) on your phone."
-        case .promoting: return "Installing \(item.title)…"
+        case .promoted: return item.kind == .osFull ? nil : "Installed \(item.title) on your phone." // (`installedNotice`)
+        case .promoting: return item.kind == .osFull ? nil : "Installing \(item.title)…" // (its row says how far it is)
         case .failed: return item.lastError ?? "Couldn’t install \(item.title)."
         case .superseded, .dismissed: return nil
         case .queued: return "Queued \(item.title) for your phone."
-        case .offered: return "Tap Install on your phone to add \(item.title)."
+        case .offered: return item.kind == .app ? "Tap Install on your phone to add \(item.title)." : text
         case .awaitingRestart: return "Restart your phone to finish installing \(item.title)."
         case .rolledBack: return item.lastError ?? "\(item.title) didn’t start, so your phone went back."
-        case .staged: return text
+        case .staged: return item.kind == .osFull ? nil : text // (stopped)
         }
     }
 }
@@ -348,6 +348,8 @@ final class PromotionService: ObservableObject {
     @Published private(set) var items: [StagedPromotion] = []
     /// By draft ID, on the main queue.
     @Published private(set) var progress: [String: PromotionProgress] = [:]
+    /// The whole system whose install the list still tells of (`installedNotice`), on the main queue.
+    @Published var installedID: String?
     private(set) var nextLocalSeq: Int = 1
 
     let storeURL: URL
@@ -481,6 +483,7 @@ final class PromotionService: ObservableObject {
         id: String = UUID().uuidString,
         createdAt: Date = Date()
     ) -> StagedPromotion {
+        onMain { $0.installedID = nil }
         let cleanTarget = targetName.trimmingCharacters(in: .whitespacesAndNewlines)
         let slotKey = "\(kind.rawValue):\(cleanTarget)"
 
@@ -576,6 +579,7 @@ final class PromotionService: ObservableObject {
         initialState: String = "ready",
         initialPct: Int = 0
     ) throws -> StagedPromotion {
+        onMain { $0.installedID = nil }
         let prep: Result<(StagedPromotion, [String: Any]?), PromotionSafetyError> = mutateStore {
             guard let idx = lockedItems.firstIndex(where: { $0.id == id }) else {
                 return (false, .failure(.promotionNotFound("Staged promotion '\(id)' was not found.")))
@@ -785,6 +789,7 @@ final class PromotionService: ObservableObject {
         case "rolled_back": next = .rolledBack
         default: return
         }
+        var installed = false
         let applies: Bool = mutateStore {
             guard let idx = lockedItems.firstIndex(where: { $0.id == id }) else { return (false, false) }
             let was = lockedItems[idx].state
@@ -804,9 +809,12 @@ final class PromotionService: ObservableObject {
             let why = next == .failed || next == .rolledBack ? reason : nil
             let changed = ends || was != next || lockedItems[idx].lastError != why
             lockedItems[idx].lastError = why
+            installed = next == .promoted && was != .promoted
             return (changed, true)
         }
         guard applies else { return }
+        // (once: the phone repeats it until it has heard that this Mac knows)
+        if installed { onMain { $0.installedID = id } }
         setProgress(id: id) { old in
             guard next == .promoting else { return nil }
             // The phone's card says "installing" from the tap on; the build comes first.
@@ -821,11 +829,18 @@ final class PromotionService: ObservableObject {
 
     /// Change what the list shows for a draft under way; nil shows nothing.
     func setProgress(id: String, _ change: @escaping (PromotionProgress?) -> PromotionProgress?) {
-        let apply = { [weak self] in
-            guard let self else { return }
-            self.progress[id] = change(self.progress[id])
-        }
-        if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
+        onMain { $0.progress[id] = change($0.progress[id]) }
+    }
+
+    /// A whole system was installed, maybe while the list was closed: said until that is put away, or
+    /// something else is staged or sent.
+    var installedNotice: String? {
+        installedID.flatMap { promotion(id: $0) }
+            .map { "\($0.title) was installed on your phone. To go back, open Settings > Updates on the phone." }
+    }
+
+    private func onMain(_ change: @escaping (PromotionService) -> Void) {
+        if Thread.isMainThread { change(self) } else { DispatchQueue.main.async { [weak self] in if let self { change(self) } } }
     }
 
     /// Ends a send that had been accepted, here and on the phone's card.
