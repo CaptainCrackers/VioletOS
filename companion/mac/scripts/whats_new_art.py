@@ -48,6 +48,24 @@ def export(source, destination):
     return paths
 
 
+def export_fonts(source, destination):
+    """Run only when refreshing the checked-in art. Requires fontTools."""
+    from fontTools.ttLib import TTFont
+
+    # The three static OS cuts all identify themselves as Inter-Regular.
+    # Give Core Text distinct process-local names without modifying any glyphs.
+    for style in ("Light", "Regular", "Medium"):
+        filename = f"Inter-{style}.ttf"
+        font = TTFont(source / filename, recalcTimestamp=False)
+        names = {1: "Violet Inter", 2: style, 3: f"VioletInter-{style}",
+                 4: f"Violet Inter {style}", 6: f"VioletInter-{style}"}
+        for record in font["name"].names:
+            if record.nameID in names:
+                record.string = names[record.nameID].encode(record.getEncoding())
+        font.save(destination / filename)
+
+
 if __name__ == "__main__":
     paths = export(ROOT / "apps/lib/violet/marks/pixels-96.bin", ROOT / "companion/mac/VioletAgent/WhatsNewArt")
     print(f"Exported {len(paths)} Studio pictures")
+    export_fonts(ROOT / "apps/lib/violet/fonts/faceplate", ROOT / "companion/mac/VioletAgent/Fonts")

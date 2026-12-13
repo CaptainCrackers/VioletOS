@@ -55,4 +55,3 @@ def run_llm_cli(provider: str, prompt: str, *, timeout: float | None = None, rep
         )
         return res.stdout.strip()
     raise ValueError(f"Unsupported provider: {provider}")
-
