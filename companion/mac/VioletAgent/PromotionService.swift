@@ -252,6 +252,26 @@ final class LocalMacOverlaySigner {
     }
 }
 
+/// Bind transient send instructions to the exact offer that produced them.
+struct PromotionNotice {
+    let text: String
+    var offerID: String? = nil
+
+    func message(in items: [StagedPromotion]) -> String? {
+        guard let offerID else { return text }
+        guard let item = items.first(where: { $0.id == offerID }) else { return nil }
+        switch item.state {
+        case .promoted: return "Installed \(item.title) on your phone."
+        case .promoting: return "Installing \(item.title)…"
+        case .failed: return item.lastError ?? "Couldn’t install \(item.title)."
+        case .superseded, .dismissed: return nil
+        case .queued: return "Queued \(item.title) for your phone."
+        case .offered: return "Tap Install on your phone to add \(item.title)."
+        case .staged: return text
+        }
+    }
+}
+
 struct StagedPromotion: Codable, Identifiable, Equatable, Sendable {
     let id: String
     let kind: PromotionKind

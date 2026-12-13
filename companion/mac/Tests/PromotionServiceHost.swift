@@ -130,6 +130,11 @@ private func runAll() throws {
     try check(stagedAfterAppAccept == stagedBeforeAppAccept, "app accept_offer MUST NOT re-send staged_offer")
     try check(reloaded.promotion(id: appOffer.id)?.state == .promoted, "Accepted .app must transition to .promoted on completion")
 
+    let notice = PromotionNotice(text: "Sent", offerID: appOffer.id)
+    let installed = reloaded.promotion(id: appOffer.id)!
+    try check(notice.message(in: [installed]) == "Installed \(installed.title) on your phone.", "Install receipt replaces pending instructions")
+    try check(notice.message(in: [d3]) == nil, "A different offer cannot inherit this notice")
+
     let handledDismiss = reloaded.handlePhoneMessage(
         ["t": "dismiss_offer", "offer_id": appDraft.id],
         fromPhoneKey: "phone-abc"

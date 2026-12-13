@@ -5254,7 +5254,7 @@ struct PreviewChanges: View {
     @ObservedObject private var host = AppDelegate.shared
     @ObservedObject private var promotions = AppDelegate.shared.promotionService
     @State private var showingReview = false
-    @State private var notice: String?
+    @State private var notice: PromotionNotice?
 
     var body: some View {
         let items = promotions.activePromotions
@@ -5286,10 +5286,10 @@ struct PreviewChanges: View {
                         close: { showingReview = false }, pair: {
                             showingReview = false
                             pair()
-                        }, onNotice: { notice = $0 })
+                        }, notice: $notice)
                 }
             }
-            if let notice, !showingReview {
+            if let notice = notice?.message(in: promotions.items), !showingReview {
                 HStack {
                     Text(notice).font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
                         .lineLimit(3).help(notice)
@@ -5309,11 +5309,10 @@ private struct PromotionStagingPopover: View {
     @ObservedObject var host: HostModel
     let close: () -> Void
     let pair: () -> Void
-    let onNotice: (String) -> Void
+    @Binding var notice: PromotionNotice?
     @State private var busyID: String?
     @State private var expandedDiffID: String?
     @State private var removing: StagedPromotion?
-    @State private var notice: String?
 
     private var online: Bool { host.physicalTenant?.online ?? false }
 
@@ -5346,7 +5345,7 @@ private struct PromotionStagingPopover: View {
                     .accessibilityIdentifier("promotion.review.close")
             }
             if promotions.activePromotions.isEmpty {
-                if notice == nil { Text("No pending changes.").foregroundStyle(.secondary) }
+                if notice?.message(in: promotions.items) == nil { Text("No pending changes.").foregroundStyle(.secondary) }
             } else {
                 ViewThatFits(in: .vertical) {
                     candidates.fixedSize(horizontal: false, vertical: true)
@@ -5354,10 +5353,10 @@ private struct PromotionStagingPopover: View {
                 }
                 .frame(maxHeight: 310, alignment: .top).fixedSize(horizontal: false, vertical: true)
             }
-            if let notice {
+            if let notice = notice?.message(in: promotions.items) {
                 Text(notice).font(Violet.text(12)).foregroundStyle(.secondary)
                     .lineLimit(4).help(notice).accessibilityIdentifier("promotion.review.notice")
-            } else if host.physicalPhone != nil {
+            } else if host.physicalPhone != nil && !promotions.activePromotions.isEmpty {
                 Text(online ? "Send one change at a time. Finish installing on your phone."
                             : "Queued changes send automatically when your phone reconnects.")
                     .font(Violet.text(12)).foregroundStyle(.secondary)
@@ -5375,7 +5374,7 @@ private struct PromotionStagingPopover: View {
                     : "This removes the pending change and requests the original version in Preview. Your phone stays unchanged."),
                 primaryButton: .destructive(Text(app ? "Remove from List" : "Restore Preview")) {
                     guard promotions.promotion(id: item.id) == item else {
-                        notice = "This change was updated. Review it again."
+                        report("This change was updated. Review it again.")
                         return
                     }
                     promotions.revert(id: item.id)
@@ -5395,8 +5394,7 @@ private struct PromotionStagingPopover: View {
     }
 
     private func report(_ text: String) {
-        notice = text
-        onNotice(text)
+        notice = PromotionNotice(text: text)
     }
 
     private func candidate(_ item: StagedPromotion) -> some View {
@@ -5422,14 +5420,14 @@ private struct PromotionStagingPopover: View {
                 } else if ready && bound, let phone = host.physicalPhone {
                     Button {
                         guard phone.key == host.physicalPhone?.key, promotions.promotion(id: item.id) == item else {
-                            notice = "The phone or app changed. Review it again."
+                            report("The phone or app changed. Review it again.")
                             return
                         }
                         busyID = item.id
                         notice = nil
-                        host.promoteDraftToPhysicalPhone(id: item.id) { _, message in
+                        host.promoteDraftToPhysicalPhone(id: item.id) { ok, message in
                             busyID = nil
-                            report(message)
+                            notice = PromotionNotice(text: message, offerID: ok && item.kind == .app ? item.id : nil)
                         }
                     } label: {
                         Text(online ? (item.state == .failed ? "Retry" : "Send") : "Queue")
