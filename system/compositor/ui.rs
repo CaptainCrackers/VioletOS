@@ -553,7 +553,12 @@ pub fn overlay<B: Hardware>(p: &mut Pen<B>, ui: &Ui, mode: Mode, wait: u64, note
     } else {
         join(&mut line, &[pass.note.as_bytes()])
     };
-    p.centered(250, &line[..n], 3, ALERT);
+    // What went wrong stays up over the wait it brought.
+    let why = wait > 0 && !matches!(pass.note, "" | "WAIT");
+    if why {
+        p.centered(250, pass.note.as_bytes(), 3, ALERT);
+    }
+    p.centered(if why { 286 } else { 250 }, &line[..n], 3, ALERT);
     let typing_code = pass.step.is_some_and(|s| s.code());
     let code = pass.code();
     if code.is_some() || pass.step == Some(trusted::Step::Unprotected) {

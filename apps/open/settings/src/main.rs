@@ -918,7 +918,7 @@ fn main() {
                             app.menu.tell("Passcode off", "");
                         }
                         ("set", false, true) => app.menu.tell("Passcode set", ""),
-                        ("set", ..) if matches!(hw.as_str(), "restart" | "on") && app.status.passcode_hw == "off" => app.menu.tell("Hardware protection off", "turn it on again for a new code"),
+                        ("set", ..) if matches!(hw.as_str(), "restart" | "on") && app.status.passcode_hw == "off" => app.menu.tell("Protection off", "turn it on again here"),
                         ("protect", ..) if app.status.passcode_hw == "restart" => app.menu.tell("Restart to finish", "keep the recovery code safe"),
                         ("unprotect", ..) if app.status.passcode_hw == "off" && hw != "off" => app.menu.tell("Hardware protection off", ""),
                         _ => {}

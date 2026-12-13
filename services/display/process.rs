@@ -173,6 +173,11 @@ const OPEN_SURFACES_BYTES: u32 = 0x0100_0000;
 /// The status page: "VDS1" (written last), then what `publish` says.
 const STATUS_MAGIC: u32 = 0x3153_4456;
 const PUBLISH_NS: u64 = 100_000_000;
+/// A recovery code may be on the glass (fogona_supervisor.h reads it), and how long after the last
+/// drawing of one that is still said.
+const CODE_WORD: usize = 450;
+const CODE_HOLD_NS: u64 = 250_000_000;
+const CODE_OVER_MS: u32 = 250;
 /// Capability slots (supervisor.c, Display's block in `wire` and the
 /// handset's touch wiring): Touch's endpoint, Storage's, this process's own
 /// VSpace (to clean scanout on AArch32), and the Open Runtime's notification
@@ -276,6 +281,8 @@ struct Board {
     /// The status page: when it was written last, and how often.
     published_ns: u64,
     sequence: u32,
+    /// Until when the status page says a recovery code may be on the glass (0: it says not).
+    code_until: u64,
     /// Optional GPU BLIT_2D offload state (0 = unprobed, 1 = active, 2 = unavailable).
     gpu_state: u8,
     /// Whether Open surface 0/1 was written directly to DRAM by GPU DMA, and any RO cache rows
@@ -920,6 +927,26 @@ impl Board {
         faults(&mut c[4..8]);
         c[8] = PROBE_ADDRESS;
         self.confined = c;
+    }
+
+    /// Word 450 of the status page: USB's screenshots come back black while it is set. Before
+    /// the first pixel of a code, and until the frames that held it are off the glass.
+    fn put_code(&mut self, on: u32) {
+        if cfg!(fogona_board) {
+            unsafe { (STATUS as *mut u32).add(CODE_WORD).write_volatile(on) };
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn code_over(&mut self, d: &server::Display, now: u64) {
+        if self.code_until != 0 {
+            if d.code_showing() {
+                self.code_until = now + CODE_HOLD_NS;
+            } else if now >= self.code_until {
+                self.code_until = 0;
+                self.put_code(0);
+            }
+        }
     }
 
     /// The status page for USB Diagnostics, at most every PUBLISH_NS:
@@ -1803,6 +1830,10 @@ impl server::Board for Board {
     fn now_ns(&mut self) -> u64 {
         clock_ns()
     }
+    fn code_coming(&mut self) {
+        self.code_until = clock_ns() + CODE_HOLD_NS;
+        self.put_code(1);
+    }
     fn scan_line(&mut self) -> Option<(u32, u32)> {
         self.beam_line()
     }
@@ -1956,6 +1987,7 @@ pub fn run() -> ! {
         writable: false,
         published_ns: 0,
         sequence: 0,
+        code_until: 0,
         gpu_state: 0,
         gpu_dma: [false; 2],
         open_ro_stale: [Damage::new(), Damage::new()],
@@ -2009,6 +2041,7 @@ pub fn run() -> ! {
             } else {
                 ms
             };
+            let ms = if board.code_until != 0 { Some(ms.map_or(CODE_OVER_MS, |m| m.min(CODE_OVER_MS))) } else { ms };
             if let Some(ms) = ms {
                 let at = now + ms as u64 * 1_000_000;
                 if armed.map_or(true, |a| at < a || a <= now) {
@@ -2039,6 +2072,7 @@ pub fn run() -> ! {
                 unsafe { worker_signal(SLOT_OPEN_WAKE) };
             }
             let now = board.now_ns();
+            board.code_over(&d, now);
             board.publish(&d, now);
             board.shm.publish(&d, now);
             board.beam_check();
@@ -2047,6 +2081,7 @@ pub fn run() -> ! {
         d.call(&mut board, badge, m).reply();
         // After the answer: the caller does not wait for the status page.
         let now = board.now_ns();
+        board.code_over(&d, now);
         board.publish(&d, now);
         board.shm.publish(&d, now);
         board.beam_check();

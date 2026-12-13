@@ -74,8 +74,11 @@ fn read(w: &World) -> bool {
 fn stage(w: &mut World) -> String {
     assert_eq!(asks(w, "passcode protect"), "ok");
     assert_eq!(step(), Some(Step::Protect(true)));
+    let private = |_: &mut World| crate::display::with(|d, b| (std::mem::take(&mut b.code_coming), d.code_showing()));
+    assert_eq!(private(w), (false, false));
     w.enter("1357");
     assert_eq!(step(), Some(Step::ShowCode), "{}", note());
+    assert_eq!(private(w), (true, true), "USB's screenshots are told before it is drawn");
     String::from_utf8(crate::display::with(|d, _| d.ui.pass.code().unwrap().to_vec())).unwrap()
 }
 fn protect(w: &mut World) -> String {
@@ -85,6 +88,7 @@ fn protect(w: &mut World) -> String {
     assert_eq!(step(), Some(Step::TypeCode));
     w.type_code(&code.to_lowercase());
     assert_eq!(step(), None, "{}", note());
+    assert!(!crate::display::with(|d, b| { b.code_coming = false; d.code_showing() }), "and when it is gone");
     assert_eq!(hw(w), "hw=restart");
     code
 }
@@ -146,7 +150,9 @@ fn the_key_store_waits_and_the_lock_screen_says_how_long() {
     assert_eq!(w.logged("trusted ui: wrong passcode"), 1);
     w.enter("1357");
     assert!(w.locked(), "typed inside the wait: not checked");
+    assert_eq!(note(), "WAIT");
     w.advance_secs(31);
+    assert_eq!(note(), "", "the wait is over: nothing to wait for is said");
     w.enter("1357");
     assert!(!w.locked() && read(&w), "{}", note());
 }

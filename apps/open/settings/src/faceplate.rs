@@ -617,8 +617,8 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
             );
             // Only where the phone's key store answers, or the passcode already needs it.
             let hw = match st.passcode_hw.as_str() {
-                "off" if st.passcode => Some((Row::new("Hardware protection").icon("shield").value("Off").caption("Ties your files to this phone\u{2019}s secure chip. You get a recovery code to write down").trail(Trail::Chevron), Act::Passcode("protect"))),
-                "restart" => Some((Row::new("Hardware protection").icon("shield").value("Restart to finish").caption("Tap to cancel").trail(Trail::Chevron), Act::Passcode("unprotect"))),
+                "off" if st.passcode => Some((Row::new("Hardware protection").icon("shield").value("Off").caption("Ties files to this phone").trail(Trail::Chevron), Act::Passcode("protect"))),
+                "restart" => Some((Row::new("Hardware protection").icon("shield").value("Restart").caption("To finish. Tap to cancel").trail(Trail::Chevron), Act::Passcode("unprotect"))),
                 "on" => Some((Row::new("Hardware protection").icon("shield").value("On").caption("Tap to turn off").trail(Trail::Chevron), Act::Passcode("unprotect"))),
                 _ => None,
             };

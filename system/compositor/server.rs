@@ -223,6 +223,9 @@ pub trait Board: Hardware {
     fn key_page(&mut self) -> Option<keypage::Page> {
         None
     }
+    /// A recovery code is about to be drawn: from now on nothing but the glass may show the
+    /// screen (USB screenshots read scanout). `Display::code_showing` says when it is over.
+    fn code_coming(&mut self) {}
     /// Latest read-only snapshot from the Fingerprint service (None if not mapped).
     fn fp_state(&mut self) -> Option<FpState> {
         None
@@ -1224,6 +1227,11 @@ impl Display {
     }
 
     /// The state word every answer to the Open Runtime carries.
+    /// A recovery code is on the glass, or in what was last drawn.
+    pub fn code_showing(&self) -> bool {
+        self.code_drawn || self.ui.pass.step.is_some_and(|s| s.code())
+    }
+
     pub fn state(&mut self, hw: &mut impl Board) -> u32 {
         let p = &self.ui.pass;
         self.ui.mode() as u32
@@ -2092,6 +2100,9 @@ impl Display {
         let wait = self.ui.pass.not_before.saturating_sub(now).div_ceil(1_000_000_000);
         if wait != self.wait {
             self.wait = wait;
+            if wait == 0 && self.ui.pass.note == "WAIT" {
+                self.ui.pass.note = "";
+            }
             self.dirty |= mode != Mode::App;
         }
         // The band over the app (the owner, 3 December: "it should flow beyond that, at the whole
@@ -3081,6 +3092,9 @@ impl Display {
             let studio = mode == Mode::Prompt && self.ui.studio;
             if studio {
                 hw.scanout_sync_back();
+            }
+            if mode != Mode::Prompt && self.ui.pass.step.is_some_and(|s| s.code()) {
+                hw.code_coming();
             }
             let was_clear = self.clear || studio;
             let (y0, y1) = {

@@ -1537,6 +1537,11 @@ static void fg_handle_setup(void) {
           fg_ep0_data_buf[i * 3u + 1u] = (unsigned char)((px >> 8) & 0xffu);
           fg_ep0_data_buf[i * 3u + 2u] = (unsigned char)(px & 0xffu);
         }
+        /* A recovery code is, or was a moment ago, on the glass (Display sets the word before the
+         * first pixel, services/display/process.rs CODE_WORD): read after the pixels. */
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (fg_disp_status_mapped && fg_disp_status && fg_disp_status[450])
+          for (unsigned i = 0; i < len; i++) fg_ep0_data_buf[i] = 0;
       }
       fg_ep0_tx_len = len; fg_ep0_state = 1;
       fg_ep0_trb(1, fg_pa_ep0 + 256, len, 5);
