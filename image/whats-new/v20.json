@@ -1,0 +1,18 @@
+{
+  "version": "20",
+  "date": "13 December",
+  "features": [
+    {
+      "title": "Build progress",
+      "line": "Home shows a build until it is installed. If it fails, the chat says so.",
+      "phones": "both",
+      "mark": "build"
+    },
+    {
+      "title": "Back to your mission",
+      "line": "In Missions, Open Violet takes you to the chat for a mission you took on.",
+      "phones": "both",
+      "mark": "messages"
+    }
+  ]
+}
