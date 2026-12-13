@@ -1368,10 +1368,10 @@ pub fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, live: &mut
                         app.fit(&f);
                     }
                     Some(Ask::OpenAgent) => {
-                        // (as the build on Home opens it: `open /apps/agent`)
-                        let said = violet::sys("open /apps/agent");
-                        if said.trim() != "ok" {
-                            println!("missions: open agent: {}", said.trim());
+                        // (through Home, as Build with Violet does: `open` itself is for system
+                        // apps, and Missions is not one)
+                        if let Err(err) = violet::faceplate::request_open("agent") {
+                            println!("missions: open agent: {err}");
                         }
                     }
                     Some(Ask::Close) if deep => {
@@ -1447,6 +1447,8 @@ mod tests {
         assert_eq!(p.name, format!("{name}."));
         assert!(p.say.concat().ends_with("taken on"), "{:?}", p.say);
         assert_eq!(p.keys[0].word, "Open Violet");
+        // the runtime refuses `open` from an app without the system capability
+        assert!(!include_str!("../manifest.txt").contains("system") && !include_str!("studio.rs").contains(concat!("sys(\"", "open ")));
     }
 
     /// owner-missions-person.json and -you (faceplate 3c69650): the picture 96 at (132, 60); the
