@@ -27,7 +27,7 @@ mod prompt_type;
 pub use status_band::{paint_header, header_colors, HeaderColors, VoiceStyle, CORNER_ROWS};
 pub use status_band::droplet::{self, Droplet};
 pub use status_band::edge::{self, Edge};
-pub use status_band::{paint_droplet, DOTS_ACCENT};
+pub use status_band::{paint_droplet, side_mask, DOTS_ACCENT};
 pub use status_band::{luma, band_ink, dots_box, droplet_row, paint_edge, paint_over, reach_columns, regrow, LIGHT_INK, SCREEN_SHARE_PILL, SCREEN_SHARE_X0, SCREEN_SHARE_X1};
 pub use status_band::{IslandView, PHASE_SPEAKING, PHASE_THINKING};
 #[allow(unused_imports)]

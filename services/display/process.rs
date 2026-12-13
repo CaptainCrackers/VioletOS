@@ -1531,6 +1531,13 @@ impl Hardware for Board {
         }
         self.fb_dirty = true;
     }
+    fn scanout_pair_ready(&self) -> bool {
+        self.scanout_ready() && self.zc_pending.is_none()
+    }
+    fn scanout_replaced_overlay(&mut self, height: u32) {
+        self.alpha_clean_h[self.fb_back & 1] = height;
+        self.scanout_wrote(Rect::new(0, 0, W, height));
+    }
     fn scanout_sync_back(&mut self) {
         if !self.scanout_double_buffered() {
             return;

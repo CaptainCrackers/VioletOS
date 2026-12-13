@@ -145,6 +145,10 @@ pub trait Hardware {
     fn scanout_ready(&self) -> bool {
         true
     }
+    /// Both planes can be armed by the same commit.
+    fn scanout_pair_ready(&self) -> bool {
+        self.scanout_ready()
+    }
     /// Block briefly until any pending scanout flip completes (only for synchronous clear/classic).
     fn wait_scanout_ready(&mut self) {}
     /// Poll whether a double-buffered `VIG0` hardware flip just latched at VSync
@@ -158,6 +162,11 @@ pub trait Hardware {
     }
     /// Record rectangle `r` as freshly overwritten in the current back scanout buffer.
     fn scanout_wrote(&mut self, _r: Rect) {}
+    /// Replaced every pixel of the active alpha plane, including transparent
+    /// pixels. No old rows need copying or clearing at commit.
+    fn scanout_replaced_overlay(&mut self, height: u32) {
+        self.scanout_wrote(Rect::new(0, 0, W, height));
+    }
     /// Sync any remaining stale regions from front -> back and arm MDSS VSync flip.
     fn scanout_commit(&mut self) {}
     /// Bring the back buffer up to the front one wherever it is stale, before what is drawn
@@ -343,6 +352,9 @@ pub struct Compositor {
     /// A surface handed over while the layer shows `front`, and the counter
     /// when it was: shown at the end of the panel's frame.
     pub pending: Option<(usize, u32)>,
+    /// A staged app flip that must latch with the matching Agent mask.
+    /// Its flip deadline starts only once both planes can be armed.
+    pub pair_overlay: bool,
     /// Surfaces put on the layer at the end of a frame, and those put on it
     /// late, without the end-of-frame signal (FLIP_LATE_MS).
     pub flips: u32,
@@ -382,6 +394,7 @@ impl Compositor {
             layer_frames: 0,
             front: None,
             pending: None,
+            pair_overlay: false,
             flips: 0,
             late_flips: 0,
             top_wanted: false,
@@ -445,6 +458,9 @@ impl Compositor {
         if late && !hw_vblank && hw.scanout_poll_late() {
             self.flips = self.flips.wrapping_add(1);
             self.late_flips = self.late_flips.wrapping_add(1);
+        }
+        if self.pair_overlay {
+            return false;
         }
         let Some((buf, since)) = self.pending else { return false };
         if late && !hw_vblank && hw.ticks().wrapping_sub(since) < FLIP_LATE_MS * hw.ticks_per_ms() {
