@@ -13,7 +13,8 @@ import fogona_factory as factory
 import fogona_recover as recovery
 import fogona_setup as setup
 import fogona_repair as repair
-from test_fogona_repair_redteam import report_fixture, wire_report
+import fogona_slots as slots
+from test_fogona_repair_redteam import add_peers, report_fixture, wire_report
 
 
 class DualSlotTests(unittest.TestCase):
@@ -30,6 +31,7 @@ class DualSlotTests(unittest.TestCase):
             **self.report['fastboot'], 'slot-successful:b': 'no', 'slot-unbootable:b': 'yes',
             'product': 'fogona', 'sku': 'XT2413-2', 'ro.carrier': 'retus', 'serialno': self.serial,
             'is-userspace': 'no', 'securestate': 'flashing_unlocked',
+            'running-bl-slot': '_a/_a', 'running-boot-lun': '1',
             'partition-size:boot_a': '0x3000', 'partition-size:boot_b': '0x3000',
         }
         self.images = {}
@@ -51,10 +53,16 @@ class DualSlotTests(unittest.TestCase):
                 self.media[name] = image + bytes(4096)
             else:
                 self.media[name] = bytes(3 * 4096)
+        add_peers(self.report, self.media, 3)
+        self.switch_issues = []
         self.api = repair.installer()
         for obj, key, value in [
             (repair, 'factory_images', self.factory_images),
             (repair, 'device_lock', lambda serial: nullcontext()),
+            (repair, 'activation_record', lambda serial: self.out / 'activation-record.json'),
+            (slots, 'read_map', self.slot_map),
+            (slots, 'swap_issues', lambda table: list(self.switch_issues)),
+            (recovery, 'BLOCKS', dict.fromkeys(recovery.BLOCKS, 3)),
             (repair, 'locate_diagnostic', lambda session: None),
             (repair, 'usb_read', self.read),
             (repair, 'transport_env', lambda host: {}),
@@ -70,6 +78,10 @@ class DualSlotTests(unittest.TestCase):
     def factory_images(self, path, *, include_boot=False):
         return {k: v for k, v in self.images.items() if include_boot or k != 'boot'}
 
+    def slot_map(self, read):
+        return {'luns': {'3': {p['name']: dict(blocks=p['blocks'], attr=p['attr'])
+                               for p in self.report['parts'] + self.report['extras']}}}
+
     def run_host(self, args, **kwargs):
         self.assertIn(args[-1] if 'reboot-bootloader' in args else Path(args[1]).name,
                       ('build_backup.py', 'reboot-bootloader'))
@@ -79,7 +91,7 @@ class DualSlotTests(unittest.TestCase):
         if start == 0:
             row = f'ownership\t{self.ownership}\n'.encode()
             return row + wire_report(self.report)[:-len(row)]
-        name = self.report['parts'][(start >> 16) - 1]['name']
+        name = (self.report['parts'] + self.report['extras'])[(start >> 16) - 1]['name']
         offset = (start & 65535) * 4096
         data = self.media[name][offset:offset + count * 4096]
         self.assertEqual(len(data), count * 4096)
@@ -98,10 +110,16 @@ class DualSlotTests(unittest.TestCase):
         self.assertEqual(args[2], 'flash')
         name = args[3]
         self.writes.append(name)
-        self.assertIn(name, {f'{part}_b' for part in repair.BOOTLOADERS + repair.AUXILIARY})
+        self.assertIn(name, {f'{part}_b' for part in recovery.COPIED})
         data = Path(args[4]).read_bytes()
-        self.assertEqual(data, self.images[name[:-2]])
+        self.assertEqual(data.ljust(len(self.media[name]), b'\0'), self.media[name[:-2] + '_a'])
         self.media[name] = data.ljust(len(self.media[name]), b'\0')
+        self.reopen()
+
+    def reopen(self):
+        """Motorola clears B's unbootable mark after any accepted B write."""
+        self.variables['slot-unbootable:b'] = 'no'
+        next(p for p in self.report['parts'] if p['name'] == 'boot_b')['attr'] = recovery.OPEN
 
     def populate(self, evidence='plan'):
         return factory.populate(self.serial, self.out / evidence, Path('fixture.zip'), apply=True)
@@ -109,7 +127,7 @@ class DualSlotTests(unittest.TestCase):
     def test_interrupted_stock_resumes_only_missing_images(self):
         self.media['tz_b'] = self.media['tz_a']
         self.assertTrue(self.populate()['readback_verified'])
-        expected = {part + '_b' for part in repair.BOOTLOADERS + repair.AUXILIARY} - {'tz_b'}
+        expected = {part + '_b' for part in recovery.COPIED} - {'tz_b', 'cmnlib_b', 'cmnlib64_b'}
         self.assertCountEqual(self.writes, expected)
         self.assertTrue(self.populate('second')['readback_verified'])
         self.assertCountEqual(self.writes, expected)
@@ -168,9 +186,6 @@ class DualSlotTests(unittest.TestCase):
     def existing_phone(self):
         self.report['storage'] = 'dedicated'
         self.ownership = 'violet'
-        sizes = patch.object(recovery, 'BLOCKS', dict.fromkeys(self.images, 3))
-        sizes.start()
-        self.addCleanup(sizes.stop)
         # The stored builds are distinct, each with a valid computed kernel stamp.
         for name in ('boot_a', 'boot_b'):
             header = bytearray(self.images['boot'][:4096])
@@ -183,32 +198,53 @@ class DualSlotTests(unittest.TestCase):
             kernel[72:104] = hashlib.sha256(kernel).digest()
             self.media[name] = bytes(header + kernel) + bytes(4096)
 
-    def recover(self, label, plan=None):
-        return recovery.recover(self.serial, self.out / label, Path('fixture.zip'), plan)
+    def test_lost_connection_after_each_write_resumes(self):
+        media, variables = dict(self.media), dict(self.variables)
+        total = len(factory.populate(self.serial, self.out / 'count', Path('fixture.zip'))['partitions'])
+        real = self.fastboot
+        for stop in range(1, total + 1):
+            with self.subTest(stop=stop):
+                self.media, self.variables, self.writes = dict(media), dict(variables), []
+                next(p for p in self.report['parts'] if p['name'] == 'boot_b')['attr'] = recovery.CLOSED
 
-    def test_recovery_requires_same_entire_backups_and_zero_destinations(self):
-        self.existing_phone()
-        self.recover('dry')
-        reviewed = self.out / 'dry/plan.json'
-        for name in ('boot_a', 'boot_b', 'tz_b', 'vbmeta_b'):
+                def lost(*args, **kwargs):
+                    result = real(*args, **kwargs)
+                    if args[2:3] == ('flash',) and len(self.writes) == stop:
+                        raise OSError('reply lost')
+                    return result
+                with patch.object(self.api, 'fastboot', lost), self.assertRaises(repair.RepairError):
+                    self.populate(f'lost-{stop}')
+                self.assertEqual(len(self.writes), stop)
+                self.assertTrue(self.populate(f'resume-{stop}')['readback_verified'])
+                self.assertEqual(len(self.writes), total)
+
+    def test_copy_cut_inside_a_partition_is_rewritten(self):
+        for name in ('modem_b', 'dsp_b', 'xbl_b', 'recovery_b'):
+            with self.subTest(name=name):
+                saved = self.media[name]
+                self.media[name] = self.media[name[:-2] + '_a'][:4096] + bytes(8192)
+                boot = next(p for p in self.report['parts'] if p['name'] == 'boot_b')
+                boot['attr'], self.variables['slot-unbootable:b'] = recovery.CLOSED, 'yes'
+                with self.assertRaises(repair.RepairError):
+                    self.populate('closed-' + name)
+                self.assertEqual(self.writes, [])
+                self.reopen()
+                self.assertIn(name, factory.populate(self.serial, self.out / name, Path('fixture.zip'))['partitions'])
+                self.media[name] = saved
+        self.media['modem_b'] = self.media['modem_a'][:4096] + bytes(8192)
+        self.assertTrue(self.populate('finish')['readback_verified'])
+
+    def test_unknown_modem_or_incomplete_switch_blocks_every_flash(self):
+        for name in ('modem_b', 'fsg_b', 'cmnlib_b'):
             original = self.media[name]
             self.media[name] = original[:-1] + b'!'
-            with self.subTest(name=name), self.assertRaises(repair.RepairError):
-                self.recover(name, reviewed)
-            self.assertEqual(self.writes, [])
+            with self.subTest(name=name), self.assertRaisesRegex(repair.RepairError, 'Quarantine'):
+                self.populate(name)
             self.media[name] = original
-        self.assertTrue(self.recover('write', reviewed)['readback_verified'])
-        self.assertCountEqual(self.writes, [part + '_b' for part in recovery.FIRMWARE])
-
-    def test_recovery_blocks_mixed_firmware_with_valid_headers(self):
-        self.existing_phone()
-        for name in ('tz_a', 'keymaster_a', 'vbmeta_a', 'init_boot_a'):
-            original = self.media[name]
-            self.media[name] = original[:4096] + bytes(8192)
-            with self.subTest(name=name), self.assertRaises(repair.RepairError):
-                self.recover(name)
-            self.assertEqual(self.writes, [])
-            self.media[name] = original
+        self.switch_issues = ['tz_b lacks the inactive type']
+        with self.assertRaisesRegex(repair.RepairError, 'incomplete'):
+            self.populate('table')
+        self.assertEqual(self.writes, [])
 
     def test_setup_rejects_undersized_blank_destination_before_flash(self):
         self.existing_phone()
@@ -226,14 +262,14 @@ class DualSlotTests(unittest.TestCase):
     def test_setup_does_not_replay_a_refused_b_activation(self):
         self.existing_phone()
         image = self.media['boot_a'][:8192]
-        for part in recovery.FIRMWARE:
+        for part in recovery.COPIED:
             self.media[part + '_b'] = self.media[part + '_a']
         self.media['boot_b'] = bytes(12288)
         args = SimpleNamespace(serial=self.serial, firmware=Path('fixture.zip'), out=self.out,
                                release_bundle=Path('release.vota'), step='install-b',
                                apply=True, boot_passed=True)
         receipt = dict(version=20, image_sha256=hashlib.sha256(image).hexdigest())
-        state = dict(serial=self.serial, firmware=repair.FACTORY_SHA256, release=receipt,
+        state = dict(serial=self.serial, schema=setup.SCHEMA, firmware=repair.FACTORY_SHA256, release=receipt,
                      next='install-b', history=[])
         setup.checkpoint(self.out / 'setup.json', state)
 

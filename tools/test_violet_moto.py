@@ -6,6 +6,7 @@ import io
 from pathlib import Path
 from types import SimpleNamespace
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -195,6 +196,71 @@ class FactoryPreflight(unittest.TestCase):
         with patch.object(fogona_repair, "probe", return_value=report), patch.object(
                 fogona_repair, "inspect_report"), self.assertRaisesRegex(moto.CliError, "Use setup"):
             moto.inspect_installation("fixture", "unused", slot="a")
+
+    def activation(self, *, after=("_b/_b", "2"), before=("_a/_a", "1"), retries="7", reply="OKAY", leaves=True):
+        state = dict(zip(("running-bl-slot", "running-boot-lun"), before))
+        state.update({"current-slot": "a", "slot-unbootable:b": "no", "slot-retry-count:b": "0"})
+        sent, present = [], [["S"], [], []] if leaves else [["S"]] * 99
+
+        def fastboot(_, serial, *command, **kwargs):
+            sent.append(command)
+            if command[0] == "set_active":
+                state.update({"current-slot": "b", "slot-retry-count:b": retries})
+            else:
+                state.update(zip(("running-bl-slot", "running-boot-lun"), after))
+            return SimpleNamespace(stdout=reply)
+        with patch.multiple(moto, fastboot=fastboot, getvar=lambda serial, name, **k: state[name],
+                            fastboot_devices=lambda: present.pop(0) if present else [],
+                            wait_for_bootloader=lambda serial: None), patch.object(
+                moto, "time", SimpleNamespace(sleep=lambda n: None, monotonic=iter(range(999)).__next__)):
+            try:
+                moto.activate_slot_b("S")
+            except moto.CliError as error:
+                return sent, error
+        return sent, None
+
+    def test_b_first_starts_into_its_own_fastboot(self):
+        both = [("set_active", "b"), ("reboot-bootloader",)]
+        self.assertEqual(self.activation(), (both, None))
+        for partial in (("_a/_a", "1"), ("_a/_b", "1"), ("_b/_a", "2")):
+            sent, error = self.activation(after=partial)
+            self.assertEqual(sent, both)
+            self.assertIn("incomplete", str(error))
+        self.assertEqual(self.activation(before=("_a/_b", "1"))[0], [])
+        for bad in (dict(retries="6"), dict(reply="WARNING: Bootloader images are not valid")):
+            sent, error = self.activation(**bad)
+            self.assertEqual(sent, both[:1])
+            self.assertIsNotNone(error)
+        self.assertIn("did not restart", str(self.activation(leaves=False)[1]))
+
+    def test_single_flash_cannot_start_an_unproven_b(self):
+        import fogona_factory
+        import fogona_repair
+        stock = bytes(4096).hex()
+
+        def report(*, modem_b, boot_a, proven='no'):
+            value = self.report()
+            value["fastboot"]["slot-successful:b"] = proven
+            next(p for p in value["parts"] if p["name"] == "boot_a")["image_head"] = boot_a
+            value["extras"] = [dict(name=f"{part}_{slot}", head=(modem_b if (part, slot) == ("modem", "b") else b"x").hex())
+                               for part in fogona_repair.EXTRAS for slot in "ab"]
+            return value
+        violet = next(p for p in self.report()["parts"] if p["name"] == "boot_a")["image_head"]
+        with tempfile.TemporaryDirectory() as folder, patch.object(
+                fogona_repair, "activation_record", lambda serial: Path(folder) / "record"), patch.object(
+                fogona_repair, "shared_path", lambda serial, prefix, suffix: Path(folder) / prefix), patch.object(
+                fogona_factory, "require_switchable"):
+            for value in (report(modem_b=b"\0", boot_a=stock), report(modem_b=b"x", boot_a=violet)):
+                with self.assertRaisesRegex(fogona_repair.RepairError, "no proven boot"):
+                    moto.require_complete_b("fixture", value)
+            moto.require_complete_b("fixture", report(modem_b=b"x", boot_a=stock))
+            fogona_repair.record_activation("fixture", folder)
+            with self.assertRaisesRegex(fogona_repair.RepairError, "already attempted"):
+                moto.require_complete_b("fixture", report(modem_b=b"x", boot_a=stock))
+            moto.require_complete_b("fixture", report(modem_b=b"x", boot_a=violet, proven="yes"))
+            # A cut rewrite of a working B clears its mark. The retry must still be possible.
+            moto.proven_b_note("fixture").write_text("digest")
+            moto.require_complete_b("fixture", report(modem_b=b"x", boot_a=violet))
 
     def test_factory_requires_dedicated_storage(self):
         report = self.report()

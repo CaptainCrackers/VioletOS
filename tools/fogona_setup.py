@@ -7,11 +7,13 @@ from pathlib import Path
 import secrets
 
 import fogona_factory as factory
+import fogona_recover as recover
 import fogona_repair as repair
 
 STEPS = ('plan', 'populate', 'check-volume', 'trial', 'install-a', 'restart-a',
          'install-b', 'restart-b', 'check', 'acceptance')
 GUIDE = 'docs/fogona-factory-and-repair.md#new-dedicated-units'
+SCHEMA = 2  # 1 left B's modem, DSP and other slotted partitions blank
 HELP = {
     'plan': 'Start with unlocked stock Android A in bootloader Fastboot. Read-only preview.',
     'populate': 'Review factory-plan.json. Writes only verified blank B firmware.',
@@ -56,16 +58,30 @@ def checkpoint(path, state):
 
 
 def audit(api, serial, out, images, boot_a, boot_b=None, *, release_size, active='a', volume=False,
-          after_write=False):
+          after_write=False, switching=False, resuming=None):
     """Recheck the entire stock cohort, fallback and destination in one RAM session."""
     ranges = {part + '_' + slot: images[part] for slot in 'ab' for part in repair.AUXILIARY}
-    ranges['boot_a'] = boot_a
+    if resuming is None or resuming[0] != 'a':
+        ranges['boot_a'] = boot_a
     if boot_b is not None:
         ranges['boot_b'] = boot_b
     report = repair.probe(api, serial, out, images, ranges=ranges, verify_slots=('a', 'b'),
-                          blank_b=boot_b is None)
+                          blank_b=boot_b is None and (resuming is None or resuming[0] == 'a'), slot_map=switching,
+                          backup_names=(factory.PEERS if switching else ())
+                          + (('boot_' + resuming[0],) if resuming else ()))
+    if switching:
+        factory.require_switchable(report)
+        factory.require_peers(Path(out), report)
     factory.check_capacity(api, serial, report, release_size)
-    expected = set(ranges) | {'boot_b'}
+    expected = set(ranges) | {'boot_a', 'boot_b'}
+    if resuming is not None:
+        # A cut install leaves each block old, blank or from the approved release.
+        slot, *allowed = resuming
+        data = (Path(out) / f'boot_{slot}.before.bin').read_bytes()
+        allowed = [bytes(len(data))] + [image.ljust(len(data), b'\0') for image in allowed]
+        if any(data[i:i + 4096] not in [image[i:i + 4096] for image in allowed] for i in range(0, len(data), 4096)):
+            raise repair.RepairError(f'boot_{slot} holds something other than the approved release.')
+        expected.remove('boot_' + slot)
     if (report.get('serial') != serial or not expected <= set(report.get('verified_ranges', []))
             or set(report.get('firmware_verified', [])) != {'a', 'b'}):
         raise repair.RepairError('Incomplete setup readback. Preserve the fallback.')
@@ -77,25 +93,36 @@ def audit(api, serial, out, images, boot_a, boot_b=None, *, release_size, active
     state = report['fastboot']
     if state['current-slot'] != active or state['slot-unbootable:a'] != 'no':
         raise repair.RepairError('Unexpected active slot or unusable A. Stop for recovery review.')
-    if not after_write and state['slot-successful:a'] != 'yes':
+    if not after_write and resuming is None and state['slot-successful:a'] != 'yes':
         raise repair.RepairError('A has no successful mark.')
     if active == 'b':
         if state['slot-successful:b'] != 'yes' or state['slot-unbootable:b'] != 'no':
             raise repair.RepairError('Stored B boot not proven. Do not retry activation.')
     elif state['slot-successful:b'] != 'no':
         raise repair.RepairError('Expected unused B without a success mark.')
-    return state
+    return state, report.get('slot_map')
 
 
-def boot_step(args, out, image, mark_activating):
+def boot_step(args, out, image, mark, resuming=None):
     step, serial = args.step, args.serial
     images = repair.factory_images(args.firmware, include_boot=True)
     api = repair.installer()
     with repair.device_lock(serial):
         stock_a = step in ('check-volume', 'trial', 'install-a')
-        state = audit(api, serial, out / 'before', images, images['boot'] if stock_a else image,
-                      image if step == 'restart-b' else None,
-                      release_size=len(image), active='b' if step == 'restart-b' else 'a', volume=step == 'check-volume')
+        if resuming == 'activating':
+            # Only the read-only proof may be repeated, and only from B's own bootloader.
+            if api.running_slot(serial) != ('_b/_b', '2'):
+                raise repair.RepairError('B activation attempted. Follow docs/fogona-recover.md#if-activation-stops.')
+            state = recover.prove_switch(api, serial, out / 'switched', json.loads((args.out / 'before-switch.json').read_text()))
+            mark('restart-b')
+            api.fastboot('-s', serial, 'reboot')
+            return
+        state, _ = audit(api, serial, out / 'before', images, images['boot'] if stock_a else image,
+                         image if step == 'restart-b' else None, release_size=len(image),
+                         active='b' if step == 'restart-b' else 'a', volume=step == 'check-volume',
+                         switching=step == 'install-b',
+                         resuming=(step[-1], image, images['boot']) if resuming and step == 'install-a'
+                         else (step[-1], image) if resuming else None)
         if step == 'check-volume':
             return
         if step in ('trial', 'install-a', 'install-b'):
@@ -109,19 +136,25 @@ def boot_step(args, out, image, mark_activating):
                 api.fastboot('-s', serial, 'boot', str(path), timeout=180)
                 return
             slot = step[-1]
+            if slot == 'b':
+                repair.require_unattempted(serial)
+            mark('writing')
             api.flash_partition(serial, 'boot_' + slot, path)
-            state = audit(api, serial, out / 'after', images, image,
-                          image if slot == 'b' else None, release_size=len(image), after_write=slot == 'a')
+            state, table = audit(api, serial, out / 'after', images, image, image if slot == 'b' else None,
+                                 release_size=len(image), after_write=slot == 'a', switching=slot == 'b')
             if slot == 'b':
                 # A lost response must never turn a retry into Motorola's forced activation.
-                mark_activating()
                 if repair.snapshot(api, serial) != state:
                     raise repair.RepairError('Phone changed before B activation.')
-                api.activate_slot_b(serial)
-                state = repair.snapshot(api, serial)
-                if (state['current-slot'] != 'b' or state['slot-unbootable:b'] != 'no'
-                        or state['slot-successful:a'] != 'yes' or state['slot-unbootable:a'] != 'no'):
-                    raise repair.RepairError('Unexpected state after activation. Stop in Fastboot.')
+                checkpoint(args.out / 'before-switch.json', table)
+
+                def record():
+                    mark('activating')
+                    repair.record_activation(serial, out)
+                api.activate_slot_b(serial, record)
+                state = recover.prove_switch(api, serial, out / 'switched', table)
+                # B is proven. A lost reply to the restart below must not strand setup.
+                mark('restart-b')
         if repair.snapshot(api, serial) != state:
             raise repair.RepairError('Phone changed before reboot.')
         api.fastboot('-s', serial, 'reboot')
@@ -143,19 +176,21 @@ def advance(args):
     image, receipt = factory.release_image(args.release_bundle)
     if int.from_bytes(image[12:16], 'little'):
         raise repair.RepairError('A separate boot ramdisk conflicts with stock init_boot. Stop before setup.')
-    identity = dict(serial=args.serial, release=receipt, firmware=repair.FACTORY_SHA256)
+    identity = dict(serial=args.serial, release=receipt, firmware=repair.FACTORY_SHA256, schema=SCHEMA)
     if path.exists():
         state = json.loads(path.read_text())
         if any(state.get(k) != v for k, v in identity.items()):
-            raise repair.RepairError('Setup belongs to another handset or release.')
-        if state.get('activating'):
-            raise repair.RepairError('B activation attempted. Stop for independent recovery review. Never repeat it.')
+            raise repair.RepairError('Setup belongs to another handset, release or tool version.')
+        if state.get('activating') and args.step != 'install-b':
+            raise repair.RepairError('B activation attempted. Never repeat it. '
+                                     'Follow docs/fogona-recover.md#if-activation-stops.')
         if args.step is None:
             return prompt(state)
     else:
         state = dict(**identity, next='plan', history=[])
         args.step = args.step or 'plan'
-    if args.step != state['next']:
+    replan = args.step == 'plan' and state['next'] == 'populate'
+    if args.step != state['next'] and not replan:
         raise repair.RepairError('Expected ' + state['next'] + '. ' + HELP[state['next']])
     if args.apply != (args.step in ('populate', 'install-a', 'install-b')):
         raise repair.RepairError('Use --apply only for populate, install-a and install-b.')
@@ -177,9 +212,15 @@ def advance(args):
         print('Baseline for acceptance:', out)
     else:
         out.mkdir(mode=0o700)
-        def mark_activating():
-            checkpoint(path, dict(state, activating=True))
-        boot_step(args, out, image, mark_activating)
+        def mark(stage):
+            if stage in STEPS:
+                checkpoint(path, dict({k: v for k, v in state.items() if k not in ('writing', 'activating')}, next=stage))
+            else:
+                checkpoint(path, dict(state, **{stage: args.step}))
+        resuming = 'activating' if state.get('activating') else state.get('writing') == args.step
+        boot_step(args, out, image, mark, resuming=resuming)
+        state.pop('writing', None)
+        state.pop('activating', None)
     state['history'].append(dict(step=args.step, evidence=out.name, observed_boot=args.boot_passed))
     state['next'] = STEPS[STEPS.index(args.step) + 1]
     checkpoint(path, state)

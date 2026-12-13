@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Explicit factory provisioning of blank inactive Fogona B firmware.
 
+Boot-chain images come from the pinned factory ZIP. The modem, DSP and other
+slotted partitions are copied from the same phone's stock A.
+
 Every byte of each blank destination is checked before the first write. Existing
 factory images are verified and retained. Slot A, boot_b and storage stay intact.
 """
@@ -13,10 +16,15 @@ from pathlib import Path
 import subprocess
 import sys
 
+import fogona_recover as recover
 import fogona_repair as repair
+import fogona_slots as slots
+
+PEERS = tuple(f'{part}_{slot}' for slot in 'ab' for part in repair.EXTRAS)
 
 
-def plan_factory(report, images):
+def plan_factory(report, images, torn=None):
+    """torn holds the bytes of B copies that an earlier populate left unfinished."""
     state = report['fastboot']
     if (state.get('current-slot') != 'a' or state.get('slot-successful:a') != 'yes'
             or state.get('slot-unbootable:a') != 'no'):
@@ -44,7 +52,11 @@ def plan_factory(report, images):
         head = bytes.fromhex(entry['head'])
         if len(head) != 4096:
             raise repair.RepairError(f'Missing complete header for {name}.')
-        if not any(head):
+        if name in (torn or {}):
+            ranges[name] = torn[name]
+            total += len(torn[name])
+            pending.append(name)
+        elif not any(head):
             # Full-partition zero comparison also catches a zero header over stale payload.
             ranges[name] = bytes(blocks * 4096)
             total += blocks * 4096
@@ -69,8 +81,60 @@ def require_unused_storage(report):
                                  'Use existing-phone diagnosis and preserve storage.')
 
 
-def geometry(report):
-    return {p['name']: (p['blocks'], p['attr']) for p in report['parts']}
+def geometry(report, *, reopened=False):
+    """Motorola reopens boot_b on any B write. Accept only that flag change."""
+    found = {p['name']: (p['blocks'], p['attr']) for p in report['parts']}
+    if reopened:
+        blocks, attr = found['boot_b']
+        if attr not in (0, recover.CLOSED, recover.OPEN):
+            raise repair.RepairError('Unexpected boot_b flags.')
+        found['boot_b'] = blocks
+    return found
+
+
+def torn_copies(directory, report, wanted):
+    """Copies of B that hold only blank or intended blocks after a cut. {name: bytes}."""
+    entries = {p['name']: p for p in report['parts'] + report['extras']}
+    if report_flags(report) != recover.OPEN:
+        return {}
+    found = {}
+    for name, image in wanted.items():
+        data = recover.verified_backup(directory, report, entries[name])
+        if recover.condition(data, image.ljust(len(data), b'\0')) == 'torn':
+            found[name] = data
+    return found
+
+
+def peer_images(directory, report):
+    """Intended B copies of the slotted partitions outside the boot chain."""
+    entries = {p['name']: p for p in report['extras']}
+    if set(entries) != set(PEERS):
+        raise repair.RepairError('Incomplete modem, DSP or auxiliary partition map.')
+    found = {}
+    for part in repair.EXTRAS:
+        source, target = (recover.verified_backup(directory, report, entries[f'{part}_{slot}']) for slot in 'ab')
+        state = recover.condition(target, source)
+        if state == 'unknown' or state == 'torn' and report_flags(report) != recover.OPEN:
+            raise repair.RepairError(f'{part}_b contains unknown contents. Quarantine the handset.')
+        if any(source):
+            found[part + '_b'] = source
+    return found
+
+
+def report_flags(report):
+    return next(p['attr'] for p in report['parts'] if p['name'] == 'boot_b')
+
+
+def require_peers(directory, report):
+    for name, source in peer_images(directory, report).items():
+        if report['backups'][name]['sha256'] != recover.sha(source):
+            raise repair.RepairError(f'{name} is missing or incomplete. B is not ready to start.')
+
+
+def require_switchable(report):
+    issues = slots.swap_issues(report['slot_map'])
+    if issues:
+        raise repair.RepairError('Slot switching would be incomplete. ' + ', '.join(issues))
 
 
 def check_capacity(api, serial, report, release_size):
@@ -88,9 +152,21 @@ def populate(serial, out, firmware, *, apply=False, approved=None, release_size=
     out = Path(out)
     out.mkdir(parents=True, exist_ok=False, mode=0o700)
     with repair.device_lock(serial):
-        before = repair.probe(api, serial, out / 'before', images, verify_slots=('active',))
+        before = repair.probe(api, serial, out / 'before', images, verify_slots=('active',),
+                              backup_names=PEERS + tuple(part + '_b' for part in images), slot_map=True)
         require_unused_storage(before)
-        pending, ranges = plan_factory(before, images)
+        require_switchable(before)
+        peers = peer_images(out / 'before', before)
+        torn = torn_copies(out / 'before', before, {**peers, **{part + '_b': image for part, image in images.items()}})
+        pending, ranges = plan_factory(before, images, torn)
+        blank = [name for name in peers if before['backups'][name]['all_zero'] or name in torn]
+        ranges.update({name: torn.get(name, bytes(len(data))) if name in blank else data
+                       for name, data in peers.items()})
+        source = {name: images[name[:-2]] for name in pending}
+        source.update({name: recover.trim(peers[name]) for name in blank})
+        # A small image first, so B is marked open before any long write can be cut.
+        # abl goes last. Without it neither Motorola nor Violet can select B.
+        pending = sorted(blank + pending, key=lambda name: (name == 'abl_b', len(source[name])))
         if release_size is not None:
             check_capacity(api, serial, before, release_size)
         if approved is not None and not set(pending) <= set(approved):
@@ -114,8 +190,8 @@ def populate(serial, out, firmware, *, apply=False, approved=None, release_size=
             return plan
         for name in pending:
             image = out / (name + '.img')
-            image.write_bytes(images[name[:-2]])
-            if repair.digest_file(image) != hashlib.sha256(images[name[:-2]]).hexdigest():
+            image.write_bytes(source[name])
+            if repair.digest_file(image) != hashlib.sha256(source[name]).hexdigest():
                 raise repair.RepairError(f'Staged factory image changed for {name}.')
             if repair.snapshot(api, serial) != state:
                 raise repair.RepairError('Handset state changed before factory write.')
@@ -124,13 +200,15 @@ def populate(serial, out, firmware, *, apply=False, approved=None, release_size=
             except Exception as exc:
                 raise repair.RepairError(f'Factory setup stopped at {name}. Keep slot A active. '
                                          f'Inspect the evidence and run a new diagnosis before retrying. {exc}') from exc
+            state = repair.post_flash_state(state, repair.snapshot(api, serial), 'b')
         expected = dict(ranges)
         for name in pending:
-            expected[name] = images[name[:-2]].ljust(len(ranges[name]), b'\0')
+            expected[name] = source[name].ljust(len(ranges[name]), b'\0')
         verified = repair.probe(api, serial, out / 'after', images, ranges=expected,
                                 verify_slots=('active',))
         require_unused_storage(verified)
-        if verified['fastboot'] != state or geometry(verified) != geometry(before):
+        if (verified['fastboot'] != state
+                or geometry(verified, reopened=True) != geometry(before, reopened=True)):
             raise repair.RepairError('Handset state changed after factory write.')
         if (set(verified.get('firmware_verified', [])) != {'a', 'b'}
                 or not set(expected) <= set(verified.get('verified_ranges', []))):
@@ -221,8 +299,9 @@ def verify_handoff(serial, out, firmware, bundle_a, bundle_b, *, expected_active
     out = Path(out)
     out.mkdir(parents=True, exist_ok=False, mode=0o700)
     with repair.device_lock(serial):
-        before = repair.probe(api, serial, out / 'before', images, verify_slots=('a', 'b'))
+        before = repair.probe(api, serial, out / 'before', images, verify_slots=('a', 'b'), backup_names=PEERS)
         require_handoff_state(before)
+        require_peers(out / 'before', before)
         if expected_active is not None and before['fastboot']['current-slot'] != expected_active:
             raise repair.RepairError('Unexpected fallback after stored restart. Hold for recovery review.')
         ranges = handoff_ranges(before, images, boot_images)

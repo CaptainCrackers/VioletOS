@@ -1,5 +1,6 @@
 //! Offline, read-only Fogona audit. Endpoint 0 can only read a report and
-//! allowlisted boot-chain partitions. No raw LBA or data-LUN read operation.
+//! allowlisted slotted partitions, plus the partition tables of the four slot
+//! LUNs and the UFS device and unit descriptors. No raw LBA or data-LUN read.
 #![no_std]
 #![allow(dead_code)]
 #[path = "../../services/storage/journal.rs"]
@@ -11,10 +12,17 @@ mod storage_layout;
 mod ufs;
 
 use core::{cell::UnsafeCell, fmt::{self, Write}};
-use slot_health::{BootSlot, FirmwarePart, REQUIRED_BOOT_LUN_PARTS, REQUIRED_XBL_PARTS};
+use slot_health::{BootSlot, FirmwarePart, EXTRA_BOOT_LUN_PARTS, REQUIRED_BOOT_LUN_PARTS, REQUIRED_XBL_PARTS};
 
 const COUNT: usize = 2 * (REQUIRED_XBL_PARTS.len() + REQUIRED_BOOT_LUN_PARTS.len() + 1);
+const EXTRA: usize = 2 * EXTRA_BOOT_LUN_PARTS.len();
 const BLOCK: usize = 4096;
+// Report IDs below the first partition: GPT blocks, then the descriptor page.
+const GPT_LUNS: [u8; 4] = [1, 2, 3, 5];
+const GPT_HEAD: u32 = 6; // protective MBR, header and 128 entries
+const GPT_TAIL: u32 = 8; // backup entries and header
+const DESCRIPTORS: u32 = 128;
+const DESC_BYTES: usize = 64;
 
 impl slot_health::Media for ufs::Host {
     fn get(&mut self, s: u64) -> Result<journal::Sector, ()> { self.sector(s) }
@@ -39,7 +47,8 @@ impl Write for Report {
 struct Audit {
     host: ufs::Host,
     report: Report,
-    parts: [Option<(u8, FirmwarePart)>; COUNT],
+    parts: [Option<(u8, FirmwarePart)>; COUNT + EXTRA],
+    descriptors: [u8; BLOCK],
 }
 
 impl Audit {
@@ -63,7 +72,7 @@ impl Audit {
         writeln!(report, "ownership\t{ownership}").map_err(|_| ())?;
         writeln!(report, "storage\t{storage}").map_err(|_| ())?;
         writeln!(report, "boot_lun\t{}", host.read_boot_lun_en()?).map_err(|_| ())?;
-        let mut parts = [None; COUNT];
+        let mut parts = [None; COUNT + EXTRA];
         let mut index = 0;
         for (slot, suffix) in [(BootSlot::A, 'a'), (BootSlot::B, 'b')] {
             for (lun, xbl) in [(slot.xbl_lun(), true), (slot.boot_lun(), false)] {
@@ -80,13 +89,45 @@ impl Audit {
             }
         }
         if index != COUNT { return Err(()); }
-        Ok(Self { host, report, parts })
+        for (slot, suffix) in [(BootSlot::A, 'a'), (BootSlot::B, 'b')] {
+            let map = host.on_boot_lun(slot.boot_lun(), |h| slot_health::extra_map(h, h.capacity(), slot))?;
+            for p in map.into_iter().flatten() {
+                if p.blocks > 65536 { return Err(()); }
+                writeln!(report, "extra\t{index}\t{}_{suffix}\t{}\t{}", p.name, p.blocks, p.attr)
+                    .map_err(|_| ())?;
+                parts[index] = Some((slot.boot_lun(), p));
+                index += 1;
+            }
+        }
+        // Device descriptor, then units 0..=7. A refused query leaves zeroes.
+        let mut descriptors = [0; BLOCK];
+        for (i, out) in descriptors.chunks_exact_mut(DESC_BYTES).take(9).enumerate() {
+            let (idn, unit) = if i == 0 { (0, 0) } else { (2, i as u8 - 1) };
+            if host.query_read_desc(idn, unit, out).is_err() { out.fill(0); }
+        }
+        Ok(Self { host, report, parts, descriptors })
     }
 
     fn read(&mut self, id: u32, out: &mut [u8]) -> Result<(), ()> {
         if id == 0 {
             out.copy_from_slice(&self.report.bytes);
             return Ok(());
+        }
+        if id == DESCRIPTORS {
+            out.copy_from_slice(&self.descriptors);
+            return Ok(());
+        }
+        if id < DESCRIPTORS {
+            let (lun, n) = ((id - 1) / 16, (id - 1) % 16);
+            let lun = *GPT_LUNS.get(lun as usize).ok_or(())?;
+            return self.host.on_boot_lun(lun, |h| {
+                let block = match n {
+                    0..GPT_HEAD => n,
+                    _ => h.capacity().checked_sub(GPT_TAIL).ok_or(())? + n - GPT_HEAD,
+                };
+                if n >= GPT_HEAD + GPT_TAIL { return Err(()); }
+                h.read_blocks(block, out)
+            });
         }
         let index = (id >> 16).checked_sub(1).ok_or(())? as usize;
         let (lun, p) = self.parts.get(index).copied().flatten().ok_or(())?;

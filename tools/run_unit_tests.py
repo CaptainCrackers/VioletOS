@@ -1624,6 +1624,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
         ("test_fogona_recover", ["tools/test_fogona_recover.py"], 5),
         ("test_fogona_dual_slot", ["tools/test_fogona_dual_slot.py"], 5),
         ("test_fogona_accept", ["tools/test_fogona_accept.py"], 5),
+        ("test_fogona_slots", ["tools/test_fogona_slots.py"], 5),
         ("test_fogona_repair", ["tools/test_fogona_repair.py"], 5),
         ("test_fogona_dev_guards", ["tools/test_fogona_dev_guards.py"], 5),
         ("test_fogona_repair_redteam", ["tools/test_fogona_repair_redteam.py"], 5),

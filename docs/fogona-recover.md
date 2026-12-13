@@ -1,100 +1,143 @@
-# Recover missing B firmware on an existing dedicated Violet
+# Rebuild a blank B on an existing dedicated Violet
 
-Use this only on an unlocked XT2413-2 RETUS with a **known working, successful
-Violet A**, an unbootable B and two stored Violet kernels. For stock Android,
-healthy devices, legacy storage or the three-part auxiliary repair, use the
-[factory and repair guide](fogona-factory-and-repair.md). These procedures
+Use this only on an unlocked XT2413-2 RETUS that runs Violet from a **successful,
+selected A** and has a B that never booted. It suits phones that were first set up
+for one slot. For stock Android use [new-unit setup](fogona-factory-and-repair.md#new-dedicated-units).
+For two proven slots with a damaged `init_boot`, `recovery` or `vbmeta_system`, use the
+[three-part repair](fogona-factory-and-repair.md#existing-phones). These procedures
 do not substitute for each other.
 
-Before rebooting, save the user's files and record pairing, saved network and
-a retained item you can check later. Confirm the stored A build works after
-a normal boot. A temporary RAM boot cannot establish this and will be lost
-on restart. Record the serial from the bootloader, Fastboot slot state,
-`version-bootloader` and `ro.build.fingerprint` including continuation lines.
-Keep the phone charged, reserve it exclusively and disconnect all other
-Fastboot phones. Use a private disk with at least 3 GiB free.
+## Why the source is the phone's own A
 
-Set `serial` to that Fastboot serial and `factory_zip` as in the
+Every B firmware image is a copy of the same phone's A, so B starts on firmware this
+hardware already runs. The tool authenticates A first. It accepts an exact match with
+the pinned factory ZIP, or verifies each older image against the Motorola and Qualcomm
+keys in that ZIP. It never writes a different release beside A. An older A is therefore
+rebuilt at its own release. The reader recognises only the pinned release and the June 2025
+U1TF34.100-35-14 build. Any other release stops here and needs a reviewed reader first.
+
+Do not flash the factory ZIP's full recipe to fill B. It rewrites the GPT and `super`,
+which holds `violetdata`, erases radio state and user data, and writes only the active
+slot. Never relock the bootloader. While it is unlocked, rollback indexes are not stored.
+
+Modem, `fsg`, DSP, Bluetooth, logo and `cmnlib` are slotted too. Nothing signs those
+copies here. They are compared byte for byte with the running A. A partition that is
+blank on both slots stays blank.
+
+## Risks to accept first
+
+- Any accepted write to a B partition makes Motorola clear B's unbootable mark and give
+  it new tries. The tool therefore writes the approved Violet image to `boot_b` first
+  and verifies it before B gains any firmware. An old image can never start from B.
+- The first boot of B is the only real test of its firmware. If B fails before its own
+  bootloader runs, no automatic return to A is known and the phone may need a factory
+  service tool. Get the owner's decision before `activate`.
+- If B's bootloader runs but Violet does not, Motorola returns to A after B's tries run
+  out. Once B is marked successful, that automatic return ends.
+
+## Plan
+
+Save the user's files and record pairing, the saved network and one item to check later.
+Keep the phone charged, reserve it and disconnect other Fastboot phones. A temporary
+RAM boot is lost on restart. Keep 8 GiB free on a private disk. Set `serial` from the
+bootloader screen and `factory_zip` as in the
 [board guide](../targets/moto-g-play-2024/README.md#factory-zip-and-extracted-firmware).
-The only approved archive here is U1TFS34.100-35-14-1-21. If the phone runs
-another firmware build, use the dry run for diagnosis only. A different
-release, including U1TF34.100-35-14/98d43, needs its own independently
-verified archive and compatibility review. Do not mix firmware or bypass
-the digest check.
-
-## Read and review
-
-From bootloader Fastboot, run from the checkout root with a new directory.
+Set `bundle` to the approved release-key-signed Fogona `.vota` for B. Set `avbtool` to AOSP
+`avbtool.py` from tag android-15.0.0_r1, whose digest is checked. Omit `--avbtool` only
+when A is exactly the pinned release.
 
 ```sh
 umask 077
-python3 tools/fogona_recover.py --serial "$serial" --firmware "$factory_zip" \
-  --out build/recover-plan
+rebuild() {
+  ./violet-moto recover --serial "$serial" --firmware "$factory_zip" \
+    --avbtool "$avbtool" --release-bundle "$bundle" --minimum-version 19 "$@"
+}
+rebuild --out build/recover-plan
 ```
 
-The session-specific RAM reader backs up all 38 boot-chain partitions and
-returns to Fastboot. Keep `before/report.json`, the full binary backups and
-`plan.json` private. These files exclude user files and radio calibration.
-The tool rereads each backup, verifies size and SHA-256, checks the stored
-Violet kernel stamps, checks the dedicated layout and ownership, and compares
-all 18 A firmware payloads to the pinned ZIP. A kernel stamp checks integrity
-only. It does not establish release signing or a successful boot.
+A session-specific RAM reader copies all 52 slotted partitions to this computer, reads
+both copies of four partition tables and the UFS boot units, then returns to Fastboot.
+Nothing is written. `plan.json` lists each B write in order with its digest. Any blocker
+empties that list. B's Violet image goes first and `abl` last, so neither Motorola nor a
+Violet update can select an unfinished B. Do not install an update on A meanwhile. It stops on
 
-Each B firmware partition must be entirely zero or exactly the factory
-image with zero padding through the end of the partition. Only entirely
-zero partitions can appear in the write list. A blocker invalidates the
-entire plan. An empty write list does not prove a healthy B.
+- another serial, SKU or carrier, legacy storage or missing Violet ownership
+- an A that is not selected, successful and bootable, or a B that has booted before
+- a B partition with contents that are neither blank nor A's
+- partition tables where Motorola's slot switch would skip a pair
 
-## Apply an independently reviewed dry run
+Have someone else review the plan and the backups before writing.
 
-Only proceed for an authorized unit after reviewing the complete list,
-metadata, backups, recovery path and compatible firmware. Use a new directory.
+## Write
 
 ```sh
-python3 tools/fogona_recover.py --serial "$serial" --firmware "$factory_zip" \
-  --out build/recover-write --apply build/recover-plan/plan.json
+rebuild --out build/recover-write --step write --reviewed build/recover-plan/plan.json
 ```
 
-A new live read must reproduce the reviewed plan, including every backup
-digest. The tool flashes only named B firmware partitions and rechecks
-identity and slot state before each write. Neither boot image, A firmware,
-GPT, user storage, modem state nor calibration is a flash target. A fresh
-RAM read must match the expected bytes of all 38 partitions. Require
-`writes.json` to show `readback_verified: true` for a nonempty repair.
-This completes only the firmware repair. It never selects B.
+A fresh audit must reproduce the reviewed plan exactly. After the last write, another
+full audit compares all 52 partitions and confirms that A did not change. Require
+`readback_verified: true` in `writes.json`. B is not selected.
 
-On interruption or failure, keep A active. Inspect the last `in_progress`
-entry and completed writes, retain all evidence and start a new dry run.
-A fully written match will be skipped. A partial nonblank write requires
-separate recovery review. Never retry a rejected activation or force it.
-Return to the known working A through normal boot if its identity and
-state remain intact. If A changed, stop for recovery review.
+**If it stops or the cable comes out,** leave A selected. `writes.json` names the write in
+progress. Make a new plan in a new directory. Finished copies are skipped. A partition that
+was cut short is accepted only if each block is blank or already equals A's. Do not edit a plan.
 
-For stored boots, both successful marks, real touch, retained data and private
-signed Settings updates in both directions, complete the
-[acceptance procedure](fogona-factory-and-repair.md#update-and-boot-acceptance)
-before considering the phone ready.
+## Activate once
 
-## Investigating an older release offline
+With the owner's decision, and with nothing else changed on the phone, run the line below.
+The attempt is recorded once per phone for this clone, whatever directory is used.
 
-If a populated unit differs from the pinned ZIP, preserve the failed plan.
-For engineering review of the observed June 2025 RETUS build only, use the
-following readers with its private backup directory. They do not open USB,
-generate flash images, change the approved ZIP or authorize a repair.
+```sh
+rebuild --out build/recover-activate --step activate \
+  --reviewed build/recover-write/after.json --accept-first-boot-risk
+```
+
+This repeats the full audit and selects B a single time. It then restarts the phone into
+**B's own Fastboot**, which starts no operating system and uses none of B's tries. There it
+checks that B's XBL and bootloader are the ones running, starts only the RAM reader on B's
+firmware and confirms that every partition pair was switched. Keep Power and Volume Down
+within reach in case the phone does not return to Fastboot.
+
+Only after `activated.json` exists, reboot normally and complete the
+[acceptance procedure](fogona-factory-and-repair.md#update-and-boot-acceptance) with both
+success marks, real touch, retained data, Wi-Fi, LTE and signed Settings updates in both
+directions. A stays untouched until B has passed.
+
+## If activation stops
+
+Motorola replies OKAY even if part of the switch failed. Until the state is known, do not
+send `reboot`, `continue` or `boot` and do not repeat `set_active b`. Each of those starts B
+from storage, hides the fault or forces the switch. Keep the cable and charge in place. Read only
+
+```sh
+fastboot -s "$serial" getvar current-slot
+fastboot -s "$serial" getvar slot-retry-count:b
+fastboot -s "$serial" getvar running-bl-slot
+fastboot -s "$serial" getvar running-boot-lun
+```
+
+`_b/_b` with `2` means B's bootloader is running and only the last check is missing. Repeat that
+read-only check with `--step verify --reviewed build/recover-write/after.json` and a new `--out`.
+It never selects a slot. In setup, repeat the `install-b` step for the same effect.
+If the tool said that nothing was sent, fix the cable and run `activate` again. `_a/_a`, `_a/_b` with `1`, or `_b/_a` with
+`2` after the restart means a partial switch. With `current-slot: b`, a recovery reviewer can
+return to A with one `set_active a`, then `reboot-bootloader`, and expect `_a/_a` with `1`.
+That clears A's success mark, so A must boot and pass again. If `current-slot` is still `b`
+afterwards, or was `a` before it, the partition types may be half written. Keep the phone powered
+in Fastboot and stop, because no restart is safe. If any reply warns that bootloader
+images are not valid, stop. If the phone shows nothing at all, B's firmware failed before its
+bootloader and it needs a factory service tool. This behaviour was read from the bootloader's
+code and has not all been seen on a phone.
+
+## Reading an older release offline
+
+These readers explain an authentication failure. They use saved backups and never open USB.
 
 ```sh
 audit=build/recover-plan/before
 python3 tools/fogona_mbn_evidence.py --audit "$audit" --firmware "$factory_zip"
-# Put AOSP avbtool.py on PYTHONPATH using the revision and hash in the script.
+# Put the same avbtool.py on PYTHONPATH.
 python3 tools/fogona_avb_evidence.py --audit "$audit" --serial "$serial" --firmware "$factory_zip"
 ```
 
-The MBN reader checks ELF segment digests and signatures against certificates
-from the reference firmware. It reports historical certificate failures even
-when a signature verifies with the exact pinned leaf. The reference date is
-taken from a build label and does not prove when the firmware was signed.
-The AVB reader compares public keys, chain and payload descriptors. Review
-boot differences, unchecked logical partition trees and rollback indices.
-Neither check proves the release recipe, hardware rollback state, absence of
-unit-specific dependencies or the ability of B to boot. Keep the phone on
-its known working slot pending a compatible release and recovery review.
+Signatures show who built an image. They do not prove that B can boot.

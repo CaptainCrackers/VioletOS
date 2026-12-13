@@ -10,9 +10,11 @@ import unittest
 from unittest.mock import patch
 
 import fogona_factory as factory
+import fogona_recover as recover
 import fogona_repair as repair
+import fogona_slots as slots
 import test_fogona_factory as fixtures
-from test_fogona_repair_redteam import report_fixture
+from test_fogona_repair_redteam import add_peers, report_fixture
 
 
 class Setup(unittest.TestCase):
@@ -33,9 +35,11 @@ class Setup(unittest.TestCase):
         self.state = self.report['fastboot']
         self.media = {p['name']: bytes.fromhex(p['head']) + bytes(4096) for p in self.report['parts']}
         self.images['boot'] = self.media['boot_a']
+        add_peers(self.report, self.media, 2)
         self.release, self.image, public = fixtures.FactoryHandoff().bundle_fixture(self.base)
         self.events = []
         self.reject = False
+        self.partial = []
         self.capacity = 8192
         import ota_bundle
         for obj, key, value in (
@@ -43,7 +47,12 @@ class Setup(unittest.TestCase):
             (repair, 'factory_images', lambda path, include_boot=False:
              {k: v for k, v in self.images.items() if include_boot or k != 'boot'}),
             (repair, 'device_lock', lambda serial: contextlib.nullcontext()),
+            (repair, 'activation_record', lambda serial: self.base / 'activation-record.json'),
             (repair, 'probe', self.probe),
+            (slots, 'swap_issues', lambda table: []),
+            (slots, 'switch_problems', lambda before, after: list(self.partial)),
+            (self.api, 'running_slot', lambda serial: ('_b/_b', '2')),
+            (recover, 'BLOCKS', dict.fromkeys(recover.BLOCKS, 2)),
             (repair, 'snapshot', lambda *a: dict(self.state)),
             (self.api, 'partition_size', lambda *a: self.capacity),
             (self.api, 'flash_partition', self.flash),
@@ -54,11 +63,20 @@ class Setup(unittest.TestCase):
             swap.start()
             self.addCleanup(swap.stop)
 
-    def probe(self, api, serial, out, images, *, ranges=None, verify_slots=(), blank_b=False):
+    def probe(self, api, serial, out, images=None, *, ranges=None, verify_slots=(), blank_b=False,
+              backup_names=(), slot_map=False):
         self.assertEqual(serial, 'fixture')
         out.mkdir(parents=True)
         result = copy.deepcopy(self.report)
-        for p in result['parts']:
+        result['backups'] = {}
+        if slot_map:
+            result['slot_map'] = {}
+        for name in backup_names:
+            path = out / (name + '.before.bin')
+            path.write_bytes(self.media[name])
+            result['backups'][name] = dict(path=str(path.resolve()), bytes=8192, all_zero=not any(self.media[name]),
+                                           sha256=recover.sha(self.media[name]))
+        for p in result['parts'] + result['extras']:
             data = self.media[p['name']]
             p.update(head=data[:4096].hex(), image_head=data[4096:].hex())
         expected = dict(ranges or {})
@@ -77,8 +95,11 @@ class Setup(unittest.TestCase):
         self.assertEqual(serial, 'fixture')
         self.events.append(name)
         self.media[name] = Path(path).read_bytes().ljust(8192, b'\0')
+        if name.endswith('_b'):
+            self.state['slot-unbootable:b'] = 'no'
 
-    def activate(self, serial):
+    def activate(self, serial, record):
+        record()
         self.events.append('select-b')
         if self.reject:
             raise self.api.CliError('activation refused')
@@ -105,7 +126,7 @@ class Setup(unittest.TestCase):
         self.cli()
         self.assertEqual(self.events, [])
         self.cli('--step', 'populate', '--apply')
-        self.assertEqual(len(self.events), 18)
+        self.assertEqual(len(self.events), 23)
         self.assertTrue(all(name.endswith('_b') and name != 'boot_b' for name in self.events))
         headers = {p['name']: p['head'] for p in report_fixture()['parts']}
         for p in self.report['parts']:
@@ -133,7 +154,7 @@ class Setup(unittest.TestCase):
         self.cli('--step', 'restart-b', '--boot-passed', ok=False)
         self.state['slot-successful:b'] = 'yes'
         self.cli('--step', 'restart-b', '--boot-passed')
-        self.assertEqual(self.events[18:], ['boot', 'boot_a', 'reboot', 'reboot', 'boot_b',
+        self.assertEqual(self.events[23:], ['boot', 'boot_a', 'reboot', 'reboot', 'boot_b',
                                             'select-b', 'reboot', 'reboot'])
         self.state['current-slot'] = 'a'
         self.assertIn('fallback', self.cli('--step', 'check', '--boot-passed', ok=False))
@@ -141,6 +162,84 @@ class Setup(unittest.TestCase):
         self.assertIn('HOLD', self.cli('--step', 'check', '--boot-passed'))
         self.assertIn('HOLD', self.cli())
         self.assertEqual(len(list(self.out.glob('check-*/handoff.json'))), 1)
+
+    def test_partial_switch_never_reboots_into_b(self):
+        self.to_b()
+        self.partial = ['abl types were not swapped']
+        self.assertIn('abl', self.cli('--step', 'install-b', '--apply', '--boot-passed', ok=False))
+        self.assertEqual(self.events[-1], 'select-b')
+
+    def test_proof_and_restart_can_repeat_without_a_second_switch(self):
+        self.to_b()
+        self.partial = ['reader did not enumerate']
+        install = ('--step', 'install-b', '--apply', '--boot-passed')
+        self.cli(*install, ok=False)
+        self.cli('--step', 'restart-b', '--boot-passed', ok=False)
+        self.partial = []
+        real = self.fastboot
+
+        def lost(*cmd, **kwargs):
+            real(*cmd, **kwargs)
+            raise self.api.CliError('reply lost')
+        with patch.object(self.api, 'fastboot', lost):
+            self.cli(*install, ok=False)
+        self.assertEqual(self.events.count('select-b'), 1)
+        self.state['slot-successful:b'] = 'yes'
+        self.cli('--step', 'restart-b', '--boot-passed')
+
+    def test_cut_a_install_resumes_from_stock_or_release_blocks_only(self):
+        self.to_trial()
+        install = ('--step', 'install-a', '--apply', '--boot-passed')
+        real = self.probe
+
+        def broken(api, serial, out, *args, **kwargs):
+            if out.name == 'after':
+                raise repair.RepairError('USB detached')
+            return real(api, serial, out, *args, **kwargs)
+        with patch.object(repair, 'probe', broken):
+            self.cli(*install, ok=False)
+        good = self.media['boot_a']
+        self.state['slot-successful:a'] = 'no'
+        self.media['boot_a'] = good[:4096] + b'?' * 4096
+        self.assertIn('boot_a holds', self.cli(*install, ok=False))
+        self.media['boot_a'] = good[:4096] + self.images['boot'][4096:]
+        self.cli(*install)
+        self.assertEqual((self.media['boot_a'], self.events[-1]), (good, 'reboot'))
+
+    def test_checkpoint_from_the_older_tool_is_refused(self):
+        self.cli()
+        path = self.out / 'setup.json'
+        state = json.loads(path.read_text())
+        del state['schema']
+        path.write_text(json.dumps(state))
+        self.assertIn('tool version', self.cli(ok=False))
+
+    def test_missing_modem_stops_before_b_is_installed(self):
+        self.to_b()
+        self.media['modem_b'] = bytes(8192)
+        self.assertIn('modem_b', self.cli('--step', 'install-b', '--apply', '--boot-passed', ok=False))
+        self.assertNotIn('boot_b', self.events)
+
+    def test_cut_b_install_resumes_to_a_single_activation(self):
+        self.to_b()
+        real = self.probe
+
+        def broken(api, serial, out, *args, **kwargs):
+            if out.name == 'after':
+                raise repair.RepairError('USB detached')
+            return real(api, serial, out, *args, **kwargs)
+        with patch.object(repair, 'probe', broken):
+            self.cli('--step', 'install-b', '--apply', '--boot-passed', ok=False)
+        self.assertNotIn('select-b', self.events)
+        self.media['boot_b'] = self.media['boot_b'][:4096] + bytes(4096)
+        self.cli('--step', 'install-b', '--apply', '--boot-passed')
+        self.assertEqual(self.events[-3:], ['boot_b', 'select-b', 'reboot'])
+
+    def test_preview_can_be_refreshed_before_populate(self):
+        self.cli()
+        self.cli('--step', 'plan')
+        self.cli('--step', 'populate', '--apply')
+        self.cli('--step', 'plan', ok=False)
 
     def test_rejected_activation_is_never_reissued(self):
         self.to_b()

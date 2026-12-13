@@ -34,7 +34,7 @@ caused the rejection. The completeness check deliberately flags the second phone
 
 ## Existing phones
 
-For a populated Violet with missing B firmware, follow
+For a populated Violet whose B firmware is blank, follow
 [populated-phone recovery](fogona-recover.md). Do not use new-stock setup or reset.
 
 1. Reserve one handset. Save the user's files, recovery image and current slot details.
@@ -87,8 +87,8 @@ python3 tools/fogona_repair.py --serial "$serial" --firmware "$factory_zip" \
 Review the plan and private backups. For an authorized repair, repeat the command with a
 new output directory and append `--apply`. The tool rechecks the live phone and compares the
 written image ranges from a fresh RAM boot. No slot activation or boot image flash is included.
-Motorola can clear the inactive slot's successful mark on an auxiliary write.
-Only that transition is accepted after a successful write. A normal boot must earn it again.
+Motorola clears the inactive slot's successful and unbootable marks on any accepted write.
+Only those transitions are accepted. A normal boot must earn the success mark again.
 The plan lists completed Fastboot writes separately from fresh readback verification.
 If interrupted, keep the original slot active. Retain backups and inspect a fresh report.
 Never blindly replay a partial write or force a rejected activation. If the phone is stuck
@@ -125,10 +125,18 @@ violet_stock_setup() {
 violet_stock_setup
 ```
 
+   **Older stock.** Setup accepts only the pinned release on A with a B that has never
+   started. If the first call reports different firmware, hold the unit. Do not take
+   Android updates to reach the pinned build. They install to B and start it, which
+   setup refuses. Do not flash a newer ZIP over older stock or return to an older release.
+   Order or prepare units on the pinned build until another release is reviewed and pinned.
+
 2. The first call is a read-only plan. It checks the device, A against pinned
    stock boot, auxiliary images and firmware, and both boot capacities. It requires
    no logical Violet volume, no detected Violet ownership marker, completely
-   blank boot B and only blank or exact B firmware with zero padding. These checks
+   blank boot B and only blank or exact B firmware with zero padding. It also copies
+   the modem, DSP and other slotted partitions from A for B, and checks that the
+   partition tables allow a complete slot switch. These checks
    cannot establish ownership or prove the absence of old files. Stop for any
    uncertain history. Review the printed `factory-plan.json`. For approved
    blank B firmware only, run `violet_stock_setup --step populate --apply`.
@@ -186,11 +194,14 @@ violet_stock_setup --step check --boot-passed
 the same inputs and run `violet_stock_setup` without flags to see the next
 checkpoint. Each step rechecks live state. A partially completed firmware batch
 can resume after review with the same populate step. It skips exact matches,
-refuses new destinations and stops on unknown data. If a volume, claim, flash
-or activation outcome is uncertain, keep the phone in Fastboot. Preserve the
+refuses new destinations and stops on unknown data. A cut `install-a` or `install-b`
+resumes with the same step and flags. If a volume, claim, flash
+outcome is uncertain, keep the phone in Fastboot. Preserve the
 reports and run the [existing-phone audit](#existing-phones) before deciding
 how to recover. Do not start a new setup to clear an error. Never repeat a
-rejected or ambiguous activation. A second request can force the switch.
+rejected or ambiguous activation. A second request can force the switch. After an
+uncertain activation do not audit or boot anything. Follow
+[If activation stops](fogona-recover.md#if-activation-stops).
 
 ## Update and boot acceptance
 
