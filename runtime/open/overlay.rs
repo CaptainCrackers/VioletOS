@@ -1082,7 +1082,20 @@ mod runtime_impl {
         }
 
         fn overlay_execute_rollback(&mut self, app_name: &str, path: &str, relaunch_home: bool, reason: &str) {
+            // Programs the replaced app started of itself end with it: once the image's own
+            // file is back, they would pass for the image's app.
+            let left: Vec<usize> = (0..MAX_APPS).filter(|&i| self.started_from(i, path)).collect();
             self.fs.local_mut().unshadow(path);
+            let mut was_front = false;
+            self.overlay.suppress_reap = true;
+            for slot in left {
+                if self.foreground == Some(slot) {
+                    was_front = true;
+                    self.foreground = None;
+                }
+                self.reap(slot);
+            }
+            self.overlay.suppress_reap = false;
             let _ = self.fs.unlink(&binary_store_path(app_name), false);
             self.overlay_save_state();
             self.warm_failed.retain(|p| p != path);
@@ -1097,6 +1110,8 @@ mod runtime_impl {
                     self.set_foreground(Some(slot));
                     self.set_tiers();
                 }
+            } else if was_front {
+                self.show_home();
             }
         }
 
