@@ -197,7 +197,7 @@ class FactoryPreflight(unittest.TestCase):
                 fogona_repair, "inspect_report"), self.assertRaisesRegex(moto.CliError, "Use setup"):
             moto.inspect_installation("fixture", "unused", slot="a")
 
-    def activation(self, *, after=("_b/_b", "2"), before=("_a/_a", "1"), retries="7", reply="OKAY", leaves=True):
+    def activation(self, *, after=("_b/_b", "2"), before=("_a/_a", "1"), retries="7", reply="OKAY", leaves=True, early=False):
         state = dict(zip(("running-bl-slot", "running-boot-lun"), before))
         state.update({"current-slot": "a", "slot-unbootable:b": "no", "slot-retry-count:b": "0"})
         sent, present = [], [["S"], [], []] if leaves else [["S"]] * 99
@@ -206,7 +206,7 @@ class FactoryPreflight(unittest.TestCase):
             sent.append(command)
             if command[0] == "set_active":
                 state.update({"current-slot": "b", "slot-retry-count:b": retries})
-            else:
+            if early or command[0] != "set_active":
                 state.update(zip(("running-bl-slot", "running-boot-lun"), after))
             return SimpleNamespace(stdout=reply)
         with patch.multiple(moto, fastboot=fastboot, getvar=lambda serial, name, **k: state[name],
@@ -231,7 +231,10 @@ class FactoryPreflight(unittest.TestCase):
             sent, error = self.activation(**bad)
             self.assertEqual(sent, both[:1])
             self.assertIsNotNone(error)
-        self.assertIn("did not restart", str(self.activation(leaves=False)[1]))
+        # A restart between two polls is proven by the change from A to B.
+        self.assertEqual(self.activation(leaves=False), (both, None))
+        for stuck in (dict(after=("_a/_a", "1")), dict(after=("_a/_b", "1")), dict(early=True)):
+            self.assertIn("did not restart", str(self.activation(leaves=False, **stuck)[1]))
 
     def test_single_flash_cannot_start_an_unproven_b(self):
         import fogona_factory

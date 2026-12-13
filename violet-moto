@@ -627,10 +627,15 @@ def activate_slot_b(serial, record=lambda: None):
         expect(serial, "current-slot", "b")
         expect(serial, "slot-unbootable:b", "no")
         expect(serial, "slot-retry-count:b", "7")
+        selected = running_slot(serial)
         fastboot("-s", serial, "reboot-bootloader")
         deadline = time.monotonic() + 30
         while serial in fastboot_devices():
             if time.monotonic() > deadline:
+                # A restart can fall between two polls. Going from A's running
+                # bootloader to B's proves it, unless set_active alone did that.
+                if selected == ("_a/_a", "1") and running_slot(serial) == ("_b/_b", "2"):
+                    break
                 raise CliError("The phone did not restart into B's bootloader.")
             time.sleep(0.5)
         wait_for_bootloader(serial)
