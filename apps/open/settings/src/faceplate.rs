@@ -1445,6 +1445,7 @@ impl Notice {
 /// back on it (closing; fp-dialog is a sheet: `hide` glides it out). It is never dismissed by
 /// the scrim.
 pub struct Dialog {
+    opened: Instant,
     pub heading: String,
     pub message: String,
     pub yes: &'static str,
@@ -1460,7 +1461,7 @@ impl Dialog {
     pub fn new(heading: impl Into<String>, message: impl Into<String>, yes: &'static str, tone: Tone) -> Self {
         let mut rise = Glide::at(0.0);
         rise.to(1.0, true, 0.0, Instant::now());
-        Self { heading: heading.into(), message: message.into(), yes, tone, pressed: None, presses: parts::Presses::default(), rise: RefCell::new(rise) }
+        Self { opened: Instant::now(), heading: heading.into(), message: message.into(), yes, tone, pressed: None, presses: parts::Presses::default(), rise: RefCell::new(rise) }
     }
 
     /// It rises or falls, or one of its keys goes down or comes back.
@@ -2740,7 +2741,16 @@ impl Menu {
         }
         let (x, y) = (x as f32 / fp::SCALE, y as f32 / fp::SCALE);
         // a dialog is answered before anything else is touched
-        if let Some((dialog, _)) = self.dialog.as_mut() {
+        if let Some((dialog, action)) = self.dialog.as_mut() {
+            // A scrolled delete row can sit directly under the confirmation.
+            // Reject the entire second press even if its release comes later.
+            if kind == TOUCH_DOWN && matches!(action, Action::Uninstall(_))
+                && dialog.opened.elapsed() < std::time::Duration::from_millis(400)
+                && dialog.key_at(&self.fonts, x, y) == Some(0)
+            {
+                dialog.pressed = None;
+                return None;
+            }
             let answer = dialog.touch(&self.fonts, kind, x, y)?;
             let (dialog, then) = self.dialog.take()?;
             // it falls away first; what the answer asks for is done once it has gone
@@ -3882,6 +3892,11 @@ mod tests {
         assert_eq!((dialog.heading.as_str(), dialog.yes, then), ("Delete Tide table?", "Delete", &Action::Uninstall(vec!["tide".into()])));
         assert_eq!(dialog.message, "This deletes the app and its saved data from this phone. 412 KB will be freed.");
         let (_, keys) = dialog.frames(&menu.fonts);
+        // A second tap on the same screen area cannot confirm deletion.
+        touch_at(&mut menu, &st, TOUCH_DOWN, 100.0, keys[0] + 10.0);
+        menu.dialog.as_mut().unwrap().0.opened -= std::time::Duration::from_secs(1);
+        touch_at(&mut menu, &st, TOUCH_UP, 100.0, keys[0] + 10.0);
+        assert!(menu.dialog.is_some());
         // Cancel: it falls away, nothing done
         assert_eq!(touch_at(&mut menu, &st, TOUCH_DOWN, 100.0, keys[1] + 10.0), None);
         assert_eq!(touch_at(&mut menu, &st, TOUCH_UP, 100.0, keys[1] + 10.0), None);
@@ -3890,6 +3905,7 @@ mod tests {
         // again, and the answer: done once the dialog has gone (handset.js `confirm`)
         touch_at(&mut menu, &st, TOUCH_DOWN, 100.0, row);
         touch_at(&mut menu, &st, TOUCH_UP, 100.0, row);
+        menu.dialog.as_mut().unwrap().0.opened -= std::time::Duration::from_secs(1);
         touch_at(&mut menu, &st, TOUCH_DOWN, 100.0, keys[0] + 10.0);
         assert_eq!(touch_at(&mut menu, &st, TOUCH_UP, 100.0, keys[0] + 10.0), None, "not while it falls");
         assert_eq!(fall_away(&mut menu), Some(Action::Uninstall(vec!["tide".into()])));
