@@ -43,6 +43,8 @@ const PIECE: usize = 64 << 10;
 const HASH_STEP: u32 = 2048;
 /// How often the open page looks again which system runs, until that is settled.
 const LOOK_EVERY: std::time::Duration = std::time::Duration::from_secs(3);
+/// How long the page says that a computer tapped a key: the system refuses those keys that long.
+const HAND_FOR: std::time::Duration = std::time::Duration::from_secs(60);
 /// Settings' own file, which no other app can write or read (runtime/open/update.rs `staging`).
 const STAGING: &str = "/data/settings.ota-staging";
 const INTERRUPTED_MSG: &str = "The download was interrupted. Tap Download and install to try again.";
@@ -563,6 +565,19 @@ impl MacKey {
     }
 }
 
+/// What the page says of a key that a computer tapped. `None` is the key for an update, which says
+/// it itself; the others are named, for it is said beside them.
+fn tapped_lines(key: Option<MacKey>) -> (&'static str, &'static str) {
+    let (this, again) = violet::A_HAND_LINES;
+    let first = match key {
+        Some(MacKey::Keep) => "A computer tapped Keep",
+        Some(MacKey::Restart) => "A computer tapped Go back now",
+        Some(MacKey::GoBack) => "A computer tapped Go back",
+        Some(MacKey::Official) | None => this,
+    };
+    (first, again)
+}
+
 /// Why an update has to wait for what the Agent is doing (`agent.offer`): both write the same slot.
 fn the_mac_first(offer: &str) -> Option<&'static str> {
     let mut words = offer.split('|');
@@ -607,6 +622,8 @@ pub struct App {
     looked: std::time::Instant,
     /// Display asks whether to go back, or to keep this one: nothing else is started meanwhile.
     leaving: Arc<AtomicBool>,
+    /// The key that was refused because a computer tapped it (`tapped_lines`), and when.
+    tapped: Arc<Mutex<Option<(Option<MacKey>, std::time::Instant)>>>,
     cmd_seq: u32,
     /// How far its two keys have gone down: on the spring `press`, not in one frame. 0 the
     /// back key, 1 Download and install.
@@ -634,6 +651,7 @@ impl App {
             can_back: false,
             looked: std::time::Instant::now(),
             leaving: Arc::default(),
+            tapped: Arc::default(),
             cmd_seq: 0,
             presses: parts::Presses::default(),
             fonts: Typography::load(),
@@ -685,6 +703,7 @@ impl App {
             if matches!(*phase, Phase::Failed(_)) {
                 *phase = Phase::Idle;
             }
+            *self.tapped.lock().unwrap() = None;
         }
         self.trying = trying;
         // (a system being tried has nothing to take off or to install over it yet)
@@ -713,38 +732,36 @@ impl App {
         self.presses.moving()
     }
     /// Asked as a key is tapped: the last touch did not come from a computer on the cable. Else
-    /// the page says so, until a hand taps.
-    fn by_hand(&self) -> bool {
-        self.heard(&violet::sys("update hand"))
+    /// the page says so for a minute, or until a hand taps.
+    fn by_hand(&self, key: Option<MacKey>) -> bool {
+        self.heard(key, &violet::sys("update hand"))
     }
-    fn heard(&self, answer: &str) -> bool {
+    fn heard(&self, key: Option<MacKey>, answer: &str) -> bool {
         let by_hand = answer != violet::TOUCH_THE_PHONE;
-        let mut phase = self.phase.lock().unwrap();
-        let said = Phase::Failed(violet::A_HAND.into());
-        if !by_hand {
-            *phase = said;
-        } else if *phase == said {
-            *phase = Phase::Idle;
-        }
+        *self.tapped.lock().unwrap() = (!by_hand).then(|| (key, std::time::Instant::now()));
         by_hand
+    }
+    /// The key a computer tapped within the last minute.
+    fn tapped(&self) -> Option<Option<MacKey>> {
+        self.tapped.lock().unwrap().filter(|(_, at)| at.elapsed() < HAND_FOR).map(|(key, _)| key)
     }
     pub fn start(&mut self) {
         let Some(url) = URL else { return };
         if self.animating() || self.trying.is_some() {
             return;
         }
-        if let Some(why) = the_mac_first(&violet::sys("get agent.offer")) {
-            *self.phase.lock().unwrap() = Phase::Failed(why.into());
+        // (asked now: the feed is fetched first, and that takes its time)
+        if !self.by_hand(None) {
             return;
         }
-        // (asked now: the feed is fetched first, and that takes its time)
-        if !self.by_hand() {
+        if let Some(why) = the_mac_first(&violet::sys("get agent.offer")) {
+            *self.phase.lock().unwrap() = Phase::Failed(why.into());
             return;
         }
         let over_the_macs = self.whole();
         *self.phase.lock().unwrap() = Phase::Checking;
         let _ = violet::sys("set ui.update dl|0|0");
-        let phase = self.phase.clone();
+        let (phase, tapped) = (self.phase.clone(), self.tapped.clone());
         let last_pct = std::sync::atomic::AtomicU8::new(255);
         std::thread::spawn(move || {
             println!("settings: update from {url}");
@@ -766,7 +783,7 @@ impl App {
                         // (Home shows one no newer than this system only when told it is meant)
                         let _ = violet::sys(&format!("set ui.update ready|{v}{}", if over_the_macs { "|again" } else { "" }));
                     }
-                    Phase::UpToDate(_) | Phase::Failed(_) => {
+                    Phase::Idle | Phase::UpToDate(_) | Phase::Failed(_) => {
                         let _ = violet::sys("set ui.update -");
                     }
                     _ => {}
@@ -799,7 +816,12 @@ impl App {
                 }
                 Err(e) => {
                     println!("settings: update failed: {e}");
-                    set(Phase::Failed(e));
+                    if e == violet::A_HAND {
+                        *tapped.lock().unwrap() = Some((None, std::time::Instant::now()));
+                        set(Phase::Idle);
+                    } else {
+                        set(Phase::Failed(e));
+                    }
                 }
             }
         });
@@ -829,6 +851,9 @@ impl App {
 
     /// The line under the progress (`line_of`), or of a system being tried.
     fn line(&self, phase: &Phase) -> (String, bool) {
+        if let Some((first, second)) = self.tapped().map(tapped_lines) {
+            return (format!("{first}. {second}"), true);
+        }
         match (self.trying, phase) {
             (Some(true), Phase::Failed(_)) | (None, _) => line_of(phase),
             (Some(true), _) => ("You are trying this system".into(), false),
@@ -848,7 +873,8 @@ impl App {
 
     fn on_key(&self, x: f32, y: f32) -> bool {
         if studio::on() {
-            if self.trying.is_some() {
+            // (nor is it a key while it speaks of another one: the finger was meant for that)
+            if self.trying.is_some() || matches!(self.tapped(), Some(Some(_))) {
                 return false;
             }
             let phase = self.phase();
@@ -902,7 +928,7 @@ impl App {
     /// Display asks: to go back with the passcode, and a yes restarts the phone; to keep the
     /// system being tried without, and the next look (`tick`) finds it kept.
     fn ask_display(&mut self, keep: bool) {
-        let (leaving, phase) = (self.leaving.clone(), self.phase.clone());
+        let (leaving, phase, tapped) = (self.leaving.clone(), self.phase.clone(), self.tapped.clone());
         leaving.store(true, Ordering::Relaxed);
         std::thread::spawn(move || {
             let answer = if keep { violet::previous::keep() } else { violet::previous::go_back() };
@@ -915,7 +941,11 @@ impl App {
                 }
                 Err(why) => {
                     println!("settings: {why}");
-                    *phase.lock().unwrap() = Phase::Failed(why.into());
+                    if why == violet::A_HAND {
+                        *tapped.lock().unwrap() = Some((Some(if keep { MacKey::Keep } else { MacKey::GoBack }), std::time::Instant::now()));
+                    } else {
+                        *phase.lock().unwrap() = Phase::Failed(why.into());
+                    }
                 }
             }
             leaving.store(false, Ordering::Relaxed);
@@ -977,7 +1007,7 @@ impl App {
                 } else if let Some(key) = self.mac_pressed.filter(|k| self.on_mac_key(x, y) == Some(*k)) {
                     match key {
                         // (one rule for these keys, though a computer may restart the phone anyway)
-                        MacKey::Keep | MacKey::Restart | MacKey::GoBack if !self.by_hand() => {}
+                        MacKey::Keep | MacKey::Restart | MacKey::GoBack if !self.by_hand(Some(key)) => {}
                         MacKey::Keep => self.ask_display(true),
                         MacKey::Restart => self.restart(),
                         MacKey::GoBack => self.ask_display(false),
@@ -1023,6 +1053,7 @@ impl App {
                 self.pressed,
                 self.custom_build.as_ref(),
                 self.trying,
+                self.tapped(),
                 &self.mac_keys(),
                 self.mac_pressed,
                 self.born.elapsed().as_secs_f64(),
@@ -1138,7 +1169,7 @@ fn line_of(phase: &Phase) -> (String, bool) {
 /// says where the phone stands. What it shows is the update's own state (`Phase`): a download
 /// fills the first four fifths of the parts, the check of what came the last fifth.
 mod build {
-    use super::{line_of, CustomBuild, MacKey, Phase};
+    use super::{line_of, tapped_lines, CustomBuild, MacKey, Phase};
     use crate::studio;
     use violet::faceplate::{self as fp, interactions, studio as st, Style, Typography};
     use violet::{Canvas, Color, Rect};
@@ -1243,23 +1274,16 @@ mod build {
             Phase::Checking | Phase::Downloading { .. } | Phase::Verifying { .. } => ("", "the phone keeps working meanwhile".into(), "ring"),
             Phase::Failed(e) if e == super::UPDATE_STORAGE_UNAVAILABLE =>
                 ("Update storage unavailable", "Connect to a Mac for repair".into(), "download"),
-            Phase::Failed(e) if e == violet::A_HAND => a_hand("download"),
             Phase::Failed(e) => ("Not updated", e.clone(), "download"),
             Phase::Idle if server => ("Download and install", "Violet OS, installed on this phone".into(), "download"),
             _ => ("Up to date", "Violet OS, installed on this phone".into(), "tick"),
         }
     }
 
-    /// A computer tapped the key: the words Home has for it.
-    fn a_hand(mark: &'static str) -> (&'static str, String, &'static str) {
-        (violet::A_HAND_LINES.0, violet::A_HAND_LINES.1.into(), mark)
-    }
-
     /// The same of a system being tried, which `runs` well or is not known to yet.
     fn trying_words(phase: &Phase, runs: bool) -> (&'static str, String, &'static str) {
         match phase {
             _ if !runs => ("Making sure it runs well", "The next restart goes back".into(), "ring"),
-            Phase::Failed(e) if e == violet::A_HAND => a_hand("tick"),
             Phase::Failed(e) => ("Not kept", e.clone(), "tick"),
             _ => ("The next restart goes back", "Files you change stay".into(), "tick"),
         }
@@ -1348,6 +1372,7 @@ mod build {
         pressed: bool,
         custom_build: Option<&CustomBuild>,
         trying: Option<bool>,
+        tapped: Option<Option<MacKey>>,
         mac_keys: &[(MacKey, (f32, f32, f32, f32))],
         mac_pressed: Option<MacKey>,
         t: f64,
@@ -1387,7 +1412,13 @@ mod build {
             }
         }
         // the card at the foot
+        let said = tapped.map(tapped_lines);
         let (first, second, mark) = match whole {
+            _ if said.is_some() => {
+                let (first, second) = said.unwrap_or_default();
+                // (the arrow only where the card itself is the key)
+                (first, second.into(), if tapped == Some(None) { "download" } else { "tick" })
+            }
             _ if trying.is_some() => trying_words(phase, trying == Some(true)),
             Some(_) if server && *phase == Phase::Idle => ("Download and install", "official VioletOS over your build".into(), "download"),
             Some(b) if *phase == Phase::Idle => ("Installed", b.title.clone(), "tick"),
@@ -1463,8 +1494,10 @@ mod build {
 
         #[test]
         fn what_is_said_of_a_try_fits() {
+            let _look = fp::look::hold_worn();
+            fp::look::wear(fp::look::settings_from(&[("look", "Studio"), ("form", "studio"), ("theme", "studio")]));
             let f = Typography::load();
-            for words in [trying_words(&Phase::Idle, false), trying_words(&Phase::Idle, true), trying_words(&Phase::Failed("The phone cannot keep it now".into()), true), trying_words(&Phase::Failed(violet::A_HAND.into()), true)] {
+            for words in [trying_words(&Phase::Idle, false), trying_words(&Phase::Idle, true), trying_words(&Phase::Failed("The phone cannot keep it now".into()), true)] {
                 assert!(f.width(title_style(), words.0) <= card_w() && f.width(what_style(), &words.1) <= card_w(), "{words:?}");
             }
             let (_, _, w, _) = custom_cards(2)[0];
@@ -1476,14 +1509,17 @@ mod build {
 
         #[test]
         fn the_card_says_where_the_phone_stands() {
+            let _look = fp::look::hold_worn();
+            fp::look::wear(fp::look::settings_from(&[("look", "Studio"), ("form", "studio"), ("theme", "studio")]));
             let failed = Phase::Failed(super::super::UPDATE_STORAGE_UNAVAILABLE.into());
             let (title, hint, _) = card_words(&failed, true);
             assert_eq!(title, "Update storage unavailable");
             assert_eq!(hint, "Connect to a Mac for repair");
-            // the last touch came from a computer: both lines whole, on either page
-            let hand = Phase::Failed(violet::A_HAND.into());
-            for (title, line, _) in [card_words(&hand, true), trying_words(&hand, true)] {
-                assert_eq!((title, line.as_str()), violet::A_HAND_LINES);
+            // the last touch came from a computer: both lines whole, whichever key it was
+            let f = Typography::load();
+            for key in [None, Some(MacKey::Keep), Some(MacKey::Restart), Some(MacKey::GoBack)] {
+                let (title, line) = tapped_lines(key);
+                assert!(f.width(title_style(), title) <= card_w() && f.width(what_style(), line) <= card_w(), "{title}");
             }
             assert_eq!(card_words(&Phase::Idle, false).0, "Up to date");
             assert_eq!(card_words(&Phase::UpToDate(2), true).0, "Up to date");
@@ -2122,6 +2158,7 @@ mod tests {
 
     #[test]
     fn a_page_opened_during_the_trial_follows_its_end() {
+        let _look = violet::faceplate::look::hold_worn();
         let mut app = App::new();
         let answers = |trial: u8, mac: &'static str| move |line: &str| -> String {
             match line {
@@ -2222,19 +2259,41 @@ mod tests {
         }
     }
 
-    /// Keep, Go back and Go back now after a touch from the cable: the page says so until a hand
-    /// taps, whether it runs a try or not, and what else went wrong is not taken away by that.
+    /// Keep, Go back and Go back now after a touch from the cable: the page names the key for a
+    /// minute or until a hand taps, and what else went wrong is not taken away by that.
     #[test]
     fn a_key_tapped_by_a_computer_says_so_until_a_hand_taps() {
+        let _look = violet::faceplate::look::hold_worn();
         let mut app = App::new();
-        for trying in [None, Some(true)] {
-            app.trying = trying;
-            assert!(!app.heard(violet::TOUCH_THE_PHONE));
-            assert_eq!(app.line(&app.phase()), (violet::A_HAND.into(), true));
-            assert!(app.heard("ok") && app.phase() == Phase::Idle);
+        for (key, says) in [(None, violet::A_HAND), (Some(MacKey::Keep), "A computer tapped Keep. Wait a minute, then tap again")] {
+            app.trying = key.map(|_| true);
+            assert!(!app.heard(key, violet::TOUCH_THE_PHONE));
+            assert_eq!(app.line(&app.phase()), (says.into(), true));
+            assert!(app.heard(key, "ok") && app.tapped().is_none() && !app.line(&app.phase()).1);
+            // the minute is over
+            app.heard(key, violet::TOUCH_THE_PHONE);
+            app.tapped.lock().unwrap().as_mut().unwrap().1 -= HAND_FOR;
+            assert!(app.tapped().is_none() && !app.line(&app.phase()).1);
         }
         *app.phase.lock().unwrap() = Phase::Failed("The phone cannot keep it now".into());
-        assert!(app.heard("ok") && matches!(app.phase(), Phase::Failed(_)));
+        assert!(app.heard(None, "ok") && matches!(app.phase(), Phase::Failed(_)));
+
+        // Studio's card speaks of Go back and is no key meanwhile: a tap on it would put the
+        // official system over the one to go back to. Go back itself is one all along.
+        fp::look::wear(fp::look::settings_from(LOOKS[0]));
+        let mut app = App::new();
+        app.custom_build = CustomBuild::parse_setting("Studio~Mac|My~system|b");
+        (app.slot, app.can_back) = ("Running from slot B".into(), true);
+        *app.phase.lock().unwrap() = Phase::Ready(2);
+        let on_card = |app: &App| (0..80).any(|y| app.on_key(180.0, y as f32 * 10.0));
+        assert!(on_card(&app));
+        app.heard(Some(MacKey::GoBack), violet::TOUCH_THE_PHONE);
+        assert!(!on_card(&app));
+        *app.phase.lock().unwrap() = Phase::Idle;
+        let (key, (x, y, ..)) = app.mac_keys()[0];
+        assert_eq!((key, app.on_mac_key(x + 5.0, y + 5.0), on_card(&app)), (MacKey::GoBack, Some(MacKey::GoBack), false));
+        app.heard(None, violet::TOUCH_THE_PHONE);
+        assert_eq!(on_card(&app), URL.is_some(), "the update's own words are on its own key");
     }
 
     #[test]
@@ -2297,6 +2356,15 @@ mod tests {
                 let bytes: Vec<u8> = c.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
                 std::fs::write(format!("{dir}/updates-mac-{name}-{n}.rgba"), bytes).unwrap();
             }
+            // and with a key that a computer tapped
+            (app.custom_build, app.can_back) = (CustomBuild::parse_setting("Studio~Mac|My~blue~system|b"), true);
+            for (n, key) in [Some(MacKey::GoBack), None].into_iter().enumerate() {
+                app.heard(key, violet::TOUCH_THE_PHONE);
+                app.draw(&mut c, &fonts);
+                let bytes: Vec<u8> = c.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
+                std::fs::write(format!("{dir}/updates-tapped-{name}-{n}.rgba"), bytes).unwrap();
+            }
+            app.heard(None, "ok");
             // and one being tried, before it can be kept and after
             (app.custom_build, app.slot) = (None, "Running from slot B".into());
             for runs in [false, true] {
