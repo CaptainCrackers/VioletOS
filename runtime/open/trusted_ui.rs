@@ -868,7 +868,7 @@ impl Runtime {
         }
     }
 
-    /// Pulling from the left edge opens chat without starting voice. Only a live
+    /// Pulling from the right edge opens chat without starting voice. Only a live
     /// voice session can be dismissed by pushing its tab away.
     fn agent_pull(&mut self, events: u32, now: u64) {
         if !self.focused || covers() {

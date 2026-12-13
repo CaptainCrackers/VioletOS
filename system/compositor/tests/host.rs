@@ -1888,8 +1888,8 @@ fn closing_mask_matches_the_full_painter() {
     let mut hw = Fake::new();
     let mut d = ui::Droplet::new();
     d.tone = 0xffdc_caff;
-    for left in [false, true] {
-        if left { d.pull_left(4.0, 621.0); }
+    for chat in [false, true] {
+        if chat { d.pull_right(356.0, 621.0); }
         for way in [0.0, -0.04, -0.128, -0.29, -0.51, -0.819, -0.98] {
             d.track(way, false);
             let o = d.outline();

@@ -664,7 +664,7 @@ pub const SYNC_MIC: u32 = 8;
 pub const SYNC_CAM: u32 = 16;
 pub const SYNC_ASLEEP: u32 = 32;
 pub const SYNC_HAS_GROUND: u32 = 1 << 6;
-/// The runtime can open chat directly with a pull from the left edge.
+/// The runtime can open chat directly with a pull from the right edge.
 pub const SYNC_CHAT_TAB: u32 = 1 << 7;
 
 /// Pack an active theme ground color (`0xAARRGGBB` / `0x00RRGGBB`) into `SCREEN_SYNC` `value`
