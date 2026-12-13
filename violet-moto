@@ -410,32 +410,49 @@ def installation_lock(serial):
     return repair_tools().device_lock(serial)
 
 
-def inspect_installation(serial, directory, *, slot, firmware=None, initialize=False):
+def inspect_installation(serial, directory, *, slot, firmware=None, first_b=False):
     """Caller holds the serial lock until installation finishes."""
     repair = repair_tools()
     try:
         images = repair.factory_images(firmware) if firmware else None
         report = repair.probe(repair.installer(), serial, Path(directory), images,
-                              verify_slots=("a", "b") if images else (), blank_b=initialize)
-        repair.inspect_report(report, require_dedicated=initialize, install_slot=slot,
-                              factory_initialize=initialize)
-        if initialize:
-            if slot != "a" or firmware is None or report["fastboot"].get("current-slot") != "a":
-                raise repair.RepairError("Factory initialization requires slot A active and a verified factory ZIP.")
-            if report["fastboot"].get("slot-successful:a") != "yes":
-                raise repair.RepairError("Factory initialization requires a successful slot A fallback.")
-            if (report["fastboot"].get("slot-successful:b") != "no"
-                    or "boot_b" not in report.get("verified_ranges", [])):
-                raise repair.RepairError("Factory initialization requires verified blank boot_b.")
-            active = next(p for p in report["parts"] if p["name"] == "boot_a")
-            if not repair.valid_header("boot_a", bytes.fromhex(active.get("head", ""))):
-                raise repair.RepairError("Factory initialization requires a valid slot A fallback boot header.")
-            if set(report.get("firmware_verified", [])) != {"a", "b"}:
-                raise repair.RepairError("Factory bootloader contents differ from the verified firmware. "
-                                         "Quarantine this handset for compatibility review.")
+                              verify_slots=("a", "b") if images else (), slot_map=first_b)
+        repair.inspect_report(report, install_slot=slot)
+        if first_b:
+            require_complete_b(serial, report)
+        if slot == "a":
+            boot = next(p for p in report["parts"] if p["name"] == "boot_a")
+            if bytes.fromhex(boot.get("image_head", ""))[64:72] != b"FGIMAGE1":
+                raise repair.RepairError("A is not an installed Violet image. Use setup for new stock "
+                                         "or existing-device diagnosis for recovery.")
         return report
     except repair.RepairError as error:
         raise CliError(f"Installation preflight failed. {error}") from None
+
+
+def proven_b_note(serial):
+    """Writing boot_b clears B's success mark. Remember that its firmware had already started."""
+    return repair_tools().shared_path(serial, "fogona-proven-b-", "")
+
+
+def proven_b(serial):
+    return proven_b_note(serial).exists()
+
+
+def require_complete_b(serial, report):
+    """Selecting B from A. Header checks alone cannot prove a never-booted Violet B."""
+    repair = repair_tools()
+    import fogona_factory
+    fogona_factory.require_switchable(report)
+    if report["fastboot"]["slot-successful:b"] == "yes" or proven_b(serial):
+        return
+    repair.require_unattempted(serial)
+    heads = {p["name"]: bytes.fromhex(p["head"]) for p in report["extras"]}
+    blank = [part for part in repair.EXTRAS if any(heads[f"{part}_a"]) and not any(heads[f"{part}_b"])]
+    boot = next(p for p in report["parts"] if p["name"] == "boot_a")
+    if blank or bytes.fromhex(boot.get("image_head", ""))[64:72] == b"FGIMAGE1":
+        raise repair.RepairError("B has no proven boot on this phone. Use recover for an existing Violet "
+                                 "or setup for new stock. A single flash cannot verify B.")
 
 
 def factory_populate(args):
@@ -508,8 +525,8 @@ def stage_release(bundle, directory):
 
 
 def boot_or_flash(args):
-    if getattr(args, "factory_initialize", False) and (not args.serial or not args.release_bundle):
-        raise CliError("--factory-initialize requires --serial and --release-bundle for the intended phone.")
+    if getattr(args, "factory_initialize", False):
+        raise CliError("The single-slot --factory-initialize route is retired. Use ./violet-moto setup --help.")
     args.serial = require_device(args.serial)
     with installation_lock(args.serial):
         return boot_or_flash_locked(args)
@@ -519,9 +536,6 @@ def boot_or_flash_locked(args):
     serial = args.serial
     slot = args.slot if args.command == "flash" else None
     release = getattr(args, "release_bundle", None)
-    initialize = getattr(args, "factory_initialize", False)
-    if initialize and (slot != "a" or getattr(args, "firmware", None) is None):
-        raise CliError("--factory-initialize requires --slot a and --firmware with the verified RETUS ZIP.")
     keep_active_b = check_boot_slot(serial, slot)
     if slot is not None:
         partition = f"boot_{slot}"
@@ -575,16 +589,24 @@ def boot_or_flash_locked(args):
                     code = prompt_station_key(auto_ticket=mode != "ticket", fetch_token=mode == "gcloud")
                 publisher = (adapter, host, code)
 
-        inspect_installation(serial, Path(directory) / "chain", slot=slot,
-                             firmware=getattr(args, "firmware", None), initialize=initialize)
+        report = inspect_installation(serial, Path(directory) / "chain", slot=slot,
+                                      firmware=getattr(args, "firmware", None),
+                                      first_b=slot == "b" and not keep_active_b)
         require_device(serial)
         keep_active_b = check_boot_slot(serial, slot)
+        if slot == "b" and not keep_active_b and report["fastboot"]["slot-successful:b"] == "yes":
+            proven_b_note(serial).write_text(digest + "\n")
         flash_partition(serial, partition, image)
         if keep_active_b:
             expect(serial, "current-slot", "b")
             expect(serial, "slot-unbootable:b", "no")
         elif slot == "b":
-            activate_slot_b(serial)
+            repair = repair_tools()
+            if proven_b(serial):
+                activate_slot_b(serial)
+                proven_b_note(serial).unlink()
+            else:
+                activate_slot_b(serial, lambda: repair.record_activation(serial, Path.cwd()))
         fastboot("-s", serial, "reboot")
         print(f"Reboot requested on slot {args.slot.upper()}. Verify that VioletOS reaches Home.")
         if publisher:
@@ -593,23 +615,56 @@ def boot_or_flash_locked(args):
             try:
                 location = wait_for_publisher(host)
                 write_key(adapter, host, location, code)
-            except (CliError, OSError, ValueError, subprocess.SubprocessError, repair_tools().RepairError) as error:
+            except (CliError, OSError, ValueError, subprocess.SubprocessError, repair_tools().RepairError, repair_tools().installer().CliError) as error:
                 raise CliError(f"VioletOS was flashed. {error} Retry the key with ./violet-moto provision.") from None
         else:
             print("You can add a Chariot phone key later with ./violet-moto provision.")
 
 
-def activate_slot_b(serial):
+def running_slot(serial):
+    """The slot whose XBL and bootloader are running, and the UFS boot unit they came from."""
+    return getvar(serial, "running-bl-slot"), getvar(serial, "running-boot-lun")
+
+
+def activate_slot_b(serial, record=lambda: None):
+    """Select B once, then start it only as far as its own Fastboot.
+
+    Motorola answers OKAY even when the partition type or boot unit write fails,
+    and current-slot cannot show it. Any normal boot from here hides a partial
+    switch. B's bootloader reports which parts are really running. record runs
+    directly before the command, after every check that can still stop safely.
+    """
     try:
+        if running_slot(serial) != ("_a/_a", "1"):
+            raise CliError("The running bootloader is not entirely A's. Nothing was sent.")
+        record()
         activated = fastboot("-s", serial, "set_active", "b")
         if re.search(r"\b(?:warning|invalid|failed|force)\b", activated.stdout, re.I):
             raise CliError(activated.stdout.strip())
         expect(serial, "current-slot", "b")
         expect(serial, "slot-unbootable:b", "no")
+        expect(serial, "slot-retry-count:b", "7")
+        selected = running_slot(serial)
+        fastboot("-s", serial, "reboot-bootloader")
+        deadline = time.monotonic() + 30
+        while serial in fastboot_devices():
+            if time.monotonic() > deadline:
+                # A restart can fall between two polls. Going from A's running
+                # bootloader to B's proves it, unless set_active alone did that.
+                if selected == ("_a/_a", "1") and running_slot(serial) == ("_b/_b", "2"):
+                    break
+                raise CliError("The phone did not restart into B's bootloader.")
+            time.sleep(0.5)
+        wait_for_bootloader(serial)
+        expect(serial, "current-slot", "b")
+        running = running_slot(serial)
+        if running != ("_b/_b", "2"):
+            raise CliError(f"The slot switch is incomplete. Running {running[0]} from boot unit {running[1]}.")
     except (CliError, subprocess.TimeoutExpired) as error:
         raise CliError(
-            f"boot_b was written but B activation could not be verified. "
-            f"Keep the phone in Fastboot and check the VioletOS board guide before any retry.\n{error}"
+            f"B activation could not be verified. Do not reboot, continue or boot an image. "
+            f"Keep the phone in Fastboot and never repeat activation. Follow "
+            f"docs/fogona-recover.md#if-activation-stops.\n{error}"
         ) from None
 
 
@@ -915,18 +970,15 @@ Use an unlocked XT2413-2 RETUS with a verified boot on slot A or active slot B.
 Before storage --apply, confirm SKU and slot A in bootloader Fastboot and
 review both Android lpdump slot layouts for free space and an absent violetdata.
 After creating the volume, verify its extents in Android before booting VioletOS.
-With one phone in bootloader Fastboot, run flash --apply to build or reuse the
+For an existing development phone, run flash --apply to build or reuse the
 current checkout's image, validate storage and both boot chains with a read-only RAM boot, and replace
 the boot image on active slot A. The check requires libusb and pkg-config.
-Stock Android on A will require its stock boot image to boot again.
+Developer flash on A requires an existing VioletOS installation.
 Use --slot b for a handset with a working B bootloader. An active, successful
 slot B can be updated directly. The optional trial command boots from RAM.
-For new phones with blank B firmware, first run factory-populate with the pinned ZIP.
-For the first dedicated installation with an empty peer boot image, use
-flash --serial SERIAL --factory-initialize --firmware FACTORY.zip --release-bundle OS.vota --slot a --apply.
-This requires dedicated storage and both complete matched firmware chains.
-After A boots successfully, flash the same image to B and verify its real boot.
-Run factory-check with the pinned ZIP before the signed Settings OTA trials.
+For new dedicated phones run setup --help. A single flash cannot complete setup.
+For populated phones start with docs/fogona-recover.md and recover --help.
+Never use setup or reset to repair them.
 Provision creates a test shipment ticket with your Google Cloud login
 and prompts privately for the station token. Flash offers paste, Google Cloud,
 or skip, then writes any issued phone key after reboot.
@@ -941,6 +993,13 @@ Chariot publishing
 https://github.com/Immortal-Protocols/VioletOS/blob/main/companion/mac/README.md#metered-chariot-publishing""",
     )
     commands = parser.add_subparsers(dest="command", required=True)
+    repair_tools()
+    import fogona_setup
+    fogona_setup.register(commands)
+    import fogona_recover
+    fogona_recover.arguments(commands.add_parser(
+        'recover', help='rebuild a blank B on a populated Violet from its own working A',
+        description=fogona_recover.__doc__, formatter_class=argparse.RawDescriptionHelpFormatter))
     commands.add_parser("devices", help="list USB Fastboot devices")
     storage_parser = commands.add_parser("storage", help="check or create the 500 MiB dual-boot volume")
     storage_parser.add_argument("--serial", help="select a phone when several are connected")
@@ -954,10 +1013,10 @@ https://github.com/Immortal-Protocols/VioletOS/blob/main/companion/mac/README.md
         source.add_argument("--image", type=Path, help="use a prebuilt image")
         source.add_argument("--rebuild", action="store_true", help="ignore the cached build and build a fresh image")
     flash.add_argument("--factory-initialize", action="store_true",
-                       help="first install on dedicated A, permitting empty peer boot only after verified firmware preflight")
+                       help=argparse.SUPPRESS)
     flash.add_argument("--firmware", type=Path, help="pinned RETUS factory ZIP for full bootloader comparison")
     flash.add_argument("--sha256", type=sha256_arg, help="verify the image against a known digest")
-    flash.add_argument("--slot", choices=("a", "b"), default="a", help="target slot (default: a, replaces Android's boot image)")
+    flash.add_argument("--slot", choices=("a", "b"), default="a", help="target slot (default: a, updates installed VioletOS)")
     flash.add_argument("--apply", action="store_true", help="write the selected boot partition and reboot")
     add_publisher_options(flash, allow_skip=True)
     key = commands.add_parser("provision", help="install an issued Chariot phone key over VioletOS USB")
@@ -983,6 +1042,10 @@ https://github.com/Immortal-Protocols/VioletOS/blob/main/companion/mac/README.md
     try:
         if args.command == "devices":
             print(fastboot("devices").stdout.strip() or "No Fastboot devices found.")
+        elif args.command == "setup":
+            fogona_setup.run(args)
+        elif args.command == "recover":
+            fogona_recover.run(args)
         elif args.command == "storage":
             storage(args)
         elif args.command == "factory-populate":
@@ -995,7 +1058,7 @@ https://github.com/Immortal-Protocols/VioletOS/blob/main/companion/mac/README.md
             reset(args)
         else:
             boot_or_flash(args)
-    except (CliError, OSError, ValueError, subprocess.SubprocessError, repair_tools().RepairError) as error:
+    except (CliError, OSError, ValueError, subprocess.SubprocessError, repair_tools().RepairError, repair_tools().installer().CliError) as error:
         print(f"violet-moto: {error}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

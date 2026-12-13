@@ -183,8 +183,9 @@ conflicting slot maps, missing backup metadata and damaged checksums.
 
 ### VioletOS-only first install on a 64 GB G Play
 
-Follow [factory acceptance and USB recovery](../../docs/fogona-factory-and-repair.md)
-before changing storage. Verify both firmware sets and handle any blank B firmware
+Start with [guided setup](../../docs/fogona-factory-and-repair.md#new-dedicated-units)
+using `./violet-moto setup` before changing storage. Run its `check-volume` step
+after logical allocation and before any userdata claim. Verify both firmware sets and handle any blank B firmware
 while Android A is still available. On an existing Violet, use the read-only audit
 first and preserve its storage.
 
@@ -211,16 +212,27 @@ On the unlocked XT2413-2, verify the serial, `product: fogona`, a successful
 Android A and the sizes of both partitions. From **userspace Fastboot**
 (`fastboot getvar is-userspace` returns `yes`), also verify
 `snapshot-update-status: none`. Set `serial` to the handset ID printed by
-`fastboot devices`. Build the daily image above with large-volume support.
+`fastboot devices`. Use the same approved signed release throughout setup.
 
 ```sh
 fastboot -s "$serial" getvar partition-size:userdata
 fastboot -s "$serial" getvar partition-size:violetdata
+```
+
+**This next step destroys Android user data.** Only proceed after guided
+`check-volume`, the checks above and explicit owner approval for this new
+handset. Stop immediately on any error. Never issue this command on a
+previously used Violet.
+
+```sh
 python3 -c 'from pathlib import Path; Path("build/fogona-userdata-claim.img").write_bytes(b"VioletOS XT2413-2 userdata v2\n".ljust(4096, b"\0"))'
 fastboot -s "$serial" flash userdata build/fogona-userdata-claim.img
 fastboot -s "$serial" reboot bootloader
-fastboot -s "$serial" boot build/sel4/fogona/boot.img
 ```
+
+**Stop in bootloader Fastboot.** Resume the same
+[guided setup](../../docs/fogona-factory-and-repair.md#new-dedicated-units)
+at `--step trial` to test the verified signed image.
 
 Writing the marker destroys Android user data. Keep the handset in Fastboot
 or VioletOS afterward. Stock Android and factory recovery can reformat

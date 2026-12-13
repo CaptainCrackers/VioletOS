@@ -107,6 +107,8 @@ struct BuildCardState: Equatable {
     var installed = true
     /// the app's name on the phone (python/NAME), to open it there
     var appName: String?
+    /// written by the Mac chat, whose steps are always the same four
+    var macPlan = false
     /// the app as one installable file, when the Mac built it: what "Share with a friend" sends
     var file: URL?
     /// the paired phone key this build belongs to, if scoped to a specific device
@@ -116,7 +118,7 @@ struct BuildCardState: Equatable {
         a.title == b.title && a.status == b.status && a.position == b.position && a.detail == b.detail && a.steps == b.steps
             && a.seconds == b.seconds && a.started == b.started && a.canStop == b.canStop && a.retryLabel == b.retryLabel
             && a.code == b.code && a.installed == b.installed && a.appName == b.appName && a.file == b.file
-            && a.deviceID == b.deviceID
+            && a.deviceID == b.deviceID && a.macPlan == b.macPlan
     }
 }
 
@@ -140,10 +142,11 @@ struct ConversationActions {
     var signOut: (() -> Void)? = nil
     /// the ChatGPT account signed in
     var accountName: String? = nil
-    /// opens an app on the paired phone, by its name there
-    var openApp: (String) -> Void = { _ in }
+    /// Opens an app by its name on the phone with this key (nil: the phone shown now).
+    var openApp: (String, String?) -> Void = { _, _ in }
     var stopBuild: (String) -> Void = { _ in }
-    var retryBuild: (String) -> Void = { _ in }
+    /// Returns whether it started. Otherwise it could only be asked for again: that is in the message field.
+    var retryBuild: (String) -> Bool = { _ in false }
     var approve: (String, Bool) -> Void = { _, _ in }
     var deny: (String) -> Void = { _ in }
     var pickModel: (String) -> Void = { _ in }
@@ -346,7 +349,8 @@ final class UnifiedConversationObserver: ObservableObject {
                 tenant.$replyText.sink { [weak self] _ in self?.objectWillChange.send() },
                 tenant.$textTurnStatus.sink { [weak self] _ in self?.objectWillChange.send() },
                 tenant.$tasks.sink { [weak self] _ in self?.objectWillChange.send() },
-                tenant.$missionBuilds.sink { [weak self] _ in self?.objectWillChange.send() },
+                tenant.$missionBook.sink { [weak self] _ in self?.objectWillChange.send() },
+                tenant.$missionBuildError.removeDuplicates().sink { [weak self] _ in self?.objectWillChange.send() },
                 tenant.$online.sink { [weak self] _ in self?.objectWillChange.send() },
                 tenant.$phoneApps.sink { [weak self] _ in self?.objectWillChange.send() },
                 tenant.$phoneAppsSyncing.sink { [weak self] _ in self?.objectWillChange.send() },
@@ -540,7 +544,11 @@ struct LiveConversation: View {
     private var localOnly: Bool { onboarding.record.path == .local }
 
     private var installer: MacChat.Installer {
-        { [model] name, title, folder, builtBinary, done in
+        Self.installer(model)
+    }
+
+    private static func installer(_ model: AgentModel) -> MacChat.Installer {
+        { name, title, folder, builtBinary, done in
             model.installMacApp(name: name, title: title, from: folder, builtBinary: builtBinary, done)
         }
     }
@@ -568,7 +576,10 @@ struct LiveConversation: View {
             if model.phone == nil, !Emulator.shared.on { Emulator.shared.start() }
         }
         a.pair = pair
-        a.openApp = { model.openOnPhone($0) }
+        // A card's app opens on the phone it was built for, which need not be the one shown now.
+        a.openApp = { name, phone in
+            (phone == nil ? model : model.host.tenants[phone!])?.openOnPhone(name)
+        }
         a.connectCloud = { model.signInToCodex() }
         a.resume = { [weak model] savedLines in
             if useMac {
@@ -585,7 +596,10 @@ struct LiveConversation: View {
                 a.fix = ChatGPTBrowser.fix(for: mac)
             }
         }
-        a.stopBuild = { id in if mac.builds.contains(where: { $0.id == id }) { mac.stopBuild(id) } else { model.stopBuilder() } }
+        a.stopBuild = { id in
+            if mac.builds.contains(where: { $0.id == id }) { mac.stopBuild(id) }
+            else if let (phone, number) = mission(id) { phone.stopMission(number) }
+        }
         a.addModel = { addingModel = true }
         a.pickModel = { id in
             switch id {
@@ -598,20 +612,42 @@ struct LiveConversation: View {
         }
         a.retryBuild = { id in
             if let b = mac.builds.first(where: { $0.id == id }) {
-                mac.build(title: b.title, brief: b.brief, phoneKey: targetPhoneKey, install: install)
-            } else if id.hasPrefix("mission-"), let n = UInt64(id.dropFirst("mission-".count)),
-               let job = model.missionBuilds.first(where: { $0.id == n }) {
-                model.retryMission(job)
+                // For the phone it was for, not the one shown now.
+                let phone = b.phoneKey == nil ? model : model.host.tenants[b.phoneKey!]
+                if let phone, phone.phone != nil {
+                    mac.build(title: b.title, brief: b.brief, phoneKey: phone.phone?.key, install: Self.installer(phone))
+                } else if b.phoneKey == nil {
+                    mac.build(title: b.title, brief: b.brief, phoneKey: targetPhoneKey, install: install)
+                } else {
+                    draft = "Try building \(b.title) again"
+                    return false
+                }
+            } else if let (phone, number) = mission(id) {
+                phone.retryMission(number)
             } else if let title = cardTitle(id) {
                 draft = "Try building \(title) again"
+                return false
             }
+            return true
         }
         return a
     }
 
+    /// The phone and the build a card's button is about, whichever phone is shown.
+    private func mission(_ id: String) -> (AgentModel, UInt64)? {
+        for phone in model.host.tenants.values {
+            guard let key = phone.phone?.key else { continue }
+            for job in phone.missionBuilds where BuildCardID.mission(key, job.id) == id { return (phone, job.id) }
+        }
+        return nil
+    }
+
     private func cardTitle(_ id: String) -> String? {
-        guard id.hasPrefix("task-"), let n = Int(id.dropFirst("task-".count)), let task = model.tasks[n] else { return nil }
-        return task["goal"] as? String
+        for phone in model.host.tenants.values {
+            guard let key = phone.phone?.key else { continue }
+            for (n, task) in phone.tasks where BuildCardID.task(key, n) == id { return task["goal"] as? String }
+        }
+        return nil
     }
 
     /// Aggregates persisted/reopened lines from `ChatStore.live`, all live paired device `AgentModel`s,
@@ -691,14 +727,15 @@ struct LiveConversation: View {
                 guard var card = Self.card(task, building: tenant.buildingApp) else { continue }
                 card.deviceID = tenant.phone?.key
                 let started = (task["started"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date()
-                items.append(ConversationItem(id: "task-\(tenantKey)-\(id)", at: started, kind: .build(card)))
+                items.append(ConversationItem(id: BuildCardID.task(tenantKey, id), at: started, kind: .build(card)))
             }
             for job in tenant.missionBuilds {
                 var card = Self.card(job)
                 card.deviceID = tenant.phone?.key
                 card.steps = tenant.missionSteps[job.id] ?? []
-                if job.stage != .queued { card.code = SourcePeek.newest(in: tenant.workspace, since: job.created) }
-                items.append(ConversationItem(id: "mission-\(tenantKey)-\(job.id)", at: job.created, kind: .build(card)))
+                if tenant.missionStoreUnreadable { card.retryLabel = nil }
+                if job.stage == .building { card.code = SourcePeek.newest(in: tenant.workspace, since: job.since ?? job.created) }
+                items.append(ConversationItem(id: BuildCardID.mission(tenantKey, job.id), at: job.created, kind: .build(card)))
             }
         }
 
@@ -751,7 +788,8 @@ struct LiveConversation: View {
             var card = Self.card(job)
             card.deviceID = model.phone?.key
             card.steps = model.missionSteps[job.id] ?? []
-            if job.stage != .queued { card.code = SourcePeek.newest(in: model.workspace, since: job.created) }
+            if model.missionStoreUnreadable { card.retryLabel = nil }
+            if job.stage == .building { card.code = SourcePeek.newest(in: model.workspace, since: job.since ?? job.created) }
             items.append(ConversationItem(id: "mission-\(job.id)", at: job.created, kind: .build(card)))
         }
         return items.sorted { $0.at < $1.at }
@@ -805,12 +843,12 @@ struct LiveConversation: View {
         case .ready: status = .running; position = 3.5
         case .installing: status = .running; position = 3.75
         case .installed: status = .done; position = 4
-        case .failed: status = .failed; position = job.artifact == nil ? 3 : 4
+        case .failed: status = job.stopped == true ? .stopped : .failed; position = job.artifact == nil ? 3 : 4
         }
         return BuildCardState(title: job.title, status: status, position: position,
                               detail: job.detail.isEmpty ? job.stage.label : job.detail, steps: [],
-                              seconds: nil, started: job.stage == .building ? job.created : nil,
-                              canStop: job.stage == .building,
+                              seconds: nil, started: job.stage == .building ? job.since ?? job.created : nil,
+                              canStop: job.canStop,
                               retryLabel: job.stage == .failed ? (job.artifact == nil ? "build again" : "install again") : nil,
                               installed: job.stage == .installed,
                               appName: job.artifact?.name)

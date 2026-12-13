@@ -42,6 +42,8 @@ final class PhoneLink {
     private var relayGeneration = UUID()
     private var room = Data()
     private var session: Session?
+    /// The key of the offer `session` came from.
+    private var answered: Data?
     private var pairing: Invitation?
     /// Showing our own code: its secret and relay.
     private var inviting: (secret: Data, relay: String)?
@@ -199,7 +201,9 @@ final class PhoneLink {
         } else {
             guard h.mode == Wire.session, let p = phone, h.ed == Data(hex: p.key) else { return }
         }
-        // Answer every offer; the phone completes only with the answer to its latest.
+        // The relay can deliver one offer twice. The phone holds what the first answer made and ignores another.
+        if session != nil, h.x == answered { return }
+        // Answer every new offer; the phone completes only with the answer to its latest.
         let o = Offer(identity: identity, role: Wire.mac, mode: pairing != nil ? Wire.pairing : Wire.session, room: room,
                       secret: pairing?.secret, answering: h.x)
         relay?.send(o.message)
@@ -211,7 +215,16 @@ final class PhoneLink {
             onEvent(.paired(p))
             return
         }
+        // The phone offers again only once its side of the old connection is gone (it restarted, or changed networks),
+        // and the relay does not always say so. What belonged to that connection ends here.
+        if session != nil {
+            session = nil
+            bulkQueue = []
+            stopDirect()
+            onEvent(.online(false))
+        }
         session = s
+        answered = h.x
         bulkQueue = []
         stopDirect()
         onEvent(.online(true))

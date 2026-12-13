@@ -277,6 +277,8 @@ final class AgentModel: ObservableObject {
         let started = Date()
         var request = ""
         var running = false
+        /// The workspace is ready and the builder has the request.
+        var writing = false
         var cancelled = false
         var backend: (ok: Bool, text: String, url: String?, revision: Int?)?
         var install: (ok: Bool, text: String, title: String?)?
@@ -285,14 +287,24 @@ final class AgentModel: ObservableObject {
     private var building: Build?
     private var pendingBuildLink: (label: String, url: String)?
     private var builderReply = ""
-    @Published private(set) var missionBuilds: [MissionBuild] = []
+    @Published private(set) var missionBook = MissionBook()
+    var missionBuilds: [MissionBuild] { missionBook.jobs }
     /// what the builder said it did for each mission build, as it went (the build's steps on the Mac)
     @Published private(set) var missionSteps: [UInt64: [String]] = [:]
     @Published private(set) var missionBuildError: String?
     private let missionStore: MissionBuildStore
-    private var missionDelivery: (number: UInt64, token: UUID)?
-    private var missionStoreUnreadable = false
+    /// `direct`: it goes into the emulator's memory, not over the phone's link, so a lost link does not end it.
+    private var missionDelivery: (number: UInt64, token: UUID, direct: Bool, cut: Bool)?
+    /// Which try of which build each delivery was: a phone's answer can come after Violet Agent stopped waiting.
+    private var missionReceipts: [UUID: (number: UInt64, attempt: Int)] = [:]
+    private(set) var missionStoreUnreadable = false
+    private var retireWhenRead = false
+    private var missionsUnsaved = false
+    private var missionSync = MissionSync()
+    /// The phone takes the whole list of builds and answers for it (`builds`); an older one takes one at a time.
+    private var phoneTakesBuilds = false
     private var phoneHello = false
+    private var helloWatch = HelloWatch()
     @Published private(set) var phoneHelloDone = false
     /// Whether the phone has Python (its hello says); nil until it says.
     private var phonePython: Bool?
@@ -627,7 +639,18 @@ final class AgentModel: ObservableObject {
         }
     }
 
+    private var preparingWorkspace: Task<Bool, Never>?
+
+    /// One at a time: after a stop the next build starts at once, and waits for a copy still being made.
     @MainActor private func ensureWorkspace() async -> Bool {
+        if let preparingWorkspace { return await preparingWorkspace.value }
+        let task = Task { await prepareWorkspace() }
+        preparingWorkspace = task
+        defer { preparingWorkspace = nil }
+        return await task.value
+    }
+
+    @MainActor private func prepareWorkspace() async -> Bool {
         let template = host.workspaceTemplate
         guard await host.buildServices.warm(repo: repo, template: template, log: host.support.appendingPathComponent("workspace-setup.log")) else { return false }
         var args = [repo.appendingPathComponent("tools/agent_build.py").path, "clone", template.path, workspace.path]
@@ -649,7 +672,8 @@ final class AgentModel: ObservableObject {
         let found = Codex.cloudBinary() != nil
         guard found != codexInstalled else { return }
         codexInstalled = found
-        if found && building != nil {
+        // Its worker also ends without Codex, and that ends the build: never from here, where nobody would hear of it.
+        if building != nil {
             refreshBuilderAfterBuild = true
             return
         }
@@ -1441,10 +1465,8 @@ final class AgentModel: ObservableObject {
         if let current = building {
             building = nil
             if let mission = current.mission {
-                updateMission(mission) { job in
-                    job.stage = job.artifact == nil ? .failed : .ready
-                    job.detail = job.artifact == nil ? "Build interrupted. Try again when ready." : ""
-                }
+                missionBook.interrupt(mission)
+                missionChanged(mission)
             }
             host.buildServices.builds.finish(current.id)
         }
@@ -1570,11 +1592,11 @@ final class AgentModel: ObservableObject {
             if tool == "deploy_backend" {
                 let name = args["name"] as? String ?? ""
                 let explicitRevision = (args["revision"] as? NSNumber)?.intValue
-                let task = self.building?.task
+                let current = self.building?.id
                 if let b = self.building { self.agent.buildProgress(b.task, "Deploying the \(name) backend on Chariot.") }
                 Task { @MainActor in
                     let (ok, text, url, rev) = await ChariotApps.deploy(name, workspace: self.workspace, publisher: self.publisher, revision: explicitRevision)
-                    if let task, self.building?.task == task {
+                    if let current, self.building?.id == current, let task = self.building?.task {
                         self.building?.backend = (ok, text, url, rev)
                         let progress = ok ? "Deployed backend revision \(rev ?? 0) for \(name)." : text
                         self.agent.buildProgress(task, progress)
@@ -1842,76 +1864,125 @@ final class AgentModel: ObservableObject {
 
     private func restoreMissionBuilds() {
         do {
-            missionBuilds = try missionStore.load()
-            var recovered = missionBuilds
-            for i in recovered.indices {
-                switch recovered[i].stage {
-                case .building, .installing:
-                    if recovered[i].artifact != nil {
-                        recovered[i].stage = .ready
-                        recovered[i].detail = ""
-                    } else {
-                        recovered[i].stage = .failed
-                        recovered[i].detail = "Build interrupted. Try again when ready."
-                    }
-                default: break
-                }
-            }
-            if !recovered.isEmpty { _ = saveMissions(recovered) }
+            let saved = try missionStore.load()
+            if saved.damaged { try missionStore.setAside() }
+            missionsRead(saved.jobs, damaged: saved.damaged)
         } catch {
+            if !missionStoreUnreadable { log("mission builds: \(error.localizedDescription)") }
+            // Damaged: reading it again gives the same. Not opened (a lock, the disk): `tick` tries again.
+            if error is DecodingError, (try? missionStore.setAside()) != nil {
+                missionsRead([], damaged: true)
+                return
+            }
             missionStoreUnreadable = true
             missionBuildError = "Violet Agent couldn’t read the saved builds."
-            log("mission builds: \(error.localizedDescription)")
         }
     }
 
+    private func missionsRead(_ saved: [MissionBuild], damaged: Bool) {
+        let late = missionStoreUnreadable
+        missionStoreUnreadable = false
+        if late { missionBuildError = nil }
+        if damaged {
+            log("mission builds: some could not be read; the file was kept")
+            missionBuildError = "Some earlier builds couldn’t be read. Build them again if you need them."
+        }
+        guard late || damaged || !saved.isEmpty else { return }
+        missionBook.recover(saved)
+        if retireWhenRead { missionBook.retire() }
+        retireWhenRead = false
+        saveMissions()
+        if late {
+            tellPhoneBuilds()
+            runQueuedMission()
+            deliverReadyMission()
+        }
+    }
+
+    /// What happened is in memory already, whatever the disk says. A failed save is tried again (`tick`).
     @discardableResult
-    private func saveMissions(_ jobs: [MissionBuild]) -> Bool {
+    private func saveMissions() -> Bool {
+        // The history that could not be read stays on disk until it can be opened again.
+        guard !missionStoreUnreadable else { return false }
         do {
-            try missionStore.save(jobs)
-            missionBuilds = jobs
-            missionBuildError = nil
+            try missionStore.save(missionBuilds)
+            if missionsUnsaved { missionBuildError = nil }
+            missionsUnsaved = false
             return true
         } catch {
+            if !missionsUnsaved { log("mission builds: \(error.localizedDescription)") }
+            missionsUnsaved = true
             missionBuildError = "Violet Agent couldn’t save the build. Check space on this Mac."
-            log("mission builds: \(error.localizedDescription)")
             return false
         }
     }
 
+    private func updateMission(_ number: UInt64, _ change: (inout MissionBuild) -> Void) {
+        guard missionBook.change(number, change) else { return }
+        missionChanged(number)
+    }
+
+    private func missionChanged(_ number: UInt64) {
+        saveMissions()
+        tellPhoneBuilds(changed: number)
+    }
+
+    /// Tell the phone where its builds are. Nothing is said before its hello: what it understands is in there, and
+    /// the hello is answered with everything.
+    private func tellPhoneBuilds(changed: UInt64? = nil) {
+        guard online, phoneHello else { return }
+        guard phoneTakesBuilds, !missionStoreUnreadable else {
+            missionBook.messages(after: changed).forEach {
+                var message = $0
+                // Not the whole list: the phone keeps what it knows of the others.
+                if phoneTakesBuilds { message["partial"] = true }
+                link.send(message)
+            }
+            return
+        }
+        sendBuilds(missionSync.next(at: Date()))
+    }
+
+    private func sendBuilds(_ sequence: Int) {
+        link.send(["t": "builds", "sequence": sequence, "builds": missionBook.snapshot()])
+    }
+
+    /// Returns what to say to the person who asked.
     @discardableResult
-    private func updateMission(_ number: UInt64, _ change: (inout MissionBuild) -> Void) -> Bool {
-        guard let index = missionBuilds.firstIndex(where: { $0.id == number }) else { return false }
-        var jobs = missionBuilds
-        change(&jobs[index])
-        guard saveMissions(jobs) else { return false }
-        sendMissionStatus(jobs[index])
-        return true
-    }
-
-    private func sendMissionStatus(_ job: MissionBuild) {
-        guard online else { return }
-        link.send(["t": "mission_build", "number": job.id, "title": job.title, "stage": job.stage.rawValue])
-    }
-
-    private func submitMission(_ mission: AppMission) {
-        if let job = missionBuilds.first(where: { $0.id == mission.number }) {
-            sendMissionStatus(job)
-            return
-        }
-        // Always persist the user's intent before starting a worker. A read error
-        // leaves the previous history on disk until it can be opened again.
-        guard !missionStoreUnreadable else {
-            link.send(["t": "mission_build", "number": mission.number, "title": mission.title, "stage": "failed"])
-            return
-        }
-        let job = MissionBuild(mission)
-        if saveMissions(missionBuilds + [job]) {
-            sendMissionStatus(job)
+    private func submitMission(_ mission: AppMission, canRepeat: Bool = true) -> String {
+        let submission = missionBook.submit(mission, canRepeat: canRepeat)
+        switch submission {
+        case .running, .finished:
+            tellPhoneBuilds(changed: mission.number)
+            return submission == .running ? "Violet Agent already has this mission. Its progress appears here."
+                : "Violet Agent already finished this mission."
+        case .new, .again:
+            missionSteps[mission.number] = nil
+            // Always persist the user's intent before starting a worker.
+            guard saveMissions() else {
+                missionBook.refuse(mission.number, missionStoreUnreadable
+                    ? "Violet Agent couldn’t read its saved builds, so it didn’t start this one."
+                    : "Violet Agent couldn’t save this build. Check space on this Mac, then try again.")
+                tellPhoneBuilds(changed: mission.number)
+                return "Your mission could not start. Check Violet Agent on your Mac."
+            }
+            tellPhoneBuilds(changed: mission.number)
             runQueuedMission()
-        } else {
-            link.send(["t": "mission_build", "number": job.id, "title": job.title, "stage": "failed"])
+            return "Your mission was submitted. Its progress will appear here."
         }
+    }
+
+    /// The same phone was paired again (HostModel): builds from before it do not start or install by themselves.
+    func retireMissionsForNewPairing() {
+        retireWhenRead = missionStoreUnreadable
+        guard missionBuilds.contains(where: \.live) else { return }
+        missionDelivery = nil
+        missionReceipts = [:]
+        let running = building?.mission
+        missionBook.retire()
+        saveMissions()
+        if running != nil { buildEnded(false) }
+        tellPhoneBuilds()
     }
 
     /// An app asked for on the Mac (in the chat, or a mission taken on there), built and delivered to this phone the
@@ -2194,14 +2265,20 @@ final class AgentModel: ObservableObject {
     /// whether a build asked for here can run now: the phone paired and the builder signed in
     var canBuildApps: Bool { phone != nil && codexSignIn == .signedIn }
 
-    func retryMission(_ job: MissionBuild) {
-        guard missionBuilds.first(where: { $0.id == job.id })?.stage == .failed else { return }
-        guard updateMission(job.id, {
-            $0.stage = $0.artifact == nil ? .queued : .ready
-            $0.detail = ""
-        }) else { return }
-        if job.artifact != nil { deliverReadyMission() }
-        else { runQueuedMission() }
+    func retryMission(_ number: UInt64) {
+        guard !missionStoreUnreadable, missionBook.retry(number) else { return }
+        missionSteps[number] = nil
+        missionChanged(number)
+        if !started { start() }
+        runQueuedMission()
+        deliverReadyMission()
+    }
+
+    /// Stop this build only: the next one waiting starts, and other phones' builds go on.
+    func stopMission(_ number: UInt64) {
+        guard missionBook.stop(number) else { return }
+        missionChanged(number)
+        if building?.mission == number { buildEnded(false) }
     }
 
     private func runQueuedMission() {
@@ -2225,30 +2302,23 @@ final class AgentModel: ObservableObject {
             guard data.count <= 8 << 20 else { return done(false, "This app is larger than the phone’s install limit.") }
             do { try missionStore.saveArtifact(data, for: number) }
             catch { return done(false, "Violet Agent couldn’t save the compiled app.") }
-            guard updateMission(number, { $0.artifact = artifact }) else {
+            updateMission(number) { $0.artifact = artifact }
+            guard !missionsUnsaved else {
+                updateMission(number) { $0.artifact = nil }
                 return done(false, "Violet Agent couldn’t record the compiled app.")
             }
             done(true, "Saved for delivery by Violet Agent. Delivery is independent of this build session.")
         }
     }
 
-    private func finishMissionBuild(_ number: UInt64, cancelled: Bool) {
-        updateMission(number) { job in
-            if job.artifact != nil {
-                job.stage = .ready
-                job.detail = ""
-            } else {
-                job.stage = .failed
-                job.detail = cancelled ? "Build stopped." : "The builder didn’t save an app for delivery."
-                let reply = builderReply.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !reply.isEmpty { job.detail += " " + String(Self.stripURLs(reply).prefix(360)) }
-            }
-        }
+    private func finishMissionBuild(_ number: UInt64) {
+        missionBook.finish(number, reply: Self.stripURLs(builderReply.trimmingCharacters(in: .whitespacesAndNewlines)))
+        missionChanged(number)
     }
 
     private func deliverReadyMission() {
         guard online, phoneHello, let peer = phone?.key, missionDelivery == nil, installs.isEmpty,
-              let job = missionBuilds.first(where: { $0.stage == .ready }) else { return }
+              let job = missionBook.nextReady else { return }
         guard let artifact = job.artifact,
               let data = try? Data(contentsOf: missionStore.artifact(for: job.id)),
               !data.isEmpty, data.count <= 8 << 20 else {
@@ -2257,25 +2327,27 @@ final class AgentModel: ObservableObject {
                 $0.stage = .failed
                 $0.detail = "The saved app is missing. Retry to rebuild it."
             }
-            if missionBuilds.first(where: { $0.id == job.id })?.stage == .failed { deliverReadyMission() }
+            deliverReadyMission()
             return
         }
-        guard updateMission(job.id, { $0.stage = .installing }) else { return }
         let token = UUID()
-        missionDelivery = (job.id, token)
+        missionDelivery = (job.id, token, false, false)
+        missionReceipts[token] = (job.id, job.tries)
+        updateMission(job.id) { $0.stage = .installing }
         let completion: (Bool, String) -> Void = { [weak self] ok, detail in
-            guard let self, self.phone?.key == peer, self.missionDelivery?.token == token else { return }
+            guard let self, self.phone?.key == peer, let delivery = self.missionDelivery, delivery.token == token else { return }
             self.missionDelivery = nil
-            let saved = self.updateMission(job.id) {
-                $0.stage = ok ? .installed : self.online ? .failed : .ready
-                $0.detail = self.online ? detail : ""
+            if ok {
+                self.missionInstalled(job.id, attempt: job.tries)
+            } else {
+                // Without its phone it is not refused, only not delivered yet.
+                let refused = self.online && !delivery.cut
+                self.updateMission(job.id) {
+                    $0.stage = refused ? .failed : .ready
+                    $0.detail = refused ? detail : ""
+                }
             }
-            // The receipt is written before removing the staged payload.
-            if saved && ok {
-                try? FileManager.default.removeItem(at: self.missionStore.artifact(for: job.id))
-                self.refreshAppBackends()
-            }
-            if saved { self.deliverReadyMission() }
+            self.deliverReadyMission()
         }
         AppBuildDeployPipeline.deploy(
             AppBuildDeployPipeline.DeployRequest(
@@ -2291,6 +2363,36 @@ final class AgentModel: ObservableObject {
             on: self,
             completion: completion
         )
+    }
+
+    /// AppBuildDeployPipeline: this delivery goes straight into the emulator.
+    func missionDeliversDirectly(_ token: UUID?) {
+        if let token, missionDelivery?.token == token { missionDelivery?.direct = true }
+    }
+
+    private func missionInstalled(_ number: UInt64, attempt: Int) {
+        guard missionBook.installed(number, attempt: attempt) else { return }
+        missionChanged(number)
+        // The saved app goes only once it is written down that the phone has it.
+        if !missionsUnsaved { try? FileManager.default.removeItem(at: missionStore.artifact(for: number)) }
+        refreshAppBackends()
+    }
+
+    /// Nothing sent over an earlier connection arrives any more: end it now rather than at its timeout. A build's
+    /// app goes again on the next one.
+    private func cutOffInstalls() {
+        if missionDelivery?.direct == true {
+            missionDelivery?.cut = true
+        } else if let delivery = missionDelivery {
+            missionDelivery = nil
+            updateMission(delivery.number) {
+                $0.stage = .ready
+                $0.detail = ""
+            }
+        }
+        let interrupted = installs
+        installs.removeAll()
+        for (name, (_, done)) in interrupted { log("install of \(name) cut off"); done(["ok": false, "error": "the phone went offline during the transfer"]) }
     }
 
     private func startBuild(_ task: Int, _ request: String, mission: UInt64? = nil) {
@@ -2316,11 +2418,10 @@ final class AgentModel: ObservableObject {
                 guard let self, self.building?.id == build.id else { return }
                 self.building?.running = true
                 if let mission {
-                    guard self.updateMission(mission, { $0.stage = .building }) else {
-                        self.buildEnded(false)
-                        return
-                    }
+                    self.updateMission(mission) { $0.stage = .building }
                 }
+                // A build that hangs before it starts would hold every other one up. The first setup can be slow.
+                self.limit(build.id, minutes: 30, writing: false, "The app workspace is still being set up on this Mac.")
                 guard await self.ensureWorkspace() else {
                     if self.building?.id == build.id {
                         self.builderReply = "The private app workspace could not be prepared."
@@ -2329,14 +2430,9 @@ final class AgentModel: ObservableObject {
                     return
                 }
                 guard self.building?.id == build.id else { return }
+                self.building?.writing = true
+                self.limit(build.id, minutes: 15, writing: true, "The build reached its time limit.")
                 self.runBuild(build.id)
-                if mission != nil {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 15 * 60) { [weak self] in
-                        guard let self, self.building?.id == build.id else { return }
-                        self.builderReply = "The build reached its time limit."
-                        self.buildEnded(false)
-                    }
-                }
             }
         }
         if mission == nil && host.buildServices.builds.queued > 0 {
@@ -2346,6 +2442,15 @@ final class AgentModel: ObservableObject {
         // completed build must never spend an offer meant for a slow build.
         DispatchQueue.main.asyncAfter(deadline: .now() + CodexBuildOffers.buildDelay) { [weak self] in
             self?.offerCodex(for: build.id)
+        }
+    }
+
+    private func limit(_ id: UUID, minutes: Double, writing: Bool, _ why: String) {
+        guard building?.mission != nil else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + minutes * 60) { [weak self] in
+            guard let self, let build = self.building, build.id == id, build.writing == writing else { return }
+            self.builderReply = why
+            self.buildEnded(false)
         }
     }
 
@@ -2417,7 +2522,7 @@ final class AgentModel: ObservableObject {
         host.buildServices.builds.finish(b.id)
         idleBuilder?.cancel()
         if let mission = b.mission {
-            finishMissionBuild(mission, cancelled: b.cancelled)
+            finishMissionBuild(mission)
             reapBuilder()
             if refreshBuilderAfterBuild {
                 refreshBuilderAfterBuild = false
@@ -2539,6 +2644,8 @@ final class AgentModel: ObservableObject {
 
     @discardableResult
     func tick() -> Bool {
+        if missionStoreUnreadable { restoreMissionBuilds() }
+        if missionsUnsaved { saveMissions() }
         let changedBro = (backendKind == .bro) ? reconcileBroAvailability() : false
         if !started {
             if changedBro {
@@ -2546,6 +2653,13 @@ final class AgentModel: ObservableObject {
                 return true
             }
             return false
+        }
+        if online, !phoneHello, helloWatch.ask(at: Date()) {
+            log("the phone's hello did not arrive: asking again")
+            link.send(["t": "hello_again"])
+        }
+        if online, phoneHello, phoneTakesBuilds, installs.isEmpty, missionSync.again(at: Date()) {
+            sendBuilds(missionSync.sequence)
         }
         // Keep a disconnected phone's worker briefly for reconnects and background results.
         if !online, phone?.isPrimary != true, let idleSince, Date().timeIntervalSince(idleSince) > 600,
@@ -2588,6 +2702,7 @@ final class AgentModel: ObservableObject {
 
     func close() {
         detach()
+        if missionsUnsaved { saveMissions() }
         link.stop()
     }
 
@@ -2615,10 +2730,12 @@ final class AgentModel: ObservableObject {
             }
             if online != up {
                 phoneHello = false
+                phoneTakesBuilds = false
                 phoneHelloDone = false
             }
             online = up
             if let key = phone?.key { host.ownerOS.linkChanged(key) }
+            if up { helloWatch.connected(at: Date()) }
             idleSince = up ? nil : Date()
             refreshLocalModels()
             if up { start() }
@@ -2629,21 +2746,11 @@ final class AgentModel: ObservableObject {
                 handsetDictation.cancel()
                 shield.setEnabled(false)
                 disconnectPublisher()
-                // A transfer in flight is lost with the link: fail it now rather than at its timeout.
-                let interrupted = installs
-                installs.removeAll()
-                for (name, (_, done)) in interrupted { log("install of \(name) cut off"); done(["ok": false, "error": "the phone went offline during the transfer"]) }
+                cutOffInstalls()
                 if !overlayStatusWaiters.isEmpty {
                     let waiters = overlayStatusWaiters
                     overlayStatusWaiters.removeAll()
                     for w in waiters { w(false, "Violet phone went offline while waiting for overlay enrollment.") }
-                }
-                if let delivery = missionDelivery {
-                    missionDelivery = nil
-                    updateMission(delivery.number) {
-                        $0.stage = .ready
-                        $0.detail = ""
-                    }
                 }
                 phoneAppsSyncing = false
                 phoneAppsSyncedLive = false
@@ -3052,23 +3159,26 @@ final class AgentModel: ObservableObject {
     private func failHandsetTexts(_ reason: String) {
         if let id = activeHandsetText { finishHandsetText(id, error: reason) }
         guard let scope = handsetTexts.conversation else { return }
-        for turn in handsetTexts.turns where turn.state == "queued" {
-            try? handsetTexts.update(turn.id, state: "error", error: reason)
+        // An app mission does not need the assistant, only the builder: it goes on.
+        for turn in handsetTexts.turns where turn.state == "queued" && AppMission(brief: turn.text) == nil {
+            handsetTexts.fail(turn.id, reason)
             sendHandsetReceipt(turn.id, scope: scope, error: reason)
         }
+        if handsetTexts.next != nil { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.drainHandsetTexts() } }
     }
 
     private func drainHandsetTexts() {
         guard started, phone != nil, activeHandsetText == nil, let turn = handsetTexts.next else { return }
         let cloudText = backendKind == .codex && usesTypedChat
-        guard canCompose || cloudText else {
+        let mission = AppMission(brief: turn.text)
+        guard mission != nil || canCompose || cloudText else {
             if voiceStarting || downloadingVoiceModels || workspacePreparing {
                 // Accepted turns remain durable while the selected runtime starts.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.drainHandsetTexts() }
             } else { failHandsetTexts(phoneVoiceUnavailable ?? "The assistant is unavailable on your Mac.") }
             return
         }
-        if cloudText, codexSignIn != .signedIn {
+        if mission == nil, cloudText, codexSignIn != .signedIn {
             failHandsetTexts("Sign in to ChatGPT on your Mac.")
             return
         }
@@ -3090,11 +3200,10 @@ final class AgentModel: ObservableObject {
         handsetTextTimeout?.cancel()
         handsetTextTimeout = timeout
         DispatchQueue.main.asyncAfter(deadline: .now() + 180, execute: timeout)
-        if let mission = AppMission(brief: turn.text) {
+        if let mission {
             // Mission submission owns its existing build/status presentation.
             sendHandsetTranscript(user: true, text: turn.text, final: true, messageID: turn.id)
-            submitMission(mission)
-            let reply = "Your mission was submitted. Its progress will appear here."
+            let reply = submitMission(mission)
             sendHandsetTranscript(user: false, text: reply, final: true, messageID: turn.id)
             finishHandsetText(turn.id, reply: reply)
         } else if cloudText {
@@ -3347,9 +3456,11 @@ final class AgentModel: ObservableObject {
             if o["version"] != nil {
                 ownerOSPhone = OwnerOSPhone(hello: o)
                 phoneHello = true
+                helloWatch.heard()
                 phoneHelloDone = true
+                phoneTakesBuilds = o["build_snapshot"] != nil
+                tellPhoneBuilds()
                 runQueuedMission()
-                missionBuilds.suffix(12).forEach(sendMissionStatus)
                 if let p = phone, p.relay != PhoneLink.emulatorRelay, host.physicalPhone?.key == p.key,
                    let twinSupported = o["twin"] as? Bool, twinSupported,
                    let gen = PhoneTwinSyncEngine.parseUInt64(o["state_generation"]) {
@@ -3472,7 +3583,7 @@ final class AgentModel: ObservableObject {
                         guard let self, self.handsetTexts.conversation == scope,
                               self.handsetTexts.turns.contains(where: { $0.id == id && $0.state == "queued" }) else { return }
                         let why = "Could not start. Check your Mac."
-                        try? self.handsetTexts.update(id, state: "error", error: why)
+                        self.handsetTexts.fail(id, why)
                         self.sendHandsetReceipt(id, scope: scope, error: why)
                     }
                     drainHandsetTexts()
@@ -3484,7 +3595,8 @@ final class AgentModel: ObservableObject {
             } else if let text = o["text"] as? String, !text.isEmpty, text.utf8.count <= 4096 {
                 // Older phone builds have no receipt support. Keep their existing mission route
                 // and show a useful response if the selected assistant is still starting.
-                if let mission = AppMission(brief: text) { submitMission(mission) }
+                // They also cannot tell a repeated message from a new request.
+                if let mission = AppMission(brief: text) { submitMission(mission, canRepeat: false) }
                 else if canCompose { agent.text(text, origin: .phone) }
                 else { sendPhoneVoiceNotice(phoneVoiceUnavailable ?? "The assistant is starting on your Mac. Try again shortly.") }
             }
@@ -3503,9 +3615,20 @@ final class AgentModel: ObservableObject {
                 if m["type"] as? String == "stopped" { log("the phone's player stopped: \(m)") }
                 agent.client(m)
             }
+        case "builds_applied":
+            if let sequence = o["sequence"] as? Int { missionSync.confirm(sequence) }
         case "installed":
             let name = o["name"] as? String ?? ""
-            if let request = o["request"] as? String, installs[name]?.0.uuidString != request { return }
+            let request = (o["request"] as? String).flatMap { UUID(uuidString: $0) }
+            let delivered = request.flatMap { missionReceipts.removeValue(forKey: $0) }
+            if o["request"] != nil, installs[name]?.0 != request {
+                // Later than Violet Agent waited. The app is on the phone all the same.
+                if let delivered, o["ok"] as? Bool == true {
+                    missionInstalled(delivered.number, attempt: delivered.attempt)
+                    refreshPhoneApps()
+                }
+                return
+            }
             if let (_, done) = installs.removeValue(forKey: name) {
                 done(o)
             }
@@ -3834,6 +3957,8 @@ final class AgentModel: ObservableObject {
         )
     }
 
+    private static let unconfirmedInstall = "Your phone didn’t confirm the install, so the app may already be there."
+
     private func installArtifact(_ artifact: MissionBuild.Artifact, data: Data,
                                  args: [String: Any], fromBuilder: Bool,
                                  delivery: UUID? = nil, launchOnSuccess: Bool = false,
@@ -3880,11 +4005,11 @@ final class AgentModel: ObservableObject {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 8) { self.log("typed request: \(next)"); self.agent.text(next, origin: .macText) }
             }
             done(ok, ok ? "Installed \(title) on the phone. It has an icon on the phone's Home screen and survives a restart; the user can tap Open \(title) in the agent."
-                     : "The phone could not install it: \(error)")
+                     : error == Self.unconfirmedInstall ? error : "The phone could not install it: \(error)")
         }
         let app = { [weak self] in
             guard let self, delivery == nil || (self.missionDelivery?.token == delivery && self.online) else { return }
-            self.send(name: name, title: title, data: data, timeout: 90) { ok, error in finish(ok, error) }
+            self.send(name: name, title: title, data: data, timeout: 90, request: delivery) { ok, error in finish(ok, error) }
         }
         if python && phonePython == nil {
             // Not known yet (the phone's hello may still be on its way): ask it.
@@ -3911,7 +4036,7 @@ final class AgentModel: ObservableObject {
             finish(ok, ok ? "Installed \(title) on the phone, but Python on the phone is new: ask the user to restart the phone (hold the power button) before opening \(title)." : error)
         }
         if python && pythonAfterRestart {
-            send(name: name, title: title, data: data, timeout: 90) { ok, error in afterRestart(ok, error) }
+            send(name: name, title: title, data: data, timeout: 90, request: delivery) { ok, error in afterRestart(ok, error) }
         } else if python && (phonePython != true || (!phoneChecksPython && !pythonCurrent()) ||
                              (AppManifest.needsNetwork(data) && !(phonePythonHTTPS ?? pythonCurrent()))) {
             installPython { [weak self] ok, error in
@@ -3921,7 +4046,7 @@ final class AgentModel: ObservableObject {
                                   (error.contains("no room") ? ". The phone's app space is full: say so; the voice agent can offer to remove apps." : ""))
                 }
                 if error == "after-restart" {
-                    self?.send(name: name, title: title, data: data, timeout: 90) { ok, error in afterRestart(ok, error) }
+                    self?.send(name: name, title: title, data: data, timeout: 90, request: delivery) { ok, error in afterRestart(ok, error) }
                 } else {
                     app()
                 }
@@ -4048,9 +4173,10 @@ final class AgentModel: ObservableObject {
     /// A bulk record's payload: twelve direct-path fragments less its header.
     static let bulkPiece = 12 * 1200 - 64
 
-    private func send(name: String, title: String, data: Data, timeout: Double, _ done: @escaping (Bool, String) -> Void) {
+    /// `request`: the delivery it belongs to, which the phone's answer names.
+    private func send(name: String, title: String, data: Data, timeout: Double, request delivery: UUID? = nil, _ done: @escaping (Bool, String) -> Void) {
         guard installs[name] == nil else { return done(false, "an install for this app is already in progress") }
-        let request = UUID()
+        let request = delivery ?? UUID()
         // Raw DEFLATE halves a Rust program; the phone's link is the slow part.
         let packed = (try? (data as NSData).compressed(using: .zlib) as Data) ?? data
         let deflated = packed.count < data.count * 9 / 10
@@ -4073,9 +4199,10 @@ final class AgentModel: ObservableObject {
             let ok = o["ok"] as? Bool ?? false
             done(ok, ok && o["restart"] as? Bool == true ? "after-restart" : o["error"] as? String ?? "unknown error")
         })
-        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
+        // The whole app is only queued by now, and a slow connection can still be sending it: give it 32 KB/s.
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout + Double(wire.count) / 32_000) { [weak self] in
             guard self?.installs[name]?.0 == request else { return }
-            if let (_, d) = self?.installs.removeValue(forKey: name) { d(["ok": false, "error": "the phone did not answer"]) }
+            if let (_, d) = self?.installs.removeValue(forKey: name) { d(["ok": false, "error": ["python", "violetfont"].contains(name) ? "the phone did not answer" : Self.unconfirmedInstall]) }
             self?.deliverReadyMission()
         }
     }

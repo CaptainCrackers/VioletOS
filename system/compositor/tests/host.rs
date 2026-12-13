@@ -1886,6 +1886,26 @@ fn in_studio_the_screenshots_keys_are_where_its_card_draws_them() {
 }
 
 #[test]
+fn closing_mask_matches_the_full_painter() {
+    let mut hw = Fake::new();
+    let mut d = ui::Droplet::new();
+    d.tone = 0xffdc_caff;
+    for way in [0.0, -0.04, -0.128, -0.29, -0.51, -0.819, -0.98] {
+        d.track(way, false);
+        let o = d.outline();
+        hw.screen[..PIXELS].fill(0);
+        let mut pen = ui::Pen::new(&mut hw, SCREEN);
+        ui::paint_droplet(&mut pen, &d, &o, None, false, true);
+        for y in trusted::BAND_H..H {
+            let mut row = [0xdead_beef; W as usize];
+            ui::side_mask(&mut row, 0, y, &d, &o);
+            let at = (y * W) as usize;
+            assert!(row == hw.screen[at..at + W as usize], "way={way} row={y}");
+        }
+    }
+}
+
+#[test]
 fn alpha_overlay_porter_duff_and_head_fade() {
     let mut hw = Fake::new();
     // Transparent DMA0 canvas (`0x0000_0000` background).
@@ -1942,6 +1962,7 @@ fn fogona_alpha_blended_dma0_full_vig0_and_decoupled_flips() {
         fb_dirty: bool,
         fb_stale: [Damage; 2],
         alpha_clean_h: [u32; 2],
+        copied_pixels: u64,
         zc_hw_active: bool,
         zc_vig0_rect: Option<Rect>,
         zc_vig0_buf: usize,
@@ -1975,6 +1996,7 @@ fn fogona_alpha_blended_dma0_full_vig0_and_decoupled_flips() {
                 fb_dirty: false,
                 fb_stale: [Damage::new(), s1],
                 alpha_clean_h: [0; 2],
+                copied_pixels: 0,
                 zc_hw_active: false,
                 zc_vig0_rect: None,
                 zc_vig0_buf: 0,
@@ -2022,7 +2044,7 @@ fn fogona_alpha_blended_dma0_full_vig0_and_decoupled_flips() {
             if self.zc_target.is_some() {
                 let copy_limit = self.alpha_clean_h[front].min(max_h);
                 if max_h > copy_limit {
-                    let y0 = trusted::BAND_H.min(max_h).max(copy_limit);
+                    let y0 = planes::alpha_clear_start(trusted::BAND_H, copy_limit, self.alpha_clean_h[back], self.fb_dirty);
                     if y0 < max_h {
                         let clear_r = Rect::new(0, y0, W, max_h);
                         self.fb[back][(y0 * W) as usize..(max_h * W) as usize].fill(0);
@@ -2047,6 +2069,7 @@ fn fogona_alpha_blended_dma0_full_vig0_and_decoupled_flips() {
                 }
                 self.fb_stale[back].subtract(copy_rect);
                 for p in sync.rects() {
+                    self.copied_pixels += p.area();
                     for y in p.y0..p.y1 {
                         let a = (y * W + p.x0) as usize;
                         let b = (y * W + p.x1) as usize;
@@ -2198,6 +2221,13 @@ fn fogona_alpha_blended_dma0_full_vig0_and_decoupled_flips() {
             }
             self.fb_dirty = true;
         }
+        fn scanout_pair_ready(&self) -> bool {
+            self.scanout_ready() && self.zc_pending.is_none()
+        }
+        fn scanout_replaced_overlay(&mut self, height: u32) {
+            self.alpha_clean_h[self.fb_back & 1] = height;
+            self.scanout_wrote(Rect::new(0, 0, W, height));
+        }
         fn scanout_sync_back(&mut self) {
             if self.fb_pending.is_some() {
                 return;
@@ -2335,6 +2365,95 @@ fn fogona_alpha_blended_dma0_full_vig0_and_decoupled_flips() {
             protocol::OK
         }
         fn kdf_iterations(&mut self) -> u32 { 1 }
+    }
+
+    // When the tab grows, sync prepares the newly visible rows before
+    // painting. Commit syncs again. It must preserve the fresh paint, but
+    // a later shrink and regrowth must not resurrect the old tab.
+    {
+        let mut b = ZcAlphaBoard::new();
+        b.zc_target = Some((SCREEN, 0));
+        let mark = (640 * W + 710) as usize;
+        for (height, paint) in [(720, true), (840, false), (128, false), (720, false)] {
+            b.set_overlay_height(height);
+            b.scanout_sync_back();
+            if height == 720 {
+                assert_eq!(b.scanout()[mark], 0, "newly exposed rows must start transparent");
+            }
+            if paint {
+                b.scanout()[mark] = 0xff00_0000;
+            }
+            b.scanout_wrote(Rect::new(0, 0, W, height));
+            b.scanout_commit();
+            let (front, _) = b.fb_pending.take().unwrap();
+            b.fb_front = front;
+            b.fb_back = 1 - front;
+            b.zc_pending = None;
+            if height > 640 {
+                let expected = if paint || height == 840 { 0xff00_0000 } else { 0 };
+                assert_eq!(b.fb[front][mark], expected, "overlay height {height}");
+            }
+        }
+    }
+
+    // A partial fade still occupies DMA0 when the runtime submits Home.
+    // At no latch may Home shine through the body, even after a delayed IRQ.
+    if cfg!(band_over_app) {
+        let mut b = ZcAlphaBoard::new();
+        let mut d = server::Display::new();
+        let mut sync = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SYNC, protocol::SYNC_FOCUSED | protocol::SYNC_APP);
+        sync.put_text(b"AGENT");
+        d.call(&mut b, server::OPEN, sync);
+        b.fill_open_gpu(0, SCREEN, 0xff00_0000);
+        b.fill_open_gpu(1, SCREEN, 0xffee_eeec);
+        let mut show = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SHOW, 0);
+        show.arg = (H << 16) | W;
+        assert_eq!(d.call(&mut b, server::OPEN, show).op, protocol::OK);
+        b.vsync(&mut d);
+        let mut lip = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_LIP, protocol::LIP_HOLD);
+        lip.data[1] = 1;
+        lip.arg = (-0.06f32).to_bits();
+        assert_eq!(d.call(&mut b, server::OPEN, lip).op, protocol::OK);
+        assert!(b.fb_pending.is_some());
+        lip.arg = (-0.128f32).to_bits();
+        d.call(&mut b, server::OPEN, lip);
+        show.data[0] = 1;
+        assert_eq!(d.call(&mut b, server::OPEN, show).op, protocol::OK);
+        assert!(b.zc_pending.is_none(), "Home cannot latch with the preceding translucent mask");
+        b.now += 45_000_000;
+        b.clock += 45_000;
+        d.tick(&mut b);
+        assert!(!d.comp.back().ready, "the unsubmitted surface is still in use");
+        lip.arg = (-0.3f32).to_bits();
+        d.call(&mut b, server::OPEN, lip);
+        assert!(b.vsync(&mut d));
+        assert_eq!(b.shown_pixel(650, 640), 0xff00_0000);
+        assert!(b.fb_pending.is_some() && b.zc_pending.is_some());
+        assert!(b.vsync(&mut d));
+        assert_eq!(b.shown_pixel(650, 640), 0xff00_0000);
+        assert_eq!(b.shown_pixel(20, 640), 0xffee_eeec);
+        assert!(d.comp.back().ready);
+
+        // A header update between touch samples must not read the entire
+        // previous mask back from scanout and stall the next move.
+        b.copied_pixels = 0;
+        b.now += 20_000_000;
+        b.clock += 20_000;
+        sync.data[24..28].copy_from_slice(&0x8000_0134u32.to_le_bytes());
+        assert_eq!(d.call(&mut b, server::OPEN, sync).op, protocol::OK);
+        assert!(b.vsync(&mut d));
+        assert_eq!(b.copied_pixels, 0);
+        assert_eq!(b.shown_pixel(650, 640), 0xff00_0000);
+
+        // Conversely, the mask cannot run ahead while VIG0 is retiring.
+        b.zc_pending = Some((0xff, b.clock));
+        show.data[0] = 0;
+        assert_eq!(d.call(&mut b, server::OPEN, show).op, protocol::OK);
+        assert!(b.fb_pending.is_none());
+        assert!(b.vsync(&mut d));
+        assert!(b.fb_pending.is_some() && b.zc_pending.is_some());
+        assert!(b.vsync(&mut d));
+        assert!(d.comp.back().ready);
     }
 
     let mut b = ZcAlphaBoard::new();

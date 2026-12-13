@@ -1004,6 +1004,47 @@ pub fn firmware_map(
     Ok(found)
 }
 
+/// Slotted partitions on the boot LUN that neither OTA nor ABL's slot check
+/// requires. The offline reader reports them so an audit can tell a blank peer.
+#[allow(dead_code)]
+pub const EXTRA_BOOT_LUN_PARTS: [&str; 7] =
+    ["modem", "fsg", "dsp", "bluetooth", "logo", "cmnlib", "cmnlib64"];
+
+/// Locate the extra partitions. Absent names stay `None`. Call after
+/// `firmware_map` accepted this LUN, which checks both copies, the CRCs and
+/// every extent for overlaps.
+#[allow(dead_code)]
+pub fn extra_map(
+    d: &mut (impl Media + ?Sized),
+    capacity: u32,
+    target: BootSlot,
+) -> Result<[Option<FirmwarePart>; EXTRA_BOOT_LUN_PARTS.len()], ()> {
+    let gpt = ValidGpt::load(d, capacity)?;
+    let mut found = [None; EXTRA_BOOT_LUN_PARTS.len()];
+    for i in 0..gpt.bytes.div_ceil(512) {
+        let sector = d.get(gpt.primary.entries + i)?;
+        let n = (gpt.bytes - i * 512).min(512) as usize;
+        for e in sector[..n].chunks_exact(128) {
+            if e[..16] == [0; 16] {
+                continue;
+            }
+            for (slot, name) in found.iter_mut().zip(EXTRA_BOOT_LUN_PARTS) {
+                if !name_matches_suffixed(&e[56..128], name, target) {
+                    continue;
+                }
+                let (first, last) = (u64le(e, 32), u64le(e, 40));
+                if slot.is_some() || first < gpt.first || first > last || last > gpt.end {
+                    return Err(());
+                }
+                *slot = Some(FirmwarePart {
+                    name, first: first as u32, blocks: (last - first + 1) as u32, attr: e[54],
+                });
+            }
+        }
+    }
+    Ok(found)
+}
+
 fn verify_lun_partitions(
     d: &mut (impl Media + ?Sized),
     capacity: u32,

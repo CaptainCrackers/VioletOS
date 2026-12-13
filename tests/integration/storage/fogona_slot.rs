@@ -2091,3 +2091,19 @@ fn fogona_ab_updater_enforces_96_mib_and_partition_capacity_ceiling() {
     }
     let _ = stamp_a2;
 }
+
+#[test]
+fn extra_map_reports_peers_and_refuses_ambiguous_entries() {
+    use slot_health::{extra_map, BootSlot};
+    let part = |name, first_blk, last_blk, attr| PartSpec { name, guid: active_guid_for(1), first_blk, last_blk, attr };
+    let mut lun = build_gpt_lun(128, &[part("modem_b", 4, 11, 4), part("fsg_b", 12, 12, 0), part("modem_a", 13, 14, 0)]);
+    let map = extra_map(&mut lun, 128, BootSlot::B).unwrap();
+    let modem = map[0].unwrap();
+    assert_eq!((modem.name, modem.first, modem.blocks, modem.attr), ("modem", 4, 8, 4));
+    assert_eq!(map[1].unwrap().blocks, 1);
+    assert!(map[2..].iter().all(Option::is_none));
+    let mut twice = build_gpt_lun(128, &[part("modem_b", 4, 5, 0), part("modem_b", 6, 7, 0)]);
+    assert!(extra_map(&mut twice, 128, BootSlot::B).is_err());
+    let mut outside = build_gpt_lun(128, &[part("modem_b", 4, 127, 0)]);
+    assert!(extra_map(&mut outside, 128, BootSlot::B).is_err());
+}

@@ -1262,7 +1262,7 @@ impl Display {
             _ => Message::error(INVALID),
         };
         self.settle(hw, now);
-        hw.scanout_commit();
+        self.commit(hw);
         if m.key == SCREEN_SHOW || m.key == SCREEN_BACK {
             // The surface to draw next, after the layer and scanout flip are settled.
             // With copied double-buffered scanout (`SCANOUT[0/1]`), Open's OTHER
@@ -1361,6 +1361,22 @@ impl Display {
         self.check_fp(hw, now);
         self.comp.frame_done(hw, true);
         self.settle(hw, now);
+        self.commit(hw);
+    }
+
+    // A Home/Agent swap changes what the opaque part of the liquid hides.
+    // Keep that surface staged until draw can also write the matching mask.
+    // Ordinary app frames still flip independently of the status band.
+    fn commit(&mut self, hw: &mut impl Board) {
+        if self.comp.pair_overlay {
+            if let Some((_, since)) = &mut self.comp.pending {
+                if !hw.scanout_pair_ready() {
+                    return;
+                }
+                *since = hw.ticks();
+            }
+            self.comp.pair_overlay = false;
+        }
         hw.scanout_commit();
     }
 
@@ -1653,6 +1669,10 @@ impl Display {
                 }
                 // going back to 1 over the app under it: the agent's page is in the surface now
                 self.droplet.page_in();
+                if self.droplet.lip_p().is_some() && self.comp.pending.is_some() && hw.open_layer_alpha() && !hw.scanout_pair_ready() {
+                    self.comp.pair_overlay = true;
+                    self.drop_force = true;
+                }
                 let did_compose = self.comp.budget.frames != saved.frames;
                 let mut a = Message::result(0);
                 if did_compose {
@@ -2520,6 +2540,14 @@ impl Display {
         let cover = self.droplet.covers();
         if cover != self.droplet_cover {
             self.droplet_cover = cover;
+            if cover && self.comp.layer.is_some() {
+                // sync_layer copies the bare app into scanout, replacing the entire
+                // alpha overlay. Rebuild the tab and header with that copy (even
+                // if deferred until a flip retires). Neither the swept spans nor
+                // edge blending may assume any of the held tab survived.
+                *printed() = ui::Droplet::new();
+                self.drop_force = true;
+            }
             // covered, the app's contact under it reaches no one: it is owed a lift
             if self.comp.scene.set_cover(cover || mode != Mode::App || self.ask_out_ns != 0) == Some(OPEN) {
                 self.lift_owed = true;
@@ -2664,7 +2692,7 @@ impl Display {
     #[inline(never)]
     fn print_overlays<B: Board>(&mut self, hw: &mut B, mode: Mode, now: u64) {
         // (the buffer to write is still waiting for its flip: next time, with all that is dirty)
-        if !hw.scanout_ready() {
+        if !hw.scanout_ready() || (self.comp.pair_overlay && !hw.scanout_pair_ready()) {
             return;
         }
         // the liquid over the client's rows: no layer over scanout while it shows unless hardware
@@ -2692,10 +2720,10 @@ impl Display {
         if self.drawn_band != Some(band) {
             self.band_dirty = true;
         }
-        // An Agent reveal normally draws only the expanding shape. With live voice
-        // or privacy lamps, reconstruct the top from the clean source on every frame.
+        // A layer copy loses the whole header. Otherwise only the advancing
+        // shape needs painting on copied scanout.
         let launching = self.droplet.phase == ui::droplet::LAUNCH;
-        let keep_header = alpha_layer && (self.voice.active || self.band.indicators & 7 != 0);
+        let keep_header = self.drop_force || (alpha_layer && (self.voice.active || self.band.indicators & 7 != 0));
         let left = self.comp.overlay_left;
         let top = self.comp.top_wanted;
         let ring_left = self.comp.ring_left;
@@ -2703,8 +2731,15 @@ impl Display {
         let app = !left.is_empty() || (top && (!launching || keep_header)) || ring_left;
         let force = self.drop_force || entering_alpha;
         let due = (self.band_dirty || self.drop_dirty) && (self.pace.after(self.frame_now, self.printed_frame) || (self.print_at != 0 && now >= self.print_at));
+        // On Fogona the old mask is in uncached scanout. Reading it back
+        // across the full row envelope costs more than writing a fresh one.
+        // This includes voice-only updates between touch reports. Otherwise
+        // even a tiny change to the header first reads the entire old mask.
+        let replace = alpha_layer && hw.scanout_double_buffered() && self.droplet.lip_p().is_some() && !self.droplet.waiting();
         if !app && !force && !due {
-            hw.scanout_sync_back();
+            if !replace {
+                hw.scanout_sync_back();
+            }
             return;
         }
         let drawn_now = self.droplet.visible() && !self.droplet.waiting();
@@ -2739,6 +2774,10 @@ impl Display {
         job.buf = buf;
         job.alpha_overlay = alpha_layer;
         job.cached = hw.open_surface_rows(buf, 0, 0).is_some();
+        if replace {
+            job.band = true;
+            job.drop = true;
+        }
         let (jb, jd) = (job.band, job.drop);
         // its rows: the band's, and the liquid's as it stands and as it was printed
         let band_span = if jb { (0, job.band_rows) } else { (H, 0) };
@@ -2759,12 +2798,13 @@ impl Display {
                 drop_span = hull(drop_span, (a, b));
             }
         }
+        let height = rows_rendered.max(drop_span.1).min(H);
         if alpha_layer {
-            hw.set_overlay_height(rows_rendered.max(drop_span.1).min(H));
+            hw.set_overlay_height(height);
         }
-        // what is printed over reads what lies under it: the buffer as it will be shown (and
-        // extends alpha clear below BAND_H if `dma_h > BAND_H`)
-        hw.scanout_sync_back();
+        if !replace {
+            hw.scanout_sync_back();
+        }
         if job.top {
             let c = cols();
             if drawn_now { ui::reach_columns(&self.droplet, &mut c[0]) } else { c[0].fill(0.0) }
@@ -2779,7 +2819,15 @@ impl Display {
         let mut pixels = 0u64;
         let (mut band_done, mut drop_done) = (false, false);
         let mut rows = (H, 0);
-        if app || force {
+        if replace {
+            let c = cols();
+            let cn = if job.top { Some(&c[0][..]) } else { None };
+            for y in 0..height {
+                pixels += self.compose_row(hw, y, 0, W, job, cn, y < job.band_rows) as u64;
+            }
+            rows = (0, height);
+            (band_done, drop_done) = (true, true);
+        } else if app || force {
             // what the composition left is given back now (the rest of the frame is on the
             // screen already): in the beam's order, never waiting long (no wait on double-buffered `SCANOUT[back]`)
             let (y0, y1) = hull(band_span, drop_span);
@@ -2833,7 +2881,9 @@ impl Display {
         }
         // (with page-flipped scanout, the rows written go to the buffer shown next: the flip
         // copies them into the other one before it is written again)
-        if rows.0 < rows.1 {
+        if replace {
+            hw.scanout_replaced_overlay(height);
+        } else if rows.0 < rows.1 {
             hw.scanout_wrote(Rect::new(0, rows.0, W, rows.1));
         }
         if band_done {
@@ -3056,7 +3106,11 @@ impl Display {
         let cw = if j.top { Some(&c[1][..]) } else { None };
         let row = row_buf();
         let clip = Rect::new(a, y, b, y + 1);
-        if j.launching && !(j.band && y < j.band_rows) {
+        // Restore a lost header from the cached app surface while it is
+        // still ours. A page submitted during a pending flip can already be
+        // Agent's, so use the copied background in that case.
+        let rebuild_header = j.band && y < j.band_rows && (j.alpha_overlay || !self.page_handed);
+        if j.launching && !rebuild_header {
             // over what scanout shows: the pour covers more of it each frame, each pixel it now
             // covers whole in its colour, its edge's pixel worked out of what lay under it
             let (colour, was_colour) = (self.droplet.colour() & 0x00ff_ffff, printed().colour() & 0x00ff_ffff);
@@ -3077,12 +3131,18 @@ impl Display {
                 };
             }
             // On copied scanout the old page is already visible, including its
-            // corners. Redraw the foreground only where the advancing reveal
-            // replaced those pixels. Never expose the next app ahead of it.
-            if y < j.band_rows && (j.voice.active || self.band.indicators & 7 != 0) {
+            // corners after the first print. Restore the full header on the
+            // layer switch, then only where the advancing reveal replaced it.
+            // Never expose the next app ahead of it.
+            if y < j.band_rows && (j.band || j.voice.active || self.band.indicators & 7 != 0) {
                 let mut pen = Pen { hw: &mut *hw, clip, row: Some((y, &mut row[..])) };
                 ui::paint_header(&mut pen, self.band.status, self.band.indicators, &j.voice, j.palette, self.band.studio, self.band.ground);
             }
+            hw.put_row(y, a, &row[a as usize..b as usize]);
+        } else if j.alpha_overlay && self.droplet.lip_p().is_some() && !j.top && y >= j.band_rows && j.now && !self.edge.visible() && j.dn.is_none() {
+            // No other ink on this row. Fill each side of the single
+            // antialiased boundary in bulk, including translucent fades.
+            ui::side_mask(&mut row[a as usize..b as usize], a, y, &self.droplet, &j.on);
             hw.put_row(y, a, &row[a as usize..b as usize]);
         } else if j.alpha_overlay {
             row[a as usize..b as usize].fill(0x0000_0000);

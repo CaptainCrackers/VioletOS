@@ -5046,7 +5046,6 @@ extension Emulator {
 /// Preview is a local workspace. Phone changes and sending are separate, explicit actions.
 struct PhonePanel: View {
     @ObservedObject var emulator: Emulator
-    let building: BuilderSummary?
     let close: () -> Void
     let pair: () -> Void
     @ObservedObject private var host = AppDelegate.shared
@@ -5143,14 +5142,6 @@ struct PhonePanel: View {
             if emulator.state == .running && !phoneTwin.awaitingHandsetMirror && !host.requiresPhysicalPhoneSelection {
                 EmulatorQuickControlsRow(emulator: emulator, typing: $typing, problem: $problem)
                     .padding(.vertical, 8)
-            }
-            if let b = building {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Building \(b.build.title)").font(Violet.text(13)).foregroundStyle(Violet.ink)
-                        .lineLimit(2).help(b.stage)
-                    BuildProgress(position: b.build.position)
-                }
-                .padding(.vertical, 8)
             }
             PreviewChanges(pair: pair)
         }

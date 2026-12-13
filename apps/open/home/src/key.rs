@@ -1,11 +1,11 @@
 //! (9 Dec) The agent's key at the foot of Home (Faceplate os/agentkey.js, `interactions.agentKey`;
-//! references owner-akey-{capsule,thumb,bar}-{rest,listen,build,done}), in the form the look
+//! references owner-akey-{capsule,thumb,bar}-{rest,listen,done}), in the form the look
 //! chooses (`agentKey`; off by default, and then nothing of it is drawn):
 //!
 //! - capsule: black, 52 high, in the middle 28 over the foot: the ring 28, 12 in, and what the
 //!   agent does 10 beside it (15/20 white); as wide as its words, 22 after them.
 //! - thumb: a round black key 64, 24 from the right edge, the ring 40 in it; what the agent does
-//!   in a grey label 40 high beside it (none at rest); a build goes round the key, 4 outside it.
+//!   in a grey label 40 high beside it (none at rest).
 //! - bar: black, 56 high, Home's margin from each side: the ring 30, the words (soft at rest),
 //!   a white microphone key 40 at the right.
 //!
@@ -21,11 +21,15 @@
 //! leaving quickly and squishing toward the ring, the new coming a moment later); pressed, it
 //! grows as the island does under a finger and settles back; a build landing on Home gets the
 //! island's pulse once. What the agent does comes from the runtime's shared settings the
-//! agent writes (agent.ui: its voice; agent.isle: thinking; agent.build: the Mac's build, which
-//! Home also shows as the tile first on Home, build.rs), see `doing`.
+//! agent writes (agent.ui: its voice; agent.isle: thinking; agent.build: that an app was installed),
+//! see `doing`.
+//!
+//! (13 Dec, the owner's word) While the Mac builds, the key stays as it is: the build and how far it
+//! is are the tile's first on Home (build.rs), and stand on Home once. The design's key says them
+//! too (its owner-akey-*-build, a line in the key or an arc round the thumb's): left out here.
 use std::time::{Duration, Instant};
 
-use violet::faceplate::{self as fp, building::Build, interactions::{agent_key as K, agent_key::motion as MV, building}, ring, Typography};
+use violet::faceplate::{self as fp, building::{Build, Stage}, interactions::{agent_key as K, agent_key::motion as MV, building}, ring, Typography};
 use violet::{mix, Canvas, Color, Rect};
 
 use crate::ui::{AgentPhase, State};
@@ -34,14 +38,10 @@ use crate::ui::{AgentPhase, State};
 /// is printed on it.
 const BLACK: Color = 0xFF00_0000;
 const WHITE: Color = 0xFFFF_FFFF;
-/// White at 56 % on black (`.ak-of`, the bar's words at rest), at 22 % (the line's track).
+/// White at 56 % on black (the bar's words at rest).
 const SOFT: Color = 0xFF8F_8F8F;
-const TRACK: Color = 0xFF38_3838;
-/// The thumb's label (#f0f0f0, black print, its "2 of 3" black at 56 %) and the build's arc
-/// round the key (#e0e0e0, the share in black).
+/// The thumb's label (#f0f0f0, black print).
 const LABEL: Color = 0xFFF0_F0F0;
-const LABEL_SOFT: Color = 0xFF6A_6A6A;
-const ARC_TRACK: Color = 0xFFE0_E0E0;
 /// How long the key says that a built app is on Home (the design shows each stage of a build
 /// `stepSeconds`; it gives no time of its own for this one).
 pub const DONE_FOR: Duration = Duration::from_secs(building::STEP_SECONDS as u64);
@@ -85,8 +85,6 @@ pub enum Doing {
     Rest,
     Listen,
     Think,
-    /// the Mac builds `title`; `step` of the design's three (0, 1, 2)
-    Build { title: String, step: usize },
     /// `title` was built and is on Home now
     Done { title: String },
 }
@@ -97,7 +95,6 @@ impl Doing {
             Doing::Rest | Doing::Done { .. } => ring::Mode::Idle,
             Doing::Listen => ring::Mode::Listen,
             Doing::Think => ring::Mode::Think,
-            Doing::Build { .. } => ring::Mode::Build,
         }
     }
 
@@ -106,32 +103,15 @@ impl Doing {
             Doing::Rest => "Ask Violet".into(),
             Doing::Listen => "Listening".into(),
             Doing::Think => "Thinking".into(),
-            Doing::Build { title, .. } => format!("Building {title}"),
             Doing::Done { title } => format!("{title} is on Home"),
-        }
-    }
-
-    /// "2 of 3" while it builds.
-    pub fn of(&self) -> Option<String> {
-        match self {
-            Doing::Build { step, .. } => Some(format!("{} of {}", step + 1, building::STEPS.len())),
-            _ => None,
-        }
-    }
-
-    /// How far the build's line (or the thumb's arc) is filled: the middle of the step's share.
-    pub fn filled(&self) -> Option<f32> {
-        match self {
-            Doing::Build { step, .. } => Some((*step as f32 + 0.5) / building::STEPS.len() as f32),
-            _ => None,
         }
     }
 }
 
 /// What the agent is doing for the key, from what Home last heard: thinking (agent.isle) first,
 /// then its voice (agent.ui: listening, coming to listen or speaking, a conversation going on),
-/// then the Mac's build (agent.build; a failed one is left to the tile first on Home), then an
-/// app built a moment ago (`State::built`, `DONE_FOR`), else at rest.
+/// then an app built a moment ago (`State::built`, `DONE_FOR`), else at rest. A build going on is
+/// not the key's to say: the tile first on Home does (build.rs).
 pub fn doing(s: &State, now: Instant) -> Doing {
     if s.agent.thinking {
         return Doing::Think;
@@ -139,22 +119,18 @@ pub fn doing(s: &State, now: Instant) -> Doing {
     if matches!(s.agent.phase, AgentPhase::Listening | AgentPhase::Connecting | AgentPhase::Speaking) {
         return Doing::Listen;
     }
-    if let Some(b) = s.build.as_ref().filter(|b| b.moving()) {
-        return Doing::Build { title: b.title.clone(), step: b.stage.step().unwrap_or(0) };
-    }
     if let Some((title, _)) = s.built.as_ref().filter(|(_, at)| now.saturating_duration_since(*at) < DONE_FOR) {
         return Doing::Done { title: title.clone() };
     }
     Doing::Rest
 }
 
-/// A build that was there and is not any more, and did not fail: it was installed (the agent
-/// says "-" only then, building.rs), and the key says so for a moment.
+/// The build that stood on Home is installed: the agent says so in so many words, and the key
+/// repeats it for a moment. A build that is only gone was not (it failed, or the phone was
+/// unpaired).
 pub fn installed(was: Option<&Build>, now: Option<&Build>) -> Option<String> {
-    match (was, now) {
-        (Some(b), None) if b.moving() => Some(b.title.clone()),
-        _ => None,
-    }
+    let now = now.filter(|b| b.stage == Stage::Installed)?;
+    was.map(|_| now.title.clone())
 }
 
 /// The room Home keeps under its last tile while the look has a key (`--os-akey-room`).
@@ -177,13 +153,8 @@ pub struct Layout {
     pub ring: (f32, f32, f32),
     /// what it says: x, top of the line, the words (cut to their room), their style's size
     pub words: Option<(f32, f32, String, f32)>,
-    pub of: Option<(f32, f32, String)>,
-    /// the build's line: x, y, width (2 high), and the share filled
-    pub line: Option<(f32, f32, f32, f32)>,
     /// the thumb's label: x, y, width, height
     pub label: Option<(f32, f32, f32, f32)>,
-    /// the thumb's arc round the key while it builds: the share filled
-    pub arc: Option<f32>,
     /// the bar's microphone key: centre and size
     pub mic: Option<(f32, f32, f32)>,
 }
@@ -197,17 +168,15 @@ fn words_style(size: f32) -> fp::Style {
 pub fn layout(form: Form, doing: &Doing, f: &Typography) -> Layout {
     let (w, h) = SCREEN;
     let says = doing.says();
-    let of = doing.of();
     match form {
         Form::Capsule => {
             let (height, ring) = (K::capsule::HEIGHT, K::capsule::RING);
             let style = words_style(15.0);
-            let of_w = of.as_ref().map_or(0.0, |o| 10.0 + f.width(style, o));
             // padding 0 22 0 12, the ring, a gap of 10; never wider than the screen less 48
             let most = w - 48.0;
-            let room = (most - 12.0 - ring - 10.0 - of_w - 22.0).max(0.0);
+            let room = (most - 12.0 - ring - 10.0 - 22.0).max(0.0);
             let words = f.fit(style, &says, room);
-            let width = 12.0 + ring + 10.0 + f.width(style, &words) + of_w + 22.0;
+            let width = 12.0 + ring + 10.0 + f.width(style, &words) + 22.0;
             let (x, y) = ((w - width) / 2.0, h - K::BOTTOM - height);
             let mid = y + height / 2.0;
             let wx = x + 12.0 + ring + 10.0;
@@ -215,11 +184,8 @@ pub fn layout(form: Form, doing: &Doing, f: &Typography) -> Layout {
                 form,
                 key: (x, y, width, height),
                 ring: (x + 12.0 + ring / 2.0, mid, ring),
-                of: of.map(|o| (wx + f.width(style, &words) + 10.0, mid - 10.0, o)),
                 words: Some((wx, mid - 10.0, words, 15.0)),
-                line: doing.filled().map(|share| (x + 20.0, y + height - 7.0 - 2.0, width - 40.0, share)),
                 label: None,
-                arc: None,
                 mic: None,
             }
         }
@@ -233,16 +199,12 @@ pub fn layout(form: Form, doing: &Doing, f: &Typography) -> Layout {
                 let right = x - 10.0;
                 ((right - width, cy - 20.0, width, 40.0), words)
             });
-            let style = words_style(14.0);
             Layout {
                 form,
                 key: (x, y, size, size),
                 ring: (cx, cy, K::thumb::RING),
                 words: label.as_ref().map(|((lx, ly, _, _), words)| (lx + 16.0, ly + 10.0, words.clone(), 14.0)),
-                of: label.as_ref().and_then(|((lx, ly, _, _), words)| of.clone().map(|o| (lx + 16.0 + f.width(style, words) + 8.0, ly + 10.0, o))),
-                line: None,
                 label: label.map(|(r, _)| r),
-                arc: doing.filled(),
                 mic: None,
             }
         }
@@ -251,22 +213,16 @@ pub fn layout(form: Form, doing: &Doing, f: &Typography) -> Layout {
             let (x, y, width) = (K::bar::SIDE, h - K::BOTTOM - height, w - 2.0 * K::bar::SIDE);
             let mid = y + height / 2.0;
             let style = words_style(15.0);
-            // padding 0 8 0 14, gaps of 12; the microphone 40 at the right; "2 of 3" 4 before
-            // the gap to it
+            // padding 0 8 0 14, gaps of 12; the microphone 40 at the right
             let mic_x = x + width - 8.0 - 40.0;
-            let of_w = of.as_ref().map_or(0.0, |o| f.width(style, o));
             let wx = x + 14.0 + ring + 12.0;
-            let end = if of.is_some() { mic_x - 12.0 - 4.0 - of_w - 12.0 } else { mic_x - 12.0 };
-            let words = f.fit(style, &says, (end - wx).max(0.0));
+            let words = f.fit(style, &says, (mic_x - 12.0 - wx).max(0.0));
             Layout {
                 form,
                 key: (x, y, width, height),
                 ring: (x + 14.0 + ring / 2.0, mid, ring),
                 words: Some((wx, mid - 10.0, words, 15.0)),
-                of: of.map(|o| (mic_x - 12.0 - 4.0 - of_w, mid - 10.0, o)),
-                line: doing.filled().map(|share| (x + 26.0, y + height - 5.0 - 2.0, width - 52.0, share)),
                 label: None,
-                arc: None,
                 mic: Some((mic_x + 20.0, mid, 40.0)),
             }
         }
@@ -277,10 +233,9 @@ pub fn layout(form: Form, doing: &Doing, f: &Typography) -> Layout {
 /// the key), as it stands when it is out (at rest too: it grows out of the key to that width).
 fn thumb_label(doing: &Doing, f: &Typography) -> (f32, String) {
     let style = words_style(14.0);
-    let of_w = doing.of().as_ref().map_or(0.0, |o| 8.0 + f.width(style, o));
     let most = SCREEN.0 - (K::thumb::SIDE + K::thumb::SIZE + 34.0);
-    let words = f.fit(style, &doing.says(), (most - 32.0 - of_w).max(0.0));
-    (16.0 + f.width(style, &words) + of_w + 16.0, words)
+    let words = f.fit(style, &doing.says(), (most - 32.0).max(0.0));
+    (16.0 + f.width(style, &words) + 16.0, words)
 }
 
 /// The width the moving shape comes to rest at for `doing`: the capsule's, or the thumb's
@@ -405,9 +360,6 @@ pub struct Motion {
     pub width: Option<Seg>,
     /// the thumb's label: 1 out, 0 gone into the key
     pub shown: Option<Seg>,
-    /// the build's share (the line, the thumb's arc), and its track's light
-    pub share: Option<Seg>,
-    pub track: Option<Seg>,
     /// the light of the words now, and the words leaving with theirs
     pub words: Option<Seg>,
     pub old: Option<(Doing, Seg)>,
@@ -417,14 +369,11 @@ pub struct Motion {
 impl Motion {
     /// Stand at `doing` at once (Home appearing, another form): nothing moves.
     pub fn set(&mut self, form: Form, doing: &Doing, f: &Typography) {
-        let build = matches!(doing, Doing::Build { .. });
         *self = Motion {
             form: Some(form),
             doing: Some(doing.clone()),
             width: Some(Seg::still(shape_width(form, doing, f))),
             shown: Some(Seg::still(if *doing == Doing::Rest { 0.0 } else { 1.0 })),
-            share: Some(Seg::still(doing.filled().unwrap_or(0.0))),
-            track: Some(Seg::still(if build { 1.0 } else { 0.0 })),
             words: Some(Seg::still(1.0)),
             old: None,
             pulse: self.pulse,
@@ -433,7 +382,7 @@ impl Motion {
 
     /// Go to `doing` from where everything stands at `now` (os/agentkey.js `move`): the shape
     /// on the island's spring, the old words out on the quick spring, the new ones in after a
-    /// moment, the build's line on its own; a build that landed gets the island's pulse.
+    /// moment; a build that landed while the key was at rest gets the island's pulse.
     pub fn go(&mut self, form: Form, doing: &Doing, f: &Typography, now: Instant) {
         let Some(was) = self.doing.clone().filter(|_| self.form == Some(form)) else {
             self.set(form, doing, f);
@@ -450,16 +399,10 @@ impl Motion {
         self.words = Some(words);
         let seg = |s: &mut Option<Seg>, x: f32, to: f32, spring: [f32; 2]| s.get_or_insert(Seg::still(x)).go(to, spring, now);
         seg(&mut self.width, shape_width(form, &was, f), shape_width(form, doing, f), MV::MORPH);
-        seg(&mut self.share, was.filled().unwrap_or(0.0), doing.filled().unwrap_or(0.0), MV::LINE);
-        let (build, was_build) = (matches!(doing, Doing::Build { .. }), matches!(was, Doing::Build { .. }));
-        if build != was_build {
-            let spring = if build { MV::words::IN } else { MV::words::OUT };
-            seg(&mut self.track, if was_build { 1.0 } else { 0.0 }, if build { 1.0 } else { 0.0 }, spring);
-        }
         if form == Form::Thumb {
             seg(&mut self.shown, if was == Doing::Rest { 0.0 } else { 1.0 }, if *doing == Doing::Rest { 0.0 } else { 1.0 }, MV::MORPH);
         }
-        if matches!(doing, Doing::Done { .. }) && was_build {
+        if matches!(doing, Doing::Done { .. }) && was == Doing::Rest {
             self.ack(shape_width(form, doing, f).max(if form == Form::Thumb { K::thumb::SIZE } else { 0.0 }), now);
         }
         self.doing = Some(doing.clone());
@@ -489,7 +432,7 @@ impl Motion {
 
     /// Whether anything of it still moves at `now` (Home draws it every frame until it rests).
     pub fn moving(&self, now: Instant) -> bool {
-        let segs = [(self.width, 0.05), (self.shown, 0.002), (self.share, 0.001), (self.track, 0.002), (self.words, 0.002)];
+        let segs = [(self.width, 0.05), (self.shown, 0.002), (self.words, 0.002)];
         segs.iter().any(|(s, eps)| s.is_some_and(|s| !s.settled(now, *eps)))
             || self.old.as_ref().is_some_and(|(_, s)| !s.settled(now, 0.002))
             || self.pulse.is_some_and(|p| !p.over(now))
@@ -560,22 +503,6 @@ fn fade(canvas: &mut Canvas, ground: Color) {
     }
 }
 
-/// An arc round (cx, cy) from the top, clockwise, `share` of a turn (device px).
-fn arc_from_top(canvas: &mut Canvas, cx: f32, cy: f32, r: f32, width: f32, share: f32, c: Color) {
-    use std::f32::consts::{FRAC_PI_2, PI};
-    let from = FRAC_PI_2 - share.clamp(0.0, 1.0) * 2.0 * PI;
-    if from >= -PI {
-        canvas.arc(cx, cy, r, width, from, FRAC_PI_2, c);
-    } else {
-        canvas.arc(cx, cy, r, width, -PI, FRAC_PI_2, c);
-        canvas.arc(cx, cy, r, width, from + 2.0 * PI, PI, c);
-    }
-    // the round end at the top (stroke-linecap round)
-    canvas.circle(cx, cy - r, width / 2.0, c);
-    let end = from;
-    canvas.circle(cx + r * end.cos(), cy - r * end.sin(), width / 2.0, c);
-}
-
 /// The microphone (os/agentkey.js MIC, 18 on its 18 grid, a line of 1.6) centred at (cx, cy).
 fn mic_mark(canvas: &mut Canvas, cx: f32, cy: f32, c: Color) {
     use std::f32::consts::PI;
@@ -629,30 +556,23 @@ fn quarter(size: f32) -> f32 {
     (size * 4.0).round() / 4.0
 }
 
-/// One layer of words: what `doing` says (and its "2 of 3") from `left`, its line's middle at
+/// One layer of words: what `doing` says from `left`, its line's middle at
 /// `mid`, cut to `room`, at `alpha` of its light over `ground` and squished toward its left as it
-/// fades (os/agentkey.js `fade`); `k` the key's own pulse; `of_at` where its "2 of 3" stands when
-/// not right after the words (the bar's, before the microphone).
+/// fades (os/agentkey.js `fade`); `k` the key's own pulse.
 #[allow(clippy::too_many_arguments)]
-fn words_layer(canvas: &mut Canvas, f: &Typography, doing: &Doing, size: f32, gap: f32, (left, mid, room): (f32, f32, f32), alpha: f32, k: f32, (ink, soft, ground): (Color, Color, Color), of_at: Option<f32>) {
+fn words_layer(canvas: &mut Canvas, f: &Typography, doing: &Doing, size: f32, (left, mid, room): (f32, f32, f32), alpha: f32, k: f32, (ink, ground): (Color, Color)) {
     if alpha <= 0.004 {
         return;
     }
     let squish = MV::words::SQUISH + (1.0 - MV::words::SQUISH) * alpha.clamp(0.0, 1.0);
     let base = words_style(size);
-    let of = doing.of();
-    let of_w = of.as_ref().map_or(0.0, |o| gap + f.width(base, o));
     // (half a pixel to spare: the room was measured from these very words, and a rounding must
     // not cut them)
-    let says = f.fit(base, &doing.says(), (room - if of_at.is_some() { 0.0 } else { of_w }).max(0.0) + 0.5);
+    let says = f.fit(base, &doing.says(), room.max(0.0) + 0.5);
     let z = quarter(size * squish * k);
     let style = fp::Style { line: 20.0 * z / size, ..words_style(z) };
     let a = alpha.clamp(0.0, 1.0);
     f.label(canvas, style, &says, left, mid - style.line / 2.0, mix(ground, ink, a));
-    if let Some(o) = of {
-        let x = of_at.unwrap_or(left + f.width(style, &says) + gap * squish * k);
-        f.label(canvas, style, &o, x, mid - style.line / 2.0, mix(ground, soft, a));
-    }
 }
 
 /// The key over what Home drew, within the canvas's clip: the fade, then the form as it stands
@@ -663,7 +583,7 @@ pub fn draw(canvas: &mut Canvas, f: &Typography, l: &Layout, doing: &Doing, m: &
     fade(canvas, ground);
     let clip = canvas.clip();
     let (x, y, w, h) = l.key;
-    if l.key_rect().inset(-fp::px(12.0)).intersect(clip).is_empty() && l.label.is_none_or(|(lx, ly, lw, lh)| fp::bounds(lx, ly, lw, lh).intersect(clip).is_empty()) && l.arc.is_none() && m.form != Some(Form::Thumb) {
+    if l.key_rect().inset(-fp::px(12.0)).intersect(clip).is_empty() && l.label.is_none_or(|(lx, ly, lw, lh)| fp::bounds(lx, ly, lw, lh).intersect(clip).is_empty()) && m.form != Some(Form::Thumb) {
         return;
     }
     let ours = m.form == Some(l.form);
@@ -672,17 +592,6 @@ pub fn draw(canvas: &mut Canvas, f: &Typography, l: &Layout, doing: &Doing, m: &
     let (kk, km) = (k_of(Press::Key), k_of(Press::Mic));
     let words = if ours { Motion::val(m.words, now, 1.0) } else { 1.0 };
     let old = m.old.as_ref().filter(|_| ours).map(|(d, s)| (d, s.x(now)));
-    let share = if ours { Motion::val(m.share, now, l.line.map_or(0.0, |v| v.3)) } else { doing.filled().unwrap_or(0.0) };
-    let track = if ours { Motion::val(m.track, now, 0.0) } else if doing.filled().is_some() { 1.0 } else { 0.0 };
-    let line = |canvas: &mut Canvas, lx: f32, ly: f32, lw: f32| {
-        if track <= 0.004 && share <= 0.001 {
-            return;
-        }
-        let r = fp::bounds(lx, ly, lw.max(0.0), 2.0);
-        canvas.round_rect(r, fp::SCALE, mix(BLACK, TRACK, track.clamp(0.0, 1.0)));
-        let filled = Rect::new(r.x0, r.y0, r.x0 + (r.width() as f32 * share.clamp(0.0, 1.0)).round() as i32, r.y1);
-        canvas.round_rect(filled, fp::SCALE, mix(BLACK, WHITE, track.clamp(0.0, 1.0)));
-    };
     match l.form {
         Form::Capsule => {
             // its width on the island's spring, round its middle; pressed, all of it grows
@@ -698,12 +607,11 @@ pub fn draw(canvas: &mut Canvas, f: &Typography, l: &Layout, doing: &Doing, m: &
             canvas.set_clip(previous.intersect(fp::bounds(kx + 12.0 * kk, ky, (kw - 22.0 * kk).max(0.0), kh)));
             if let Some((d, a)) = old {
                 let room = shape_width(Form::Capsule, d, f) - (12.0 + ring + 10.0 + 22.0);
-                words_layer(canvas, f, d, 15.0, 10.0, (wx, cy, room), a, kk, (WHITE, SOFT, BLACK), None);
+                words_layer(canvas, f, d, 15.0, (wx, cy, room), a, kk, (WHITE, BLACK));
             }
             let room = shape_width(Form::Capsule, doing, f) - (12.0 + ring + 10.0 + 22.0);
-            words_layer(canvas, f, doing, 15.0, 10.0, (wx, cy, room), words, kk, (WHITE, SOFT, BLACK), None);
+            words_layer(canvas, f, doing, 15.0, (wx, cy, room), words, kk, (WHITE, BLACK));
             canvas.set_clip(previous);
-            line(canvas, kx + 20.0 * kk, ky + kh - 9.0 * kk, kw - 40.0 * kk);
             if !l.ring_rect().inset(-fp::px(width.max(w))).intersect(clip).is_empty() {
                 draw_ring(canvas, (kx + (12.0 + ring / 2.0) * kk, cy, ring), doing.ring(), t);
             }
@@ -711,16 +619,6 @@ pub fn draw(canvas: &mut Canvas, f: &Typography, l: &Layout, doing: &Doing, m: &
         Form::Thumb => {
             let (cx, cy) = (x + w / 2.0, y + h / 2.0);
             canvas.circle(cx * fp::SCALE, cy * fp::SCALE, w / 2.0 * kk * fp::SCALE, BLACK);
-            if share > 0.001 || track > 0.004 {
-                // a circle of 35 on a 76 box laid 7 outside the key (78 across), a line of 3
-                let k = (w + 2.0 * (K::thumb::ARC_GAP + 3.0)) / 76.0;
-                let (r, width) = (35.0 * k * fp::SCALE, 3.0 * k * fp::SCALE);
-                let ground_line = mix(ground, ARC_TRACK, track.clamp(0.0, 1.0));
-                canvas.ring(cx * fp::SCALE, cy * fp::SCALE, r, width, ground_line);
-                if share > 0.002 {
-                    arc_from_top(canvas, cx * fp::SCALE, cy * fp::SCALE, r, width, share, BLACK);
-                }
-            }
             // the label grows out of the key to the left, its light with it
             let shown = if ours { Motion::val(m.shown, now, if l.label.is_some() { 1.0 } else { 0.0 }) } else if l.label.is_some() { 1.0 } else { 0.0 };
             let full = if ours { Motion::val(m.width, now, thumb_label(doing, f).0) } else { thumb_label(doing, f).0 };
@@ -736,9 +634,9 @@ pub fn draw(canvas: &mut Canvas, f: &Typography, l: &Layout, doing: &Doing, m: &
                 let wx = right - lw + 16.0;
                 // (the words of rest are never in the label: it is out only while the agent does something)
                 if let Some((d, a)) = old.filter(|(d, _)| **d != Doing::Rest) {
-                    words_layer(canvas, f, d, 14.0, 8.0, (wx, cy, thumb_label(d, f).0 - 32.0), a * light, 1.0, (BLACK, LABEL_SOFT, fill), None);
+                    words_layer(canvas, f, d, 14.0, (wx, cy, thumb_label(d, f).0 - 32.0), a * light, 1.0, (BLACK, fill));
                 }
-                words_layer(canvas, f, doing, 14.0, 8.0, (wx, cy, thumb_label(doing, f).0 - 32.0), words * light, 1.0, (BLACK, LABEL_SOFT, fill), None);
+                words_layer(canvas, f, doing, 14.0, (wx, cy, thumb_label(doing, f).0 - 32.0), words * light, 1.0, (BLACK, fill));
                 canvas.set_clip(previous);
             }
             if !l.ring_rect().intersect(clip).is_empty() {
@@ -757,17 +655,14 @@ pub fn draw(canvas: &mut Canvas, f: &Typography, l: &Layout, doing: &Doing, m: &
             let (mx, my, ms) = l.mic.unwrap_or((x + w - 28.0, cy, 40.0));
             let wx = at(x + 14.0 + K::bar::RING + 12.0);
             let previous = canvas.clip();
-            let style = words_style(15.0);
-            let of_x = |d: &Doing| d.of().map(|o| at(mx - ms / 2.0 - 12.0 - 4.0 - f.width(style, &o)));
-            let room = |d: &Doing| (mx - ms / 2.0 - 12.0 - d.of().map_or(0.0, |o| 4.0 + f.width(style, &o) + 12.0)) - (x + 14.0 + K::bar::RING + 12.0);
+            let room = (mx - ms / 2.0 - 12.0) - (x + 14.0 + K::bar::RING + 12.0);
             let ink = |d: &Doing| if *d == Doing::Rest { SOFT } else { WHITE };
             canvas.set_clip(previous.intersect(fp::bounds(kx, ky, kw, kh)));
             if let Some((d, a)) = old {
-                words_layer(canvas, f, d, 15.0, 4.0, (wx, cy, room(d)), a, kk, (ink(d), SOFT, BLACK), of_x(d));
+                words_layer(canvas, f, d, 15.0, (wx, cy, room), a, kk, (ink(d), BLACK));
             }
-            words_layer(canvas, f, doing, 15.0, 4.0, (wx, cy, room(doing)), words, kk, (ink(doing), SOFT, BLACK), of_x(doing));
+            words_layer(canvas, f, doing, 15.0, (wx, cy, room), words, kk, (ink(doing), BLACK));
             canvas.set_clip(previous);
-            line(canvas, kx + 26.0 * kk, ky + kh - 7.0 * kk, kw - 52.0 * kk);
             // the microphone: its own pulse when it is what was pressed
             let (mcx, mcy) = (at(mx), my);
             canvas.circle(mcx * fp::SCALE, mcy * fp::SCALE, ms / 2.0 * kk * km * fp::SCALE, WHITE);
@@ -782,7 +677,6 @@ pub fn draw(canvas: &mut Canvas, f: &Typography, l: &Layout, doing: &Doing, m: &
 #[cfg(test)]
 mod tests {
     use super::*;
-    use violet::faceplate::building::Stage;
 
     fn fonts() -> Typography {
         Typography::load()
@@ -790,14 +684,11 @@ mod tests {
 
     #[test]
     fn it_says_what_the_agent_does() {
-        let build = Doing::Build { title: "Rounds".into(), step: 1 };
         assert_eq!((Doing::Rest.says(), Doing::Rest.ring()), ("Ask Violet".into(), ring::Mode::Idle));
         assert_eq!((Doing::Listen.says(), Doing::Listen.ring()), ("Listening".into(), ring::Mode::Listen));
         assert_eq!((Doing::Think.says(), Doing::Think.ring()), ("Thinking".into(), ring::Mode::Think));
-        assert_eq!((build.says(), build.of(), build.ring()), ("Building Rounds".into(), Some("2 of 3".into()), ring::Mode::Build));
-        assert_eq!(build.filled(), Some(0.5));
         let done = Doing::Done { title: "Rounds".into() };
-        assert_eq!((done.says(), done.of(), done.filled()), ("Rounds is on Home".into(), None, None));
+        assert_eq!((done.says(), done.ring()), ("Rounds is on Home".into(), ring::Mode::Idle));
     }
 
     #[test]
@@ -805,23 +696,23 @@ mod tests {
         let now = Instant::now();
         let mut s = crate::preview::state(0);
         assert_eq!(doing(&s, now), Doing::Rest);
-        s.build = Some(Build { title: "Rounds".into(), stage: Stage::Building });
-        assert_eq!(doing(&s, now), Doing::Build { title: "Rounds".into(), step: 1 });
-        s.build = Some(Build { title: "Rounds".into(), stage: Stage::Installing });
-        assert_eq!(doing(&s, now), Doing::Build { title: "Rounds".into(), step: 2 });
+        // a build is the tile's to say, whatever its stage: the key stays at rest, and still says
+        // what the agent itself does
+        for stage in [Stage::Queued, Stage::Building, Stage::Installing, Stage::Waiting] {
+            s.build = Some(Build { title: "Rounds".into(), stage });
+            assert_eq!(doing(&s, now), Doing::Rest);
+        }
         s.agent.phase = AgentPhase::Listening;
-        assert_eq!(doing(&s, now), Doing::Listen, "a voice comes before the build");
+        assert_eq!(doing(&s, now), Doing::Listen);
         s.agent.thinking = true;
         assert_eq!(doing(&s, now), Doing::Think);
         s.agent = Default::default();
-        // a failed build is the tile's to say
-        s.build = Some(Build { title: "Rounds".into(), stage: Stage::Failed });
-        assert_eq!(doing(&s, now), Doing::Rest);
-        // installed: the agent says "-"; for a moment the key says it is on Home
+        // installed: the agent says it; for a moment the key does too
         let was = Build { title: "Rounds".into(), stage: Stage::Installing };
-        assert_eq!(installed(Some(&was), None), Some("Rounds".into()));
-        assert_eq!(installed(Some(&Build { title: "Rounds".into(), stage: Stage::Failed }), None), None);
-        assert_eq!(installed(None, None), None);
+        let done = Build { title: "Rounds".into(), stage: Stage::Installed };
+        assert_eq!(installed(Some(&was), Some(&done)), Some("Rounds".into()));
+        assert_eq!(installed(Some(&was), None), None, "gone is not installed");
+        assert_eq!(installed(None, Some(&done)), None, "said before, or before Home started");
         assert_eq!(installed(Some(&was), Some(&was)), None);
         s.build = None;
         s.built = Some(("Rounds".into(), now));
@@ -829,9 +720,8 @@ mod tests {
         assert_eq!(doing(&s, now + DONE_FOR), Doing::Rest);
     }
 
-    /// owner-akey-capsule-rest.json / -build.json: the capsule 109.23, 720, 141.55 × 52 with
-    /// "Ask Violet" at 159.23; building, 62.66, 234.67 wide, "2 of 3" at 234.8 and the line
-    /// 82.66, 763, 194.67 wide. The ring 28 at 121.23, 732.
+    /// owner-akey-capsule-rest.json: the capsule 109.23, 720, 141.55 × 52 with "Ask Violet" at
+    /// 159.23. The ring 28 at 121.23, 732.
     #[test]
     fn the_capsule_is_as_wide_as_its_words() {
         let _look = fp::look::hold_worn();
@@ -841,20 +731,14 @@ mod tests {
         let (x, y, w, h) = l.key;
         assert!(near(x, 109.23) && y == 720.0 && near(w, 141.55) && h == 52.0, "{:?}", l.key);
         assert_eq!((l.ring.0 - 14.0, l.ring.1 - 14.0, l.ring.2), (x + 12.0, 732.0, 28.0));
-        assert!(near(l.words.as_ref().unwrap().0, 159.23) && l.line.is_none() && l.of.is_none());
-        let l = layout(Form::Capsule, &Doing::Build { title: "Rounds".into(), step: 1 }, &f);
-        let (x, _, w, _) = l.key;
-        assert!(near(x, 62.66) && near(w, 234.67), "{:?}", l.key);
-        assert!(near(l.of.as_ref().unwrap().0, 234.8));
-        let (lx, ly, lw, share) = l.line.unwrap();
-        assert!(near(lx, 82.66) && ly == 763.0 && near(lw, 194.67) && share == 0.5);
+        assert!(near(l.words.as_ref().unwrap().0, 159.23));
         // a long name is cut, never wider than the screen less 48
-        let l = layout(Form::Capsule, &Doing::Build { title: "A very long name for an app somebody asked for".into(), step: 0 }, &f);
+        let l = layout(Form::Capsule, &Doing::Done { title: "A very long name for an app somebody asked for".into() }, &f);
         assert!(l.key.2 <= 312.0 + 0.01 && l.words.unwrap().2.ends_with('…'));
     }
 
-    /// owner-akey-thumb-*.json: the key 272, 708, 64 round, the ring 40 at 284, 720; building, the
-    /// label 79.02, 720, 182.98 × 40, its words at 95.02 and "2 of 3" at 208.03; at rest no label.
+    /// owner-akey-thumb-*.json: the key 272, 708, 64 round, the ring 40 at 284, 720; at rest no
+    /// label; saying something, one 40 high that ends 10 before the key, its words 16 in.
     #[test]
     fn the_thumb_stands_under_the_right_thumb() {
         let _look = fp::look::hold_worn();
@@ -863,30 +747,25 @@ mod tests {
         let l = layout(Form::Thumb, &Doing::Rest, &f);
         assert_eq!(l.key, (272.0, 708.0, 64.0, 64.0));
         assert_eq!(l.ring, (304.0, 740.0, 40.0));
-        assert!(l.label.is_none() && l.words.is_none() && l.arc.is_none());
-        let l = layout(Form::Thumb, &Doing::Build { title: "Rounds".into(), step: 1 }, &f);
+        assert!(l.label.is_none() && l.words.is_none());
+        let l = layout(Form::Thumb, &Doing::Done { title: "Rounds".into() }, &f);
         let (lx, ly, lw, lh) = l.label.unwrap();
-        assert!(near(lx, 79.02) && ly == 720.0 && near(lw, 182.98) && lh == 40.0, "{:?}", l.label);
-        assert!(near(l.words.as_ref().unwrap().0, 95.02) && near(l.of.as_ref().unwrap().0, 208.03));
-        assert_eq!(l.arc, Some(0.5));
+        assert!(near(lx + lw, 262.0) && ly == 720.0 && lh == 40.0, "{:?}", l.label);
+        assert!(near(l.words.as_ref().unwrap().0, lx + 16.0));
         assert!(layout(Form::Thumb, &Doing::Listen, &f).label.is_some());
     }
 
     /// owner-akey-bar-*.json: the bar 12, 716, 336 × 56, the ring 30 at 26, 729, the words at 68,
-    /// the microphone 300, 724, 40; building, "2 of 3" at 243.47 and the line 38, 765, 284 wide.
+    /// the microphone 300, 724, 40.
     #[test]
     fn the_bar_is_the_width_of_home() {
         let _look = fp::look::hold_worn();
         let f = fonts();
-        let near = |a: f32, b: f32| (a - b).abs() < 1.5;
         let l = layout(Form::Bar, &Doing::Rest, &f);
         assert_eq!(l.key, (12.0, 716.0, 336.0, 56.0));
         assert_eq!(l.ring, (41.0, 744.0, 30.0));
         assert_eq!(l.words.as_ref().unwrap().0, 68.0);
         assert_eq!(l.mic, Some((320.0, 744.0, 40.0)));
-        let l = layout(Form::Bar, &Doing::Build { title: "Rounds".into(), step: 1 }, &f);
-        assert!(near(l.of.as_ref().unwrap().0, 243.47), "{:?}", l.of);
-        assert_eq!(l.line, Some((38.0, 765.0, 284.0, 0.5)));
     }
 
     #[test]
@@ -918,7 +797,7 @@ mod tests {
         let peak = (0..2000).map(|i| spring_at(r, z, 0.0, 1.0, 0.0, i as f32 / 1000.0).0).fold(0.0f32, f32::max);
         assert!((peak - 1.012).abs() < 0.001, "{peak}");
         assert!((spring_at(r, z, 132.0, 235.0, 0.0, 0.6).0 - 235.0).abs() < 1.0);
-        let [r, z] = MV::LINE;
+        let [r, z] = MV::words::IN;
         assert!((0..2000).all(|i| spring_at(r, z, 0.0, 1.0, 0.0, i as f32 / 1000.0).0 <= 1.0));
         // a speed it already has is kept: the first instant it moves the way it was going
         let (x, v) = spring_at(r, z, 0.0, 1.0, -3.0, 0.001);
@@ -950,12 +829,12 @@ mod tests {
         let _look = fp::look::hold_worn();
         let f = fonts();
         let t0 = Instant::now();
-        let build = Doing::Build { title: "Rounds".into(), step: 1 };
+        let done = Doing::Done { title: "Rounds".into() };
         let mut a = Motion::default();
         a.set(Form::Capsule, &Doing::Rest, &f);
         let mut b = a.clone();
-        a.go(Form::Capsule, &build, &f, t0);
-        b.go(Form::Capsule, &build, &f, t0);
+        a.go(Form::Capsule, &done, &f, t0);
+        b.go(Form::Capsule, &done, &f, t0);
         // `a` is looked at every frame, `b` once
         let mut seen = 0.0;
         for i in 0..20 {
@@ -967,7 +846,7 @@ mod tests {
         assert_eq!(a.words.unwrap().x(t), b.words.unwrap().x(t));
     }
 
-    /// Rest → build on the capsule: from 141.55 to 234.67 on the island's spring, never a jump
+    /// Rest → done on the capsule: from 141.55 to the wider words on the island's spring, never a jump
     /// (no frame of 60 moves it more than the spring's fastest), past its place by about 1.2 %
     /// once, at rest by 0.7 s; the words cross: the old gone quickly, the new after 0.1 s.
     #[test]
@@ -975,11 +854,11 @@ mod tests {
         let _look = fp::look::hold_worn();
         let f = fonts();
         let t0 = Instant::now();
-        let build = Doing::Build { title: "Rounds".into(), step: 1 };
+        let done = Doing::Done { title: "Rounds".into() };
         let mut m = Motion::default();
         m.set(Form::Capsule, &Doing::Rest, &f);
-        let (from, to) = (layout(Form::Capsule, &Doing::Rest, &f).key.2, layout(Form::Capsule, &build, &f).key.2);
-        m.go(Form::Capsule, &build, &f, t0);
+        let (from, to) = (layout(Form::Capsule, &Doing::Rest, &f).key.2, layout(Form::Capsule, &done, &f).key.2);
+        m.go(Form::Capsule, &done, &f, t0);
         let w = |s: f32| Motion::val(m.width, at(t0, s), 0.0);
         assert!((w(0.0) - from).abs() < 1e-3);
         let frames: Vec<f32> = (0..60).map(|i| w(i as f32 / 60.0)).collect();
@@ -994,8 +873,6 @@ mod tests {
         assert!((old.x(t0) - 1.0).abs() < 1e-4 && old.x(at(t0, 0.15)) < 0.06 && old.x(at(t0, 0.3)) < 0.002);
         let new = m.words.unwrap();
         assert!(new.x(at(t0, 0.099)) == 0.0 && new.x(at(t0, 0.3)) > 0.5 && new.x(at(t0, 0.9)) > 0.97);
-        // the build's line comes with it, on its own spring, never past its share
-        assert!((0..120).all(|i| Motion::val(m.share, at(t0, i as f32 / 60.0), 0.0) <= 0.5 + 1e-4));
     }
 
     /// Sent elsewhere mid-way, it goes on from where it is with the speed it has: no jump in
@@ -1007,7 +884,7 @@ mod tests {
         let t0 = Instant::now();
         let mut m = Motion::default();
         m.set(Form::Capsule, &Doing::Rest, &f);
-        m.go(Form::Capsule, &Doing::Build { title: "Rounds".into(), step: 1 }, &f, t0);
+        m.go(Form::Capsule, &Doing::Done { title: "Rounds".into() }, &f, t0);
         let mid = at(t0, 0.12);
         let before = m.width.unwrap().value(mid);
         m.go(Form::Capsule, &Doing::Listen, &f, mid);
@@ -1037,10 +914,8 @@ mod tests {
         m.go(Form::Thumb, &Doing::Listen, &f, t0);
         let shown = |s: f32| m.shown.unwrap().x(at(t0, s));
         assert!(shown(0.0) == 0.0 && shown(0.1) > 0.2 && (shown(0.8) - 1.0).abs() < 0.01);
-        let t1 = at(t0, 1.0);
-        let build = Doing::Build { title: "Rounds".into(), step: 2 };
-        m.go(Form::Thumb, &build, &f, t1);
-        let t2 = at(t1, 1.0);
+        m.go(Form::Thumb, &Doing::Rest, &f, at(t0, 1.0));
+        let t2 = at(t0, 2.0);
         m.go(Form::Thumb, &Doing::Done { title: "Rounds".into() }, &f, t2);
         let p = m.pulse.expect("a landed build pulses");
         let most = (0..60).map(|i| p.scale(at(t2, i as f32 / 60.0))).fold(0.0f32, f32::max);
@@ -1073,14 +948,13 @@ mod tests {
 
     /// Stills of the key moving, for the eye (PPM, the foot of the screen only):
     /// `FILM_DIR=/abs/path cargo test -p home --release -- --ignored --nocapture key_film`.
-    /// capsule rest → build, build → done (its pulse), and a press held 0.3 s; thumb rest → build.
+    /// rest → done (its pulse) on both, and a press held 0.3 s on the capsule.
     #[test]
     #[ignore]
     fn key_film() {
         let Ok(dir) = std::env::var("FILM_DIR") else { return };
         let _look = fp::look::hold_worn();
         let f = fonts();
-        let build = Doing::Build { title: "Rounds".into(), step: 1 };
         let done = Doing::Done { title: "Rounds".into() };
         let save = |name: &str, i: usize, c: &Canvas| {
             let top = fp::px(SCREEN.1 - 140.0);
@@ -1096,8 +970,8 @@ mod tests {
         for (form, name) in [(Form::Capsule, "capsule"), (Form::Thumb, "thumb")] {
             fp::look::wear(fp::look::settings_from(&[("form", "studio"), ("theme", "studio"), ("agentKey", if form == Form::Thumb { "thumb" } else { "capsule" })]));
             let t0 = Instant::now();
-            for (scene, from, to, press) in [("build", Doing::Rest, build.clone(), false), ("done", build.clone(), done.clone(), false), ("press", Doing::Rest, Doing::Rest, true)] {
-                if form == Form::Thumb && scene != "build" {
+            for (scene, from, to, press) in [("done", Doing::Rest, done.clone(), false), ("press", Doing::Rest, Doing::Rest, true)] {
+                if form == Form::Thumb && scene != "done" {
                     continue;
                 }
                 let mut m = Motion::default();

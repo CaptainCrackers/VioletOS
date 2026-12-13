@@ -1814,9 +1814,13 @@ pub mod droplet {
         /// edge, the shoulder (logical px).
         fn shape(&self) -> (f32, f32, f32, f32) {
             let lerp = |a: f32, b: f32, k: f32| a + (b - a) * k;
+            // The lip switches surfaces at the same progress on either edge.
+            // Scale its overscan with depth so even the bottom corners are
+            // hidden at 0.865. Opening keeps its own original sweep.
+            let sweep = if self.top && self.lip_p().is_some() { SWEEP * (H / W) } else { SWEEP };
             let pour = |(o, half, cy, sh): (f32, f32, f32, f32), p: f32| {
                 (
-                    lerp(o, self.depth() + SWEEP, p),
+                    lerp(o, self.depth() + sweep, p),
                     lerp(half, self.along() / 2.0 + SWEEP, (1.2 * p).min(1.0)),
                     lerp(cy, self.along() / 2.0, p),
                     sh + WAVE * sinf(core::f32::consts::PI * p.min(1.0)),
@@ -2205,6 +2209,22 @@ pub fn reach_columns(d: &droplet::Droplet, out: &mut [f32]) {
 /// one weight, worked out once).
 fn mix_w(a: u32, b: u32, w: u32) -> u32 {
     source_over_256(a, b, w)
+}
+
+/// The side outline alone over transparent scanout, identical to paint_droplet.
+pub fn side_mask(row: &mut [u32], x: u32, y: u32, d: &droplet::Droplet, o: &droplet::Outline) {
+    let edge = W as f32 - o.at((y as f32 + 0.5) / 2.0) * 2.0;
+    let i = (edge as u32).saturating_sub(x).min(row.len() as u32) as usize;
+    row[..i].fill(0);
+    if i < row.len() {
+        let rgb = d.colour() & 0x00ff_ffff;
+        let alpha = d.alpha();
+        row[i..].fill(mix_w(0, rgb, (alpha * 256.0) as u32));
+        let cover = (x + i as u32 + 1) as f32 - edge;
+        if cover < 1.0 {
+            row[i] = mix(0, rgb, cover * alpha);
+        }
+    }
 }
 
 /// The droplet over what is under it, inside its bounds and the pen's clip: beside the power key

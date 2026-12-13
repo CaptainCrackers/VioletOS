@@ -417,6 +417,7 @@ enum AppBuildDeployPipeline {
             }
 
             if Emulator.shared.ramInspector.isAttached {
+                tenant.missionDeliversDirectly(request.deliveryToken)
                 let context = CapabilityExecutionContext(
                     caller: .ui,
                     supportDirectory: Emulator.shared.supportDirectory,

@@ -31,6 +31,9 @@ BOOTLOADERS = ('xbl', 'xbl_config', 'tz', 'rpm', 'hyp', 'keymaster', 'prov', 'ab
 AUXILIARY = ('dtbo', 'vendor_boot', 'vbmeta', 'vbmeta_system', 'recovery', 'init_boot')
 REPAIRABLE = ('init_boot', 'recovery', 'vbmeta_system')
 REQUIRED = {f'{p}_{s}' for s in 'ab' for p in (*BOOTLOADERS, *AUXILIARY, 'boot')}
+# Slotted, but absent from the OTA and bootloader slot checks. Reported when present.
+EXTRAS = ('modem', 'fsg', 'dsp', 'bluetooth', 'logo', 'cmnlib', 'cmnlib64')
+OPTIONAL = {f'{p}_{s}' for s in 'ab' for p in EXTRAS}
 
 class RepairError(Exception):
     pass
@@ -80,8 +83,9 @@ def unpack_bootloader(data):
     raise RepairError('Missing bootloader bundle footer.')
 
 
-def factory_images(path):
+def factory_images(path, *, include_boot=False):
     """Return only pinned archive bytes, never caller-provided extracted files."""
+    payloads = AUXILIARY + (('boot',) if include_boot else ())
     images = {}
     with Path(path).open('rb') as source:
         before = os.fstat(source.fileno())
@@ -106,7 +110,7 @@ def factory_images(path):
                 if part not in BOOTLOADERS or part in images or filename not in container:
                     raise RepairError('Unexpected or duplicate factory bootloader recipe entry.')
                 images[part] = container[filename]
-            for part in AUXILIARY:
+            for part in payloads:
                 members = [n for n in names if Path(n).name == part + '.img']
                 if len(members) != 1:
                     raise RepairError(f'Expected exactly one {part}.img in factory ZIP.')
@@ -114,7 +118,7 @@ def factory_images(path):
         after = os.fstat(source.fileno())
         if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
             raise RepairError('Factory ZIP changed during verification.')
-    if set(images) != set(BOOTLOADERS + AUXILIARY) or any(not b for b in images.values()):
+    if set(images) != set(BOOTLOADERS + payloads) or any(not b for b in images.values()):
         raise RepairError('Factory archive has an incomplete firmware image set.')
     return images
 
@@ -127,17 +131,21 @@ def parse_report(data):
         if any(padding):
             raise ValueError('nonzero report padding')
         rows = raw.decode('ascii').splitlines()
-        report = {'schema': 1, 'parts': []}
+        report = {'schema': 1, 'parts': [], 'extras': []}
         for row in rows:
             fields = row.split('\t')
             if fields[0] == 'error':
                 raise ValueError('UFS or boot partition map unavailable')
-            if fields[0] == 'part' and len(fields) == 5:
-                _, index, name, blocks, attr = fields
+            if fields[0] in ('part', 'extra') and len(fields) == 5:
+                kind, index, name, blocks, attr = fields
                 part = dict(index=int(index), name=name, blocks=int(blocks), attr=int(attr))
-                if name not in REQUIRED or not 0 <= part['index'] < len(REQUIRED) or not 1 <= part['blocks'] <= 65536 or not 0 <= part['attr'] <= 255:
+                allowed, low = (REQUIRED, 0) if kind == 'part' else (OPTIONAL, len(REQUIRED))
+                if name not in allowed or not low <= part['index'] < low + len(allowed) or not 1 <= part['blocks'] <= 65536 or not 0 <= part['attr'] <= 255:
                     raise ValueError('invalid partition range')
-                report['parts'].append(part)
+                report['parts' if kind == 'part' else 'extras'].append(part)
+            elif fields[0] == 'ownership' and len(fields) == 2 and fields[1] in ('unclaimed', 'violet', 'unknown'):
+                if 'ownership' in report: raise ValueError('duplicate ownership')
+                report['ownership'] = fields[1]
             elif fields[0] == 'storage' and len(fields) == 2 and fields[1] in ('dedicated', 'legacy', 'error', 'invalid-map', 'read-failed', 'missing-logical'):
                 if 'storage' in report: raise ValueError('duplicate storage')
                 if fields[1] in ('dedicated', 'legacy'):
@@ -153,6 +161,9 @@ def parse_report(data):
         parts = report['parts']
         if set(p['name'] for p in parts) != REQUIRED or len(parts) != len(REQUIRED) or len({p['index'] for p in parts}) != len(parts):
             raise ValueError('incomplete or duplicate partition set')
+        extras = report['extras']
+        if len({p['name'] for p in extras}) != len(extras) or len({p['index'] for p in extras}) != len(extras):
+            raise ValueError('duplicate extra partition')
         if 'storage' not in report or 'boot_lun' not in report:
             raise ValueError('missing report metadata')
         return report
@@ -172,13 +183,13 @@ def valid_header(name, head):
     return False
 
 
-def inspect_report(report, require_dedicated=False, install_slot=None, factory_initialize=False):
+def inspect_report(report, require_dedicated=False, install_slot=None):
     if install_slot not in (None, 'a', 'b'): raise RepairError('Invalid installation slot.')
     if report['storage'] == 'error' or require_dedicated and report['storage'] != 'dedicated':
         raise RepairError('Storage is missing, invalid, or unsuitable for this installation. Diagnose storage separately without erasing it.')
     if set(p['name'] for p in report['parts']) != REQUIRED:
         raise RepairError('Incomplete partition report.')
-    bad = [p['name'] for p in report['parts'] if p['name'] != f'boot_{install_slot}' and not (factory_initialize and p['name'][:-2] == 'boot') and not valid_header(p['name'], bytes.fromhex(p['head']))]
+    bad = [p['name'] for p in report['parts'] if p['name'] != f'boot_{install_slot}' and not valid_header(p['name'], bytes.fromhex(p['head']))]
     if bad: raise RepairError('Missing or invalid headers in ' + ', '.join(bad))
 
 
@@ -194,11 +205,41 @@ def check_slot_state(report):
             raise RepairError('Active slot GPT attributes are not bootable.')
 
 
+def shared_path(serial, prefix, suffix):
+    """One file per phone for every worktree of this clone."""
+    common = subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', '--path-format=absolute', '--git-common-dir'], text=True).strip()
+    return Path(common) / (prefix + hashlib.sha256(serial.encode()).hexdigest() + suffix)
+
+
+def activation_record(serial):
+    return shared_path(serial, 'fogona-activation-', '.json')
+
+
+def require_unattempted(serial):
+    path = activation_record(serial)
+    if path.exists():
+        raise RepairError(f'B activation was already attempted on this phone. Never repeat it. Stop for recovery review. Record: {path}')
+
+
+def record_activation(serial, evidence):
+    """Durable before the command. Motorola forces a second request within 30 seconds."""
+    require_unattempted(serial)
+    path = activation_record(serial)
+    with path.open('x') as stream:
+        json.dump(dict(serial=serial, evidence=str(Path(evidence).resolve())), stream)
+        stream.flush()
+        os.fsync(stream.fileno())
+    fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 @contextmanager
 def device_lock(serial):
     if not re.fullmatch(r'[a-zA-Z0-9_.:-]+', serial): raise RepairError('Invalid serial.')
-    common = subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', '--path-format=absolute', '--git-common-dir'], text=True).strip()
-    path = Path(common) / ('fogona-usb-' + hashlib.sha256(serial.encode()).hexdigest() + '.lock')
+    path = shared_path(serial, 'fogona-usb-', '.lock')
     with path.open('a') as lock:
         try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc: raise RepairError('Another diagnosis or repair owns this serial.') from exc
@@ -265,7 +306,7 @@ def usb_read(host, start, count):
     return result.stdout
 
 
-def probe(api, serial, out, images=None, ranges=None, verify_slots=(), backup_names=(), blank_b=False):
+def probe(api, serial, out, images=None, ranges=None, verify_slots=(), backup_names=(), blank_b=False, slot_map=False):
     out = Path(out)
     out.mkdir(parents=True, exist_ok=False, mode=0o700)
     state = snapshot(api, serial)
@@ -296,9 +337,25 @@ def probe(api, serial, out, images=None, ranges=None, verify_slots=(), backup_na
             source = (images or {}).get(p['name'][:-2])
             if source is not None and valid_header(p['name'], head):
                 p['status'] = 'factory-prefix-match' if head == source[:4096].ljust(4096, b'\0') else 'different-prefix'
+        for p in report['extras']:
+            p['head'] = usb_read(host, (p['index']+1) << 16, 1).hex()
+        if slot_map:
+            import fogona_slots
+            with (out / 'partition-tables.bin').open('xb') as raw:
+                def page(start, count):
+                    data = usb_read(host, start, count)
+                    raw.write(data)
+                    return data
+                report['slot_map'] = fogona_slots.read_map(page)
+            listed = {n: e for table in report['slot_map']['luns'].values() for n, e in table.items()}
+            for p in report['parts'] + report['extras']:
+                if (listed[p['name']]['blocks'], listed[p['name']]['attr']) != (p['blocks'], p['attr']):
+                    raise RepairError('Partition table and audit report disagree for ' + p['name'] + '.')
         report['backups'] = {}
         for name in backup_names:
-            p = next(p for p in report['parts'] if p['name'] == name)
+            p = next((p for p in report['parts'] + report['extras'] if p['name'] == name), None)
+            if p is None:
+                raise RepairError(f'{name} is absent from the live partition table.')
             backup = out / (name + '.before.bin')
             digest = hashlib.sha256()
             prefix_digest = hashlib.sha256()
@@ -327,7 +384,7 @@ def probe(api, serial, out, images=None, ranges=None, verify_slots=(), backup_na
         report['verified_ranges'] = []
         report['firmware_verified'] = []
         for name, expected in all_ranges.items():
-            p = next(p for p in report['parts'] if p['name'] == name)
+            p = next(p for p in report['parts'] + report['extras'] if p['name'] == name)
             blocks = (len(expected)+4095)//4096
             if blocks > p['blocks']: raise RepairError('Image is larger than diagnostic partition bounds.')
             # Stream in small pieces so progress/failure cannot allocate huge USB buffers.
@@ -377,12 +434,15 @@ def diagnose(serial, out, firmware=None):
 
 
 def post_flash_state(before, observed, target):
-    """Motorola clears the rewritten peer's success bit even for init_boot."""
+    """Motorola reopens the rewritten peer, clearing its success and unbootable bits.
+
+    This happens for any accepted flash on that slot, not only for boot."""
     if before.get('current-slot') == target or target not in ('a', 'b'):
         raise RepairError('Cannot reconcile a write to the active slot.')
-    cleared = dict(before)
-    cleared[f'slot-successful:{target}'] = 'no'
-    if observed != before and observed != cleared:
+    marks = [f'slot-successful:{target}', f'slot-unbootable:{target}']
+    if (any(observed.get(k) not in (before[k], 'no') for k in marks)
+            or {k: v for k, v in observed.items() if k not in marks}
+            != {k: v for k, v in before.items() if k not in marks}):
         raise RepairError('Unexpected phone state after flash. Stop and inspect the original fallback.')
     return observed
 

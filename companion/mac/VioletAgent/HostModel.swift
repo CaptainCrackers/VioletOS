@@ -1292,6 +1292,10 @@ final class HostModel: ObservableObject {
         if LocalWait.resumes(record: onboarding.record, snapshot: modelInstallSnapshot, support: onboarding.support,
                              fixture: madeUp) {
             modelInstaller.installAllLocalVoice()
+        } else if !madeUp, !onboarding.record.localPaused,
+                  tenants.values.contains(where: { $0.backendKind == .local && $0.speechEnabled }),
+                  InklingAssetProbe.needsRuntimeUpgrade() {
+            installInkling()
         }
     }
 
@@ -1513,6 +1517,8 @@ final class HostModel: ObservableObject {
                 self.pairingError = nil
                 if targetForCommands { self.commandTarget = phone.key }
                 self.attach(phone)
+                // Its folder here is kept by the phone's key, so builds from before an unpairing are in it.
+                self.tenants[phone.key]?.retireMissionsForNewPairing()
                 if userFacing { self.pairingCompletion = UUID() }
                 self.onboarding.paired(key: phone.key, known: known, emulator: phone.relay == PhoneLink.emulatorRelay,
                                        shown: self.shownPhone?.key == phone.key, swaps: self.shownPhone?.key != before)

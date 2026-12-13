@@ -18,6 +18,16 @@ repair_tool = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(repair_tool)
 
 
+def add_peers(report, media, blocks):
+    """Slotted partitions outside the boot chain. cmnlib is blank on both, B starts blank."""
+    report['extras'] = []
+    for i, name in enumerate(sorted(repair_tool.OPTIONAL)):
+        part, slot = name.rsplit('_', 1)
+        data = bytes([128 + i]) * 5000 if slot == 'a' and not part.startswith('cmnlib') else b''
+        media[name] = data.ljust(blocks * 4096, b'\0')
+        report['extras'].append(dict(index=len(repair_tool.REQUIRED) + i, name=name, blocks=blocks, attr=0))
+
+
 def report_fixture(active='a'):
     parts = []
     for index, name in enumerate(sorted(repair_tool.REQUIRED)):
@@ -49,6 +59,7 @@ def report_fixture(active='a'):
 def wire_report(report):
     lines = [f"storage\t{report['storage']}", f"boot_lun\t{report['boot_lun']}"]
     lines += [f"part\t{p['index']}\t{p['name']}\t{p['blocks']}\t{p['attr']}" for p in report['parts']]
+    lines += [f"extra\t{p['index']}\t{p['name']}\t{p['blocks']}\t{p['attr']}" for p in report.get('extras', ())]
     body = ('\n'.join(lines) + '\n').encode('ascii')
     return body + bytes(4096-len(body))
 
