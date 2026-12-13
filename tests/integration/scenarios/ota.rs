@@ -19,10 +19,10 @@ include!(env!("VIOLET_PACKAGE_KEYS_RS"));
 extern "C" {
     fn package_p256_verify(key: *const u8, hash: *const u8, signature: *const u8) -> i32;
 }
-fn p256(key: &[u8; 65], hash: &[u8; 32], signature: &[u8; 64]) -> bool {
+pub fn p256(key: &[u8; 65], hash: &[u8; 32], signature: &[u8; 64]) -> bool {
     unsafe { package_p256_verify(key.as_ptr(), hash.as_ptr(), signature.as_ptr()) == 1 }
 }
-fn fixture(name: &str) -> Vec<u8> {
+pub fn fixture(name: &str) -> Vec<u8> {
     let dir = std::env::var("OTA_FIXTURES").expect("OTA_FIXTURES: run through tests/integration/run.sh");
     std::fs::read(format!("{dir}/{name}")).unwrap_or_else(|e| panic!("{dir}/{name}: {e}"))
 }
@@ -30,7 +30,7 @@ fn fixture(name: &str) -> Vec<u8> {
 /// The boot disk: bootloader_control and two slots of 64 sectors.
 const GEO: Geometry = Geometry { control: 4, first: [16, 16 + 64], sectors: 64 };
 #[derive(Clone, Default)]
-struct Disk {
+pub struct Disk {
     sectors: BTreeMap<u32, Sector>,
     flushes: u32,
 }
@@ -352,7 +352,8 @@ impl Phone {
     fn approve(&mut self) {
         let staged = Approvals::<Disk>::staged(&mut self.updater);
         let digest = crate::open::sha256(staged.owner().unwrap());
-        staged.approve(&digest).unwrap();
+        assert_eq!(staged.approved(), None);
+        Approvals::<Disk>::approve(&mut self.updater, &digest, false).unwrap();
     }
     fn image(&mut self, image: &[u8]) -> Result<(), Error> {
         self.write(0, image)?;
@@ -467,34 +468,96 @@ impl Drop for SlotHandlerGuard {
     }
 }
 
-/// Mirror `services/storage/storage.rs` `ota::serve` over a shared `(Disk, Updater)`
-/// so AArch64 `filebridge` (`services/files/server.rs` `UPDATE_*`) drives the shipped
-/// `slotwrite::Updater` end-to-end.
-fn attach_slot_handler(state: std::rc::Rc<std::cell::RefCell<(Disk, Updater)>>) -> SlotHandlerGuard {
-    use crate::filebridge::bridge::proto;
+/// A phone's slots and their writer, as storage.rs holds them: the QEMU phone's here, the Moto
+/// G Play's in scenarios/try_first.rs.
+pub trait Slots: Sized + 'static {
+    type Medium;
+    type Writer: Approvals<Self::Medium>;
+    fn split(&mut self) -> (&mut Self::Medium, &mut Self::Writer);
+    fn info(&mut self) -> u32;
+    fn hash(&mut self, first: u32, count: u32) -> Result<u32, Error>;
+    fn flush(&mut self) -> Result<(), ()>;
+    fn write(&mut self, first: u32, sectors: &mut [Sector]) -> Result<(), Error>;
+    fn read(&mut self, first: u32, sectors: &mut [Sector]) -> Result<(), Error>;
+    /// supervisor.c `ota_request`.
+    fn request(&mut self, apply: bool, sectors: &mut u32, key: &mut u32) -> Result<u32, u32>;
+    fn can_go_back(&mut self) -> Result<bool, Error>;
+    fn approve_back(&mut self) -> Result<(), Error>;
+    fn go_back(&mut self) -> Result<(), Error>;
+    /// The phone restarts: the bootloader chooses, and Storage starts anew.
+    fn restarted(&mut self) -> Self;
+}
+impl Slots for (Disk, Updater) {
+    type Medium = Disk;
+    type Writer = Updater;
+    fn split(&mut self) -> (&mut Disk, &mut Updater) {
+        (&mut self.0, &mut self.1)
+    }
+    fn info(&mut self) -> u32 {
+        self.1.info(&mut self.0)
+    }
+    fn hash(&mut self, first: u32, count: u32) -> Result<u32, Error> {
+        self.1.hash(&mut self.0, first, count)
+    }
+    fn flush(&mut self) -> Result<(), ()> {
+        self.0.flush()
+    }
+    fn write(&mut self, first: u32, sectors: &mut [Sector]) -> Result<(), Error> {
+        self.1.write(&mut self.0, first, sectors)
+    }
+    fn read(&mut self, first: u32, sectors: &mut [Sector]) -> Result<(), Error> {
+        self.1.read(&mut self.0, first, sectors)
+    }
+    fn request(&mut self, apply: bool, sectors: &mut u32, key: &mut u32) -> Result<u32, u32> {
+        ota_request(&mut self.0, &mut self.1, apply, sectors, key)
+    }
+    fn can_go_back(&mut self) -> Result<bool, Error> {
+        self.1.can_go_back(&mut self.0)
+    }
+    fn approve_back(&mut self) -> Result<(), Error> {
+        self.1.approve_back(&mut self.0)
+    }
+    fn go_back(&mut self) -> Result<(), Error> {
+        self.1.go_back(&mut self.0)
+    }
+    fn restarted(&mut self) -> Self {
+        let mut disk = self.0.clone();
+        assert!(disk.bootloader().is_some());
+        let updater = Updater::from_control(Some(GEO), &mut disk);
+        (disk, updater)
+    }
+}
+
+/// storage.rs `ota::answer`.
+fn answer(r: Result<u32, Error>) -> crate::protocol::Message {
     use crate::protocol::{Message, DENIED, INVALID, OFFLINE};
-    let answer = |r: Result<u32, Error>| match r {
+    match r {
         Ok(v) => Message::result(v),
-        Err(Error::Bounds | Error::Order | Error::Trial | Error::Approval | Error::NoPrevious) => Message::error(DENIED),
-        Err(Error::Digest | Error::Metadata(_)) => Message::error(INVALID),
+        Err(Error::Bounds | Error::Order | Error::Trial | Error::Approval | Error::NoPrevious | Error::NothingToKeep) => Message::error(DENIED),
+        Err(Error::Digest | Error::Metadata(_) | Error::NoTry) => Message::error(INVALID),
         Err(Error::Unavailable | Error::Io) => Message::error(OFFLINE),
-    };
+    }
+}
+
+/// Mirror `services/storage/storage.rs` `ota::serve` over shared slots
+/// so AArch64 `filebridge` (`services/files/server.rs` `UPDATE_*`) drives the shipped
+/// slot writer end-to-end.
+fn attach_slot_handler<S: Slots>(state: std::rc::Rc<std::cell::RefCell<S>>) -> SlotHandlerGuard {
+    use crate::filebridge::bridge::proto;
+    use crate::protocol::{Message, DENIED};
     crate::filebridge::bridge::host_storage::set_slot_handler(Some(Box::new(move |write, value, count, win| {
-        let mut guard = state.borrow_mut();
-        let (disk, updater) = &mut *guard;
+        let slots = &mut *state.borrow_mut();
         if !write && value == 0 && count == 0 {
-            let cap = updater.capacity();
-            let trial = matches!(updater.proven(disk), Ok(false)) as u32;
-            return Message::result(if cap == 0 { 0 } else { cap | ((updater.running().unwrap_or(0) as u32) << 31) | (trial << 30) });
+            return Message::result(slots.info());
         }
         if write && value & proto::HASH != 0 {
             if count == 0 || count > HASH_STEP {
                 return Message::error(DENIED);
             }
-            return answer(updater.hash(disk, value & !proto::HASH, count));
+            return answer(slots.hash(value & !proto::HASH, count));
         }
         if write && count == 0 {
-            return answer(disk.flush().map(|_| 0).map_err(|_| Error::Io));
+            return answer(slots.flush().map(|_| 0).map_err(|_| Error::Io));
         }
         if count == 0 || count as usize > 128 {
             return Message::error(DENIED);
@@ -509,9 +572,9 @@ fn attach_slot_handler(state: std::rc::Rc<std::cell::RefCell<(Disk, Updater)>>) 
             })
             .collect();
         let r = if write {
-            updater.write(disk, value, &mut sectors)
+            slots.write(value, &mut sectors)
         } else {
-            updater.read(disk, value, &mut sectors).map(|_| {
+            slots.read(value, &mut sectors).map(|_| {
                 for (k, s) in sectors.iter().enumerate() {
                     win[k * 512..(k + 1) * 512].copy_from_slice(s);
                 }
@@ -981,32 +1044,40 @@ fn the_supervisor_and_storage_number_their_requests_alike() {
 /// prompts and pad, the file bridge's steps into the slot, Storage's slot writer and the
 /// supervisor's check. What joins them is stood in for: supervisor.c's answer to INSTALL and
 /// storage.rs `ota::display`.
-struct Handset {
-    w: crate::world::World,
+pub struct Handset<S: Slots = (Disk, Updater)> {
+    pub w: crate::world::World,
     files: crate::filebridge::Runtime,
-    slots: std::rc::Rc<std::cell::RefCell<(Disk, Updater)>>,
+    pub slots: std::rc::Rc<std::cell::RefCell<S>>,
     _guard: SlotHandlerGuard,
 }
+/// The QEMU phone's slots, always run from A.
+pub fn factory() -> (Disk, Updater) {
+    (Disk::factory(), Updater::new(None, None)).restarted()
+}
 impl Handset {
-    fn start(mut disk: Disk) -> Handset {
+    fn start(disk: Disk) -> Handset {
+        Handset::with((disk, Updater::new(None, None)).restarted())
+    }
+}
+impl<S: Slots> Handset<S> {
+    /// A phone that has started with these slots.
+    pub fn with(slots: S) -> Handset<S> {
         use crate::filebridge::App;
         use crate::protocol::*;
         use crate::world::{serve_through_runtime, Image, World};
-        assert!(disk.bootloader().is_some());
-        let updater = Updater::from_control(Some(GEO), &mut disk);
-        let slots = std::rc::Rc::new(std::cell::RefCell::new((disk, updater)));
+        let slots = std::rc::Rc::new(std::cell::RefCell::new(slots));
         let w = World::boot(Image::new().app("settings", "caps: system\n").app("agent", "caps: system\n").app("home", "caps: system\n").app("notes", ""));
         let app = |name: &str| Some(App { owner: name.into(), origin: 0, manifest: "caps: system\n".into() });
         let (files, _) = crate::filebridge::phone(vec![app("settings"), app("agent"), app("home")]);
         let _guard = attach_slot_handler(slots.clone());
         let supervisor = slots.clone();
         serve_through_runtime(move |m| {
-            let (disk, updater) = &mut *supervisor.borrow_mut();
+            let slots = &mut *supervisor.borrow_mut();
             let (mut sectors, mut key) = (0, 0);
             let r = match (m.key, m.value) {
-                (INSTALL, 0x3141_544f) => ota_request(disk, updater, false, &mut sectors, &mut key),
-                (INSTALL, 0x3241_544f) => ota_request(disk, updater, true, &mut sectors, &mut key),
-                (INSTALL, 0x3441_544f) => updater.go_back(disk).map(|_| 1).map_err(|_| 9),
+                (INSTALL, 0x3141_544f) => slots.request(false, &mut sectors, &mut key),
+                (INSTALL, 0x3241_544f) => slots.request(true, &mut sectors, &mut key),
+                (INSTALL, 0x3441_544f) => slots.go_back().map(|_| 1).map_err(|_| 9),
                 _ => return Message::error(DENIED),
             };
             let mut a = match r {
@@ -1019,15 +1090,14 @@ impl Handset {
         });
         let storage = slots.clone();
         crate::storage::set_owner_os(Some(Box::new(move |badge, m| {
-            let (disk, updater) = &mut *storage.borrow_mut();
-            let answer = |r: Result<u32, Error>| r.map_or(Message::error(DENIED), Message::result);
+            let slots = &mut *storage.borrow_mut();
             if badge != DISPLAY_COMPONENT {
                 return Message::error(DENIED);
             }
             match m.op - STORAGE_OWNER_OS {
                 0 => {
                     let at = m.value as usize;
-                    match Approvals::<Disk>::staged(updater).owner().and_then(|b| b.get(at..at + 40)) {
+                    match slots.split().1.staged().owner().and_then(|b| b.get(at..at + 40)) {
                         Some(b) => {
                             let mut r = Message::result(0);
                             r.put_text(b);
@@ -1036,14 +1106,21 @@ impl Handset {
                         None => Message::error(DENIED),
                     }
                 }
-                1 => answer(Approvals::<Disk>::staged(updater).approve(&m.data).map(|_| 0)),
-                2 => answer(updater.can_go_back(disk).map(u32::from)),
-                _ => answer(updater.approve_back(disk).map(|_| 0)),
+                1 => answer(slots.split().1.approve(&m.data, m.value & 1 != 0).map(|_| 0)),
+                2 => answer(slots.can_go_back().map(u32::from)),
+                3 => answer(slots.approve_back().map(|_| 0)),
+                op => {
+                    let (disk, updater) = slots.split();
+                    match op {
+                        4 => answer(updater.can_keep(disk).map(u32::from)),
+                        _ => answer(updater.keep(disk).map(|_| 0)),
+                    }
+                }
             }
         })));
         Handset { w, files, slots, _guard }
     }
-    fn sys(&mut self, app: &str, line: &str) -> String {
+    pub fn sys(&mut self, app: &str, line: &str) -> String {
         let path = format!("/apps/{app}");
         let i = self.w.rt.apps.iter().position(|a| a.as_ref().is_some_and(|a| a.path == path));
         let i = i.unwrap_or_else(|| self.w.open_app(app));
@@ -1052,7 +1129,7 @@ impl Handset {
         answer
     }
     /// One piece staged by `app` and the command that takes it.
-    fn put(&mut self, app: &str, bytes: &[u8], line: &str) -> String {
+    pub fn put(&mut self, app: &str, bytes: &[u8], line: &str) -> String {
         let path = format!("/data/{app}.ota-staging");
         let who = self.files.who(["settings", "agent", "home"].iter().position(|a| *a == app).unwrap(), &path);
         assert!(self.files.fs.create_as(&who, &path, true, true, 10));
@@ -1060,20 +1137,22 @@ impl Handset {
         self.sys(app, line)
     }
     fn image(&mut self, app: &str) -> String {
-        let image = fixture("image.bin");
-        let wrote = self.put(app, &image, "update write 0");
+        self.send(app, &fixture("image.bin"))
+    }
+    pub fn send(&mut self, app: &str, image: &[u8]) -> String {
+        let wrote = self.put(app, image, "update write 0");
         if !wrote.starts_with("ok") {
             return wrote;
         }
         self.sys(app, &format!("update hash 0 {}", image.len().div_ceil(512)))
     }
-    fn reboot(self) -> Handset {
-        let disk = self.slots.borrow().0.clone();
+    pub fn reboot(self) -> Handset<S> {
+        let slots = self.slots.borrow_mut().restarted();
         drop(self);
-        Handset::start(disk)
+        Handset::with(slots)
     }
 }
-impl Drop for Handset {
+impl<S: Slots> Drop for Handset<S> {
     fn drop(&mut self) {
         crate::storage::set_owner_os(None);
     }

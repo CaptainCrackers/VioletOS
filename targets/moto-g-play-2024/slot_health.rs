@@ -51,6 +51,17 @@ pub const UNBOOTABLE_ATTR: u8 = ATTR_UNBOOTABLE;
 /// Fallback priority kept for the proven running slot when switching to the inactive slot.
 pub const FALLBACK_PRIORITY: u8 = 2;
 
+/// A system that is only tried ("Try it first") has one boot try, which its
+/// first start spends: whatever restarts the phone next, the bootloader finds
+/// none left and starts the other slot, with none of our code involved.
+pub const TRY_TRIES: u8 = 1;
+/// Active, priority=3, one try, not successful, not unbootable (`0x0f`).
+pub const TRY_ATTR: u8 = 3 | ATTR_ACTIVE | (TRY_TRIES << ATTR_TRIES_SHIFT);
+/// Priority kept for the proven slot that a try goes back to. With one try or
+/// none left here it is what tells a try from the last of a trial's starts
+/// (`is_try`): only a switch to a try writes it.
+pub const TRY_FALLBACK_PRIORITY: u8 = 1;
+
 /// Qualcomm SM6225 GPT Partition Type GUID for inactive A/B partitions
 /// (`77036cd4-03d5-42bb-8ed1-37e5a88baa34`, GPT mixed-endian).
 pub const INACTIVE_TYPE_GUID: [u8; 16] = [
@@ -150,6 +161,11 @@ pub trait LunMedia {
     ) -> Result<T, ()>;
 }
 
+/// And UFS `bBootLunEn`, the boot LUN whose bootloader starts next (`ufs_boot_lun_en`).
+pub trait BootLun: LunMedia {
+    fn set_boot_lun_en(&mut self, value: u8) -> Result<(), ()>;
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BootSlot {
     A = 0,
@@ -227,9 +243,24 @@ impl SlotAttr {
         Self((self.0 & !ATTR_TRIES_MASK) | ((tries & 7) << ATTR_TRIES_SHIFT))
     }
     /// Demote a proven running slot to rollback fallback when activating its peer:
-    /// priority=2, active=0, unbootable=0, preserving `successful` and `tries`.
-    pub const fn demoted_fallback(self) -> Self {
-        Self((self.0 & (ATTR_SUCCESSFUL | ATTR_TRIES_MASK)) | FALLBACK_PRIORITY)
+    /// priority=2 (1 for a try), active=0, unbootable=0, preserving `successful` and `tries`.
+    pub const fn demoted_fallback(self, as_try: bool) -> Self {
+        let priority = if as_try { TRY_FALLBACK_PRIORITY } else { FALLBACK_PRIORITY };
+        Self((self.0 & (ATTR_SUCCESSFUL | ATTR_TRIES_MASK)) | priority)
+    }
+    /// The running slot's record beside the other slot's says that this start
+    /// is a try. Every other switch writes `FALLBACK_PRIORITY`, a kept system
+    /// is successful, and the bootloader's going back leaves the slot it
+    /// starts with its tries renewed and the other one unbootable.
+    pub const fn is_try_beside(self, other: SlotAttr) -> bool {
+        self.active()
+            && !self.unbootable()
+            && !self.successful()
+            && self.tries() <= TRY_TRIES
+            && other.priority() == TRY_FALLBACK_PRIORITY
+            && other.successful()
+            && !other.unbootable()
+            && !other.active()
     }
 }
 
@@ -1153,16 +1184,19 @@ fn stub_target_init_boot_for_ramdisk(
 /// 3. Demotes `running` byte 54 to proven rollback fallback (`priority=2`, `active=0`,
 ///    `successful=1` preserved, `unbootable=0`, `tries` preserved) while `target` is still
 ///    unbootable (`0x80`), or still proven when its system is gone back to unchanged.
-/// 4. Arms `target` as an active counted trial (`TRIAL_ATTR = 0x37`, backup then primary GPT)
-///    and installs active Qualcomm Type GUIDs onto `target` if `target` currently holds
+/// 4. Arms `target` as an active counted trial (`TRIAL_ATTR = 0x37`, backup then primary GPT),
+///    or with `as_try` as one start only (`TRY_ATTR = 0x0f`, step 3 then leaves `running` with
+///    `priority=1`), and installs active Qualcomm Type GUIDs onto `target` if `target` currently holds
 ///    `INACTIVE_TYPE_GUID`.
 /// 5. If Qualcomm Type GUID swap was active (including retry after a power cut mid-Step 2
 ///    or mid-Step 3), moves `INACTIVE_TYPE_GUID` onto `running`'s swapped entries.
 pub fn switch_active_slot_luns(
     luns: &mut impl LunMedia,
     running: BootSlot,
+    as_try: bool,
 ) -> Result<(), ()> {
     let target = running.other();
+    let armed = if as_try { TRY_ATTR } else { TRIAL_ATTR };
 
     let (running_attr, running_guid, running_diverged) = luns.with_lun(running.boot_lun(), |d, cap| {
         let loc = locate(d, cap, TargetFilter::for_slot(running))?;
@@ -1201,7 +1235,7 @@ pub fn switch_active_slot_luns(
     let need_activate_target =
         target_guid == INACTIVE_TYPE_GUID && running_guid != INACTIVE_TYPE_GUID;
     let interrupted_before_step3 = !running_attr.active()
-        && target_attr == SlotAttr(TRIAL_ATTR)
+        && (target_attr == SlotAttr(TRIAL_ATTR) || target_attr == SlotAttr(TRY_ATTR))
         && running_guid == target_guid
         && running_guid != INACTIVE_TYPE_GUID
         && target_distinct_guids;
@@ -1230,7 +1264,7 @@ pub fn switch_active_slot_luns(
     // 1. Demote proven running slot to rollback fallback (`priority=2, active=0,
     //    successful=1` preserved). When retrying after a cut inside Step 3, skip
     //    this pre-pass because Step 3 handles both byte 54 and GUID deactivation.
-    let demoted = running_attr.demoted_fallback().0;
+    let demoted = running_attr.demoted_fallback(as_try).0;
     if !running_diverged {
         luns.with_lun(running.boot_lun(), |d, cap| {
             let loc = locate(d, cap, TargetFilter::for_slot(running))?;
@@ -1238,7 +1272,7 @@ pub fn switch_active_slot_luns(
         })?;
     }
 
-    // 2. Arm target slot as active counted trial (`TRIAL_ATTR = 0x37`) and
+    // 2. Arm target slot as active counted trial or as a try (`armed`) and
     //    install active Qualcomm Type GUIDs onto target if applicable (also
     //    repairs any torn primary copy on target from its authoritative backup).
     luns.with_lun(target.boot_lun(), |d, cap| {
@@ -1248,7 +1282,7 @@ pub fn switch_active_slot_luns(
         } else {
             GuidTransform::None
         };
-        commit_gpt_update(d, loc, TRIAL_ATTR, tx).map(|_| ())
+        commit_gpt_update(d, loc, armed, tx).map(|_| ())
     })?;
 
     // 3. If Qualcomm Type GUID swap was active (or interrupted mid-Step 3), move
@@ -1268,6 +1302,35 @@ pub fn switch_active_slot_luns(
     Ok(())
 }
 
+/// The whole switch: the boot LUN, then the slots' records.
+///
+/// When the two name different slots the bootloader does not go by the records
+/// alone: it spends the active slot's tries one restart after the other, and
+/// once there are none it gives that slot SEVEN, clears its successful bit and
+/// points the boot LUN at it. With the target armed before the boot LUN, a
+/// power cut between the two would so turn the one start of a try into an
+/// install that nobody approved. In this order the slot it happens to is the
+/// running one, which only has to be marked again.
+///
+/// After an error the boot LUN is put back as long as no copy of the target's
+/// record is armed; from then on it belongs to the target.
+pub fn switch_to_target(ufs: &mut impl BootLun, running: BootSlot, as_try: bool) -> Result<(), ()> {
+    let target = running.other();
+    let done = ufs
+        .set_boot_lun_en(target.ufs_boot_lun_en())
+        .and_then(|()| switch_active_slot_luns(ufs, running, as_try));
+    if done.is_err() {
+        let untouched = ufs.with_lun(target.boot_lun(), |d, cap| {
+            let loc = locate(d, cap, TargetFilter::for_slot(target))?;
+            Ok((loc.primary_attr | loc.backup_attr) & ATTR_ACTIVE == 0)
+        });
+        if untouched == Ok(true) {
+            let _ = ufs.set_boot_lun_en(running.ufs_boot_lun_en());
+        }
+    }
+    done
+}
+
 /// Host-convenience wrapper over `switch_active_slot_luns` taking `running` and `target` LUNs directly.
 pub fn switch_active_slot(
     running_lun: &mut impl Media,
@@ -1275,6 +1338,7 @@ pub fn switch_active_slot(
     target_lun: &mut impl Media,
     target_cap: u32,
     running: BootSlot,
+    as_try: bool,
 ) -> Result<(), ()> {
     let target = running.other();
     let mut pair = TwoLuns {
@@ -1285,13 +1349,12 @@ pub fn switch_active_slot(
         second: target_lun,
         cap_second: target_cap,
     };
-    switch_active_slot_luns(&mut pair, running)
+    switch_active_slot_luns(&mut pair, running, as_try)
 }
 
-/// Mark the running active slot (`boot_a` on LUN 3 or `boot_b` on LUN 5)
-/// successful (`bit 6 = 0x40`) after verifying the installed `FGIMAGE1` stamp
-/// matches the loader's handoff `stamp`.
-pub fn mark(d: &mut (impl Media + ?Sized), capacity: u32, stamp: &[u8; 40]) -> Result<bool, ()> {
+/// The record of the active slot on this LUN, once its installed image is the
+/// one the loader handed over (`stamp`).
+fn locate_running(d: &mut (impl Media + ?Sized), capacity: u32, stamp: &[u8; 40]) -> Result<Located, ()> {
     if &stamp[..8] != b"FGIMAGE1" || stamp[8..] == [0; 32] {
         return Err(());
     }
@@ -1309,6 +1372,15 @@ pub fn mark(d: &mut (impl Media + ?Sized), capacity: u32, stamp: &[u8; 40]) -> R
     {
         return Err(());
     }
+    Ok(loc)
+}
+
+/// Mark the running active slot (`boot_a` on LUN 3 or `boot_b` on LUN 5)
+/// successful (`bit 6 = 0x40`) after verifying the installed `FGIMAGE1` stamp
+/// matches the loader's handoff `stamp`.
+pub fn mark(d: &mut (impl Media + ?Sized), capacity: u32, stamp: &[u8; 40]) -> Result<bool, ()> {
+    let loc = locate_running(d, capacity, stamp)?;
+    let cur = loc.authoritative_attr();
     // Only allow repairing a prior interrupted `mark()` where copies differed solely in bit 6.
     if loc.guids_diverged
         || (loc.primary_attr & !ATTR_SUCCESSFUL) != (loc.backup_attr & !ATTR_SUCCESSFUL)
@@ -1316,6 +1388,76 @@ pub fn mark(d: &mut (impl Media + ?Sized), capacity: u32, stamp: &[u8; 40]) -> R
         return Err(());
     }
     write_attr(d, loc, cur | ATTR_SUCCESSFUL)
+}
+
+/// The slot that runs (its image is the loader's `stamp`) and whether this
+/// start is a try. The other slot's record is read only where it decides
+/// that, and then a record that cannot be read is an error, not a "no".
+fn running_slot(luns: &mut impl LunMedia, stamp: &[u8; 40]) -> Result<(BootSlot, bool), ()> {
+    for slot in [BootSlot::B, BootSlot::A] {
+        let found = luns.with_lun(slot.boot_lun(), |d, cap| {
+            let loc = locate_running(d, cap, stamp)?;
+            Ok((loc.slot, SlotAttr(loc.authoritative_attr())))
+        });
+        let Ok((running, attr)) = found else { continue };
+        if attr.successful() || attr.tries() > TRY_TRIES {
+            return Ok((running, false));
+        }
+        let other = luns.with_lun(running.other().boot_lun(), |d, cap| {
+            read_slot_attr(d, cap, running.other())
+        })?;
+        return Ok((running, attr.is_try_beside(other)));
+    }
+    Err(())
+}
+
+/// Whether the system running from `running` is only being tried: from the two
+/// slots' records alone, which Storage writes as it switches and nothing above
+/// it can. (`running`, found when Storage opened the disk: a try that waits for
+/// the restart may hold the very image that runs now in the other slot.)
+pub fn is_try(luns: &mut impl LunMedia, running: BootSlot, stamp: &[u8; 40]) -> Result<bool, ()> {
+    running_slot(luns, stamp).map(|(slot, trying)| trying && slot == running)
+}
+
+/// What a healthy start did to its own slot's record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Marked {
+    /// It was marked successful before: nothing written.
+    Already,
+    /// It is marked successful now.
+    Now,
+    /// It is a try: nothing written, the next restart goes back.
+    Held,
+}
+
+/// Mark the running slot successful, unless this start is a try. Where that
+/// cannot be told it is an error, and the slot is not marked.
+pub fn mark_or_hold(luns: &mut impl LunMedia, stamp: &[u8; 40]) -> Result<Marked, ()> {
+    let (running, trying) = running_slot(luns, stamp)?;
+    if trying {
+        return Ok(Marked::Held);
+    }
+    let changed = luns.with_lun(running.boot_lun(), |d, cap| mark(d, cap, stamp))?;
+    Ok(if changed { Marked::Now } else { Marked::Already })
+}
+
+/// The owner keeps the system being tried: its slot is marked successful, in
+/// the backup GPT and then the primary, and both are read back. Refused when
+/// this start is not a try.
+pub fn mark_kept(luns: &mut impl LunMedia, running: BootSlot, stamp: &[u8; 40]) -> Result<(), ()> {
+    if !is_try(luns, running, stamp)? {
+        return Err(());
+    }
+    luns.with_lun(running.boot_lun(), |d, cap| {
+        mark(d, cap, stamp)?;
+        let loc = locate_running(d, cap, stamp)?;
+        let kept = |healthy: bool, attr: u8| healthy && SlotAttr(attr).successful();
+        if kept(loc.primary_healthy, loc.primary_attr) && kept(loc.backup_healthy, loc.backup_attr) {
+            Ok(())
+        } else {
+            Err(())
+        }
+    })
 }
 
 /// Host-testable Qualcomm/Motorola SM6225 ABL GPT byte-54 A<->B slot-selection,
@@ -1330,7 +1472,8 @@ impl GptBootModel {
     /// - If the chosen slot is a counted trial (`!successful`), decrements `tries` by 1
     ///   on the chosen slot's LUN only (leaving the fallback LUN untouched).
     /// - If the chosen slot is a proven rollback fallback (`successful && !active`),
-    ///   promotes it to `active = 1` (preserving `successful` and `tries`) and, if it
+    ///   writes it as ABL's `RebootToTrySlot` does, `priority=3, active=1, tries=7` with
+    ///   `successful` CLEARED, and starts again, which spends one of them; and, if it
     ///   currently holds `INACTIVE_TYPE_GUID`, swaps Qualcomm Type GUIDs back from the
     ///   failed peer slot (matching Motorola ABL `A/B SLOT ROLLBACK` + `SwapMultiSlotsGUID`).
     pub fn choose_slot(
@@ -1368,9 +1511,9 @@ impl GptBootModel {
             }
         };
 
-        let (winner_attr, loser) = match winner {
-            BootSlot::A => (attr_a, BootSlot::B),
-            BootSlot::B => (attr_b, BootSlot::A),
+        let winner_attr = match winner {
+            BootSlot::A => attr_a,
+            BootSlot::B => attr_b,
         };
 
         if !winner_attr.successful() {
@@ -1386,51 +1529,110 @@ impl GptBootModel {
                 }
             }
         } else if !winner_attr.active() {
-            // Automatic rollback to proven fallback slot: promote active=1 (keeping
-            // successful=1 and tries) and restore active Qualcomm Type GUIDs if swapped.
-            let promoted = winner_attr.0 | ATTR_ACTIVE;
-            let (win_guid, lose_guid) = match winner {
-                BootSlot::A => (
-                    locate(lun3, cap3, TargetFilter::BootAOnly)?.type_guid,
-                    locate(lun5, cap5, TargetFilter::BootBOnly)?.type_guid,
-                ),
-                BootSlot::B => (
-                    locate(lun5, cap5, TargetFilter::BootBOnly)?.type_guid,
-                    locate(lun3, cap3, TargetFilter::BootAOnly)?.type_guid,
-                ),
-            };
-            let swap_back = win_guid == INACTIVE_TYPE_GUID && lose_guid != INACTIVE_TYPE_GUID;
-            let swap_table = if swap_back {
-                Some(match loser {
-                    BootSlot::A => collect_active_guids(lun3, cap3, BootSlot::A)?,
-                    BootSlot::B => collect_active_guids(lun5, cap5, BootSlot::B)?,
-                })
-            } else {
-                None
-            };
-            match winner {
-                BootSlot::A => {
-                    let loc_w = locate(lun3, cap3, TargetFilter::BootAOnly)?;
-                    let tx = swap_table.as_ref().map_or(GuidTransform::None, GuidTransform::Activate);
-                    commit_gpt_update(lun3, loc_w, promoted, tx)?;
-                    if let Some(t) = swap_table.as_ref() {
-                        let loc_l = locate(lun5, cap5, TargetFilter::BootBOnly)?;
-                        let cur_l = loc_l.authoritative_attr();
-                        commit_gpt_update(lun5, loc_l, cur_l, GuidTransform::Deactivate(t))?;
-                    }
+            Self::reboot_to_try(lun3, cap3, lun5, cap5, winner)?;
+            return Self::choose_slot(lun3, cap3, lun5, cap5);
+        }
+        Ok(Some(winner))
+    }
+
+    /// ABL's `RebootToTrySlot`: `winner`'s record becomes (attr & ~0x7f) | 0x3f, and its active
+    /// Qualcomm Type GUIDs are restored if they were swapped.
+    fn reboot_to_try(
+        lun3: &mut (impl Media + ?Sized),
+        cap3: u32,
+        lun5: &mut (impl Media + ?Sized),
+        cap5: u32,
+        winner: BootSlot,
+    ) -> Result<(), ()> {
+        let loser = winner.other();
+        let promoted = ATTR_PRIORITY_MASK | ATTR_ACTIVE | ATTR_TRIES_MASK;
+        let (win_guid, lose_guid) = match winner {
+            BootSlot::A => (
+                locate(lun3, cap3, TargetFilter::BootAOnly)?.type_guid,
+                locate(lun5, cap5, TargetFilter::BootBOnly)?.type_guid,
+            ),
+            BootSlot::B => (
+                locate(lun5, cap5, TargetFilter::BootBOnly)?.type_guid,
+                locate(lun3, cap3, TargetFilter::BootAOnly)?.type_guid,
+            ),
+        };
+        let swap_back = win_guid == INACTIVE_TYPE_GUID && lose_guid != INACTIVE_TYPE_GUID;
+        let swap_table = if swap_back {
+            Some(match loser {
+                BootSlot::A => collect_active_guids(lun3, cap3, BootSlot::A)?,
+                BootSlot::B => collect_active_guids(lun5, cap5, BootSlot::B)?,
+            })
+        } else {
+            None
+        };
+        match winner {
+            BootSlot::A => {
+                let loc_w = locate(lun3, cap3, TargetFilter::BootAOnly)?;
+                let tx = swap_table.as_ref().map_or(GuidTransform::None, GuidTransform::Activate);
+                commit_gpt_update(lun3, loc_w, promoted, tx)?;
+                if let Some(t) = swap_table.as_ref() {
+                    let loc_l = locate(lun5, cap5, TargetFilter::BootBOnly)?;
+                    let cur_l = loc_l.authoritative_attr();
+                    commit_gpt_update(lun5, loc_l, cur_l, GuidTransform::Deactivate(t))?;
                 }
-                BootSlot::B => {
-                    let loc_w = locate(lun5, cap5, TargetFilter::BootBOnly)?;
-                    let tx = swap_table.as_ref().map_or(GuidTransform::None, GuidTransform::Activate);
-                    commit_gpt_update(lun5, loc_w, promoted, tx)?;
-                    if let Some(t) = swap_table.as_ref() {
-                        let loc_l = locate(lun3, cap3, TargetFilter::BootAOnly)?;
-                        let cur_l = loc_l.authoritative_attr();
-                        commit_gpt_update(lun3, loc_l, cur_l, GuidTransform::Deactivate(t))?;
-                    }
+            }
+            BootSlot::B => {
+                let loc_w = locate(lun5, cap5, TargetFilter::BootBOnly)?;
+                let tx = swap_table.as_ref().map_or(GuidTransform::None, GuidTransform::Activate);
+                commit_gpt_update(lun5, loc_w, promoted, tx)?;
+                if let Some(t) = swap_table.as_ref() {
+                    let loc_l = locate(lun3, cap3, TargetFilter::BootAOnly)?;
+                    let cur_l = loc_l.authoritative_attr();
+                    commit_gpt_update(lun3, loc_l, cur_l, GuidTransform::Deactivate(t))?;
                 }
             }
         }
-        Ok(Some(winner))
+        Ok(())
+    }
+
+    /// Switched on, however often the phone then restarts by itself: the bootloader that
+    /// `bBootLunEn` names, and the slot it starts in the end. Where its own slot is not the one the
+    /// records name ("Mismatching bootloader and Android") it looks at neither the successful nor
+    /// the unbootable-when-spent rule: each start spends one of that slot's tries and restarts, and
+    /// the one that finds none gives it another try (`reboot_to_try`) and points the boot LUN at it.
+    pub fn power_on(
+        lun3: &mut (impl Media + ?Sized),
+        cap3: u32,
+        lun5: &mut (impl Media + ?Sized),
+        cap5: u32,
+        boot_lun_en: &mut u8,
+    ) -> Result<Option<BootSlot>, ()> {
+        loop {
+            let a = read_slot_attr(lun3, cap3, BootSlot::A)?;
+            let b = read_slot_attr(lun5, cap5, BootSlot::B)?;
+            let named = [(BootSlot::A, a), (BootSlot::B, b)].into_iter().find(|(_, attr)| attr.active() && !attr.unbootable());
+            match named {
+                Some((slot, attr)) if slot.ufs_boot_lun_en() != *boot_lun_en => {
+                    if attr.tries() == 0 {
+                        Self::reboot_to_try(lun3, cap3, lun5, cap5, slot)?;
+                        *boot_lun_en = slot.ufs_boot_lun_en();
+                        continue;
+                    }
+                    let spent = attr.with_tries(attr.tries() - 1).0;
+                    match slot {
+                        BootSlot::A => {
+                            let loc = locate(lun3, cap3, TargetFilter::BootAOnly)?;
+                            write_attr(lun3, loc, spent)?;
+                        }
+                        BootSlot::B => {
+                            let loc = locate(lun5, cap5, TargetFilter::BootBOnly)?;
+                            write_attr(lun5, loc, spent)?;
+                        }
+                    }
+                }
+                _ => {
+                    let chosen = Self::choose_slot(lun3, cap3, lun5, cap5)?;
+                    if let Some(slot) = chosen {
+                        *boot_lun_en = slot.ufs_boot_lun_en();
+                    }
+                    return Ok(chosen);
+                }
+            }
+        }
     }
 }

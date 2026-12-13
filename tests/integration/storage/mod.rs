@@ -156,4 +156,4 @@ pub fn serve_owner_os(badge: u32, m: crate::protocol::Message) -> crate::protoco
     OWNER_OS.with(|s| s.borrow_mut().as_mut().map_or(crate::protocol::Message::error(crate::protocol::OFFLINE), |serve| serve(badge, m)))
 }
 mod fogona;
-mod fogona_slot;
+pub mod fogona_slot;

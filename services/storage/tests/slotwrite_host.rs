@@ -369,6 +369,9 @@ fn owners(seed: u8) -> Sector {
 fn staged_of(u: &mut Updater) -> &mut slotwrite::Staged {
     Approvals::<Disk>::staged(u)
 }
+fn approve(u: &mut Updater, digest: &[u8; 32]) -> Result<(), Error> {
+    Approvals::<Disk>::approve(u, digest, false)
+}
 
 #[test]
 fn an_owners_system_touches_the_disk_only_once_approved() {
@@ -376,15 +379,15 @@ fn an_owners_system_touches_the_disk_only_once_approved() {
     let mut u = Updater::from_control(Some(GEO), &mut d);
     let own = owners(1);
     let digest = digest_of_bytes(&own[..OWNER_BLOCK]);
-    assert_eq!(staged_of(&mut u).approve(&digest), Err(Error::Approval), "nothing waits for an approval");
+    assert_eq!(approve(&mut u, &digest), Err(Error::Approval), "nothing waits for an approval");
     u.write(&mut d, 39, &mut [own]).unwrap();
     assert_eq!(staged_of(&mut u).owner(), Some(&own[..OWNER_BLOCK]));
     assert_eq!(u.write(&mut d, 0, &mut image(1, 1)), Err(Error::Approval));
-    assert_eq!(staged_of(&mut u).approve(&digest_of_bytes(&owners(2)[..OWNER_BLOCK])), Err(Error::Approval));
+    assert_eq!(approve(&mut u, &digest_of_bytes(&owners(2)[..OWNER_BLOCK])), Err(Error::Approval));
     assert_eq!(staged_of(&mut u).approved(), None);
     assert!(d.log.is_empty() && d.control().encode() == Control::initial(0).encode(), "the other slot is as it was");
 
-    staged_of(&mut u).approve(&digest).unwrap();
+    approve(&mut u, &digest).unwrap();
     let img = image(6, 9);
     u.write(&mut d, 0, &mut img[..4].to_vec()).unwrap();
     u.write(&mut d, 4, &mut img[4..].to_vec()).unwrap();
@@ -396,7 +399,7 @@ fn an_owners_system_touches_the_disk_only_once_approved() {
     u.hash(&mut d, 0, 6).unwrap();
     assert_eq!(u.switch(&mut d, 6, &digest_of(&img)), Err(Error::Approval));
     assert!(!d.control().bootable(1));
-    staged_of(&mut u).approve(&digest).unwrap();
+    approve(&mut u, &digest).unwrap();
     u.switch(&mut d, 6, &digest_of(&img)).unwrap();
     assert_eq!(d.sectors[56 + 39], own);
     assert_eq!(d.control().slot(1).tries, ACTIVE_TRIES);
@@ -405,10 +408,16 @@ fn an_owners_system_touches_the_disk_only_once_approved() {
     u.hash(&mut d, 0, 6).unwrap();
     assert_eq!(u.switch(&mut d, 6, &digest_of(&img)), Err(Error::Approval));
 
+    // This board has no tries: nothing is approved as one, and nothing is there to keep.
+    let (mut d, mut u) = (running_a(), Updater::from_control(Some(GEO), &mut running_a()));
+    u.write(&mut d, 39, &mut [own]).unwrap();
+    assert_eq!(Approvals::<Disk>::approve(&mut u, &digest, true), Err(Error::NoTry));
+    assert_eq!((staged_of(&mut u).approved(), u.can_keep(&mut d), u.keep(&mut d)), (None, Ok(false), Err(Error::NothingToKeep)));
+
     // An official manifest asks for no approval and cannot be given one.
     let (mut d, mut u, img) = staged(3, 4);
     assert_eq!(staged_of(&mut u).owner(), None);
-    assert_eq!(staged_of(&mut u).approve(&digest_of_bytes(&[0x4d; OWNER_BLOCK])), Err(Error::Approval));
+    assert_eq!(approve(&mut u, &digest_of_bytes(&[0x4d; OWNER_BLOCK])), Err(Error::Approval));
     u.hash(&mut d, 0, 4).unwrap();
     u.switch(&mut d, 4, &digest_of(&img)).unwrap();
 }

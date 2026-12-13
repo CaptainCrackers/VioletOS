@@ -77,6 +77,20 @@ def raw_manifest(signer, fields, digest, key_id=None):
 IMAGE = bytes(range(256)) * 20 + b"tail"  # 5124 bytes: 11 sectors, the last one partial
 
 
+def phone_boot_image(seed, sectors=16):
+    """The least that the Moto G Play's Storage takes for a boot image: the
+    Android v4 header and, in the kernel, ARM64's magic and the loader's stamp."""
+    image = bytearray((seed + i) & 0xff for i in range(sectors * 512))
+    image[:9 * 512] = bytes(9 * 512)
+    image[:8] = b"ANDROID!"
+    struct.pack_into("<I", image, 8, (sectors - 8) * 512)
+    struct.pack_into("<I", image, 20, 1584)
+    struct.pack_into("<I", image, 40, 4)
+    image[8 * 512 + 56:8 * 512 + 60] = b"ARM\x64"
+    image[8 * 512 + 64:8 * 512 + 104] = b"FGIMAGE1" + bytes([seed]) * 32
+    return bytes(image)
+
+
 def fixtures(directory):
     out = Path(directory)
     out.mkdir(parents=True, exist_ok=True)
@@ -115,6 +129,9 @@ def fixtures(directory):
         "owner-other-key.manifest": owner(keys.release, 4, 1, "Studio Mac"),
         "owner-target.manifest": owner(keys.stranger, 4, ota_bundle.LAYOUT_ANDROID, "Studio Mac"),
         "owner-fogona.manifest": owner(keys.stranger, 4, ota_bundle.LAYOUT_ANDROID_V4, "Studio Mac"),
+        "owner-try.manifest": ota_bundle.owner_manifest(
+            keys.stranger, 5, ota_bundle.LAYOUT_ANDROID_V4, phone_boot_image(0x44), "Studio Mac", check_version=False),
+        "try.bin": phone_boot_image(0x44),
         # Key ID 3 on a manifest that carries no key.
         "owner-bare.manifest": raw_manifest(keys.other, {**base, "version": 4}, digest, key_id=3),
     })

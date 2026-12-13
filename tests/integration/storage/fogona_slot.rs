@@ -1,6 +1,7 @@
 //! Exercise the production slot marker at each persistent write boundary.
 #[path = "../../../targets/moto-g-play-2024/slot_health.rs"]
 mod slot_health;
+pub use slot_health::BootSlot;
 use crate::journal::{crc32, Sector};
 use std::collections::BTreeMap;
 
@@ -293,7 +294,7 @@ fn build_boot_lun(
 
 /// Complete multi-LUN Fogona UFS test device (LUNs 1, 2, 3, 5 + `bBootLunEn`).
 #[derive(Clone)]
-struct FogonaUfs {
+pub struct FogonaUfs {
     lun1: Disk,
     cap1: u32,
     lun2: Disk,
@@ -304,12 +305,20 @@ struct FogonaUfs {
     cap5: u32,
     boot_lun_en: u8,
     flushes: u32,
-    running: slot_health::BootSlot,
+    pub running: slot_health::BootSlot,
     target_first_sector: u64,
+    /// The running image's, as the loader hands it to Storage.
+    stamp: [u8; 40],
+    /// `set_boot_lun_en` fails.
+    lun_stuck: bool,
+    /// The power goes after so many writes, to whatever LUN and to `bBootLunEn` too.
+    power: usize,
+    /// Nothing can be read of this slot's LUN just now.
+    pub blind: Option<slot_health::BootSlot>,
 }
 
 impl FogonaUfs {
-    fn new(running: slot_health::BootSlot, stamp_a: u8, stamp_b: u8) -> (Self, [u8; 40], [u8; 40]) {
+    pub fn new(running: slot_health::BootSlot, stamp_a: u8, stamp_b: u8) -> (Self, [u8; 40], [u8; 40]) {
         let (lun1, cap1) = build_xbl_lun(slot_health::BootSlot::A, true);
         let (lun2, cap2) = build_xbl_lun(slot_health::BootSlot::B, true);
         let (a_attr, a_inact, b_attr, b_inact) = match running {
@@ -335,6 +344,10 @@ impl FogonaUfs {
             flushes: 0,
             running,
             target_first_sector: target_first,
+            stamp: if running == slot_health::BootSlot::A { sa } else { sb },
+            lun_stuck: false,
+            power: usize::MAX,
+            blind: None,
         };
         (dev, sa, sb)
     }
@@ -357,11 +370,12 @@ impl FogonaUfs {
         let offset = (idx % 4) * 128;
         sector[offset..offset + 16].try_into().unwrap()
     }
-    fn open_ab(&mut self, stamp: &[u8; 40]) -> Result<slot_health::AbSlotInfo, ()> {
+    pub fn open_ab(&mut self, stamp: &[u8; 40]) -> Result<slot_health::AbSlotInfo, ()> {
         let info = slot_health::detect_running_slot_luns(self, stamp)?;
         slot_health::verify_slot_firmware_luns(self, info.target.slot).map_err(|_| ())?;
         self.running = info.running.slot;
         self.target_first_sector = info.target.first_sector;
+        self.stamp = *stamp;
         Ok(info)
     }
     fn clear_writes(&mut self) {
@@ -374,16 +388,43 @@ impl FogonaUfs {
 
 impl slot_health::LunMedia for FogonaUfs {
     fn with_lun<T>(&mut self, lun: u8, f: impl FnOnce(&mut dyn slot_health::Media, u32) -> Result<T, ()>) -> Result<T, ()> {
+        if self.blind.is_some_and(|slot| slot.boot_lun() == lun) {
+            return Err(());
+        }
+        let mut power = self.power;
         let (d, cap) = self.lun_mut(lun).ok_or(())?;
-        f(d, cap)
+        let done = f(&mut Powered(d, &mut power), cap);
+        self.power = power;
+        done
+    }
+}
+
+struct Powered<'a>(&'a mut Disk, &'a mut usize);
+impl slot_health::Media for Powered<'_> {
+    fn get(&mut self, sector: u64) -> Result<Sector, ()> {
+        self.0.get(sector)
+    }
+    fn save(&mut self, sector: u64, data: &Sector) -> Result<(), ()> {
+        *self.1 = self.1.checked_sub(1).ok_or(())?;
+        self.0.save(sector, data)
+    }
+}
+
+impl slot_health::BootLun for FogonaUfs {
+    fn set_boot_lun_en(&mut self, value: u8) -> Result<(), ()> {
+        if self.lun_stuck {
+            return Err(());
+        }
+        self.power = self.power.checked_sub(1).ok_or(())?;
+        self.boot_lun_en = value;
+        Ok(())
     }
 }
 
 impl super::slotwrite::FogonaSlotMedium for FogonaUfs {
     fn running_proven(&mut self) -> Result<bool, ()> {
         let running = self.running;
-        let (d, cap) = self.lun_mut(running.boot_lun()).ok_or(())?;
-        let info = slot_health::read_slot_state(d, cap, running)?;
+        let info = slot_health::LunMedia::with_lun(self, running.boot_lun(), |d, cap| slot_health::read_slot_state(d, cap, running))?;
         Ok(info.active && info.successful)
     }
     fn target_proven(&mut self) -> Result<bool, ()> {
@@ -397,11 +438,17 @@ impl super::slotwrite::FogonaSlotMedium for FogonaUfs {
         let (d, cap) = self.lun_mut(target.boot_lun()).ok_or(())?;
         slot_health::guard_slot_unbootable(d, cap, target).map(|_| ())
     }
-    fn switch_to_target(&mut self) -> Result<(), ()> {
+    fn switch_to_target(&mut self, as_try: bool) -> Result<(), ()> {
         let running = self.running;
-        slot_health::switch_active_slot_luns(self, running)?;
-        self.boot_lun_en = running.other().ufs_boot_lun_en();
-        Ok(())
+        slot_health::switch_to_target(self, running, as_try)
+    }
+    fn running_try(&mut self) -> Result<bool, ()> {
+        let (running, stamp) = (self.running, self.stamp);
+        slot_health::is_try(self, running, &stamp)
+    }
+    fn keep_running(&mut self) -> Result<(), ()> {
+        let (running, stamp) = (self.running, self.stamp);
+        slot_health::mark_kept(self, running, &stamp)
     }
     fn write_target_run(&mut self, first: u32, buf: &[u8]) -> Result<(), ()> {
         let target = self.running.other();
@@ -454,7 +501,7 @@ fn detect_running_slot_identifies_a_or_b_and_refuses_ram_trial_or_dual_active() 
     // The slot an update switched to is on trial until it is marked; an image
     // that is not the one in the active slot is never said to be.
     let (mut dev_t, t_a, t_b) = FogonaUfs::new(BootSlot::A, 0x11, 0x22);
-    slot_health::switch_active_slot_luns(&mut dev_t, BootSlot::A).unwrap();
+    slot_health::switch_active_slot_luns(&mut dev_t, BootSlot::A, false).unwrap();
     let trial = |d: &mut FogonaUfs, stamp: &[u8; 40]| slot_health::detect_running_slot_luns(d, stamp).map(|s| s.running.trial);
     assert_eq!(trial(&mut dev_t, &t_b), Ok(true));
     assert_eq!(trial(&mut dev_t, &t_a), Err(()));
@@ -931,7 +978,7 @@ fn fogona_interrupted_write_recovery_both_directions_preserves_running_slot() {
 fn fogona_bidirectional_rollback_a_b_a_and_b_a_b_restores_proven_slot_and_guids() {
     use super::slotwrite::{sha256::Sha256, FogonaAbUpdater};
     use slot_health::{
-        mark, read_slot_attr, BootSlot, GptBootModel, INACTIVE_TYPE_GUID, TRIAL_TRIES, UNBOOTABLE_ATTR,
+        mark, read_slot_attr, BootSlot, GptBootModel, INACTIVE_TYPE_GUID, TRIAL_ATTR, TRIAL_TRIES, UNBOOTABLE_ATTR,
     };
 
     for start_slot in [BootSlot::A, BootSlot::B] {
@@ -973,7 +1020,7 @@ fn fogona_bidirectional_rollback_a_b_a_and_b_a_b_restores_proven_slot_and_guids(
         }
 
         // Boot 7: tries exhausted -> `target_slot` marked unbootable (`0x80`), automatic rollback to `start_slot`
-        // promoting `active=1` (preserving `successful=1`) AND restoring Qualcomm active Type GUIDs!
+        // with its tries renewed (`successful` cleared, as ABL writes it) AND the active Type GUIDs back.
         assert_eq!(
             GptBootModel::choose_slot(&mut dev.lun3, dev.cap3, &mut dev.lun5, dev.cap5),
             Ok(Some(start_slot))
@@ -987,11 +1034,15 @@ fn fogona_bidirectional_rollback_a_b_a_and_b_a_b_restores_proven_slot_and_guids(
             read_slot_attr(d, cap, start_slot).unwrap()
         };
         assert_eq!(t_attr.0, UNBOOTABLE_ATTR);
-        assert!(r_attr.active() && r_attr.successful() && !r_attr.unbootable());
+        assert_eq!(r_attr.0, TRIAL_ATTR);
         assert_eq!(dev.boot_guid(start_slot), active_boot_guid, "{start_slot:?}: rollback restores active Type GUIDs");
         assert_eq!(dev.boot_guid(target_slot), INACTIVE_TYPE_GUID);
 
-        // Back on proven `start_slot`: `detect_running_slot` succeeds and a fixed update installs cleanly!
+        // Back on `start_slot`, which proves itself again after 20 s, a fixed update installs cleanly.
+        {
+            let (d, cap) = dev.lun_mut(start_slot.boot_lun()).unwrap();
+            assert_eq!(mark(d, cap, &run_stamp), Ok(true));
+        }
         let info_ok = dev.open_ab(&run_stamp).expect("rolled-back slot is detected & OTA-capable");
         assert_eq!((info_ok.running.slot, info_ok.target.slot), (start_slot, target_slot));
         let mut u_fix = FogonaAbUpdater::new(Some((info_ok.running.slot.index(), info_ok.target.sectors)));
@@ -1033,11 +1084,11 @@ fn fogona_owner_system_waits_for_its_approval_before_the_fallback_is_touched() {
     dev.clear_writes();
     u.write_bytes(&mut dev, last, &own).unwrap();
     assert_eq!(u.write_bytes(&mut dev, 0, &img), Err(Error::Approval));
-    assert_eq!(Approvals::<FogonaUfs>::staged(&mut u).approve(&[7; 32]), Err(Error::Approval));
+    assert_eq!(Approvals::<FogonaUfs>::approve(&mut u, &[7; 32], false), Err(Error::Approval));
     assert!(dev.lun3.writes.is_empty() && dev.lun5.writes.is_empty(), "slot B is still the proven fallback");
     assert_eq!(u.can_go_back(&mut dev), Ok(true));
 
-    Approvals::<FogonaUfs>::staged(&mut u).approve(&approval).unwrap();
+    Approvals::<FogonaUfs>::approve(&mut u, &approval, false).unwrap();
     u.write_bytes(&mut dev, 0, &img[..8 * 512]).unwrap();
     u.write_bytes(&mut dev, 8, &img[8 * 512..]).unwrap();
     assert_eq!(u.hash(&mut dev, 0, 16), Ok(16));
@@ -1050,7 +1101,7 @@ fn fogona_owner_system_waits_for_its_approval_before_the_fallback_is_touched() {
     assert_eq!(u.switch(&mut dev, 16, &sha(&img)), Err(Error::Approval));
     assert_eq!(dev.boot_lun_en, 1);
     u.write_bytes(&mut dev, last, &own).unwrap();
-    Approvals::<FogonaUfs>::staged(&mut u).approve(&approval).unwrap();
+    Approvals::<FogonaUfs>::approve(&mut u, &approval, false).unwrap();
     assert_eq!(u.hash(&mut dev, 0, 16), Ok(16));
     u.switch(&mut dev, 16, &sha(&img)).unwrap();
     assert_eq!(read_slot_attr(&mut dev.lun5, dev.cap5, BootSlot::B).unwrap().0, TRIAL_ATTR);
@@ -1115,7 +1166,7 @@ fn fogona_goes_back_to_the_proven_slot_without_writing_its_image() {
 #[test]
 fn fogona_going_back_keeps_the_proven_fallback_when_any_write_fails() {
     use super::slotwrite::{Approvals, Error, FogonaAbUpdater};
-    use slot_health::{read_slot_attr, BootSlot, GptBootModel, TRIAL_ATTR};
+    use slot_health::{read_slot_attr, BootSlot, TRIAL_ATTR};
 
     for start in [BootSlot::A, BootSlot::B] {
         let back = start.other();
@@ -1152,7 +1203,7 @@ fn fogona_going_back_keeps_the_proven_fallback_when_any_write_fails() {
 
                 // A slot starts at the next power-on, and from there the person can still go
                 // back or, on the trial, the system they left is the fallback.
-                let booted = GptBootModel::choose_slot(&mut cut.lun3, cut.cap3, &mut cut.lun5, cut.cap5).unwrap().expect(&at);
+                let booted = cut.bootloader();
                 if armed {
                     switched += 1;
                     assert_eq!(booted, back, "{at}");
@@ -1163,6 +1214,9 @@ fn fogona_going_back_keeps_the_proven_fallback_when_any_write_fails() {
                         torn += 1;
                         continue;
                     }
+                    // (the bootloader's own going back leaves the slot to prove itself again; one
+                    // whose two copies differ is proven by the copy that counts, and stays so)
+                    let _ = slot_health::mark_or_hold(&mut cut, &stamps(booted));
                     let mut u = approved(&mut cut, booted).unwrap_or_else(|e| panic!("{at}: {e:?}"));
                     u.go_back(&mut cut).unwrap_or_else(|e| panic!("{at}: {e:?}"));
                     assert_eq!(attr(&mut cut, booted.other()).0, TRIAL_ATTR, "{at}");
@@ -1170,6 +1224,383 @@ fn fogona_going_back_keeps_the_proven_fallback_when_any_write_fails() {
             }
         }
         assert!(stayed > torn && switched > 0, "stayed={stayed} torn={torn} switched={switched}");
+    }
+}
+
+// ---- "Try it first": a system that one start shows and the next one takes away ----
+
+/// The phone for a test of either kind of update, and for the whole-phone scenario
+/// (scenarios/try_first.rs).
+impl FogonaUfs {
+    /// Switched off and on: the bootloader's choice.
+    fn bootloader(&mut self) -> slot_health::BootSlot {
+        let chosen = slot_health::GptBootModel::power_on(&mut self.lun3, self.cap3, &mut self.lun5, self.cap5, &mut self.boot_lun_en);
+        chosen.unwrap().expect("no slot starts")
+    }
+    /// And then the image it starts finds its own slot.
+    pub fn power_on(&mut self) -> slot_health::BootSlot {
+        let slot = self.bootloader();
+        let stamp = self.installed(slot);
+        self.open_ab(&stamp).unwrap();
+        assert_eq!(self.running, slot);
+        slot
+    }
+    /// The stamp of the image in `slot` (the loader's `FGIMAGE1` record).
+    fn installed(&mut self, slot: slot_health::BootSlot) -> [u8; 40] {
+        let first = self.first(slot);
+        self.lun_mut(slot.boot_lun()).unwrap().0.sectors[&(first + 8)][64..104].try_into().unwrap()
+    }
+    fn first(&mut self, slot: slot_health::BootSlot) -> u64 {
+        let (d, cap) = self.lun_mut(slot.boot_lun()).unwrap();
+        slot_health::read_slot_state(d, cap, slot).unwrap().first_sector
+    }
+    fn attr(&mut self, slot: slot_health::BootSlot) -> u8 {
+        let (d, cap) = self.lun_mut(slot.boot_lun()).unwrap();
+        slot_health::read_slot_attr(d, cap, slot).unwrap().0
+    }
+    pub fn updater(&mut self) -> super::slotwrite::FogonaAbUpdater {
+        let running = self.running;
+        let (d, cap) = self.lun_mut(running.other().boot_lun()).unwrap();
+        let sectors = slot_health::read_slot_state(d, cap, running.other()).unwrap().sectors;
+        super::slotwrite::FogonaAbUpdater::new(Some((running.index(), sectors)))
+    }
+    /// The supervisor's request after 20 s of health, as storage.rs serves it ("OTAK").
+    pub fn healthy(&mut self, u: &mut super::slotwrite::FogonaAbUpdater) -> Result<u32, ()> {
+        let stamp = self.stamp;
+        Ok(match slot_health::mark_or_hold(self, &stamp)? {
+            slot_health::Marked::Already => 0,
+            slot_health::Marked::Now => 1,
+            slot_health::Marked::Held => {
+                u.hold();
+                2
+            }
+        })
+    }
+    /// The image in `slot`, without the manifest in its last sector.
+    pub fn image(&mut self, slot: slot_health::BootSlot) -> Vec<(u64, Sector)> {
+        let first = self.first(slot);
+        let (d, _) = self.lun_mut(slot.boot_lun()).unwrap();
+        d.sectors.range(first..first + 64).map(|(k, s)| (*k, *s)).collect()
+    }
+    fn allow_writes(&mut self, budget: usize) {
+        for d in [&mut self.lun1, &mut self.lun2, &mut self.lun3, &mut self.lun5] {
+            d.budget = budget;
+        }
+    }
+}
+
+fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut h = super::slotwrite::sha256::Sha256::new();
+    h.update(data);
+    h.finish()
+}
+
+/// An owner's system with `seed`'s stamp, written and approved, but not switched to.
+fn staged(dev: &mut FogonaUfs, u: &mut super::slotwrite::FogonaAbUpdater, seed: u8, as_try: bool) -> [u8; 32] {
+    use super::slotwrite::{Approvals, OWNER_BLOCK};
+    let (img, _) = make_v4_image(16, seed);
+    let mut own = [0u8; 512];
+    own[..4].copy_from_slice(b"VOT1");
+    own[4] = 3;
+    own[8] = seed;
+    u.write_bytes(dev, u.capacity() - 1, &own).unwrap();
+    Approvals::<FogonaUfs>::approve(u, &sha256(&own[..OWNER_BLOCK]), as_try).unwrap();
+    u.write_bytes(dev, 0, &img).unwrap();
+    assert_eq!(u.hash(dev, 0, 16), Ok(16));
+    sha256(&img)
+}
+
+/// A phone whose slot `home` runs a proven system, with a try of another armed in the other slot.
+fn armed(home: slot_health::BootSlot, as_try: bool) -> FogonaUfs {
+    let (mut dev, stamp_a, stamp_b) = FogonaUfs::new(home, 0x11, 0x22);
+    dev.open_ab(if home == slot_health::BootSlot::A { &stamp_a } else { &stamp_b }).unwrap();
+    let mut u = dev.updater();
+    let digest = staged(&mut dev, &mut u, 0x44, as_try);
+    u.switch(&mut dev, 16, &digest).unwrap();
+    dev
+}
+
+/// What `update info` is made from: (a try, it has run well, not marked successful).
+fn word(dev: &mut FogonaUfs, u: &super::slotwrite::FogonaAbUpdater) -> (bool, bool, bool) {
+    use super::slotwrite::{INFO_CAN_TRY, INFO_HELD, INFO_RUNNING, INFO_SECTORS, INFO_TRIAL, INFO_TRY};
+    let w = u.info(dev);
+    assert_eq!(w & INFO_SECTORS, u.capacity());
+    assert_eq!((w & INFO_RUNNING != 0) as usize, dev.running.index());
+    assert!(w & INFO_CAN_TRY != 0);
+    (w & INFO_TRY != 0, w & INFO_HELD != 0, w & INFO_TRIAL != 0)
+}
+
+#[test]
+fn fogona_a_try_has_one_start_and_the_next_one_is_the_system_before() {
+    use super::slotwrite::{Approvals, Error};
+    use slot_health::{BootSlot, TRIAL_ATTR, TRY_ATTR, UNBOOTABLE_ATTR};
+    for home in [BootSlot::A, BootSlot::B] {
+        for ran_well in [true, false] {
+            let mut dev = armed(home, true);
+            assert_eq!((dev.attr(home.other()), dev.attr(home)), (TRY_ATTR, 0x41), "one start; the other slot is proven");
+            let before = dev.image(home);
+            assert_eq!(dev.power_on(), home.other());
+            let mut u = dev.updater();
+            assert_eq!(word(&mut dev, &u), (true, false, true));
+            dev.clear_writes();
+            if ran_well {
+                assert_eq!(dev.healthy(&mut u), Ok(2));
+                assert_eq!(dev.healthy(&mut u), Ok(2), "however often it is asked");
+                assert_eq!(word(&mut dev, &u), (true, true, true));
+            }
+            // The slot it goes back to is not to be written, whoever asks, and it is no update's.
+            assert_eq!(u.write_bytes(&mut dev, 0, &make_v4_image(16, 0x55).0), Err(Error::Trial));
+            assert_eq!(u.approve_back(&mut dev), Err(Error::NoPrevious));
+            assert!(dev.lun3.writes.is_empty() && dev.lun5.writes.is_empty(), "nothing is written while trying");
+
+            // Any restart, with no code of ours.
+            assert_eq!(dev.power_on(), home);
+            assert_eq!(dev.image(home), before);
+            assert_eq!((dev.attr(home), dev.attr(home.other())), (TRIAL_ATTR, UNBOOTABLE_ATTR));
+            let mut u = dev.updater();
+            assert_eq!(word(&mut dev, &u), (false, false, true), "the system before is no try");
+            assert_eq!((dev.healthy(&mut u), dev.healthy(&mut u)), (Ok(1), Ok(0)));
+            // It restarts as often as it likes, and takes updates again.
+            for _ in 0..8 {
+                assert_eq!(dev.power_on(), home);
+            }
+            let mut u = dev.updater();
+            let digest = staged(&mut dev, &mut u, 0x66, false);
+            u.switch(&mut dev, 16, &digest).unwrap();
+        }
+    }
+}
+
+#[test]
+fn fogona_a_kept_try_stays_and_can_still_be_gone_back_from() {
+    use super::slotwrite::{Approvals, Error};
+    use slot_health::BootSlot;
+    for home in [BootSlot::A, BootSlot::B] {
+        let mut dev = armed(home, true);
+        assert_eq!(dev.power_on(), home.other());
+        let mut u = dev.updater();
+        assert_eq!((u.can_keep(&mut dev), u.keep(&mut dev)), (Ok(false), Err(Error::NothingToKeep)), "not before it has run well");
+        assert_eq!(dev.healthy(&mut u), Ok(2));
+        assert_eq!(u.can_keep(&mut dev), Ok(true));
+        dev.clear_writes();
+        u.keep(&mut dev).unwrap();
+        let home_writes = dev.lun_mut(home.boot_lun()).unwrap().0.writes.len();
+        assert_eq!(home_writes, 0, "only its own record is written");
+        assert_eq!(word(&mut dev, &u), (false, false, false));
+        dev.clear_writes();
+        assert_eq!((u.keep(&mut dev), u.can_keep(&mut dev), dev.healthy(&mut u)), (Ok(()), Ok(false), Ok(0)), "kept already");
+        assert!(dev.lun3.writes.is_empty() && dev.lun5.writes.is_empty());
+        for _ in 0..8 {
+            assert_eq!(dev.power_on(), home.other());
+        }
+        let mut u = dev.updater();
+        assert_eq!(word(&mut dev, &u), (false, false, false));
+        u.approve_back(&mut dev).unwrap();
+        u.go_back(&mut dev).unwrap();
+        assert_eq!(dev.power_on(), home);
+        // Going back is for good, not another try.
+        let mut u = dev.updater();
+        assert_eq!((word(&mut dev, &u), dev.healthy(&mut u)), ((false, false, true), Ok(1)));
+    }
+}
+
+/// Which starts are tries is read from the two slots' records alone, so nothing left of an
+/// earlier try, and no state a trial passes through, makes another start one.
+#[test]
+fn fogona_only_a_start_that_storage_armed_as_one_is_a_try() {
+    use super::slotwrite::Approvals;
+    use slot_health::{BootSlot, TRIAL_TRIES};
+    for home in [BootSlot::A, BootSlot::B] {
+        let other = home.other();
+        // A normal trial, at each of its starts, the last (no tries left) too.
+        let mut dev = armed(home, false);
+        for _ in 0..TRIAL_TRIES {
+            assert_eq!(dev.power_on(), other);
+            let u = dev.updater();
+            assert_eq!(word(&mut dev, &u), (false, false, true));
+            let mut cloned = dev.clone();
+            let mut u = cloned.updater();
+            assert_eq!(cloned.healthy(&mut u), Ok(1), "and it is marked once it has run well");
+        }
+        assert_eq!(dev.power_on(), home);
+
+        // After a try that went back, and after one that was kept, a normal install in the same slot.
+        for keep in [false, true] {
+            let mut dev = armed(home, true);
+            assert_eq!(dev.power_on(), other);
+            let mut u = dev.updater();
+            assert_eq!(dev.healthy(&mut u), Ok(2));
+            if keep {
+                u.keep(&mut dev).unwrap();
+            }
+            let running = dev.power_on();
+            assert_eq!(running, if keep { other } else { home });
+            let mut u = dev.updater();
+            dev.healthy(&mut u).unwrap();
+            let digest = staged(&mut dev, &mut u, 0x77, false);
+            u.switch(&mut dev, 16, &digest).unwrap();
+            for _ in 0..TRIAL_TRIES {
+                assert_eq!(dev.power_on(), running.other());
+                let u = dev.updater();
+                assert_eq!(word(&mut dev, &u), (false, false, true), "keep={keep}");
+            }
+            let mut u = dev.updater();
+            assert_eq!(dev.healthy(&mut u), Ok(1));
+        }
+        // Fastboot's `set_active` renews every try and takes the other slot's place: no try.
+        let mut dev = armed(home, true);
+        let (d, cap) = dev.lun_mut(other.boot_lun()).unwrap();
+        edit_boot_gpt_entry(d, cap, slot_health::REQUIRED_BOOT_LUN_PARTS.len(), |e| e[54] = 0x3f);
+        assert_eq!(dev.power_on(), other);
+        let mut u = dev.updater();
+        assert_eq!((word(&mut dev, &u), dev.healthy(&mut u)), ((false, false, true), Ok(1)));
+    }
+}
+
+/// The system tried is an older one that knows nothing of tries: it marks its slot after 20 s
+/// (`mark`, as every system before this one does), and so stays without asking. Nothing is lost:
+/// the person can still go back.
+#[test]
+fn fogona_an_older_system_keeps_itself_and_can_be_gone_back_from() {
+    use super::slotwrite::Approvals;
+    use slot_health::BootSlot;
+    for home in [BootSlot::A, BootSlot::B] {
+        let mut dev = armed(home, true);
+        assert_eq!(dev.power_on(), home.other());
+        let stamp = dev.stamp;
+        let (d, cap) = dev.lun_mut(home.other().boot_lun()).unwrap();
+        assert_eq!(slot_health::mark(d, cap, &stamp), Ok(true));
+        for _ in 0..3 {
+            assert_eq!(dev.power_on(), home.other());
+        }
+        let mut u = dev.updater();
+        assert_eq!(word(&mut dev, &u), (false, false, false));
+        u.approve_back(&mut dev).unwrap();
+        u.go_back(&mut dev).unwrap();
+        assert_eq!(dev.power_on(), home);
+    }
+}
+
+#[test]
+fn fogona_a_slot_whose_neighbour_cannot_be_read_is_neither_marked_nor_held() {
+    use super::slotwrite::{Approvals, Error};
+    use slot_health::BootSlot;
+    let mut dev = armed(BootSlot::A, true);
+    assert_eq!(dev.power_on(), BootSlot::B);
+    let mut u = dev.updater();
+    assert_eq!(dev.healthy(&mut u), Ok(2));
+    let mut blind = dev.clone();
+    blind.blind = Some(BootSlot::A);
+    blind.clear_writes();
+    assert_eq!(blind.healthy(&mut u), Err(()));
+    assert_eq!(u.info(&mut blind), super::slotwrite::INFO_UNREAD, "nor is it said to be no try");
+    assert_eq!((u.can_keep(&mut blind), u.keep(&mut blind)), (Err(Error::Io), Err(Error::Io)));
+    assert!(blind.lun5.writes.is_empty());
+    // A full trial never needs to look.
+    let mut dev = armed(BootSlot::A, false);
+    assert_eq!(dev.power_on(), BootSlot::B);
+    let mut u = dev.updater();
+    dev.lun3.sectors.clear();
+    assert_eq!(dev.healthy(&mut u), Ok(1));
+}
+
+/// The power goes at every write of arming a try and of keeping one: the phone starts one of the
+/// two systems, whole, and no start is a try that Storage did not arm.
+#[test]
+fn fogona_power_cut_anywhere_in_a_try_or_a_keep_leaves_a_phone_that_starts() {
+    use super::slotwrite::{Approvals, Error};
+    use slot_health::BootSlot;
+    const PLENTY: usize = 100_000;
+    for home in [BootSlot::A, BootSlot::B] {
+        let other = home.other();
+        let (mut ready, stamp_a, stamp_b) = FogonaUfs::new(home, 0x11, 0x22);
+        ready.open_ab(if home == BootSlot::A { &stamp_a } else { &stamp_b }).unwrap();
+        let before = ready.image(home);
+        // Every write of the switch: one that fails, on either slot's LUN, and the power going at it,
+        // the boot LUN among them.
+        let (mut went, mut stayed) = (0, 0);
+        for lun in [Some(other), Some(home), None] {
+            for budget in 0.. {
+                let mut dev = ready.clone();
+                let at = format!("home {home:?}, write {budget} to {lun:?}");
+                let mut u = dev.updater();
+                let digest = staged(&mut dev, &mut u, 0x44, true);
+                match lun {
+                    Some(lun) => dev.lun_mut(lun.boot_lun()).unwrap().0.budget = budget,
+                    None => dev.power = budget,
+                }
+                let done = u.switch(&mut dev, 16, &digest);
+                dev.allow_writes(PLENTY);
+                dev.power = usize::MAX;
+                let booted = dev.bootloader();
+                assert_eq!(dev.boot_lun_en, booted.ufs_boot_lun_en(), "{at}");
+                assert_eq!(dev.image(home), before, "{at}");
+                let stamp = dev.installed(booted);
+                let held = slot_health::mark_or_hold(&mut dev, &stamp);
+                if booted == other {
+                    went += 1;
+                    assert_eq!(held, Ok(slot_health::Marked::Held), "{at}");
+                    // ...and it goes back, however much of the switch was left undone.
+                    assert_eq!(dev.bootloader(), home, "{at}");
+                } else {
+                    stayed += 1;
+                    assert_ne!(held, Ok(slot_health::Marked::Held), "{at}");
+                }
+                if done.is_ok() {
+                    assert_eq!(booted, other);
+                    break;
+                }
+                assert_eq!(done, Err(Error::Io), "{at}");
+            }
+        }
+        // The boot LUN cannot be switched: nothing is armed, and it can be asked again.
+        let mut dev = ready.clone();
+        let mut u = dev.updater();
+        let digest = staged(&mut dev, &mut u, 0x44, true);
+        dev.lun_stuck = true;
+        assert_eq!(u.switch(&mut dev, 16, &digest), Err(Error::Io));
+        dev.lun_stuck = false;
+        assert_eq!(dev.boot_lun_en, home.ufs_boot_lun_en());
+        assert_eq!(dev.clone().power_on(), home);
+        u.switch(&mut dev, 16, &digest).unwrap();
+        assert_eq!(dev.power_on(), other);
+        assert!(went > 0 && stayed > 0, "went={went} stayed={stayed}");
+
+        let mut trying = armed(home, true);
+        assert_eq!(trying.power_on(), other);
+        let (mut kept, mut back) = (0, 0);
+        for budget in 0.. {
+            let mut dev = trying.clone();
+            let mut u = dev.updater();
+            dev.healthy(&mut u).unwrap();
+            dev.allow_writes(budget);
+            let done = u.keep(&mut dev);
+            dev.allow_writes(PLENTY);
+            let mut again = dev.clone();
+            match dev.power_on() {
+                slot if slot == other => {
+                    kept += 1;
+                    let u = dev.updater();
+                    assert!(!word(&mut dev, &u).0, "write {budget}: a start after a keep is no try");
+                }
+                _ => {
+                    back += 1;
+                    assert!(done.is_err(), "kept, they said");
+                }
+            }
+            assert_eq!(dev.image(home), before);
+            if done.is_ok() {
+                break;
+            }
+            // Not cut off but failed: asked again, it is kept.
+            let mut u = again.updater();
+            again.healthy(&mut u).unwrap();
+            if u.can_keep(&mut again).unwrap() {
+                u.keep(&mut again).unwrap();
+            }
+            assert_eq!(again.power_on(), other, "write {budget}");
+        }
+        assert!(kept > 1 && back > 0, "kept={kept} back={back}");
     }
 }
 
@@ -1297,7 +1728,7 @@ fn fogona_ab_gpt_power_cut_sweep_preserves_valid_gpt_bootable_slot_and_converges
     {
         let mut r3 = TestDiskRegion { td: td.clone(), base_sector: lun3_base as u64 };
         let mut r5 = TestDiskRegion { td: td.clone(), base_sector: lun5_base as u64 };
-        switch_active_slot(&mut r3, cap, &mut r5, cap, BootSlot::A).unwrap();
+        switch_active_slot(&mut r3, cap, &mut r5, cap, BootSlot::A, false).unwrap();
     }
     let completed_switch = td.image();
     let st = td.0.borrow();
@@ -1331,7 +1762,7 @@ fn fogona_ab_gpt_power_cut_sweep_preserves_valid_gpt_bootable_slot_and_converges
         let retry_td = crate::testdisk::TestDisk::from_image(replay.clone());
         let mut rr3 = TestDiskRegion { td: retry_td.clone(), base_sector: lun3_base as u64 };
         let mut rr5 = TestDiskRegion { td: retry_td.clone(), base_sector: lun5_base as u64 };
-        switch_active_slot(&mut rr3, cap, &mut rr5, cap, BootSlot::A)
+        switch_active_slot(&mut rr3, cap, &mut rr5, cap, BootSlot::A, false)
             .unwrap_or_else(|_| panic!("exact cut {cut}: retry failed"));
         assert_eq!(retry_td.image(), completed_switch, "exact cut {cut}: retry did not converge");
 
@@ -1371,7 +1802,7 @@ fn fogona_ab_gpt_power_cut_sweep_preserves_valid_gpt_bootable_slot_and_converges
             let retry_td = crate::testdisk::TestDisk::from_image(cut_img);
             let mut rr3 = TestDiskRegion { td: retry_td.clone(), base_sector: lun3_base as u64 };
             let mut rr5 = TestDiskRegion { td: retry_td.clone(), base_sector: lun5_base as u64 };
-            if switch_active_slot(&mut rr3, cap, &mut rr5, cap, BootSlot::A).is_ok() {
+            if switch_active_slot(&mut rr3, cap, &mut rr5, cap, BootSlot::A, false).is_ok() {
                 assert_eq!(retry_td.image(), completed_switch, "switch cut {cut}: retry did not converge");
                 switch_converged += 1;
             } else {
@@ -1491,6 +1922,7 @@ fn fogona_ramdisk_ab_switch_stubs_only_target_init_boot_and_preserves_running_sl
             build_boot_lun_with_init_boot(BootSlot::B, UNBOOTABLE_ATTR, true, 0x22, 2_009_545)
         };
         let target_first_sector = if target_slot == BootSlot::A { boot_a_sec } else { boot_b_sec };
+        let run_stamp = if start_slot == BootSlot::A { stamp_a } else { stamp_b };
         let mut dev = FogonaUfs {
             lun1: x1,
             cap1,
@@ -1504,8 +1936,11 @@ fn fogona_ramdisk_ab_switch_stubs_only_target_init_boot_and_preserves_running_sl
             flushes: 0,
             running: start_slot,
             target_first_sector,
+            stamp: run_stamp,
+            lun_stuck: false,
+            power: usize::MAX,
+            blind: None,
         };
-        let run_stamp = if start_slot == BootSlot::A { stamp_a } else { stamp_b };
         let (run_init_sec, tgt_init_sec) = if start_slot == BootSlot::A {
             (init_a_sec, init_b_sec)
         } else {
@@ -1604,7 +2039,7 @@ fn fogona_ramdisk_switch_stubs_init_boot_even_with_interrupted_guid_swap() {
     bh[16..20].copy_from_slice(&bh_crc.to_le_bytes());
     lun5.sectors.insert(backup_hdr_sec, bh);
 
-    switch_active_slot(&mut lun3, cap3, &mut lun5, cap5, BootSlot::A).unwrap();
+    switch_active_slot(&mut lun3, cap3, &mut lun5, cap5, BootSlot::A, false).unwrap();
 
     // Verify init_boot_b was still detected and stubbed despite the interrupted GUID swap!
     let stub_s0 = lun5.sectors[&init_b_sec];

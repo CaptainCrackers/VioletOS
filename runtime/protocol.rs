@@ -256,11 +256,13 @@ pub const STORAGE_FILE: u32 = 0x200;
 pub const APPSTORE: u32 = 33;
 pub const STORAGE_APPS: u32 = 0x210;
 /// Display alone asks Storage, for the prompts in which the person approves a
-/// system of their own or going back to the previous one (services/storage/
-/// slotwrite.rs `Approvals`). +0: 40 bytes (data, tail) from `value` of what
+/// system of their own, keeps one they tried or goes back to the previous one
+/// (services/storage/slotwrite.rs `Approvals`). +0: 40 bytes (data, tail) from `value` of what
 /// an approval covers of the owner's manifest that waits for one; +1: approve
-/// the manifest whose SHA-256 is in data; +2: whether going back is possible
-/// (value 1) or not (0); +3: approve going back.
+/// the manifest whose SHA-256 is in data, for good (`value` 0) or only as a try
+/// (1; INVALID on a board that cannot); +2: whether going back is possible
+/// (value 1) or not (0); +3: approve going back; +4: whether a try runs that has
+/// run well and can be kept (value 1) or not (0); +5: keep it.
 pub const STORAGE_OWNER_OS: u32 = 0x220;
 pub fn region(who: u32) -> u32 {
     match who {
@@ -649,8 +651,9 @@ pub const SCREEN_SNAPSHOT: u32 = 0x5c0c;
 pub const SCREEN_FP: u32 = 0x5c0e;
 /// Whether the system before this one can be gone back to, for an app that
 /// would offer it: the reply's arg is 1 or 0. SCREEN_PROMPT then asks the
-/// person (trusted.rs CAP_OS_BACK; CAP_OWNER_OS for a system of their own).
-/// Those two take only `arg`: Display words them from what Storage holds
+/// person (trusted.rs CAP_OS_BACK; CAP_OWNER_OS for a system of their own,
+/// CAP_OWNER_TRY to try one, CAP_OS_KEEP to keep the one they try).
+/// Those take only `arg`: Display words them from what Storage holds
 /// (STORAGE_OWNER_OS). They are INVALID when that is nothing to ask about,
 /// and DENIED when the prompt cannot come up now.
 pub const SCREEN_OS_BACK: u32 = 0x5c0f;
