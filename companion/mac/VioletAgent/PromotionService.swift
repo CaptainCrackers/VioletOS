@@ -358,6 +358,9 @@ final class PromotionService: ObservableObject {
     private var lockedItems: [StagedPromotion] = []
     /// Offers that went out at the phone's last hello: an accept it repeats then is of an earlier sending.
     private var sentAtHello: Set<String> = []
+    /// Offers no phone has answered yet. A phone answers each one at once; one sent in the half
+    /// minute before this Mac notices that the phone is gone reaches nobody.
+    private var unanswered: Set<String> = []
 
     /// Sends a PhoneLink JSON payload to the given physical phone key. Returns true if sent online.
     var sendPhoneJSON: ((_ phoneKey: String, _ payload: [String: Any]) -> Bool)?
@@ -607,6 +610,7 @@ final class PromotionService: ObservableObject {
         }
         let (candidate, payload) = try prep.get()
         guard let payload else { return candidate }
+        stateLock.withLock { _ = unanswered.insert(id) }
         let sent = sendPhoneJSON?(phoneKey, payload) ?? false
         return mutateStore {
             guard let idx = lockedItems.firstIndex(where: { $0.id == id }) else {
@@ -622,8 +626,14 @@ final class PromotionService: ObservableObject {
         items.contains { $0.state == .awaitingRestart && $0.targetPhoneKey == phoneKey }
     }
 
-    /// Flushes all `.queued` promotions for a physical phone as soon as it comes online,
-    /// after word of what ended here while it was away.
+    /// Queued, or offered to a phone that was gone already. An overlay is built at once, and its
+    /// build tells the phone itself.
+    private func goesAtHello(_ item: StagedPromotion) -> Bool {
+        item.state == .queued || (item.state == .offered && item.kind != .osOverlay && unanswered.contains(item.id))
+    }
+
+    /// Flushes all `.queued` promotions for a physical phone as soon as it comes online, with the
+    /// offers it never answered, after word of what ended here while it was away.
     /// `osRefusal`: why this phone cannot take a whole system, which fails a queued one.
     @discardableResult
     func flushQueuedOffers(
@@ -636,7 +646,7 @@ final class PromotionService: ObservableObject {
         if let osRefusal {
             mutateStore {
                 var changed = false
-                for idx in lockedItems.indices where lockedItems[idx].kind == .osFull && lockedItems[idx].state == .queued
+                for idx in lockedItems.indices where lockedItems[idx].kind == .osFull && goesAtHello(lockedItems[idx])
                     && (lockedItems[idx].targetPhoneKey ?? phoneKey) == phoneKey {
                     lockedItems[idx].state = .failed
                     lockedItems[idx].lastError = osRefusal
@@ -647,7 +657,7 @@ final class PromotionService: ObservableObject {
         }
         let queued: [(id: String, payload: [String: Any])] = stateLock.withLock {
             lockedItems.compactMap { item in
-                guard item.state == .queued else { return nil }
+                guard goesAtHello(item) else { return nil }
                 if item.kind == .osFull, Self.awaitsRestart(lockedItems, phoneKey) { return nil }
                 if let target = item.targetPhoneKey, target != phoneKey { return nil }
                 var copy = item
@@ -657,6 +667,7 @@ final class PromotionService: ObservableObject {
             }
         }
         var sentIDs: [String] = []
+        stateLock.withLock { unanswered.formUnion(queued.map(\.id)) }
         for entry in queued {
             if sendPhoneJSON?(phoneKey, entry.payload) == true {
                 sentIDs.append(entry.id)
@@ -687,6 +698,7 @@ final class PromotionService: ObservableObject {
         targetArch: String = "aarch64"
     ) -> Bool {
         guard let type = payload["t"] as? String else { return false }
+        if let answered = payload["offer_id"] as? String { stateLock.withLock { _ = unanswered.remove(answered) } }
         switch type {
         case "accept_offer":
             guard let offerId = payload["offer_id"] as? String else { return true }

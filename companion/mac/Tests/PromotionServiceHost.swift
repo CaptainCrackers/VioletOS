@@ -491,6 +491,22 @@ private func runAll() throws {
     phoneAccepts(repeated.id)
     try check(started == [repeated.id] && hygieneSvc.promotion(id: repeated.id)?.state == .promoting, "An accept that was lost must start it, once")
 
+    // An offer sent just after the phone went away reached nobody: its next hello gets it again, once.
+    hygieneSvc.setSending(id: repeated.id, false)
+    var offers: [String] = []
+    let quiet = hygieneSvc.sendPhoneJSON
+    hygieneSvc.sendPhoneJSON = { _, o in
+        if o["t"] as? String == "staged_offer" { offers.append(o["offer_id"] as? String ?? "") }
+        return true
+    }
+    _ = try hygieneSvc.offerToPhone(id: repeated.id, phoneKey: "phone", macName: "Mac", isPhoneOnline: true)
+    _ = hygieneSvc.flushQueuedOffers(forPhoneKey: "phone", macName: "Mac")
+    try check(offers == [repeated.id, repeated.id], "An offer nobody answered must be sent again")
+    hygieneSvc.handlePhoneMessage(["t": "offer_status", "offer_id": repeated.id, "state": "ready", "pct": 0], fromPhoneKey: "phone")
+    _ = hygieneSvc.flushQueuedOffers(forPhoneKey: "phone", macName: "Mac")
+    try check(offers.count == 2 && hygieneSvc.promotion(id: repeated.id)?.state == .offered, "An answered offer must not be sent again")
+    hygieneSvc.sendPhoneJSON = quiet
+
     // One that was discarded here, or is no longer listed, is not built, and its card on the phone goes.
     hygieneSvc.setSending(id: repeated.id, false)
     _ = try hygieneSvc.offerToPhone(id: repeated.id, phoneKey: "phone", macName: "Mac", isPhoneOnline: true)
