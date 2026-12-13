@@ -78,6 +78,10 @@ final class ShieldSigner {
 
     /// The Secure Enclave key, created on first use and kept in the keychain as an opaque blob.
     private static func enclaveKey() -> SecureEnclave.P256.Signing.PrivateKey? {
+        Store.withQuietKeychain { loadEnclaveKey() } ?? nil
+    }
+
+    private static func loadEnclaveKey() -> SecureEnclave.P256.Signing.PrivateKey? {
         let baseTag = "com.immortal.violet.shield.p256"
         let profile = AgentIsolation.profile
         let tag: String

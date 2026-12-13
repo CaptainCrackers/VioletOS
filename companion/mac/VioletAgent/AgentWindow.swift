@@ -1,6 +1,7 @@
 // The window: the agent of your phone, and one pill at the top that says which phone and how it is, and opens
 // pairing. Nothing else for now.
 import AppKit
+import Combine
 import SwiftUI
 
 struct AgentWindow: View {
@@ -26,7 +27,7 @@ struct AgentWindow: View {
                     .onAppear { model.start() }
             } else {
                 // no phone's agent: ChatGPT answers from this Mac
-                MacConversation(chat: .shared, pair: { if host.pairingKeysAvailable { pairing = true } })
+                MacConversation(chat: .shared, pair: { pairing = true })
             }
         }
         .frame(minWidth: 760, minHeight: 560)
@@ -42,6 +43,7 @@ struct AgentWindow: View {
                 pairing = false
             }
         }
+        .onChange(of: host.pairingCompletion) { _, _ in pairing = false }
     }
 
     private static let noChats = ChatStore(preview: [])
@@ -52,7 +54,7 @@ struct AgentWindow: View {
         s.canCompose = false
         s.composeHint = AppDelegate.shared.pairingKeysAvailable
             ? "Pair your Violet phone, and your agent starts here."
-            : "This Mac can’t open its pairing keys. Unlock the login Keychain, then open Violet again."
+            : "This Mac can’t open its pairing keys. Choose Pair your phone to try again."
         return s
     }
 }
@@ -265,7 +267,7 @@ struct PairSheet: View {
 
     var body: some View {
         VStack(spacing: 24) {
-            if host.canPairPhysicalPhone || preview {
+            if !host.pairingKeysAvailable || host.canPairPhysicalPhone || preview {
                 PairingGuide(host: host, preview: preview)
             } else {
                 Text("Choose your Violet first")
@@ -280,7 +282,7 @@ struct PairSheet: View {
                 .accessibilityIdentifier("pairing.cancel")
         }
         .padding(30)
-        .frame(width: 420)
+        .frame(width: 440)
         .background(Violet.ground)
         .onDisappear {
             if !preview { host.cancelPhysicalPhoneReplacement() }
@@ -320,7 +322,7 @@ struct PairingGuide: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: 340)
             case .camera:
-                ScannerView(onCode: host.pair, onCancel: { mode = .showCode })
+                ScannerView(host: host, onCancel: { mode = .showCode })
             }
         }
         .frame(maxWidth: .infinity)
@@ -334,12 +336,8 @@ private struct PairingCode: View {
     @State private var now = Date()
     private let tick = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
-    private var testing: Bool {
-        (!host.pairingKeysAvailable && !preview) || CommandLine.arguments.contains("--test-code")
-    }
-    private var relayDown: Bool { !testing && !preview && !host.relayUp && now.timeIntervalSince(shownAt) > 12 }
+    private var relayDown: Bool { !preview && host.pairingError == nil && !host.relayUp && now.timeIntervalSince(shownAt) > 12 }
     private var code: String? {
-        if testing { return "violet-agent:test" }
         return host.showingCode ?? (preview ? "violet-agent:preview" : nil)
     }
 
@@ -351,16 +349,11 @@ private struct PairingCode: View {
                 RoundedRectangle(cornerRadius: 28, style: .continuous).fill(Color.white)
                 if let code, let png = qrPNG(code), let image = NSImage(data: png) {
                     Image(nsImage: image).interpolation(.none).resizable().padding(22)
-                        .accessibilityLabel(testing ? "Test QR code" : "Pairing QR code")
+                        .accessibilityLabel("Pairing QR code")
                         .accessibilityIdentifier("pairing.qr_code")
-                        .opacity(relayDown ? 0.12 : 1)
-                    if testing {
-                        Text("Test").font(Violet.text(11).weight(.medium)).foregroundStyle(Color.white)
-                            .padding(.horizontal, 9).frame(height: 22)
-                            .background(Capsule().fill(Color.black))
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-                            .padding(10)
-                    }
+                        .opacity((relayDown || host.pairingError != nil) ? 0.12 : 1)
+                } else if host.pairingError != nil {
+                    Image(systemName: "lock.fill").font(.system(size: 32)).foregroundStyle(Color.black)
                 } else {
                     AgentRing(mode: .load, colour: .black).frame(width: 40, height: 40)
                 }
@@ -368,8 +361,23 @@ private struct PairingCode: View {
             .frame(width: 236, height: 236)
             .animation(.easeOut(duration: 0.25), value: code)
 
-            if relayDown {
-                Button("Retry connection") { host.cancelCode(); shownAt = Date(); host.showCode() }
+            if code != nil && !relayDown && host.pairingError == nil {
+                Text("On your phone, open Agent and tap Scan the Mac’s code. The code works once.")
+                    .font(Violet.text(13)).foregroundStyle(Violet.inkSoft)
+                    .multilineTextAlignment(.center).frame(maxWidth: 320)
+            }
+
+            if let error = host.pairingError {
+                Text(error).font(Violet.text(13)).foregroundStyle(Violet.ink)
+                    .multilineTextAlignment(.center).frame(maxWidth: 320)
+                    .accessibilityIdentifier("pairing.error")
+            } else if relayDown {
+                Text("This Mac can’t reach the relay. Check its internet connection and try again.")
+                    .font(Violet.text(13)).foregroundStyle(Violet.ink).multilineTextAlignment(.center)
+                    .frame(maxWidth: 320)
+            }
+            if relayDown || host.pairingError != nil {
+                Button("Try again") { host.cancelCode(); shownAt = Date(); now = Date(); host.showCode(allowInteraction: true) }
                     .accessibilityIdentifier("pairing.retry")
                     .buttonStyle(Pill(kind: .dark))
             }

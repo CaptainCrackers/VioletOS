@@ -226,131 +226,283 @@ struct Saved: Codable {
 
 }
 
-enum Store {
-    static let productionRelay = "https://relay.chariots.sh"
-    private static let service = "com.immortal.violet.agent"
-    /// VIOLET_AGENT_PROFILE keeps a separate identity and pairing (the QEMU test uses "test").
-    static var profile: String {
-        AgentIsolation.profile
+/// A narrow injectable boundary keeps failure and race tests away from the user's Keychain.
+struct PairingKeychainAccess {
+    var read: (Bool) -> (OSStatus, Data?)
+    var add: (Data, Bool) -> OSStatus
+    var update: (Data, Bool) -> OSStatus
+}
+
+final class PairingStore {
+    private let lock = NSRecursiveLock()
+    private let access: PairingKeychainAccess?
+    private let file: URL?
+    private var loadedData: Data?
+    private(set) var lastError: String?
+    private(set) var lastStatus: OSStatus?
+
+    init(access: PairingKeychainAccess) { self.access = access; file = nil }
+    init(file: URL) { self.file = file; access = nil }
+
+    private static func encode(_ saved: Saved) -> Data? {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return try? encoder.encode(saved)
     }
 
-    private static var account: String {
-        profile.isEmpty ? "identity" : "identity-\(profile)"
-    }
-
-    // The login keychain uses legacy access controls. Disable their prompts
-    // before any companion keychain access, including the Shield signer.
-    private static let noninteractive = SecKeychainSetUserInteractionAllowed(false) == errSecSuccess
-    /// the keys as the Keychain holds them; nil when bypassed (`--support-dir`) or refused.
-    private static let fromKeychain = AgentIsolation.requestedSupportDirectory == nil ? load() : nil
-    /// An isolated support dir (`--support-dir`) or a development profile (`VIOLET_AGENT_PROFILE`)
-    /// refused by the Keychain keeps its keys in `<support>/pairing-keys.json`.
-    static let initial = fromKeychain ?? loadFile()
-
-    private static var file: URL? {
-        if let explicit = AgentIsolation.requestedSupportDirectory {
-            return explicit.appendingPathComponent("pairing-keys.json")
+    private func fail(_ status: OSStatus?, _ message: String? = nil) {
+        lastStatus = status
+        if let message { lastError = message; return }
+        switch status {
+        case errSecInteractionNotAllowed:
+            lastError = "Choose Try again and approve Violet Agent if macOS asks. If your login keychain is locked, unlock it first."
+        case errSecDuplicateItem:
+            lastError = "More than one Keychain record matches this Mac’s pairing identity. Contact Violet support. No records were changed."
+        case errSecAuthFailed, errSecUserCanceled:
+            lastError = "Keychain access was not approved. Try again and approve Violet Agent when macOS asks."
+        case errSecNotAvailable:
+            lastError = "The login keychain is unavailable. Open Keychain Access, check that your login keychain is available and unlocked, then try again."
+        case errSecDecode:
+            lastError = "Your saved pairing keys could not be read. They have been preserved. Contact Violet support for recovery."
+        case errSecItemNotFound:
+            lastError = "Your saved pairing keys are no longer available. Try again. If this continues, contact Violet support."
+        default:
+            lastError = "Violet Agent could not access your saved pairing keys (macOS error \(status ?? errSecInternalComponent)). Try again. If this continues, contact Violet support."
         }
-        let p = profile
-        guard !p.isEmpty else { return nil }
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        return base.appendingPathComponent("Violet Agent \(p)/pairing-keys.json")
     }
 
-    private static func loadFile() -> Saved? {
-        guard let file else { return nil }
-        if let data = try? Data(contentsOf: file), var saved = try? JSONDecoder().decode(Saved.self, from: data) {
-            let renamed = saved.migrateLegacyNames()
-            if saved.migratePhysicalPhoneBinding() || renamed { writeFile(saved) }
-            return saved
+    private func decode(_ data: Data?) -> Saved? {
+        guard let data, var saved = try? JSONDecoder().decode(Saved.self, from: data) else {
+            fail(errSecDecode); return nil
         }
+        let records = saved.phones + (saved.inactivePhysicalPhones ?? [])
+        guard Set(records.map { $0.key.lowercased() }).count == records.count,
+              records.allSatisfy({ Data(hex: $0.key)?.count == 32 }),
+              let seed = Data(hex: saved.seed), seed.count == 32,
+              (try? Curve25519.Signing.PrivateKey(rawRepresentation: seed)) != nil else {
+            fail(errSecDecode)
+            return nil
+        }
+        let legacy = "https://agent-2af29451c05342fcbb9db79b4df48ce1.apps.chariots.sh"
+        for index in saved.phones.indices where saved.phones[index].relay == legacy {
+            saved.phones[index].relay = Store.productionRelay
+        }
+        saved.migrateSinglePhone()
+        saved.migrateLegacyNames()
+        saved.migratePhysicalPhoneBinding()
+        // Migrations stay in memory until the next explicit save. Loading must never
+        // overwrite pairings written by a second process between read and migration.
+        return saved
+    }
+
+    private func loaded(_ data: Data?) -> Saved? {
+        guard let saved = decode(data) else { return nil }
+        loadedData = data
+        lastError = nil; lastStatus = nil
+        return saved
+    }
+
+    func load(allowInteraction: Bool = false) -> Saved? {
+        lock.lock(); defer { lock.unlock() }
+        lastError = nil; lastStatus = nil
+        if let file {
+            do { return loaded(try Data(contentsOf: file)) }
+            catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+                guard loadedData == nil else { fail(errSecItemNotFound); return nil }
+                let fresh = Saved(seed: Curve25519.Signing.PrivateKey().rawRepresentation.hex, phones: [])
+                // Atomic create-only linking prevents concurrent first launches from replacing an identity.
+                guard writeFile(fresh, createOnly: true) else {
+                    if FileManager.default.fileExists(atPath: file.path) {
+                        do { return loaded(try Data(contentsOf: file)) }
+                        catch { fail(nil, "Your saved pairing keys could not be opened. Check the support folder's permissions, then try again."); return nil }
+                    }
+                    return nil
+                }
+                loadedData = Self.encode(fresh)
+                return fresh
+            } catch {
+                fail(nil, "Your saved pairing keys could not be opened. Check the support folder's permissions, then try again.")
+                return nil
+            }
+        }
+        guard let access else { return nil }
+        let (status, data) = access.read(allowInteraction)
+        if status == errSecSuccess { return loaded(data) }
+        guard status == errSecItemNotFound, loadedData == nil else { fail(status); return nil }
         let fresh = Saved(seed: Curve25519.Signing.PrivateKey().rawRepresentation.hex, phones: [])
-        return writeFile(fresh) ? fresh : nil
+        guard let encoded = Self.encode(fresh) else { fail(errSecParam); return nil }
+        let added = access.add(encoded, allowInteraction)
+        if added == errSecSuccess { loadedData = encoded; return fresh }
+        if added == errSecDuplicateItem {
+            let (retry, existing) = access.read(allowInteraction)
+            guard retry == errSecSuccess else { fail(retry); return nil }
+            return loaded(existing)
+        }
+        fail(added)
+        return nil
     }
 
     @discardableResult
-    private static func writeFile(_ saved: Saved) -> Bool {
-        guard let file, let data = try? JSONEncoder().encode(saved) else { return false }
-        let fm = FileManager.default
-        let parent = file.deletingLastPathComponent()
-        try? fm.createDirectory(
-            at: parent,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700]
-        )
-        let tmp = parent.appendingPathComponent(".\(file.lastPathComponent).\(UUID().uuidString).tmp")
-        defer { try? fm.removeItem(at: tmp) }
-        guard fm.createFile(atPath: tmp.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
+    func save(_ saved: Saved, allowInteraction: Bool = false) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        lastError = nil; lastStatus = nil
+        guard let encoded = Self.encode(saved), decode(encoded) != nil else { return false }
+        // Never convert an inaccessible, damaged, missing, or different identity into
+        // a new record. A pairing handshake must know its trust state was persisted.
+        let existing: Saved?
+        let persistedData: Data?
+        if let file {
+            do { persistedData = try Data(contentsOf: file); existing = decode(persistedData) }
+            catch { fail(nil, "Your saved pairing keys could not be opened. Check the support folder's permissions, then try again."); return false }
+        } else if let access {
+            let (status, data) = access.read(allowInteraction)
+            guard status == errSecSuccess else { fail(status); return false }
+            persistedData = data
+            existing = decode(data)
+        } else { return false }
+        guard let existing else { return false }
+        guard existing.seed == saved.seed else {
+            fail(nil, "Your pairing identity changed in another Violet Agent session. Close other copies, then try again.")
             return false
         }
-        return Darwin.rename(tmp.path, file.path) == 0
+        guard let loadedData, loadedData == persistedData else {
+            fail(nil, "Your saved pairing settings changed in another Violet Agent session. Close other copies, then try again to reload them.")
+            return false
+        }
+        if file != nil {
+            guard writeFile(saved, createOnly: false) else { return false }
+            self.loadedData = encoded
+            return true
+        }
+        guard let access else { return false }
+        let status = access.update(encoded, allowInteraction)
+        guard status == errSecSuccess else { fail(status); return false }
+        self.loadedData = encoded
+        return true
     }
 
+    private func writeFile(_ saved: Saved, createOnly: Bool) -> Bool {
+        guard let file, let data = Self.encode(saved) else { fail(errSecParam); return false }
+        let fm = FileManager.default
+        let parent = file.deletingLastPathComponent()
+        do { try fm.createDirectory(at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]) }
+        catch { fail(nil, "Your pairing keys could not be saved. Check the support folder's permissions and available disk space, then try again."); return false }
+        let temp = parent.appendingPathComponent(".\(file.lastPathComponent).\(UUID().uuidString).tmp")
+        defer { try? fm.removeItem(at: temp) }
+        guard fm.createFile(atPath: temp.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
+            fail(nil, "Your pairing keys could not be saved. Check the support folder's permissions and available disk space, then try again.")
+            return false
+        }
+        // link is atomic and fails if the destination already exists.
+        let result = createOnly ? Darwin.link(temp.path, file.path) : Darwin.rename(temp.path, file.path)
+        guard result == 0 else {
+            fail(nil, "Your pairing keys could not be saved. Check the support folder's permissions and available disk space, then try again.")
+            return false
+        }
+        lastError = nil; lastStatus = nil
+        return true
+    }
+}
+
+enum Store {
+    static let productionRelay = "https://relay.chariots.sh"
+    private static let service = "com.immortal.violet.agent"
+    static var profile: String { AgentIsolation.profile }
+    private static var account: String { profile.isEmpty ? "identity" : "identity-\(profile)" }
     private static var item: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
          kSecAttrService as String: service,
          kSecAttrAccount as String: account]
     }
 
-    private static func load() -> Saved? {
-        guard noninteractive else { return nil }
+    private static let keychainLock = NSRecursiveLock()
+
+    private static func withKeychain<T>(allowInteraction: Bool, _ body: () -> T) -> (OSStatus, T?) {
+        keychainLock.lock(); defer { keychainLock.unlock() }
+        let policy = SecKeychainSetUserInteractionAllowed(allowInteraction)
+        guard policy == errSecSuccess else { return (policy, nil) }
+        defer { SecKeychainSetUserInteractionAllowed(false) }
+        return (errSecSuccess, body())
+    }
+
+    /// All companion clients share the lock because legacy login keychains use
+    /// process-wide interaction policy. Approval is enabled only for a user action.
+    static func withQuietKeychain<T>(_ body: () -> T) -> T? {
+        withKeychain(allowInteraction: false, body).1
+    }
+
+    // A label is not unique. Look only at exact service/account matches and
+    // refuse ambiguous identities across multiple keychains before reading or updating.
+    private static func uniqueItemStatus() -> OSStatus {
         var query = item
-        query[kSecReturnData as String] = true
-        var out: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &out)
-        if status == errSecItemNotFound {
-            let fresh = Saved(seed: Curve25519.Signing.PrivateKey().rawRepresentation.hex, phones: [])
-            // Add only. A concurrent launch may already have created the item.
-            let added = add(fresh)
-            if added == errSecSuccess { return fresh }
-            guard added == errSecDuplicateItem,
-                  SecItemCopyMatching(query as CFDictionary, &out) == errSecSuccess else { return nil }
-        } else if status != errSecSuccess {
-            return nil
+        query[kSecMatchLimit as String] = kSecMatchLimitAll
+        query[kSecReturnRef as String] = true
+        var refs: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &refs)
+        guard status == errSecSuccess else { return status }
+        guard let matches = refs as? [Any], !matches.isEmpty else { return errSecDecode }
+        return matches.count == 1 ? errSecSuccess : errSecDuplicateItem
+    }
+
+    private static let storage: PairingStore = {
+        if let explicit = AgentIsolation.requestedSupportDirectory {
+            return PairingStore(file: explicit.appendingPathComponent("pairing-keys.json"))
         }
-        guard let data = out as? Data, var saved = try? JSONDecoder().decode(Saved.self, from: data) else {
-            return nil
+        // Retain existing development file identities when a profile already has one.
+        if !profile.isEmpty {
+            let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            let file = base.appendingPathComponent("Violet Agent \(profile)/pairing-keys.json")
+            if FileManager.default.fileExists(atPath: file.path),
+               withQuietKeychain({ uniqueItemStatus() }) == errSecItemNotFound {
+                return PairingStore(file: file)
+            }
         }
-        let legacy = "https://agent-2af29451c05342fcbb9db79b4df48ce1.apps.chariots.sh"
-        let migrated = saved.phones.indices.filter { saved.phones[$0].relay == legacy }
-        for index in migrated {
-            saved.phones[index].relay = productionRelay
+        return PairingStore(access: PairingKeychainAccess(
+            read: { allow in
+                let (policy, result) = withKeychain(allowInteraction: allow) {
+                    let match = uniqueItemStatus()
+                    guard match == errSecSuccess else { return (match, nil as Data?) }
+                    var query = item
+                    query[kSecReturnData as String] = true
+                    var out: AnyObject?
+                    let status = SecItemCopyMatching(query as CFDictionary, &out)
+                    return (status, out as? Data)
+                }
+                return result ?? (policy, nil)
+            },
+            add: { data, allow in
+                let (policy, result) = withKeychain(allowInteraction: allow) {
+                    var attributes = item
+                    attributes[kSecValueData as String] = data
+                    attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+                    attributes[kSecAttrLabel as String] = "Violet Agent pairing keys"
+                    return SecItemAdd(attributes as CFDictionary, nil)
+                }
+                return result ?? policy
+            },
+            update: { data, allow in
+                let (policy, result) = withKeychain(allowInteraction: allow) {
+                    SecItemUpdate(item as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+                }
+                return result ?? policy
+            }
+        ))
+    }()
+
+    static var initial: Saved? { reload() }
+    static var lastError: String? { storage.lastError }
+    static var lastStatus: OSStatus? { storage.lastStatus }
+    static func reload(allowInteraction: Bool = false) -> Saved? { storage.load(allowInteraction: allowInteraction) }
+    @discardableResult static func save(_ saved: Saved, allowInteraction: Bool = false) -> Bool {
+        storage.save(saved, allowInteraction: allowInteraction)
+    }
+
+    static func identity(_ saved: Saved) -> Curve25519.Signing.PrivateKey {
+        // All persistent records are validated by PairingStore before reaching HostModel.
+        guard let seed = Data(hex: saved.seed), let identity = try? Curve25519.Signing.PrivateKey(rawRepresentation: seed) else {
+            preconditionFailure("Pairing identity must be validated before use")
         }
-        let legacyProfile = saved.legacyWorkspaceOwner
-        saved.migrateSinglePhone()
-        let renamed = saved.migrateLegacyNames()
-        let bindingChanged = saved.migratePhysicalPhoneBinding()
-        if !migrated.isEmpty || legacyProfile != saved.legacyWorkspaceOwner || renamed || bindingChanged { update(saved) }
-        return saved
-    }
-
-    @discardableResult
-    static func save(_ saved: Saved) -> Bool {
-        guard initial != nil else { return false }
-        if fromKeychain == nil { return writeFile(saved) }
-        let result = update(saved)
-        return result == errSecSuccess || (result == errSecItemNotFound && add(saved) == errSecSuccess)
-    }
-
-    @discardableResult
-    private static func update(_ saved: Saved) -> OSStatus {
-        guard let data = try? JSONEncoder().encode(saved) else { return errSecParam }
-        let values = [kSecValueData as String: data]
-        return SecItemUpdate(item as CFDictionary, values as CFDictionary)
-    }
-
-    @discardableResult
-    private static func add(_ saved: Saved) -> OSStatus {
-        guard let data = try? JSONEncoder().encode(saved) else { return errSecParam }
-        var attributes = item
-        attributes[kSecValueData as String] = data
-        attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        attributes[kSecAttrLabel as String] = "Violet Agent pairing keys"
-        return SecItemAdd(attributes as CFDictionary, nil)
-    }
-
-    static func identity(_ s: Saved) -> Curve25519.Signing.PrivateKey {
-        (Data(hex: s.seed)).flatMap { try? Curve25519.Signing.PrivateKey(rawRepresentation: $0) } ?? Curve25519.Signing.PrivateKey()
+        return identity
     }
 }
 

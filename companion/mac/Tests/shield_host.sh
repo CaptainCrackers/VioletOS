@@ -13,7 +13,7 @@ for t in ShieldRelayEvidence ShieldTier0; do
   "$out/$t"
 done
 shield=companion/mac/VioletAgent/Shield
-swiftc "$shield/ShieldWindows.swift" "$shield/ShieldChecker.swift" "$shield/ShieldSigner.swift" \
+swiftc "$shield/../AgentIsolation.swift" "$shield/../Secure.swift" "$shield/../Store.swift" "$shield/ShieldWindows.swift" "$shield/ShieldChecker.swift" "$shield/ShieldSigner.swift" \
     companion/ios/App/Socks5Server.swift companion/mac/Tests/ShieldMultiDeviceHost.swift -o "$out/ShieldMultiDeviceHost"
 "$out/ShieldMultiDeviceHost"
 echo "companion Shield tests: passed"

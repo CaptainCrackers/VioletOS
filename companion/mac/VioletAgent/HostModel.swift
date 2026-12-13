@@ -43,8 +43,11 @@ final class HostModel: ObservableObject {
     let localCompanionDirectory: URL
     let voiceEnvironmentTarget: URL
     let codexHome: URL
-    let identity: Curve25519.Signing.PrivateKey
-    let pairingKeysAvailable: Bool
+    private(set) var identity: Curve25519.Signing.PrivateKey
+    @Published private(set) var pairingKeysAvailable: Bool
+    @Published private(set) var pairingError: String?
+    @Published private(set) var pairingConnecting = false
+    @Published private(set) var pairingCompletion: UUID?
     let appModel = AppModelService()
     let buildServices = HostBuildServices()
     let promotionService: PromotionService
@@ -139,11 +142,12 @@ final class HostModel: ObservableObject {
             ? repo.appendingPathComponent("build/voice-env", isDirectory: true)
             : support.appendingPathComponent("voice-env", isDirectory: true)
         let stored = Store.initial
-        let initial = stored ?? Saved(seed: "", phones: [])
+        let initial = stored ?? Saved(seed: Curve25519.Signing.PrivateKey().rawRepresentation.hex, phones: [])
         promotionService = PromotionService(supportDirectory: support)
         simulatorBuildCoordinator = SimulatorBuildCoordinator(promotionService: promotionService)
         phoneTwinSync = PhoneTwinSyncEngine(supportDirectory: support)
         pairingKeysAvailable = stored != nil
+        pairingError = stored == nil ? Store.lastError : nil
         identity = Store.identity(initial)
         saved = initial
         appModel.send = { [weak self] key, message in self?.tenants[key]?.sendModel(message) }
@@ -439,7 +443,7 @@ final class HostModel: ObservableObject {
     }
 
     func cancelPhysicalPhoneReplacement() {
-        endPairing()
+        cancelPairing()
         physicalReplacementKey = nil
     }
 
@@ -791,8 +795,10 @@ final class HostModel: ObservableObject {
             // preserves the open phone panel on its very first onAppear.
             ShellRouter.shared.carry = true
         }
-        let phone = saved.registerLocalEmulator(key: publicKeyHex, relay: PhoneLink.emulatorRelay)
-        Store.save(saved)
+        var updated = saved
+        let phone = updated.registerLocalEmulator(key: publicKeyHex, relay: PhoneLink.emulatorRelay)
+        guard Store.save(updated) else { return }
+        saved = updated
         // Clean up any stale tenant for a replaced emulator key.
         let validKeys = Set(saved.phones.map(\.key))
         for staleKey in tenants.keys where !validKeys.contains(staleKey) {
@@ -1409,15 +1415,24 @@ final class HostModel: ObservableObject {
         if source.voiceModelsDownloaded { source.modelsInstalled() }
     }
 
-    private func newPairingLink(targetForCommands: Bool = false) -> PhoneLink {
-        endPairing(clearReplacement: false)
+    private func newPairingLink(targetForCommands: Bool = false, userFacing: Bool = true) -> PhoneLink {
+        endPairing()
         let replacement = physicalReplacementKey
         let id = UUID()
         invitationID = id
         let link = PhoneLink(identity: identity) { [weak self] event in
             guard let self, self.invitationID == id else { return }
             switch event {
-            case .relay(let up): self.relayUp = up
+            case .relay(let up):
+                guard userFacing else { return }
+                self.relayUp = up
+                if up {
+                    self.pairingError = nil
+                    self.pairingConnecting = self.scanning
+                } else {
+                    self.pairingConnecting = false
+                    self.pairingError = "The relay connection was interrupted. Check both internet connections and try again."
+                }
             case .paired(let incoming):
                 // Both peers change rooms after the final handshake has left the relay outbox.
                 let retiring = self.pairingLink
@@ -1431,23 +1446,26 @@ final class HostModel: ObservableObject {
                     atPath: self.support.appendingPathComponent("phones").appendingPathComponent(incoming.key).path)
                 let known = self.saved.phones.map(\.key) + (hadFolder ? [incoming.key] : [])
                 let before = self.shownPhone?.key
+                self.pairingConnecting = false
                 var next = self.saved
                 guard let phone = next.acceptPairing(incoming, replacing: replacement) else {
-                    self.issue = "This Mac app is already paired. Choose Replace phone to pair another Violet."
+                    self.pairingError = "This Mac app is already paired. Choose Replace phone to pair another Violet."
                     self.physicalReplacementKey = nil
                     retiring?.stop()
                     return
                 }
                 self.physicalReplacementKey = nil
-                guard Store.save(next) else {
-                    self.issue = "Could not save this pairing. Your previous phone is still selected."
+                guard Store.save(next, allowInteraction: userFacing) else {
+                    self.pairingError = Store.lastError ?? "Could not save this pairing. Your previous phone is still selected."
                     retiring?.stop()
                     return
                 }
                 self.saved = next
                 self.reconcilePhysicalBinding()
+                self.pairingError = nil
                 if targetForCommands { self.commandTarget = phone.key }
                 self.attach(phone)
+                if userFacing { self.pairingCompletion = UUID() }
                 self.onboarding.paired(key: phone.key, known: known, emulator: phone.relay == PhoneLink.emulatorRelay,
                                        shown: self.shownPhone?.key == phone.key, swaps: self.shownPhone?.key != before)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { retiring?.stop() }
@@ -1459,30 +1477,67 @@ final class HostModel: ObservableObject {
         return link
     }
 
+    /// A view appearing may retry silently. Only a direct pairing action may ask macOS for approval.
+    @discardableResult
+    func preparePairing(allowInteraction: Bool) -> Bool {
+        guard let restored = Store.reload(allowInteraction: allowInteraction) else {
+            pairingError = Store.lastError ?? "This Mac can’t open its pairing keys. Unlock the login Keychain and try again."
+            return false
+        }
+        if pairingKeysAvailable && restored.seed != saved.seed {
+            pairingError = "This Mac’s saved identity changed while Violet was open. Quit and reopen Violet to load it safely."
+            return false
+        }
+        identity = Store.identity(restored)
+        saved = restored
+        pairingKeysAvailable = true
+        pairingError = nil
+        reconcilePhysicalBinding()
+        for phone in restored.phones where tenants[phone.key] == nil { attach(phone) }
+        return canPairPhysicalPhone
+    }
+
+    func beginScanning() -> Bool {
+        cancelPairing()
+        guard preparePairing(allowInteraction: true) else { return false }
+        scanning = true
+        return true
+    }
+
     func pair(_ invitation: Invitation) {
-        guard canPairPhysicalPhone, !invitation.fromMac else { return }
-        scanning = false
+        guard !invitation.fromMac else {
+            pairingError = "Show the code from your Violet phone to this Mac’s camera."
+            return
+        }
+        // The camera flow already loaded the identity in its explicit start action.
+        if !scanning {
+            guard preparePairing(allowInteraction: true) else { return }
+        }
+        guard canPairPhysicalPhone else { return }
         let link = newPairingLink()
+        scanning = true
+        pairingConnecting = true
         link.pair(invitation)
-        expire(link, after: 90)
+        expire(link, after: 90, message: "The phone didn’t finish connecting. Check both internet connections, then scan its current code again.")
     }
 
     private func inviteEmulator() -> String? {
         guard localPort != nil, pairingKeysAvailable, !scanning, pairingLink == nil else { return nil }
-        let link = newPairingLink()
+        let link = newPairingLink(userFacing: false)
         let code = link.invite(relay: LocalCompanion.relay, name: Host.current().localizedName ?? "Mac")
         expire(link, after: 45)
         return code
     }
 
-    func showCode() {
-        guard canPairPhysicalPhone else { return }
+    func showCode(allowInteraction: Bool = false) {
+        guard preparePairing(allowInteraction: allowInteraction) else { return }
         let relay: String
         if let i = args.firstIndex(of: "--relay"), i + 1 < args.count { relay = args[i + 1] }
         else { relay = ProcessInfo.processInfo.environment["VIOLET_AGENT_RELAY"] ?? Store.productionRelay }
         let link = newPairingLink(targetForCommands: args.contains("--show-code") && !configuredCommands)
         let code = link.invite(relay: relay, name: Host.current().localizedName ?? "Mac")
         showingCode = code
+        expire(link, after: 180, message: "This code expired. Try again for a new code.")
         if args.contains("--show-code") {
             try? code.write(to: support.appendingPathComponent("pairing-code.txt"), atomically: true, encoding: .utf8)
             if let png = qrPNG(code) { try? png.write(to: support.appendingPathComponent("pairing-code.png")) }
@@ -1493,10 +1548,20 @@ final class HostModel: ObservableObject {
         if showingCode != nil { endPairing() }
     }
 
-    private func expire(_ link: PhoneLink, after seconds: TimeInterval) {
+    func cancelScanning() {
+        if scanning { cancelPairing() }
+    }
+
+    func cancelPairing() {
+        endPairing()
+        pairingError = nil
+    }
+
+    private func expire(_ link: PhoneLink, after seconds: TimeInterval, message: String? = nil) {
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self, weak link] in
             guard let self, let link, self.pairingLink === link else { return }
             self.endPairing()
+            if let message { self.pairingError = message }
         }
     }
 
@@ -1509,6 +1574,8 @@ final class HostModel: ObservableObject {
 
     private func endPairing(clearReplacement: Bool = false) {
         if clearReplacement { physicalReplacementKey = nil }
+        pairingConnecting = false
+        scanning = false
         invitationID = nil
         pairingLink?.stop()
         pairingLink = nil

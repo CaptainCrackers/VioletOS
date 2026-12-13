@@ -39,6 +39,7 @@ final class PhoneLink {
     private let onEvent: (Event) -> Void
     private let openRelay: OpenRelay
     private var relay: PhoneRelay?
+    private var relayGeneration = UUID()
     private var room = Data()
     private var session: Session?
     private var pairing: Invitation?
@@ -103,11 +104,26 @@ final class PhoneLink {
             let from = String(map[..<eq]), to = String(map[map.index(after: eq)...])
             if relayURL.hasPrefix(from) { relayURL = to + relayURL.dropFirst(from.count) }
         }
-        relay = openRelay(relayURL, room) { [weak self] e in self?.on(e) }
-        if relay == nil { NSLog("Violet Agent: bad relay address \(relayURL)") }
+        guard let address = URLComponents(string: relayURL),
+              let scheme = address.scheme?.lowercased(), ["http", "https", "ws", "wss"].contains(scheme),
+              let host = address.host, !host.isEmpty, address.user == nil, address.password == nil,
+              address.fragment == nil else {
+            onEvent(.relay(false))
+            return
+        }
+        let generation = UUID()
+        relayGeneration = generation
+        relay = openRelay(relayURL, room) { [weak self] event in
+            guard let self, self.relayGeneration == generation else { return }
+            self.on(event)
+        }
+        if relay == nil { onEvent(.relay(false)) }
     }
 
     func stop() {
+        relayGeneration = UUID()
+        pairing = nil
+        inviting = nil
         relay?.stop()
         relay = nil
         session = nil

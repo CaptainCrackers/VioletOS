@@ -9,14 +9,18 @@ final class ScannerController: NSObject, AVCaptureVideoDataOutputSampleBufferDel
     var onError: (String) -> Void = { _ in }
     private let queue = DispatchQueue(label: "scanner")
     private var active = false
+    private var generation = UUID()
     private var found = false
     private var lastLook = Date.distantPast
 
     func start() {
         active = true
+        let request = UUID()
+        generation = request
+        queue.async { self.found = false }
         AVCaptureDevice.requestAccess(for: .video) { ok in
             DispatchQueue.main.async {
-                guard self.active else { return }
+                guard self.active, self.generation == request else { return }
                 guard ok else { return self.onError("Allow the camera for Violet Agent in System Settings › Privacy") }
                 self.configure()
             }
@@ -31,18 +35,29 @@ final class ScannerController: NSObject, AVCaptureVideoDataOutputSampleBufferDel
             return onError("No camera found. Connect one, or use an iPhone as a Continuity Camera.")
         }
         session.beginConfiguration()
+        for input in session.inputs { session.removeInput(input) }
+        for output in session.outputs { session.removeOutput(output) }
         session.sessionPreset = .high
-        if session.canAddInput(input) { session.addInput(input) }
+        guard session.canAddInput(input) else {
+            session.commitConfiguration()
+            return onError("This camera is unavailable. Close other camera apps and try again, or scan the Mac’s code with your phone.")
+        }
+        session.addInput(input)
         let out = AVCaptureVideoDataOutput()
         out.setSampleBufferDelegate(self, queue: queue)
         out.alwaysDiscardsLateVideoFrames = true
-        if session.canAddOutput(out) { session.addOutput(out) }
+        guard session.canAddOutput(out) else {
+            session.commitConfiguration()
+            return onError("The camera couldn’t start. Try again, or scan the Mac’s code with your phone.")
+        }
+        session.addOutput(out)
         session.commitConfiguration()
         queue.async { self.session.startRunning() }
     }
 
     func stop() {
         active = false
+        generation = UUID()
         queue.async { self.session.stopRunning() }
     }
 
@@ -78,11 +93,10 @@ struct CameraPreview: NSViewRepresentable {
 }
 
 struct ScannerView: View {
-    let onCode: (Invitation) -> Void
+    @ObservedObject var host: HostModel
     let onCancel: () -> Void
     @State private var controller = ScannerController()
     @State private var error: String?
-    @State private var connecting = false
 
     var body: some View {
         VStack(spacing: 18) {
@@ -96,13 +110,13 @@ struct ScannerView: View {
                     .strokeBorder(.white.opacity(0.8), lineWidth: 1)
                     .shadow(color: .black.opacity(0.65), radius: 2)
                     .padding(30)
-                if connecting {
+                if host.pairingConnecting {
                     ProgressView {
                         Text("Connecting…").font(Violet.text(12)).foregroundStyle(Violet.ink)
                     }
                     .padding(12)
                     .background(Violet.raised, in: RoundedRectangle(cornerRadius: Violet.card))
-                } else if let error {
+                } else if let error = host.pairingError ?? error {
                     Text(error)
                         .font(Violet.text(12))
                         .foregroundStyle(Violet.ink)
@@ -113,19 +127,31 @@ struct ScannerView: View {
                 }
             }
             .frame(width: 236, height: 236)
+            if !host.pairingConnecting && (host.pairingError != nil || error != nil) {
+                Button("Try again", action: retry).buttonStyle(Pill(kind: .dark))
+                    .accessibilityIdentifier("pairing.camera_retry")
+            }
             Button("Cancel", action: onCancel)
                 .buttonStyle(Pill())
                 .keyboardShortcut(.cancelAction)
         }
-        .onAppear {
-            controller.onCode = { invitation in
-                connecting = true
-                controller.stop()
-                onCode(invitation)
-            }
-            controller.onError = { e in error = e }
-            controller.start()
+        .onAppear { retry() }
+        .onDisappear { controller.stop(); host.cancelScanning() }
+    }
+
+    private func retry() {
+        error = nil
+        controller.stop()
+        guard host.beginScanning() else { return }
+        // A retry gets its own capture session. Late frames from the retired
+        // camera cannot satisfy the new attempt or race its configuration.
+        let next = ScannerController()
+        controller = next
+        next.onCode = { [weak next, weak host] invitation in
+            next?.stop()
+            host?.pair(invitation)
         }
-        .onDisappear { controller.stop() }
+        next.onError = { [binding = $error] message in binding.wrappedValue = message }
+        next.start()
     }
 }
