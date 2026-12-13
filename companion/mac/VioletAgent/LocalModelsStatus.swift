@@ -445,6 +445,19 @@ enum InklingAssetProbe {
         return base.appendingPathComponent("Violet Agent/Inkling", isDirectory: true)
     }
 
+    static func needsRuntimeUpgrade(
+        appSupport: URL? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        let customAssets = ["VIOLET_NANO_ADAPTER", "VIOLET_NANO_BINARY", "VIOLET_INKLING_SNAPSHOT"]
+        guard customAssets.allSatisfy({ environment[$0] == nil }) else { return false }
+        let assets = assetsDirectory(appSupport: appSupport)
+        let fm = FileManager.default
+        // An existing managed checkpoint lets the installer reuse the model weights.
+        return fm.isReadableFile(atPath: assets.appendingPathComponent("checkpoint/config.json").path)
+            && !fm.fileExists(atPath: assets.appendingPathComponent(runtimeDirectoryName).path)
+    }
+
     static func inspect(
         appSupport: URL? = nil,
         environment: [String: String] = ProcessInfo.processInfo.environment
