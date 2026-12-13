@@ -172,6 +172,8 @@ pub fn resolve(setting: &str, discovered: Option<u32>, current: Option<u32>) -> 
         // Ignore stale ready/avail/failed banners if the running system already caught up.
         if let Some(cur) = current {
             match b {
+                // (the official system over the Mac's, of the same version: Settings says so)
+                Banner::Ready(_) if setting.trim().ends_with("|again") => {}
                 Banner::Available(v) | Banner::Ready(v) | Banner::Failed(v) if v <= cur => return None,
                 _ => {}
             }
@@ -542,6 +544,7 @@ mod tests {
         assert_eq!(resolve("err|5", Some(5), Some(4)), Some(Banner::Failed(5)));
         // Once running version catches up to 5, stale ready|5 and err|5 hide automatically.
         assert_eq!(resolve("ready|5", Some(5), Some(5)), None);
+        assert_eq!(resolve("ready|5|again", None, Some(5)), Some(Banner::Ready(5)));
         assert_eq!(resolve("err|5", Some(5), Some(5)), None);
     }
 }
