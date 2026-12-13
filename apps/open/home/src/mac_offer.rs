@@ -908,7 +908,7 @@ mod tests {
             assert_eq!(o.line(fits), line);
         }
         // the Mac's may be longer (tools/owner_os.py)
-        let path = "/Users/someone/Library/Developer/VioletOS/build/moto-fogona/touch/firmware.bin";
+        let path = "/Volumes/Someone/Library/Developer/VioletOS/build/moto-fogona/touch/firmware.bin";
         for why in [
             format!("The build failed. {} (All of it: {path})", "error: linking with ld.lld failed: exit status: 1 ".repeat(18)),
             format!("{path} is missing: the phone would not feel touches. See targets/moto-g-play-2024/README.md"),
@@ -986,7 +986,7 @@ mod tests {
     fn preview() {
         let Ok(dir) = std::env::var("HOME_OFFER_PREVIEW") else { return };
         let f = Typography::load();
-        for (i, (setting, why)) in [("ready|0", ""), ("building|45", "Compiling the kernel"), ("approving|0", "Unlock your phone to approve it"), ("installing|40", ""), ("verifying|99", "Making sure it runs well"), ("restart_ready|100", ""), ("failed|0", "The build was not approved"), ("failed|0", "The build failed. error: linking with ld.lld failed: exit status: 1, and the rest of a long report (All of it: /Users/someone/Library/build.log)"), ("rolled_back|0", ""), ("unreachable|0", ""), ("ready|0", ""), ("restart_ready|100", ""), ("trying|0", ""), ("trying|100", ""), ("trying|100", ""), ("went_back|0", ""), ("rolled_back|0", "")].into_iter().enumerate() {
+        for (i, (setting, why)) in [("ready|0", ""), ("building|45", "Compiling the kernel"), ("approving|0", "Unlock your phone to approve it"), ("installing|40", ""), ("verifying|99", "Making sure it runs well"), ("restart_ready|100", ""), ("failed|0", "The build was not approved"), ("failed|0", "The build failed. error: linking with ld.lld failed: exit status: 1, and the rest of a long report (All of it: /Volumes/Someone/Library/build.log)"), ("rolled_back|0", ""), ("unreachable|0", ""), ("ready|0", ""), ("restart_ready|100", ""), ("trying|0", ""), ("trying|100", ""), ("trying|100", ""), ("went_back|0", ""), ("rolled_back|0", "")].into_iter().enumerate() {
             let mut o = offer(&format!("os|{setting}|My~blue~VioletOS"), true, true);
             o.summary = why.into();
             (o.can_try, o.as_try) = (i >= 10, i >= 10);
