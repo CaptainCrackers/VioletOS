@@ -139,6 +139,7 @@ final class FrameDoorbellSession {
     var onConnected: (() -> Void)?
     var onDisconnected: (() -> Void)?
     var onDoorbell: (() -> Void)?
+    var onAudioWakeCheck: (() -> Void)?
 
     init(queue: DispatchQueue) {
         self.queue = queue
@@ -254,6 +255,7 @@ final class FrameDoorbellSession {
         }
         if gotBytes {
             onDoorbell?()
+            onAudioWakeCheck?()
         }
         if eof {
             cancelPeer(notify: true)

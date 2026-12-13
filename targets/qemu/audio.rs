@@ -13,6 +13,10 @@
 //! 0x4920d000, which Audio maps at 0x09009000.
 use crate::protocol::*;
 
+#[cfg(target_arch = "aarch64")]
+#[path = "vaud.rs"]
+mod vaud;
+
 pub const INITIAL_VOLUME: u32 = 8;
 pub const GAIN: [i32; 16] = [
     0, 260, 368, 519, 734, 1036, 1464, 2067, 2920, 4125, 5827, 8231, 11626, 16422, 23197, 32767,
@@ -32,6 +36,31 @@ const MAGIC: u32 = 0x31445541; // "AUD1"
 // Keep about 40 ms queued ahead of the host so scheduling jitter is inaudible.
 const LEAD_FRAMES: u64 = 48 * 40;
 
+#[cfg(target_arch = "aarch64")]
+static mut VAUD: vaud::VaudState = vaud::VaudState::empty();
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn vaud_mut() -> &'static mut vaud::VaudState {
+    unsafe { &mut *core::ptr::addr_of_mut!(VAUD) }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn vaud_ref() -> &'static vaud::VaudState {
+    unsafe { &*core::ptr::addr_of!(VAUD) }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn ticks64() -> u64 {
+    let mut cnt: u64;
+    unsafe {
+        core::arch::asm!("isb", "mrs {0}, cntvct_el0", out(reg) cnt, options(nomem, nostack, preserves_flags));
+    }
+    cnt
+}
+
 fn reg(i: usize) -> u32 {
     unsafe { CONTROL.add(i).read_volatile() }
 }
@@ -39,6 +68,8 @@ fn set(i: usize, v: u32) {
     unsafe { CONTROL.add(i).write_volatile(v) }
 }
 static mut STARTED: u32 = 0;
+#[cfg(target_arch = "aarch64")]
+static mut STARTED64: u64 = 0;
 static mut WRITTEN: u64 = 0;
 static mut PEAK: u32 = 0;
 static mut MIC_RD: u32 = 0;
@@ -55,40 +86,83 @@ pub fn init() -> u32 {
     set(15, 0);
     set(16, 0);
     set(2, MAGIC);
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        vaud_mut().init(
+            vaud::VAUD_H2G_VA as *const u8,
+            vaud::VAUD_G2H_VA as *mut u8,
+            vaud::VAUD_RING_VA as *mut [i16; 2],
+            ticks64(),
+            INITIAL_VOLUME,
+        );
+    }
     AUDIO_SPEAKER_OUT | AUDIO_HEADPHONE_OUT | AUDIO_BUTTONS | AUDIO_JACK | AUDIO_MIC
+}
+pub fn full_range() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        vaud_ref().host_attached()
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        false
+    }
 }
 pub fn inputs() -> Inputs {
     let buttons = reg(0);
     Inputs { up: buttons & 1 != 0, down: buttons & 2 != 0, headphones: reg(1) & 1 != 0 }
 }
-pub fn set_volume(level: u32, _headphones: bool) {
+pub fn set_volume(level: u32, headphones: bool) {
     // The service scales samples. The level is published for the host.
     set(4, level);
+    #[cfg(target_arch = "aarch64")]
+    vaud_mut().on_volume(level, headphones);
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = headphones;
 }
 pub fn start(headphones: bool) -> bool {
     unsafe {
         STARTED = ticks();
+        #[cfg(target_arch = "aarch64")]
+        {
+            STARTED64 = ticks64();
+        }
         WRITTEN = 0;
         PEAK = 0;
     }
     set(10, 0);
     set(11, 0);
     set(3, 1 | (headphones as u32) << 1);
+    #[cfg(target_arch = "aarch64")]
+    vaud_mut().on_start(headphones);
     true
 }
 pub fn route(headphones: bool) -> bool {
     set(3, 1 | (headphones as u32) << 1);
+    #[cfg(target_arch = "aarch64")]
+    vaud_mut().on_route(headphones);
     true
 }
 pub fn stop() {
     set(3, reg(3) & 2);
+    #[cfg(target_arch = "aarch64")]
+    vaud_mut().on_stop();
 }
 /// Frames due now: real time since start plus the lead, less what was written.
 pub fn writable() -> usize {
-    let elapsed = u64::from(unsafe { ticks().wrapping_sub(STARTED) });
-    let due = elapsed * 48 / u64::from(unsafe { ticks_per_ms }.max(1)) + LEAD_FRAMES;
-    let written = unsafe { WRITTEN };
-    due.saturating_sub(written).min(u64::from(RING_FRAMES / 2)) as usize
+    let tpms = u64::from(unsafe { ticks_per_ms }.max(1));
+    #[cfg(target_arch = "aarch64")]
+    {
+        let elapsed = ticks64().wrapping_sub(unsafe { STARTED64 });
+        vaud_mut().writable(elapsed, tpms, u64::from(RING_FRAMES / 2), LEAD_FRAMES)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let elapsed = u64::from(unsafe { ticks().wrapping_sub(STARTED) });
+        let due = elapsed * 48 / tpms + LEAD_FRAMES;
+        let written = unsafe { WRITTEN };
+        due.saturating_sub(written).min(u64::from(RING_FRAMES / 2)) as usize
+    }
 }
 pub fn write(frames: &[[i16; 2]]) {
     let mut total = reg(5);
@@ -106,14 +180,26 @@ pub fn write(frames: &[[i16; 2]]) {
         set(10, PEAK);
         set(11, WRITTEN as u32);
     }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let _ = vaud_mut().write_frames(frames, ticks64());
+    }
 }
 /// The last sample has had time to reach the host.
 pub fn drained() -> bool {
-    writable() as u64 >= LEAD_FRAMES.min(u64::from(RING_FRAMES / 2))
+    #[cfg(target_arch = "aarch64")]
+    let lead = if vaud_ref().host_attached() { vaud::VAUD_LEAD_FRAMES } else { LEAD_FRAMES };
+    #[cfg(not(target_arch = "aarch64"))]
+    let lead = LEAD_FRAMES;
+    writable() as u64 >= lead.min(u64::from(RING_FRAMES / 2))
 }
-pub fn publish(_level: u32, _flags: u32, serial: u32, sound: u32) {
+pub fn publish(level: u32, flags: u32, serial: u32, sound: u32) {
     set(8, serial);
     set(9, sound);
+    #[cfg(target_arch = "aarch64")]
+    vaud_mut().publish(level, flags & AUDIO_HEADPHONES != 0, serial, sound);
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = (level, flags);
 }
 /// Ask the host for microphone samples, starting from what it writes next.
 pub fn mic_start() -> bool {

@@ -1473,6 +1473,8 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
         ("fogona_radio", "targets/moto-g-play-2024/wlan/service_host.rs", "build/tests/fogona-radio", [], [], None, 10),
         ("mic", "services/audio/mic.rs", "build/tests/mic", [], [], None, 15),
         ("protect", "services/audio/protect.rs", "build/tests/protect", [], [], None, 15),
+        ("vaud", "targets/qemu/vaud.rs", "build/tests/vaud", [], [], None, 15),
+        ("audio_host", "runtime/open/tests/audio_host.rs", "build/tests/audio_host", [], [], None, 15),
         ("power_policy", "services/power/policy.rs", "build/tests/power_policy", [], [], None, 15),
         ("power_motor", "services/power/motor.rs", "build/tests/power_motor", [], [], None, 15),
         ("haptic_host", "runtime/open/haptic.rs", "build/tests/haptic_host", [], [], None, 15),
@@ -1712,6 +1714,13 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
         dag, cas, "FrameDoorbellHost",
         [va / "FrameDoorbell.swift", ts / "FrameDoorbellHost.swift"],
         REPO / "build/tests/companion-emulator/frame-doorbell",
+        priority=1,
+        flags=["-import-objc-header", str(va / "FrameAtomics.h")],
+    )
+    add_swift_test(
+        dag, cas, "EmulatorAudioHost",
+        [va / "EmulatorAudioEngine.swift", va / "FrameDoorbell.swift", ts / "EmulatorAudioHost.swift"],
+        REPO / "build/tests/companion-emulator/audio",
         priority=1,
         flags=["-import-objc-header", str(va / "FrameAtomics.h")],
     )

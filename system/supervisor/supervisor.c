@@ -1126,6 +1126,13 @@ static struct device_page devices[] = {
     {OPEN_RT, 0x49160000, 0x09560000, 0, 16},
     {OPEN_RT, 0x49170000, 0x09570000, 0, 16},
     {OPEN_RT, 0x49180000, 0x09580000, 0, 16},
+    // VSHM Audio ("VAUD"): 16 KiB-isolated H2G control (RO to Audio),
+    // G2H guest header (RW), and 128 KiB 48 kHz stereo S16LE ring.
+    // Legacy 0x49204000 ("AUD1") stays untouched for viewer.c and qemu32 tests.
+    {AUDIO, 0x491a0000, 0x09100000, 0},
+    {AUDIO, 0x491a4000, 0x09104000, 0},
+    {AUDIO, 0x491b0000, 0x09110000, 0, 16},
+    {AUDIO, 0x491c0000, 0x09120000, 0, 16},
 #endif
     {STORAGE, 0x49200000, 0x0b000000, 0},
     {RADIO, 0x49201000, 0x09002000, 0},   {RADIO, 0x49202000, 0x09005000, 0},
@@ -2575,7 +2582,8 @@ static void wire(void) {
     // cannot overwrite them.
     bool ro = d.pa == 0x49003000 || d.pa == 0x49005000 || d.pa == 0x49120000 ||
               d.pa == 0x49121000 || d.pa == 0x49124000 ||
-              (d.pa >= 0x49140000 && d.pa <= 0x49180000);
+              (d.pa >= 0x49140000 && d.pa <= 0x49180000) ||
+              d.pa == 0x491a0000;
     seL4_CapRights_t rights = ro ? seL4_CanRead : seL4_AllRights;
 #if VM_AARCH64
     seL4_ARM_VMAttributes attrs = seL4_ARM_ExecuteNever;

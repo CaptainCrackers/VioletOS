@@ -250,6 +250,16 @@ struct EmulatorQuickControlsRow: View {
             .disabled(emulator.frame == nil)
             .help("Copy or save screenshot")
 
+            Button {
+                emulator.toggleAudioMuted()
+            } label: {
+                Image(systemName: emulator.audioMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                    .foregroundStyle(emulator.audioMuted ? Violet.problemInk : Violet.inkSoft)
+            }
+            .buttonStyle(RoundKey(dark: false, size: 28))
+            .help(emulator.audioMuted ? "Unmute emulator audio" : "Mute emulator audio")
+            .accessibilityIdentifier("emulator.quick.audio_mute")
+
             Spacer(minLength: 4)
 
             Button(action: openControls) {
@@ -380,6 +390,7 @@ struct EmulatorControlsView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     shmControlCard
+                    audioControlCard
                     hotSwapCard
                     osLayerCard
                     osComponentStudioCard
@@ -570,6 +581,78 @@ struct EmulatorControlsView: View {
                         }
                     }
                 }
+            }
+        }
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(Violet.raised))
+        .overlay(RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).strokeBorder(Violet.edge, lineWidth: 1))
+    }
+
+    private var audioControlCard: some View {
+        let t = emulator.audioTelemetry
+        let statusLabel: String = {
+            switch t.state {
+            case .playing: return "Playing · 48 kHz"
+            case .idlePaused: return "Idle (0% CPU)"
+            case .mutedDrain: return "Muted · Draining"
+            case .vmPaused: return "VM Paused"
+            case .waitingForGuest: return "Waiting for Guest"
+            case .detached: return "Detached"
+            }
+        }()
+        let statusColor = (t.state == .playing) ? Violet.live : (t.muted ? Violet.problemInk : Violet.inkSoft)
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Caps("SHARED-MEMORY AUDIO (VAUD)")
+                Spacer()
+                Text(statusLabel)
+                    .font(Violet.text(11.5).monospacedDigit())
+                    .foregroundStyle(statusColor)
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    emulator.toggleAudioMuted()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: emulator.audioMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                            .font(.system(size: 11.5, weight: .semibold))
+                        Text(emulator.audioMuted ? "Unmute" : "Mute")
+                    }
+                }
+                .buttonStyle(Pill(kind: emulator.audioMuted ? .dark : .plain, height: 26))
+                .accessibilityIdentifier("emulator.controls.audio.mute")
+
+                Image(systemName: "speaker.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Violet.inkSoft)
+
+                Slider(
+                    value: Binding(
+                        get: { Double(emulator.audioVolume) },
+                        set: { emulator.setAudioVolume(Float($0)) }
+                    ),
+                    in: 0.0...1.0
+                )
+                .disabled(emulator.audioMuted)
+                .accessibilityIdentifier("emulator.controls.audio.volume")
+
+                Text("\(Int((emulator.audioVolume * 100.0).rounded()))%")
+                    .font(Violet.text(11.5).monospacedDigit())
+                    .foregroundStyle(Violet.inkSoft)
+                    .frame(width: 36, alignment: .trailing)
+            }
+
+            HStack(spacing: 8) {
+                shmBadge(t.guestOutputOn ? "Guest On (Vol \(t.guestVolume))" : "Guest Off", active: t.guestOutputOn)
+                shmBadge(t.guestStreamActive ? "Stream Active" : "Stream Idle", active: t.guestStreamActive)
+                shmBadge("Lead: \(t.unreadFrames) fr", active: t.unreadFrames > 0)
+                shmBadge("UR \(t.underruns) · OR \(t.overruns)", active: t.underruns > 0 || t.overruns > 0)
+                Spacer()
+                ProgressView(value: Double(min(1.0, max(0.0, t.rmsLevel))), total: 1.0)
+                    .frame(width: 72)
+                    .help("Output RMS level")
             }
         }
         .padding(14)
