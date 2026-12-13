@@ -30,6 +30,13 @@ so a release can never be labelled newer than the floor it installs.
 
     python3 tools/ota_bundle.py qemu -o build/ota/qemu.vota
     python3 tools/ota_bundle.py moto --version 2 -o build/ota/moto-v2.vota
+
+With --owner-key and --owner-name the bundle is the phone's owner's own
+build: the manifest has key ID 3 and carries the owner's public key and the
+name of the Mac it comes from, and the phone installs it only once the
+person has approved that manifest on its screen (ota.rs, OWNER_KEY_ID).
+
+    python3 tools/ota_bundle.py fogona --owner-key key.pem --owner-name "Studio Mac" -o build/ota/own.vota
 """
 import argparse
 import hashlib
@@ -55,6 +62,12 @@ CONTAINER = b"VSL1"
 # ota.rs version_note: magic, version and its complement (u32 LE).
 VERSION_NOTE = b"VIOLETSYSVER"
 FGIMAGE_MAGIC = b"FGIMAGE1"
+# ota.rs OWNER_KEY_ID and owner_block: a manifest that carries its own key.
+OWNER_KEY_ID = 3
+OWNER_MAGIC = b"OWN1"
+OWNER_NAME = 24
+OWNER_BLOCK = 224
+OWNER_TARGETS = {LAYOUT_QEMU: "qemu", LAYOUT_ANDROID: "moto", LAYOUT_ANDROID_V4: "fogona"}
 
 
 def pad(data):
@@ -188,6 +201,38 @@ def bundle(signer, version, layout, image, check_version=True):
     return manifest(signer, version, layout, image, check_version) + pad(image)
 
 
+def owner_manifest(private_pem, version, layout, image, name, check_version=True):
+    """The 512-byte manifest sector of the owner's own build: `manifest` signed
+    by the P-256 key in the file `private_pem`, with that key's public half and
+    the Mac's `name` (printable ASCII, at most 24 characters) after it."""
+    raw = name.encode("ascii", "replace")
+    if len(raw) > OWNER_NAME or raw.decode() != name or not all(0x20 <= c <= 0x7e for c in raw):
+        raise ValueError("the Mac's name must be at most 24 printable ASCII characters")
+    if layout not in OWNER_TARGETS:
+        raise ValueError("bad layout or image")
+    point = sign.public_point(private_pem)
+    signer = sign.Signer(OWNER_TARGETS[layout], OWNER_KEY_ID, {OWNER_KEY_ID: point}, private=private_pem)
+    signed = manifest(signer, version, layout, image, check_version)[:MANIFEST]
+    return (signed + OWNER_MAGIC + point + bytes([len(raw)]) + raw).ljust(SECTOR, b"\0")
+
+
+def owner_block(sector):
+    """(public key, name) of an owner's manifest sector; ValueError if it is not one."""
+    if len(sector) < OWNER_BLOCK or fields(sector)[0] != OWNER_KEY_ID or sector[MANIFEST:MANIFEST + 4] != OWNER_MAGIC:
+        raise ValueError("not an owner's manifest")
+    point, length, name = bytes(sector[132:197]), sector[197], bytes(sector[198:222])
+    if point[0] != 4 or length > OWNER_NAME or any(name[length:]) or any(sector[222:]) \
+            or not all(0x20 <= c <= 0x7e for c in name[:length]):
+        raise ValueError("malformed owner's manifest")
+    return point, name[:length].decode()
+
+
+def key_code(point):
+    """What both screens show for an owner's public key (65 bytes): "XXXX-XXXX"."""
+    digest = hashlib.sha256(point).hexdigest().upper()
+    return f"{digest[:4]}-{digest[4:8]}"
+
+
 def fields(sector):
     """(key_id, version, target, layout, image_len, digest) of a manifest sector."""
     if len(sector) < MANIFEST or sector[:4] != MAGIC:
@@ -199,7 +244,10 @@ def fields(sector):
 
 
 def verify(data, keys, target):
-    """Check a bundle as the phone will (signature, target, digest); returns its version."""
+    """Check a bundle as the phone will (signature, target, digest); returns its version.
+    An owner's bundle is checked with the key it carries, not `keys`: the phone
+    also needs the person's approval, which `owner_block` and `key_code` say what
+    to show for. A caller that trusts only `keys` refuses key ID 3 first (ota_boot.py)."""
     key_id, version, tag, layout, length, digest = fields(data[:SECTOR])
     if layout not in LAYOUTS:
         raise ValueError("unsupported bundle layout")
@@ -207,9 +255,13 @@ def verify(data, keys, target):
         raise ValueError("bundle was signed for another target")
     if (tag == sign.TARGETS["fogona"]) != (layout == LAYOUT_ANDROID_V4):
         raise ValueError("bundle layout does not match target")
-    if key_id not in keys:
+    if key_id == OWNER_KEY_ID:
+        key = owner_block(data[:SECTOR])[0]
+    elif key_id in keys:
+        key = keys[key_id]
+    else:
         raise ValueError("bundle is signed by a key this image does not trust")
-    if not sign.openssl_verify(keys[key_id], bytes(data[:SIGNED]), bytes(data[SIGNED:MANIFEST])):
+    if not sign.openssl_verify(key, bytes(data[:SIGNED]), bytes(data[SIGNED:MANIFEST])):
         raise ValueError("bundle signature is invalid")
     if not version:
         raise ValueError("bundle version 0")
@@ -226,8 +278,12 @@ def main(argv=None):
                    "the image was built with (the default: read from the image)")
     p.add_argument("--image", help="QEMU image directory (default build/sel4/qemu), Moto boot.img (default build/sel4/moto/boot.img), "
                    "or Fogona boot.img (default build/sel4/fogona/boot.img)")
+    p.add_argument("--owner-key", help="sign as the phone's owner with this P-256 private key (PEM) instead of the build's key")
+    p.add_argument("--owner-name", help="with --owner-key: the Mac's name the phone shows (at most 24 ASCII characters)")
     p.add_argument("-o", "--output", required=True)
     a = p.parse_args(argv)
+    if (a.owner_key is None) != (a.owner_name is None):
+        p.error("--owner-key and --owner-name go together")
     if a.target == "qemu":
         image = qemu_image(a.image or ROOT / "build/sel4/qemu")
         layout = LAYOUT_QEMU
@@ -248,14 +304,23 @@ def main(argv=None):
     except ValueError as e:
         raise SystemExit(f"ota_bundle: {e}")
     a.version = version
-    signer = sign.config(ROOT, a.target)
     out = Path(a.output)
+    if a.owner_key:
+        try:
+            sector = owner_manifest(a.owner_key, version, layout, image, a.owner_name)
+        except ValueError as e:
+            raise SystemExit(f"ota_bundle: {e}")
+        data, keys = sector + pad(image), {}
+        key = f"{OWNER_KEY_ID} (owner, code {key_code(owner_block(sector)[0])})"
+    else:
+        signer = sign.config(ROOT, a.target)
+        data, keys = bundle(signer, version, layout, image), signer.keys
+        key = f"{signer.key_id} ({'release' if signer.release else 'developer'})"
     out.parent.mkdir(parents=True, exist_ok=True)
-    data = bundle(signer, version, layout, image)
-    verify(data, signer.keys, a.target)
+    verify(data, keys, a.target)
     out.write_bytes(data)
-    print(f"{out}: {a.target} system version {a.version}, {len(image)} image bytes, key {signer.key_id}"
-          f" ({'release' if signer.release else 'developer'}), sha256 {hashlib.sha256(data).hexdigest()}")
+    print(f"{out}: {a.target} system version {a.version}, {len(image)} image bytes, key {key}"
+          f", sha256 {hashlib.sha256(data).hexdigest()}")
 
 
 if __name__ == "__main__":

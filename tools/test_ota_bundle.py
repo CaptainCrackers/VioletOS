@@ -166,6 +166,56 @@ class Bundle(unittest.TestCase):
         with self.assertRaises(ValueError):
             ota_bundle.manifest(self.keys.dev, 1, 1, b"", check_version=False)
 
+    def test_an_owners_manifest_carries_its_key_and_name(self):
+        pem = self.keys.stranger
+        point = sign.public_point(pem)
+        sector = ota_bundle.owner_manifest(pem, 4, ota_bundle.LAYOUT_QEMU, IMAGE, "Studio Mac", check_version=False)
+        self.assertEqual(len(sector), 512)
+        self.assertEqual(ota_bundle.fields(sector)[:3], (3, 4, b"QEMU"))
+        self.assertEqual(sector[128:132] + sector[132:197], b"OWN1" + point)
+        self.assertEqual(sector[197:222], b"\x0aStudio Mac" + bytes(14))
+        self.assertEqual(sector[222:], bytes(290))
+        self.assertEqual(ota_bundle.owner_block(sector), (point, "Studio Mac"))
+        digest = hashlib.sha256(point).digest()
+        self.assertEqual(ota_bundle.key_code(point), digest[:2].hex().upper() + "-" + digest[2:4].hex().upper())
+        data = sector + ota_bundle.pad(IMAGE)
+        # Checked with the key it carries, whatever the image pins.
+        self.assertEqual(ota_bundle.verify(data, {}, "qemu"), 4)
+        with self.assertRaises(ValueError):
+            ota_bundle.verify(data, {}, "moto")
+        for at in (4, 8, 40, 64, 127, 128, 132, 133, 196, 197, 210, 222, 223, 224, 511, 512):
+            bad = bytearray(data)
+            bad[at] ^= 1
+            with self.assertRaises(ValueError, msg=f"byte {at}"):
+                ota_bundle.verify(bytes(bad), self.keys.points, "qemu")
+        for layout, target in ((ota_bundle.LAYOUT_ANDROID, b"MOTO"), (ota_bundle.LAYOUT_ANDROID_V4, b"FOGO")):
+            made = ota_bundle.owner_manifest(pem, 4, layout, IMAGE, "", check_version=False)
+            self.assertEqual((ota_bundle.fields(made)[2], ota_bundle.owner_block(made)[1]), (target, ""))
+        for name in ("x" * 25, "caf\u00e9", "two\nlines", "nul\0"):
+            with self.assertRaises(ValueError, msg=name):
+                ota_bundle.owner_manifest(pem, 4, 1, IMAGE, name, check_version=False)
+        # The official bundles' own sector has no owner's part.
+        with self.assertRaises(ValueError):
+            ota_bundle.owner_block(ota_bundle.manifest(self.keys.dev, 4, 1, IMAGE, check_version=False))
+
+    def test_the_command_line_signs_as_the_owner(self):
+        note = ota_bundle.VERSION_NOTE + struct.pack("<2I", 6, 6 ^ 0xffffffff)
+        with tempfile.TemporaryDirectory() as d:
+            for name in ota_bundle.QEMU_FILES:
+                (Path(d) / name).write_bytes(b"Z" * 64 + note)
+            out = Path(d) / "own.vota"
+            base = ["qemu", "--image", d, "-o", str(out), "--owner-key", str(self.keys.stranger)]
+            with mock.patch("sys.stdout"), mock.patch.object(sign, "config") as config:
+                ota_bundle.main(base + ["--owner-name", "Studio Mac"])
+            config.assert_not_called()
+            data = out.read_bytes()
+            self.assertEqual(ota_bundle.verify(data, {}, "qemu"), 6)
+            self.assertEqual(ota_bundle.owner_block(data[:512])[1], "Studio Mac")
+            with self.assertRaises(SystemExit), mock.patch("sys.stderr"):
+                ota_bundle.main(base)
+            with self.assertRaisesRegex(SystemExit, "24 printable"):
+                ota_bundle.main(base + ["--owner-name", "x" * 25])
+
     def test_the_version_is_the_images_own(self):
         def note(v, inverse=None):
             return ota_bundle.VERSION_NOTE + struct.pack("<2I", v, v ^ 0xffffffff if inverse is None else inverse)

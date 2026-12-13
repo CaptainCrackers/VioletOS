@@ -340,6 +340,23 @@ class Floor(unittest.TestCase):
                 self.refused(disk, out, g, 0, text)
                 self.assertEqual(ota_boot.read_floor(disk, g), 5)
 
+    def test_an_owners_build_is_not_booted_and_raises_no_floor(self):
+        # Key ID 3 carries its own public key: right in itself, whoever made
+        # it, and only a phone can ask its owner about it.
+        with tempfile.TemporaryDirectory() as directory:
+            g, disk, out = self.at_floor_five(directory, fallback=True)
+            for pem in (self.keys.stranger, self.keys.dev.private):
+                for version in (5, 900):
+                    image = self.image(version)
+                    self.stage(disk, 1, image, g, successful=True)
+                    sector = ota_bundle.owner_manifest(pem, version, ota_bundle.LAYOUT_QEMU, image, "Studio Mac")
+                    self.assertEqual(ota_bundle.verify(sector + ota_bundle.pad(image), {}, "qemu"), version)
+                    with disk.open("r+b") as f:
+                        f.seek((g.first[1] + g.sectors - 1) * 512)
+                        f.write(sector)
+                    self.refused(disk, out, g, 1, "owner's key")
+                    self.assertEqual(ota_boot.read_floor(disk, g), 5)
+
     def test_a_forged_manifest_never_raises_the_floor(self):
         with tempfile.TemporaryDirectory() as directory:
             g, disk, out = self.at_floor_five(directory, fallback=True)
