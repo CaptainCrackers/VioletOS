@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Handset adapter for Chariot station.py. Secret arrives only on stdin."""
+"""Handset adapter for Chariot station.py. Secret arrives only on stdin.
+
+Exit code 4: the phone refused the key; the host tool has said on standard error what to do."""
 import json
 import os
 from pathlib import Path
@@ -19,6 +21,8 @@ def main():
         binary = Path(__file__).resolve().parents[3] / host
         subprocess.run([os.environ.get("VIOLET_MOTO_PACKAGE", str(binary)), "data-push=" + target],
                        input=code.encode("ascii"), stdout=subprocess.DEVNULL, check=True, timeout=90)
+    except subprocess.CalledProcessError as error:
+        sys.exit(4 if error.returncode == 4 else "Publisher credential provisioning failed.")
     except (ValueError, TypeError, KeyError, OSError, subprocess.SubprocessError):
         sys.exit("Publisher credential provisioning failed.")
 
