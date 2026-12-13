@@ -19,7 +19,7 @@
 //!   28  reserved    u32   0
 //!   32  digest[32]        SHA-256 of the image zero-padded to whole sectors
 //!   64  r[32] s[32]       ECDSA P-256 over SHA-256 of bytes 0..64
-//!  128  zeros to the end of the sector
+//!  128  zeros to the end of the sector, or the owner's part (below)
 //!
 //! Signed by the same keys as packages; the magic keeps a package signature
 //! (whose message starts "VPK2") from passing as a manifest and the other way
@@ -28,6 +28,21 @@
 //! was sent. The version must be at least the running system's own version
 //! (VIOLET_SYSTEM_VERSION at build time, 1 by default): an older signed
 //! system is refused.
+//!
+//! An update the phone's owner built has key ID 3 (`OWNER_KEY_ID`), which no
+//! image pins and no package may have. Its manifest carries the key itself:
+//!
+//!  128  "OWN1"
+//!  132  public key[65]   uncompressed P-256 point that signs bytes 0..64
+//!  197  name_len   u8    0 to 24
+//!  198  name[24]         the Mac it comes from: printable ASCII, zero-padded
+//!  222  zeros to the end of the sector
+//!
+//! Its signature only says that the manifest and that key belong together, so
+//! a good one is worth nothing until the person holding the phone has said
+//! yes to it: Display shows the name and the key's code (`Owner::code`) and
+//! Storage keeps the SHA-256 of bytes 0..224 that was approved, for that
+//! manifest alone and until it is replaced, installed or the phone restarts.
 #![allow(dead_code)]
 
 pub const MANIFEST: usize = 128;
@@ -36,6 +51,12 @@ const VOT1: u32 = 0x3154_4f56;
 pub const LAYOUT_QEMU: u32 = 1;
 pub const LAYOUT_ANDROID: u32 = 2;
 pub const LAYOUT_ANDROID_V4: u32 = 3;
+/// The key ID of a manifest that carries its own key (the module notes).
+pub const OWNER_KEY_ID: u32 = 3;
+/// The bytes of an owner's manifest that an approval covers.
+pub const OWNER_BLOCK: usize = 224;
+pub const OWNER_NAME: usize = 24;
+const OWN1: u32 = 0x314e_574f;
 pub const TARGET_FOGONA: u32 = 0x4f47_4f46; // "FOGO"
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -50,6 +71,8 @@ pub enum Refusal {
     Size,
     /// Storage's read-back digest is not the manifest's.
     Digest,
+    /// An owner's manifest, right in every way, that the person has not approved.
+    Approval,
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -176,11 +199,100 @@ impl Mark {
     }
 }
 
+/// Whose build an owner's manifest says it is.
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub struct Owner {
+    pub key: [u8; 65],
+    name: [u8; OWNER_NAME],
+    len: usize,
+}
+
+impl Owner {
+    /// The Mac's name; may be empty.
+    pub fn name(&self) -> &str {
+        core::str::from_utf8(&self.name[..self.len]).unwrap_or("")
+    }
+    /// What the phone and the Mac both show for the key: the first 4 bytes of
+    /// its SHA-256 as "XXXX-XXXX".
+    pub fn code(&self, sha256: fn(&[u8]) -> [u8; 32]) -> [u8; 9] {
+        let digest = sha256(&self.key);
+        let mut out = [b'-'; 9];
+        for k in 0..8 {
+            let digit = (digest[k / 2] >> (4 * (1 - k % 2))) & 15;
+            out[k + k / 4] = b"0123456789ABCDEF"[digit as usize];
+        }
+        out
+    }
+}
+
+/// The owner's part of a manifest with key ID 3, or None when it is not one
+/// or any byte after the signature is not as the module notes say. `bytes`
+/// may end anywhere from OWNER_BLOCK on.
+pub fn owner_block(bytes: &[u8]) -> Option<Owner> {
+    if bytes.len() < OWNER_BLOCK || word(bytes, 0) != VOT1 || word(bytes, 4) != OWNER_KEY_ID || word(bytes, 128) != OWN1 {
+        return None;
+    }
+    let mut owner = Owner { key: [0; 65], name: [0; OWNER_NAME], len: bytes[197] as usize };
+    owner.key.copy_from_slice(&bytes[132..197]);
+    owner.name.copy_from_slice(&bytes[198..222]);
+    let well_formed = owner.key[0] == 4
+        && owner.len <= OWNER_NAME
+        && owner.name[..owner.len].iter().all(|c| (0x20..=0x7e).contains(c))
+        && owner.name[owner.len..].iter().chain(&bytes[222..]).all(|&c| c == 0);
+    well_formed.then_some(owner)
+}
+
+/// What the person approves and Storage remembers: the digest of the whole
+/// of an owner's manifest.
+pub fn approval(bytes: &[u8], sha256: fn(&[u8]) -> [u8; 32]) -> Option<[u8; 32]> {
+    bytes.get(..OWNER_BLOCK).map(sha256)
+}
+
+/// Check an owner's manifest, the slot's whole last sector, as `check` does
+/// but with the one key it carries. It may be installed only once `approved`
+/// (what Storage holds) is this manifest's `approval`.
+pub fn check_owner(
+    bytes: &[u8],
+    target: u32,
+    floor: u32,
+    slot_sectors: u32,
+    sha256: fn(&[u8]) -> [u8; 32],
+    p256: fn(&[u8; 65], &[u8; 32], &[u8; 64]) -> bool,
+) -> Result<Manifest, Refusal> {
+    let owner = owner_block(bytes).ok_or(Refusal::Format)?;
+    check_keys(bytes, target, &[(OWNER_KEY_ID, owner.key)], floor, slot_sectors, sha256, p256)
+}
+
+/// The last check of an owner's update, after every other one has passed.
+pub fn approved(bytes: &[u8], held: Option<&[u8; 32]>, sha256: fn(&[u8]) -> [u8; 32]) -> Result<(), Refusal> {
+    match (approval(bytes, sha256), held) {
+        (Some(want), Some(held)) if want == *held => Ok(()),
+        _ => Err(Refusal::Approval),
+    }
+}
+
 /// Check a manifest (the first bytes of the slot's last sector) for a slot
 /// of `slot_sectors` sectors, the last of which holds the manifest itself.
 /// `floor` is the running system's version. Only a manifest whose signature
-/// verifies under one of `keys` for `target` is returned.
+/// verifies under one of `keys` for `target` is returned. An owner's manifest
+/// never does here (`check_owner`), whatever `keys` holds.
 pub fn check(
+    bytes: &[u8],
+    target: u32,
+    keys: &[(u32, [u8; 65])],
+    floor: u32,
+    slot_sectors: u32,
+    sha256: fn(&[u8]) -> [u8; 32],
+    p256: fn(&[u8; 65], &[u8; 32], &[u8; 64]) -> bool,
+) -> Result<Manifest, Refusal> {
+    let m = check_keys(bytes, target, keys, floor, slot_sectors, sha256, p256)?;
+    if m.key_id == OWNER_KEY_ID {
+        return Err(Refusal::Key);
+    }
+    Ok(m)
+}
+
+fn check_keys(
     bytes: &[u8],
     target: u32,
     keys: &[(u32, [u8; 65])],

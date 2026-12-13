@@ -105,6 +105,18 @@ def fixtures(directory):
         "fogona-wrong-key.manifest": raw_manifest(keys.other, {**base, "target": b"FOGO", "layout": ota_bundle.LAYOUT_ANDROID_V4}, digest),
         "fogona-unknown-key.manifest": raw_manifest(keys.other, {**base, "target": b"FOGO", "layout": ota_bundle.LAYOUT_ANDROID_V4}, digest, key_id=5),
     }
+    def owner(pem, version, layout, name):
+        return ota_bundle.owner_manifest(pem, version, layout, IMAGE, name, check_version=False)
+    files.update({
+        "owner.manifest": owner(keys.stranger, 4, 1, "Studio Mac"),
+        "owner-new.manifest": owner(keys.stranger, 5, 1, "Studio Mac"),
+        "owner-old.manifest": owner(keys.stranger, 3, 1, "Studio Mac"),
+        "owner-other-key.manifest": owner(keys.release, 4, 1, "Studio Mac"),
+        "owner-target.manifest": owner(keys.stranger, 4, ota_bundle.LAYOUT_ANDROID, "Studio Mac"),
+        "owner-fogona.manifest": owner(keys.stranger, 4, ota_bundle.LAYOUT_ANDROID_V4, "Studio Mac"),
+        # Key ID 3 on a manifest that carries no key.
+        "owner-bare.manifest": raw_manifest(keys.other, {**base, "version": 4}, digest, key_id=3),
+    })
     for name, data in files.items():
         (out / name).write_bytes(data)
     (out / "image.bin").write_bytes(ota_bundle.pad(IMAGE))

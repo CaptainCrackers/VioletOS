@@ -79,6 +79,8 @@ def fixtures(directory):
         "other-target.vpk": raw_record(keys.dev, body, 2, 3, b"MOTO"),
         "unknown-key.vpk": raw_record(keys.other, body, 5, 3, b"QEMU"),
         "wrong-key.vpk": keys.other.sign(body, 3),
+        # The key ID of the owner's own system builds (ota.rs), never a package's.
+        "owner-key.vpk": raw_record(keys.other, body, 3, 3, b"QEMU"),
     }
     for name, data in files.items():
         (out / name).write_bytes(data)
