@@ -341,14 +341,28 @@ impl Runtime {
         match (verb, words.next()) {
             ("passcode", None) => {
                 let w = with(|s| s.word);
-                String::from(if w & ST_PIN_SET != 0 { "set=1" } else { "set=0" }) + if w & ST_ENTRY != 0 { " busy=1\n" } else { " busy=0\n" }
+                String::from(if w & ST_PIN_SET != 0 { "set=1" } else { "set=0" }) + if w & ST_ENTRY != 0 { " busy=1" } else { " busy=0" }
+                    + if w & ST_HW_ON != 0 {
+                        " hw=on\n"
+                    } else if w & ST_HW_STAGED != 0 {
+                        " hw=restart\n"
+                    } else if w & ST_HW != 0 {
+                        " hw=off\n"
+                    } else {
+                        " hw=none\n"
+                    }
             }
-            ("passcode", Some(what @ ("set" | "off"))) => {
+            ("passcode", Some(what @ ("set" | "off" | "protect" | "unprotect"))) => {
                 let mut salts = [0u8; 32];
                 if !self.entropy.fill(&mut salts) {
                     return String::from("error no entropy\n");
                 }
-                let mut m = Message::new(EXECUTE, SCREEN_PASSCODE, (what == "set") as u32);
+                let mut m = Message::new(EXECUTE, SCREEN_PASSCODE, match what {
+                    "set" => 1,
+                    "protect" => 2,
+                    "unprotect" => 3,
+                    _ => 0,
+                });
                 m.put_text(&salts);
                 let r = call(m);
                 if r.op == OK && what == "set" {

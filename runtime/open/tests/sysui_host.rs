@@ -36,7 +36,7 @@ impl Model {
             Some((_, salt, n, a)) => (true, salt, n, a),
             None => (false, [0; 16], 0, false),
         };
-        Info { state, pin_set, alnum, failures: self.failures, iterations, wait: backoff_secs(self.failures), salt }
+        Info { state, pin_set, alnum, failures: self.failures, iterations, wait: backoff_secs(self.failures), salt, ..Info::default() }
     }
     fn check(&mut self, secret: Option<&[u8; 32]>) -> Result<(), Info> {
         if self.broken {

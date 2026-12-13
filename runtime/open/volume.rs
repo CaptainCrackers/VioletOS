@@ -95,7 +95,7 @@ fn info(k: &KeyInfo) -> super::super::sysui::Info {
         writeback::proto::UNSURE => State::Unsure,
         _ => State::Closed,
     };
-    super::super::sysui::Info { state, pin_set: k.pin_set, alnum: k.alnum, failures: k.failures, iterations: k.iterations, wait: k.wait as u64, salt: k.salt }
+    super::super::sysui::Info { state, pin_set: k.pin_set, alnum: k.alnum, failures: k.failures, iterations: k.iterations, wait: k.wait as u64, salt: k.salt, hw: k.hw, hw_mac: k.hw_mac, hw_staged: k.hw_staged, recovery: k.recovery }
 }
 fn closed() -> super::super::sysui::Info {
     super::super::sysui::Info { state: super::super::sysui::State::Closed, ..Default::default() }

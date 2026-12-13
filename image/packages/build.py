@@ -164,7 +164,7 @@ def package_image(data, skip_bss_at=None):
     return code[5], image
 
 
-def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=None, storage_backend=None, target="qemu", touch_backend=None, power_backend=None, radio_backend=None, radio_objects=(), audio_backend=None, camera_backend=None, fingerprint_backend=None, fingerprint_objects=(), gpu_backend=None):
+def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=None, storage_backend=None, target="qemu", touch_backend=None, power_backend=None, radio_backend=None, radio_objects=(), audio_backend=None, camera_backend=None, fingerprint_backend=None, fingerprint_objects=(), fingerprint_sensor=False, gpu_backend=None):
     from package_format import package_abi, radio_abi
     # The architecture comes from VIOLET_ARCH (violet_arch.py): aarch32 unless set.
     # It decides the Rust target, the link, and the architecture recorded in
@@ -342,6 +342,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             "VIOLET_ARCH", "VIOLET_BUILD_EPOCH", "VIOLET_LOOP_METER", "VIOLET_FOGONA_BEAM",
             "VIOLET_PHONE_BAND", "VIOLET_DISPLAY_OVERLAY", "VIOLET_SENTINEL_FAULT",
             "VIOLET_TEST_FAULT", "VIOLET_RELEASE", "VIOLET_CORES", "VIOLET_RELEASE_PARITY",
+            "VIOLET_FOGONA_NO_DISK",
         )
     }
     for env_file_var in ("VIOLET_GLYPHS_RS", "VIOLET_FIRMWARE_RS", "VIOLET_CATALOG_VOLUME_RS"):
@@ -444,6 +445,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             *(["--cfg", "daily_audio", "--cfg", "fogona_speaker"] if audio_backend and name == "power" else []),
             *(["--cfg", "fogona_dsp_protect"] if audio_backend and target == "fogona" and name == "audio" else []),
             *(["--cfg", "fogona_slot_health"] if target == "fogona" and name == "storage" else []),
+            *(["--cfg", "no_disk"] if target == "fogona" and name == "storage" and env_snapshot.get("VIOLET_FOGONA_NO_DISK") == "1" else []),
             *(["--cfg", "fogona_power"] if target == "fogona" and name == "power" else []),
             *(["--cfg", "fogona_usb_status"] if target == "fogona" and name == "open" else []),
             *(["--cfg", "fogona_wlan"] if radio_objects and name in ("radio", "launcher") else []),
@@ -454,7 +456,10 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
               and env_snapshot.get("VIOLET_FOGONA_BEAM") == "1" else []),
             *(["--cfg", "band_over_app"] if name in ("open", "display") and (target == "fogona" or (target == "qemu" and env_snapshot.get("VIOLET_PHONE_BAND") == "1")) else []),
             *(["--cfg", "fogona_fp_rpmb"] if target=="fogona" and name == "storage" and fingerprint_backend else []),
-            *(["--cfg", "fp_service"] if name == "display" and fingerprint_backend is not None else []),
+            *(["--cfg", "fp_service"] if name in ("display", "fingerprint") and fingerprint_sensor else []),
+            # The phone's key store, asked through the page Display shares with the
+            # fingerprint service (services/fingerprint/keypage.rs).
+            *(["--cfg", "key_service"] if name == "display" and fingerprint_backend is not None else []),
             *(["--cfg", "fogona_gpu"] if gpu_backend is not None and name == "display" else []),
             *(["--cfg", "sha2_instructions"] if target=="fogona" and name == "open" else []),
             *(["--cfg", "motion_slow"] if name == "open" and env_snapshot.get("VIOLET_MOTION_SLOW") == "1" else []),

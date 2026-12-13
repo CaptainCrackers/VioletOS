@@ -1153,8 +1153,9 @@ impl Runtime {
         sysui::may(verb, w.next(), &self.caller(i))
     }
 
-    /// "passcode" (set=0|1 busy=0|1), "passcode set", "passcode off" (Settings
-    /// in front; Display's keypad asks for the digits), "lock", "consent
+    /// "passcode" (set=0|1 busy=0|1 hw=none|off|restart|on), "passcode set",
+    /// "passcode off", "passcode protect", "passcode unprotect" (Settings in
+    /// front; Display's keypad asks for the digits), "lock", "consent
     /// CAP" (allow, deny or pending), "notify TEXT", "notifications" (Home).
     pub fn ui_sys(&mut self, i: usize, verb: &str, line: &str) -> String {
         let mut words = line.split_whitespace().skip(1);
@@ -1162,16 +1163,30 @@ impl Runtime {
         match (verb, words.next()) {
             ("passcode", None) => {
                 let w = st().word;
-                String::from(if w & ST_PIN_SET != 0 { "set=1" } else { "set=0" }) + if w & ST_ENTRY != 0 { " busy=1\n" } else { " busy=0\n" }
+                String::from(if w & ST_PIN_SET != 0 { "set=1" } else { "set=0" }) + if w & ST_ENTRY != 0 { " busy=1" } else { " busy=0" }
+                    + if w & ST_HW_ON != 0 {
+                        " hw=on\n"
+                    } else if w & ST_HW_STAGED != 0 {
+                        " hw=restart\n"
+                    } else if w & ST_HW != 0 {
+                        " hw=off\n"
+                    } else {
+                        " hw=none\n"
+                    }
             }
-            ("passcode", Some(what @ ("set" | "off"))) => {
+            ("passcode", Some(what @ ("set" | "off" | "protect" | "unprotect"))) => {
                 // A salt for the new passcode and one for the key block's
                 // wrap: Display has no random generator.
                 let mut salts = [0u8; 32];
                 if !self.entropy.fill(&mut salts) {
                     return String::from("error no entropy\n");
                 }
-                let mut m = Message::new(EXECUTE, SCREEN_PASSCODE, (what == "set") as u32);
+                let mut m = Message::new(EXECUTE, SCREEN_PASSCODE, match what {
+                    "set" => 1,
+                    "protect" => 2,
+                    "unprotect" => 3,
+                    _ => 0,
+                });
                 m.put_text(&salts);
                 let r = call(m);
                 if r.op == OK && what == "set" {

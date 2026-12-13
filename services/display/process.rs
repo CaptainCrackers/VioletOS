@@ -42,6 +42,9 @@ const SURFACES: usize = 0x0600_0000;
 const SURFACE_STEP: usize = 0x10_0000;
 const OPEN_SURFACE: [usize; 2] = [0x0a20_0000, 0x0aa0_0000];
 const RING: usize = 0x0980_7000;
+/// Shared with the key service (services/fingerprint/keypage.rs).
+#[cfg(key_service)]
+const KEY_PAGE: usize = 0x0981_4000;
 const KEY_WINDOW: usize = 0x0981_0000;
 /// Handset: Display's status page, which USB Diagnostics reads
 /// (`moto-package display-status`), and the display engine's registers:
@@ -1802,6 +1805,12 @@ impl server::Board for Board {
     }
     fn scan_line(&mut self) -> Option<(u32, u32)> {
         self.beam_line()
+    }
+    #[cfg(key_service)]
+    fn key_page(&mut self) -> Option<server::keypage::Page> {
+        // Safety: the supervisor maps the page for this process and the key
+        // service alone, for as long as it lives.
+        Some(unsafe { server::keypage::Page::new(KEY_PAGE as *mut u8) })
     }
     fn fp_state(&mut self) -> Option<server::FpState> {
         if !cfg!(fp_service) {

@@ -80,6 +80,35 @@ pub const SETPIN_LEN: usize = ENTROPY + 8 + 16 + 64;
 pub const KEY_OLD: u32 = 1;
 pub const KEY_NEW: u32 = 2;
 pub const KEY_ALNUM: u32 = 4;
+/// SETPIN: wrap under the phone's key store too. After the new secret: the
+/// key store's MAC (32), the sealed key's length (u32) and the key (256).
+pub const KEY_HW: u32 = 8;
+/// SETPIN on a protected volume: the new passcode is to be without the key
+/// store. Asked in so many words, so nothing weakens it by leaving it out.
+pub const KEY_HW_OFF: u32 = 16;
+pub const HW_PART: usize = 32 + 4 + 256;
+pub const SETPIN_HW_LEN: usize = SETPIN_LEN + HW_PART;
+
+// Hardware protection (crypt/keys.rs) and the recovery code: the trusted
+// UI's requests only, answered as UNLOCK is. UNLOCK itself takes the key
+// store's MAC (32) after the passcode secret.
+
+/// The sealed key to ask the key store with: the volume's, or a switch's
+/// not finished yet. After the KeyInfo: its length (u32) and the key (256).
+pub const HW_KEY: u32 = 25;
+/// Turn protection on: the current passcode's secret (counted as an
+/// attempt), then as HW_PART. Nothing is written; after the KeyInfo, the
+/// recovery code to show (CODE bytes).
+pub const HW_STAGE: u32 = 26;
+/// The code typed back: now the switch is written. WRONG: not that code.
+pub const HW_KEEP: u32 = 27;
+/// Open the volume with a recovery code. Once, the next SETPIN then needs
+/// no current passcode.
+pub const RECOVER: u32 = 28;
+pub const CODE: usize = 24;
+pub const fn is_key(op: u32) -> bool {
+    matches!(op, UNLOCK | SETPIN | HW_KEY | HW_STAGE | HW_KEEP | RECOVER)
+}
 
 // ---- the installed apps' directory (mount.rs `apps_tag`) ----
 //
@@ -152,10 +181,22 @@ pub struct KeyInfo {
     pub iterations: u32,
     pub wait: u32,
     pub salt: [u8; 16],
+    /// The passcode needs the phone's key store (docs/encryption-at-rest.md).
+    pub hw: bool,
+    /// And a passcode given now needs its MAC with it (at start; later
+    /// Storage checks it alone).
+    pub hw_mac: bool,
+    /// Turned on, and waiting for a restart to take effect.
+    pub hw_staged: bool,
+    /// There is a recovery copy: a code can open the volume.
+    pub recovery: bool,
+    /// A code did, and no passcode was set since.
+    pub recovered: bool,
 }
 impl KeyInfo {
     pub fn encode(&self, out: &mut [u8]) {
-        let flags = self.pin_set as u32 | (self.alnum as u32) << 1 | (self.formatted as u32) << 2 | ((self.seal & 3) as u32) << 3;
+        let flags = self.pin_set as u32 | (self.alnum as u32) << 1 | (self.formatted as u32) << 2 | ((self.seal & 3) as u32) << 3
+            | (self.hw as u32) << 5 | (self.hw_mac as u32) << 6 | (self.hw_staged as u32) << 7 | (self.recovery as u32) << 8 | (self.recovered as u32) << 9;
         put32(out, 0, flags);
         put32(out, 4, self.failures);
         put32(out, 8, self.iterations);
@@ -177,6 +218,11 @@ impl KeyInfo {
             iterations: le32(b, 8),
             wait: le32(b, 12),
             salt: b[16..32].try_into().unwrap(),
+            hw: flags & 1 << 5 != 0,
+            hw_mac: flags & 1 << 6 != 0,
+            hw_staged: flags & 1 << 7 != 0,
+            recovery: flags & 1 << 8 != 0,
+            recovered: flags & 1 << 9 != 0,
         }
     }
 }

@@ -57,7 +57,7 @@ pub enum Action {
     City(usize),
     /// Delete these applications (by name): the dialog has been answered.
     Uninstall(Vec<String>),
-    /// "passcode set" or "passcode off": the system's own keypad takes the screen.
+    /// "passcode set", "off", "protect" or "unprotect": the system's own keypad takes the screen.
     Passcode(&'static str),
     PowerOff,
     /// The page of one application was opened: what it may use is read.
@@ -615,10 +615,17 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
                     .trail(Trail::Chevron),
                 Act::System(Section::Fingerprint),
             );
+            // Only where the phone's key store answers, or the passcode already needs it.
+            let hw = match st.passcode_hw.as_str() {
+                "off" if st.passcode => Some((Row::new("Hardware protection").icon("shield").value("Off").caption("Ties your files to this phone\u{2019}s secure chip. You get a recovery code to write down").trail(Trail::Chevron), Act::Passcode("protect"))),
+                "restart" => Some((Row::new("Hardware protection").icon("shield").value("Restart to finish").caption("Tap to cancel").trail(Trail::Chevron), Act::Passcode("unprotect"))),
+                "on" => Some((Row::new("Hardware protection").icon("shield").value("On").caption("Tap to turn off").trail(Trail::Chevron), Act::Passcode("unprotect"))),
+                _ => None,
+            };
             vec![
                 lit(None, vec![(state, Act::None, if st.passcode { Lamp::On } else { Lamp::None })]),
                 rows(None, keys),
-                rows(None, vec![fp_row]),
+                rows(None, hw.into_iter().chain([fp_row]).collect()),
                 // (handset.js at a445383 `lock`; what it says is the phone's: 4 figures at least, a
                 // wait after five wrong ones that doubles, runtime/open/trusted_ui.rs)
                 Part::Note("A passcode is typed on the system\u{2019}s own keypad, so no application ever sees it. Four figures at least; after five wrong ones the phone makes you wait, longer each time."),

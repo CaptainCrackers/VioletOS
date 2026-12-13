@@ -23,12 +23,16 @@
 //! of the lock screen or the pad was pressed.
 use super::display::{self, beam_write, Compositor, Hardware};
 use super::scene::{Rect, Refusal, Route, H, W};
-use super::trusted::{self, Ask, Info, Mode, State, Ui, Vault, BAND_H, TITLE};
+use super::trusted::{self, Ask, Info, Mode, State, StoreAnswer, Ui, Vault, BAND_H, TITLE};
 use super::ui::{self, Pen};
 use crate::protocol::*;
 
 #[path = "../../services/storage/vfsproto.rs"]
 pub mod vfsproto;
+/// The page shared with the phone's key service.
+#[path = "../../services/fingerprint/keypage.rs"]
+#[allow(dead_code)]
+pub mod keypage;
 
 /// The Open Runtime, as the scene and the badges know it.
 pub const OPEN: u32 = OPEN_COMPONENT;
@@ -213,6 +217,10 @@ pub trait Board: Hardware {
     /// board can read it (services/display/process.rs). Display then writes the rows the beam
     /// has just passed, never the rows it is about to scan; None: as before, whenever asked.
     fn scan_line(&mut self) -> Option<(u32, u32)> {
+        None
+    }
+    /// The page shared with the key service (None: the board has none).
+    fn key_page(&mut self) -> Option<keypage::Page> {
         None
     }
     /// Latest read-only snapshot from the Fingerprint service (None if not mapped).
@@ -598,6 +606,10 @@ impl VoiceState {
 }
 
 pub struct Display {
+    /// The key service's request under way (`KeyBlock`).
+    asked: (u32, u64),
+    /// A recovery code is in what was last drawn.
+    code_drawn: bool,
     pub comp: Compositor,
     pub ui: Ui,
     band: Band,
@@ -825,6 +837,8 @@ impl Display {
             band_down: None,
             last_voice_tap_ns: 0,
             kek: [0; 16],
+            asked: (0, 0),
+            code_drawn: false,
             pair_by: if cfg!(bt_service) { BLUETOOTH } else { OPEN },
             front_pid: 0,
             bt_state: 0,
@@ -880,7 +894,7 @@ impl Display {
             return Message::error(DENIED);
         }
         // Never freeze an entry in progress or Bluetooth's displayed pairing secret.
-        if self.ui.pass.digits.len != 0 || self.ui.pass.busy()
+        if self.ui.pass.digits.len != 0 || self.ui.pass.busy() || self.code_drawn || self.ui.pass.step.is_some_and(|s| s.code())
             || self.ui.prompt.is_some_and(|p| p.cap == trusted::CAP_PAIR && p.kind != trusted::PAIR_JUST_WORKS)
         {
             return Message::error(SNAPSHOT_PROTECTED);
@@ -1225,6 +1239,9 @@ impl Display {
             | (self.client_multi() as u32) * ST_MULTI
             | (self.screen_share.is_some() as u32) * ST_SCREEN_SHARE
             | ((self.fp_failures >= FP_MAX_FAILURES) as u32) * ST_FP_LOCKOUT
+            | (hw.key_page().and_then(|p| p.state()).is_some_and(|(ready, _)| ready) as u32) * ST_HW
+            | (p.hw as u32) * ST_HW_ON
+            | (p.hw_staged as u32) * ST_HW_STAGED
     }
 
     /// A finger is down, as the Open Runtime may know it: only while nothing
@@ -1864,6 +1881,8 @@ impl Display {
             self.ui.pass.new_iterations = n;
             r.arg = n;
             self.ui.pass.begin(Some(salt))
+        } else if m.value == 2 || m.value == 3 {
+            (m.value == 3 || hw.key_page().and_then(|p| p.state()).is_some_and(|(ready, _)| ready)) && self.ui.pass.protect(m.value == 2)
         } else {
             self.ui.pass.begin(None)
         };
@@ -1877,10 +1896,18 @@ impl Display {
         }
         let start = hw.now_ns();
         let kek = self.kek;
-        let mut vault = KeyBlock { hw, kek };
+        let mut vault = KeyBlock { hw, kek, asked: &mut self.asked };
         let mut acts = 0;
         while self.ui.pass.busy() && vault.hw.now_ns().saturating_sub(start) < SLICE_NS {
             acts |= self.ui.pass.work(500, now, &mut vault);
+            if self.ui.pass.waiting() {
+                // The key store's answer comes between two passes.
+                break;
+            }
+        }
+        if core::mem::take(&mut self.ui.pass.page_new) {
+            // Someone still tapping OK has not read it.
+            self.ui.taps = trusted::Taps::prompt(now, self.down || self.ui.taps.held);
         }
         if acts != 0 && self.ui.pass.note == "WRONG PASSCODE" {
             self.events |= EV_WRONG;
@@ -1905,8 +1932,10 @@ impl Display {
     /// once the volume is already open from a prior passcode entry since boot.
     fn check_fp(&mut self, hw: &mut impl Board, now: u64) {
         let locked = self.ui.pass.locked && self.ui.pass.step == Some(trusted::Step::Unlock);
-        if locked != self.fp_was_locked {
-            self.fp_was_locked = locked;
+        // (typing the recovery code is still the lock screen: going there
+        // and back gives no new tries)
+        if self.ui.pass.locked != self.fp_was_locked {
+            self.fp_was_locked = self.ui.pass.locked;
             self.fp_failures = 0;
             self.fp_note = "";
             if let Some(fp) = hw.fp_state() {
@@ -2033,6 +2062,11 @@ impl Display {
         }
         self.band.indicators = (self.band.indicators & 3) | ((self.screen_share.is_some() as u32) << 2);
         let mode = self.ui.mode();
+        if self.code_drawn && !self.ui.pass.step.is_some_and(|s| s.code()) {
+            // Off the glass with it, whoever ended the step (a lock keeps the mode).
+            self.dirty = true;
+            self.code_drawn = mode != Mode::App;
+        }
         if mode != self.shown {
             let from = self.shown;
             self.shown = mode;
@@ -3060,11 +3094,14 @@ impl Display {
                         self.snapshot.armed = true;
                     } else if let Some(ask) = self.ui.prompt.as_ref() {
                         ui::prompt(&mut pen, ask, clear, studio.then_some(scrim));
+                        // (`clear`: all that was under it went)
+                        self.code_drawn &= !clear;
                     }
                     // (Studio's scrim lies over the band's rows too: ui.rs `lay_scrim`)
                     if studio { (0, H) } else if was_clear { (BAND_H, H) } else { (trusted::PROMPT_Y, trusted::PROMPT_Y + trusted::PROMPT_H) }
                 } else {
                     ui::overlay(&mut pen, &self.ui, mode, self.wait, self.counts.0, self.counts.1, self.fp_note);
+                    self.code_drawn = self.ui.pass.step.is_some_and(|s| s.code());
                     (BAND_H, H)
                 }
             };
@@ -3138,21 +3175,16 @@ fn mix_px(a: u32, b: u32, t: f32) -> u32 {
 struct KeyBlock<'a, B: Board> {
     hw: &'a mut B,
     kek: [u8; 16],
+    /// The request the key service has not answered yet, and until when it may.
+    asked: &'a mut (u32, u64),
 }
-impl<B: Board> Vault for KeyBlock<'_, B> {
-    fn unlock(&mut self, secret: &[u8; 32]) -> Info {
-        let mut data = [0u8; vfsproto::ENTROPY + 32];
-        data[vfsproto::ENTROPY..].copy_from_slice(secret);
-        let r = key_call(self.hw, vfsproto::UNLOCK, &data);
-        trusted::wipe(&mut data);
-        r.unwrap_or(closed())
-    }
-    fn set(&mut self, old: Option<&[u8; 32]>, new: Option<&trusted::NewSecret>) -> Info {
+impl<B: Board> KeyBlock<'_, B> {
+    /// SETPIN's fixed part (mount.rs `set_pin`).
+    fn pin_request(&self, flags: u32, old: Option<&[u8; 32]>, new: Option<&trusted::NewSecret>, data: &mut [u8]) {
         use vfsproto::{ENTROPY, KEY_ALNUM, KEY_NEW, KEY_OLD};
-        let mut data = [0u8; vfsproto::SETPIN_LEN];
         // The wrapping salt (mount.rs `set_pin`: the request's random bytes 80..96).
         data[80..96].copy_from_slice(&self.kek);
-        let mut flags = 0;
+        let mut flags = flags;
         if let Some(o) = old {
             flags |= KEY_OLD;
             data[ENTROPY + 24..ENTROPY + 56].copy_from_slice(o);
@@ -3164,9 +3196,115 @@ impl<B: Board> Vault for KeyBlock<'_, B> {
             data[ENTROPY + 56..ENTROPY + 88].copy_from_slice(&n.secret);
         }
         data[ENTROPY..ENTROPY + 4].copy_from_slice(&flags.to_le_bytes());
-        let r = key_call(self.hw, vfsproto::SETPIN, &data);
+    }
+    fn send(&mut self, op: u32, data: &mut [u8], more: &mut [u8]) -> Info {
+        let r = key_call_more(self.hw, op, data, more);
+        trusted::wipe(data);
+        r.unwrap_or(closed())
+    }
+}
+/// vfsproto.rs HW_PART.
+fn hw_part(k: &trusted::StoreKey, out: &mut [u8]) {
+    out[..32].copy_from_slice(&k.mac);
+    out[32..36].copy_from_slice(&(k.len as u32).to_le_bytes());
+    out[36..36 + k.blob.len()].copy_from_slice(&k.blob);
+}
+impl<B: Board> Vault for KeyBlock<'_, B> {
+    fn unlock(&mut self, secret: &[u8; 32]) -> Info {
+        let mut data = [0u8; vfsproto::ENTROPY + 32];
+        data[vfsproto::ENTROPY..].copy_from_slice(secret);
+        let r = key_call(self.hw, vfsproto::UNLOCK, &data);
         trusted::wipe(&mut data);
         r.unwrap_or(closed())
+    }
+    fn set(&mut self, old: Option<&[u8; 32]>, new: Option<&trusted::NewSecret>) -> Info {
+        let mut data = [0u8; vfsproto::SETPIN_LEN];
+        self.pin_request(0, old, new, &mut data);
+        self.send(vfsproto::SETPIN, &mut data, &mut [])
+    }
+
+    fn store(&mut self) -> Option<bool> {
+        self.hw.key_page()?.state().and_then(|(ready, cold)| ready.then_some(cold))
+    }
+    fn ask_store(&mut self, make: bool, challenge: &[u8; 32], now: u64) -> bool {
+        *self.asked = (0, 0);
+        let Some(page) = self.hw.key_page() else { return false };
+        let mut more = [0u8; 4 + keypage::BLOB_MAX];
+        let mut len = 0;
+        if !make {
+            // The volume's sealed key, which Storage keeps.
+            self.send(vfsproto::HW_KEY, &mut [], &mut more);
+            len = u32::from_le_bytes([more[0], more[1], more[2], more[3]]) as usize;
+            if len == 0 || len > keypage::BLOB_MAX {
+                return false;
+            }
+        }
+        let Some(seq) = page.ask(if make { keypage::MAKE } else { keypage::USE }, challenge, &more[4..4 + len]) else { return false };
+        *self.asked = (seq, now + keypage::PATIENCE_MS * 1_000_000);
+        true
+    }
+    fn store_answer(&mut self, now: u64) -> Option<StoreAnswer> {
+        let (seq, until) = *self.asked;
+        let Some(page) = self.hw.key_page().filter(|_| seq != 0) else { return Some(StoreAnswer::Failed) };
+        let Some(mut a) = page.answered(seq) else {
+            if now < until {
+                return None;
+            }
+            *self.asked = (0, 0);
+            page.withdraw();
+            return Some(StoreAnswer::Failed);
+        };
+        *self.asked = (0, 0);
+        let said = match a.status {
+            keypage::DONE => StoreAnswer::Ready(trusted::StoreKey { mac: a.mac, blob: a.blob, len: a.len }),
+            keypage::TOO_SOON => StoreAnswer::Wait(a.wait as u64),
+            keypage::REFUSED => StoreAnswer::Refused,
+            _ => StoreAnswer::Failed,
+        };
+        trusted::wipe(&mut a.mac);
+        Some(said)
+    }
+    fn unlock_with(&mut self, secret: &[u8; 32], mac: &[u8; 32]) -> Info {
+        let mut data = [0u8; vfsproto::ENTROPY + 64];
+        data[vfsproto::ENTROPY..vfsproto::ENTROPY + 32].copy_from_slice(secret);
+        data[vfsproto::ENTROPY + 32..].copy_from_slice(mac);
+        self.send(vfsproto::UNLOCK, &mut data, &mut [])
+    }
+    fn set_with(&mut self, old: Option<&[u8; 32]>, new: &trusted::NewSecret, key: &trusted::StoreKey) -> Info {
+        let mut data = [0u8; vfsproto::SETPIN_HW_LEN];
+        self.pin_request(vfsproto::KEY_HW, old, Some(new), &mut data);
+        hw_part(key, &mut data[vfsproto::SETPIN_LEN..]);
+        self.send(vfsproto::SETPIN, &mut data, &mut [])
+    }
+    fn unprotect(&mut self, old: Option<&[u8; 32]>, new: &trusted::NewSecret) -> Info {
+        let mut data = [0u8; vfsproto::SETPIN_LEN];
+        self.pin_request(vfsproto::KEY_HW_OFF, old, Some(new), &mut data);
+        self.send(vfsproto::SETPIN, &mut data, &mut [])
+    }
+    fn stage(&mut self, secret: &[u8; 32], key: &trusted::StoreKey) -> (Info, [u8; trusted::CODE_LEN]) {
+        let mut data = [0u8; 32 + vfsproto::HW_PART];
+        data[..32].copy_from_slice(secret);
+        hw_part(key, &mut data[32..]);
+        let mut code = [0u8; trusted::CODE_LEN];
+        let info = self.send(vfsproto::HW_STAGE, &mut data, &mut code);
+        (info, code)
+    }
+    fn keep(&mut self, code: &[u8]) -> Info {
+        self.typed(vfsproto::HW_KEEP, code)
+    }
+    fn recover(&mut self, code: &[u8]) -> Info {
+        self.typed(vfsproto::RECOVER, code)
+    }
+    fn iterations(&mut self) -> u32 {
+        self.hw.kdf_iterations()
+    }
+}
+impl<B: Board> KeyBlock<'_, B> {
+    fn typed(&mut self, op: u32, code: &[u8]) -> Info {
+        let mut data = [0u8; trusted::MAX_LEN];
+        let n = code.len().min(data.len());
+        data[..n].copy_from_slice(&code[..n]);
+        self.send(op, &mut data[..n], &mut [])
     }
 }
 
@@ -3177,17 +3315,24 @@ fn closed() -> Info {
 /// One request to the key block (vfsproto.rs UNLOCK or SETPIN). None:
 /// Storage has no disk at all, so nothing was ever kept.
 pub fn key_call(hw: &mut impl Board, op: u32, data: &[u8]) -> Option<Info> {
+    key_call_more(hw, op, data, &mut [])
+}
+/// `key_call`, with what the answer carries after the KeyInfo in `more`
+/// (zeros if it is not of that length).
+fn key_call_more(hw: &mut impl Board, op: u32, data: &[u8], more: &mut [u8]) -> Option<Info> {
     let r = vfsproto::Req { op, ..vfsproto::Req::default() };
     let Some(n) = vfsproto::encode(hw.key_window(), &r, b"", b"", b"", data) else { return Some(closed()) };
     let code = hw.key_send(n);
     let win = hw.key_window();
     let answer = vfsproto::answer(win);
     let k = vfsproto::KeyInfo::decode(answer.value, win.get(vfsproto::REPLY..vfsproto::REPLY + answer.len.min(vfsproto::KEYINFO)).unwrap_or(&[]));
-    // Nothing of the request (a secret) stays in the window.
-    win[..vfsproto::REPLY].fill(0);
-    if let Some(rest) = win.get_mut(vfsproto::HEAD..n) {
-        rest.fill(0);
+    if code == OK && answer.len == vfsproto::KEYINFO + more.len() {
+        more.copy_from_slice(&win[vfsproto::REPLY + vfsproto::KEYINFO..][..more.len()]);
     }
+    // Nothing of the request or the answer (a secret, the recovery code)
+    // stays in the window.
+    let end = n.max(vfsproto::REPLY + answer.len).min(win.len());
+    win[..end].fill(0);
     match code {
         OK if answer.status == 0 => {}
         OFFLINE => return None,
@@ -3201,5 +3346,5 @@ pub fn key_call(hw: &mut impl Board, op: u32, data: &[u8]) -> Option<Info> {
         vfsproto::UNSURE => State::Unsure,
         _ => State::Closed,
     };
-    Some(Info { state, pin_set: k.pin_set, alnum: k.alnum, failures: k.failures, iterations: k.iterations, wait: k.wait as u64, salt: k.salt })
+    Some(Info { state, pin_set: k.pin_set, alnum: k.alnum, failures: k.failures, iterations: k.iterations, wait: k.wait as u64, salt: k.salt, hw: k.hw, hw_mac: k.hw_mac, hw_staged: k.hw_staged, recovery: k.recovery })
 }

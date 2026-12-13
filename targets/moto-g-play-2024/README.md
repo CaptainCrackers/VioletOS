@@ -639,6 +639,30 @@ Installed apps get 128 MiB of the 500 MiB `violetdata` volume
 (`storage_layout.rs`), so a larger bundle, such as Ladybird's 254 MiB, needs a
 new layout first.
 
+## Keys in the secure world
+
+`build.py --no-radio --no-gpu --key-probe --timeout-sec 240` builds a RAM trial ([loader/key_probe.c](loader/key_probe.c)) that asks the resident `keymaster64` application for an HMAC key before seL4 starts, uses it, and prints the result to the RAM log (`fogona-host log`). Start it with `fastboot -s SERIAL boot`. A second image built with `--key-probe-saved LOG` checks the same wrapped key after a restart. The image never opens the disk and refuses the application's RPMB requests.
+
+On one handset (December 12, 2026), with an unlocked bootloader:
+
+- The application makes no key until it is configured (status -64). It takes the Android version and two patch dates as `YYYYMM`, and binds each key to them, so a product must keep them fixed or handle the upgrade.
+- The wrapped key is 190 bytes. After the phone had restarted into its installed system and then into the second image, it gave the same answer. A copy with one bit changed was refused (-33).
+- `MIN_SECONDS_BETWEEN_OPS` (-54) and `MAX_USES_PER_BOOT` (-56) are enforced, and needed no RPMB.
+- Gatekeeper's enrolment reads RPMB first and fails (-30) when refused, so its own wrong-guess counter was not tested.
+
+Not tested: the wrapped key on another handset, a key used from an image installed in a slot (the key also carries the bootloader's boot patch date), and `MAX_USES_PER_BOOT` across a restart.
+
+Component 30 (`services/fingerprint`) carries the key service for Storage's
+hardware protection ([encryption at rest](../../docs/encryption-at-rest.md)).
+It is in every image but `--key-probe`; `--fp-service` adds only the
+fingerprint sensor. On December 12, two RAM trials with the disk switched off
+(`NO DISK`, no sector read or written) asked it through the page Display uses:
+ready in 8 ms, a key made in 23 to 384 ms, a second use at once refused with
+30 s to wait, an altered key refused, and after the wait the same answer again
+in 6 ms. With the sensor, which was ready in 0.8 s, the longest time between
+two looks at the page was 0.4 s. Turning protection on from Settings, with the
+real disk, has not been tried on a handset yet.
+
 ## Marking a healthy slot B
 
 The supervisor waits for the healthy-boot interval and for Storage to

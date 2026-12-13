@@ -28,6 +28,9 @@ pub struct State {
     /// Writes and flushes so far, and the count at which they start failing.
     pub ops: usize,
     pub fail_at: Option<usize>,
+    /// The flush after this many more answers an error, once; what was
+    /// written stays written.
+    pub fail_flush: Option<usize>,
     pub discarded: u64,
     /// Sectors read so far.
     pub reads: u64,
@@ -100,6 +103,13 @@ impl BlockDev for TestDisk {
     fn flush(&mut self) -> Result<(), ()> {
         let mut s = self.0.borrow_mut();
         Self::step(&mut s)?;
+        s.fail_flush = match s.fail_flush {
+            Some(0) => {
+                s.fail_flush = None;
+                return Err(());
+            }
+            n => n.map(|n| n - 1),
+        };
         if s.recording {
             s.log.push(Op::Flush);
         }

@@ -12,6 +12,7 @@ What is on the disk when the phone is off, who can read it, and what is still mi
 | Key hierarchy, key block, passcode rewrap, attempt counter | Done, in use. |
 | Passcode key derivation | PBKDF2-HMAC-SHA-256, the count calibrated on the device to about 1 s per guess ([kdf.rs](../services/storage/crypt/kdf.rs)), at least 100,000. |
 | Trusted UI passcode feeding the key block | Done. The trusted UI keeps no record of its own; the key block is the only one. PIN on the pad or a passcode of up to 32 characters on the trusted UI's keyboard. |
+| Passcode bound to the phone's hardware, with a recovery code | Optional, Moto G Play 2024 only, off until the owner turns it on in Settings › Passcode. Host-tested end to end; not yet used on a phone's own `/data`. [Below](#hardware-protection). |
 | Unlock at boot before `/data` is used | Done: with a passcode set, `/data`, the installed apps and every app (Home included) wait for it. |
 | QEMU root key (provisioning blob) | Done and run: [tools/run.py](../tools/run.py) makes and loads it for every disk. A stand-in, see below. |
 | Handset root key | A random secret made once and kept in two sectors of Storage's first megabyte. **Not hardware-bound**: see "The handset". |
@@ -37,7 +38,9 @@ The data extent (the 2 MiB after the installed apps on QEMU's 16 MiB disk; the s
 ```
 sectors 0-1      volume header, plaintext: "VioletOS data volume v1", cipher 2, size (CRC-32)
 sectors 8-15     key block: two copies of one sector (crypt/keys.rs) in 8 and 9;
-                 the integrity record (violetfs/seal.rs) in 10 and 11; the rest zero
+                 the integrity record (violetfs/seal.rs) in 10 and 11; with hardware
+                 protection, the block waiting for a restart in 12 and the recovery
+                 copy in 13; the rest zero
 sectors 16-      VioletFS, every sector XTS-AES-256 under the volume key's DATA key
 ```
 
@@ -126,6 +129,32 @@ On QEMU the root key comes from a 64-byte blob that [tools/root_key.py](../tools
 
 This models where a hardware key would come from, not a security boundary: anyone with the Mac's files has both the disk and the key.
 
+## Hardware protection
+
+On the handsets the root key lies on the same storage as the volume, so a copy of the storage can be attacked with any number of computers: only the passcode's length stands in the way. On the Moto G Play 2024 the owner can tie the passcode to the phone's secure world (Settings › Passcode › Hardware protection). An update never turns it on.
+
+```
+key-encryption key = HMAC(root, "violet kek v2" | flags | salt | passcode secret | MAC)
+MAC = the phone's key store, HMAC-SHA-256 of HMAC(passcode secret, "violet key store try v1")
+      under a key made inside it, which it uses once in 30 s at most
+```
+
+- **Who talks to whom.** Display asks the key service (component 30, [services/fingerprint](../services/fingerprint/process.rs)) through a page only the two map ([keypage.rs](../services/fingerprint/keypage.rs)), then sends Storage the passcode's secret and the MAC. The key service never sees the secret, and Storage never calls out. The key store's sealed key is in the key block; another phone's key store refuses it.
+- **Turning it on.** The current passcode, then a recovery code of 24 characters (120 random bits, no I, L, O or U) on Display's own screen, then the same code typed back. Until then nothing is written. The old key block stays in charge until the phone has restarted and the key store has given the same answer again; the new block then replaces both old copies in one 4 KiB write. A new passcode before that restart cancels it, and the screen says so: the code opens nothing then.
+- **When the key store is asked.** At the first unlock after a start, and when a passcode is set. Once the volume is open the lock screen compares in memory. No answer, or "too soon", is never counted as a wrong passcode.
+- **The recovery code** opens the volume without the passcode, the root key or the key store: **USE RECOVERY CODE** on the lock screen. A new passcode follows at once. If the key store does not answer then, the passcode alone protects the volume and the screen says so. The volume key wrapped under the code is kept beside the key block and, where the volume is not in the first megabyte, in sector 1128 ([recovery.rs](../services/storage/crypt/recovery.rs)). A volume with a recovery copy is never erased and made again because its key is missing; `violet-moto reset` clears both copies.
+- **Turning it off** takes the passcode and destroys the recovery copies.
+
+What it changes: a copy of the storage, without the phone, opens nothing whatever the passcode. What it does not:
+
+- **Someone who holds the phone can still try passcodes on it**, with a system of their own since the bootloader is unlocked, at one each 30 s: 4 digits last three and a half days at most, 6 digits about a year. Use 6 digits or more.
+- It does not protect an unlocked phone, or one whose system was replaced before the passcode was typed.
+- The code is as good as the key: whoever has the code and the storage has the files.
+- The key store binds its keys to the bootloader's boot patch date. Other Motorola firmware, or the other slot with another bootloader, may refuse the key: the recovery code is then the way in.
+- A VioletOS from before this cannot open a protected volume. It stays locked and writes nothing. Turn protection off before going back.
+- If the integrity record is damaged as well, `/data` is refused (`DATA INTEGRITY`) even with the code.
+- Old copies of the key block, from before it was turned on, may remain in the flash's spare blocks, which nothing can erase on demand.
+
 ## The handset
 
 **The root key on the Moto G Pure (XT2163DL) is not bound to hardware.** On the first boot Storage takes 32 random bytes from the runtime and writes them, with a tag and a checksum, to sectors 1112 and 1113 of its own storage volume in `boot_b` (the first megabyte, which `/data` never uses), built with `--cfg disk_root_key` ([mount.rs](../services/storage/mount.rs) `disk_root`). Whoever reads the eMMC (or the phone's `boot_b` over fastboot or USB Diagnostics' developer path) has the root key. **The passcode is then the only protection against someone who has the disk**, and only as strong as the derivation above makes it: with no passcode, `/data` and the installed apps open for anyone with the disk. What the encryption does give without a hardware key: `/data`'s bytes are not readable from the userdata partition alone, and erasing the two root key sectors is a crypto-erase of everything under them.
@@ -150,11 +179,13 @@ An older VioletOS in `boot_a` cannot read the new volume: its Storage refuses a 
 
 `make test-unit` runs:
 
-- [crypt/tests/host.rs](../services/storage/crypt/tests/host.rs) (30 tests, a tenth of a second) and [tools/test_root_key.py](../tools/test_root_key.py): the published vectors; PBKDF2 against RFC 7914 and Python, in slices, and the calibration bounds; a blank disk is formatted once; another root key, a damaged block (magic included), a plaintext VioletFS or a wrong passcode never formats and never unlocks; the passcode counted before it is checked, delayed after 5, not skipped by a reboot; a passcode change cut at every write; the alphanumeric flag against the Python reference; VioletFS on top through power cuts.
+- [crypt/tests/host.rs](../services/storage/crypt/tests/host.rs) (a tenth of a second) and [tools/test_root_key.py](../tools/test_root_key.py): the published vectors; PBKDF2 against RFC 7914 and Python, in slices, and the calibration bounds; a blank disk is formatted once; another root key, a damaged block (magic included), a plaintext VioletFS or a wrong passcode never formats and never unlocks; the passcode counted before it is checked, delayed after 5, not skipped by a reboot; a passcode change cut at every write; the alphanumeric flag against the Python reference; VioletFS on top through power cuts.
 - Storage's integrity tests ([tests/integrity_tests.rs](../services/storage/tests/integrity_tests.rs)): every metadata block that changed between two states, put back from the older one, is refused (or, where the last journal record names it, put right by the replay; never opened in the older state), file data blocks put back are not noticed (the stated limit); the whole volume put back under the newer record is refused, with its own record it opens (the stated limit); an erased record is a first mount, a damaged one is refused, one damaged copy leaves the other; what a build without integrity committed since is taken and checked from then on; pointer and directory blocks joining and leaving the tag through a 4.4 MB file, 300 names and their removal; and a power-cut sweep through commits that free pointer and directory blocks, where every image opens with its record and tag agreeing. Every earlier volume test (the sweeps of vfs_tests.rs and mount_tests.rs included) runs with the tag too.
 - Storage's host tests ([tests/mount_tests.rs](../services/storage/tests/mount_tests.rs), [tests/vfs_tests.rs](../services/storage/tests/vfs_tests.rs)): every existing volume test now runs over the cipher; a file's data and name and an installed app's sector are not on the raw disk; nothing is served and no app sector is readable before `UNLOCK`; another root key is `CLOSED` with the disk untouched; a passcode set over the protocol is needed, counted, checked once open, and changed without rewriting a data sector; a header of cipher 1 is never mounted (`DATA PLAINTEXT`); an earlier plaintext volume (QEMU's place, the handset's userdata with no root key yet, and the first megabyte's volume on a handset that claimed userdata since) and a volume under a lost root key are made again from a cut at every step boundary and every seventh write of that boot, and the volume, its files and its record stay at the same place over the next reboots.
 - [tests/integration](../tests/integration/README.md) `scenarios/integrity.rs`: the shipped appstore.rs against the shipped Storage on a QEMU-sized disk: an installed app comes back checked; a program changed on the disk is refused and the others load; the directory, and the whole app extent, put back from an older state are refused; an app store an earlier build wrote is taken once and sealed, a newer one it writes later is taken and sealed, and neither is taken again when put back; the app store and /data's record put back together are not noticed (the stated limit); /data's metadata put back from an earlier boot keeps the phone locked (`DATA INTEGRITY`).
 - [tests/integration](../tests/integration/README.md) `scenarios/encryption.rs`: the shipped trusted UI rules typing into the shipped Storage across reboots: the first boot makes the volume; the next is locked with `/data` closed and no app running, a wrong passcode counted on the disk, the right one opens `/data` and starts Home; the back-off survives a reboot and Storage enforces it by itself; a change to a long keyboard passcode rewraps the key block only, the old passcode then fails; a damaged key block, another phone's root key or none keeps the phone locked with the disk untouched; an earlier plaintext volume is erased (its plaintext gone from the disk, slots included) and made again; after a reboot with 5 failures the right passcode opens once the 30 s from boot are up; the handset's root key is made once, kept, refused when damaged, and a lost one makes a new volume.
+- [tests/integration](../tests/integration/README.md) `scenarios/hardware_key.rs`: the same Display and Storage with a key store played behind the shipped page: protection goes on only at the restart; then no other phone's key store, none, or one that refuses opens the volume; "too soon" and silence are not wrong passcodes; the recovery code after a lost key, a forgotten passcode or a damaged key block; changing the passcode and turning it off; no screenshot of the code.
+- [services/fingerprint/tests/host.rs](../services/fingerprint/tests/host.rs): the key service's messages against the ones the phone accepted, byte for byte, and its answers when the key store fails.
 - [runtime/open/tests/sysui_host.rs](../runtime/open/tests/sysui_host.rs): the trusted UI's rules against a model of the key block, and the keyboard's layout.
 
 In QEMU: `make test-system` (AArch64) has an app write a marker to `/data` and read it back, then checks the raw disk image holds neither the marker nor the file's name, that the volume header names cipher 2 and that a key block follows it, that the open log says `/data: integrity record made` at the first mount, and that the record is in the key block's sectors 10 and 11, written again since. `make test-system32` sets a passcode in its first boot and checks the second starts locked with `/data` closed, counts a wrong passcode and opens `/data` with the right one before Home starts.

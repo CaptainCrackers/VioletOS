@@ -621,3 +621,330 @@ fn fogona_chooses_the_disk_key_and_only_accepts_an_authenticated_legacy_key() {
     assert_eq!(why,"DATA ROOT LOST");
     assert!(dev.image() == original);
 }
+
+// ---- hardware protection and the recovery code, as the trusted UI asks for them ----
+
+/// The phone's key store: MACs under keys it made, one seed a phone.
+fn store_blob(n: u8) -> Vec<u8> {
+    (0..190).map(|i| n ^ i as u8).collect()
+}
+fn store_mac(phone: u8, blob: &[u8], secret: &[u8; 32]) -> [u8; 32] {
+    crate::crypt::hmac(&[phone; 32], &[blob, &crate::crypt::challenge(&crate::crypt::PinSecret::new(secret))])
+}
+const OPENED: u64 = crate::vfsproto::OPEN;
+const PHONE: u8 = 0x51;
+const OLD: [u8; 32] = [4; 32];
+const NEW: [u8; 32] = [5; 32];
+
+impl Boot {
+    /// One request of the trusted UI's: the KeyInfo and what follows it.
+    fn key(&mut self, op: u32, data: &[u8], now: u64) -> (KeyInfo, Vec<u8>) {
+        let n = encode(&mut self.win, &Req { op, ..Req::default() }, b"", b"", b"", data).unwrap();
+        assert!(self.m.serve(&mut self.d, &mut self.win, n, now, mount::Caller::Display));
+        let a = answer(&self.win);
+        (KeyInfo::decode(a.value, &self.win[REPLY..REPLY + a.len]), self.win[REPLY + KEYINFO..REPLY + a.len].to_vec())
+    }
+    /// UNLOCK as Display sends it: no random bytes of its own.
+    fn try_pin(&mut self, secret: &[u8; 32], mac: Option<[u8; 32]>, now: u64) -> KeyInfo {
+        let mut data = vec![0; ENTROPY];
+        data.extend_from_slice(secret);
+        data.extend_from_slice(mac.as_ref().map_or(&[], |m| &m[..]));
+        self.key(UNLOCK, &data, now).0
+    }
+    fn set(&mut self, old: Option<&[u8; 32]>, new: Option<&[u8; 32]>, salt: u8, more: u32, hw: Option<&[u8]>) -> KeyInfo {
+        let mut data = vec![0; SETPIN_LEN];
+        let flags = more | old.map_or(0, |_| KEY_OLD) | new.map_or(0, |_| KEY_NEW) | hw.map_or(0, |_| KEY_HW);
+        data[ENTROPY..ENTROPY + 4].copy_from_slice(&flags.to_le_bytes());
+        data[ENTROPY + 4..ENTROPY + 8].copy_from_slice(&1000u32.to_le_bytes());
+        data[ENTROPY + 8..ENTROPY + 24].fill(salt);
+        data[ENTROPY + 24..ENTROPY + 56].copy_from_slice(old.unwrap_or(&[0; 32]));
+        data[ENTROPY + 56..ENTROPY + 88].copy_from_slice(new.unwrap_or(&[0; 32]));
+        if let Some(blob) = hw {
+            data.extend(part(blob, new.unwrap()));
+        }
+        self.key(SETPIN, &data, 0).0
+    }
+    /// The owner's file, read as the runtime does once the volume is open.
+    fn kept(&mut self) -> Result<Vec<u8>, i32> {
+        self.call(HELLO, 0, "", b"")?;
+        self.epoch = self.epoch_seen();
+        self.read("kept")
+    }
+    fn blob(&mut self) -> Option<Vec<u8>> {
+        let (_, more) = self.key(HW_KEY, b"", 0);
+        (more.len() == 260).then(|| more[4..4 + le32(&more, 0) as usize].to_vec())
+    }
+}
+fn part(blob: &[u8], secret: &[u8; 32]) -> Vec<u8> {
+    let mut v = store_mac(PHONE, blob, secret).to_vec();
+    v.extend((blob.len() as u32).to_le_bytes());
+    v.extend(blob);
+    v.resize(HW_PART, 0);
+    v
+}
+fn staged_request(blob: &[u8], secret: &[u8; 32]) -> Vec<u8> {
+    [&secret[..], &part(blob, secret)].concat()
+}
+/// A phone with a file, passcode OLD and protection asked for: the code.
+fn asked(dev: &TestDisk, root: fn() -> mount::Root) -> Vec<u8> {
+    let (mut b, why) = Boot::start(dev, Some(USERDATA), root());
+    assert_eq!(why, "");
+    b.put("kept", b"the owner's file");
+    let i = b.set(None, Some(&OLD), 1, 0, None);
+    assert!(i.state == OPENED && i.pin_set && !i.hw && !i.recovery && !i.hw_staged);
+    let wrong = b.key(HW_STAGE, &staged_request(&store_blob(1), &NEW), 0);
+    assert_eq!((wrong.0.state, wrong.0.failures, wrong.1.len()), (WRONG, 1, 0), "only the passcode's owner");
+    let image = dev.image();
+    let (i, code) = b.key(HW_STAGE, &staged_request(&store_blob(1), &OLD), 0);
+    assert_eq!((i.state, code.len(), i.recovery), (OPENED, CODE, false));
+    let at = USERDATA.first as usize * 512;
+    assert!(dev.image()[at + 12 * 512..at + 14 * 512] == image[at + 12 * 512..at + 14 * 512], "nothing staged before the code is typed back");
+    let mut typo = code.clone();
+    typo[3] = if typo[3] == b'7' { b'8' } else { b'7' };
+    assert_eq!(b.key(HW_KEEP, &typo, 0).0.state, WRONG);
+    let i = b.key(HW_KEEP, &code.to_ascii_lowercase(), 0).0;
+    assert!(i.state == OPENED && i.hw_staged && i.recovery && !i.hw);
+    code
+}
+fn given() -> mount::Root {
+    mount::Root::Given(test_root())
+}
+fn handset() -> mount::Root {
+    mount::Root::OnDiskOrLegacy(test_root())
+}
+fn big() -> TestDisk {
+    TestDisk::from_image(vec![0; (USERDATA.first + USERDATA.count) as usize * 512])
+}
+/// And restarted into it: protected.
+fn protect(dev: &TestDisk, root: fn() -> mount::Root) -> Vec<u8> {
+    let code = asked(dev, root);
+    let (mut b, _) = Boot::start(dev, Some(USERDATA), root());
+    let blob = b.blob().unwrap();
+    let i = b.try_pin(&OLD, Some(store_mac(PHONE, &blob, &OLD)), 0);
+    assert!(i.state == OPENED && i.hw && !i.hw_mac && !i.hw_staged && i.recovery);
+    assert_eq!(b.kept(), Ok(b"the owner's file".to_vec()));
+    code
+}
+
+#[test]
+fn protection_takes_effect_after_a_restart_and_then_the_key_store_is_needed() {
+    for root in [given as fn() -> mount::Root, handset] {
+        let dev = big();
+        asked(&dev, root);
+        // No key store, a key store that lost its key: opened as ever, still staged.
+        for mac in [None, Some([9; 32])] {
+            let (mut b, _) = Boot::start(&dev, Some(USERDATA), root());
+            let i = b.try_pin(&OLD, mac, 0);
+            assert!(i.state == OPENED && !i.hw && i.hw_staged);
+            assert_eq!(b.kept(), Ok(b"the owner's file".to_vec()));
+        }
+        let dev = big();
+        protect(&dev, root);
+        let (mut b, _) = Boot::start(&dev, Some(USERDATA), root());
+        let i = b.unlock(None);
+        assert!(i.state == LOCKED && i.hw && i.hw_mac && i.recovery && i.failures == 0);
+        let blob = b.blob().unwrap();
+        assert_eq!(blob, store_blob(1));
+        let i = b.try_pin(&OLD, None, 0);
+        assert!(i.state == LOCKED && i.failures == 0, "without the key store nothing is tried or counted");
+        assert_eq!(b.try_pin(&OLD, Some(store_mac(0x77, &blob, &OLD)), 0).state, WRONG, "another phone's key store");
+        assert_eq!(b.try_pin(&NEW, Some(store_mac(PHONE, &blob, &NEW)), 0).failures, 2);
+        assert_eq!(b.try_pin(&OLD, Some(store_mac(PHONE, &blob, &OLD)), 0).state, OPENED);
+        // Open: the lock screen's checks need no key store, and count.
+        assert_eq!(b.try_pin(&NEW, None, 0).failures, 1);
+        assert_eq!(b.try_pin(&OLD, None, 0).state, OPENED);
+    }
+}
+
+#[test]
+fn a_protected_passcode_changes_and_protection_goes_only_when_asked() {
+    let dev = big();
+    let code = protect(&dev, handset);
+    let boot = || Boot::start(&dev, Some(USERDATA), handset()).0;
+    let open = |b: &mut Boot, secret: &[u8; 32]| {
+        let blob = b.blob().unwrap();
+        b.try_pin(secret, Some(store_mac(PHONE, &blob, secret)), 0).state
+    };
+    let mut b = boot();
+    assert_eq!(b.set(None, Some(&NEW), 2, 0, Some(&store_blob(2))).state, CLOSED, "not while locked");
+    assert_eq!(open(&mut b, &OLD), OPENED);
+    assert_eq!(b.set(Some(&OLD), Some(&NEW), 2, 0, None).state, CLOSED, "never weakened unasked");
+    assert_eq!(b.set(Some(&NEW), Some(&NEW), 2, 0, Some(&store_blob(2))).state, WRONG);
+    let i = b.set(Some(&OLD), Some(&NEW), 2, 0, Some(&store_blob(2)));
+    assert!(i.state == OPENED && i.hw && !i.hw_mac);
+    assert_eq!(b.try_pin(&NEW, None, 0).state, OPENED);
+    let mut b = boot();
+    assert_eq!(b.blob().unwrap(), store_blob(2));
+    assert_eq!((open(&mut b, &OLD), open(&mut b, &NEW)), (WRONG, OPENED));
+    // Off: the passcode alone again, and the code opens nothing any more.
+    let i = b.set(Some(&NEW), Some(&NEW), 3, KEY_HW_OFF, None);
+    assert!(i.state == OPENED && !i.hw && !i.recovery && i.pin_set);
+    let mut b = boot();
+    assert_eq!(b.blob(), None);
+    assert_eq!(b.key(RECOVER, &code, 0).0.state, CLOSED);
+    assert_eq!(b.try_pin(&NEW, None, 0).state, OPENED);
+    assert_eq!(b.kept(), Ok(b"the owner's file".to_vec()));
+    assert_eq!(dev.image()[mount::SPARE_RECOVERY * 512..][..512], [0; 512]);
+}
+
+#[test]
+fn the_recovery_code_opens_the_volume_whatever_else_is_lost() {
+    let root = mount::ROOT_SECTOR * 512;
+    let key = USERDATA.first as usize * 512 + 4096;
+    let spare = mount::SPARE_RECOVERY * 512;
+    // What is wiped or spoiled: (the key store's key only), the key block,
+    // and the recovery copy beside it, the root key erased or damaged, the
+    // spare copy, and both keys at once.
+    let cases: [&[(usize, usize, u8)]; 7] =
+        [&[], &[(key, 1024, 0xee)], &[(key, 1024, 0), (key + 2048, 2048, 0)], &[(root, 1024, 0)], &[(root, 1024, 0xee), (root, 1, 1)], &[(spare, 512, 0)], &[(root, 1024, 0), (key, 1024, 0x33), (key + 2048, 2048, 0x33)]];
+    for (n, case) in cases.iter().enumerate() {
+        let dev = big();
+        let code = protect(&dev, handset);
+        for &(at, len, v) in *case {
+            dev.0.borrow_mut().image[at..at + len].fill(v);
+        }
+        let before = dev.image();
+        // Starting again and again writes nothing over it.
+        for _ in 0..2 {
+            let (mut b, _) = Boot::start(&dev, Some(USERDATA), handset());
+            let i = b.unlock(None);
+            assert!(i.state != OPENED && i.recovery, "case {n}: {i:?}");
+        }
+        assert!(dev.image() == before, "case {n}: untouched");
+        let (mut b, _) = Boot::start(&dev, Some(USERDATA), handset());
+        let mut typo = code.clone();
+        typo[0] = if typo[0] == b'7' { b'8' } else { b'7' };
+        assert_eq!(b.key(RECOVER, &typo, 0).0.state, WRONG, "case {n}");
+        assert_eq!(b.call(HELLO, 0, "", b""), Err(ENODEV));
+        let i = b.key(RECOVER, &code, 0).0;
+        assert!(i.state == OPENED && i.recovered, "case {n}: {i:?}");
+        assert_eq!(b.kept(), Ok(b"the owner's file".to_vec()), "case {n}");
+        // A new passcode with no old one, once, under a new key of the key store.
+        let i = b.set(None, Some(&NEW), 7, 0, Some(&store_blob(3)));
+        assert!(i.state == OPENED && i.hw && !i.recovered && i.recovery, "case {n}: {i:?}");
+        assert_eq!(b.set(None, Some(&OLD), 7, 0, Some(&store_blob(4))).state, LOCKED, "case {n}: only once");
+        let (mut b, _) = Boot::start(&dev, Some(USERDATA), handset());
+        let blob = b.blob().unwrap();
+        assert_eq!(b.try_pin(&NEW, Some(store_mac(PHONE, &blob, &NEW)), 0).state, OPENED, "case {n}");
+        assert_eq!(b.kept(), Ok(b"the owner's file".to_vec()), "case {n}");
+    }
+}
+
+#[test]
+fn an_erased_integrity_record_stays_refused_and_nothing_is_written() {
+    // The key block's whole 4 KiB, the integrity record in it too: the code
+    // gives the volume key, but a volume whose record was erased is refused
+    // (violetfs/seal.rs), as without protection. It is kept as it is.
+    let dev = big();
+    let code = protect(&dev, handset);
+    let key = USERDATA.first as usize * 512 + 4096;
+    dev.0.borrow_mut().image[key..key + 4096].fill(0);
+    let before = dev.image();
+    let (mut b, _) = Boot::start(&dev, Some(USERDATA), handset());
+    let (i, why) = b.key(RECOVER, &code, 0);
+    assert_eq!((i.state, i.recovery, &why[..]), (CLOSED, true, &b"DATA INTEGRITY"[..]));
+    assert!(dev.image() == before);
+}
+
+#[test]
+fn a_reset_phone_starts_afresh_and_drops_the_spare_copy() {
+    let dev = big();
+    let code = protect(&dev, handset);
+    // What `violet-moto reset` leaves: nothing of the volume, maybe the spare.
+    {
+        let mut s = dev.0.borrow_mut();
+        s.image[USERDATA.first as usize * 512..].fill(0);
+        s.image[mount::ROOT_SECTOR * 512..(mount::ROOT_SECTOR + 2) * 512].fill(0);
+        s.image[RECORD * 512..(RECORD + 2) * 512].fill(0);
+    }
+    assert!(dev.image()[mount::SPARE_RECOVERY * 512..].starts_with(b"VRC1"));
+    let (mut b, why) = Boot::start(&dev, Some(USERDATA), handset());
+    assert_eq!((why.as_str(), b.kept()), ("", Err(ENOENT)));
+    assert_eq!(b.key(RECOVER, &code, 0).0.state, CLOSED);
+}
+
+#[test]
+fn the_runtime_may_ask_none_of_it() {
+    let dev = big();
+    let code = protect(&dev, handset);
+    let (mut b, _) = Boot::start(&dev, Some(USERDATA), handset());
+    for (op, data) in [(HW_KEY, vec![]), (HW_STAGE, staged_request(&store_blob(1), &OLD)), (HW_KEEP, code.clone()), (RECOVER, code)] {
+        for who in [mount::Caller::Runtime, mount::Caller::Fingerprint] {
+            let n = encode(&mut b.win, &Req { op, ..Req::default() }, b"", b"", b"", &data).unwrap();
+            assert!(!b.m.serve(&mut b.d, &mut b.win, n, 0, who), "{op}");
+        }
+    }
+    assert!(!b.m.is_open());
+}
+
+#[test]
+fn a_write_that_fails_anywhere_while_switching_loses_nothing() {
+    let dev = big();
+    asked(&dev, handset);
+    let (ops, staged) = {
+        let d = TestDisk::from_image(dev.image());
+        let (mut b, _) = Boot::start(&d, Some(USERDATA), handset());
+        d.fail_at(None);
+        let blob = b.blob().unwrap();
+        assert!(b.try_pin(&OLD, Some(store_mac(PHONE, &blob, &OLD)), 0).hw);
+        let n = d.0.borrow().ops;
+        (n, dev.image())
+    };
+    assert!(ops > 4);
+    for at in 0..ops {
+        let d = TestDisk::from_image(staged.clone());
+        let (mut b, _) = Boot::start(&d, Some(USERDATA), handset());
+        let blob = b.blob().unwrap();
+        let mac = store_mac(PHONE, &blob, &OLD);
+        d.fail_at(Some(at));
+        let _ = b.try_pin(&OLD, Some(mac), 0);
+        d.fail_at(None);
+        let (mut b, _) = Boot::start(&d, Some(USERDATA), handset());
+        assert_eq!(b.try_pin(&OLD, Some(mac), 0).state, OPENED, "stopped at write {at}");
+        assert_eq!(b.kept(), Ok(b"the owner's file".to_vec()), "stopped at write {at}");
+    }
+}
+
+#[test]
+fn a_recovery_ends_the_delay_of_the_passcode_it_replaces() {
+    let dev = big();
+    let code = protect(&dev, handset);
+    let (mut b, _) = Boot::start(&dev, Some(USERDATA), handset());
+    let blob = b.blob().unwrap();
+    let mut now = 0;
+    for _ in 0..9 {
+        now += 4000;
+        assert_eq!(b.try_pin(&NEW, Some(store_mac(PHONE, &blob, &NEW)), now).state, WRONG);
+    }
+    assert_eq!(b.try_pin(&OLD, Some(store_mac(PHONE, &blob, &OLD)), now + 1).state, WAIT);
+    assert_eq!(b.key(RECOVER, &code, now + 1).0.state, OPENED);
+    let i = b.set(None, Some(&NEW), 7, 0, Some(&store_blob(3)));
+    assert!(i.state == OPENED && i.failures == 0);
+    assert_eq!(b.try_pin(&NEW, None, now + 2).state, OPENED, "the right new passcode, at once");
+}
+
+#[test]
+fn after_a_change_that_is_not_sure_the_passcode_on_the_disk_works() {
+    let dev = big();
+    protect(&dev, handset);
+    let mut unsure = 0;
+    for n in 0..6 {
+        let dev = TestDisk::from_image(dev.image());
+        let (mut b, _) = Boot::start(&dev, Some(USERDATA), handset());
+        let blob = b.blob().unwrap();
+        assert_eq!(b.try_pin(&OLD, Some(store_mac(PHONE, &blob, &OLD)), 0).state, OPENED);
+        dev.0.borrow_mut().fail_flush = Some(n);
+        let i = b.set(Some(&OLD), Some(&NEW), 7, 0, Some(&store_blob(3)));
+        dev.0.borrow_mut().fail_flush = None;
+        if i.state != UNSURE {
+            continue;
+        }
+        unsure += 1;
+        assert!(i.hw_mac, "flush {n}: the key store is asked again");
+        let blob = b.blob().unwrap();
+        let on_disk = [&OLD, &NEW].iter().filter(|p| b.try_pin(p, Some(store_mac(PHONE, &blob, p)), 99_999).state == OPENED).count();
+        assert!(on_disk >= 1, "flush {n}: one of the two opens without a restart");
+        assert_eq!(b.kept(), Ok(b"the owner's file".to_vec()));
+    }
+    assert!(unsure > 0);
+}

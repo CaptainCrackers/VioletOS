@@ -51,6 +51,7 @@ fn requested_section() -> Option<(Section, bool)> {
 
 fn status() -> Status {
     let sh = violet::fields(&violet::sys("shield"));
+    let pass = violet::fields(&violet::sys("passcode"));
     let bt = violet::fields(&violet::sys("bluetooth"));
     let st = violet::fields(&violet::sys("status"));
     let pw = violet::fields(&violet::sys("power"));
@@ -84,7 +85,8 @@ fn status() -> Status {
         clock_set: violet::time::network_time().is_some(),
         minute: violet::time::now_utc() / 60,
         installed: pages::parse_installed(&violet::sys("installed")),
-        passcode: violet::fields(&violet::sys("passcode")).get("set").is_some_and(|v| v == "1"),
+        passcode: pass.get("set").is_some_and(|v| v == "1"),
+        passcode_hw: pass.get("hw").cloned().unwrap_or_default(),
         fp_ready,
         fp_enrolled,
         fp_unlock,
@@ -118,7 +120,7 @@ struct App {
     code: String,
     relay_on: bool,
     /// The system's keypad was asked to set or remove the passcode: what it was before.
-    passcode_asked: Option<(&'static str, bool)>,
+    passcode_asked: Option<(&'static str, bool, String)>,
     screen_access_asked: bool,
     /// The connection test (Settings › Mobile data › Test the connection).
     test: nettest::Test,
@@ -321,7 +323,7 @@ impl App {
                 let answer = violet::sys(&format!("passcode {kind}"));
                 println!("settings: passcode {kind} -> {answer}");
                 if answer == "ok" {
-                    self.passcode_asked = Some((kind, self.status.passcode));
+                    self.passcode_asked = Some((kind, self.status.passcode, self.status.passcode_hw.clone()));
                 } else {
                     self.menu.tell("Could not start", "try again");
                 }
@@ -904,7 +906,7 @@ fn main() {
                         app.go(app.section);
                     }
                 }
-                if let Some((kind, was)) = app.passcode_asked.take() {
+                if let Some((kind, was, hw)) = app.passcode_asked.take() {
                     // the design's notices at the end of a passcode flow (os/system.js)
                     match (kind, was, app.status.passcode) {
                         ("off", true, false) => {
@@ -916,6 +918,9 @@ fn main() {
                             app.menu.tell("Passcode off", "");
                         }
                         ("set", false, true) => app.menu.tell("Passcode set", ""),
+                        ("set", ..) if matches!(hw.as_str(), "restart" | "on") && app.status.passcode_hw == "off" => app.menu.tell("Hardware protection off", "turn it on again for a new code"),
+                        ("protect", ..) if app.status.passcode_hw == "restart" => app.menu.tell("Restart to finish", "keep the recovery code safe"),
+                        ("unprotect", ..) if app.status.passcode_hw == "off" && hw != "off" => app.menu.tell("Hardware protection off", ""),
                         _ => {}
                     }
                 }

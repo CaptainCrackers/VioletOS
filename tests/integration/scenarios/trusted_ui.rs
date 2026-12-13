@@ -25,7 +25,7 @@ fn set_passcode(w: &mut World, pin: &str) {
     w.enter(pin);
     assert_eq!(w.mode(), Mode::App);
     assert_eq!(w.logged("trusted ui: passcode set"), 1, "{}", w.log());
-    assert_eq!(w.app(settings).sys("passcode"), "set=1 busy=0");
+    assert_eq!(w.app(settings).sys("passcode"), "set=1 busy=0 hw=none");
     w.front(None);
 }
 fn band_is_system(w: &World) -> bool {
@@ -63,12 +63,12 @@ fn an_app_gets_its_own_touches_and_none_from_the_band() {
 fn an_app_may_not_give_the_systems_sys_commands() {
     let mut w = phone();
     let probe = w.open_app("uiprobe");
-    for line in ["bench press 360 800 1", "set relay 10.0.0.1:1", "notifications", "passcode off", "passcode set"] {
+    for line in ["bench press 360 800 1", "set relay 10.0.0.1:1", "notifications", "passcode off", "passcode set", "passcode protect", "passcode unprotect"] {
         let answer = w.app(probe).sys(line);
         assert!(answer.starts_with("error"), "an app was allowed: '{line}' -> {answer:?}");
     }
     // Anyone may ask whether a passcode is set.
-    assert_eq!(w.app(probe).sys("passcode"), "set=0 busy=0");
+    assert_eq!(w.app(probe).sys("passcode"), "set=0 busy=0 hw=none");
     // Behind Home it may not even go Home or lock.
     w.front(None);
     assert!(w.app(probe).sys("home").starts_with("error"));

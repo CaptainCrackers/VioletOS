@@ -1,6 +1,8 @@
 //! Bare-metal Qualcomm SM6225 (Khaje) FPC1520 fingerprint backend for Moto G Play 2024 (fogona).
 //!
-//! Runs inside the isolated EL0 FINGERPRINT seL4 service (ID 30):
+//! Runs inside the isolated EL0 FINGERPRINT seL4 service (ID 30), and carries its key service's
+//! messages to keymaster64 (`Wire` below). Only an image built with --fp-service maps the GPIOs and
+//! the TA; without them `init_sensor` is never called.
 //!   - TLMM GPIOs (only Normal-World pins; never maps TZ GPIOs 14..17 or QUPv3 SE5):
 //!       0x0900_0000 -> GPIO 83 (0x00553000, IRQ input, CTL=0x000)
 //!       0x0900_1000 -> GPIO 104 (0x00968000, RST out, CTL=0x12c0, EGPIO_ENABLE bit 12)
@@ -15,6 +17,7 @@ use core::arch::asm;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{fence as atomic_fence, Ordering};
 
+use crate::process::keymint::Wire;
 use crate::protocol::{delay_ms, Message, OK};
 
 const STORAGE_SLOT: u32 = 5;
@@ -42,11 +45,26 @@ const FW_BUF_MAX: usize = 0x0040_0000;
 const OFF_FPC_REQ: usize = 0x0040_0000; // 64 B
 const OFF_FPC_RSP: usize = 0x0040_0040; // 64 B
 const OFF_FPC_PAY: usize = 0x0041_0000; // 1 MiB (4 KiB-aligned payload buffer)
+// What an earlier life of this process set up in the secure world, which keeps it until power-off.
+// The loader zeroes this memory at every start of the phone; a rebuild of user space does not.
+const OFF_MARK: usize = 0x0051_0000;
+const MARK_LIFE: usize = OFF_MARK; // LIFE once any life has been here
+const MARK_BRIDGE: usize = OFF_MARK + 4; // 1: the SHMBridge exists, its handle at +8
+const MARK_HANDLE: usize = OFF_MARK + 8;
+const MARK_LISTENERS: usize = OFF_MARK + 16; // lis_mask
+const MARK_CONFIGURED: usize = OFF_MARK + 20; // 1: keymaster64 took its configuration
+const LIFE: u32 = 0x314c_5356; // "VSL1"
 const FPC_PAY_MAX: usize = 0x0010_0000;
 const OFF_KM_REQ: usize = 0x0052_0000; // 4 KiB
 const OFF_KM_RSP: usize = 0x0052_1000; // 4 KiB
 const OFF_GK_REQ: usize = 0x0052_2000; // 4 KiB
 const OFF_GK_RSP: usize = 0x0052_3000; // 4 KiB
+// The key service's messages: one buffer as stock sends it, the request and then the reply
+// (the sizes of loader/key_probe.c).
+const OFF_KEY_REQ: usize = 0x0052_4000;
+const KEY_REQ_LEN: usize = 0x4000;
+const OFF_KEY_RSP: usize = OFF_KEY_REQ + KEY_REQ_LEN;
+const KEY_RSP_LEN: usize = 0x6000;
 const OFF_NAME: usize = 0x0053_0000; // 4 KiB
 const OFF_EXT_ARGS: usize = 0x0053_1000; // 4 KiB
 const OFF_SGLIST: usize = 0x0053_2000; // 4 KiB
@@ -956,17 +974,23 @@ impl Board {
     }
 
     fn register_one_listener(&mut self, lid: u32, off: usize, len: usize, bit: u32) {
+        if (self.lis_mask & bit) != 0 {
+            return; // registered by an earlier life, on this same memory
+        }
         shm_zero(off, len);
         // MUST use legacy 0x72000201 (is_smcinvoke=0) for synchronous 0xEE02 dispatch (#44).
         let (_, res) = qsee_smc_raw(SMC_LST_REG, 0x83, lid as u64, shm_pa(off), len as u64, 0);
         if res.smc_ret == 0 && res.result == 0 {
             self.lis_mask |= bit;
+            shm_w32(MARK_LISTENERS, self.lis_mask);
         }
     }
 
     fn register_listeners(&mut self) {
-        self.lis_mask = 0;
-        gpfs_vfs_reset();
+        self.lis_mask = shm_r32(MARK_LISTENERS);
+        if self.lis_mask == 0 {
+            gpfs_vfs_reset();
+        }
         self.register_one_listener(LID_RPMB, OFF_LIS_RPMB, LIS_RPMB_LEN, 1);
         self.register_one_listener(LID_GPFS, OFF_LIS_GPFS, LIS_GPFS_LEN, 2);
         self.register_one_listener(LID_TIME, OFF_LIS_TIME, LIS_TIME_LEN, 4);
@@ -1154,27 +1178,58 @@ impl Board {
         self.authorize_enrol(&hat)
     }
 
-    /// Bring up sensor power/reset, SHMBridge, in-RAM listeners, fpctzapp, sensor INIT,
-    /// OTP HWID, BIO_INIT, active group 0, and keymaster64 shared key.
-    pub fn init(&mut self) -> bool {
-        self.power_reset();
-
-        let _ = qsee_smc_raw(SMC_SHM_EN, 0, 0, 0, 0, 0);
-        let (_, cr) = qsee_smc_raw(
-            SMC_SHM_CR,
-            0x04,
-            PA_SHM_BASE | 0x6,
-            PA_SHM_BASE | 0x6,
-            SHM_SIZE | (1u64 << 9),
-            3, // VMID_HLOS
-        );
-        if cr.smc_ret == 0 && cr.result == 0 {
+    /// The way into the secure world, which the key service and the sensor share: SHMBridge,
+    /// in-RAM listeners, keymaster64. Returns whether this is the first life of the process
+    /// since the phone started. A later one takes over the bridge and the listeners instead of
+    /// asking for them twice: the secure world still has them, at these same addresses.
+    pub fn open_world(&mut self) -> bool {
+        let cold = shm_r32(MARK_LIFE) != LIFE;
+        if cold {
+            shm_zero(OFF_MARK, 64);
+            shm_w32(MARK_LIFE, LIFE);
+        }
+        if shm_r32(MARK_BRIDGE) == 1 {
             self.have_shm = true;
-            self.shm_handle = cr.resp_type;
+            self.shm_handle = shm_r64(MARK_HANDLE);
+        } else {
+            let _ = qsee_smc_raw(SMC_SHM_EN, 0, 0, 0, 0, 0);
+            let (_, cr) = qsee_smc_raw(
+                SMC_SHM_CR,
+                0x04,
+                PA_SHM_BASE | 0x6,
+                PA_SHM_BASE | 0x6,
+                SHM_SIZE | (1u64 << 9),
+                3, // VMID_HLOS
+            );
+            if cr.smc_ret == 0 && cr.result == 0 {
+                self.have_shm = true;
+                self.shm_handle = cr.resp_type;
+                shm_w64(MARK_HANDLE, self.shm_handle);
+                shm_w32(MARK_BRIDGE, 1);
+            }
+        }
+        if self.have_shm {
             self.register_listeners();
         }
-
         self.km_app_id = self.app_lookup(b"keymaster64");
+        cold
+    }
+
+    /// Whether keymaster64 took its configuration since the phone started.
+    pub fn configured(&self) -> bool {
+        self.km_app_id != 0 && shm_r32(MARK_CONFIGURED) == 1
+    }
+    pub fn set_configured(&self) {
+        shm_w32(MARK_CONFIGURED, 1)
+    }
+
+    /// Bring up sensor power/reset, fpctzapp, sensor INIT, OTP HWID, BIO_INIT, active group 0,
+    /// and keymaster64 shared key, after `open_world`. `between` runs between the slow steps.
+    pub fn init_sensor(&mut self, between: &mut dyn FnMut(&mut Board)) -> bool {
+        self.power_reset();
+        // Display may have asked for a key already: before the load, not after it.
+        between(self);
+
         let existing = self.app_lookup(b"fpctzapp");
         self.app_id = if existing != 0 {
             existing
@@ -1184,6 +1239,7 @@ impl Board {
         if self.app_id == 0 {
             return false;
         }
+        between(self);
 
         // 1. Sensor INIT (0xa/0x0), retry once after 10 ms.
         let mut rc = self.fpc_simple(GRP_SENSOR, 0x00);
@@ -1200,6 +1256,8 @@ impl Board {
             self.hwid = shm_r32(OFF_FPC_PAY + 8) & 0xffff;
         }
 
+        between(self);
+
         // 3. BIO_INIT (0xb/0x0) + SET_ACTIVE_GROUP(0) (0xb/0xa) + LOAD_EMPTY_DB (0xb/0x7).
         if self.fpc_simple(GRP_BIO, 0x00) != 0 {
             return false;
@@ -1208,6 +1266,8 @@ impl Board {
         shm_w32(OFF_FPC_PAY + 8, 0);
         let _ = self.fpc_call(GRP_BIO, 0x0a, FPC_PAY_DEFAULT);
         let _ = self.fpc_simple(GRP_BIO, 0x07);
+
+        between(self);
 
         // 4. Install keymaster64 shared HMAC key into fpctzapp (0x205 -> 0x3/0x05).
         let _ = self.install_km_shared_key();
@@ -1440,10 +1500,36 @@ impl Board {
             let _ = qsee_smc_raw(SMC_LST_DEREG, 0x01, LID_RPMB as u64, 0, 0, 0);
         }
         self.lis_mask = 0;
+        shm_zero(MARK_BRIDGE, MARK_CONFIGURED - MARK_BRIDGE);
         self.power_down();
         if self.have_shm {
             let _ = qsee_smc_raw(SMC_SHM_DEL, 0x01, self.shm_handle, 0, 0, 0);
             self.have_shm = false;
         }
+    }
+}
+
+impl Wire for Board {
+    /// One message to keymaster64. Unlike `km_send_cbor` it is never sent again after a failed
+    /// call: a begin that got there has used the key. (`qsee_smc_raw` repeats only a call the
+    /// secure world turned away as busy, which no application saw.)
+    fn send(&mut self, req: &[u8], rsp: &mut [u8]) -> Result<usize, ()> {
+        if self.km_app_id == 0 || req.len() > KEY_REQ_LEN {
+            return Err(());
+        }
+        shm_zero(OFF_KEY_REQ, KEY_REQ_LEN + KEY_RSP_LEN);
+        shm_write(OFF_KEY_REQ, req);
+        let res = self.app_send_buf(self.km_app_id, OFF_KEY_REQ, req.len(), OFF_KEY_RSP, KEY_RSP_LEN, false, 0, 0);
+        let len = (shm_r32(OFF_KEY_RSP + 4) as usize).saturating_add(8).min(KEY_RSP_LEN);
+        let n = len.min(rsp.len());
+        shm_read(OFF_KEY_RSP, &mut rsp[..n]);
+        shm_zero(OFF_KEY_REQ, KEY_REQ_LEN + KEY_RSP_LEN);
+        if res.smc_ret != 0 || res.result != 0 {
+            return Err(());
+        }
+        Ok(len)
+    }
+    fn now_ms(&mut self) -> u32 {
+        now_ms()
     }
 }

@@ -554,14 +554,49 @@ pub fn overlay<B: Hardware>(p: &mut Pen<B>, ui: &Ui, mode: Mode, wait: u64, note
         join(&mut line, &[pass.note.as_bytes()])
     };
     p.centered(250, &line[..n], 3, ALERT);
-    // A dot per character: smaller ones for a long passcode.
-    let n = pass.digits.len as u32;
-    let pitch = if n > 14 { 20 } else { 48 };
-    let x0 = 360u32.saturating_sub((n * pitch) / 2);
-    for k in 0..n {
-        p.rect(x0 + k * pitch + pitch / 5, 330, pitch * 5 / 8, pitch * 5 / 8, ACCENT);
+    let typing_code = pass.step.is_some_and(|s| s.code());
+    let code = pass.code();
+    if code.is_some() || pass.step == Some(trusted::Step::Unprotected) {
+        let lines: [&[u8]; 6] = match code {
+            // Once, to be written down: six groups of four.
+            Some(code) => {
+                groups(p, 360, code, 7, INK);
+                [b"WRITE THIS DOWN AND KEEP IT SAFE", b"NOT ON THIS PHONE", b"", b"ONLY THIS CODE OPENS YOUR FILES", b"IF THE PASSCODE IS FORGOTTEN", b"OR THE PHONE LOSES ITS KEY"]
+            }
+            None => [b"YOUR NEW PASSCODE IS SET", b"", b"THE PASSCODE ALONE PROTECTS YOUR", b"FILES. THE RECOVERY CODE NO LONGER", b"WORKS. SETTINGS CAN TURN PROTECTION", b"ON AGAIN WITH A NEW CODE"],
+        };
+        for (k, t) in lines.iter().enumerate() {
+            p.centered(620 + 44 * k as u32, t, 3, if k < 2 { ACCENT } else { INK });
+        }
+        for (k, [x, y, w, h]) in trusted::page_keys(code.is_some()) {
+            p.rect(x, y, w, h, PANEL);
+            let label: &[u8] = if k == trusted::CANCEL { b"CANCEL" } else if code.is_some() { b"I WROTE IT DOWN" } else { b"OK" };
+            let tw = label.len() as u32 * 24 - 4;
+            p.text(x + (w - tw) / 2, y + (h - 28) / 2, label, 4, INK);
+        }
+        return;
     }
-    if mode == Mode::Lock {
+    if typing_code {
+        // Read back as it is typed: it is checked against paper.
+        let mut shown = [0u8; trusted::MAX_LEN];
+        let mut n = 0;
+        for &c in pass.digits.get().iter().filter(|&&c| c != b'-') {
+            shown[n] = c;
+            n += 1;
+        }
+        groups(p, 320, &shown[..n], 5, ACCENT);
+        trusted::wipe(&mut shown);
+    } else {
+        // A dot per character: smaller ones for a long passcode.
+        let n = pass.digits.len as u32;
+        let pitch = if n > 14 { 20 } else { 48 };
+        let x0 = 360u32.saturating_sub((n * pitch) / 2);
+        for k in 0..n {
+            p.rect(x0 + k * pitch + pitch / 5, 330, pitch * 5 / 8, pitch * 5 / 8, ACCENT);
+        }
+    }
+    if typing_code {
+    } else if mode == Mode::Lock {
         if notes > 0 {
             let mut buf = [0u8; 40];
             let n = if notes == 1 {
@@ -581,10 +616,11 @@ pub fn overlay<B: Hardware>(p: &mut Pen<B>, ui: &Ui, mode: Mode, wait: u64, note
             p.centered(540, fp_note.as_bytes(), 3, color);
         }
     } else {
-        p.centered(440, b"ON THE SYSTEM KEYPAD", 3, ACCENT);
+        p.centered(440, pass.purpose().as_bytes(), 3, ACCENT);
         p.centered(480, b"NO APP SEES THESE KEYS", 3, ACCENT);
     }
-    let cancel = mode == Mode::Entry;
+    let foot = pass.foot();
+    let cancel = foot.is_some();
     let shift = pass.shift;
     let key = |p: &mut Pen<B>, key: u8, [x, y, w, h]: [u32; 4]| {
         let lit = key == trusted::SHIFT && shift;
@@ -593,6 +629,7 @@ pub fn overlay<B: Hardware>(p: &mut Pen<B>, ui: &Ui, mode: Mode, wait: u64, note
         let (label, scale): (&[u8], u32) = match key {
             trusted::DEL => (b"DEL", if pass.keyboard { 3 } else { 4 }),
             trusted::OK => (b"OK", 5),
+            trusted::CANCEL if foot == Some(trusted::RECOVER) => (b"USE RECOVERY CODE", 4),
             trusted::CANCEL => (b"CANCEL", 4),
             trusted::SWITCH => (if pass.keyboard { b"123" } else { b"ABC" }, 4),
             trusted::SHIFT => (b"SHIFT", 3),
@@ -614,6 +651,15 @@ pub fn overlay<B: Hardware>(p: &mut Pen<B>, ui: &Ui, mode: Mode, wait: u64, note
         for n in trusted::pad_keys(cancel) {
             key(p, trusted::pad_key(n), trusted::pad_rect(n));
         }
+    }
+}
+
+/// A code in groups of four, three to a line, from `y` down.
+fn groups<B: Hardware>(p: &mut Pen<B>, y: u32, code: &[u8], scale: u32, color: u32) {
+    let pitch = 5 * 6 * scale;
+    let x0 = (W - (3 * pitch - 6 * scale)) / 2;
+    for (k, g) in code.chunks(4).enumerate() {
+        p.text(x0 + (k as u32 % 3) * pitch, y + (k as u32 / 3) * 14 * scale, g, scale, color);
     }
 }
 

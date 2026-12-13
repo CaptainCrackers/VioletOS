@@ -138,14 +138,42 @@ class TestRealFogonaExtraction(unittest.TestCase):
             self.assertEqual(h.get("OPEN_RT"), Rights.READ_WRITE)
             self.assertEqual(h.get("DISPLAY"), Rights.READ)
 
+    def test_key_page_is_displays_and_the_key_services_alone(self) -> None:
+        for report in (self.full_report, self.daily_report, self.minimal_report):
+            pages = report.graph.objects_by_tag("key_page")
+            self.assertEqual(len(pages), 1)
+            self.assertEqual(pages[0].size_bytes, 4096)
+            self.assertEqual(
+                report.graph.holders_of_object(pages[0].obj_id),
+                {"DISPLAY": Rights.READ_WRITE, "FINGERPRINT": Rights.READ_WRITE},
+            )
+            maps = {e.subject: (e.vaddr, e.cached) for e in report.graph.edges if e.obj_id == pages[0].obj_id and e.vaddr}
+            self.assertEqual(maps, {"DISPLAY": (0x09814000, True), "FINGERPRINT": (0x09330000, True)})
+            # Nothing else of either process is mapped there.
+            for subject, (va, _) in maps.items():
+                there = [e for e in report.graph.edges if e.subject == subject and e.vaddr and va <= e.vaddr < va + 4096]
+                self.assertEqual(len(there), 1, subject)
+
+    def test_key_service_without_the_sensor(self) -> None:
+        """An image without the sensor's secure application keeps component 30, its SMC caps and
+        shared memory, and maps neither the sensor's GPIOs nor the application's staging area."""
+        for report in (self.daily_report, self.minimal_report):
+            graph = report.graph
+            self.assertIn("FINGERPRINT", graph.components)
+            smcs = [e for e in graph.edges if e.obj_id == "smc_root" and e.subject == "FINGERPRINT"]
+            self.assertEqual(len(smcs), 14)
+            self.assertEqual(set(graph.holders_of_object(graph.objects_by_tag("fp_shm")[0].obj_id)) - {"SUPERVISOR"}, {"FINGERPRINT"})
+            self.assertEqual(graph.objects_by_tag("fp_ta"), [])
+            self.assertEqual(graph.objects_by_tag("fp_mmio"), [])
+        trial = extract_fogona_graph(REPO_ROOT, FogonaConfig(key_service=False, fp_service=False, wlan_loader=False, daily_audio=False, gpu=False))
+        self.assertNotIn("FINGERPRINT", trial.components)
+
     def test_conditional_profiles_exclude_disabled_services(self) -> None:
         daily = self.daily_report.graph
-        self.assertNotIn("FINGERPRINT", daily.components)
         self.assertNotIn("GPU", daily.components)
         self.assertGreater(len(daily.objects_by_tag("radio_window")), 5)
 
         minimal = self.minimal_report.graph
-        self.assertNotIn("FINGERPRINT", minimal.components)
         self.assertNotIn("GPU", minimal.components)
         self.assertEqual(len(minimal.objects_by_tag("radio_window")), 0)
 
@@ -218,6 +246,7 @@ class TestLiveSourceMutationDetection(unittest.TestCase):
             ("1a", "sup", "seL4_CapRights_new(!server, 0, server, !server)", "seL4_CapRights_new(!server, 1, server, !server)", None, "replace"),
             ("1b", "sup", "grant(&procs[OPEN_RT].task, OPEN_SLOT_SENTINEL, procs[SENTINEL].ep, OPEN_RUNTIME_BADGE, false);", "give_open(OPEN_SLOT_SENTINEL, procs[SENTINEL].ep);", None, "replace"),
             ("5", "sup", None, "map_shared(window, d, 0x09810000, seL4_AllRights);\n      map_shared(window, &procs[OPEN_RT].task, 0x09810000, seL4_CanRead);", "map_shared(window, d, 0x09810000, seL4_AllRights);", "anchor"),
+            ("11", "sup", None, "map_shared(keys, &procs[DISPLAY].task, DISPLAY_KEYS_VA, seL4_AllRights);\n    map_shared(keys, &procs[OPEN_RT].task, 0x09814000, seL4_CanRead);", "map_shared(keys, &procs[DISPLAY].task, DISPLAY_KEYS_VA, seL4_AllRights);", "anchor"),
             ("7", "sup",
              "  check(\n      seL4_ARM_Page_Map(copy, t->pd, va, rights,\n                        seL4_ARM_Default_VMAttributes | seL4_ARM_ExecuteNever));",
              "  check(\n      seL4_ARM_Page_Map(copy, t->pd, va, seL4_AllRights,\n                        seL4_ARM_Default_VMAttributes | seL4_ARM_ExecuteNever));",
@@ -348,6 +377,14 @@ class TestLiveSourceMutationDetection(unittest.TestCase):
         self.assertFalse(report.theorem("C").passed)
         self.assertTrue(
             any("passcode page" in v.summary and v.subject == "OPEN_RT" for v in report.theorem("C").violations)
+        )
+
+    def test_mutation_11_key_page_leak_to_open_rt_caught(self) -> None:
+        """Mapping the Display<->Fingerprint key page into OPEN_RT must fail Theorem C."""
+        report = self._report("11")
+        self.assertFalse(report.theorem("C").passed)
+        self.assertTrue(
+            any("key page" in v.summary and v.subject == "OPEN_RT" for v in report.theorem("C").violations)
         )
 
     def test_mutation_6_pool_overlap_with_root_key_caught(self) -> None:

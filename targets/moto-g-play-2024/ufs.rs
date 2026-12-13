@@ -89,6 +89,11 @@ pub struct Host {
 
 impl Host {
     pub fn open() -> Result<Self, &'static [u8]> {
+        // A trial image that must leave the phone's storage as it found it
+        // (build.py --key-probe): without a Host nothing reads or writes.
+        if cfg!(no_disk) {
+            return Err(b"NO DISK (TRIAL IMAGE)");
+        }
         if read(HCI + 8) != 0x300
             || read(HCI + 0x34) & 1 == 0
             || read(HCI + 0x30) & 3 != 3

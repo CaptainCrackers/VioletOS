@@ -22,6 +22,7 @@ mod screen_share;
 mod shield;
 mod swap;
 mod encryption;
+mod hardware_key;
 mod filebridge;
 mod hotswap;
 mod integrity;

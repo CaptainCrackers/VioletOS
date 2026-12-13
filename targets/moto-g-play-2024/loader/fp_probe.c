@@ -1769,6 +1769,7 @@ static int fp_run_one_vendor(int vendor, uint32_t existing_id, uint32_t km_app_i
     return rc;
 }
 
+#ifndef FP_PROBE_LIBRARY /* loader/key_probe.c takes the calls above, not this */
 void fogona_fp_probe(fp_log_str_fn logs, fp_log_hex_fn logx) {
     g_logs = logs;
     g_logx = logx;
@@ -1858,3 +1859,4 @@ void fogona_fp_probe(fp_log_str_fn logs, fp_log_hex_fn logx) {
     fp_wdt_disarm();
     g_logs("=== fp: Phase 1 probe end ===\n");
 }
+#endif

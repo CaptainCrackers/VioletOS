@@ -187,8 +187,13 @@ enum { FILES = NET + 1, OPEN_SLOT_FILES = 27, FILES_SLOT_RUNTIME = 2, FILES_SLOT
 // owns FPC1520 TLMM GPIOs + uncached SHMBridge + badged QSEECOM SMC caps, persists
 // its TZ-encrypted template DB privately to Storage (/.fp.db) on a dedicated 64 KiB
 // window, and publishes status/events to Open Runtime & Supervisor USB diagnostics.
+// It also serves Display the phone's hardware key store, through one page only the
+// two map (services/fingerprint/keypage.rs). That part is in every Fogona image but
+// the --key-probe trial (FOGONA_KEY_SERVICE), and a catalog without it is refused
+// (parse); the sensor only where its secure application is too (FOGONA_FP_SERVICE).
 enum { FINGERPRINT = FILES + 1, FP_SLOT_STORAGE = 5,
        FP_CMD_VA = 0x09300000, FP_STORAGE_VA = 0x09310000, FP_STATE_VA = 0x09320000,
+       FP_KEYS_VA = 0x09330000, DISPLAY_KEYS_VA = 0x09814000,
        STORAGE_FP_WINDOW = 0x0d350000,
        OPEN_FP_STATE_VA = 0x09121000, OPEN_FP_CMD_VA = 0x091c0000,
        DISPLAY_FP_STATE_VA = 0x09813000 };
@@ -552,6 +557,11 @@ static bool parse(const struct archive *a, unsigned limit) {
   // Nor without the file bridge, which holds its /data (services/files).
   if (VM_AARCH64 && found[OPEN_RT] && !found[FILES])
     return false;
+#ifdef FOGONA_KEY_SERVICE
+  // Nor one without the key service: a disk sealed with the phone's key could
+  // not be opened, and this image's Display reads the page it shares with it.
+  if (!found[FINGERPRINT]) return false;
+#endif
   catalog_floors = floor_bytes ? floors : 0;
   catalog_floor_bytes = floor_bytes;
   for (unsigned i = 1; i < COUNT; i++)
@@ -1285,6 +1295,9 @@ static bool update_catalog(unsigned id, bool remove) {
   // The Open Runtime does not run without the Sentinel, the process manager
   // and (AArch64) the network bridge, the Bluetooth service and the file bridge (parse): they stay.
   if (remove && (id == SENTINEL || id == PROCMGR || id == NET || id == BT || id == FILES) && procs[OPEN_RT].package) return false;
+#ifdef FOGONA_KEY_SERVICE
+  if (remove && id == FINGERPRINT) return false; // the key service stays too (parse)
+#endif
 #ifdef VIOLET_MOTO
   if (usb_trial_bytes && id != USB_DIAG) return false;
   if (id == USB_DIAG) known = !remove && usb_trial_bytes && usb_trial_generation == generation;
@@ -2295,7 +2308,7 @@ static void wire(void) {
   // and become permanent (until power-off) once this one has run healthy.
   package_floor_begin();
   for (unsigned id = 1; id < TOTAL; id++)
-    if ((id < COUNT || id == USB_DIAG || id == AUDIO || id == OPEN_RT || id == CAMERA || id == SENTINEL || id == PROCMGR || id == NET || id == BT || id == FILES || id == GPU) &&
+    if ((id < COUNT || id == USB_DIAG || id == AUDIO || id == OPEN_RT || id == CAMERA || id == SENTINEL || id == PROCMGR || id == NET || id == BT || id == FILES || id == FINGERPRINT || id == GPU) &&
         id != PACKAGES && procs[id].package)
       package_floor_ran(id, package_version(procs[id].package));
   if (source && catalog_floors)
@@ -2525,6 +2538,13 @@ static void wire(void) {
         map_shared(win, &procs[FINGERPRINT].task, FP_STORAGE_VA + i * PAGE, seL4_AllRights);
       }
     }
+  }
+  if (procs[FINGERPRINT].task.pd) {
+    // What Display asks of the phone's key store and its answers, which open the
+    // disk: never the Open Runtime's, nor this supervisor's.
+    unsigned keys = create(ram, seL4_ARM_SmallPageObject);
+    map_shared(keys, &procs[FINGERPRINT].task, FP_KEYS_VA, seL4_AllRights);
+    if (procs[DISPLAY].task.pd) map_shared(keys, &procs[DISPLAY].task, DISPLAY_KEYS_VA, seL4_AllRights);
   }
   // Display is the compositor and the trusted UI (system/compositor): it
   // samples Touch itself (it routes every touch before the Open Runtime sees

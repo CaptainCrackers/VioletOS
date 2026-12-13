@@ -699,3 +699,221 @@ fn erasing_a_volume_never_brings_its_old_key_back_after_a_power_cut() {
     });
     assert!(images > 10 && olds > 0 && news > 0 && blanks > 0, "{olds} {news} {blanks}");
 }
+
+// ---- hardware protection and the recovery code ----
+
+use crypt::{recovery, By, Hw, HwBlob, HwMac, Verifier};
+
+/// A key store: it MACs only under keys it made, sealed as blobs.
+struct KeyStore(u8);
+impl KeyStore {
+    fn make(&self, n: u8) -> HwBlob {
+        HwBlob::new(&core::array::from_fn::<u8, 190, _>(|i| n ^ i as u8)).unwrap()
+    }
+    fn mac(&self, blob: &HwBlob, pin: &PinSecret) -> HwMac {
+        HwMac::new(&crypt::hmac(&[self.0; 32], &[blob.get(), &crypt::challenge(pin)]))
+    }
+}
+const STORE: KeyStore = KeyStore(0x51);
+
+fn by_hw(disk: &TestDisk, p: &PinSecret, mac: Option<&HwMac>) -> Result<[u8; 32], Error> {
+    key_of(crypt::unlock_by(&mut disk.clone(), &root(), Some(p), By::Unwrap(mac), &mut Throttle::new(), 1 << 20))
+}
+/// A disk with passcode 4 and a switch to protection staged: its volume
+/// key, the sealed key and the recovery code.
+fn staged() -> (TestDisk, VolumeKey, HwBlob, recovery::Code) {
+    let (mut disk, key) = with_pin(4);
+    let blob = STORE.make(1);
+    let mac = STORE.mac(&blob, &pin(4));
+    let (code, salt) = recovery::draw(&key, mac.expose());
+    crypt::stage(&mut disk, &root(), &key, &pin(4), &Hw { blob: &blob, mac: &mac }, &recovery::seal(&key, &code, &salt)).unwrap();
+    (disk, key, blob, code)
+}
+fn protected() -> (TestDisk, VolumeKey, HwBlob, recovery::Code) {
+    let (mut disk, key, blob, code) = staged();
+    assert_eq!(crypt::promote(&mut disk, &root(), &key, &pin(4), &STORE.mac(&blob, &pin(4))), Ok(true));
+    (disk, key, blob, code)
+}
+fn cuts(disk: &TestDisk) -> Vec<(usize, Vec<u8>)> {
+    let s = disk.0.borrow();
+    let mut images = Vec::new();
+    sweep(&s.base, &s.log, |cut, image| images.push((cut, image)));
+    images
+}
+
+#[test]
+fn staging_leaves_the_block_in_charge_alone() {
+    let (before, _) = with_pin(4);
+    let (mut disk, key, blob, _) = staged();
+    assert_eq!(disk.image()[..4 * 512], before.image()[..4 * 512], "an older build reads just what it read before");
+    assert_eq!(key_of(unlock(&disk, Some(&pin(4)))), Ok(*key.expose()));
+    assert!(!crypt::params(&mut disk, &root()).unwrap().hw);
+    assert!(crypt::hw_blob(&mut disk, &root()).unwrap().is_some_and(|(b, only)| b == blob && only));
+    // Not for a wrong passcode, a volume without one, or twice over.
+    let (mut open, k) = formatted();
+    let mac = STORE.mac(&blob, &pin(4));
+    let r = recovery::seal(&k, &recovery::draw(&k, mac.expose()).0, &[1; 16]);
+    assert_eq!(crypt::stage(&mut open, &root(), &k, &pin(4), &Hw { blob: &blob, mac: &mac }, &r), Err(Error::Invalid));
+    let (mut other, k) = with_pin(5);
+    assert_eq!(crypt::stage(&mut other, &root(), &k, &pin(4), &Hw { blob: &blob, mac: &mac }, &r), Err(Error::Invalid));
+}
+
+#[test]
+fn a_protected_disk_needs_the_passcode_and_the_phones_key_store() {
+    let (mut disk, key, blob, code) = protected();
+    assert!(crypt::params(&mut disk, &root()).unwrap().hw);
+    let mac = STORE.mac(&blob, &pin(4));
+    // The whole disk and the root key and the right passcode: not enough.
+    assert_eq!(by_hw(&disk, &pin(4), None), Err(Error::HwNeeded));
+    assert_eq!(crypt::params(&mut disk, &root()).unwrap().failures, 0, "no key store is no attempt");
+    assert!(matches!(by_hw(&disk, &pin(4), Some(&KeyStore(9).mac(&blob, &pin(4)))), Err(Error::WrongPin { failures: 1 })));
+    assert!(matches!(by_hw(&disk, &pin(5), Some(&STORE.mac(&blob, &pin(5)))), Err(Error::WrongPin { failures: 2 })));
+    assert_eq!(by_hw(&disk, &pin(4), Some(&mac)), Ok(*key.expose()));
+    assert_eq!(crypt::params(&mut disk, &root()).unwrap().failures, 0);
+    // Neither the volume key, the MAC nor the code is on the disk.
+    let image = disk.image();
+    for secret in [&key.expose()[..], mac.expose(), code.expose()] {
+        assert!(!image.windows(16).any(|w| w == &secret[..16]));
+    }
+    // Any changed byte of the sealed key or the wrap: the copy is refused,
+    // the other one opens; both changed: closed, never blank.
+    for at in [0, 8, 20, 64, 96, 128, 132, 300, 390] {
+        let d = TestDisk::from_image(image.clone());
+        poke(&d, at, |b| *b ^= 1);
+        assert_eq!(by_hw(&d, &pin(4), Some(&mac)), Ok(*key.expose()), "byte {at}");
+        let d = TestDisk::from_image(image.clone());
+        poke(&d, at, |b| *b ^= 1);
+        poke(&d, 512 + at, |b| *b ^= 1);
+        assert_eq!(by_hw(&d, &pin(4), Some(&mac)), Err(Error::Damaged), "byte {at} of both");
+    }
+}
+
+#[test]
+fn a_switch_waits_for_a_key_store_that_still_knows_its_key() {
+    let (mut disk, key, blob, _) = staged();
+    let before = disk.image();
+    assert_eq!(crypt::promote(&mut disk, &root(), &key, &pin(4), &KeyStore(9).mac(&blob, &pin(4))), Ok(false));
+    assert!(disk.image() == before, "nothing was changed");
+    // A passcode changed since (by this build or an older one): never.
+    crypt::set_pin(&mut disk, &root(), Some(&pin(4)), Some(&NewPin { secret: &pin(5), salt: [8; 16], iterations: 1000, alnum: false }), &[2; 16], &mut Throttle::new(), 0).unwrap();
+    assert!(crypt::hw_blob(&mut disk, &root()).unwrap().is_none());
+    assert_eq!(crypt::promote(&mut disk, &root(), &key, &pin(5), &STORE.mac(&blob, &pin(5))), Ok(false));
+    assert_eq!(key_of(unlock(&disk, Some(&pin(5)))), Ok(*key.expose()));
+    // No recovery copy: never.
+    let (mut disk, key, blob, _) = staged();
+    poke(&disk, 5 * 512 + 40, |b| *b ^= 1);
+    assert_eq!(crypt::promote(&mut disk, &root(), &key, &pin(4), &STORE.mac(&blob, &pin(4))), Ok(false));
+    crypt::unstage(&mut disk).unwrap();
+    assert!(disk.image()[4 * 512..6 * 512].iter().all(|b| *b == 0));
+}
+
+#[test]
+fn a_power_cut_while_switching_always_leaves_a_way_in() {
+    // Staging: the passcode alone opens it at every cut.
+    let (mut disk, key) = with_pin(4);
+    let blob = STORE.make(1);
+    let mac = STORE.mac(&blob, &pin(4));
+    let (code, salt) = recovery::draw(&key, mac.expose());
+    disk.record();
+    crypt::stage(&mut disk, &root(), &key, &pin(4), &Hw { blob: &blob, mac: &mac }, &recovery::seal(&key, &code, &salt)).unwrap();
+    for (cut, image) in cuts(&disk) {
+        assert_eq!(key_of(unlock(&TestDisk::from_image(image), Some(&pin(4)))), Ok(*key.expose()), "cut {cut}");
+    }
+    // The switch: the old block or the new one, the recovery code always,
+    // and once the new one is seen it stays.
+    disk.record();
+    assert_eq!(crypt::promote(&mut disk, &root(), &key, &pin(4), &mac), Ok(true));
+    let (mut old, mut new) = (0, 0);
+    for (cut, image) in cuts(&disk) {
+        let mut d = TestDisk::from_image(image);
+        if crypt::params(&mut d, &root()).unwrap().hw {
+            new += 1;
+        } else {
+            old += 1;
+        }
+        assert_eq!(by_hw(&d, &pin(4), Some(&mac)), Ok(*key.expose()), "cut {cut}");
+        let s = crypt::recovery_copy(&mut d).unwrap().unwrap();
+        assert!(recovery::open(&s, &code).is_some_and(|k| k.expose() == key.expose()), "cut {cut}");
+    }
+    assert!(old > 0 && new > 0);
+    // A new passcode under protection: one of the two, with its own sealed key.
+    let blob5 = STORE.make(2);
+    let mac5 = STORE.mac(&blob5, &pin(5));
+    disk.record();
+    crypt::rewrap(&mut disk, &root(), &key, Some(&NewPin { secret: &pin(5), salt: [8; 16], iterations: 1000, alnum: false }), Some(&Hw { blob: &blob5, mac: &mac5 }), &[0; 16]).unwrap();
+    for (cut, image) in cuts(&disk) {
+        let mut d = TestDisk::from_image(image);
+        let (b, only) = crypt::hw_blob(&mut d, &root()).unwrap().unwrap();
+        assert!(!only);
+        let p = if b == blob5 { pin(5) } else { pin(4) };
+        assert_eq!(by_hw(&d, &p, Some(&STORE.mac(&b, &p))), Ok(*key.expose()), "cut {cut}");
+        assert!(crypt::recovery_copy(&mut d).unwrap().is_some(), "cut {cut}");
+    }
+    // Off again: protected, or open to the passcode alone.
+    disk.record();
+    crypt::rewrap(&mut disk, &root(), &key, Some(&new_pin(&pin(5))), None, &[6; 16]).unwrap();
+    for (cut, image) in cuts(&disk) {
+        let d = TestDisk::from_image(image);
+        assert_eq!(by_hw(&d, &pin(5), Some(&mac5)), Ok(*key.expose()), "cut {cut}");
+    }
+    assert_eq!(key_of(unlock(&disk, Some(&pin(5)))), Ok(*key.expose()));
+    assert!(crypt::recovery_copy(&mut disk).unwrap().is_none() && crypt::hw_blob(&mut disk, &root()).unwrap().is_none());
+}
+
+#[test]
+fn an_open_volume_checks_the_passcode_without_the_key_store_and_counts() {
+    let (mut disk, key, _, _) = protected();
+    let v = Verifier::new(&key, &pin(4));
+    let mut t = Throttle::new();
+    let mut check = |p: u8, now| key_of(crypt::unlock_by(&mut disk, &root(), Some(&pin(p)), By::Open(&key, &v), &mut t, now));
+    assert_eq!(check(4, 0), Ok(*key.expose()));
+    for n in 1..=5 {
+        assert_eq!(check(7, 0), Err(Error::WrongPin { failures: n }));
+    }
+    assert_eq!(check(4, 29), Err(Error::Wait { secs: 1 }));
+    assert_eq!(check(4, 30), Ok(*key.expose()));
+}
+
+#[test]
+fn only_the_recovery_code_opens_the_recovery_copy() {
+    let (mut disk, key, _, code) = staged();
+    let s = crypt::recovery_copy(&mut disk).unwrap().unwrap();
+    let text = String::from_utf8(code.expose().to_vec()).unwrap();
+    let open = |typed: &str| recovery::parse(typed.as_bytes()).and_then(|c| recovery::open(&s, &c)).map(|k| *k.expose());
+    assert_eq!(open(&text), Some(*key.expose()));
+    // As people type it: small letters, spaces and dashes, O for 0, I or L for 1.
+    let groups: Vec<String> = text.as_bytes().chunks(4).map(|g| String::from_utf8(g.to_vec()).unwrap()).collect();
+    assert_eq!(open(&groups.join("-").to_lowercase()), Some(*key.expose()));
+    assert_eq!(open(&groups.join(" ").replace('0', "o").replace('1', "l")), Some(*key.expose()));
+    for k in 0..24 {
+        let mut wrong = text.clone().into_bytes();
+        wrong[k] = if wrong[k] == b'7' { b'8' } else { b'7' };
+        assert_eq!(open(&String::from_utf8(wrong).unwrap()), None, "character {k}");
+    }
+    for bad in ["", &text[..23], &format!("{text}0"), &text.replacen(&text[..1], "U", 1), &text.replacen(&text[..1], "*", 1)] {
+        assert!(recovery::parse(bad.as_bytes()).is_none(), "{bad}");
+    }
+    for at in 0..128 {
+        let mut t = s;
+        t[at] ^= 1;
+        assert!(recovery::open(&t, &code).is_none(), "byte {at}");
+    }
+    // Another volume's code, and another draw for this one, are different.
+    let (a, _) = recovery::draw(&key, &[1; 32]);
+    let (b, _) = recovery::draw(&key, &[2; 32]);
+    assert!(a.expose() != b.expose() && a.expose() != code.expose());
+}
+
+#[test]
+fn a_lost_key_store_or_key_block_is_mended_with_the_volume_key() {
+    let (mut disk, key, _, code) = protected();
+    for at in 0..1024 {
+        poke(&disk, at, |b| *b = 0xee);
+    }
+    assert_eq!(by_hw(&disk, &pin(4), None), Err(Error::Damaged));
+    let s = crypt::recovery_copy(&mut disk).unwrap().unwrap();
+    let k = recovery::open(&s, &code).unwrap();
+    assert_eq!(k.expose(), key.expose());
+    crypt::rewrap(&mut disk, &root(), &k, Some(&new_pin(&pin(6))), None, &[6; 16]).unwrap();
+    assert_eq!(key_of(unlock(&disk, Some(&pin(6)))), Ok(*key.expose()));
+}

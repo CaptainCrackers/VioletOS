@@ -194,6 +194,9 @@ pub struct Status {
     pub minute: i64,
     pub installed: Vec<Installed>,
     pub passcode: bool,
+    /// Hardware protection of the passcode: "none" (this phone has no key
+    /// store), "off", "restart" (on from the next start) or "on".
+    pub passcode_hw: String,
     pub fp_ready: bool,
     pub fp_enrolled: u32,
     pub fp_unlock: bool,

@@ -361,9 +361,7 @@ static void el1_main(u64 unused) {
 #ifdef FOGONA_DAILY_AUDIO
     inv_range(0xc6940000ul, 0xc6980000ul);
 #endif
-#ifdef FOGONA_FP_SERVICE
     inv_range(FP_TA_PA, FP_SHM_PA + 0x00800000ul);
-#endif
 #ifdef FOGONA_GPU
     inv_range(0xf103f000ul, 0xf1040000ul);
 #endif
@@ -1512,6 +1510,10 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
     extern void fogona_fp_probe(void (*)(const char *), void (*)(const char *, u64));
     fogona_fp_probe(log, logx);
 #endif
+#ifdef FOGONA_KEY_PROBE
+    extern void fogona_key_probe(void (*)(const char *), void (*)(const char *, u64));
+    fogona_key_probe(log, logx);
+#endif
     fogona_quiesce_tlmm_irqs();
 #ifdef FOGONA_UFS_FIRMWARE
     int ufs_adsp_ready = 0;
@@ -1754,9 +1756,11 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
                     fast_zero(FP_TA_PA + ta_len, 4096ul < (0x00400000ul - ta_len) ? 4096ul : (0x00400000ul - ta_len));
             }
         }
-        fast_zero(FP_SHM_PA, 0x00800000ul);
     }
 #endif
+    /* What the key service shares with the secure world. Zero also tells it
+     * that the phone has just started (fingerprint.rs, MARK_LIFE). */
+    fast_zero(FP_SHM_PA, 0x00800000ul);
 
     /* 3. Load seL4 kernel ELF PT_LOAD segments at 0xc0000000. */
     struct phdr ph;

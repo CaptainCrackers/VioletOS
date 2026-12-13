@@ -121,6 +121,14 @@ impl Drop for Pbkdf2 {
     }
 }
 
+/// What the phone's key store is asked to MAC for a passcode's secret, where
+/// the owner turned hardware protection on (keys.rs): it never sees the
+/// secret, and its answer is no use without it.
+#[allow(dead_code)]
+pub fn challenge(secret: &[u8; 32]) -> [u8; 32] {
+    hmac(secret, &[b"violet key store try v1"])
+}
+
 /// The whole derivation at once (host tests, calibration).
 pub fn pbkdf2(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
     let mut k = Pbkdf2::start(password, salt, iterations);

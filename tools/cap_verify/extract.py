@@ -47,6 +47,9 @@ class FogonaConfig:
 
     wlan_loader: bool = True
     daily_audio: bool = True
+    # The key service (component 30) is in every image but build.py --key-probe;
+    # fp_service (--fp-service) adds the sensor's GPIOs and secure application.
+    key_service: bool = True
     fp_service: bool = True
     gpu: bool = True
     audio_bench: bool = False
@@ -106,6 +109,8 @@ class FogonaConfig:
             m["FOGONA_WLAN_LOADER"] = 1
         if self.daily_audio:
             m["FOGONA_DAILY_AUDIO"] = 1
+        if self.key_service:
+            m["FOGONA_KEY_SERVICE"] = 1
         if self.fp_service:
             m["FOGONA_FP_SERVICE"] = 1
         if self.gpu:
@@ -443,6 +448,7 @@ def preprocess_c(src: str, macros: Dict[str, int]) -> Tuple[str, Dict[str, int],
                 "VIOLET_DISPLAY_OVERLAY",
                 "FOGONA_WLAN_LOADER",
                 "FOGONA_DAILY_AUDIO",
+                "FOGONA_KEY_SERVICE",
                 "FOGONA_FP_SERVICE",
                 "FOGONA_GPU",
                 "FOGONA_AUDIO_BENCH",
@@ -1262,7 +1268,7 @@ class FogonaExtractor:
         for name in always_present:
             if name in self.env:
                 self.present_procs.add(self.env[name])
-        if self.config.fp_service and "FINGERPRINT" in self.env:
+        if self.config.key_service and "FINGERPRINT" in self.env:
             self.present_procs.add(self.env["FINGERPRINT"])
         if self.config.gpu and "GPU" in self.env:
             self.present_procs.add(self.env["GPU"])
@@ -1721,7 +1727,7 @@ class FogonaExtractor:
         )
         cond: Optional[str] = None
         if name == "FINGERPRINT":
-            cond = "FOGONA_FP_SERVICE"
+            cond = "FOGONA_KEY_SERVICE"
         elif name == "GPU":
             cond = "FOGONA_GPU"
 
@@ -3007,7 +3013,7 @@ class FogonaExtractor:
             lrow: Dict[str, DeviceRow] = {}
             for st in stmts:
                 # Specialize fp_smc_caps loop to read parsed fp_smc_caps[] table
-                if isinstance(st, IfStmt) and "FINGERPRINT" in st.cond and self.config.fp_service:
+                if isinstance(st, IfStmt) and "FINGERPRINT" in st.cond and self.config.key_service:
                     if self.env["FINGERPRINT"] in self.present_procs:
                         for slot, smc_id, ln in self.fp_smc_caps:
                             self.graph.add_edge(
@@ -3139,7 +3145,7 @@ class FogonaExtractor:
                     self._exec_gpu_dram_if(st, li, lc, lt, lr, lrow)
                     continue
                 # Specialize FP carve/map block
-                if isinstance(st, IfStmt) and "FINGERPRINT" in st.cond and self.config.fp_service:
+                if isinstance(st, IfStmt) and "FINGERPRINT" in st.cond and self.config.key_service:
                     self._exec_fp_dram_if(st, li, lc, lt, lr, lrow)
                     continue
                 self._exec_stmt(st, li, lc, lt, lr, lrow)
@@ -3509,7 +3515,7 @@ class FogonaExtractor:
                     elif "CAMERA" in st.cond:
                         ctx = "camera_shared"
                     elif "FINGERPRINT" in st.cond:
-                        ctx = "fp_shared"
+                        ctx = "key_page" if "FP_KEYS_VA" in str(st.then_branch) else "fp_shared"
                     elif "STORAGE" in st.cond:
                         # Distinguish STORAGE_READY vs STORAGE_BT_KEY by inspecting body
                         btxt = str(st.then_branch)
@@ -3639,9 +3645,11 @@ class FogonaExtractor:
                     category="conditional_feature",
                     subject="FINGERPRINT",
                     summary=(
+                        f"FOGONA_KEY_SERVICE={'ON' if self.config.key_service else 'OFF'} (every image but --key-probe): "
+                        "wires 14 badged QSEECOM SMC caps, 8 MiB RW SHMBridge (FG_PA_FP_SHM), 64 KiB Storage DB window, "
+                        "cmd/state pages, and the key page shared with DISPLAY. "
                         f"FOGONA_FP_SERVICE={'ON' if self.config.fp_service else 'OFF'} (--fp-service in build.py): "
-                        "conditionally wires 3 TLMM GPIOs (83/104/108), 14 badged QSEECOM SMC caps, 4 MiB RO TA "
-                        "(FG_PA_FP_TA), 8 MiB RW SHMBridge (FG_PA_FP_SHM), 64 KiB Storage DB window, and cmd/state pages."
+                        "adds 3 TLMM GPIOs (83/104/108) and the 4 MiB RO TA (FG_PA_FP_TA)."
                     ),
                     source="targets/moto-g-play-2024/fogona_supervisor.h:106-110,1662-1688,1977-1999",
                 ),

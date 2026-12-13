@@ -17,6 +17,11 @@
 //!   delay that doubles after FREE_ATTEMPTS failures (`backoff_secs`); the
 //!   trusted UI keeps no record of its own (`Pass`, `Vault`). The digits and
 //!   the secret never leave Display, except the secret to Storage.
+//! - Hardware protection, if the owner turned it on: at start the passcode
+//!   also needs a MAC of the phone's key store (`Vault::ask_store`), which
+//!   gives one every 30 s at most. Turning it on shows a recovery code,
+//!   once, and asks for it back; the lock screen takes that code when the
+//!   passcode or the key store fails. The code is shown and typed here only.
 
 pub const BAND_H: u32 = 72;
 pub const WIDTH: u32 = 720;
@@ -161,6 +166,20 @@ pub const CANCEL: u8 = 12;
 pub const SWITCH: u8 = 13;
 /// The next letter in upper case.
 pub const SHIFT: u8 = 14;
+/// On the lock screen, where CANCEL is elsewhere: type the recovery code.
+pub const RECOVER: u8 = 15;
+/// Under the recovery code: it was written down.
+pub const NEXT: u8 = 16;
+/// The bar at the foot of a page, and the page's own CANCEL above it. Neither
+/// is where the pad or the keyboard has OK: a page comes up in their place
+/// when the key store answers, and may meet a tap meant for it.
+pub const NEXT_RECT: [u32; 4] = CANCEL_RECT;
+pub const PAGE_CANCEL_RECT: [u32; 4] = [PAD_X, PAD_Y + 3 * (KEY_H + GAP), KEY_W, KEY_H];
+/// The keys of a page with nothing to type: the recovery code's two, or
+/// the one under a notice.
+pub fn page_keys(cancel: bool) -> impl Iterator<Item = (u8, [u32; 4])> {
+    [(NEXT, NEXT_RECT), (CANCEL, PAGE_CANCEL_RECT)].into_iter().take(1 + cancel as usize)
+}
 /// The pad's keys in screen order: 1-9, then DEL 0 OK; CANCEL is a bar
 /// below, SWITCH a key above.
 const ORDER: [u8; 14] = [1, 2, 3, 4, 5, 6, 7, 8, 9, DEL, 0, OK, CANCEL, SWITCH];
@@ -319,7 +338,39 @@ pub struct Info {
     pub iterations: u32,
     pub wait: u64,
     pub salt: [u8; 16],
+    /// The key block needs the phone's key store; `hw_mac`: for a passcode
+    /// given now; `hw_staged`: from the next restart on.
+    pub hw: bool,
+    pub hw_mac: bool,
+    pub hw_staged: bool,
+    /// A recovery code can open the volume.
+    pub recovery: bool,
 }
+
+/// What the phone's key store gave for a passcode: the MAC, and the sealed
+/// key it was made with when that was made for it.
+pub struct StoreKey {
+    pub mac: [u8; 32],
+    pub blob: [u8; 256],
+    pub len: usize,
+}
+impl Drop for StoreKey {
+    fn drop(&mut self) {
+        sha::wipe(&mut self.mac);
+    }
+}
+pub enum StoreAnswer {
+    Ready(StoreKey),
+    /// It gives no answer for this many seconds.
+    Wait(u64),
+    /// It does not take the volume's key any more.
+    Refused,
+    /// It failed or did not answer.
+    Failed,
+}
+/// Seconds between two answers of the key store (services/fingerprint/keypage.rs).
+pub const STORE_SECS: u64 = 30;
+pub const CODE_LEN: usize = 24;
 
 /// A new passcode for the key block.
 pub struct NewSecret {
@@ -342,6 +393,51 @@ pub trait Vault {
     /// Set or change (`new`) or remove (None) the passcode; `old` is the
     /// current one's secret if one is set.
     fn set(&mut self, old: Option<&[u8; 32]>, new: Option<&NewSecret>) -> Info;
+
+    // Hardware protection: a phone without a key store has none of this.
+
+    /// Whether there is a key store, and if so whether a key that works now
+    /// has been through a restart of the phone.
+    fn store(&mut self) -> Option<bool> {
+        None
+    }
+    /// Ask the key store to MAC `challenge`: with a new key (`make`), or
+    /// the volume's. False: it cannot be asked.
+    fn ask_store(&mut self, _make: bool, _challenge: &[u8; 32], _now: u64) -> bool {
+        false
+    }
+    /// Its answer; None: not yet.
+    fn store_answer(&mut self, _now: u64) -> Option<StoreAnswer> {
+        Some(StoreAnswer::Failed)
+    }
+    /// `unlock` with the key store's MAC.
+    fn unlock_with(&mut self, secret: &[u8; 32], _mac: &[u8; 32]) -> Info {
+        self.unlock(secret)
+    }
+    /// `set`, under the key store's new key.
+    fn set_with(&mut self, _old: Option<&[u8; 32]>, _new: &NewSecret, _key: &StoreKey) -> Info {
+        Info { state: State::Closed, ..Info::default() }
+    }
+    /// `set`, leaving the key store out of it from now on.
+    fn unprotect(&mut self, old: Option<&[u8; 32]>, new: &NewSecret) -> Info {
+        self.set(old, Some(new))
+    }
+    /// Begin to protect the volume: the recovery code to show.
+    fn stage(&mut self, _secret: &[u8; 32], _key: &StoreKey) -> (Info, [u8; CODE_LEN]) {
+        (Info { state: State::Closed, ..Info::default() }, [0; CODE_LEN])
+    }
+    /// The code as it was typed back.
+    fn keep(&mut self, _code: &[u8]) -> Info {
+        Info { state: State::Closed, ..Info::default() }
+    }
+    /// Open the volume with a recovery code. The next `set` needs no `old`.
+    fn recover(&mut self, _code: &[u8]) -> Info {
+        Info { state: State::Closed, ..Info::default() }
+    }
+    /// PBKDF2 iterations for a new passcode, timed now.
+    fn iterations(&mut self) -> u32 {
+        kdf::MIN_ITERATIONS
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -362,6 +458,25 @@ pub enum Step {
     Current(bool),
     New,
     Confirm,
+    /// The current passcode, before hardware protection goes on or off.
+    Protect(bool),
+    /// The recovery code on screen, once.
+    ShowCode,
+    /// The code, typed back.
+    TypeCode,
+    /// The code in the passcode's place, on the lock screen.
+    Recover,
+    /// Said once, when a new passcode left hardware protection behind (a
+    /// recovery the key store did not answer in, or a switch still waiting
+    /// for its restart): the passcode alone protects the volume now, and
+    /// the recovery code opens nothing.
+    Unprotected,
+}
+impl Step {
+    /// A recovery code is on screen or being typed.
+    pub fn code(self) -> bool {
+        matches!(self, Step::ShowCode | Step::TypeCode | Step::Recover)
+    }
 }
 
 /// What has been typed, wiped when cleared.
@@ -401,6 +516,35 @@ enum Job {
     Derive,
 }
 
+/// What the key store's answer is for.
+#[derive(Clone, Copy, PartialEq)]
+enum Want {
+    /// The volume's passcode: nothing opens without it.
+    Open,
+    /// The same, to finish turning protection on; it opens without.
+    Finish,
+    /// A new passcode under protection.
+    Set,
+    /// To turn protection on.
+    Stage,
+}
+
+/// What runs between two keys.
+enum Task {
+    Stretch(kdf::Pbkdf2, Job),
+    /// Waiting for the key store, with the passcode's secret.
+    Store([u8; 32], Want),
+    /// The code in `digits`, to Storage.
+    Code,
+}
+impl Drop for Task {
+    fn drop(&mut self) {
+        if let Task::Store(secret, _) = self {
+            sha::wipe(secret);
+        }
+    }
+}
+
 pub struct Pass {
     pub stored: Stored,
     pub locked: bool,
@@ -415,7 +559,7 @@ pub struct Pass {
     pub keyboard: bool,
     pub shift: bool,
     pub note: &'static str,
-    job: Option<(kdf::Pbkdf2, Job)>,
+    job: Option<Task>,
     /// A salt for a new passcode, drawn when a change starts.
     pub salt: Option<[u8; 16]>,
     /// The current passcode's secret while it is being changed.
@@ -425,6 +569,18 @@ pub struct Pass {
     /// PBKDF2 iterations for a new passcode (kdf::iterations_for, timed on
     /// this device when a change starts).
     pub new_iterations: u32,
+    /// What Storage last said of hardware protection (Info).
+    pub hw: bool,
+    hw_mac: bool,
+    pub hw_staged: bool,
+    pub recovery: bool,
+    /// The recovery code while it is shown.
+    code: [u8; CODE_LEN],
+    /// The code opened the volume: a new passcode is asked for, no old one.
+    recovered: bool,
+    /// A page came up by itself, not from a key: its keys wait for a glass
+    /// at rest (server.rs `work`).
+    pub page_new: bool,
 }
 
 impl Pass {
@@ -445,13 +601,28 @@ impl Pass {
             old: None,
             new_alnum: false,
             new_iterations: kdf::MIN_ITERATIONS,
+            hw: false,
+            hw_mac: false,
+            hw_staged: false,
+            recovery: false,
+            code: [0; CODE_LEN],
+            recovered: false,
+            page_new: false,
         }
     }
 
     /// Follow what Storage said of the key block (any answer but Closed).
     fn learn(&mut self, info: &Info, now: u64) {
+        // (an answer after a disk error does not take the code's way in away)
+        self.recovery = info.recovery || (self.recovery && info.state == State::Unsure);
+        if info.state != State::Closed {
+            (self.hw, self.hw_mac, self.hw_staged) = (info.hw, info.hw_mac, info.hw_staged);
+        }
         match info.state {
             State::Closed => return,
+            // A damaged key block that could not be written again says
+            // nothing of a passcode: the phone must still lock.
+            State::Unsure if !info.pin_set && matches!(self.stored, Stored::Damaged) => return,
             State::Wrong | State::Wait => self.not_before = now + info.wait * 1_000_000_000,
             _ => {}
         }
@@ -470,8 +641,9 @@ impl Pass {
             }
             Some(i) if matches!(i.state, State::Closed | State::Unsure) => {
                 self.stored = Stored::Damaged;
+                self.recovery = i.recovery;
                 self.lock();
-                self.note = "STORAGE UNREADABLE - RESTART";
+                self.note = self.unreadable();
                 return;
             }
             Some(i) => {
@@ -485,6 +657,11 @@ impl Pass {
         if self.lock() {
             self.keyboard = matches!(self.stored, Stored::Set { alnum: true, .. });
         }
+    }
+
+    /// The volume's key cannot be read: what is left to do.
+    fn unreadable(&self) -> &'static str {
+        if self.recovery { "KEY LOST - USE RECOVERY CODE" } else { "STORAGE UNREADABLE - RESTART" }
     }
 
     /// No touch since `last_active` for AUTO_LOCK_NS: lock. True if it locked now.
@@ -501,7 +678,7 @@ impl Pass {
         if !self.is_set() {
             return false;
         }
-        if !self.locked {
+        if !self.locked || self.step == Some(Step::Recover) {
             self.end();
             self.locked = true;
             self.step = Some(Step::Unlock);
@@ -529,6 +706,8 @@ impl Pass {
             sha::wipe(o);
         }
         self.old = None;
+        sha::wipe(&mut self.code);
+        self.recovered = false;
         self.digits.clear();
         self.first.clear();
         self.shift = false;
@@ -551,17 +730,69 @@ impl Pass {
         true
     }
 
+    /// Settings asked to turn hardware protection on, or off again.
+    pub fn protect(&mut self, on: bool) -> bool {
+        if self.locked || self.step.is_some() || !matches!(self.stored, Stored::Set { .. }) || on == (self.hw || self.hw_staged) {
+            return false;
+        }
+        self.step = Some(Step::Protect(on));
+        self.keyboard = matches!(self.stored, Stored::Set { alnum: true, .. });
+        true
+    }
+
+    /// The recovery code, while it is on screen.
+    pub fn code(&self) -> Option<&[u8; CODE_LEN]> {
+        (self.step == Some(Step::ShowCode)).then_some(&self.code)
+    }
+
+    /// What the bar at the foot of the keys does now.
+    pub fn foot(&self) -> Option<u8> {
+        match self.step? {
+            Step::Unlock => self.recovery.then_some(RECOVER),
+            // (a passcode nobody knows is not left behind)
+            Step::New | Step::Confirm if self.recovered => None,
+            Step::Unprotected => None,
+            _ => Some(CANCEL),
+        }
+    }
+
     pub fn key(&mut self, k: u8, now: u64) -> u8 {
         let Some(step) = self.step else { return 0 };
-        if self.job.is_some() {
+        if self.job.is_some() || ((k == CANCEL || k == RECOVER) && self.foot() != Some(k)) {
             return 0;
         }
         match k {
+            RECOVER => {
+                self.digits.clear();
+                self.step = Some(Step::Recover);
+                self.keyboard = true;
+            }
+            CANCEL if step == Step::Recover => {
+                self.lock();
+            }
+            NEXT if step == Step::ShowCode => {
+                self.step = Some(Step::TypeCode);
+                self.keyboard = true;
+            }
+            NEXT if step == Step::Unprotected => {
+                self.end();
+                return DONE | REDRAW;
+            }
+            _ if step == Step::Unprotected || (step == Step::ShowCode && k != CANCEL) => return 0,
+            OK if step.code() => {
+                if self.digits.get().iter().filter(|&&b| b != b'-').count() != CODE_LEN {
+                    self.note = "THE CODE HAS 24 CHARACTERS";
+                } else {
+                    self.job = Some(Task::Code);
+                    self.note = "CHECKING";
+                }
+                return REDRAW;
+            }
             0..=9 => self.digits.push(b'0' + k),
             DEL => self.digits.len = self.digits.len.saturating_sub(1),
             SWITCH => self.keyboard = !self.keyboard,
             SHIFT => self.shift = !self.shift,
-            CANCEL if step != Step::Unlock => {
+            CANCEL => {
                 self.end();
                 return DONE | REDRAW;
             }
@@ -581,7 +812,7 @@ impl Pass {
 
     fn submit(&mut self, step: Step, now: u64) -> u8 {
         match step {
-            Step::Unlock | Step::Current(_) => {
+            Step::Unlock | Step::Current(_) | Step::Protect(_) => {
                 if now < self.not_before {
                     self.digits.clear();
                     self.note = "WAIT";
@@ -589,10 +820,10 @@ impl Pass {
                 }
                 let Stored::Set { salt, iterations, .. } = self.stored else {
                     self.digits.clear();
-                    self.note = "STORAGE UNREADABLE - RESTART";
+                    self.note = self.unreadable();
                     return REDRAW;
                 };
-                self.job = Some((kdf::Pbkdf2::start(self.digits.get(), &salt, iterations), Job::Verify));
+                self.job = Some(Task::Stretch(kdf::Pbkdf2::start(self.digits.get(), &salt, iterations), Job::Verify));
                 self.digits.clear();
                 self.note = "CHECKING";
                 REDRAW
@@ -610,7 +841,7 @@ impl Pass {
                 match salt.filter(|_| matched) {
                     Some(s) => {
                         self.new_alnum = !self.digits.get().iter().all(u8::is_ascii_digit);
-                        self.job = Some((kdf::Pbkdf2::start(self.digits.get(), &s, self.new_iterations), Job::Derive));
+                        self.job = Some(Task::Stretch(kdf::Pbkdf2::start(self.digits.get(), &s, self.new_iterations), Job::Derive));
                         self.salt = Some(s);
                         self.note = "SAVING";
                     }
@@ -624,28 +855,209 @@ impl Pass {
                 self.first.clear();
                 REDRAW
             }
+            Step::ShowCode | Step::TypeCode | Step::Recover | Step::Unprotected => 0,
         }
     }
 
     /// Up to `n` PBKDF2 iterations of a running check; when it is done,
-    /// Storage's key block decides (`vault`).
+    /// Storage's key block decides (`vault`), after the key store where one
+    /// is needed.
     pub fn work(&mut self, n: u32, now: u64, vault: &mut dyn Vault) -> u8 {
-        let Some((job, what)) = self.job.as_mut() else { return 0 };
-        let Some(mut secret) = job.step(n) else { return 0 };
-        let what = *what;
+        let (mut secret, what) = match self.job.as_mut() {
+            None => return 0,
+            Some(Task::Code) => {
+                self.job = None;
+                return self.code_typed(now, vault);
+            }
+            Some(Task::Store(..)) => return self.store_said(now, vault),
+            Some(Task::Stretch(job, what)) => match job.step(n) {
+                None => return 0,
+                Some(secret) => (secret, *what),
+            },
+        };
         self.job = None;
-        let acts = if what == Job::Derive { self.derived(&secret, now, vault) } else { self.verified(&secret, now, vault) };
+        // Whose MAC the passcode needs now, if any.
+        let want = match (what, self.step) {
+            (Job::Derive, _) if self.hw => Some(Want::Set),
+            (Job::Derive, _) => None,
+            (_, Some(Step::Protect(true))) => Some(Want::Stage),
+            _ if self.hw_mac => Some(Want::Open),
+            _ if self.hw_staged && !self.opened && vault.store() != Some(false) => Some(Want::Finish),
+            _ => None,
+        };
+        let acts = match want {
+            Some(w) if vault.ask_store(matches!(w, Want::Set | Want::Stage), &kdf::challenge(&secret), now) => {
+                self.job = Some(Task::Store(secret, w));
+                0
+            }
+            Some(w) => self.with_store(&secret, w, StoreAnswer::Failed, now, vault),
+            None if what == Job::Derive => self.derived(&secret, None, now, vault),
+            None => self.verified(&secret, None, now, vault),
+        };
         sha::wipe(&mut secret);
         acts
     }
 
-    /// A new passcode's secret: into the key block.
-    fn derived(&mut self, secret: &[u8; 32], now: u64, vault: &mut dyn Vault) -> u8 {
+    /// Waiting for the key store and nothing else: no slice of work helps.
+    pub fn waiting(&self) -> bool {
+        matches!(self.job, Some(Task::Store(..)))
+    }
+
+    fn store_said(&mut self, now: u64, vault: &mut dyn Vault) -> u8 {
+        let Some(answer) = vault.store_answer(now) else { return 0 };
+        let Some(Task::Store(secret, want)) = self.job.as_mut() else { return 0 };
+        let (mut secret, want) = (*secret, *want);
+        self.job = None;
+        let acts = self.with_store(&secret, want, answer, now, vault);
+        sha::wipe(&mut secret);
+        acts
+    }
+
+    fn with_store(&mut self, secret: &[u8; 32], want: Want, answer: StoreAnswer, now: u64, vault: &mut dyn Vault) -> u8 {
+        match (want, answer) {
+            (Want::Open, StoreAnswer::Ready(k)) => {
+                let acts = self.verified(secret, Some(&k.mac), now, vault);
+                if self.note == "WRONG PASSCODE" {
+                    // The key store gives nothing sooner.
+                    self.not_before = self.not_before.max(now + STORE_SECS * 1_000_000_000);
+                }
+                acts
+            }
+            (Want::Open, StoreAnswer::Wait(s)) => {
+                self.not_before = self.not_before.max(now + s.clamp(1, STORE_SECS) * 1_000_000_000);
+                self.note = "TYPE IT AGAIN";
+                REDRAW
+            }
+            (Want::Open, StoreAnswer::Refused) => {
+                self.note = if self.recovery { "KEY REFUSED - USE RECOVERY CODE" } else { "KEY REFUSED - RESTART" };
+                REDRAW
+            }
+            (Want::Open, StoreAnswer::Failed) => {
+                self.note = "KEY STORE SILENT - TRY AGAIN";
+                REDRAW
+            }
+            // It opens without: protection is finished only when the key
+            // store still knows its key after a restart of the phone.
+            (Want::Finish, a) => {
+                let cold = vault.store() == Some(true);
+                let mac = match &a {
+                    StoreAnswer::Ready(k) if cold => Some(&k.mac),
+                    _ => None,
+                };
+                self.verified(secret, mac, now, vault)
+            }
+            (Want::Set, StoreAnswer::Ready(k)) => self.derived(secret, Some(&k), now, vault),
+            // After a recovery the phone must get a passcode, key store or not.
+            (Want::Set, _) if self.recovered => self.derived(secret, None, now, vault),
+            (Want::Stage, StoreAnswer::Ready(k)) => {
+                let (info, mut code) = vault.stage(secret, &k);
+                self.learn(&info, now);
+                if info.state == State::Open {
+                    self.code = code;
+                    self.step = Some(Step::ShowCode);
+                    self.page_new = true;
+                    self.note = "";
+                } else {
+                    self.note = Self::refusal(info.state, self.unreadable());
+                }
+                sha::wipe(&mut code);
+                REDRAW
+            }
+            (Want::Set | Want::Stage, _) => {
+                // Said on the pad it happened on, which stays up.
+                let set = want == Want::Set;
+                self.step = Some(if set { Step::New } else { Step::Protect(true) });
+                if set {
+                    self.note = "KEY STORE SILENT - NOT CHANGED";
+                } else {
+                    self.note = "KEY STORE SILENT - TRY AGAIN";
+                }
+                REDRAW
+            }
+        }
+    }
+    fn refusal(state: State, other: &'static str) -> &'static str {
+        match state {
+            State::Wrong => "WRONG PASSCODE",
+            State::Wait => "WAIT",
+            _ => other,
+        }
+    }
+
+    /// The recovery code was typed, back after it was shown or at the lock screen.
+    fn code_typed(&mut self, now: u64, vault: &mut dyn Vault) -> u8 {
+        if self.step == Some(Step::TypeCode) {
+            let info = vault.keep(self.digits.get());
+            self.digits.clear();
+            self.learn(&info, now);
+            return match info.state {
+                State::Open => {
+                    self.end();
+                    CHANGED | DONE | REDRAW
+                }
+                State::Wrong => {
+                    self.step = Some(Step::ShowCode);
+                    self.note = "THAT WAS NOT THE CODE";
+                    REDRAW
+                }
+                _ => {
+                    self.end();
+                    self.note = "CANNOT SAVE - TRY AGAIN";
+                    DONE | REDRAW
+                }
+            };
+        }
+        let info = vault.recover(self.digits.get());
+        if info.state != State::Open {
+            self.digits.clear();
+            self.note = if info.state == State::Wrong { "THAT IS NOT THE CODE" } else { "STORAGE UNREADABLE - RESTART" };
+            return REDRAW;
+        }
+        // Open. The passcode may be forgotten and its key gone: a new one
+        // now. Its salt comes from the code, which nothing else knows, and
+        // the old salt: Display has no random bytes.
+        let old = match self.stored {
+            Stored::Set { salt, .. } => salt,
+            _ => [0; 16],
+        };
+        let mut salt = sha::hmac(self.digits.get(), &[b"violet passcode salt v1", &old]);
+        self.salt = Some(salt[..16].try_into().unwrap());
+        sha::wipe(&mut salt);
+        self.digits.clear();
+        // (a key block that could not be read was protected: it had a code)
+        self.hw |= matches!(self.stored, Stored::Damaged);
+        self.hw_mac = self.hw;
+        self.new_iterations = vault.iterations();
+        self.recovered = true;
+        self.locked = false;
+        self.keyboard = false;
+        self.step = Some(Step::New);
+        self.note = "";
+        self.not_before = 0;
+        let opened = !self.opened;
+        self.opened = true;
+        UNLOCKED | REDRAW | if opened { OPENED } else { 0 }
+    }
+
+    /// A new passcode's secret: into the key block, with the key store's
+    /// new key where the volume is protected.
+    fn derived(&mut self, secret: &[u8; 32], key: Option<&StoreKey>, now: u64, vault: &mut dyn Vault) -> u8 {
         let new = NewSecret { secret: *secret, salt: self.salt.take().unwrap_or([0; 16]), iterations: self.new_iterations, alnum: self.new_alnum };
-        let info = vault.set(self.old.as_ref(), Some(&new));
+        let info = match key {
+            Some(k) => vault.set_with(self.old.as_ref(), &new, k),
+            None if self.hw => vault.unprotect(self.old.as_ref(), &new),
+            None => vault.set(self.old.as_ref(), Some(&new)),
+        };
+        let had = self.hw || self.hw_staged;
         self.learn(&info, now);
+        let lost = had && !self.hw && !self.hw_staged;
         self.end();
         match info.state {
+            State::Open if lost => {
+                self.step = Some(Step::Unprotected);
+                self.page_new = true;
+                CHANGED | REDRAW
+            }
             State::Open => CHANGED | DONE | REDRAW,
             State::Unsure => {
                 self.note = "CHANGE NOT SURE - TRY BOTH";
@@ -659,8 +1071,11 @@ impl Pass {
     }
 
     /// The passcode typed for the lock screen or before a change.
-    fn verified(&mut self, secret: &[u8; 32], now: u64, vault: &mut dyn Vault) -> u8 {
-        let info = vault.unlock(secret);
+    fn verified(&mut self, secret: &[u8; 32], mac: Option<&[u8; 32]>, now: u64, vault: &mut dyn Vault) -> u8 {
+        let info = match mac {
+            Some(m) => vault.unlock_with(secret, m),
+            None => vault.unlock(secret),
+        };
         self.learn(&info, now);
         match info.state {
             State::Open => {}
@@ -673,7 +1088,7 @@ impl Pass {
                 return REDRAW;
             }
             _ => {
-                self.note = "STORAGE UNREADABLE - RESTART";
+                self.note = self.unreadable();
                 return REDRAW;
             }
         }
@@ -684,8 +1099,12 @@ impl Pass {
                 self.step = Some(Step::New);
                 REDRAW
             }
-            Some(Step::Current(false)) => {
-                let off = vault.set(Some(secret), None);
+            Some(step @ (Step::Current(false) | Step::Protect(false))) => {
+                let off = match (step, self.stored) {
+                    // The same passcode again, without the key store.
+                    (Step::Protect(_), Stored::Set { salt, iterations, alnum }) => vault.unprotect(Some(secret), &NewSecret { secret: *secret, salt, iterations, alnum }),
+                    _ => vault.set(Some(secret), None),
+                };
                 self.learn(&off, now);
                 self.end();
                 if off.state == State::Open {
@@ -705,11 +1124,25 @@ impl Pass {
         }
     }
 
+    /// What the passcode being typed is for, on Display's own word: the
+    /// Open Runtime says which pad to raise, and the pads look alike.
+    pub fn purpose(&self) -> &'static str {
+        match self.step {
+            Some(Step::Current(true)) => "TO CHANGE THE PASSCODE",
+            Some(Step::Current(false)) => "TO TURN THE PASSCODE OFF",
+            Some(Step::Protect(true)) => "TO TURN HARDWARE PROTECTION ON",
+            Some(Step::Protect(false)) => "TO TURN HARDWARE PROTECTION OFF",
+            _ => "ON THE SYSTEM KEYPAD",
+        }
+    }
     pub fn title(&self) -> &'static str {
         match self.step {
             Some(Step::Unlock) => "LOCKED",
-            Some(Step::Current(_)) => "CURRENT PASSCODE",
+            Some(Step::Current(_) | Step::Protect(_)) => "CURRENT PASSCODE",
+            Some(Step::ShowCode | Step::Recover) => "RECOVERY CODE",
+            Some(Step::TypeCode) => "TYPE THE CODE",
             Some(Step::New) => "NEW PASSCODE",
+            Some(Step::Unprotected) => "PROTECTION IS OFF",
             Some(Step::Confirm) => "CONFIRM PASSCODE",
             None => "",
         }
@@ -948,9 +1381,13 @@ impl Ui {
     /// REDRAW and DONE also for a prompt answered.
     pub fn touch(&mut self, x: i32, y: i32, down: bool, now: u64) -> u8 {
         let mode = self.mode();
+        let foot = self.pass.foot();
         let target = match mode {
-            Mode::Lock | Mode::Entry if self.pass.keyboard => kb_hit(x, y, mode == Mode::Entry),
-            Mode::Lock | Mode::Entry => pad_hit(x, y, mode == Mode::Entry),
+            Mode::Lock | Mode::Entry if matches!(self.pass.step, Some(Step::ShowCode | Step::Unprotected)) => page_keys(foot.is_some()).find(|(_, r)| inside(*r, x, y)).map(|(k, _)| k),
+            Mode::Lock | Mode::Entry => {
+                let hit = if self.pass.keyboard { kb_hit(x, y, foot.is_some()) } else { pad_hit(x, y, foot.is_some()) };
+                if hit == Some(CANCEL) { foot } else { hit }
+            }
             Mode::Prompt => match self.prompt {
                 Some(_) if self.studio => [DENY, ALLOW].into_iter().find(|&b| inside(studio_rect(b), x, y)),
                 _ => prompt_hit(x, y),

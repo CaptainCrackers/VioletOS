@@ -971,7 +971,7 @@ fn double_buffered_scanout_stays_pixel_exact_across_partial_band_and_pending_fli
                 failures: 0,
                 iterations: 0,
                 wait: 0,
-                salt: [0; 16],
+                salt: [0; 16], ..Default::default()
             };
             info.encode(&mut self.key_win[server::vfsproto::REPLY..server::vfsproto::REPLY + server::vfsproto::KEYINFO]);
             server::vfsproto::reply(&mut self.key_win, 0, 0, server::vfsproto::OPEN, server::vfsproto::KEYINFO, false);
@@ -1109,7 +1109,7 @@ fn multi_touch_routing_gating_and_security_isolation() {
                 failures: 0,
                 iterations: 0,
                 wait: 0,
-                salt: [0; 16],
+                salt: [0; 16], ..Default::default()
             };
             info.encode(&mut self.key_win[server::vfsproto::REPLY..server::vfsproto::REPLY + server::vfsproto::KEYINFO]);
             server::vfsproto::reply(&mut self.key_win, 0, 0, server::vfsproto::OPEN, server::vfsproto::KEYINFO, false);
@@ -1258,7 +1258,7 @@ fn fogona_irq_ring_primary_and_mt_delivery_without_polling_or_dup_down() {
             let info = server::vfsproto::KeyInfo {
                 state: server::vfsproto::OPEN,
                 pin_set: false, alnum: false, formatted: false, seal: 0,
-                failures: 0, iterations: 0, wait: 0, salt: [0; 16],
+                failures: 0, iterations: 0, wait: 0, salt: [0; 16], ..Default::default()
             };
             info.encode(&mut self.key_win[server::vfsproto::REPLY..server::vfsproto::REPLY + server::vfsproto::KEYINFO]);
             server::vfsproto::reply(&mut self.key_win, 0, 0, server::vfsproto::OPEN, server::vfsproto::KEYINFO, false);
@@ -1575,7 +1575,7 @@ fn fogona_zerocopy_dual_pipe_app_band_and_covered_transitions() {
             let info = server::vfsproto::KeyInfo {
                 state: server::vfsproto::OPEN,
                 pin_set: false, alnum: false, formatted: false, seal: 0,
-                failures: 0, iterations: 0, wait: 0, salt: [0; 16],
+                failures: 0, iterations: 0, wait: 0, salt: [0; 16], ..Default::default()
             };
             info.encode(&mut self.key_win[server::vfsproto::REPLY..server::vfsproto::REPLY + server::vfsproto::KEYINFO]);
             server::vfsproto::reply(&mut self.key_win, 0, 0, server::vfsproto::OPEN, server::vfsproto::KEYINFO, false);
@@ -2326,7 +2326,7 @@ fn fogona_alpha_blended_dma0_full_vig0_and_decoupled_flips() {
             };
             let info = server::vfsproto::KeyInfo {
                 state, pin_set, alnum: false, formatted: false, seal: 0,
-                failures: self.pin_failures, iterations, wait: 0, salt,
+                failures: self.pin_failures, iterations, wait: 0, salt, ..Default::default()
             };
             info.encode(&mut self.key_win[server::vfsproto::REPLY..server::vfsproto::REPLY + server::vfsproto::KEYINFO]);
             server::vfsproto::reply(&mut self.key_win, 0, 0, state, server::vfsproto::KEYINFO, false);

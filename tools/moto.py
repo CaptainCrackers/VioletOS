@@ -164,8 +164,9 @@ GPU_ZAP = ROOT / "build/moto-fogona/gpu-zap"
 
 def hardware():
     """The Adreno 610 GPU (and Display's copy to the screen on it, #128) and the fingerprint
-    service (#127), when this Mac has the phone's own firmware for them. Without the files the
-    image is built as before, and the build says so."""
+    sensor (#127), when this Mac has the phone's own firmware for them. Without the files the
+    image is built as before, and the build says so. The key service, which the passcode needs,
+    is in every image."""
     extra = ""
     if (GPU_FIRMWARE / "a630_sqe.fw").is_file() and (GPU_ZAP / "a610_zap.mdt").is_file():
         # the zap image TrustZone accepts is the radio partition's /image copy: the vendor
@@ -176,7 +177,7 @@ def hardware():
     if RADIO_RAW.is_file():
         extra += f" --fp-service --fp-radio-raw '{RADIO_RAW}'"
     else:
-        say(f"no {RADIO_RAW.relative_to(ROOT)}: the image has no fingerprint service")
+        say(f"no {RADIO_RAW.relative_to(ROOT)}: the image has no fingerprint sensor")
     return extra
 
 

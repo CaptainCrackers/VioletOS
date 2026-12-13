@@ -364,13 +364,15 @@ pub struct ResetLayout {
 impl ResetLayout {
     /// The private store occupies the first MiB. Both app-directory copies
     /// fit in the next 4 KiB. Translate their blocks across live LP extents.
-    /// VioletFS recreates a new volume after its first MiB is cleared.
+    /// VioletFS recreates a new volume after its first MiB is cleared. An
+    /// older claim (CLAIM_V1) had the volume right after the claim block: its
+    /// key area there may still hold a recovery copy (crypt/recovery.rs).
     pub fn format_blocks(&self) -> impl Iterator<Item = u32> + '_ {
         let logical = (0..=APP_FIRST / 8).map(|block| {
             (self.logical.address(block * 8).expect("validated violetdata") / 8) as u32
         });
         let fs = self.userdata.start + 1 + ((APP_FIRST + APP_SECTORS - SECTORS as usize) / 8) as u32;
-        logical.chain(fs..fs + 256)
+        logical.chain(fs..fs + 256).chain(core::iter::once(self.userdata.start + 2))
     }
 }
 

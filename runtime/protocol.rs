@@ -569,6 +569,7 @@ pub const REPORT_CANCELLED: u8 = 0x40;
 /// Settings asked to set (value 1) or turn off (0) the passcode: data[0..16]
 /// a salt for it, data[16..32] the key block's wrapping salt (random bytes:
 /// Display has no generator). Reply arg: the PBKDF2 iterations a new one gets.
+/// Value 2 asks to turn hardware protection on, 3 off again (the same data).
 pub const SCREEN_PASSCODE: u32 = 0x5c04;
 /// A prompt for the app in front: value the capability (one bit, 0 to
 /// withdraw), arg its pid, data[0..24] its title, tail[0] 1 if installed.
@@ -707,6 +708,11 @@ pub const ST_MULTI: u32 = 1 << 17;
 pub const ST_SCREEN_SHARE: u32 = 1 << 18;
 /// Lock-screen fingerprint attempts exhausted until unlocked by passcode.
 pub const ST_FP_LOCKOUT: u32 = 1 << 19;
+/// The phone has a hardware key store that answers; the passcode needs it;
+/// it will from the next restart on (docs/encryption-at-rest.md).
+pub const ST_HW: u32 = 1 << 20;
+pub const ST_HW_ON: u32 = 1 << 21;
+pub const ST_HW_STAGED: u32 = 1 << 22;
 /// The passcode was set, changed or removed (ST_PIN_SET says which).
 pub const EV_CHANGED: u32 = 1;
 /// The passcode opened the volume just now: load /data.

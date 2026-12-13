@@ -1,4 +1,11 @@
-//! Isolated Fingerprint seL4 service (component ID 30).
+//! Isolated Fingerprint and key store seL4 service (component ID 30), the one process that talks to
+//! the secure world's applications.
+//!
+//! First of all, and in every image of the Moto G Play 2024, it serves Display the phone's hardware
+//! key store on the key page (`0x0933_0000`; keypage.rs, keymint.rs). That does not need the sensor:
+//! with the sensor or its secure application missing or failed, keys are still served. An image
+//! without the application (no `--fp-service`, cfg `fp_service`) does only this, never touches the
+//! sensor and leaves the state page empty, as if there were no fingerprint service.
 //!
 //! Owns the FPC1520 sensor exclusively (via `fingerprint_backend` -> TLMM GPIOs
 //! 83/104/108 + uncached SHMBridge + least-privilege badged SMC caps), persists
@@ -15,6 +22,10 @@
 //! TrustZone. Only state words, progress counters, and integer template IDs are
 //! published on `FP_STATE_PAGE`.
 
+#[path = "keymint.rs"]
+pub mod keymint;
+#[path = "keypage.rs"]
+mod keypage;
 #[path = "../storage/vfsproto.rs"]
 mod vfsproto;
 
@@ -27,6 +38,7 @@ use crate::protocol::{delay_ms, Message, OK, STORAGE_APPS};
 const CMD_PAGE: *mut u32 = 0x0930_0000 as *mut u32;
 const STORAGE_WIN: *mut u8 = 0x0931_0000 as *mut u8;
 const STATE_PAGE: *mut u32 = 0x0932_0000 as *mut u32;
+const KEY_PAGE: *mut u8 = 0x0933_0000 as *mut u8; // Display's and this process's alone
 
 const STORAGE_SLOT: u32 = 5;
 const DB_PATH: &[u8] = b".fp.db";
@@ -357,6 +369,38 @@ impl DbStore {
             }
         }
         false
+    }
+}
+
+/// The phone's hardware key store, as Display asks for it on the key page.
+struct Keys {
+    page: keypage::Page,
+    store: keymint::KeyStore,
+}
+
+impl Keys {
+    const fn new() -> Self {
+        Self { page: unsafe { keypage::Page::new(KEY_PAGE) }, store: keymint::KeyStore::new() }
+    }
+    /// Open the way to the key store, once, and say on the page whether it answers.
+    fn open(&mut self, board: &mut Board) {
+        let cold = board.open_world();
+        let configured = board.configured();
+        let ready = self.store.open(board, configured);
+        if ready {
+            board.set_configured();
+        }
+        self.page.announce(ready, cold);
+    }
+    fn serve(&mut self, board: &mut Board) {
+        self.store.serve(&self.page, board)
+    }
+    /// All this process does without a sensor that works.
+    fn serve_only(&mut self, board: &mut Board) -> ! {
+        loop {
+            self.serve(board);
+            unsafe { delay_ms(20) };
+        }
     }
 }
 
@@ -760,12 +804,19 @@ impl Service {
 }
 
 pub fn run() -> ! {
+    let mut svc = Service::new();
+    let mut keys = Keys::new();
+    if !cfg!(fp_service) {
+        keys.open(&mut svc.board);
+        keys.serve_only(&mut svc.board);
+    }
+
     st_set(W_STATE, ST_INIT);
     st_set(W_MAGIC, MAGIC);
     fence(Ordering::Release);
 
-    let mut svc = Service::new();
-    if svc.board.init() {
+    keys.open(&mut svc.board);
+    if svc.board.init_sensor(&mut |board| keys.serve(board)) {
         svc.refresh_ids();
         svc.arm_wakeup();
     } else {
@@ -773,13 +824,12 @@ pub fn run() -> ! {
         st_set(W_LAST_ERR, svc.board.last_err);
         st_set(W_MAGIC, MAGIC);
         fence(Ordering::Release);
-        loop {
-            unsafe { delay_ms(200) };
-        }
+        keys.serve_only(&mut svc.board);
     }
 
     svc.publish();
     loop {
+        keys.serve(&mut svc.board);
         svc.poll_commands();
         svc.poll_sensor();
         svc.poll_storage();

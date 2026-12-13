@@ -52,9 +52,15 @@
 //!     written, the new volume made, the record "done". A cut anywhere
 //!     leaves either the old volume (and it is erased again) or nothing
 //!     (and it is a first boot), never "DATA LOST".
+//!   - hardware protection and the recovery code (crypt/keys.rs, crypt/
+//!     recovery.rs), if the owner turned it on: the passcode then needs the
+//!     key store's MAC, which the trusted UI fetches (Storage calls nobody).
+//!     While a recovery copy is there, beside the key block or at
+//!     `SPARE_RECOVERY`, a volume whose root key or key block is damaged is
+//!     CLOSED and waits for the code; it is never erased or made again.
 //! The installed apps' extent goes through the same volume key's APPS
 //! cipher (`apps`): unreadable, as /data, until the volume is open.
-use super::crypt::{self, PinSecret, RootKey, Throttle, VolumeKey};
+use super::crypt::{self, recovery, By, Hw, HwBlob, HwMac, PinSecret, RootKey, Throttle, Verifier, VolumeKey};
 use super::violetfs::{crc32, SealEvent};
 use super::vfsproto::{self as proto, KeyInfo};
 use super::volume::{self, Head};
@@ -182,6 +188,11 @@ pub fn commit_root(d: &mut Disk, key: &RootKey) -> Result<(), &'static [u8]> {
     r.map_err(|_| b"DATA ROOT WRITE" as &[u8])
 }
 
+/// The second recovery copy, in the first megabyte: another block of the
+/// disk than the key block's and the root key's, and after the place record.
+/// Not where the volume itself lies in that megabyte.
+pub const SPARE_RECOVERY: usize = extent::SMALL_FIRST + 8;
+
 /// The label of the Bluetooth service's sealing key (services/bluetooth/
 /// server.rs: its bond store, which travels through the Open Runtime).
 pub const BLUETOOTH_SEAL: &[u8] = b"violet bluetooth seal v1";
@@ -211,6 +222,22 @@ pub struct Mount {
     /// The volume key, once the volume is open.
     key: Option<VolumeKey>,
     throttle: Throttle,
+    /// Checks the passcode of an open, protected volume (None: the key
+    /// store has to, as after a recovery).
+    verifier: Option<Verifier>,
+    /// Opened by the recovery code: SETPIN needs no old passcode.
+    recovered: bool,
+    /// Protection asked for, and the code shown but not typed back yet.
+    staged: Option<Staged>,
+    /// Staged in this life of Storage: it is not promoted before a restart.
+    kept_now: bool,
+}
+struct Staged {
+    pin: PinSecret,
+    blob: HwBlob,
+    mac: HwMac,
+    code: recovery::Code,
+    salt: [u8; 16],
 }
 
 /// What a key request answers: the state, the lock screen's info, and for
@@ -236,6 +263,7 @@ fn answer(state: u64, p: Option<crypt::Params>, text: &[u8]) -> Answer {
         info.failures = p.failures;
         info.iterations = p.pin_iterations;
         info.salt = p.pin_salt;
+        info.hw = p.hw;
     }
     Answer { info, why, why_len }
 }
@@ -262,7 +290,7 @@ pub enum Caller {
 }
 
 pub fn may(who: Caller, r: &proto::Req, data: usize) -> bool {
-    let key = r.op == proto::UNLOCK || r.op == proto::SETPIN;
+    let key = proto::is_key(r.op);
     let apps = r.op == proto::APPS_SEAL || r.op == proto::APPS_CHECK || r.op == proto::DISK_INFO;
     match who {
         Caller::Display => key,
@@ -285,7 +313,7 @@ impl Mount {
         Self::with_plain_volume_policy(cfg!(preserve_plain_volume))
     }
     pub const fn with_plain_volume_policy(preserve_plain_volume: bool) -> Self {
-        Mount { vfs: vfs::Vfs::new(), lent: core::ptr::null_mut(), place: None, root: Root::Missing, preserve_plain_volume, key: None, throttle: Throttle::new() }
+        Mount { vfs: vfs::Vfs::new(), lent: core::ptr::null_mut(), place: None, root: Root::Missing, preserve_plain_volume, key: None, throttle: Throttle::new(), verifier: None, recovered: false, staged: None, kept_now: false }
     }
     pub fn set_root(&mut self, root: Root) {
         self.root = root;
@@ -388,27 +416,70 @@ impl Mount {
             self.lend(d, |m, _| m.apps_tag(r.op, &data[..n], win));
             return true;
         }
-        if r.op != proto::UNLOCK && r.op != proto::SETPIN {
+        if !proto::is_key(r.op) {
             self.lend(d, |m, _| m.vfs.serve(win, len));
             return true;
         }
-        let a = if b - a < proto::ENTROPY {
+        // What follows the KeyInfo: the reason of a CLOSED, or what was asked for.
+        let mut more = [0u8; 4 + crypt::HW_BLOB];
+        let mut more_len = 0;
+        let mut a = if matches!(r.op, proto::UNLOCK | proto::SETPIN) && b - a < proto::ENTROPY {
             closed(b"DATA BAD REQUEST")
         } else {
-            let mut data = [0u8; proto::SETPIN_LEN];
+            let mut data = [0u8; proto::SETPIN_HW_LEN];
             let n = (b - a).min(data.len());
             data[..n].copy_from_slice(&win[a..a + n]);
-            let a = if r.op == proto::UNLOCK { self.unlock(d, &data[..n], now) } else { self.set_pin(d, &data[..n], now) };
+            let given = &data[..n];
+            let a = match r.op {
+                proto::UNLOCK => self.unlock(d, given, now),
+                proto::SETPIN => self.set_pin(d, given, now),
+                proto::HW_KEY => self.hw_key(d, &mut more, &mut more_len),
+                proto::HW_STAGE => self.stage(d, given, now, &mut more, &mut more_len),
+                proto::HW_KEEP => self.keep(d, given),
+                _ => self.recover(d, given),
+            };
             crypt::wipe(&mut data);
             a
         };
+        self.mark(d, &mut a.info);
         // The request's secrets are gone from the window too.
         win[..len].fill(0);
         a.info.encode(&mut win[proto::REPLY..proto::REPLY + proto::KEYINFO]);
-        let why = a.why();
-        win[proto::REPLY + proto::KEYINFO..][..why.len()].copy_from_slice(why);
-        proto::reply(win, 0, 0, a.info.state, proto::KEYINFO + why.len(), false);
+        if more_len == 0 {
+            more_len = a.why_len;
+            more[..a.why_len].copy_from_slice(a.why());
+        }
+        win[proto::REPLY + proto::KEYINFO..][..more_len].copy_from_slice(&more[..more_len]);
+        crypt::wipe(&mut more);
+        proto::reply(win, 0, 0, a.info.state, proto::KEYINFO + more_len, false);
         true
+    }
+    /// What the trusted UI needs to know of protection, whatever was asked.
+    fn mark(&mut self, d: &mut Disk, info: &mut KeyInfo) {
+        info.recovered = self.recovered;
+        info.hw_mac = info.hw && (self.key.is_none() || self.verifier.is_none());
+        info.recovery = self.place.is_some() && self.recovery_copies(d).iter().any(Option::is_some);
+        if let (Some(_), Root::Given(root)) = (self.place, &self.root) {
+            let root = RootKey::new(root.expose());
+            info.hw_staged = self.lend(d, |_, at| matches!(crypt::hw_blob(&mut volume::keyed(Extent(at)), &root), Ok(Some((_, true)))));
+        }
+    }
+    /// The recovery copies: beside the key block, and the spare (none where
+    /// the volume lies in the first megabyte).
+    fn recovery_copies(&mut self, d: &mut Disk) -> [Option<[u8; 512]>; 2] {
+        let spare = self.spare(d).and_then(|at| d.read(at).ok()).filter(recovery::present);
+        [self.lend(d, |_, at| crypt::recovery_copy(&mut volume::keyed(Extent(at))).ok().flatten()), spare]
+    }
+    fn spare(&self, d: &Disk) -> Option<usize> {
+        self.place.filter(|(p, _)| *p != extent::small(d.sectors)).map(|_| SPARE_RECOVERY)
+    }
+    /// Put `s` in the spare's place, or zeros over a spare that is there.
+    fn write_spare(&mut self, d: &mut Disk, s: Option<&[u8; 512]>) -> Result<(), ()> {
+        let Some(at) = self.spare(d) else { return Ok(()) };
+        if s.is_none() && !recovery::present(&d.read(at)?) {
+            return Ok(());
+        }
+        d.commit(at, &mut s.copied().unwrap_or([0; 512]))
     }
 
     /// The device root key, the first time from where `root` says.
@@ -443,9 +514,19 @@ impl Mount {
     /// UNLOCK: open the volume, or check a passcode once it is open.
     fn unlock(&mut self, d: &mut Disk, data: &[u8], now: u64) -> Answer {
         let random: &[u8; proto::ENTROPY] = data[..proto::ENTROPY].try_into().unwrap();
-        let secret = data.get(proto::ENTROPY..proto::ENTROPY + 32).map(|s| PinSecret::new(s.try_into().unwrap()));
+        let word = |at: usize| data.get(at..at + 32).map(|s| s.try_into().unwrap());
+        let secret = word(proto::ENTROPY).map(PinSecret::new);
+        let mac = word(proto::ENTROPY + 32).map(HwMac::new);
+        let kept = self.recovery_copies(d).iter().any(Option::is_some);
         let a = match self.root_key(d, random[48..80].try_into().unwrap()) {
-            Ok((root, new_root)) => self.lend(d, |m, at| m.unlock_lent(at, &root, new_root, random, secret.as_ref(), now)),
+            Ok((root, new_root)) => {
+                let a = self.lend(d, |m, at| m.unlock_lent(at, &root, new_root, random, secret.as_ref(), mac.as_ref(), kept, now));
+                if a.info.formatted {
+                    // Whatever the spare opened is gone.
+                    let _ = self.write_spare(d, None);
+                }
+                a
+            }
             Err(why) => closed(why),
         };
         if a.info.state == proto::CLOSED && self.key.is_none() {
@@ -454,12 +535,21 @@ impl Mount {
         }
         a
     }
-    fn unlock_lent(&mut self, at: *mut *mut Disk, root: &RootKey, new_root: bool, random: &[u8; proto::ENTROPY], secret: Option<&PinSecret>, now: u64) -> Answer {
+    fn unlock_lent(&mut self, at: *mut *mut Disk, root: &RootKey, new_root: bool, random: &[u8; proto::ENTROPY], secret: Option<&PinSecret>, mac: Option<&HwMac>, kept: bool, now: u64) -> Answer {
         let mut keyed = volume::keyed(Extent(at));
         if let Some(open) = self.key.as_ref() {
             // The lock screen's check: counted on the disk, then compared.
-            return match crypt::unlock(&mut keyed, root, secret, &mut self.throttle, now) {
-                Ok(k) if crypt::same(k.expose(), open.expose()) => answer(proto::OPEN, crypt::params(&mut keyed, root).ok(), b""),
+            let by = match &self.verifier {
+                Some(v) => By::Open(open, v),
+                None => By::Unwrap(mac),
+            };
+            return match crypt::unlock_by(&mut keyed, root, secret, by, &mut self.throttle, now) {
+                Ok(k) if crypt::same(k.expose(), open.expose()) => {
+                    if let Some(s) = secret {
+                        self.verifier = Some(Verifier::new(&k, s));
+                    }
+                    answer(proto::OPEN, crypt::params(&mut keyed, root).ok(), b"")
+                }
                 Ok(_) => closed(b"DATA KEY CHANGED"),
                 Err(e) => self.refused(e, &mut keyed, root),
             };
@@ -476,8 +566,14 @@ impl Mount {
         }
         let params = crypt::params(&mut keyed, root);
         let present = head != Head::None || params != Err(crypt::Error::Blank);
+        // A recovery code still opens what is here: nothing is made over it,
+        // whatever else is damaged. (With no header and a blank key block
+        // nothing is: the phone was reset, and only the spare copy is left.)
+        let kept = kept && present;
         let mut made = false;
-        let key = if head == Head::Plain || (new_root && present) {
+        let key = if kept && (head == Head::Plain || new_root) {
+            return closed(b"DATA ROOT LOST");
+        } else if head == Head::Plain || (new_root && present) {
             // An earlier build's plaintext volume, or one under a root key
             // that is gone: erased, never mounted, and made again empty.
             // First the record goes back to "not done", so a re-make that
@@ -510,13 +606,14 @@ impl Mount {
                         self.throttle.prime(kb.failures, now);
                         return answer(proto::LOCKED, Some(kb), b"");
                     }
-                    crypt::unlock(&mut keyed, root, secret, &mut self.throttle, now)
+                    crypt::unlock_by(&mut keyed, root, secret, By::Unwrap(mac), &mut self.throttle, now)
                 }
                 (Head::Ours(_), Err(crypt::Error::Io)) => return closed(b"DATA KEY READ"),
                 (Head::Ours(_), Err(_)) => return closed(b"DATA KEY"),
                 // Nothing made here yet (or making it was cut short): the
                 // first boot.
                 (_, Err(crypt::Error::Io)) => return closed(b"DATA KEY READ"),
+                (_, Err(_)) if kept => return closed(b"DATA KEY"),
                 (_, Err(_)) if fresh => {
                     if let Err(why) = self.keep_root(&mut raw, root, new_root) {
                         return closed(why);
@@ -533,29 +630,48 @@ impl Mount {
             Err(crypt::Error::Invalid) => return closed(b"DATA NO ENTROPY"),
             Err(e) => return self.refused(e, &mut keyed, root),
         };
+        if let Err(why) = self.attach(at, key, fresh, made) {
+            return why;
+        }
+        // Open, and the passcode was right: a switch to protection staged
+        // before this restart takes effect now, if the key store's MAC opens
+        // it too. If it does not, the old block stays in charge.
+        if let (Some(key), Some(secret)) = (&self.key, secret) {
+            if let (Some(mac), false) = (mac, self.kept_now) {
+                let _ = crypt::promote(&mut keyed, root, key, secret, mac);
+            }
+            self.verifier = Some(Verifier::new(key, secret));
+        }
+        let mut a = answer(proto::OPEN, crypt::params(&mut keyed, root).ok(), b"");
+        a.info.formatted = made;
+        a.info.seal = self.seal_event();
+        a
+    }
+    /// Mount the filesystem under the volume key and keep the key.
+    fn attach(&mut self, at: *mut *mut Disk, key: VolumeKey, fresh: bool, made: bool) -> Result<(), Answer> {
         let mut old = Slots(at);
         let legacy: Option<&mut dyn vfs::Legacy> = if fresh { Some(&mut old) } else { None };
         if !self.vfs.attach(Extent(at), key.expose(), legacy, made) {
-            return closed(self.vfs.diag());
+            return Err(closed(self.vfs.diag()));
         }
         // The old files are in: they never go into another volume.
         // (If this write fails the next boot finds them moved anyway.)
-        if fresh {
-            if let Ok(d) = raw.disk() {
+        if let (true, Some((p, _))) = (fresh, self.place) {
+            if let Ok(d) = Extent(at).disk() {
                 let _ = write_record(d, p, true);
             }
             self.place = Some((p, false));
         }
         self.key = Some(key);
-        let mut a = answer(proto::OPEN, crypt::params(&mut keyed, root).ok(), b"");
-        a.info.formatted = made;
-        a.info.seal = match self.vfs.fs().seal.event {
+        Ok(())
+    }
+    fn seal_event(&mut self) -> u8 {
+        match self.vfs.fs().seal.event {
             SealEvent::Off => 0,
             SealEvent::Checked => 1,
             SealEvent::First => 2,
             SealEvent::Reanchored => 3,
-        };
-        a
+        }
     }
     /// A root key made this boot goes on the disk before anything is made
     /// under it; from then on it is the one in use.
@@ -581,7 +697,7 @@ impl Mount {
                 a.info.wait = secs.min(u32::MAX as u64) as u32;
                 a
             }
-            crypt::Error::PinNeeded => answer(proto::LOCKED, p, b""),
+            crypt::Error::PinNeeded | crypt::Error::HwNeeded => answer(proto::LOCKED, p, b""),
             crypt::Error::Io => closed(b"DATA KEY READ"),
             _ => closed(b"DATA KEY"),
         }
@@ -589,31 +705,202 @@ impl Mount {
 
     /// SETPIN: set, change or remove the passcode of the open volume.
     fn set_pin(&mut self, d: &mut Disk, data: &[u8], now: u64) -> Answer {
-        if self.key.is_none() || data.len() != proto::SETPIN_LEN {
+        let flags = data.get(proto::ENTROPY..proto::ENTROPY + 4).map_or(0, |f| proto::le32(f, 0));
+        let hw = flags & proto::KEY_HW != 0;
+        let want = if hw { proto::SETPIN_HW_LEN } else { proto::SETPIN_LEN };
+        let Some(key) = self.key.as_ref().filter(|_| data.len() == want).map(|k| VolumeKey::new(k.expose())) else {
             return closed(b"DATA NOT OPEN");
-        }
+        };
         let random: &[u8; proto::ENTROPY] = data[..proto::ENTROPY].try_into().unwrap();
-        let (root, _) = match self.root_key(d, random[48..80].try_into().unwrap()) {
-            Ok(r) => r,
-            Err(why) => return closed(why),
+        let root = match self.root_key(d, random[48..80].try_into().unwrap()) {
+            Ok((r, false)) => r,
+            other => match self.new_root(d, &key, other.err().unwrap_or(b"DATA ROOT LOST")) {
+                Ok(r) => r,
+                Err(why) => return closed(why),
+            },
         };
         let rest = &data[proto::ENTROPY..];
-        let flags = proto::le32(rest, 0);
         let iterations = proto::le32(rest, 4);
         let salt: [u8; 16] = rest[8..24].try_into().unwrap();
         let old = (flags & proto::KEY_OLD != 0).then(|| PinSecret::new(rest[24..56].try_into().unwrap()));
         let new = (flags & proto::KEY_NEW != 0).then(|| PinSecret::new(rest[56..88].try_into().unwrap()));
         let kek_salt: [u8; 16] = random[80..96].try_into().unwrap();
-        self.lend(d, |m, at| {
+        let store = if hw { hw_part(&rest[88..]) } else { None };
+        if hw != store.is_some() {
+            return closed(b"DATA PIN INVALID");
+        }
+        let recovered = self.recovered;
+        let a = self.lend(d, |m, at| {
             let mut keyed = volume::keyed(Extent(at));
             let pin = new.as_ref().map(|secret| crypt::NewPin { secret, salt, iterations, alnum: flags & proto::KEY_ALNUM != 0 });
-            match crypt::set_pin(&mut keyed, &root, old.as_ref(), pin.as_ref(), &kek_salt, &mut m.throttle, now) {
+            let protected = crypt::params(&mut keyed, &root).is_ok_and(|p| p.hw);
+            if !recovered && !protected {
+                // (Protection is turned on by HW_STAGE, with a recovery code.)
+                if hw {
+                    return closed(b"DATA PIN INVALID");
+                }
+            } else if protected && new.is_some() && !hw && flags & proto::KEY_HW_OFF == 0 {
+                return closed(b"DATA PIN INVALID");
+            }
+            let done = if recovered || protected {
+                let checked = match &m.verifier {
+                    _ if recovered => Ok(()),
+                    Some(v) => crypt::unlock_by(&mut keyed, &root, old.as_ref(), By::Open(&key, v), &mut m.throttle, now).map(|_| ()),
+                    None => Err(crypt::Error::HwNeeded),
+                };
+                let store = store.as_ref().map(|(blob, mac)| Hw { blob, mac });
+                checked.and_then(|_| crypt::rewrap(&mut keyed, &root, &key, pin.as_ref(), store.as_ref(), &kek_salt))
+            } else {
+                crypt::set_pin(&mut keyed, &root, old.as_ref(), pin.as_ref(), &kek_salt, &mut m.throttle, now)
+            };
+            if done.is_ok() {
+                m.verifier = new.as_ref().map(|s| Verifier::new(&key, s));
+                // (a recovery checked no passcode: the old one's delay goes)
+                m.throttle.clear();
+                if !hw {
+                    // A switch not finished was for the old passcode.
+                    let _ = crypt::unstage(&mut keyed);
+                }
+            }
+            if done == Err(crypt::Error::Io) {
+                // Either block may be on the disk: the next check unwraps it.
+                m.verifier = None;
+            }
+            match done {
                 Ok(()) => answer(proto::OPEN, crypt::params(&mut keyed, &root).ok(), b""),
                 Err(crypt::Error::Io) => answer(proto::UNSURE, crypt::params(&mut keyed, &root).ok(), b"DATA KEY WRITE"),
                 Err(crypt::Error::Invalid) => closed(b"DATA PIN INVALID"),
                 Err(e) => m.refused(e, &mut keyed, &root),
             }
+        });
+        if a.info.state == proto::OPEN {
+            self.recovered = false;
+            self.staged = None;
+            if !hw {
+                let _ = self.write_spare(d, None);
+            }
+        }
+        a
+    }
+    /// After a recovery, for a root key that is gone (`why`; with no random
+    /// bytes given, as by the trusted UI, that reads "no entropy"): a new
+    /// one, on the disk. The volume key is safe in this process meanwhile, and the
+    /// recovery copies do not depend on the root key.
+    fn new_root(&mut self, d: &mut Disk, key: &VolumeKey, why: &'static [u8]) -> Result<RootKey, &'static [u8]> {
+        if !self.recovered || !matches!(why, b"DATA ROOT LOST" | b"DATA ROOT DAMAGED" | b"DATA NO ENTROPY") {
+            return Err(why);
+        }
+        let root = RootKey::take(&mut crypt::hmac(key.expose(), &[b"violet root key again v1"]));
+        commit_root(d, &root)?;
+        self.root = Root::Given(RootKey::new(root.expose()));
+        Ok(root)
+    }
+
+    // ---- hardware protection and the recovery code (vfsproto.rs) ----
+
+    /// The root key in use, once UNLOCK found it.
+    fn root_known(&self) -> Option<RootKey> {
+        match &self.root {
+            Root::Given(k) => Some(RootKey::new(k.expose())),
+            _ => None,
+        }
+    }
+    fn hw_key(&mut self, d: &mut Disk, more: &mut [u8], more_len: &mut usize) -> Answer {
+        let Some(root) = self.root_known() else { return closed(b"DATA NO ROOT KEY") };
+        let open = self.key.is_some();
+        self.lend(d, |_, at| {
+            let mut keyed = volume::keyed(Extent(at));
+            match crypt::hw_blob(&mut keyed, &root) {
+                Ok(Some((blob, _))) => {
+                    proto::put32(more, 0, blob.get().len() as u32);
+                    more[4..4 + blob.get().len()].copy_from_slice(blob.get());
+                    *more_len = 4 + crypt::HW_BLOB;
+                    answer(if open { proto::OPEN } else { proto::LOCKED }, crypt::params(&mut keyed, &root).ok(), b"")
+                }
+                Ok(None) => closed(b"DATA NO HW KEY"),
+                Err(_) => closed(b"DATA KEY"),
+            }
         })
+    }
+    fn stage(&mut self, d: &mut Disk, data: &[u8], now: u64, more: &mut [u8], more_len: &mut usize) -> Answer {
+        self.staged = None;
+        let (Some(key), Some(root)) = (self.key.as_ref().map(|k| VolumeKey::new(k.expose())), self.root_known()) else { return closed(b"DATA NOT OPEN") };
+        if data.len() != 32 + proto::HW_PART {
+            return closed(b"DATA BAD REQUEST");
+        }
+        let pin = PinSecret::new(data[..32].try_into().unwrap());
+        let Some((blob, mac)) = hw_part(&data[32..]) else { return closed(b"DATA BAD REQUEST") };
+        let a = self.lend(d, |m, at| {
+            let mut keyed = volume::keyed(Extent(at));
+            match crypt::params(&mut keyed, &root) {
+                Ok(p) if p.pin_set && !p.hw => {}
+                _ => return closed(b"DATA PIN INVALID"),
+            }
+            match crypt::unlock(&mut keyed, &root, Some(&pin), &mut m.throttle, now) {
+                Ok(k) if crypt::same(k.expose(), key.expose()) => answer(proto::OPEN, crypt::params(&mut keyed, &root).ok(), b""),
+                Ok(_) => closed(b"DATA KEY CHANGED"),
+                Err(e) => m.refused(e, &mut keyed, &root),
+            }
+        });
+        if a.info.state == proto::OPEN {
+            let (code, salt) = recovery::draw(&key, mac.expose());
+            more[..proto::CODE].copy_from_slice(code.expose());
+            *more_len = proto::CODE;
+            self.staged = Some(Staged { pin, blob, mac, code, salt });
+        }
+        a
+    }
+    fn keep(&mut self, d: &mut Disk, data: &[u8]) -> Answer {
+        let (Some(s), Some(key), Some(root)) = (self.staged.take(), self.key.as_ref().map(|k| VolumeKey::new(k.expose())), self.root_known()) else {
+            return closed(b"DATA NOT OPEN");
+        };
+        if !recovery::parse(data).is_some_and(|c| crypt::same(c.expose(), s.code.expose())) {
+            self.staged = Some(s);
+            return self.say(d, proto::WRONG, &root);
+        }
+        let copy = recovery::seal(&key, &s.code, &s.salt);
+        // The spare first: the switch is never there without both copies.
+        let written = self.write_spare(d, Some(&copy)).is_ok()
+            && self.lend(d, |_, at| crypt::stage(&mut volume::keyed(Extent(at)), &root, &key, &s.pin, &Hw { blob: &s.blob, mac: &s.mac }, &copy)).is_ok();
+        if !written {
+            let _ = self.lend(d, |_, at| crypt::unstage(&mut volume::keyed(Extent(at))));
+            let _ = self.write_spare(d, None);
+            return closed(b"DATA KEY WRITE");
+        }
+        self.kept_now = true;
+        self.say(d, proto::OPEN, &root)
+    }
+    fn say(&mut self, d: &mut Disk, state: u64, root: &RootKey) -> Answer {
+        self.lend(d, |_, at| answer(state, crypt::params(&mut volume::keyed(Extent(at)), root).ok(), b""))
+    }
+    fn recover(&mut self, d: &mut Disk, data: &[u8]) -> Answer {
+        let copies = self.recovery_copies(d);
+        if copies.iter().all(Option::is_none) {
+            return closed(b"DATA NO RECOVERY");
+        }
+        let found = recovery::parse(data).and_then(|code| copies.iter().flatten().find_map(|s| recovery::open(s, &code)));
+        let wrong = || answer(proto::WRONG, None, b"");
+        let Some(key) = found else { return wrong() };
+        if let Some(open) = &self.key {
+            if !crypt::same(key.expose(), open.expose()) {
+                return wrong();
+            }
+        } else {
+            match self.lend(d, |_, at| volume::head(&mut Extent(at))) {
+                Ok(Head::Ours(_)) => {}
+                Ok(_) => return closed(b"DATA LOST"),
+                Err(why) => return closed(why),
+            }
+            if let Err(why) = self.lend(d, |m, at| m.attach(at, key, false, false)) {
+                return why;
+            }
+        }
+        self.recovered = true;
+        self.verifier = None;
+        match self.root_known() {
+            Some(root) => self.say(d, proto::OPEN, &root),
+            None => answer(proto::OPEN, None, b""),
+        }
     }
 
     /// APPS_SEAL and APPS_CHECK (vfsproto.rs): the installed apps'
@@ -688,6 +975,11 @@ impl Mount {
             r.map(|_| count as u32).map_err(|_| AppsError::Offline)
         })
     }
+}
+/// vfsproto.rs HW_PART: the sealed key and the key store's MAC.
+fn hw_part(b: &[u8]) -> Option<(HwBlob, HwMac)> {
+    let len = proto::le32(b.get(..proto::HW_PART)?, 32) as usize;
+    Some((HwBlob::new(b[36..proto::HW_PART].get(..len)?)?, HwMac::new(b[..32].try_into().unwrap())))
 }
 /// Where /data is this boot, and whether it may be made and filled there.
 fn place(d: &mut Disk) -> Result<(Place, bool), &'static [u8]> {

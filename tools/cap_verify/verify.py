@@ -650,8 +650,8 @@ def _check_theorem_b_scanout_integrity(graph: CapGraph, closure: AuthorityClosur
 def _check_theorem_c_confidentiality(graph: CapGraph, closure: AuthorityClosure) -> TheoremResult:
     """Theorem C: OPEN_RT, OPEN_APP, and PROCMGR have zero direct or transitive
     Read/Write authority to FG_PA_ROOT_KEY, Touch SPI/GPIO/mbox, Display<->Storage
-    passcode page, UFSHCI/UFS DMA, Sentinel private/key memory, BT seal key, and
-    Fingerprint MMIO/TA/SHM/SMC/DB window."""
+    passcode page, UFSHCI/UFS DMA, Sentinel private/key memory, BT seal key,
+    Display<->Fingerprint key page, and Fingerprint MMIO/TA/SHM/SMC/DB window."""
     violations: List[Violation] = []
     notes: List[str] = []
     # Subjects that must NEVER have authority over these secrets
@@ -669,7 +669,7 @@ def _check_theorem_c_confidentiality(graph: CapGraph, closure: AuthorityClosure)
         ("Bluetooth sealing key (STORAGE_BT_KEY)", graph.objects_by_tag("storage_bt_key"), {"STORAGE", "BT"}),
     ]
 
-    if graph.features.get("FOGONA_FP_SERVICE"):
+    if graph.features.get("FOGONA_KEY_SERVICE"):
         fp_storage_wins = [
             o
             for o in graph.objects_by_tag("fp_shared")
@@ -677,11 +677,17 @@ def _check_theorem_c_confidentiality(graph: CapGraph, closure: AuthorityClosure)
         ]
         sensitive_categories.extend(
             [
-                ("Fingerprint MMIO GPIOs", graph.objects_by_tag("fp_mmio"), {"FINGERPRINT"}),
-                ("Fingerprint TA (FG_PA_FP_TA)", graph.objects_by_tag("fp_ta"), {"FINGERPRINT"}),
+                ("Display<->Fingerprint key page", graph.objects_by_tag("key_page"), {"DISPLAY", "FINGERPRINT"}),
                 ("Fingerprint SHMBridge (FG_PA_FP_SHM)", graph.objects_by_tag("fp_shm"), {"FINGERPRINT"}),
                 ("Fingerprint private image/stack", graph.objects_by_tag("fp_private"), {"FINGERPRINT"}),
                 ("Fingerprint<->Storage template DB window", fp_storage_wins, {"FINGERPRINT", "STORAGE"}),
+            ]
+        )
+    if graph.features.get("FOGONA_FP_SERVICE"):
+        sensitive_categories.extend(
+            [
+                ("Fingerprint MMIO GPIOs", graph.objects_by_tag("fp_mmio"), {"FINGERPRINT"}),
+                ("Fingerprint TA (FG_PA_FP_TA)", graph.objects_by_tag("fp_ta"), {"FINGERPRINT"}),
             ]
         )
 
@@ -1008,7 +1014,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--profile",
         choices=("full", "daily", "minimal"),
         default="full",
-        help="Fogona feature profile (full = WLAN+DailyAudio+FP+GPU, daily = WLAN+DailyAudio, minimal = base)",
+        help="Fogona feature profile (full = WLAN+DailyAudio+FP+GPU, daily = WLAN+DailyAudio, minimal = base; the key service is in all)",
     )
     parser.add_argument("--capdl", type=Path, default=None, help="Write CapDL (.cdl) output to this path")
     parser.add_argument("--json", type=Path, default=None, help="Write JSON verification report to this path")

@@ -357,7 +357,21 @@ def make_vrk(path):
     path.write_bytes(blob)
 
 
-def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmware=None, speaker_acdb=None, speaker_profile=None, audio_bench=False, cores=8, fp_probe=False, fp_service=False, fp_radio_raw=None, gpu_firmware=None, gpu_zap_dir=None, ipa_firmware=None, firmware_source="ufs", allow_any_signed_modem=True, initfs_layout="auto"):
+def key_probe_header(log):
+    """loader/key_probe.c's key_probe_saved.h: what the first run printed to
+    the RAM log (`log`, as `fogona-host log` saved it), or nothing."""
+    text = log.read_text(errors="replace") if log is not None else ""
+    parts = []
+    for name in ("blob", "mac", "handle"):
+        data = bytes.fromhex("".join(re.findall(rf"^kp: {name} ([0-9a-f]+)\s*$", text, re.M)))
+        if log is not None and not data and name != "handle":
+            raise ValueError(f"{log} has no saved {name}")
+        # One byte more than the data, so that nothing saved is still an array.
+        parts.append(f"static const uint8_t kp_saved_{name}[] = {{{''.join(f'{b},' for b in data)}0}};\n")
+    return "#pragma once\n#include <stdint.h>\n" + "".join(parts)
+
+
+def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmware=None, speaker_acdb=None, speaker_profile=None, audio_bench=False, cores=8, fp_probe=False, fp_service=False, key_probe=False, key_probe_saved=None, fp_radio_raw=None, gpu_firmware=None, gpu_zap_dir=None, ipa_firmware=None, firmware_source="ufs", allow_any_signed_modem=True, initfs_layout="auto"):
     if firmware_source not in ("ufs", "embed"):
         raise ValueError(f"unsupported firmware_source: {firmware_source!r}")
     if initfs_layout not in ("auto", "image", "ramdisk"):
@@ -423,6 +437,14 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         # Wi-Fi image without it boots fine and silently has no microphone.
         raise ValueError("a Wi-Fi image needs --audio-firmware, --speaker-acdb and --speaker-profile")
     daily_audio = wlan_firmware is not None
+    if key_probe:
+        if wlan_firmware is not None or audio_firmware is not None or fp_probe or fp_service:
+            raise ValueError("--key-probe is a bare image: use --no-radio, without --fp-probe or --fp-service")
+        # Storage in this image never opens the disk (ufs.rs `no_disk`).
+        os.environ["VIOLET_FOGONA_NO_DISK"] = "1"
+        (out / "key_probe_saved.h").write_text(key_probe_header(key_probe_saved))
+    else:
+        os.environ.pop("VIOLET_FOGONA_NO_DISK", None)
     radio_objects = []
     if audio_bench:
         if not daily_audio:
@@ -430,9 +452,13 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         defines.append("-DFOGONA_AUDIO_BENCH")
     if daily_audio:
         defines.append("-DFOGONA_DAILY_AUDIO")
+    # The key service (services/fingerprint, component 30) is in every image but the
+    # trial that does the same from the loader. --fp-service adds the sensor to it.
     fp_objects = []
     if fp_service:
         defines.append("-DFOGONA_FP_SERVICE")
+    if not key_probe:
+        defines.append("-DFOGONA_KEY_SERVICE")
         fp_smc_obj = out / "component-fp_smc.c.o"
         run(common + incs + defines + [
             "-DVIOLET_COMPONENT", "-I", out, "-I", platform_include, "-I", HERE,
@@ -482,10 +508,14 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         radio_backend=HERE / "radio.rs", radio_objects=radio_objects,
         audio_backend=HERE / "audio.rs" if daily_audio else None,
         camera_backend=HERE / "camera.rs",
-        fingerprint_backend=HERE / "fingerprint.rs" if fp_service else None,
-        fingerprint_objects=fp_objects,
+        fingerprint_backend=None if key_probe else HERE / "fingerprint.rs",
+        fingerprint_objects=fp_objects, fingerprint_sensor=fp_service,
         gpu_backend=HERE / "gpu.rs" if gpu_firmware is not None else None,
     )
+    from package_format import unpack
+    if not key_probe and 30 not in unpack((out / "catalog.bin").read_bytes(), limit=1 << 22):
+        # VIOLET_CATALOG_SKIP, say. A phone whose disk needs its key would not open it.
+        raise SystemExit("the image has no key service (component 30, services/fingerprint)")
 
     # 2. Build the Supervisor root task with built-in catalog and Fogona board wiring.
     (out / "catalog.S").write_text(
@@ -789,6 +819,8 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         loader_flags.append("-DFOGONA_FP_PROBE")
     if fp_service:
         loader_flags.append("-DFOGONA_FP_SERVICE")
+    if key_probe:
+        loader_flags.append("-DFOGONA_KEY_PROBE")
     if gpu_firmware is not None:
         loader_flags += ["-DFOGONA_GPU"]
     run(loader_flags + ["-c", HERE / "loader/head.S", "-o", "loader-head.o"])
@@ -824,6 +856,9 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
     if fp_probe:
         run(loader_flags + ["-Wall", "-Wextra", "-Werror", "-c", HERE / "loader/fp_probe.c", "-o", "loader-fp-probe.o"])
         loader_objects.append("loader-fp-probe.o")
+    if key_probe:
+        run(loader_flags + ["-Wall", "-Wextra", "-Werror", "-I", out, "-c", HERE / "loader/key_probe.c", "-o", "loader-key-probe.o"])
+        loader_objects.append("loader-key-probe.o")
     if audio_firmware is not None:
         run(loader_flags + ["-DFOGONA_AUDIO_DSP", "-c", HERE / "loader/modem.c", "-o", "loader-adsp.o"])
         loader_objects.append("loader-adsp.o")
@@ -923,7 +958,11 @@ def main():
     p.add_argument("--speaker-acdb", type=Path, help="include the factory speaker device graph in the audio trial")
     p.add_argument("--speaker-profile", type=Path, help="use RETUS Music presets for daily speakers with WLAN, or for the standalone tone")
     p.add_argument("--fp-probe", action="store_true", help="include Phase 1 read-only UFS/GPIO/QSEECOM fingerprint probe in the EL1 loader")
-    p.add_argument("--fp-service", action="store_true", help="include Phase 2 isolated FINGERPRINT seL4 service and RO TA staging")
+    p.add_argument("--fp-service", action="store_true", help="add the fingerprint sensor's secure application to the FINGERPRINT service (which is in every image, for the key store)")
+    p.add_argument("--key-probe", action="store_true",
+                   help="RAM trial: ask the secure world for a key from the EL1 loader; this image never opens the disk (needs --no-radio)")
+    p.add_argument("--key-probe-saved", type=Path, metavar="LOG",
+                   help="with --key-probe: check the key an earlier run printed to this saved RAM log")
     p.add_argument("--fp-radio-raw", type=Path, help="override stock fogona radio.raw path for --fp-probe/--fp-service TA extraction")
     p.add_argument("--no-gpu", action="store_true", help="omit Adreno 610 firmware and GPU service bring-up")
     p.add_argument("--gpu-firmware", type=Path, help="directory containing Adreno 610 SQE firmware (a630_sqe.fw, and default for a610_zap.{mdt,b02})")
@@ -937,6 +976,10 @@ def main():
     p.add_argument("--initfs-layout", choices=("auto", "image", "ramdisk"), default="auto",
                    help="place initfs.cpio in Image when below 0x44bdf000 (auto, default), force image, or boot v4 ramdisk (for OTA / stubbed init_boot)")
     args = p.parse_args()
+    if args.key_probe and not args.no_radio:
+        p.error("--key-probe needs --no-radio")
+    if args.key_probe_saved is not None and not args.key_probe:
+        p.error("--key-probe-saved needs --key-probe")
     if not 1 <= args.cores <= 8:
         p.error("--cores must be between 1 and 8")
     if args.no_gpu and (args.gpu_firmware is not None or args.gpu_zap_dir is not None):
@@ -966,7 +1009,7 @@ def main():
                 if args.gpu_zap_dir is None and zap_dir != cand:
                     args.gpu_zap_dir = zap_dir
                 break
-    build(args.out, timeout_sec=args.timeout_sec, skip_initfs=args.skip_initfs, wlan_firmware=args.wlan_firmware, audio_firmware=args.audio_firmware, speaker_acdb=args.speaker_acdb, speaker_profile=args.speaker_profile, audio_bench=args.audio_bench, cores=args.cores, fp_probe=args.fp_probe, fp_service=args.fp_service, fp_radio_raw=args.fp_radio_raw, gpu_firmware=args.gpu_firmware, gpu_zap_dir=args.gpu_zap_dir, ipa_firmware=args.ipa_firmware, firmware_source=args.firmware_source, allow_any_signed_modem=args.allow_any_signed_modem, initfs_layout=args.initfs_layout)
+    build(args.out, timeout_sec=args.timeout_sec, skip_initfs=args.skip_initfs, wlan_firmware=args.wlan_firmware, audio_firmware=args.audio_firmware, speaker_acdb=args.speaker_acdb, speaker_profile=args.speaker_profile, audio_bench=args.audio_bench, cores=args.cores, fp_probe=args.fp_probe, fp_service=args.fp_service, key_probe=args.key_probe, key_probe_saved=args.key_probe_saved, fp_radio_raw=args.fp_radio_raw, gpu_firmware=args.gpu_firmware, gpu_zap_dir=args.gpu_zap_dir, ipa_firmware=args.ipa_firmware, firmware_source=args.firmware_source, allow_any_signed_modem=args.allow_any_signed_modem, initfs_layout=args.initfs_layout)
 
 
 if __name__ == "__main__":

@@ -20,9 +20,12 @@ mod kat;
 pub mod kdf;
 mod keys;
 pub mod provision;
+pub mod recovery;
 mod sha;
 mod xts;
 
+#[allow(unused_imports)]
+pub use keys::{challenge, hw_blob, promote, recovery_copy, rewrap, stage, unlock_by, unstage, By, Hw, HwBlob, HwMac, Verifier, HW_BLOB};
 #[allow(unused_imports)]
 pub use keys::{backoff_secs, format, params, set_pin, unlock, unlock_or_format, Error, NewPin, Params, PinSecret, RootKey, Secret, Throttle, VolumeKey, APPS, DATA, HEADER_SECTORS};
 #[allow(unused_imports)]

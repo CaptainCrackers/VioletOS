@@ -33,6 +33,77 @@ use scene::{Rect, W};
 /// runtime/open/sys.rs SLOT_DISPLAY: the Open Runtime's capability to Display.
 pub const SLOT_DISPLAY: u32 = 14;
 
+/// The phone's hardware key store behind the shipped page
+/// (services/fingerprint/keypage.rs), as Display sees it: its answers are
+/// the page's, its secret never leaves it. It belongs to the phone, not to a
+/// boot: `World::reboot` keeps it, `set_key_store` gives the phone one.
+#[derive(Clone)]
+pub struct KeyStore {
+    pub phone: [u8; 32],
+    /// This is the key service's first life since the phone started.
+    pub cold: bool,
+    /// It answers nothing at all.
+    pub silent: bool,
+    /// It takes no key it made before (other firmware).
+    pub refuses: bool,
+    pub made: u32,
+    pub used_ns: Option<u64>,
+    pub uses: u32,
+}
+impl KeyStore {
+    pub fn new(phone: u8) -> KeyStore {
+        KeyStore { phone: [phone; 32], cold: true, silent: false, refuses: false, made: 0, used_ns: None, uses: 0 }
+    }
+    fn mac(&self, parts: &[&[u8]]) -> [u8; 32] {
+        crate::storage::crypt::hmac(&self.phone, parts)
+    }
+    /// The service's side of the page (services/fingerprint/process.rs).
+    fn serve(&mut self, page: &server::keypage::Page) {
+        use server::keypage::*;
+        page.announce(true, self.cold);
+        if self.silent {
+            return;
+        }
+        let Some(r) = page.take() else { return };
+        let now = clock::now_ns();
+        let mut a = Answer::fail(FAILED);
+        let mut blob = r.blob[..r.len].to_vec();
+        if r.op == MAKE {
+            self.made += 1;
+            blob = [&self.made.to_le_bytes()[..], &[0x5e; 154]].concat();
+            let seal = self.mac(&[b"seal", &blob]);
+            blob.extend(seal);
+            self.used_ns = None;
+        }
+        let (body, seal) = blob.split_at(blob.len().saturating_sub(32));
+        if r.op == 0 {
+            // Withdrawn: FAILED.
+        } else if self.refuses && r.op == USE || seal != self.mac(&[b"seal", body]) {
+            a.status = REFUSED;
+        } else if let Some(left) = self.used_ns.map(|t| (INTERVAL as u64 * 1_000_000_000).saturating_sub(now - t)).filter(|&l| l > 0) {
+            a.status = TOO_SOON;
+            a.wait = left.div_ceil(1_000_000_000) as u32;
+        } else {
+            a.status = DONE;
+            a.mac = self.mac(&[&blob, &r.message]);
+            self.used_ns = Some(now);
+            self.uses += 1;
+            if r.op == MAKE {
+                a.blob[..blob.len()].copy_from_slice(&blob);
+                a.len = blob.len();
+            }
+        }
+        page.answer(r.seq, &a);
+    }
+}
+thread_local!(static KEY_STORE: RefCell<Option<KeyStore>> = const { RefCell::new(None) });
+pub fn set_key_store(k: Option<KeyStore>) {
+    KEY_STORE.with(|s| *s.borrow_mut() = k);
+}
+pub fn key_store<R>(f: impl FnOnce(&mut KeyStore) -> R) -> R {
+    KEY_STORE.with(|s| f(s.borrow_mut().as_mut().expect("the phone has a key store")))
+}
+
 pub struct Board {
     /// Scanout: the frame, then the tail words.
     pub screen: Vec<u32>,
@@ -56,6 +127,7 @@ pub struct Board {
     pub ring: VecDeque<(i32, i32, bool)>,
     pub ring_live: bool,
     window: Vec<u8>,
+    key_page: Vec<u32>,
 }
 
 impl Hardware for Board {
@@ -133,6 +205,16 @@ impl server::Board for Board {
     fn key_send(&mut self, len: usize) -> u32 {
         crate::storage::serve_display(&mut self.window, len)
     }
+    fn key_page(&mut self) -> Option<server::keypage::Page> {
+        KEY_STORE.with(|s| {
+            let mut s = s.borrow_mut();
+            let store = s.as_mut()?;
+            // Safety: one page, Display's and the key store's here, as long as the board.
+            let page = unsafe { server::keypage::Page::new(self.key_page.as_mut_ptr().cast()) };
+            store.serve(&page);
+            Some(page)
+        })
+    }
     fn kdf_iterations(&mut self) -> u32 {
         // The phone times kdf::PROBE iterations on its clock; this clock
         // stands still, so the key block's least count.
@@ -165,6 +247,12 @@ thread_local!(static DISPLAY: RefCell<Option<(server::Display, Board)>> = const 
 /// Display starts with the phone (a boot: nothing of the last one is kept),
 /// behind the Open Runtime's capability.
 pub fn start() {
+    // The secure world starts again too, and its clock with it.
+    KEY_STORE.with(|s| {
+        if let Some(k) = s.borrow_mut().as_mut() {
+            k.used_ns = None;
+        }
+    });
     let board = Board {
         screen: vec![0; PIXELS + TAIL_WORDS],
         surface: vec![0; PIXELS],
@@ -178,6 +266,7 @@ pub fn start() {
         ring: VecDeque::new(),
         ring_live: false,
         window: vec![0; 4096],
+        key_page: vec![0; 1024],
     };
     DISPLAY.with(|d| *d.borrow_mut() = Some((server::Display::new(), board)));
     crate::kernel::ipc::serve(SLOT_DISPLAY, |m| with(|d, b| d.call(b, server::OPEN, m)));

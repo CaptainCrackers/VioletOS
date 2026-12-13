@@ -1472,6 +1472,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
     standalone_rust: list[tuple[str, str, str, list[str], list[str], list[str] | None, int]] = [
         ("fogona_radio", "targets/moto-g-play-2024/wlan/service_host.rs", "build/tests/fogona-radio", [], [], None, 10),
         ("mic", "services/audio/mic.rs", "build/tests/mic", [], [], None, 15),
+        ("key_service", "services/fingerprint/tests/host.rs", "build/tests/key_service", [], [], None, 15),
         ("protect", "services/audio/protect.rs", "build/tests/protect", [], [], None, 15),
         ("power_policy", "services/power/policy.rs", "build/tests/power_policy", [], [], None, 15),
         ("power_motor", "services/power/motor.rs", "build/tests/power_motor", [], [], None, 15),
@@ -1585,6 +1586,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
         ("ellis_park", ["targets/moto-g-pure/test_ellis_park.c"], "build/tests/bootchain/ellis-park", [*sys_c_flags, "-Werror", "-pthread"]),
         ("radio_memory", ["targets/moto-g-pure/test_radio_memory.c"], "build/tests/bootchain/radio-memory", ["-std=c11", "-Wall", "-Wextra", "-Werror"]),
         ("fogona_mmu", ["targets/moto-g-play-2024/test_fg_mmu.c"], "build/tests/bootchain/fogona-mmu", ["-std=c11", "-Wall", "-Wextra", "-Werror"]),
+        ("fogona_key_msg", ["targets/moto-g-play-2024/test_key_msg.c"], "build/tests/bootchain/fogona-key-msg", ["-std=c11", "-Wall", "-Wextra", "-Werror"]),
     ]
     for name, srcs, outp, flags in c_tests:
         add_cc_test(dag, cas, cc_bin, name, [REPO / s for s in srcs], REPO / outp, flags)
