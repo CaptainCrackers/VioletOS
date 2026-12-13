@@ -36,6 +36,8 @@ import release_pipeline  # noqa: E402
 
 def _make_thin_arm64_binary(dst: Path) -> None:
     """Compile a minimal thin arm64 Mach-O executable with zero /Users paths."""
+    if sys.platform != "darwin":
+        raise unittest.SkipTest("needs the macOS toolchain to build a Mach-O")
     subprocess.run(
         ["/usr/bin/cc", "-arch", "arm64", "-x", "c", "-", "-o", str(dst)],
         input=b"int main(void) { return 0; }\n",
@@ -67,6 +69,7 @@ def _make_minimal_app(root: Path, *, binary_src: Path | None = None) -> Path:
 
 
 class ScanMacosBundleTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "darwin", "compares with lipo and otool on macOS binaries")
     def test_macho_parity_universal_and_thin(self) -> None:
         for cand in (Path("/usr/bin/true"), Path("/usr/bin/python3")):
             if not cand.is_file():

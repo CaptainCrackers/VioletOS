@@ -318,6 +318,8 @@ The target is the whole loop in under 10 minutes. `make test-local` as one comma
 
 **Write a host integration test, not a QEMU suite.** A new QEMU suite builds its own image and boots it, serially, and eleven of them had grown to about 15 minutes. A test in `tests/integration` builds its own phone in memory, runs in milliseconds beside the others and runs in CI. Use QEMU only for what a host cannot show (real page tables, real signal delivery, the boot path), and add it to [test_system.py](targets/qemu/test_system.py) within its two boots. [docs/test-map.md](docs/test-map.md) lists where every assertion of the old suites went, including the few that were dropped and why.
 
+**A Python host test is any file named `test_*.py`.** `make test-unit` finds them by name and runs each as `python3 <file>` from the repository root, so a new one needs no entry anywhere; it runs its own tests when run that way (`if __name__ == "__main__": unittest.main()`). A file that exits 0 having run no test fails (unittest must report a test run; a script that checks things itself must print its result), and one whose tests all skipped is named in the run's last line. It must run in seconds without a phone or the network; one that needs macOS, a phone or a tool CI's Linux runner lacks skips itself with a one-line reason (`unittest.skipUnless`). The scripts that boot QEMU (`targets/qemu` and a few others) are left out by name in `NOT_HOST_TESTS` in [tools/run_unit_tests.py](tools/run_unit_tests.py).
+
 The older suites (`test-open`, `test-audio`, `test-memory`, `test-wifi-app`, `test-ladybird`, `test-shield`, `test-agent`, `test-packages`, ...) are separate local targets outside the loop: run the one for the area you changed.
 
 ## Continuous integration

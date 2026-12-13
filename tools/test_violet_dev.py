@@ -648,6 +648,9 @@ class TestIntegrationWorktree(unittest.TestCase):
             repo = base_dir / "repo"
             repo.mkdir()
             self._git(repo, "init", "-b", "main")
+            # violet_dev's own merge commits need an identity; a CI runner has none.
+            self._git(repo, "config", "user.name", "Test")
+            self._git(repo, "config", "user.email", "test@example.com")
             (repo / "base.txt").write_text("base\n", encoding="utf-8")
             self._git(repo, "add", "base.txt")
             self._git(repo, "commit", "-m", "init")
