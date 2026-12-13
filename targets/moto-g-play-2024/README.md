@@ -555,7 +555,7 @@ Home and Settings also have keys of their own about the system: **Install** and
 **Try it first** on an offer, the official update, **Keep** and **Go back**. None is
 accepted within a minute of a touch from the cable, or of the cable letting go of
 a finger it held (`error touch the phone`); the app then asks for a tap by hand a
-minute later. **Go back now**, for a system that is only tried, says the same,
+minute later, on the card that was tapped or, in Settings, by the key’s name. **Go back now**, for a system that is only tried, says the same,
 though it is an ordinary restart, which a computer may ask for anyway. What
 Display asks afterwards, to install, try, keep or go back, the cable neither
 sees nor answers.
@@ -774,6 +774,11 @@ other slot’s record cannot be read, it fails rather than marks, and
 yes on Display marks the slot as above, and both GPT copies are read back.
 [USB access](#usb-access) is in the key block, which belongs to no slot: both
 systems have one switch, and a change made during a try stays after going back.
+That holds between systems that have the switch. One built before it does not
+look at it and answers the cable as before, and clears the setting when it is
+unlocked with a passcode: back on this one, USB access is off until it is turned
+on again. `tools/owner_os.py source` therefore says `tries` only of a checkout
+that has both.
 
 - An older system knows no tries and marks itself, so it stays without asking.
   The other slot is untouched, and Settings still goes back.
