@@ -58,6 +58,7 @@ fn status() -> Status {
     // what the shield does is asked only while it is on: the page shows it then alone
     let on = sh.get("on").is_some_and(|v| v == "1");
     let screen = violet::fields(&violet::sys("screen-access status"));
+    let usb = violet::fields(&violet::sys("usb"));
     let (fp_ready, fp_enrolled, fp_unlock) = fingerprint::probe_summary();
     let mut out = Status {
         shield_mode: if on { pages::parse_shield_mode(&violet::sys("shield-mode")) } else { None },
@@ -90,6 +91,8 @@ fn status() -> Status {
         fp_unlock,
         update_ready: false,
         agent_paired: violet::sys("get agent.ui").starts_with("1|"),
+        usb_here: usb.get("here").is_some_and(|v| v == "1"),
+        usb_on: usb.get("on").is_some_and(|v| v == "1"),
         screen_access: screen.get("on").is_some_and(|v| v == "1"),
         screen_pair_ready: screen.get("paired").is_some_and(|v| v == "1"),
         screen_save_failed: screen.get("save_failed").is_some_and(|v| v == "1"),
@@ -120,6 +123,8 @@ struct App {
     /// The system's keypad was asked to set or remove the passcode: what it was before.
     passcode_asked: Option<(&'static str, bool)>,
     screen_access_asked: bool,
+    /// USB access went off and that was not saved.
+    usb_unsaved: bool,
     /// The connection test (Settings › Mobile data › Test the connection).
     test: nettest::Test,
 }
@@ -172,6 +177,8 @@ impl App {
         }
         // the application whose page is open: what it may use
         self.status.uses = self.menu.app().map(|name| pages::Uses { may: pages::parse_uses(&violet::sys(&pages::uses_command(&name))), name });
+        self.usb_unsaved &= !self.status.usb_on;
+        self.status.usb_unsaved = self.usb_unsaved;
         self.status.relay_on = self.relay_on;
         self.status.code = self.code.clone();
         self.status.update_ready = self.updates.ready();
@@ -218,6 +225,20 @@ impl App {
                     "error revocation not saved" => self.menu.tell("Screen access is off for now", "Could not save Off for the next restart"),
                     "error pair first" => self.menu.tell("Pair Violet Agent with your Mac first", ""),
                     _ => self.menu.tell("Could not change screen access", "Try again in a moment"),
+                }
+                self.refresh();
+            }
+            // On is Display's question, over this screen: what came of it is read when Settings is
+            // in front again. Off needs nothing.
+            Action::Usb(on) => {
+                let answer = violet::sys(if on { "usb on" } else { "usb off" });
+                println!("settings: usb access {} -> {answer}", if on { "on" } else { "off" });
+                match answer.as_str() {
+                    "ok" => self.usb_unsaved = false,
+                    "ok pending" => {}
+                    "error not saved" => self.usb_unsaved = true,
+                    "error no storage" => self.menu.tell("Could not change USB access", "This phone has no storage to keep it on"),
+                    _ => self.menu.tell("Could not change USB access", "Try again in a moment"),
                 }
                 self.refresh();
             }
@@ -720,6 +741,7 @@ fn main() {
         relay_on,
         passcode_asked: None,
         screen_access_asked: false,
+        usb_unsaved: false,
         test: nettest::Test::default(),
     };
     if saved.is_empty() {
@@ -1020,6 +1042,7 @@ mod swipe_back {
             relay_on: false,
             passcode_asked: None,
             screen_access_asked: false,
+        usb_unsaved: false,
             test: nettest::Test::default(),
         }
     }
