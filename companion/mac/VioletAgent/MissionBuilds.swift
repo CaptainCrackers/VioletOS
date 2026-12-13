@@ -315,9 +315,18 @@ struct MissionSync {
 /// on the way it is asked for again.
 struct HelloWatch {
     private var due = Date.distantFuture
+    private var first = true
 
-    mutating func connected(at now: Date) { due = now + 5 }
-    mutating func heard() { due = .distantFuture }
+    mutating func connected(at now: Date) {
+        due = now + 5
+        first = true
+    }
+    /// Whether it is this connection's first: one that was only slow comes again, as the answer to the question.
+    @discardableResult mutating func heard() -> Bool {
+        defer { first = false }
+        due = .distantFuture
+        return first
+    }
 
     /// Whether to ask now: after 5 s, then every 10. A phone that does not know the question ignores it.
     mutating func ask(at now: Date) -> Bool {

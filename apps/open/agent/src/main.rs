@@ -1081,7 +1081,11 @@ impl Agent {
                 }
             }
             "dictation" => self.dictation_reply(&v),
-            "hello_again" => self.say_hello(),
+            // (what goes with each hello was lost with it)
+            "hello_again" => {
+                self.say_hello();
+                self.os_session();
+            }
             "builds" => {
                 if let Some(sequence) = self.builds.take(&v) {
                     self.tell_failed_builds();

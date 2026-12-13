@@ -3456,7 +3456,7 @@ final class AgentModel: ObservableObject {
             if o["version"] != nil {
                 ownerOSPhone = OwnerOSPhone(hello: o)
                 phoneHello = true
-                helloWatch.heard()
+                let firstHello = helloWatch.heard()
                 phoneHelloDone = true
                 phoneTakesBuilds = o["build_snapshot"] != nil
                 tellPhoneBuilds()
@@ -3473,7 +3473,8 @@ final class AgentModel: ObservableObject {
                     )
                 }
                 deliverReadyMission()
-                if phone?.isEmulator != true, let peer = phone?.key {
+                // (an offer sent twice would take the owner's tap on the first one back)
+                if firstHello, phone?.isEmulator != true, let peer = phone?.key {
                     let macName = Host.current().localizedName ?? "Your Mac"
                     let baseVersion = o["version"] as? Int ?? 0
                     host.promotionService.flushQueuedOffers(

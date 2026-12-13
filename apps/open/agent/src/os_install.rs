@@ -1963,6 +1963,9 @@ mod tests {
         b.a.session = session;
         b.a.os_session();
         assert_eq!(accepts(&mut b), [(json!("os_full"), json!(true))]);
+        // lost with the hello: it is said again with the next
+        b.a.on_json(json!({"t": "hello_again"}));
+        assert_eq!(accepts(&mut b), [(json!("os_full"), json!(true))]);
         // not once the Mac has sent it
         b.a.on_json(message("o1", &image(8)));
         b.a.os_session();
