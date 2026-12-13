@@ -49,6 +49,16 @@ pub enum OfferState {
     Ready,
     Installing(u8),
     Failed,
+    // Of a whole system only (the Agent's os_install.rs):
+    /// Display asks for the owner's yes, or will once the phone is unlocked.
+    Approving,
+    Verifying(u8),
+    /// It is the next start: a tap restarts.
+    Restart,
+    /// It did not start, and the system from before is back.
+    RolledBack,
+    /// It runs, but has not reached the Mac since it started.
+    Unreachable,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,22 +72,73 @@ pub struct Offer {
     pub base_version: Option<u32>,
     pub local_seq: Option<u64>,
     pub requires_restart: bool,
+    /// A whole system, not apps over this one: the Mac builds it once the owner asks for it.
+    pub whole: bool,
+    /// The owner asked for it already.
+    pub accepted: bool,
+}
+
+/// What a tap on the card does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tap {
+    Accept,
+    Sheet,
+    Restart,
+    Nothing,
 }
 
 impl Offer {
     pub fn height(&self) -> f32 {
         match self.state {
-            OfferState::Building(_) | OfferState::Installing(_) => HEIGHT_PROGRESS,
-            OfferState::Ready | OfferState::Failed => HEIGHT,
+            OfferState::Building(_) | OfferState::Installing(_) | OfferState::Verifying(_) => HEIGHT_PROGRESS,
+            _ => HEIGHT,
         }
-    }
-
-    pub fn is_installing(&self) -> bool {
-        matches!(self.state, OfferState::Installing(_))
     }
 
     pub fn is_building(&self) -> bool {
         matches!(self.state, OfferState::Building(_))
+    }
+
+    /// An app goes on Home with one tap; a system never without the sheet first.
+    pub fn tap(&self) -> Tap {
+        match (self.state, self.kind) {
+            (OfferState::Building(_), OfferKind::Os) if self.accepted => Tap::Nothing,
+            (OfferState::Building(_) | OfferState::Ready | OfferState::Failed, OfferKind::App) => Tap::Accept,
+            (OfferState::Building(_) | OfferState::Ready | OfferState::Failed | OfferState::Unreachable, _) => Tap::Sheet,
+            (OfferState::Restart, _) => Tap::Restart,
+            _ => Tap::Nothing,
+        }
+    }
+
+    /// The card has no × once the system is the next start, nor while it runs on trial: the Agent
+    /// keeps both.
+    pub fn dismissible(&self) -> bool {
+        self.state != OfferState::Restart && !self.on_trial()
+    }
+
+    /// It runs, but is not kept yet. The Agent has words for this check and none for the read-back
+    /// before the restart (its os_install.rs `look_os` and `stand`).
+    fn on_trial(&self) -> bool {
+        self.whole && matches!(self.state, OfferState::Verifying(_)) && !self.summary.is_empty()
+    }
+
+    /// The other boot slot is this system's now: an official update has to wait.
+    pub fn holds_the_slot(&self) -> bool {
+        matches!(self.state, OfferState::Approving | OfferState::Verifying(_) | OfferState::Restart) || self.whole && matches!(self.state, OfferState::Installing(_))
+    }
+
+    /// The owner said yes: what the card shows until the Agent has heard it.
+    pub fn accept(mut self) -> Self {
+        self.accepted = true;
+        if self.whole {
+            self.state = OfferState::Building(0);
+            self.summary = "Your Mac is building it".into();
+        } else if self.is_building() {
+            self.summary = "Installing when ready\u{2026}".into();
+        } else {
+            self.state = OfferState::Installing(0);
+        }
+        self
     }
 
     /// Parse the compact `agent.offer` ephemeral setting (`KIND|STATE|PCT|TITLE`).
@@ -103,6 +164,11 @@ impl Offer {
             "ready" => OfferState::Ready,
             "installing" => OfferState::Installing(pct),
             "failed" => OfferState::Failed,
+            "approving" => OfferState::Approving,
+            "verifying" => OfferState::Verifying(pct),
+            "restart_ready" => OfferState::Restart,
+            "rolled_back" => OfferState::RolledBack,
+            "unreachable" => OfferState::Unreachable,
             _ => return None,
         };
         Some(Self {
@@ -115,6 +181,8 @@ impl Offer {
             base_version: None,
             local_seq: None,
             requires_restart: false,
+            whole: false,
+            accepted: false,
         })
     }
 
@@ -144,6 +212,8 @@ impl Offer {
         if let Some(rr) = v["requires_restart"].as_bool() {
             self.requires_restart = rr;
         }
+        self.whole = v["raw_kind"] == "os_full";
+        self.accepted = v["accepted"] == true;
         self
     }
 
@@ -168,8 +238,20 @@ impl Offer {
 
     pub fn subtitle(&self) -> String {
         match self.state {
+            OfferState::Approving => {
+                if !self.summary.is_empty() {
+                    self.summary.clone()
+                } else {
+                    "Approve it on your phone".into()
+                }
+            }
+            OfferState::Verifying(_) if self.on_trial() => self.summary.clone(),
+            OfferState::Verifying(pct) => format!("Checking\u{2026} {pct}%"),
+            OfferState::Restart => "Installed \u{00B7} Tap to restart".into(),
+            OfferState::RolledBack => "It didn\u{2019}t start, so nothing changed".into(),
+            OfferState::Unreachable => "Your build can\u{2019}t reach your Mac".into(),
             OfferState::Building(pct) => {
-                if !self.summary.is_empty() && self.summary.contains("when ready") {
+                if !self.summary.is_empty() && (self.whole || self.summary.contains("when ready")) {
                     if pct > 0 {
                         format!("{} \u{00B7} {pct}%", self.summary)
                     } else {
@@ -182,7 +264,9 @@ impl Offer {
                 }
             }
             OfferState::Installing(pct) => {
-                if pct > 0 {
+                if self.whole && !self.summary.is_empty() {
+                    self.summary.clone()
+                } else if pct > 0 {
                     format!("Installing\u{2026} {pct}%")
                 } else {
                     "Installing\u{2026}".into()
@@ -212,6 +296,18 @@ impl Offer {
                 }
             },
         }
+    }
+
+    /// The subtitle as the card has room for it. A failure's reason is not cut: it stands alone, or
+    /// its first sentence does, and the sheet says more of it.
+    fn line(&self, fits: impl Fn(&str) -> bool) -> String {
+        let all = self.subtitle();
+        if self.state != OfferState::Failed || self.summary.is_empty() || fits(&all) {
+            return all;
+        }
+        let first = self.summary.split(". ").next().unwrap_or_default();
+        let shorter = [self.summary.clone(), format!("Failed \u{00B7} {first}"), first.into()].into_iter().find(|s| fits(s));
+        shorter.unwrap_or_else(|| if self.tap() == Tap::Sheet { "Failed \u{00B7} Tap to see why".into() } else { all })
     }
 }
 
@@ -348,6 +444,15 @@ fn draw_dashed_round_rect(cv: &mut Canvas, r: Rect, radius_pt: f32, ink: Color) 
     }
 }
 
+fn sub_style() -> Style {
+    Style { size: 13.0, line: 18.0, ..st::text_style() }
+}
+
+/// How wide the card's words may be: up to its ×.
+fn words_w(r: Rect) -> f32 {
+    ((r.x1 - r.x0) as f32 / fp::SCALE - WORDS_X - DISMISS_SIZE - DISMISS_RIGHT_PAD - 4.0).max(40.0)
+}
+
 pub fn draw(
     cv: &mut Canvas,
     f: &Typography,
@@ -376,26 +481,27 @@ pub fn draw(
     let icon_y = y0 + (HEIGHT - ICON_SIZE) * 0.5;
     draw_mac_icon(cv, x0 + ICON_X, icon_y, ICON_SIZE, st::INK);
 
-    let right_reserve = DISMISS_SIZE + DISMISS_RIGHT_PAD + 4.0;
-    let text_w = (w - WORDS_X - right_reserve).max(40.0);
+    let text_w = words_w(r);
     let eyebrow_style = Style { size: 10.5, line: 14.0, tracking_em: 0.06, ..st::text_style() };
     let title_style = Style { size: 14.0, line: 19.0, ..st::text_style() };
-    let sub_style = Style { size: 13.0, line: 18.0, ..st::text_style() };
+    let line = offer.line(|s| f.width(sub_style(), s) <= text_w);
 
     parts::clip(cv, f, eyebrow_style, &offer.eyebrow(), x0 + WORDS_X, y0 + 11.0, text_w, st::SOFT);
     parts::clip(cv, f, title_style, &offer.title, x0 + WORDS_X, y0 + 26.0, text_w, st::INK);
-    parts::clip(cv, f, sub_style, &offer.subtitle(), x0 + WORDS_X, y0 + 46.0, text_w, st::SOFT);
+    parts::clip(cv, f, sub_style(), &line, x0 + WORDS_X, y0 + 46.0, text_w, st::SOFT);
 
     // Right-edge 40x40 pt dismiss target
-    let dr = dismiss_rect(r);
-    if dismiss_pressed {
-        cv.round_rect(dr, 12.0 * s, DISMISS_PRESSED);
+    if offer.dismissible() {
+        let dr = dismiss_rect(r);
+        if dismiss_pressed {
+            cv.round_rect(dr, 12.0 * s, DISMISS_PRESSED);
+        }
+        let dcx = (dr.x0 + dr.x1) as f32 * 0.5 / s;
+        let dcy = (dr.y0 + dr.y1) as f32 * 0.5 / s;
+        draw_cross(cv, dcx, dcy, 5.5, st::SOFT);
     }
-    let dcx = (dr.x0 + dr.x1) as f32 * 0.5 / s;
-    let dcy = (dr.y0 + dr.y1) as f32 * 0.5 / s;
-    draw_cross(cv, dcx, dcy, 5.5, st::SOFT);
 
-    if let OfferState::Building(pct) | OfferState::Installing(pct) = offer.state {
+    if let OfferState::Building(pct) | OfferState::Installing(pct) | OfferState::Verifying(pct) = offer.state {
         let bar_x = x0 + LINE_IN;
         let bar_w = (w - 2.0 * LINE_IN).max(20.0);
         let bar_y = y0 + HEIGHT_PROGRESS - LINE_UP - LINE_H;
@@ -409,10 +515,14 @@ pub fn draw(
     cv.set_clip(clip);
 }
 
-/// Faceplate confirmation sheet for Personal OS builds (`kind=os`).
+/// Faceplate confirmation sheet for Personal OS builds (`kind=os`), and for one that runs but
+/// does not reach the Mac.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SheetHit {
-    Install,
+    /// The wide key: install, or leave a system that does not reach the Mac.
+    Primary,
+    /// The other key of that one.
+    Keep,
     Dismiss,
 }
 
@@ -420,11 +530,64 @@ pub enum SheetHit {
 pub struct ConfirmSheet {
     pub offer: Offer,
     pub pressed: Option<SheetHit>,
+    /// The system from before is still there (`violet::previous`).
+    pub can_back: bool,
 }
 
 impl ConfirmSheet {
-    pub fn new(offer: Offer) -> Self {
-        Self { offer, pressed: None }
+    pub fn new(offer: Offer, can_back: bool) -> Self {
+        Self { offer, pressed: None, can_back }
+    }
+
+    fn leaving(&self) -> bool {
+        self.offer.state == OfferState::Unreachable
+    }
+
+    /// Whether the sheet is still about what the card shows now.
+    pub fn stands(&self, offer: Option<&Offer>) -> bool {
+        offer.is_some_and(|o| o.tap() == Tap::Sheet && o.offer_id == self.offer.offer_id && o.whole == self.offer.whole && (o.state == OfferState::Unreachable) == self.leaving())
+    }
+
+    fn label(&self) -> &'static str {
+        match self.offer.state {
+            OfferState::Unreachable if self.can_back => "Go back",
+            OfferState::Unreachable => "Open Settings",
+            OfferState::Failed => "Try again",
+            _ if self.offer.whole => "Continue",
+            _ if self.offer.requires_restart => "Install & Restart",
+            _ => "Install",
+        }
+    }
+
+    /// The line in ink, and the one under it.
+    fn words(&self) -> (&'static str, String) {
+        if self.leaving() {
+            let back = if self.can_back { "Go back to the system from before, or keep this one. Your files stay." } else { "Settings can bring back official VioletOS. Your files stay." };
+            return ("This build can\u{2019}t reach your Mac", back.into());
+        }
+        let under = if self.offer.whole && self.offer.state == OfferState::Failed && !self.offer.summary.is_empty() {
+            self.offer.summary.clone()
+        } else if self.offer.whole {
+            "Your Mac builds it and sends it here. Then you approve it on this phone. Your files stay.".into()
+        } else if !self.offer.summary.is_empty() {
+            self.offer.summary.clone()
+        } else if let Some(bv) = self.offer.base_version {
+            format!("Built on VioletOS v{bv}. You can return to official VioletOS anytime in Settings.")
+        } else {
+            "You can return to official VioletOS anytime in Settings.".into()
+        };
+        ("Personal build \u{2014} not an official VioletOS release", under)
+    }
+
+    /// The line under it as set, in two at most. An error of the Mac's may be longer, or have a path
+    /// wider than the sheet: it ends in "…" and the Mac's list has all of it.
+    fn under(&self, f: &Typography, w: f32) -> Vec<String> {
+        let mut lines = parts::wrap(f, sub_style(), &self.words().1, w);
+        if lines.len() > 2 {
+            lines.truncate(2);
+            lines[1].push('\u{2026}');
+        }
+        lines.iter().map(|l| parts::one_line_text(f, sub_style(), l, w)).collect()
     }
 
     fn card_rect(&self) -> Rect {
@@ -442,9 +605,8 @@ impl ConfirmSheet {
         let kh = (SHEET_KEY_H * s).round() as i32;
         let y1 = card.y1 - pad;
         let y0 = y1 - kh;
-        let dismiss_w = kh;
         let x0 = card.x0 + pad;
-        let x1 = (card.x1 - pad - dismiss_w - gap).max(x0 + 40);
+        let x1 = (self.dismiss_rect().x0 - gap).max(x0 + 40);
         Rect::new(x0, y0, x1, y1)
     }
 
@@ -456,16 +618,17 @@ impl ConfirmSheet {
         let y1 = card.y1 - pad;
         let y0 = y1 - kh;
         let x1 = card.x1 - pad;
-        let x0 = x1 - kh;
+        // (a square with a ×, or half the row with a word)
+        let x0 = if self.leaving() { (card.x0 + card.x1) / 2 + (5.0 * s).round() as i32 } else { x1 - kh };
         Rect::new(x0, y0, x1, y1)
     }
 
     pub fn hit(&self, x: i32, y: i32) -> Option<SheetHit> {
         if self.install_rect().contains(x, y) {
-            return Some(SheetHit::Install);
+            return Some(SheetHit::Primary);
         }
         if self.dismiss_rect().contains(x, y) {
-            return Some(SheetHit::Dismiss);
+            return Some(if self.leaving() { SheetHit::Keep } else { SheetHit::Dismiss });
         }
         if !self.card_rect().contains(x, y) {
             return Some(SheetHit::Dismiss);
@@ -496,41 +659,37 @@ impl ConfirmSheet {
         parts::clip(cv, f, title_style, &self.offer.title, x0 + pad, y0 + 52.0, content_w, st::INK);
 
         let warn_style = Style { size: 13.0, line: 18.0, ..st::text_style() };
-        let warn = "Personal build \u{2014} not an official VioletOS release";
-        let warn_lines = parts::wrap(f, warn_style, warn, content_w);
+        let warn_lines = parts::wrap(f, warn_style, self.words().0, content_w);
         for (idx, line) in warn_lines.iter().take(2).enumerate() {
             f.label(cv, warn_style, line, x0 + pad, y0 + 80.0 + idx as f32 * warn_style.line, st::INK);
         }
 
-        let summary = if !self.offer.summary.is_empty() {
-            self.offer.summary.clone()
-        } else if let Some(bv) = self.offer.base_version {
-            format!("Built on VioletOS v{bv}. You can return to official VioletOS anytime in Settings.")
-        } else {
-            "You can return to official VioletOS anytime in Settings.".into()
-        };
-        let sub_style = Style { size: 13.0, line: 18.0, ..st::text_style() };
-        let sub_lines = parts::wrap(f, sub_style, &summary, content_w);
+        let sub_style = sub_style();
         let sub_y = y0 + 84.0 + (warn_lines.len().min(2) as f32) * warn_style.line + 4.0;
-        for (idx, line) in sub_lines.iter().take(2).enumerate() {
+        for (idx, line) in self.under(f, content_w).iter().enumerate() {
             f.label(cv, sub_style, line, x0 + pad, sub_y + idx as f32 * sub_style.line, st::SOFT);
         }
 
-        // Primary Install / Install & Restart key
+        // Primary key
         let ir = self.install_rect();
-        let install_down = self.pressed == Some(SheetHit::Install);
+        let install_down = self.pressed == Some(SheetHit::Primary);
         cv.round_rect(ir, 18.0 * s, if install_down { st::KEY_PRESSED } else { st::KEY });
-        let label = if self.offer.requires_restart { "Install & Restart" } else { "Install" };
+        let label = self.label();
         let btn_style = Style { size: 15.0, line: 20.0, ..st::text_style() };
         let lw = f.width(btn_style, label);
         let lx = (ir.x0 as f32 / s) + (((ir.x1 - ir.x0) as f32 / s) - lw) * 0.5;
         let ly = (ir.y0 as f32 / s) + (SHEET_KEY_H - btn_style.line) * 0.5;
         f.label(cv, btn_style, label, lx, ly, st::ON_KEY);
 
-        // Right square × dismiss key
+        // Right square × dismiss key, or Keep
         let dr = self.dismiss_rect();
-        let dismiss_down = self.pressed == Some(SheetHit::Dismiss);
+        let dismiss_down = matches!(self.pressed, Some(SheetHit::Dismiss | SheetHit::Keep));
         cv.round_rect(dr, 18.0 * s, if dismiss_down { st::PRESSED } else { st::TILE });
+        if self.leaving() {
+            let x = (dr.x0 + dr.x1) as f32 * 0.5 / s - f.width(btn_style, "Keep") * 0.5;
+            f.label(cv, btn_style, "Keep", x, ly, st::INK);
+            return;
+        }
         let dcx = (dr.x0 + dr.x1) as f32 * 0.5 / s;
         let dcy = (dr.y0 + dr.y1) as f32 * 0.5 / s;
         draw_cross(cv, dcx, dcy, 7.0, st::INK);
@@ -581,5 +740,128 @@ mod tests {
         assert!((dr.height() as f32 / fp::SCALE - DISMISS_SIZE).abs() <= 1.0);
         let _ = show(None);
         assert_eq!(room(), 0.0);
+    }
+
+    fn offer(setting: &str, whole: bool, accepted: bool) -> Offer {
+        let raw_kind = if whole { "os_full" } else { "os_overlay" };
+        Offer::parse_setting(setting).unwrap().merge_tmp_json(&serde_json::json!({"offer_id": "o1", "mac_name": "Studio Mac", "raw_kind": raw_kind, "accepted": accepted}).to_string())
+    }
+
+    #[test]
+    fn a_system_is_never_taken_with_one_tap() {
+        assert_eq!(offer("app|ready|0|Timer", false, false).tap(), Tap::Accept);
+        for state in ["building", "ready", "failed"] {
+            for whole in [false, true] {
+                assert_eq!(offer(&format!("os|{state}|0|My~system"), whole, false).tap(), Tap::Sheet, "{state}");
+            }
+        }
+        assert_eq!(offer("os|building|40|My~system", true, true).tap(), Tap::Nothing);
+        for state in ["approving", "installing", "verifying", "rolled_back"] {
+            assert_eq!(offer(&format!("os|{state}|40|My~system"), true, true).tap(), Tap::Nothing, "{state}");
+        }
+        assert_eq!(offer("os|restart_ready|100|My~system", true, true).tap(), Tap::Restart);
+        assert_eq!(offer("os|unreachable|0|My~system", true, true).tap(), Tap::Sheet);
+    }
+
+    #[test]
+    fn the_card_says_where_a_whole_system_is() {
+        let asked = offer("os|ready|0|My~system", true, false).accept();
+        assert_eq!((asked.state, asked.subtitle().as_str()), (OfferState::Building(0), "Your Mac is building it"));
+        assert_eq!(offer("os|ready|0|My~system", false, false).accept().state, OfferState::Installing(0));
+        for (setting, words, height, slot, dismissible) in [
+            ("os|approving|0|My~system", "Approve it on your phone", HEIGHT, true, true),
+            ("os|installing|40|My~system", "Installing\u{2026} 40%", HEIGHT_PROGRESS, true, true),
+            ("os|verifying|90|My~system", "Checking\u{2026} 90%", HEIGHT_PROGRESS, true, true),
+            ("os|restart_ready|100|My~system", "Installed \u{00B7} Tap to restart", HEIGHT, true, false),
+            ("os|rolled_back|0|My~system", "It didn\u{2019}t start, so nothing changed", HEIGHT, false, true),
+            ("os|unreachable|0|My~system", "Your build can\u{2019}t reach your Mac", HEIGHT, false, true),
+        ] {
+            let o = offer(setting, true, true);
+            assert_eq!((o.subtitle().as_str(), o.height(), o.holds_the_slot(), o.dismissible()), (words, height, slot, dismissible));
+        }
+        assert!(!offer("os|installing|40|My~system", false, true).holds_the_slot(), "apps over this system use no slot");
+        let mut tried = offer("os|verifying|99|My~system", true, true);
+        tried.summary = "Making sure it runs well".into();
+        assert_eq!((tried.subtitle().as_str(), tried.dismissible()), ("Making sure it runs well", false));
+    }
+
+    #[test]
+    fn every_failure_fits_the_card_and_the_sheet() {
+        let f = Typography::load();
+        let fits = |s: &str| f.width(sub_style(), s) <= words_w(rest(0.0));
+        let mut o = offer("os|failed|0|My~system", true, true);
+        let sheet = ConfirmSheet::new(o.clone(), false);
+        let room = sheet.card_rect().width() as f32 / fp::SCALE - 40.0;
+        let set = |o: &Offer| ConfirmSheet::new(o.clone(), false).under(&f, room);
+        // every sentence of the Agent's os_install.rs but the one only the Mac is told
+        let agent = include_str!("../../agent/src/os_install.rs").split("mod tests").next().unwrap();
+        let code = agent.lines().filter(|l| !l.trim_start().starts_with("//") && !l.contains("rolled_back"));
+        let said: Vec<&str> = code.flat_map(|l| l.split('"').skip(1).step_by(2)).filter(|s| s.starts_with(char::is_uppercase) && s.contains(' ')).collect();
+        assert!(said.len() > 20 && said.contains(&"The build was not approved"));
+        for s in said {
+            o.summary = s.replace("{e}", "No space left on device (os error 28)");
+            let line = o.line(fits);
+            assert!(fits(&line) && !line.contains("Tap to see why"), "{s}: {line}");
+            assert_eq!(set(&o).join(" "), o.summary, "the sheet has all of it");
+        }
+        for (why, line) in [
+            ("The build was not approved", "Failed \u{00B7} The build was not approved"),
+            ("It is not the build your Mac signed", "It is not the build your Mac signed"),
+            ("Restart the phone first. Another build waits to start", "Failed \u{00B7} Restart the phone first"),
+            ("The system is too big for your phone: 99.0 MB, and there is room for 95.0 MB.", "Failed \u{00B7} Tap to see why"),
+        ] {
+            o.summary = why.into();
+            assert_eq!(o.line(fits), line);
+        }
+        // the Mac's may be longer (tools/owner_os.py)
+        let path = "/Users/someone/Library/Developer/VioletOS/build/moto-fogona/touch/firmware.bin";
+        for why in [
+            format!("The build failed. {} (All of it: {path})", "error: linking with ld.lld failed: exit status: 1 ".repeat(18)),
+            format!("{path} is missing: the phone would not feel touches. See targets/moto-g-play-2024/README.md"),
+        ] {
+            o.summary = why;
+            let lines = set(&o);
+            assert!(lines.len() == 2 && lines.iter().all(|l| f.width(sub_style(), l) <= room) && lines[1].ends_with('\u{2026}'), "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn the_sheet_has_its_keys_and_goes_with_its_card() {
+        let middle = |r: Rect| ((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2);
+        let ready = offer("os|ready|0|My~system", true, false);
+        let sheet = ConfirmSheet::new(ready.clone(), false);
+        let hit = |s: &ConfirmSheet, r: Rect| s.hit(middle(r).0, middle(r).1);
+        assert_eq!((sheet.label(), hit(&sheet, sheet.install_rect()), hit(&sheet, sheet.dismiss_rect())), ("Continue", Some(SheetHit::Primary), Some(SheetHit::Dismiss)));
+        assert!(sheet.stands(Some(&ready)) && sheet.stands(Some(&offer("os|building|3|My~system", true, false))));
+        assert!(!sheet.stands(None) && !sheet.stands(Some(&offer("os|approving|0|My~system", true, true))));
+        let lost = offer("os|unreachable|0|My~system", true, true);
+        let sheet = ConfirmSheet::new(lost.clone(), true);
+        assert_eq!((sheet.label(), hit(&sheet, sheet.dismiss_rect()), sheet.hit(5, 5)), ("Go back", Some(SheetHit::Keep), Some(SheetHit::Dismiss)));
+        assert!(sheet.install_rect().x1 < sheet.dismiss_rect().x0 && sheet.stands(Some(&lost)) && !sheet.stands(Some(&ready)));
+        assert_eq!(ConfirmSheet::new(lost, false).label(), "Open Settings");
+    }
+
+    /// `HOME_OFFER_PREVIEW=dir`: every card and sheet, as dir/offer-N.rgba.
+    #[test]
+    #[ignore]
+    fn preview() {
+        let Ok(dir) = std::env::var("HOME_OFFER_PREVIEW") else { return };
+        let f = Typography::load();
+        for (i, (setting, why)) in [("ready|0", ""), ("building|45", "Compiling the kernel"), ("approving|0", "Unlock your phone to approve it"), ("installing|40", ""), ("verifying|99", "Making sure it runs well"), ("restart_ready|100", ""), ("failed|0", "The build was not approved"), ("failed|0", "The build failed. error: linking with ld.lld failed: exit status: 1, and the rest of a long report (All of it: /Users/someone/Library/build.log)"), ("rolled_back|0", ""), ("unreachable|0", "")].into_iter().enumerate() {
+            let mut o = offer(&format!("os|{setting}|My~blue~VioletOS"), true, true);
+            o.summary = why.into();
+            let mut cv = Canvas::new(W, H);
+            let all = cv.bounds();
+            cv.fill(all, 0xFFEF_EFEF);
+            let _ = show(Some(&o));
+            let r = rest(80.0);
+            draw(&mut cv, &f, &o, r, all, false, false);
+            if matches!(i, 0 | 6 | 7 | 9) {
+                ConfirmSheet::new(o, true).draw(&mut cv, &f);
+            }
+            let raw: Vec<u8> = cv.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
+            std::fs::write(format!("{dir}/offer-{i}.rgba"), raw).unwrap();
+        }
+        let _ = show(None);
     }
 }

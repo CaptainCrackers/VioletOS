@@ -995,7 +995,7 @@ fn take_update(home: &mut bento::Home, s: &mut ui::State, banner: Option<update_
 }
 
 fn take_mac_offer(home: &mut bento::Home, s: &mut ui::State, offer: Option<mac_offer::Offer>) -> bool {
-    if offer.is_none() {
+    if s.offer_sheet.as_ref().is_some_and(|sheet| !sheet.stands(offer.as_ref())) {
         s.offer_sheet = None;
     }
     s.mac_offer = offer;
@@ -2080,18 +2080,47 @@ fn main() {
                             }
                         });
                         match action {
-                            Some(mac_offer::SheetHit::Install) => {
+                            Some(mac_offer::SheetHit::Primary) if s.offer_sheet.as_ref().is_some_and(|sh| sh.offer.state == mac_offer::OfferState::Unreachable) => {
+                                violet::haptic("commit");
+                                if s.offer_sheet.take().is_some_and(|sh| sh.can_back) {
+                                    println!("home: going back to the system from before");
+                                    // (the answer takes its time: Display asks over this screen)
+                                    std::thread::spawn(|| match violet::previous::go_back() {
+                                        Ok(yes) => println!("home: go back: {}", if yes { "restarting" } else { "not approved" }),
+                                        Err(why) => {
+                                            println!("home: go back: {why}");
+                                            let _ = violet::sys(&format!("notify {why}"));
+                                        }
+                                    });
+                                } else {
+                                    let _ = violet::sys("set ui.settings updates");
+                                    let _ = violet::sys("open /apps/settings");
+                                }
+                            }
+                            Some(mac_offer::SheetHit::Primary) => {
                                 violet::haptic("commit");
                                 println!("home: personal OS offer confirmed -> offer_accept");
                                 send_agent_cmd(&mut cmd_seq, "offer_accept");
                                 s.offer_sheet = None;
-                                if let Some(mut o) = s.mac_offer.clone() {
-                                    o.state = mac_offer::OfferState::Installing(0);
-                                    if take_mac_offer(&mut home, &mut s, Some(o)) {
+                                if let Some(o) = s.mac_offer.clone() {
+                                    if take_mac_offer(&mut home, &mut s, Some(o.accept())) {
                                         drop_still(&mut flat, &mut stage);
                                         drop_landing(&mut landing, &mut stage);
                                         land::publish(&home, &s);
                                     }
+                                }
+                            }
+                            Some(mac_offer::SheetHit::Keep) => {
+                                violet::haptic("tick");
+                                println!("home: the Mac's system is kept");
+                                if let Some(o) = &s.mac_offer {
+                                    dismissed_offer = Some((o.offer_id.clone(), o.title.clone(), Instant::now()));
+                                }
+                                send_agent_cmd(&mut cmd_seq, "offer_dismiss");
+                                if take_mac_offer(&mut home, &mut s, None) {
+                                    drop_still(&mut flat, &mut stage);
+                                    drop_landing(&mut landing, &mut stage);
+                                    land::publish(&home, &s);
                                 }
                             }
                             Some(mac_offer::SheetHit::Dismiss) => {
@@ -2793,6 +2822,12 @@ fn main() {
                                     let _ = violet::sys("open /apps/settings");
                                 }
                             }
+                            Some(update_card::Banner::Available(_) | update_card::Banner::Failed(_)) if s.mac_offer.as_ref().is_some_and(|o| o.holds_the_slot()) => {
+                                // both would write the same boot slot
+                                println!("home: update waits for the Mac's system");
+                                s.launch_error = Some("Your Mac\u{2019}s build is being installed".into());
+                                draw(&mut c, &mut s, &home, &glance, &mut screen);
+                            }
                             Some(update_card::Banner::Available(v)) | Some(update_card::Banner::Failed(v)) => {
                                 println!("home: update available -> starting in-place OTA v{v}");
                                 update_card::start_in_place_update(v);
@@ -2811,7 +2846,8 @@ fn main() {
                         break 'up_arm;
                     }
                     // Personal "From your Mac" staged offer card (`mac_offer.rs`)
-                    if i == ui::MAC_OFFER_DISMISS {
+                    // (a card without its × is all card)
+                    if i == ui::MAC_OFFER_DISMISS && s.mac_offer.as_ref().is_none_or(|o| o.dismissible()) {
                         violet::haptic("tick");
                         println!("home: mac_offer dismissed");
                         if let Some(o) = &s.mac_offer {
@@ -2827,26 +2863,33 @@ fn main() {
                         draw(&mut c, &mut s, &home, &glance, &mut screen);
                         break 'up_arm;
                     }
-                    if i == ui::MAC_OFFER {
+                    if matches!(i, ui::MAC_OFFER | ui::MAC_OFFER_DISMISS) {
                         violet::haptic("tick");
                         if let Some(offer) = s.mac_offer.clone() {
-                            if !offer.is_installing() {
-                                println!("home: mac_offer {:?} accepted inline -> offer_accept", offer.kind);
-                                send_agent_cmd(&mut cmd_seq, "offer_accept");
-                                let mut next = offer;
-                                if next.is_building() {
-                                    next.summary = "Installing when ready\u{2026}".into();
-                                } else {
-                                    next.state = mac_offer::OfferState::Installing(0);
+                            match offer.tap() {
+                                mac_offer::Tap::Accept => {
+                                    println!("home: mac_offer {:?} accepted inline -> offer_accept", offer.kind);
+                                    send_agent_cmd(&mut cmd_seq, "offer_accept");
+                                    if take_mac_offer(&mut home, &mut s, Some(offer.accept())) {
+                                        drop_still(&mut flat, &mut stage);
+                                        drop_landing(&mut landing, &mut stage);
+                                        land::publish(&home, &s);
+                                    }
                                 }
-                                if take_mac_offer(&mut home, &mut s, Some(next)) {
-                                    drop_still(&mut flat, &mut stage);
-                                    drop_landing(&mut landing, &mut stage);
-                                    land::publish(&home, &s);
+                                mac_offer::Tap::Sheet => {
+                                    let can_back = offer.state == mac_offer::OfferState::Unreachable && violet::previous::can_back();
+                                    s.offer_sheet = Some(mac_offer::ConfirmSheet::new(offer, can_back));
                                 }
-                                s.pressed = None;
-                                draw(&mut c, &mut s, &home, &glance, &mut screen);
+                                mac_offer::Tap::Restart => {
+                                    println!("home: the Mac's system is ready -> power reboot");
+                                    if violet::sys("power reboot") != "ok" {
+                                        let _ = violet::sys("power off");
+                                    }
+                                }
+                                mac_offer::Tap::Nothing => {}
                             }
+                            s.pressed = None;
+                            draw(&mut c, &mut s, &home, &glance, &mut screen);
                         }
                         break 'up_arm;
                     }
