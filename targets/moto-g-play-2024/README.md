@@ -660,8 +660,18 @@ fingerprint sensor. On December 12, two RAM trials with the disk switched off
 ready in 8 ms, a key made in 23 to 384 ms, a second use at once refused with
 30 s to wait, an altered key refused, and after the wait the same answer again
 in 6 ms. With the sensor, which was ready in 0.8 s, the longest time between
-two looks at the page was 0.4 s. Turning protection on from Settings, with the
-real disk, has not been tried on a handset yet.
+two looks at the page was 0.4 s.
+
+The same day it was turned on from Settings on that handset, with an installed
+image and its real `/data`: staged, finished at the restart, and opened with
+the passcode after each of some ten restarts and after a newer image was
+installed over it. Also tried there: a wrong passcode and its 30 s, a new
+passcode with protection on, a mistyped recovery code and the right one on the
+lock screen, CANCEL on the code page, a new passcode before the finishing
+restart (protection goes off and says so), and off and on again. An older image
+left the volume locked and wrote no sector. While a recovery code is on the
+glass, `fogona-host screenshot` gets black rows. Not tried: the other slot (B
+was empty), an over-the-air update, and another handset.
 
 ## Marking a healthy slot B
 
