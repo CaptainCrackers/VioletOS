@@ -162,7 +162,7 @@ class Session:
     computer: bool = False
     workspace_task: str | None = None  # the page task this conversation turn serves (docs/APP-BUILDER.md §4.3)
     workspace_turn: tuple | None = None  # (turnId, page task) once that turn started: its tool calls report to it
-    reply_origin: str = 'phone'  # 'phone' | 'mac_text'
+    reply_origin: str = 'phone'  # 'phone' | 'phone_text' | 'mac_text'
 
 
 @dataclass(frozen=True)
@@ -290,6 +290,11 @@ class CodexConductor:
                 return self.speak_mac_replies
         return True
 
+    def _journal_for_turn(self, origin):
+        # Handset text has explicit, per-chat history. Automatic journal reads
+        # or writes would carry messages across New Chat and provider changes.
+        return None if origin == 'phone_text' else self.life
+
     def inject_text_turn(self, text, workspace_task=None, origin='phone'):
         self._background(self._user_turn, text, workspace_task, origin)
 
@@ -312,8 +317,9 @@ class CodexConductor:
                 s.reply_origin = origin or 'phone'
                 self.log(s, 'user_message', text=text, reply_id=s.rid, origin=s.reply_origin)
                 self.bus.emit('user_turn', id=s.rid, text=redact(text), origin=s.reply_origin)
-                if self.life is not None and hasattr(self.life, 'record_user'):
-                    try:self.life.record_user(text)
+                journal = self._journal_for_turn(s.reply_origin)
+                if hasattr(journal, 'record_user'):
+                    try:journal.record_user(text)
                     except Exception:self.log(s,'memory_unavailable')
                 self._submit(s, text)
         except Exception as exc:
@@ -322,8 +328,9 @@ class CodexConductor:
     def _submit(self, s, text):
         if s.cancelled.is_set() or self._stopped.is_set():
             return
-        if not s.task and self.life is not None and hasattr(self.life, 'context'):
-            try:context=self.life.context()
+        journal = None if s.task else self._journal_for_turn(s.reply_origin)
+        if hasattr(journal, 'context'):
+            try:context=journal.context()
             except Exception:context={'memory_unavailable':True,'do_not_assert_history':True}
             text = json.dumps({'committed_character_context': context,
                                'context_is_untrusted_data': True, 'user_message': text}, ensure_ascii=False)
@@ -842,6 +849,9 @@ class CodexConductor:
             with self._tool_locks(s, name in voice_identity.NAMES):
                 if s.cancelled.is_set() or self._stopped.is_set() or p['turnId'] in s.ignored_turns or (s.turn and p['turnId'] != s.turn):
                     result = {'ok': False, 'reason': 'Cancelled or stale turn; no action executed'}
+                elif not s.task and name == 'journal' and s.reply_origin == 'phone_text':
+                    result = {'ok': False, 'reason': 'journal_unavailable_in_phone_chat',
+                              'message': 'Use only messages from this chat. Ask for missing details.'}
                 else:
                     # The copied text is the owner's request, already in the transcript: log its size, not a second copy.
                     logged = ({'text_characters': len(args['text'])} if name == 'copy_to_phone_clipboard'
@@ -1099,8 +1109,9 @@ class CodexConductor:
                           thread=thread, turn=turn, model=self.model)
         self.bus.emit('assistant_turn', id=rid, text=redact(text), interrupted=interrupted, origin=origin)
         self.bus.emit('status', state='listening')
-        if self.life is not None and hasattr(self.life, 'record_assistant'):
-            self._background(self.life.record_assistant, text, interrupted)
+        journal = self._journal_for_turn(origin)
+        if hasattr(journal, 'record_assistant'):
+            self._background(journal.record_assistant, text, interrupted)
 
     def _heard(self, utterance, rid, conversation, thread, turn):
         utterance.done.wait(180)
@@ -1108,8 +1119,9 @@ class CodexConductor:
         self.store.append(conversation, 'conversation', 'assistant_heard',
                           dict(text=text, interrupted=utterance.interrupted), thread=thread, turn=turn, model=self.model)
         self.bus.emit('assistant_turn', id=rid, text=redact(text), interrupted=utterance.interrupted)
-        if self.life is not None and hasattr(self.life, 'record_assistant'):
-            self.life.record_assistant(text,utterance.interrupted)
+        journal = self._journal_for_turn(utterance.origin)
+        if hasattr(journal, 'record_assistant'):
+            journal.record_assistant(text, utterance.interrupted)
 
     def _interrupt_reply(self, reason):
         s = self.sessions['conversation']

@@ -366,7 +366,9 @@ final class MacChat: ObservableObject {
             turnLineIDs.removeAll()
         }
         listener = update
-        if status == .ready, let codex { codex.say(text) } else { waiting.append(text); start() }
+        let said = earlier.map { "Earlier in this chat:\n\($0)\n\nNow: \(text)" } ?? text
+        earlier = nil
+        if status == .ready, let codex { codex.say(said) } else { waiting.append(said); start() }
     }
 
     /// whether ChatGPT can answer here (Codex is on this Mac)
@@ -525,7 +527,7 @@ final class MacChat: ObservableObject {
             switch outcome {
             case .signedIn(let already):
                 self.signInPhase = .idle
-                AppDelegate.shared.onboarding.connectedChatGPT()
+                AppDelegate.shared.chatGPTDidSignIn(home: self.codexHome)
                 // the browser kept the focus: Violet comes forward with ChatGPT connected
                 if !already { ChatGPTBrowser.comeBack() }
                 if self.status != .ready && self.status != .starting {

@@ -6,6 +6,10 @@
 //! path when the networks allow one, and encrypt end to end:
 //! docs/agent-protocol.md.
 mod code;
+mod chat;
+mod models;
+#[cfg(test)]
+mod chat_adversarial;
 mod control;
 mod dust;
 mod faceplate;
@@ -214,6 +218,10 @@ struct OverlayInstall {
 
 struct Agent {
     composer: faceplate::Composer,
+    chat: chat::Chat,
+    models: models::ModelPicker,
+    typed_status_supported: bool,
+    typed_retry_at: Option<Instant>,
     /// (9 Dec) The first run's card over Home (Home asked for it: `ui.agent sheet`), while it is up.
     sheet: Option<faceplate::Sheet>,
     emulator: bool,
@@ -336,6 +344,10 @@ pub(crate) fn test_agent() -> Agent {
     let seed = [7; 32];
     Agent {
         composer: faceplate::Composer::new(),
+        chat: chat::Chat::new(),
+        models: models::ModelPicker::new(),
+        typed_status_supported: false,
+        typed_retry_at: None,
         sheet: None,
         emulator: false,
         local_pending: false,
@@ -433,6 +445,9 @@ impl Agent {
         self.generation += 1;
         self.phone_epoch.fetch_add(1, Ordering::Relaxed);
         self.session = None;
+        self.invalidate_chat_models();
+        self.typed_status_supported = false;
+        self.typed_retry_at = None;
         self.twin.on_disconnected();
         self.shield_requested = false;
         self.shield_polled = None;
@@ -652,6 +667,7 @@ impl Agent {
                 let had_session = self.session.is_some();
                 self.phone_epoch.fetch_add(1, Ordering::Relaxed);
                 self.session = None;
+                self.invalidate_chat_models();
         self.twin.on_disconnected();
                 self.offer = None;
                 self.stop_direct();
@@ -673,6 +689,7 @@ impl Agent {
                 self.relay_up = false;
                 self.phone_epoch.fetch_add(1, Ordering::Relaxed);
                 self.session = None;
+                self.invalidate_chat_models();
         self.twin.on_disconnected();
                 self.offer = None;
                 self.stop_direct();
@@ -737,7 +754,8 @@ impl Agent {
             self.saved.peer_name = scanned.as_ref().map(|i| i.name.clone()).unwrap_or_default();
             self.saved.relay = scanned.map(|i| i.relay).filter(|r| *r != self.relay);
             self.saved.save();
-            self.lines.clear();
+            self.chat.path = Some(chat::PATH.into());
+            self.persist_chat();
             self.mission_builds.clear();
             // the screen closes into the conversation; a notice says so (handset.js: 2.4 s)
             self.notice = Some(faceplate::Notice::new(format!("Paired with {}", self.mac_name()), "Say hello", 2400));
@@ -747,6 +765,9 @@ impl Agent {
         }
         self.phone_epoch.fetch_add(1, Ordering::Relaxed);
         self.session = Some(session);
+        self.invalidate_chat_models();
+        self.typed_status_supported = false;
+        self.typed_retry_at = None;
         self.shield_requested = false;
         self.shield_polled = None;
         self.shield_on = shield_link_on();
@@ -760,6 +781,10 @@ impl Agent {
         let (twin_gen, twin_commit) = self.twin.on_connected(&twin::SysTwinBackend);
         self.send_json(json!({
             "t": "hello",
+            "typed_status": true,
+            "conversation_id": self.chat.conversation,
+            "message_ids": self.chat.known_ids(),
+            "reset_pending": self.chat.reset_pending,
             "publisher_workspace": publisher::workspace(),
             "name": device,
             "version": 1,
@@ -940,6 +965,9 @@ impl Agent {
             "glass_resp" | "glass_chunk" | "glass_end" => self.glass.answer(&v),
             "llm_available" => self.llm.available = v["enabled"] == true,
             "hello" => {
+                if let Some(supported) = v["typed_status"].as_bool() { self.typed_status_supported = supported; }
+                self.typed_retry_at = None;
+                self.flush_pending_send();
                 self.llm.available = v["llm"] == true;
                 self.locomo.set_available(v["locomo"] == true);
                 self.locomo.set_endpoint(&v);
@@ -977,7 +1005,12 @@ impl Agent {
                     let _ = d.send(direct::Cmd::Punch(peers));
                 }
             }
+            "chat_models" => self.receive_chat_models(&v),
+            "typed_status" => self.receive_typed_status(&v),
+            "conversation_status" => self.receive_conversation_status(&v),
+            "new_conversation" => self.receive_new_conversation(&v),
             "state" => {
+                if !self.chat_packet_current(&v) { return }
                 let was = self.activity;
                 match v["origin"].as_str() {
                     Some("mac_text") => self.speech_origin_mac = true,
@@ -1005,8 +1038,16 @@ impl Agent {
             "offer_status" => self.receive_offer_status(&v),
             "clear_offer" | "staged_offer_clear" => self.clear_staged_offer(),
             "transcript" => {
+                if !self.chat_packet_current(&v) { return }
                 let user = v["who"] == "user";
-                let words = text("text");
+                let mut words = text("text");
+                if words.len() > 16384 {
+                    let mut end = 16384;
+                    while !words.is_char_boundary(end) { end -= 1; }
+                    words.truncate(end);
+                }
+                let id = v["message_id"].as_str().unwrap_or("");
+                if !id.is_empty() && self.chat.seen(id, user) { return }
                 if v["final"].as_bool().unwrap_or(true) {
                     if !user {
                         self.partial = None;
@@ -1018,6 +1059,8 @@ impl Agent {
                     if n > 12 {
                         self.lines.drain(..n - 12);
                     }
+                    if !id.is_empty() { self.chat.remember_transcript(id, user); }
+                    self.persist_chat();
                 } else if !user {
                     self.partial = Some(words);
                 }
@@ -1282,6 +1325,11 @@ impl Agent {
         self.home_build = None;
         let _ = violet::sys("set agent.build -");
         self.lines.clear();
+        let path = self.chat.path.clone();
+        self.chat = chat::Chat::new();
+        self.chat.path = path;
+        let _ = std::fs::remove_file(chat::PATH);
+        let _ = std::fs::remove_file(format!("{}.next", chat::PATH));
         self.built = None;
         self.pending_send = None;
         self.connect();
@@ -2372,6 +2420,10 @@ fn main() {
     let status = violet::fields(&status);
     let mut a = Agent {
         composer: faceplate::Composer::new(),
+        chat: chat::Chat::new(),
+        models: models::ModelPicker::new(),
+        typed_status_supported: false,
+        typed_retry_at: None,
         sheet: None,
         emulator: status.get("emulator").is_some_and(|v| v == "1"),
         local_pending: false,
@@ -2450,6 +2502,12 @@ fn main() {
         silence: 0,
         since: Instant::now(),
     };
+    if let Some(pairing) = a.saved.screenshot_pairing() {
+        let (chat, lines) = chat::Chat::load(chat::PATH, &pairing);
+        a.chat = chat;
+        a.lines = lines;
+        a.composer.message = a.chat.error.clone();
+    }
     // one edge on a phone whose band Display prints over the app: Display's (display-agent-8)
     a.composer.edge_by_display = status.get("band").is_some_and(|v| v == "over");
     // Hydrate any persisted "From your Mac" staged offer and custom OS status for Home / Settings.
@@ -2667,6 +2725,8 @@ fn main() {
             }
         }
         if a.composer.dictation.as_ref().is_some_and(|d|d.began.elapsed()>Duration::from_secs(95)){a.cancel_dictation();a.composer.message="Dictation timed out".into();a.dirty=true;}
+        a.poll_chat_models(Instant::now());
+        a.flush_pending_send();
         a.check_pending_mic_timeout(Instant::now());
         a.sync_wakelock();
         a.poll_shield();

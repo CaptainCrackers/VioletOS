@@ -243,3 +243,153 @@ enum MacChatProposalPolicy {
         split(text, suppressProposal: shouldSuppressProposal(forInvokedTools: invokedTools))
     }
 }
+
+/// A durable, per-phone queue. A receipt means the request is on disk. Work
+/// interrupted after dispatch becomes an explicit error when the Mac restarts.
+final class HandsetTextQueue {
+    struct Turn: Codable, Equatable {
+        var id: String
+        var text: String
+        var state: String = "queued"
+        var reply: String? = nil
+        var error: String? = nil
+    }
+    private struct Snapshot: Codable {
+        var conversation: String?
+        var retired: [String]
+        var turns: [Turn]
+    }
+    enum Submission: Equatable { case queued, replay(Turn), rejected(String) }
+    private(set) var conversation: String?
+    private(set) var turns: [Turn] = []
+    private var retired: [String] = []
+    private let file: URL
+    private(set) var storageError: String?
+    static let limit = 128
+
+    init(file: URL) {
+        self.file = file
+        guard FileManager.default.fileExists(atPath: file.path) else { return }
+        do {
+            let s = try JSONDecoder().decode(Snapshot.self, from: Data(contentsOf: file))
+            guard s.conversation.map(Self.validID) ?? true,
+                  Set(s.turns.map(\.id)).count == s.turns.count,
+                  s.turns.allSatisfy({ Self.validID($0.id) && !$0.text.isEmpty && $0.text.utf8.count <= 4096 && ["queued", "working", "complete", "error"].contains($0.state) }) else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            conversation = s.conversation
+            retired = s.retired
+            turns = s.turns
+            for i in turns.indices where turns[i].state == "working" {
+                turns[i].state = "error"
+                turns[i].error = "Mac restarted. Please send again."
+            }
+            try save()
+        } catch { storageError = "The saved chat queue could not be opened. Start a new conversation to try again." }
+    }
+
+    static func replyError(text: String, interrupted: Bool) -> String? {
+        if interrupted { return "Reply interrupted. Please send again." }
+        if text.isEmpty { return "No reply. Please send again." }
+        return nil
+    }
+
+    static func validID(_ id: String) -> Bool {
+        !id.isEmpty && id.utf8.count <= 128 && id.utf8.allSatisfy {
+            (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 || $0 == 95
+        }
+    }
+    @discardableResult
+    func establish(_ scope: String) throws -> Bool {
+        guard Self.validID(scope) else { throw CocoaError(.fileReadCorruptFile) }
+        guard conversation == nil else { return conversation == scope }
+        conversation = scope
+        do { try save() } catch { conversation = nil; throw error }
+        return true
+    }
+    @discardableResult
+    func reset(_ scope: String) throws -> Bool {
+        guard Self.validID(scope), !retired.contains(scope) else { return false }
+        if scope == conversation && storageError == nil { return true }
+        let previous = (conversation, retired, turns, storageError)
+        if let old = conversation { retired.append(old) }
+        // Retired IDs remain tombstones, so delayed reset packets cannot reopen a chat.
+        conversation = scope
+        turns = []
+        storageError = nil
+        do { try save() } catch {
+            (conversation, retired, turns, storageError) = previous
+            throw error
+        }
+        return true
+    }
+    func submit(id: String, scope: String, text: String) -> Submission {
+        guard storageError == nil else { return .rejected(storageError!) }
+        guard Self.validID(id), Self.validID(scope), scope == conversation else { return .rejected("This message belongs to another conversation. Start a new conversation to send it.") }
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, text.utf8.count <= 4096 else { return .rejected("The message is empty or too long.") }
+        if let old = turns.first(where: { $0.id == id }) {
+            return old.text == text ? .replay(old) : .rejected("This message ID was already used for different text.")
+        }
+        guard turns.filter({ $0.state == "queued" || $0.state == "working" }).count < Self.limit else { return .rejected("Too many messages are waiting. Wait for a reply before sending more.") }
+        turns.append(Turn(id: id, text: text))
+        do { try save(); return .queued }
+        catch { turns.removeLast(); return .rejected("The Mac could not save this message. Check its available storage and try again.") }
+    }
+    var next: Turn? { turns.first { $0.state == "queued" } }
+    var history: [[String: Any]] {
+        turns.filter { $0.state == "complete" }.flatMap { turn -> [[String: Any]] in
+            [["user": true, "text": turn.text], ["user": false, "text": turn.reply ?? ""]]
+        }
+    }
+    func update(_ id: String, state: String, reply: String? = nil, error: String? = nil) throws {
+        guard let i = turns.firstIndex(where: { $0.id == id }) else { return }
+        let old = turns[i]
+        turns[i].state = state
+        turns[i].reply = reply
+        turns[i].error = error
+        do { try save() } catch { turns[i] = old; throw error }
+    }
+    private func save() throws {
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let data = try JSONEncoder().encode(Snapshot(conversation: conversation, retired: retired, turns: turns))
+        try data.write(to: file, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+    }
+}
+
+/// A browser login changes account availability across one Mac profile.
+/// The peer must still check the account before advertising ChatGPT.
+enum ChatGPTLoginRefresh: Equatable {
+    case skip, afterBuild, probe
+
+    static func action(started: Bool, localOnly: Bool, signingIn: Bool,
+                       connected: Bool, building: Bool) -> Self {
+        guard started, !localOnly, !signingIn, !connected else { return .skip }
+        return building ? .afterBuild : .probe
+    }
+}
+
+/// Authorization for the paired handset's synchronized assistant picker.
+enum HandsetModelPickerPolicy {
+    struct Option: Equatable {
+        let id: String
+        let label: String
+        let available: Bool
+        let reason: String
+    }
+    static func validate(id: String, revision: String, requestID: String,
+                         currentRevision: String, options: [Option], busy: Bool,
+                         identityBound: Bool) -> String? {
+        guard identityBound else { return "Check your pairing on the Mac." }
+        guard requestID.utf8.count == 32, requestID.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+            return "Invalid model request. Try again."
+        }
+        guard !revision.isEmpty, revision == currentRevision else { return "Models changed. Pick again." }
+        guard ["local", "bro", "codex"].contains(id), let option = options.first(where: { $0.id == id }) else {
+            return "That model is unavailable in this Mac profile."
+        }
+        guard option.available else { return option.reason.isEmpty ? "Set up this model on your Mac first." : option.reason }
+        guard !busy else { return "Try again when the reply or task ends." }
+        return nil
+    }
+}

@@ -502,6 +502,16 @@ final class HostModel: ObservableObject {
         effectiveLocalRepo ?? Emulator.shared.osWorkspaceURL
     }
 
+    /// Login is shared only within this profile. Every stale peer verifies the
+    /// account itself, including a phone that was offline during browser login.
+    func chatGPTDidSignIn(home: URL, source: AgentModel? = nil) {
+        guard home == codexHome else { return }
+        onboarding.connectedChatGPT()
+        for tenant in tenants.values where tenant !== source {
+            tenant.refreshSharedChatGPTLogin()
+        }
+    }
+
     static let unifiedChatResetNotification = Notification.Name("violet.unifiedChat.reset")
 
     /// Resets transient chat state and queued messages across MacChat and all paired device models.
@@ -1321,18 +1331,35 @@ final class HostModel: ObservableObject {
     /// Apply the unified picker to an explicit, stable set of saved device identities.
     /// Persist before restarting sessions so offline devices and future tenants
     /// receive the same selection, including a repeated pick that repairs drift.
-    func setConversationBackend(_ kind: AgentBackendKind, source: AgentModel) {
-        guard let key = source.phone?.key, tenants[key] === source else { return }
+    @discardableResult
+    func setConversationBackend(_ kind: AgentBackendKind, source: AgentModel) -> String? {
+        guard let key = source.phone?.key, tenants[key] === source else {
+            return "Check your pairing on the Mac."
+        }
         let target = AgentBackendKind.resolved(kind, hasBroPairToken: BroAgent.hasPairToken())
-        let keys = saved.selectConversationBackend(target.rawValue, sourceKey: key)
-        guard !keys.isEmpty else { return }
-        Store.save(saved)
+        guard target == kind else { return "Set up Bro on your Mac first." }
+        var proposed = saved
+        let keys = proposed.selectConversationBackend(target.rawValue, sourceKey: key)
+        guard !keys.isEmpty else { return "Check your pairing on the Mac." }
+        guard !keys.contains(where: { tenants[$0]?.handsetModelPickerBusy == true }) else {
+            let error = "Try again when the reply or task ends."
+            source.sendChatModels(force: true, error: error)
+            return error
+        }
+        guard Store.save(proposed) else {
+            let error = "Check storage on your Mac."
+            source.sendChatModels(force: true, error: error)
+            return error
+        }
+        saved = proposed
         for key in keys {
             guard let phone = saved.phones.first(where: { $0.key == key }),
                   let tenant = tenants[key] else { continue }
             tenant.phone = phone
             tenant.applySavedBackend(target)
+            tenant.sendChatModels(force: true)
         }
+        return nil
     }
 
     func update(_ phone: PairedPhone) {

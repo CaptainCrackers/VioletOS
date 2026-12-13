@@ -314,8 +314,9 @@ pub(super) fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, no
     round_key(cv, SEND_X, tools_y, if send { WHITE_PRESSED } else { WHITE }, glyph, BLACK, send, pop);
     edit.grain_drawn.set(fp::parts::grain_step());
     if !edit.message.is_empty() {
-        f.label(cv, fp::t().caption, &edit.message, 24., top - 22., DIM)
+        f.label(cv, fp::t().caption, &f.fit(fp::t().caption, &edit.message, 312.), 24., top - 22., DIM)
     }
+    a.models.draw(cv,f,tools_y,true);
     // the system's keyboard in its own (Studio) dress; under the agent's screen nothing of the
     // agent's edge goes round it (the owner, 8 Dec)
     if up >= 1. {
@@ -353,7 +354,7 @@ fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32, now: Instant) 
     let view = (foot - LOG_TOP).max(0.);
     // (a mission handed over from Missions, still waiting for the Mac, stands at the end)
     let queued = queued_mission(a);
-    let said: Vec<(bool, &str)> = a.lines.iter().map(|(b, v)| (*b, v.as_str())).chain(a.partial.as_deref().map(|s| (false, s))).chain(queued.map(|t| (true, t))).collect();
+    let said: Vec<(bool, &str)> = a.lines.iter().map(|(b, v)| (*b, v.as_str())).chain(a.partial.as_deref().map(|s| (false, s))).chain(queued.filter(|text| !a.lines.iter().any(|(user,line)| *user && line == *text)).map(|t| (true, t))).collect();
     let thinking = a.activity == Activity::Thinking;
     let speaking = a.speaking || a.activity == Activity::Speaking;
     // the ring: alone at the end while it thinks (or speaks before its words come); else over the

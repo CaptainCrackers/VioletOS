@@ -287,6 +287,38 @@ class TestExplicitConversationContext(unittest.TestCase):
         conductor.instruction_settings = Mock(return_value={"effective": "Test policy", "local": "Local policy"})
         return conductor, client
 
+    def test_phone_text_uses_the_selected_chat_without_the_voice_journal(self):
+        conductor, client = self.make_conductor()
+        conductor.assistant = "codex"
+        conductor.life = Mock()
+        conductor.life.context.return_value = {"directions": ["different chat only"]}
+        conductor._background = lambda fn, *args: fn(*args)
+        conductor.set_conversation_context([], reset=True)
+        conductor.inject_text_turn("what was the word", origin="phone_text")
+        submit = next(c for c in client.request.call_args_list if c.args[0] == "submit")
+        self.assertEqual(submit.kwargs["text"], "what was the word")
+        conductor.life.context.assert_not_called()
+        conductor.life.record_user.assert_not_called()
+        session = conductor.sessions["conversation"]
+        conductor.life.call.return_value = {"ok": True, "text": "different chat only"}
+        event = {"callId": "probe", "params": {"turnId": session.turn, "callId": "probe",
+                 "tool": "journal", "arguments": {"action": "status"}}}
+        conductor._run_tool(session, event, None)
+        conductor.life.call.assert_not_called()
+        result = client.send.call_args.args[0]["result"]
+        self.assertFalse(result["success"])
+        self.assertIn("journal_unavailable_in_phone_chat", str(result))
+        self.assertNotIn("different chat only", str(result))
+        conductor._finish_silent_turn(1, conductor.conversation, None, None, "reply", origin="phone_text")
+        utterance = Mock(origin="phone_text", interrupted=False)
+        utterance.heard.return_value = "spoken reply"
+        conductor._heard(utterance, 2, conductor.conversation, None, None)
+        conductor.life.record_assistant.assert_not_called()
+        # Voice interactions keep their existing journal behavior.
+        utterance.origin = "phone"
+        conductor._heard(utterance, 3, conductor.conversation, None, None)
+        conductor.life.record_assistant.assert_called_once_with("spoken reply", False)
+
     def test_same_chat_switch_seeds_both_assistants_with_only_supplied_context(self):
         conductor, client = self.make_conductor()
         conductor.local.record("old unrelated chat", "old unrelated reply")
