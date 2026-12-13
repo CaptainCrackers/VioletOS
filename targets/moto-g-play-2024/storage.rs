@@ -295,7 +295,7 @@ impl Disk {
     pub fn open_ab_ota(&mut self) -> Option<(usize, u32)> {
         let stamp = unsafe { &*(STAMP_VA as *const [u8; 40]) };
         let info = slot_health::detect_running_slot_luns(&mut self.host, stamp).ok()?;
-        if !matches!(self.host.read_boot_lun_en(), Ok(1 | 2)) {
+        if self.host.read_boot_lun_en().ok()? != info.running.slot.ufs_boot_lun_en() {
             return None;
         }
         slot_health::verify_slot_firmware_luns(&mut self.host, info.target.slot).ok()?;
@@ -322,6 +322,12 @@ impl Disk {
     }
     pub fn ab_switch_to_target(&mut self) -> Result<(), ()> {
         let slot = self.ab_ota.ok_or(())?;
+        // The initial check can precede a download by hours. Refuse to demote
+        // the working slot if the target or UFS selection changed meanwhile.
+        if self.host.read_boot_lun_en()? != slot.running.ufs_boot_lun_en() {
+            return Err(());
+        }
+        slot_health::verify_slot_firmware_luns(&mut self.host, slot.target).map_err(|_| ())?;
         slot_health::switch_active_slot_luns(&mut self.host, slot.running)?;
         self.host.set_boot_lun_en(slot.target.ufs_boot_lun_en())
     }

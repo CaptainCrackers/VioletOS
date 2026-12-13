@@ -73,6 +73,8 @@ pub enum PartMagic {
     Dtbo,
     /// Android vendor boot header (`VNDRBOOT`).
     VendorBoot,
+    /// Android init_boot (including an empty v4 stub) or recovery.
+    Android,
     /// Android Verified Boot metadata header (`AVB0`).
     Vbmeta,
 }
@@ -82,6 +84,7 @@ impl PartMagic {
         match self {
             Self::Elf => &sector[..4] == b"\x7fELF",
             Self::Dtbo => &sector[..4] == b"\xd7\xb7\xab\x1e",
+            Self::Android => &sector[..8] == b"ANDROID!",
             Self::VendorBoot => &sector[..8] == b"VNDRBOOT",
             Self::Vbmeta => &sector[..4] == b"AVB0",
         }
@@ -95,7 +98,7 @@ pub const REQUIRED_XBL_PARTS: &[(&str, PartMagic)] = &[
 ];
 
 /// Critical bootloader and ABL boot-chain partitions on LUN 3 (`_a`) or LUN 5 (`_b`).
-/// Matches all 10 remaining `bootloader.default.xml` members + `dtbo`/`vendor_boot`/`vbmeta`
+/// Includes the 10 remaining `bootloader.default.xml` members and six Android images
 /// from RETUS `U1TFS34.100-35-14-1-21`.
 pub const REQUIRED_BOOT_LUN_PARTS: &[(&str, PartMagic)] = &[
     ("tz", PartMagic::Elf),
@@ -111,6 +114,11 @@ pub const REQUIRED_BOOT_LUN_PARTS: &[(&str, PartMagic)] = &[
     ("dtbo", PartMagic::Dtbo),
     ("vendor_boot", PartMagic::VendorBoot),
     ("vbmeta", PartMagic::Vbmeta),
+    // A partially provisioned phone can pass the checks above, then stop at
+    // the bootloader after the slot switch. Check these before staging.
+    ("vbmeta_system", PartMagic::Vbmeta),
+    ("recovery", PartMagic::Android),
+    ("init_boot", PartMagic::Android),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -889,76 +897,95 @@ pub fn detect_running_slot(
     detect_running_slot_luns(&mut pair, stamp)
 }
 
+/// An allowlisted boot-chain partition. Bounds are in native 4 KiB blocks.
+#[derive(Clone, Copy)]
+pub struct FirmwarePart {
+    pub name: &'static str,
+    pub first: u32,
+    pub blocks: u32,
+    pub attr: u8,
+}
+
+const PART_COUNT: usize = REQUIRED_BOOT_LUN_PARTS.len() + 1;
+pub type FirmwareMap = [Option<FirmwarePart>; PART_COUNT];
+
+/// Shared by OTA preflight and the offline USB reader. Do not publish any
+/// addresses until both copies agree, including the active-slot attributes.
+/// Torn metadata belongs in the GPT recovery path, never a fresh update.
+pub fn firmware_map(
+    d: &mut (impl Media + ?Sized),
+    capacity: u32,
+    target: BootSlot,
+    xbl: bool,
+) -> Result<FirmwareMap, FirmwareCheckError> {
+    let (required, gpt_err) = if xbl {
+        (REQUIRED_XBL_PARTS, FirmwareCheckError::XblGptInvalid)
+    } else {
+        (REQUIRED_BOOT_LUN_PARTS, FirmwareCheckError::BootGptInvalid)
+    };
+    let gpt = ValidGpt::load(d, capacity).map_err(|_| gpt_err)?;
+    let mut crc = !0u32;
+    let mut found = [None; PART_COUNT];
+    // ValidGpt bounds the table to 128 entries. Check *all* extents, so an
+    // unrelated partition cannot alias boot, init_boot or any firmware.
+    let mut ranges = [(0u32, 0u32); 128];
+    let mut used = 0;
+    for i in 0..gpt.bytes.div_ceil(512) {
+        let a = d.get(gpt.primary.entries + i).map_err(|_| gpt_err)?;
+        let b = d.get(gpt.backup.entries + i).map_err(|_| gpt_err)?;
+        let n = (gpt.bytes - i * 512).min(512) as usize;
+        if a[..n] != b[..n] {
+            return Err(gpt_err);
+        }
+        crc = crc_update(crc, &a[..n]);
+        for e in a[..n].chunks_exact(128) {
+            if e[..16] == [0; 16] {
+                continue;
+            }
+            let name = required.iter().map(|p| p.0)
+                .chain((!xbl).then_some("boot"))
+                .enumerate().find(|(_, name)| name_matches_suffixed(&e[56..128], name, target));
+            let first = u64le(e, 32);
+            let last = u64le(e, 40);
+            if first < gpt.first || first > last || last > gpt.end {
+                return Err(name.map_or(gpt_err, |(_, n)| FirmwareCheckError::MissingPartition(n)));
+            }
+            let (first, last) = (first as u32, last as u32);
+            if ranges[..used].iter().any(|&(lo, hi)| first <= hi && lo <= last) {
+                return Err(gpt_err);
+            }
+            ranges[used] = (first, last);
+            used += 1;
+            if let Some((k, name)) = name {
+                if found[k].is_some() {
+                    return Err(FirmwareCheckError::MissingPartition(name));
+                }
+                found[k] = Some(FirmwarePart { name, first, blocks: last - first + 1, attr: e[54] });
+            }
+        }
+    }
+    if u32le(&gpt.primary.header, 88) != !crc || u32le(&gpt.backup.header, 88) != !crc {
+        return Err(gpt_err);
+    }
+    for (k, name) in required.iter().map(|p| p.0).chain((!xbl).then_some("boot")).enumerate() {
+        found[k].ok_or(FirmwareCheckError::MissingPartition(name))?;
+    }
+    Ok(found)
+}
+
 fn verify_lun_partitions(
     d: &mut (impl Media + ?Sized),
     capacity: u32,
     target: BootSlot,
-    required: &[(&'static str, PartMagic)],
-    gpt_err: FirmwareCheckError,
+    xbl: bool,
 ) -> Result<(), FirmwareCheckError> {
-    let gpt = ValidGpt::load(d, capacity).map_err(|_| gpt_err)?;
-    let mut crc_primary = !0u32;
-    let mut crc_backup = !0u32;
-    let mut found = [None::<u64>; 16];
-    let boot_utf16 = match target {
-        BootSlot::A => BOOT_A_UTF16,
-        BootSlot::B => BOOT_B_UTF16,
-    };
-
-    for i in 0..gpt.bytes.div_ceil(512) {
-        let mut a = d.get(gpt.primary.entries + i).map_err(|_| gpt_err)?;
-        let mut b = d.get(gpt.backup.entries + i).map_err(|_| gpt_err)?;
-        let n = (gpt.bytes - i * 512).min(512) as usize;
-        crc_primary = crc_update(crc_primary, &a[..n]);
-        crc_backup = crc_update(crc_backup, &b[..n]);
-        for (j, e) in a[..n].chunks_exact_mut(128).enumerate() {
-            let b_ent = &mut b[j * 128..(j + 1) * 128];
-            let populated = e[..16] != [0; 16] && b_ent[..16] != [0; 16];
-            if is_interrupted_guid_swap(e, b_ent) {
-                e[..16].fill(0);
-                b_ent[..16].fill(0);
-            }
-            // Allow an interrupted byte-54 attribute update on boot_{a,b} alone.
-            if &e[56..68] == boot_utf16 && e[68..128].iter().all(|&v| v == 0) {
-                e[54] = 0;
-                b_ent[54] = 0;
-            }
-            if !populated {
-                continue;
-            }
-            for (k, &(base_name, _)) in required.iter().enumerate() {
-                if !name_matches_suffixed(&e[56..128], base_name, target) {
-                    continue;
-                }
-                let start = u64le(e, 32);
-                let part_last = u64le(e, 40);
-                if found[k].is_some()
-                    || start < gpt.first
-                    || start > part_last
-                    || part_last > gpt.end
-                {
-                    return Err(FirmwareCheckError::MissingPartition(base_name));
-                }
-                found[k] = Some(start);
-            }
-        }
-        if a != b {
-            return Err(gpt_err);
-        }
-    }
-
-    let primary_healthy = u32le(&gpt.primary.header, 88) == !crc_primary;
-    let backup_healthy = u32le(&gpt.backup.header, 88) == !crc_backup;
-    if !primary_healthy && !backup_healthy {
-        return Err(gpt_err);
-    }
-
-    for (k, &(base_name, magic)) in required.iter().enumerate() {
-        let start_blk = found[k].ok_or(FirmwareCheckError::MissingPartition(base_name))?;
-        let first_sec = start_blk.checked_mul(8).ok_or(FirmwareCheckError::ReadFailed(base_name))?;
-        let header = d.get(first_sec).map_err(|_| FirmwareCheckError::ReadFailed(base_name))?;
+    let found = firmware_map(d, capacity, target, xbl)?;
+    let required = if xbl { REQUIRED_XBL_PARTS } else { REQUIRED_BOOT_LUN_PARTS };
+    for (part, &(name, magic)) in found.iter().zip(required) {
+        let start = part.ok_or(FirmwareCheckError::MissingPartition(name))?.first;
+        let header = d.get(u64::from(start) * 8).map_err(|_| FirmwareCheckError::ReadFailed(name))?;
         if !magic.matches(&header) {
-            return Err(FirmwareCheckError::BadMagic(base_name));
+            return Err(FirmwareCheckError::BadMagic(name));
         }
     }
     Ok(())
@@ -976,20 +1003,8 @@ pub fn verify_slot_firmware(
     boot_cap: u32,
     target: BootSlot,
 ) -> Result<(), FirmwareCheckError> {
-    verify_lun_partitions(
-        xbl_lun,
-        xbl_cap,
-        target,
-        REQUIRED_XBL_PARTS,
-        FirmwareCheckError::XblGptInvalid,
-    )?;
-    verify_lun_partitions(
-        boot_lun,
-        boot_cap,
-        target,
-        REQUIRED_BOOT_LUN_PARTS,
-        FirmwareCheckError::BootGptInvalid,
-    )
+    verify_lun_partitions(xbl_lun, xbl_cap, target, true)?;
+    verify_lun_partitions(boot_lun, boot_cap, target, false)
 }
 
 /// Multi-LUN wrapper over `verify_slot_firmware` for `ufs::Host` and multi-LUN mocks.
@@ -997,31 +1012,12 @@ pub fn verify_slot_firmware_luns(
     luns: &mut impl LunMedia,
     target: BootSlot,
 ) -> Result<(), FirmwareCheckError> {
-    let mut xbl_res = Ok(());
-    let _ = luns.with_lun(target.xbl_lun(), |d, cap| {
-        xbl_res = verify_lun_partitions(
-            d,
-            cap,
-            target,
-            REQUIRED_XBL_PARTS,
-            FirmwareCheckError::XblGptInvalid,
-        );
-        Ok(())
-    }).map_err(|_| FirmwareCheckError::XblGptInvalid)?;
-    xbl_res?;
-
-    let mut boot_res = Ok(());
-    let _ = luns.with_lun(target.boot_lun(), |d, cap| {
-        boot_res = verify_lun_partitions(
-            d,
-            cap,
-            target,
-            REQUIRED_BOOT_LUN_PARTS,
-            FirmwareCheckError::BootGptInvalid,
-        );
-        Ok(())
-    }).map_err(|_| FirmwareCheckError::BootGptInvalid)?;
-    boot_res
+    luns.with_lun(target.xbl_lun(), |d, cap| {
+        Ok(verify_lun_partitions(d, cap, target, true))
+    }).map_err(|_| FirmwareCheckError::XblGptInvalid)??;
+    luns.with_lun(target.boot_lun(), |d, cap| {
+        Ok(verify_lun_partitions(d, cap, target, false))
+    }).map_err(|_| FirmwareCheckError::BootGptInvalid)?
 }
 
 /// Mark `boot_{slot}` on its LUN unbootable (`0x80`: unbootable=1, active=0,

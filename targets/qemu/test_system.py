@@ -286,10 +286,13 @@ def install(name, expect, timeout):
     # message. Find its two margins again after each rejected update.
     time.sleep(.4)
     with mmap.mmap(ram.fileno(), 720 * 1600 * 4, offset=0x79450000 - 0x40000000, prot=mmap.PROT_READ) as screen:
-        rows = [y for y in range(600, 1560)
-                if all(screen[(720*y + x)*4] < 96 for x in (44, 676))]
-    if len(rows) < 60:
-        fail("Download and install key missing on Updates")
+        # A busy host can log Updates before the compositor presents the key.
+        rows = []
+        def key_visible():
+            rows[:] = [y for y in range(600, 1560)
+                       if all(screen[(720*y + x)*4] < 96 for x in (44, 676))]
+            return len(rows) >= 60
+        until("Download and install key missing on Updates", key_visible, 4)
     tap(360, rows[len(rows)//2])
     until(f"{name}: {expect}", lambda: everything().count("settings: update ") > before and expect in everything()[-4000:], timeout)
     print(f"update: {name}: {expect}", file=sys.stderr)

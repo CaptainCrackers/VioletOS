@@ -19,6 +19,10 @@ installed only after the same bytes started and showed Home from memory; nothing
 while a finger is on the screen (someone is using the phone); the slot must read
 `current-slot: a` and the product `fogona` before anything is written. Nothing is pushed.
 
+Developer builds only. For factory setup and verification use violet-moto.
+For try, install or ship set MOTO_SERIAL to the exact Fastboot serial and
+put that handset in bootloader Fastboot before the first trial.
+
 Run from the VioletOS worktree with /usr/bin/python3 (it sources nothing: the build step
 reads ../violet-build-env.sh itself).
 """
@@ -36,7 +40,7 @@ FASTBOOT = WORK / "platform-tools/fastboot"
 HOST = ROOT / "build/fogona-tools/fogona-host"
 FIRMWARE = WORK / "VioletOS/build/moto-fogona"
 STATE = ROOT / "build/moto-state.json"
-SERIAL = os.environ.get("MOTO_SERIAL", "ZL8326V44M")
+SERIAL = os.environ.get("MOTO_SERIAL", "").strip()
 SCALE = 2
 
 
@@ -67,7 +71,12 @@ def build_host():
 
 
 def fastboot(*args, timeout=60):
-    return run([str(FASTBOOT), "-s", SERIAL, *map(str, args)], timeout=timeout)[1]
+    if not SERIAL:
+        raise SystemExit("set MOTO_SERIAL to the handset's Fastboot serial")
+    rc, output = run([str(FASTBOOT), "-s", SERIAL, *map(str, args)], timeout=timeout)
+    if rc or "FAILED" in output:
+        raise SystemExit(f"fastboot {args[0]} failed: {output}")
+    return output
 
 
 def sha256(path):
@@ -121,13 +130,27 @@ def in_use():
     return a != field(s, "touch_xy") or field(s, "touch_down") not in (None, "0x0")
 
 
+def in_fastboot():
+    if not SERIAL:
+        raise SystemExit("set MOTO_SERIAL to the handset's Fastboot serial")
+    rc, listing = run([str(FASTBOOT), "devices"], timeout=10)
+    devices = [line.split()[0] for line in listing.splitlines() if line.split()[1:2] == ["fastboot"]]
+    if rc or (devices and devices != [SERIAL]):
+        raise SystemExit("expected only the selected Fastboot handset")
+    return devices == [SERIAL]
+
+
 def to_bootloader():
-    if SERIAL in run([str(FASTBOOT), "devices"], timeout=10)[1]:
+    if in_fastboot():
         return True
+    # An installed Violet normally has a generic USB serial. Only return
+    # from a trial we started on this device, with a matching boot log.
+    if f"androidboot.serialno={SERIAL} " not in host("log"):
+        raise SystemExit("cannot verify USB serial, put the selected handset in Fastboot manually")
     host("reboot-bootloader", timeout=15)
     for _ in range(30):
         time.sleep(2)
-        if SERIAL in run([str(FASTBOOT), "devices"], timeout=10)[1]:
+        if in_fastboot():
             return True
     return False
 
@@ -222,7 +245,7 @@ def image_arg(arg, key):
 def cmd_try(arg=None):
     image = image_arg(arg, "built")
     digest = sha256(image)
-    if running() and in_use():
+    if not in_fastboot() and running() and in_use():
         raise SystemExit("someone is using the phone (a finger moved in the last seconds): not restarting it")
     say(f"starting {image.name} from memory (nothing is written)")
     if not to_bootloader():
@@ -236,7 +259,7 @@ def cmd_try(arg=None):
     bad = checked(s)
     if bad:
         raise SystemExit(f"faults recorded: {bad}")
-    remember(tried={"image": str(image), "sha256": digest, "at": time.strftime("%Y-%m-%d %H:%M")})
+    remember(tried={"serial": SERIAL, "image": str(image), "sha256": digest, "at": time.strftime("%Y-%m-%d %H:%M")})
     say("Home is up, no faults. Try it on the phone; `tools/moto.py install` writes these same bytes to slot A.")
 
 
@@ -244,9 +267,9 @@ def cmd_install(arg=None):
     tried = state().get("tried")
     image = image_arg(arg, "tried")
     digest = sha256(image)
-    if not tried or tried["sha256"] != digest:
+    if not tried or tried.get("serial") != SERIAL or tried["sha256"] != digest:
         raise SystemExit("this image has not been tried from memory: `tools/moto.py try` it first")
-    if running() and in_use():
+    if not in_fastboot() and running() and in_use():
         raise SystemExit("someone is using the phone (a finger moved in the last seconds): not restarting it")
     if not to_bootloader():
         raise SystemExit("the phone did not come to its start-up menu")

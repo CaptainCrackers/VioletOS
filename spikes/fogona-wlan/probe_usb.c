@@ -148,6 +148,9 @@ int fogona_usb_secret_commit(void);
 #endif
 void fogona_station_failure(void) { psci_reset(); for (;;) __asm__ volatile("wfe"); }
 #endif
+#ifdef FOGONA_DIAGNOSE_PRODUCT
+extern int reset_bootloader(void);
+#endif
 #ifdef FOGONA_RESET_PRODUCT
 extern int reset_open(void);
 extern int reset_bootloader(void);
@@ -192,6 +195,8 @@ static void handle_setup(void) {
                 else if (didx == 1) len = make_str_desc("VioletOS", ep0_data_buf);
 #ifdef FOGONA_RESET_PRODUCT
                 else if (didx == 2) len = make_str_desc(FOGONA_RESET_PRODUCT, ep0_data_buf);
+#elif defined(FOGONA_DIAGNOSE_PRODUCT)
+                else if (didx == 2) len = make_str_desc(FOGONA_DIAGNOSE_PRODUCT, ep0_data_buf);
 #elif defined(FOGONA_BACKUP)
                 else if (didx == 2) len = make_str_desc("VioletOS Fogona Backup", ep0_data_buf);
 #else
@@ -251,6 +256,8 @@ static void handle_setup(void) {
 #ifdef FOGONA_RESET_PRODUCT
         if (bmReq == 0x40 && !wLen && reset_finished
             && (bReq == 0x5f || (bReq == 0x5e && reset_bootloader()))) {
+#elif defined(FOGONA_DIAGNOSE_PRODUCT)
+        if (bmReq == 0x40 && !wLen && bReq == 0x5e && reset_bootloader()) {
 #else
         if (bReq == 0x5f) { /* Reboot now */
 #endif
@@ -453,8 +460,10 @@ void probe_main(u64 fdt, u64 entry, u64 img0, u64 img1) {
     u64 hz = read_cntfrq();
     if (!hz) hz = 19200000ul;
     usb_live = 1;
+#ifndef FOGONA_DIAGNOSE_PRODUCT
     pump_for(3 * hz);
-#ifdef FOGONA_WPA
+#endif
+#if defined(FOGONA_WPA) || defined(FOGONA_DIAGNOSE_PRODUCT)
     if (img0 != 0x40000000ul) {
         live_modem_log("wrong probe load address ",img0);
         pump_for(2 * hz);
@@ -466,6 +475,11 @@ void probe_main(u64 fdt, u64 entry, u64 img0, u64 img1) {
     int ok = reset_open();
     reset_finished = 1;
     live_modem_log("reset result ", ok);
+    for (;;) live_usb_poll();
+#elif defined(FOGONA_DIAGNOSE_PRODUCT)
+    extern int backup_open(void);
+    live_modem_log("diagnose ready ", backup_open());
+    // Never automatically boot an unproven slot after disconnect.
     for (;;) live_usb_poll();
 #elif defined(FOGONA_BACKUP)
     extern int backup_open(void);
@@ -482,7 +496,7 @@ void probe_main(u64 fdt, u64 entry, u64 img0, u64 img1) {
     u64 until = entry + 65 * hz;
 #endif
 #endif
-#ifndef FOGONA_RESET_PRODUCT
+#if !defined(FOGONA_RESET_PRODUCT) && !defined(FOGONA_DIAGNOSE_PRODUCT)
     while (read_counter() < until) {
         live_usb_poll();
     }

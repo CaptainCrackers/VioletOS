@@ -127,6 +127,7 @@ fn magic_sector(magic: slot_health::PartMagic) -> Sector {
         slot_health::PartMagic::Elf => s[..4].copy_from_slice(b"\x7fELF"),
         slot_health::PartMagic::Dtbo => s[..4].copy_from_slice(b"\xd7\xb7\xab\x1e"),
         slot_health::PartMagic::VendorBoot => s[..8].copy_from_slice(b"VNDRBOOT"),
+        slot_health::PartMagic::Android => s[..8].copy_from_slice(b"ANDROID!"),
         slot_health::PartMagic::Vbmeta => s[..4].copy_from_slice(b"AVB0"),
     }
     s
@@ -240,7 +241,7 @@ fn build_xbl_lun(slot: slot_health::BootSlot, populated: bool) -> (Disk, u32) {
     (disk, cap)
 }
 
-/// Build a Boot LUN (LUN 3 for A, LUN 5 for B) with all 13 required firmware partitions + `boot_{a,b}`.
+/// Build a Boot LUN (LUN 3 for A, LUN 5 for B) with all required firmware partitions + `boot_{a,b}`.
 fn build_boot_lun(
     slot: slot_health::BootSlot,
     boot_attr: u8,
@@ -350,9 +351,10 @@ impl FogonaUfs {
             slot_health::BootSlot::A => &self.lun3,
             slot_health::BootSlot::B => &self.lun5,
         };
-        // Entry index 13 (after 13 required firmware parts): sector 16 + 13/4 = 19, offset (13%4)*128 = 128.
-        let s = disk.sectors.get(&19).unwrap();
-        s[128..144].try_into().unwrap()
+        let idx = slot_health::REQUIRED_BOOT_LUN_PARTS.len();
+        let sector = &disk.sectors[&(16 + (idx / 4) as u64)];
+        let offset = (idx % 4) * 128;
+        sector[offset..offset + 16].try_into().unwrap()
     }
     fn open_ab(&mut self, stamp: &[u8; 40]) -> Result<slot_health::AbSlotInfo, ()> {
         let info = slot_health::detect_running_slot_luns(self, stamp)?;
@@ -518,7 +520,7 @@ fn verify_slot_firmware_gate_blocks_missing_zeroed_or_corrupt_firmware_both_dire
             );
         }
 
-        // Zeroed/bad magic on EACH of the 13 Boot LUN firmware/ABL-chain partitions is rejected.
+        // Zeroed/bad magic on EACH of the Boot LUN firmware/ABL-chain partitions is rejected.
         for (idx, &(base_name, _)) in REQUIRED_BOOT_LUN_PARTS.iter().enumerate() {
             let (mut xbl, xcap) = build_xbl_lun(target, true);
             let (mut boot, bcap, _, _) = build_boot_lun(target, 0x80, true, true, 0x22);
@@ -586,6 +588,156 @@ fn verify_slot_firmware_gate_blocks_missing_zeroed_or_corrupt_firmware_both_dire
             verify_slot_firmware(&mut xbl_ok, xcap, &mut boot_bad, bcap, target),
             Err(FirmwareCheckError::BootGptInvalid)
         );
+    }
+}
+
+/// Change both GPT tables and their CRCs so these cases test partition semantics,
+/// independently of the table-corruption gate.
+fn edit_boot_gpt_entry(disk: &mut Disk, capacity: u32, index: usize, edit: impl Fn(&mut [u8])) {
+    for (table, header) in [(16u64, 8u64), ((u64::from(capacity) - 2) * 8, (u64::from(capacity) - 1) * 8)] {
+        let mut entries = [0u8; 4096];
+        for i in 0..8usize {
+            entries[i * 512..(i + 1) * 512].copy_from_slice(&disk.sectors[&(table + i as u64)]);
+        }
+        edit(&mut entries[index * 128..(index + 1) * 128]);
+        for (i, sector) in entries.chunks_exact(512).enumerate() {
+            disk.sectors.insert(table + i as u64, sector.try_into().unwrap());
+        }
+        let h = disk.sectors.get_mut(&header).unwrap();
+        h[88..92].copy_from_slice(&crc32(&entries).to_le_bytes());
+        h[16..20].fill(0);
+        let checksum = crc32(&h[..92]);
+        h[16..20].copy_from_slice(&checksum.to_le_bytes());
+    }
+}
+
+#[test]
+fn fogona_incident_headers_fail_closed_individually_without_writes() {
+    use slot_health::{verify_slot_firmware, BootSlot, FirmwareCheckError};
+    // Explicit names preserve the regression if the production requirement list changes.
+    for target in [BootSlot::A, BootSlot::B] {
+        for name in ["vbmeta_system", "recovery", "init_boot"] {
+            let index = slot_health::REQUIRED_BOOT_LUN_PARTS.iter()
+                .position(|(required, _)| *required == name).expect("incident header must remain required");
+            let first_sector = (4 + index as u64 * 2) * 8;
+            for fault in ["absent", "unreadable", "partial", "wrong-slot", "out-of-bounds"] {
+                let (mut xbl, xcap) = build_xbl_lun(target, true);
+                let (mut boot, bcap, _, _) = build_boot_lun(target, 0x80, true, true, 0x22);
+                let expected = match fault {
+                    "absent" => {
+                        edit_boot_gpt_entry(&mut boot, bcap, index, |entry| entry.fill(0));
+                        FirmwareCheckError::MissingPartition(name)
+                    }
+                    "unreadable" => {
+                        boot.sectors.remove(&first_sector);
+                        FirmwareCheckError::ReadFailed(name)
+                    }
+                    "partial" => {
+                        // A prefix of an interrupted first-sector write must not count as a header.
+                        boot.sectors.get_mut(&first_sector).unwrap()[3..].fill(0);
+                        FirmwareCheckError::BadMagic(name)
+                    }
+                    "wrong-slot" => {
+                        let wrong = format!("{name}_{}", if target == BootSlot::A { "b" } else { "a" });
+                        edit_boot_gpt_entry(&mut boot, bcap, index, |entry| encode_utf16_name(&mut entry[56..128], &wrong));
+                        FirmwareCheckError::MissingPartition(name)
+                    }
+                    "out-of-bounds" => {
+                        edit_boot_gpt_entry(&mut boot, bcap, index, |entry| {
+                            entry[32..40].copy_from_slice(&u64::from(bcap).to_le_bytes());
+                            entry[40..48].copy_from_slice(&u64::from(bcap).to_le_bytes());
+                        });
+                        FirmwareCheckError::MissingPartition(name)
+                    }
+                    _ => unreachable!(),
+                };
+                let xbl_before = xbl.sectors.clone();
+                let boot_before = boot.sectors.clone();
+                assert_eq!(verify_slot_firmware(&mut xbl, xcap, &mut boot, bcap, target), Err(expected),
+                    "target={target:?} partition={name} fault={fault}");
+                assert!(xbl.writes.is_empty() && boot.writes.is_empty());
+                assert_eq!(xbl.sectors, xbl_before);
+                assert_eq!(boot.sectors, boot_before);
+            }
+        }
+    }
+}
+
+#[test]
+fn fogona_firmware_gate_refuses_crc_valid_overlapping_partitions_without_writes() {
+    use slot_health::{verify_slot_firmware, BootSlot};
+    for target in [BootSlot::A, BootSlot::B] {
+        // Aliasing matching header types used to bypass first-sector verification.
+        for (moved_name, alias_name) in [("rpm", "tz"), ("init_boot", "recovery")] {
+            let index = |name| slot_health::REQUIRED_BOOT_LUN_PARTS.iter()
+                .position(|(required, _)| *required == name).unwrap();
+            let (mut xbl, xcap) = build_xbl_lun(target, true);
+            let (mut boot, bcap, _, _) = build_boot_lun(target, 0x80, true, true, 0x22);
+            let aliased_start = 4 + index(alias_name) as u64 * 2;
+            edit_boot_gpt_entry(&mut boot, bcap, index(moved_name), |entry| {
+                entry[32..40].copy_from_slice(&aliased_start.to_le_bytes());
+                entry[40..48].copy_from_slice(&(aliased_start + 1).to_le_bytes());
+            });
+            let before = boot.sectors.clone();
+            assert!(verify_slot_firmware(&mut xbl, xcap, &mut boot, bcap, target).is_err(),
+                "target={target:?} {moved_name} aliases {alias_name}");
+            assert!(xbl.writes.is_empty() && boot.writes.is_empty());
+            assert_eq!(boot.sectors, before);
+        }
+    }
+}
+
+#[test]
+fn fogona_firmware_map_requires_matching_gpt_copies_and_reports_native_blocks() {
+    use slot_health::{firmware_map, BootSlot};
+    for target in [BootSlot::A, BootSlot::B] {
+        let (disk, cap, _, boot_sector) = build_boot_lun(target, 0x80, true, true, 0x22);
+        let mut healthy = disk.clone();
+        let map = firmware_map(&mut healthy, cap, target, false).unwrap();
+        let boot = map.iter().flatten().find(|p| p.name == "boot").unwrap();
+        assert_eq!(u64::from(boot.first) * 8, boot_sector);
+        assert_eq!(boot.blocks, 32);
+        assert_eq!(boot.attr, 0x80);
+        let init = map.iter().flatten().find(|p| p.name == "init_boot").unwrap();
+        assert_eq!(init.blocks, 2);
+        assert_eq!(init.attr, 0);
+        assert!(healthy.writes.is_empty());
+
+        // Both headers remain CRC valid while one table points to a different extent.
+        let index = slot_health::REQUIRED_BOOT_LUN_PARTS.len() - 1;
+        for altered_copy in ["primary", "backup"] {
+            let mut changed = disk.clone();
+            edit_boot_gpt_entry(&mut changed, cap, index, |entry| {
+                entry[32..40].copy_from_slice(&90u64.to_le_bytes());
+                entry[40..48].copy_from_slice(&91u64.to_le_bytes());
+            });
+            let (table, header) = if altered_copy == "backup" { (16, 8) }
+                else { ((u64::from(cap) - 2) * 8, (u64::from(cap) - 1) * 8) };
+            for sector in table..table + 8 { changed.sectors.insert(sector, disk.sectors[&sector]); }
+            changed.sectors.insert(header, disk.sectors[&header]);
+            assert!(firmware_map(&mut changed, cap, target, false).is_err(), "{altered_copy} disagreement");
+            assert!(changed.writes.is_empty());
+        }
+        // Matching table bytes with either stale table CRC must also fail closed.
+        for header in [8, (u64::from(cap) - 1) * 8] {
+            let mut stale_crc = disk.clone();
+            let h = stale_crc.sectors.get_mut(&header).unwrap();
+            h[88] ^= 1;
+            h[16..20].fill(0);
+            let checksum = crc32(&h[..92]);
+            h[16..20].copy_from_slice(&checksum.to_le_bytes());
+            assert!(firmware_map(&mut stale_crc, cap, target, false).is_err());
+            assert!(stale_crc.writes.is_empty());
+        }
+        for (first, last) in [(0u64, 1u64), (100, 99), (u64::from(cap) - 2, u64::from(cap) - 2), (u64::MAX, u64::MAX)] {
+            let mut bad = disk.clone();
+            edit_boot_gpt_entry(&mut bad, cap, index, |entry| {
+                entry[32..40].copy_from_slice(&first.to_le_bytes());
+                entry[40..48].copy_from_slice(&last.to_le_bytes());
+            });
+            assert!(firmware_map(&mut bad, cap, target, false).is_err(), "bounds={first}..={last}");
+            assert!(bad.writes.is_empty());
+        }
     }
 }
 
@@ -1094,7 +1246,6 @@ fn build_boot_lun_with_init_boot(
         .iter()
         .map(|(base, _)| format!("{base}_{suf}"))
         .collect();
-    names.push(format!("init_boot_{suf}"));
     names.push(format!("boot_{suf}"));
 
     let mut specs = Vec::new();
@@ -1243,9 +1394,9 @@ fn fogona_ramdisk_switch_stubs_init_boot_even_with_interrupted_guid_swap() {
     }
 
     // Simulate an interrupted GUID swap on LUN 5 where the backup GPT already holds active
-    // Type GUIDs on init_boot_b & boot_b (indices 13 & 14 -> entry block sector 3) while the
+    // Type GUIDs on init_boot_b & boot_b while the
     // primary GPT still holds INACTIVE_TYPE_GUID.
-    let init_idx = slot_health::REQUIRED_BOOT_LUN_PARTS.len();
+    let init_idx = slot_health::REQUIRED_BOOT_LUN_PARTS.len() - 1;
     let boot_idx = init_idx + 1;
     let backup_tbl_sec = (u64::from(cap5) - 2) * 8;
     let mut backup_entries = [0u8; 4096];

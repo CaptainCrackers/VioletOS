@@ -11,7 +11,7 @@ Provides two tight iteration loops plus USB device discovery:
   3. ~35 s combined handset branch integration, warm incremental build, and
      safe `boot_a`-only fastboot flash + `fogona-host status` health check:
        tools/violet_dev.py handset --branches feat-a,feat-b --build-only
-       tools/violet_dev.py handset --serial ZL8326V44M --location 0x04100000
+       tools/violet_dev.py handset --serial SERIAL --location LOCATION
   4. Connected Fogona USB enumeration via macOS `ioreg`:
        tools/violet_dev.py list-devices
 """
@@ -1775,12 +1775,16 @@ def _run_safe_fastboot(
 ) -> subprocess.CompletedProcess[str]:
     """Single choke point for every fastboot subprocess call."""
     validate_fastboot_command(argv)
-    return subprocess.run(
+    result = subprocess.run(
         list(argv),
         capture_output=True,
         text=True,
         timeout=timeout,
     )
+    output = (result.stdout or "") + (result.stderr or "")
+    if result.returncode or re.search(r"\bFAILED\b", output):
+        raise DevToolError(f"Fastboot rejected the command: {output.strip()}")
+    return result
 
 
 def _sha256_file(path: Path) -> str:

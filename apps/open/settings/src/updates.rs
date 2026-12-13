@@ -288,11 +288,17 @@ fn read_exact_chunk(src: &mut dyn Source, buf: &mut [u8], want: usize) -> Result
     Ok(got)
 }
 
+// A zero capacity does not identify the cause. Storage also returns it when
+// its disk cannot open, the running image cannot be matched, or target firmware
+// validation fails. Do not claim that a physical slot is missing.
+const UPDATE_STORAGE_UNAVAILABLE: &str =
+    "Update storage unavailable. Connect to a Mac for repair";
+
 fn check_slot_ready(sys: &mut dyn FnMut(&str) -> String) -> Result<u32, String> {
     let info = sys("update info");
     let slot = field(&info, "slot").unwrap_or(0);
     if slot < 2 {
-        return Err("This phone has no second system slot".into());
+        return Err(UPDATE_STORAGE_UNAVAILABLE.into());
     }
     // While this system is itself a trial, the other slot is the only one
     // known to start: Storage refuses to touch it.
@@ -528,7 +534,7 @@ pub struct App {
     phase: Arc<Mutex<Phase>>,
     /// The running system's version, once the supervisor has said.
     system: Option<u32>,
-    /// Which slot runs ("Running from slot A", or that there is no second one), and whether
+    /// Which slot runs ("Running from slot A", or that update storage is unavailable), and whether
     /// it is still on trial.
     slot: String,
     trial: bool,
@@ -586,7 +592,7 @@ impl App {
         let info = violet::sys("update info");
         let fields = violet::fields(&info);
         self.slot = match (fields.get("slot").map(String::as_str), fields.get("running")) {
-            (Some("0") | None, _) => "No second system slot on this phone".into(),
+            (Some("0") | None, _) => "Update storage unavailable".into(),
             (_, Some(r)) => format!("Running from slot {}", r.to_uppercase()),
             _ => String::new(),
         };
@@ -1021,6 +1027,8 @@ mod build {
         match phase {
             Phase::Ready(v) => ("Tap to restart", format!("Version {v} is ready to start"), "tick"),
             Phase::Checking | Phase::Downloading { .. } | Phase::Verifying { .. } => ("", "the phone keeps working meanwhile".into(), "ring"),
+            Phase::Failed(e) if e == super::UPDATE_STORAGE_UNAVAILABLE =>
+                ("Update storage unavailable", "Connect to a Mac for repair".into(), "download"),
             Phase::Failed(e) => ("Not updated", e.clone(), "download"),
             Phase::Idle if server => ("Download and install", "Violet OS, installed on this phone".into(), "download"),
             _ => ("Up to date", "Violet OS, installed on this phone".into(), "tick"),
@@ -1189,6 +1197,10 @@ mod build {
 
         #[test]
         fn the_card_says_where_the_phone_stands() {
+            let failed = Phase::Failed(super::super::UPDATE_STORAGE_UNAVAILABLE.into());
+            let (title, hint, _) = card_words(&failed, true);
+            assert_eq!(title, "Update storage unavailable");
+            assert_eq!(hint, "Connect to a Mac for repair");
             assert_eq!(card_words(&Phase::Idle, false).0, "Up to date");
             assert_eq!(card_words(&Phase::UpToDate(2), true).0, "Up to date");
             assert_eq!(card_words(&Phase::Idle, true).0, "Download and install");
@@ -1429,6 +1441,22 @@ mod tests {
         let mut phone = Phone::new();
         assert!(run(&mut phone, bundle(4096)).is_err(), "the slot's last sector holds the manifest");
         assert_eq!(phone.log, ["update info"]);
+    }
+
+    #[test]
+    fn unavailable_update_storage_stops_before_downloading_or_staging() {
+        for info in ["slot=0", "slot=1 running=a trial=0", "", "error storage offline"] {
+            let mut calls = Vec::new();
+            let result = install_from_feed::<Bytes>(
+                b"not fetched yet",
+                &mut |_| panic!("must not download a bundle without update storage"),
+                &mut |line| { calls.push(line.to_string()); info.into() },
+                &mut |_| panic!("must not stage a manifest without update storage"),
+                &mut |_| {},
+            );
+            assert_eq!(result, Err(UPDATE_STORAGE_UNAVAILABLE.into()));
+            assert_eq!(calls, ["update info"]);
+        }
     }
 
     #[test]

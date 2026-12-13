@@ -166,9 +166,10 @@ tested device, `fastboot getvar is-userspace` returned `yes` and
 absent and the handset owner’s approval, the following command allocated it.
 
 ```sh
-fastboot create-logical-partition violetdata 524288000
-fastboot getvar partition-size:violetdata
-fastboot reboot
+./violet-moto storage --serial "$serial"
+./violet-moto storage --serial "$serial" --apply
+fastboot -s "$serial" getvar partition-size:violetdata
+fastboot -s "$serial" reboot
 ```
 
 The expected size is `0x1f400000`. Check the resulting extents in Android
@@ -177,6 +178,11 @@ reclaim this space. Host integration tests exercise fragmented allocations,
 conflicting slot maps, missing backup metadata and damaged checksums.
 
 ### VioletOS-only first install on a 64 GB G Play
+
+Follow [factory acceptance and USB recovery](../../docs/fogona-factory-and-repair.md)
+before changing storage. Verify both firmware sets and handle any blank B firmware
+while Android A is still available. On an existing Violet, use the read-only audit
+first and preserve its storage.
 
 Use this layout before the first VioletOS boot on a phone whose owner has
 authorized erasing Android user data. Create and verify the 500 MiB
@@ -218,28 +224,13 @@ or VioletOS afterward. Stock Android and factory recovery can reformat
 500 MiB backup tool cannot back up the large volume. Export files from the
 running large-volume system before returning to Android.
 
-Verify Home, the successful `/data` mount and the app store in USB diagnostics.
-Return to bootloader Fastboot with `fogona-host reboot-bootloader`, check
-the product and serial again, then install the exact image that passed the trial:
+Verify Home, a successful `/data` mount, touch, saved Wi-Fi and the app store.
+Return to bootloader Fastboot on the identified phone. Follow the
+[dedicated installation and signed handoff checks](../../docs/fogona-factory-and-repair.md#new-dedicated-units).
+If Motorola refuses B, keep the proven A fallback and quarantine the handset.
+Do not repeat activation or ship a phone with a single working slot.
 
-```sh
-fastboot -s "$serial" flash boot_b build/sel4/fogona/boot.img
-fastboot -s "$serial" set_active b && fastboot -s "$serial" reboot
-```
-
-If Motorola reports that the bootloader images on B are invalid, leave A
-active and stop before rebooting. Repeating the activation command within
-30 seconds forces the switch to a slot the bootloader has rejected. On a
-dedicated handset whose owner authorizes replacing Android's boot image,
-verify that Fastboot still reports `current-slot: a`. Install the same
-trial-tested image on A and reboot directly using A's working bootloader.
-
-```sh
-fastboot -s "$serial" getvar current-slot
-fastboot -s "$serial" flash boot_a build/sel4/fogona/boot.img && fastboot -s "$serial" reboot
-```
-
-Check Home and storage again, then check the healthy-slot result. On a 64 GB RETUS handset running factory build `-14`, Fastboot reported
+On a 64 GB RETUS handset running factory build `-14`, Fastboot reported
 54,972,624,896 bytes of physical userdata. With the earlier v1 marker, the trial boot created the
 encrypted volume, mounted it with status 0, and showed Home. That layout
 offered 54,972,620,800 bytes (51.20 GiB) to the data volume before filesystem

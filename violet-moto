@@ -53,7 +53,7 @@ def fastboot(*args, timeout=15, check=True):
         ["fastboot", *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, errors="replace", timeout=timeout,
     )
-    if check and result.returncode:
+    if check and (result.returncode or re.search(r"\bFAILED\b", result.stdout)):
         raise CliError(f"fastboot {' '.join(args)} failed.\n{result.stdout.strip()}")
     return result
 
@@ -78,7 +78,8 @@ def select_device(serial):
 
 def getvar(serial, name, *, allow_missing_partition=False, allow_unsupported=False):
     result = fastboot("-s", serial, "getvar", name, check=False)
-    if result.returncode:
+    # Some platform-tools versions exit zero on a remote getvar failure.
+    if result.returncode or re.search(r"\bFAILED\b", result.stdout):
         missing = re.search(r"partition (?:not found|does not exist)", result.stdout, re.I)
         if allow_missing_partition and missing:
             return None
@@ -125,11 +126,14 @@ def require_device(serial, *, userspace=False):
         expect(serial, "slot-unbootable:a", "no")
     else:
         expect(serial, "sku", SKU)
+        expect(serial, "ro.carrier", "retus")
     return serial
 
 
 def check_boot_slot(serial, slot):
     active = getvar(serial, "current-slot")
+    if active not in ("a", "b"):
+        raise CliError("Fastboot returned an unknown active slot.")
     if slot == "a" and active != "a":
         raise CliError(
             f"Flashing boot_a requires active slot A. Slot {active.upper()} is active. "
@@ -140,6 +144,7 @@ def check_boot_slot(serial, slot):
             and getvar(serial, "slot-unbootable:b") == "no"):
         return True
     expect(serial, "slot-successful:a", "yes")
+    expect(serial, "slot-unbootable:a", "no")
     return False
 
 
@@ -152,7 +157,14 @@ def partition_size(serial, name):
 
 
 def storage(args):
+    if args.apply and not args.serial:
+        raise CliError("Creating violetdata requires --serial for the verified handset.")
     serial = require_device(args.serial, userspace=True)
+    with installation_lock(serial):
+        storage_locked(serial, args.apply)
+
+
+def storage_locked(serial, apply):
     expect(serial, "current-slot", "a")
     expect(serial, "snapshot-update-status", "none")
     logical = getvar(serial, "is-logical:violetdata", allow_missing_partition=True)
@@ -164,9 +176,14 @@ def storage(args):
             raise CliError(f"violetdata is {existing} bytes. Expected {VOLUME_SIZE}.")
         print(f"violetdata is already present with {VOLUME_SIZE} bytes.")
         return
-    if not args.apply:
+    if not apply:
         print(f"Would create violetdata ({VOLUME_SIZE} bytes) on {serial}.")
         return
+    require_device(serial, userspace=True)
+    expect(serial, "current-slot", "a")
+    expect(serial, "snapshot-update-status", "none")
+    if getvar(serial, "is-logical:violetdata", allow_missing_partition=True) is not None:
+        raise CliError("Storage changed during preflight. Inspect both layouts before retrying.")
     fastboot("-s", serial, "create-logical-partition", "violetdata", str(VOLUME_SIZE))
     expect(serial, "is-logical:violetdata", "yes")
     if partition_size(serial, "violetdata") != VOLUME_SIZE:
@@ -296,22 +313,47 @@ def wait_for_bootloader(serial):
     raise CliError("Hold Power and Volume Down to return the phone to bootloader Fastboot.")
 
 
-def run_reset_image(serial, directory, size, *, apply):
+def run_reset_image(serial, directory, size, *, apply, check_storage=False):
     output = Path(directory) / "reset"
     build = [sys.executable, str(BUILDER.with_name("build_backup.py")), str(output),
-             "--reset-id", secrets.token_hex(8), "--userdata-bytes", str(size)]
+             "--reset-id", secrets.token_hex(8)]
+    if check_storage:
+        if apply or size is not None:
+            raise CliError("A storage check cannot format the phone.")
+        build.append("--check-storage")
+    else:
+        build.extend(["--userdata-bytes", str(size)])
     if apply:
         build.append("--apply")
     if subprocess.run(build).returncode:
-        raise CliError("Could not build the temporary reset image or its USB helper.")
-    if verify_reset_target(serial) != size:
+        raise CliError("Could not build the temporary storage diagnostic or its USB helper.")
+    if check_storage:
+        require_device(serial)
+    elif verify_reset_target(serial) != size:
         raise CliError("The phone's storage geometry changed before the reset.")
     print("Quick-formatting VioletOS storage…" if apply else "Checking the storage layout from RAM…", flush=True)
     fastboot("-s", serial, "boot", str(output / "boot.img"), timeout=180)
     tool = str(output / "reset-host")
+    # The helper matches only this build's random USB product string. Clear a
+    # caller's selector, enumerate this session, then pin its live location.
+    usb_env = dict(os.environ)
+    usb_env.pop("FOGONA_LOCATION", None)
+    location = None
     deadline = time.monotonic() + 120
     while time.monotonic() < deadline:
-        log = subprocess.run([tool, "log"], capture_output=True, text=True, timeout=40)
+        if location is None:
+            listing = subprocess.run([tool, "list"], capture_output=True, text=True,
+                                     timeout=15, env=usb_env)
+            if listing.returncode == 2:
+                time.sleep(1)
+                continue
+            locations = re.findall(r"^VioletOS Fogona location=(0x[0-9a-f]{8})\s",
+                                   listing.stdout, re.M)
+            if listing.returncode or len(locations) != 1:
+                raise CliError("Could not exclusively identify the temporary storage diagnostic over USB.")
+            location = locations[0]
+        log = subprocess.run([tool, "--location", location, "log"], capture_output=True,
+                             text=True, timeout=40, env=usb_env)
         if log.returncode == 0:
             result = re.search(r"^reset result 0x([01])$", log.stdout, re.M)
             if result:
@@ -319,20 +361,89 @@ def run_reset_image(serial, directory, size, *, apply):
                 if result[1] == "1":
                     print("Quick format verified." if apply else "Storage layout verified.", flush=True)
                 else:
-                    print(f"Reset failed: {failure[1] if failure else 'storage validation or I/O failed'}.",
+                    label = "Storage check failed" if check_storage else "Reset failed"
+                    print(f"{label}: {failure[1] if failure else 'storage validation or I/O failed'}.",
                           file=sys.stderr, flush=True)
                 # USB teardown can hang after the handset has accepted the request.
-                with subprocess.Popen([tool, "reboot-bootloader"]) as helper:
+                with subprocess.Popen([tool, "--location", location, "reboot-bootloader"], env=usb_env) as helper:
                     try:
                         wait_for_bootloader(serial)
                     finally:
                         if helper.poll() is None:
                             helper.kill()
                 if result[1] != "1":
+                    if check_storage:
+                        raise CliError("Storage is unavailable or incompletely provisioned. "
+                                       "Repair the storage layout using the board guide before installing VioletOS.")
                     raise CliError("Reset stopped before the slot A flash.")
                 return
         time.sleep(1)
     raise CliError("Lost contact with the reset image. Check USB and return the phone to bootloader Fastboot.")
+
+
+def repair_tools():
+    directory = str(Path(__file__).resolve().parent / "tools")
+    if directory not in sys.path:
+        sys.path.insert(0, directory)
+    import fogona_repair
+    return fogona_repair
+
+
+def installation_lock(serial):
+    return repair_tools().device_lock(serial)
+
+
+def inspect_installation(serial, directory, *, slot, firmware=None, initialize=False):
+    """Caller holds the serial lock until installation finishes."""
+    repair = repair_tools()
+    try:
+        images = repair.factory_images(firmware) if firmware else None
+        report = repair.probe(repair.installer(), serial, Path(directory), images,
+                              verify_slots=("a", "b") if images else (), blank_b=initialize)
+        repair.inspect_report(report, require_dedicated=initialize, install_slot=slot,
+                              factory_initialize=initialize)
+        if initialize:
+            if slot != "a" or firmware is None or report["fastboot"].get("current-slot") != "a":
+                raise repair.RepairError("Factory initialization requires slot A active and a verified factory ZIP.")
+            if report["fastboot"].get("slot-successful:a") != "yes":
+                raise repair.RepairError("Factory initialization requires a successful slot A fallback.")
+            if (report["fastboot"].get("slot-successful:b") != "no"
+                    or "boot_b" not in report.get("verified_ranges", [])):
+                raise repair.RepairError("Factory initialization requires verified blank boot_b.")
+            active = next(p for p in report["parts"] if p["name"] == "boot_a")
+            if not repair.valid_header("boot_a", bytes.fromhex(active.get("head", ""))):
+                raise repair.RepairError("Factory initialization requires a valid slot A fallback boot header.")
+            if set(report.get("firmware_verified", [])) != {"a", "b"}:
+                raise repair.RepairError("Factory bootloader contents differ from the verified firmware. "
+                                         "Quarantine this handset for compatibility review.")
+        return report
+    except repair.RepairError as error:
+        raise CliError(f"Installation preflight failed. {error}") from None
+
+
+def factory_populate(args):
+    repair = repair_tools()
+    from fogona_factory import populate
+    try:
+        plan = populate(args.serial, args.out, args.firmware, apply=args.apply)
+    except repair.RepairError as error:
+        raise CliError(str(error)) from None
+    print(json.dumps(plan, indent=2))
+    if plan["applied"]:
+        print("Blank B firmware populated and read back. A remains active. "
+              "Install and verify VioletOS on A, then B, before factory-check and Settings OTA acceptance.")
+
+
+def factory_check(args):
+    repair = repair_tools()
+    from fogona_factory import verify_handoff
+    try:
+        verify_handoff(args.serial, args.out, args.firmware, args.bundle_a, args.bundle_b)
+    except repair.RepairError as error:
+        raise CliError(str(error)) from None
+    print(f"Factory readback passed for {args.serial}. The diagnostic report is in {args.out}.")
+    print("Before handoff, record real signed Settings OTA A→B and B→A boots, independent "
+          "successful-slot checks, saved data, physical touch, Wi-Fi and LTE results.")
 
 
 def flash_partition(serial, partition, image):
@@ -341,7 +452,13 @@ def flash_partition(serial, partition, image):
 
 
 def reset(args):
-    serial = select_device(args.serial)
+    args.serial = select_device(args.serial)
+    with installation_lock(args.serial):
+        return reset_locked(args)
+
+
+def reset_locked(args):
+    serial = args.serial
     userdata_size = verify_reset_target(serial)
     with tempfile.TemporaryDirectory(prefix="violet-moto-") as directory:
         if not args.apply:
@@ -352,6 +469,7 @@ def reset(args):
         if size > partition_size(serial, "boot_a"):
             raise CliError("The image exceeds the size of boot_a.")
         print(f"SHA-256 {digest}", flush=True)
+        inspect_installation(serial, Path(directory) / "chain", slot="a")
         run_reset_image(serial, directory, userdata_size, apply=True)
         print("Quick format complete. Reinstalling VioletOS on slot A…", flush=True)
         verify_reset_target(serial)
@@ -360,9 +478,33 @@ def reset(args):
         print("Clean install flashed. Set up the phone when VioletOS reaches Home.")
 
 
+def stage_release(bundle, directory):
+    repair_tools()
+    from fogona_factory import release_image
+    data, receipt = release_image(bundle)
+    source = Path(directory) / "release.img"
+    source.write_bytes(data)
+    image, size, digest = stage_image(source, directory)
+    if digest != receipt["image_sha256"]:
+        raise CliError("The staged image differs from the verified release.")
+    return image, size, digest
+
+
 def boot_or_flash(args):
-    serial = require_device(args.serial)
+    if getattr(args, "factory_initialize", False) and (not args.serial or not args.release_bundle):
+        raise CliError("--factory-initialize requires --serial and --release-bundle for the intended phone.")
+    args.serial = require_device(args.serial)
+    with installation_lock(args.serial):
+        return boot_or_flash_locked(args)
+
+
+def boot_or_flash_locked(args):
+    serial = args.serial
     slot = args.slot if args.command == "flash" else None
+    release = getattr(args, "release_bundle", None)
+    initialize = getattr(args, "factory_initialize", False)
+    if initialize and (slot != "a" or getattr(args, "firmware", None) is None):
+        raise CliError("--factory-initialize requires --slot a and --firmware with the verified RETUS ZIP.")
     keep_active_b = check_boot_slot(serial, slot)
     if slot is not None:
         partition = f"boot_{slot}"
@@ -372,11 +514,13 @@ def boot_or_flash(args):
             action = "replace the boot image on active slot B and reboot"
         else:
             action = "flash boot_b, select B and reboot"
-        if args.image is None and not args.apply:
+        if args.image is None and release is None and not args.apply:
             print(f"Would prepare {DEFAULT_IMAGE}, {action} {serial}.")
             return
     with tempfile.TemporaryDirectory(prefix="violet-moto-") as directory:
-        if args.image is None:
+        if release is not None:
+            image, size, digest = stage_release(release, directory)
+        elif args.image is None:
             image, size, digest = prepare_image(directory, rebuild=args.rebuild)
             require_device(serial)
         else:
@@ -414,6 +558,8 @@ def boot_or_flash(args):
                     code = prompt_station_key(auto_ticket=mode != "ticket", fetch_token=mode == "gcloud")
                 publisher = (adapter, host, code)
 
+        inspect_installation(serial, Path(directory) / "chain", slot=slot,
+                             firmware=getattr(args, "firmware", None), initialize=initialize)
         require_device(serial)
         keep_active_b = check_boot_slot(serial, slot)
         flash_partition(serial, partition, image)
@@ -430,7 +576,7 @@ def boot_or_flash(args):
             try:
                 location = wait_for_publisher(host)
                 write_key(adapter, host, location, code)
-            except (CliError, OSError, subprocess.TimeoutExpired) as error:
+            except (CliError, OSError, ValueError, subprocess.SubprocessError, repair_tools().RepairError) as error:
                 raise CliError(f"VioletOS was flashed. {error} Retry the key with ./violet-moto provision.") from None
         else:
             print("You can add a Chariot phone key later with ./violet-moto provision.")
@@ -739,10 +885,17 @@ Before storage --apply, confirm SKU and slot A in bootloader Fastboot and
 review both Android lpdump slot layouts for free space and an absent violetdata.
 After creating the volume, verify its extents in Android before booting VioletOS.
 With one phone in bootloader Fastboot, run flash --apply to build or reuse the
-current checkout's image and replace the boot image on active slot A.
+current checkout's image, validate storage and both boot chains with a read-only RAM boot, and replace
+the boot image on active slot A. The check requires libusb and pkg-config.
 Stock Android on A will require its stock boot image to boot again.
 Use --slot b for a handset with a working B bootloader. An active, successful
 slot B can be updated directly. The optional trial command boots from RAM.
+For new phones with blank B firmware, first run factory-populate with the pinned ZIP.
+For the first dedicated installation with an empty peer boot image, use
+flash --serial SERIAL --factory-initialize --firmware FACTORY.zip --release-bundle OS.vota --slot a --apply.
+This requires dedicated storage and both complete matched firmware chains.
+After A boots successfully, flash the same image to B and verify its real boot.
+Run factory-check with the pinned ZIP before the signed Settings OTA trials.
 Provision creates a test shipment ticket with your Google Cloud login
 and prompts privately for the station token. Flash offers paste, Google Cloud,
 or skip, then writes any issued phone key after reboot.
@@ -764,8 +917,12 @@ https://github.com/Immortal-Protocols/VioletOS/blob/main/companion/mac/README.md
     for command in (trial, flash):
         command.add_argument("--serial", help="select a phone when several are connected")
         source = command.add_mutually_exclusive_group()
+        source.add_argument("--release-bundle", type=Path, help="verify and stage the official signed Fogona .vota")
         source.add_argument("--image", type=Path, help="use a prebuilt image")
         source.add_argument("--rebuild", action="store_true", help="ignore the cached build and build a fresh image")
+    flash.add_argument("--factory-initialize", action="store_true",
+                       help="first install on dedicated A, permitting empty peer boot only after verified firmware preflight")
+    flash.add_argument("--firmware", type=Path, help="pinned RETUS factory ZIP for full bootloader comparison")
     flash.add_argument("--sha256", type=sha256_arg, help="verify the image against a known digest")
     flash.add_argument("--slot", choices=("a", "b"), default="a", help="target slot (default: a, replaces Android's boot image)")
     flash.add_argument("--apply", action="store_true", help="write the selected boot partition and reboot")
@@ -774,6 +931,17 @@ https://github.com/Immortal-Protocols/VioletOS/blob/main/companion/mac/README.md
     key.add_argument("--repo", type=Path, default=Path.cwd(), help="path to the VioletOS checkout")
     key.add_argument("--location", type=location_arg, help="select a phone when several are connected")
     add_publisher_options(key)
+    populate = commands.add_parser("factory-populate", help="explicitly populate verified blank B firmware on a new phone")
+    populate.add_argument("--serial", required=True, help="exact Fastboot handset serial")
+    populate.add_argument("--firmware", required=True, type=Path, help="verified RETUS factory ZIP")
+    populate.add_argument("--out", required=True, type=Path, help="new directory for factory evidence")
+    populate.add_argument("--apply", action="store_true", help="flash only completely blank B firmware, preserving A and data")
+    factory = commands.add_parser("factory-check", help="read-only factory storage and both-slot preflight")
+    factory.add_argument("--serial", required=True, help="exact Fastboot handset serial")
+    factory.add_argument("--firmware", required=True, type=Path, help="verified RETUS factory ZIP")
+    factory.add_argument("--bundle-a", required=True, type=Path, help="official signed bundle expected on slot A")
+    factory.add_argument("--bundle-b", required=True, type=Path, help="official signed bundle expected on slot B")
+    factory.add_argument("--out", required=True, type=Path, help="new directory for this handset's diagnostic evidence")
     clean = commands.add_parser("reset", help="erase handset data and reinstall VioletOS on slot A")
     clean.add_argument("--serial", help="select a phone when several are connected")
     clean.add_argument("--apply", action="store_true", help="quick-format VioletOS storage, then reinstall on A")
@@ -784,13 +952,17 @@ https://github.com/Immortal-Protocols/VioletOS/blob/main/companion/mac/README.md
             print(fastboot("devices").stdout.strip() or "No Fastboot devices found.")
         elif args.command == "storage":
             storage(args)
+        elif args.command == "factory-populate":
+            factory_populate(args)
+        elif args.command == "factory-check":
+            factory_check(args)
         elif args.command == "provision":
             provision(args)
         elif args.command == "reset":
             reset(args)
         else:
             boot_or_flash(args)
-    except (CliError, OSError, subprocess.TimeoutExpired) as error:
+    except (CliError, OSError, ValueError, subprocess.SubprocessError, repair_tools().RepairError) as error:
         print(f"violet-moto: {error}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

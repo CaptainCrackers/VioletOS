@@ -221,14 +221,19 @@ The supported model is the **XT2413-2** (board **fogona**, RETUS). The daily ima
 
 #### Build and flash with `violet-moto`
 
-Run the CLI from the repository root with Python 3.11 or newer and Android Platform-Tools on your PATH. Prepare the [build dependencies and factory firmware](targets/moto-g-play-2024/README.md#reproduce-the-image). For a first install, follow the [board storage guide](targets/moto-g-play-2024/README.md#storage) to set up `violetdata`. If you plan to provision a Chariot key, install `libusb` and build the USB helper.
+**For new dedicated handsets and existing phones with update errors, start with
+[factory acceptance and USB recovery](docs/fogona-factory-and-repair.md).** Check
+both boot chains before setup. A working A slot alone leaves the first OTA to B unproven.
+Public OS 18 cannot apply the new checks to its own first upgrade.
+
+Run the CLI from the repository root with Python 3.11 or newer and Android Platform-Tools on your PATH. Prepare the [build dependencies and factory firmware](targets/moto-g-play-2024/README.md#reproduce-the-image). For a first install, follow the [board storage guide](targets/moto-g-play-2024/README.md#storage) to set up `violetdata`. Install `libusb` and `pkg-config` for the storage preflight. Before writing a boot image, `flash --apply` boots a read-only check of the storage map, UFS selection, slot attributes and firmware headers, then returns to Fastboot. Missing or invalid storage blocks installation. Both legacy and large storage layouts are supported. If you plan to provision a Chariot key, build the USB helper.
 
 ```sh
 mkdir -p build/sel4/fogona
 cc -O2 targets/moto-g-play-2024/fogona_host.c $(pkg-config --cflags --libs libusb-1.0) -o build/sel4/fogona/fogona-host
 ```
 
-Connect one unlocked XT2413-2 RETUS in bootloader Fastboot. Use the following command for a handset dedicated to VioletOS.
+Connect one unlocked XT2413-2 RETUS in bootloader Fastboot. For an already provisioned development handset on A, test the image in RAM and return to Fastboot before applying it.
 
 ```sh
 ./violet-moto flash --apply
