@@ -47,7 +47,7 @@ import sign  # noqa: E402
 BOARD = "targets/moto-g-play-2024"
 # A recorded build may not choose these: they decide who can sign for the phone and what it calls itself.
 FIXED = ("VIOLET_RELEASE", "VIOLET_SIGNING_KEY", "VIOLET_SIGN_COMMAND", "VIOLET_RELEASE_PUBLIC_KEY",
-         "VIOLET_DEV_KEY_SEED", "VIOLET_SYSTEM_VERSION")
+         "VIOLET_DEV_KEY_SEED", "VIOLET_SYSTEM_VERSION", "VIOLET_TEST_USB_PROMPTS")
 # Without these the phone starts and its owner cannot use it, or cannot go back.
 NEEDED_APPS = ("home", "agent", "settings")
 

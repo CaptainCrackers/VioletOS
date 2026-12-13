@@ -3801,7 +3801,7 @@ impl Runtime {
                     s
                 }
             }
-            Some(verb @ ("passcode" | "lock" | "brightness" | "consent" | "notify" | "notifications")) => self.ui_sys(i, verb, line),
+            Some(verb @ ("passcode" | "usb" | "lock" | "brightness" | "consent" | "notify" | "notifications")) => self.ui_sys(i, verb, line),
             // the motor, for the app in front (apps/lib/violet/src/haptic.rs)
             Some("haptic") => match words.next() {
                 Some(kind) if self.foreground == Some(i) || self.home == Some(i) => {

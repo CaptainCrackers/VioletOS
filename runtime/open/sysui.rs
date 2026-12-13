@@ -233,6 +233,77 @@ impl SystemAsk {
     }
 }
 
+// ---- USB access ----
+
+/// The pid Display shows the question about USB access for: no app's. Its
+/// answer is only noted; Display has Storage keep it (`SCREEN_USB`).
+pub const USB_PROMPT_PID: u32 = 0x7fff_fffc;
+
+/// What `usb_install` goes by: USB access as Display says it is now, and
+/// whether this phone has been set up.
+#[derive(Clone, Copy, Default)]
+pub struct UsbState {
+    pub on: bool,
+    pub pin_set: bool,
+    /// /data is open.
+    pub opened: bool,
+    /// A Mac is paired with the agent.
+    pub paired: bool,
+    /// The file named is there already, and holds what is sent now.
+    pub key_there: bool,
+    pub same_key: bool,
+}
+
+/// Whether the cable may write `name` (mod.rs `usb_installs`). With USB
+/// access off only a phone nobody has set up takes anything: each of its two
+/// publishing keys, once, whole (the same one again, if the cable went before
+/// the phone's answer); and the empty block that ends it, which writes
+/// nothing.
+pub fn usb_install(name: &str, offset: usize, len: usize, s: UsbState) -> bool {
+    if s.on {
+        return true;
+    }
+    if !matches!(name, "data/.publish-key" | "data/.publish-code") || !s.opened || s.pin_set || s.paired {
+        return false;
+    }
+    (offset, len) == (65, 0) || (offset, len) == (0, 65) && (!s.key_there || s.same_key)
+}
+
+/// Touches a computer sent over the cable: two installs are agreed to on a
+/// page an app draws, and not with one of those.
+#[derive(Default)]
+pub struct CableTouches {
+    count: u32,
+    at: Option<u64>,
+}
+/// How long after the last one a person's own touch is asked for.
+pub const CABLE_TOUCH_NS: u64 = 60_000_000_000;
+impl CableTouches {
+    /// The worker's count of them, as it stands now.
+    pub fn seen(&mut self, count: u32, now: u64) {
+        if count != self.count {
+            self.count = count;
+            self.at = Some(now);
+        }
+    }
+    pub fn recent(&self, now: u64) -> bool {
+        self.at.is_some_and(|t| now.saturating_sub(t) < CABLE_TOUCH_NS)
+    }
+}
+
+/// The commands that agree to an install with no question of Display's: the
+/// official update in Settings and on Home, and an offer on Home. Not the
+/// Agent's update: its systems wait for Display's question (update.rs). Both
+/// apps ask "update hand" as the key is tapped, before anything is fetched.
+pub fn needs_a_hand(line: &str, agent: bool) -> bool {
+    let mut w = line.split_whitespace();
+    match (w.next(), w.next(), w.next()) {
+        (Some("update"), Some("hand" | "manifest"), _) => !agent,
+        (Some("set"), Some("agent.cmd"), Some(value)) => value.split_once(':').is_some_and(|(_, verb)| verb == "offer_accept"),
+        _ => false,
+    }
+}
+
 // ---- notifications ----
 
 #[derive(Default)]
@@ -394,6 +465,9 @@ pub fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str
         ("screen-share", _) => SYSTEM | USB,
         // The governor, the raw power hardware and suspend to RAM (powerctl.rs): the cable or a system app.
         ("power", Some("dvfs" | "hw" | "spm" | "watch" | "suspend" | "spm-firmware" | "spm-start" | "spm-park" | "spm-mcdi")) => SYSTEM | USB,
+        // USB access: turned on by Display's question alone, which Settings may ask for.
+        ("usb", None) => return Ok(()),
+        ("usb", _) => return if c.settings && c.front && !c.usb { Ok(()) } else { Err("error not allowed\n") },
         // Anyone may ask whether a passcode is set; only Settings in front changes it.
         ("passcode", None) => return Ok(()),
         ("passcode", _) => return if c.settings && c.front { Ok(()) } else { Err("error not allowed\n") },

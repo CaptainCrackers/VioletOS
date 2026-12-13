@@ -39,7 +39,10 @@ If you are changing the kernel, supervisor, drivers, compositor, runtime, or bui
    ```
    Flashing `boot_a` (or `--slot b` for `boot_b`) **preserves your `/data`, installed apps, saved Wi-Fi, and Mac pairing**.
 4. **Iterate quickly:**
-   - Local dev builds enable USB diagnostics (`fogona-host` status, logs, screenshots) and signed USB component hot-push using your local Key ID 2.
+   - Turn on **USB access** on the phone: **Settings › USB access**, then **Allow** on the phone's question, and your passcode if you have one. It is off on every image, dev builds too. Until it is on, `fogona-host` can only find the phone, read a short health status and restart it; logs, screenshots, touches and app installs are refused. It stays on after a restart once the phone is unlocked, so turn it off when you are done.
+   - While the passcode pad or one of the phone's own questions is up, the computer can neither see nor touch the screen: answer those by hand. A bench phone that nobody carries can run a test image that lifts this (`VIOLET_TEST_USB_PROMPTS=1`, refused with `VIOLET_RELEASE=1`; see [USB access](../targets/moto-g-play-2024/README.md#usb-access)).
+   - On a Moto G Pure, USB access also allows signed component hot-push with your local Key ID 2.
+   - A tool the phone refuses ends with exit code 4 and one sentence that says what to do on the phone (turn on USB access, unlock it, or answer its question first).
    - See `tools/violet_dev.py` for the fast local preview + handset loop.
 
 ### Installing your build without the cable (Moto G Play 2024)
@@ -81,7 +84,8 @@ VioletOS pins its trusted signing keys inside the boot image (`image/packages/si
 | **Pinned signing key** | Release Root public key (**Key ID 1**, `image/keys/release-root.pub.pem`) only | Local developer key (**Key ID 2**, `build/sel4/<target>/developer-signing.pem`) **plus** Release Root (**Key ID 1**) |
 | **Private key location** | Held offline by Immortal Protocols (never committed to git) | Local to your build directory (gitignored) |
 | **Accepts official OTAs?** | **Yes** (`downloads.tellviolet.com/os/fogona/feed.json` or RC channel) | **Yes, if you tap Install** on a higher-version official release (because Key ID 1 is also pinned), letting you return to official OTAs without USB; to keep a dev phone offline from official feeds, set `VIOLET_UPDATE_URL=""` |
-| **USB diagnostics hot-push** | Disabled | Enabled (requires matching local Key ID 2 signature) |
+| **Logs, screenshots, touches and app installs over USB** | Off until you turn on **Settings › USB access** | Off until you turn on **Settings › USB access** |
+| **Signed component hot-push (Moto G Pure)** | Disabled | With USB access on (requires matching local Key ID 2 signature) |
 | **System version floor** | Explicit `VIOLET_SYSTEM_VERSION=N` required; anti-rollback enforced | Defaults to `1`; override with `VIOLET_SYSTEM_VERSION=N` when testing OTA |
 
 ### Why this separation matters

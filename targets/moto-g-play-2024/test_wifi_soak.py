@@ -111,11 +111,31 @@ class SoakTests(unittest.TestCase):
         values=iter([500.,530.,545.])
         pages=[sample(),sample(wifi_rx_delivered=2),sample(wifi_rx_delivered=3)]
         output=io.StringIO()
-        with patch.object(w,"read_page",side_effect=pages),patch.object(w,"clock",side_effect=values), \
+        with patch.object(w,"read_page",side_effect=pages),patch.object(w,"needed",return_value=None), \
+             patch.object(w,"clock",side_effect=values), \
              patch.object(w.time,"sleep") as sleep,contextlib.redirect_stdout(output):
             self.assertEqual(w.run("unused","0x1",45,30),0)
         self.assertEqual([c.args[0] for c in sleep.call_args_list],[30,15])
         self.assertEqual(json.loads(output.getvalue())["elapsed_s"],45)
+
+    def test_a_phone_that_keeps_the_computer_out_stops_the_soak_at_the_start(self):
+        said=io.StringIO()
+        status=b"healthy      0x1\nusb_access   0x0\n"
+        with patch.object(w.subprocess,"run") as call,patch.object(w,"read_page") as read, \
+             contextlib.redirect_stderr(said):
+            call.return_value.stdout=status
+            self.assertEqual(w.run("fogona-host","0xabc",45,30),4)
+            read.assert_not_called()
+        self.assertEqual(said.getvalue().strip(),w.usb_access.OFF)
+
+    def test_access_lost_during_the_soak_is_named_and_breaks_the_chain(self):
+        output=io.StringIO()
+        gone=w.subprocess.CalledProcessError(4,"fogona-host")
+        with patch.object(w,"read_page",side_effect=[sample(),gone,sample()]), \
+             patch.object(w,"needed",return_value=None),patch.object(w,"clock",side_effect=iter([0.,30.,60.])), \
+             patch.object(w.time,"sleep"),contextlib.redirect_stdout(output):
+            self.assertEqual(w.run("unused","0x1",60,30),2)
+        self.assertEqual(json.loads(output.getvalue())["observation_issues"],{"usb_access_refused":1})
 
     def test_modem_state_changes_fails_soak_and_blocks_witness(self):
         base = sample(modem_state_changes=0, **{w.WITNESS: 0})

@@ -151,6 +151,13 @@ Use the actual installed signed bundles for each slot, including when they diffe
 Keep the report with the unit and record the checks below. Provision customer credentials
 only through the separately authorized station workflow.
 
+None of these steps needs **Settings › USB access**: they use Fastboot or an image of their
+own in RAM. The station's key needs it neither, on a phone nobody has set up (no passcode, no
+paired Mac, no key yet), so provision before the first setup. On any other phone
+`./violet-moto provision` says what to turn on, and the same goes for `fogona-host log`,
+screenshots and touches during the checks below. Turn USB access off again, or erase the
+phone, before handoff: it stays on after a restart. See [USB access](../targets/moto-g-play-2024/README.md#usb-access).
+
 ## Update and boot acceptance
 
 For software qualification, use a reserved dedicated spare with recovery copies for both

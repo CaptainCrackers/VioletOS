@@ -1619,6 +1619,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
         ("test_boot_manifest", ["tools/test_boot_manifest.py"], 5),
         ("test_ota_bundle", ["tools/test_ota_bundle.py"], 5),
         ("test_violet_moto", ["tools/test_violet_moto.py"], 5),
+        ("test_usb_access", ["tools/test_usb_access.py"], 5),
         ("test_fogona_factory", ["tools/test_fogona_factory.py"], 5),
         ("test_fogona_repair", ["tools/test_fogona_repair.py"], 5),
         ("test_fogona_dev_guards", ["tools/test_fogona_dev_guards.py"], 5),

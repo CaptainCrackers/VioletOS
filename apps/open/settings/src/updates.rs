@@ -84,6 +84,12 @@ pub fn refusal(code: u32) -> &'static str {
 }
 
 const TRYING: &str = "You are trying this system. Keep it or restart first, then update";
+/// Why "update manifest" was refused.
+fn not_staged(answer: &str) -> String {
+    if answer == violet::TOUCH_THE_PHONE { A_HAND.into() } else { refusal(8).into() }
+}
+
+const A_HAND: &str = "A computer just touched the screen. Wait a minute, then tap again";
 const ON_TRIAL: &str = "Finish starting this system first: it can be updated once it has run without trouble for a moment";
 
 /// Where the bundle comes from: the download, or a test's bytes.
@@ -386,8 +392,9 @@ pub fn install(
     }
     // The supervisor checks the manifest before anything else is fetched.
     stage(&manifest).map_err(|e| format!("Couldn't stage: {e}"))?;
-    if !sys("update manifest").starts_with("ok") {
-        return Err(refusal(8).into());
+    let held = sys("update manifest");
+    if !held.starts_with("ok") {
+        return Err(not_staged(&held));
     }
     let checked = sys("update check");
     if !checked.starts_with("ok") {
@@ -418,8 +425,9 @@ pub fn install_from_feed<S: Source>(
     }
     // Supervisor cryptographically verifies the feed's VOT1 manifest before any bundle download.
     stage(&feed.manifest).map_err(|e| format!("Couldn't stage: {e}"))?;
-    if !sys("update manifest").starts_with("ok") {
-        return Err(refusal(8).into());
+    let held = sys("update manifest");
+    if !held.starts_with("ok") {
+        return Err(not_staged(&held));
     }
     let checked = sys("update check");
     if !checked.starts_with("ok") {
@@ -712,6 +720,11 @@ impl App {
         }
         if let Some(why) = the_mac_first(&violet::sys("get agent.offer")) {
             *self.phase.lock().unwrap() = Phase::Failed(why.into());
+            return;
+        }
+        // (asked now: the feed is fetched first, and that takes its time)
+        if violet::sys("update hand") == violet::TOUCH_THE_PHONE {
+            *self.phase.lock().unwrap() = Phase::Failed(A_HAND.into());
             return;
         }
         let over_the_macs = self.whole();
@@ -1580,6 +1593,7 @@ mod tests {
         fail_write_at: Option<u32>,
         wakelock_held: bool,
         cleanups: u32,
+        by_cable: bool,
     }
     impl Phone {
         fn new() -> Phone {
@@ -1600,6 +1614,7 @@ mod tests {
                 fail_write_at: None,
                 wakelock_held: false,
                 cleanups: 0,
+                by_cable: false,
             }
         }
         fn sys(&mut self, line: &str) -> String {
@@ -1611,6 +1626,7 @@ mod tests {
             }
             match w[1] {
                 "info" => format!("slot={} running=a trial={} try={}", self.slot_sectors, self.trial as u8, if self.trying { "on" } else { "can" }),
+                "manifest" if self.by_cable => violet::TOUCH_THE_PHONE.into(),
                 "manifest" => {
                     self.manifest = std::mem::take(&mut self.staged);
                     "ok 1".into()
@@ -1674,6 +1690,11 @@ mod tests {
         let mut phone = Phone::new();
         phone.apply = "error refused=7 system=2".into();
         assert_eq!(run(&mut phone, bundle(10)), Err(refusal(7).into()));
+        // the last touch came from a computer: that is what it says, not that storage failed
+        let mut phone = Phone::new();
+        phone.by_cable = true;
+        assert_eq!(run(&mut phone, bundle(10)), Err(A_HAND.into()));
+        assert_eq!(phone.log, ["update info", "update manifest"]);
     }
 
     #[test]

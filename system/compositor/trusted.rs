@@ -65,6 +65,8 @@ pub const CAP_OS_BACK: u32 = 1 << 17;
 /// that is being tried.
 pub const CAP_OWNER_TRY: u32 = 1 << 18;
 pub const CAP_OS_KEEP: u32 = 1 << 19;
+/// Not a capability: turning USB access on. Display words it and Storage keeps the answer.
+pub const CAP_USB: u32 = 1 << 20;
 pub const PAIR_NUMERIC: u8 = 1;
 pub const PAIR_JUST_WORKS: u8 = 2;
 pub const PAIR_PASSKEY: u8 = 3;
@@ -90,7 +92,7 @@ pub fn is_screen_share_cap(cap: u32) -> bool {
     cap == CAP_SCREEN_ONCE || cap == CAP_SCREEN_APP
 }
 pub fn is_system_cap(cap: u32) -> bool {
-    is_owner_cap(cap) || cap == CAP_OS_BACK || cap == CAP_OS_KEEP
+    is_owner_cap(cap) || cap == CAP_OS_BACK || cap == CAP_OS_KEEP || cap == CAP_USB
 }
 /// The prompts worded from the owner's manifest that waits in Storage.
 pub fn is_owner_cap(cap: u32) -> bool {
@@ -335,6 +337,8 @@ pub struct Info {
     pub iterations: u32,
     pub wait: u64,
     pub salt: [u8; 16],
+    /// USB access is on (with `State::Open` only).
+    pub usb: bool,
 }
 
 /// A new passcode for the key block.
@@ -426,6 +430,9 @@ pub struct Pass {
     pub locked: bool,
     /// The volume is open (its key unwrapped): /data is there.
     pub opened: bool,
+    /// USB access is on: what Storage said when it opened the volume, and what Display's own
+    /// switch did since (server.rs `settle_system`, `usb_off`). Until the volume is open: off.
+    pub usb: bool,
     /// No attempt is checked before this (monotonic ns).
     pub not_before: u64,
     pub step: Option<Step>,
@@ -453,6 +460,7 @@ impl Pass {
             stored: Stored::None,
             locked: false,
             opened: false,
+            usb: false,
             not_before: 0,
             step: None,
             digits: Entry::default(),
@@ -497,6 +505,7 @@ impl Pass {
             Some(i) => {
                 self.learn(&i, now);
                 self.opened = i.state == State::Open;
+                self.usb = self.opened && i.usb;
                 // A delay that was running starts again in full (Storage's
                 // own throttle does the same).
                 self.not_before = now + backoff_secs(i.failures) * 1_000_000_000;
@@ -741,6 +750,10 @@ impl Pass {
                 self.end();
                 self.locked = false;
                 let opened = !self.opened;
+                if opened {
+                    // (only then: turned off since, it stays off even if Storage could not keep that)
+                    self.usb = info.usb;
+                }
                 self.opened = true;
                 UNLOCKED | REDRAW | if opened { OPENED } else { 0 }
             }

@@ -3784,6 +3784,9 @@ void root_main(seL4_BootInfo *bi) {
             // A healthy period ends the catalog's trial and keeps its floors.
             if (!settled) {
               settled = true;
+#ifdef VIOLET_FOGONA
+              fg_healthy = 1;
+#endif
               package_trial_healthy();
             }
             // And the boot slot: the bootloader stops spending its tries on

@@ -75,6 +75,7 @@ REQUIRED_FILES = (
     "tools/vbundle.py",
     "tools/elf_check.py",
     "tools/locomo_usb_sync.py",
+    "tools/usb_access.py",
     "tools/chariot-relay/relay.py",
     "tools/chariot-host/build_server.py",
     "tools/chariot-host/deploy.py",

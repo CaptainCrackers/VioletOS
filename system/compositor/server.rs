@@ -103,6 +103,9 @@ const PAGE_WAIT_NS: u64 = 250_000_000;
 /// (the owner, 3 December: the top-edge pull "still buggy"; a pull begun on the band never
 /// reached Home). Twenty px is Home's own slop for that pull, ten logical px.
 const BAND_HANDOFF: i32 = 20;
+/// After the pad or a question went, a computer on the cable still may not look or tap for this
+/// long: the frames that held it are off the glass and out of the scanout buffers by then.
+const USB_HOLD_NS: u64 = 250_000_000;
 const SNAPSHOT_ANSWER_NS: u64 = 12_000_000_000;
 const SNAPSHOT_READ_NS: u64 = 4_000_000_000;
 
@@ -222,6 +225,9 @@ pub trait Board: Hardware {
     fn scan_line(&mut self) -> Option<(u32, u32)> {
         None
     }
+    /// What a computer on the cable may do from now on (protocol.rs USB_TAG and USB_*). Seen by
+    /// the USB worker before anything Display draws after this returns.
+    fn usb_access(&mut self, _word: u32) {}
     /// Latest read-only snapshot from the Fingerprint service (None if not mapped).
     fn fp_state(&mut self) -> Option<FpState> {
         None
@@ -804,8 +810,15 @@ pub struct Display {
     brightness: u8,
     /// Ephemeral user-authorized screen share grant bound to a foreground pid.
     screen_share: Option<ScreenShare>,
-    /// The person is being asked about a whole system (trusted.rs `is_system_cap`).
+    /// The person is being asked about a whole system or USB access (trusted.rs `is_system_cap`).
     system: Option<SystemAsk>,
+    /// What `Board::usb_access` was told last (None: nothing yet); whether the pad or a question
+    /// was up then, and until when what it left is still kept from the cable.
+    usb_word: Option<u32>,
+    usb_private: bool,
+    usb_hold: u64,
+    /// Storage has a disk: something can be kept.
+    disk: bool,
     snapshot: Snapshot,
     /// Biometric unlock state (user toggle persisted in Settings, enabled when unlocked).
     fp_unlock: bool,
@@ -897,6 +910,10 @@ impl Display {
             brightness: 100,
             screen_share: None,
             system: None,
+            usb_word: None,
+            usb_private: true,
+            usb_hold: 0,
+            disk: false,
             snapshot: Snapshot { id: 0, until: 0, state: SnapshotState::Idle, offset: 0, armed: false, mode: Mode::App, front: 0, requester: 0, grant_prompt: false },
             fp_unlock: false,
             fp_available: false,
@@ -1181,6 +1198,7 @@ impl Display {
                 let r = hw.owner_os(Message::new(STORAGE_OWNER_OS + 2, 0, 0));
                 Message::result(0).with_arg((r.op == OK && r.value == 1) as u32)
             }
+            SCREEN_USB if m.value == 0 => self.usb_off(hw, now),
             SCREEN_SHARE => match m.value {
                 SHARE_REVOKE => {
                     self.clear_snapshot();
@@ -1300,6 +1318,7 @@ impl Display {
             | (self.client_multi() as u32) * ST_MULTI
             | (self.screen_share.is_some() as u32) * ST_SCREEN_SHARE
             | ((self.fp_failures >= FP_MAX_FAILURES) as u32) * ST_FP_LOCKOUT
+            | (p.usb && p.opened && !p.locked) as u32 * ST_USB
     }
 
     /// A finger is down, as the Open Runtime may know it: only while nothing
@@ -1414,6 +1433,10 @@ impl Display {
                 at((self.close_wait.saturating_sub(now).div_ceil(1_000_000) as u32).max(1));
             }
         }
+        // the pad or a question has gone: back to tell the cable so when its last frame has too
+        if self.ui.pass.usb && !self.usb_private_now() && (self.usb_private || now < self.usb_hold) {
+            at(if self.usb_private { 1 } else { (self.usb_hold - now).div_ceil(1_000_000) as u32 });
+        }
         if self.ui.pass.is_set() && !self.ui.pass.locked {
             let left = (self.touched_ns + trusted::AUTO_LOCK_NS).saturating_sub(now);
             at((left / 1_000_000).clamp(10, 60_000) as u32 + 1);
@@ -1466,6 +1489,7 @@ impl Display {
         }
         self.started = true;
         let info = key_call(hw, vfsproto::UNLOCK, &[0; vfsproto::ENTROPY]);
+        self.disk = info.is_some();
         self.ui.pass.boot(info, now);
     }
 
@@ -1533,7 +1557,7 @@ impl Display {
         }
         let text = m.text();
         let mut band = Band { status: u32::from_le_bytes(m.data[24..28].try_into().unwrap()), studio: m.tail[7] & 2 != 0, ground: crate::protocol::sync_ground(m.value), title: [0; TITLE], len: 0, app: m.value & SYNC_APP != 0, installed: m.value & SYNC_INSTALLED != 0, indicators: 0 };
-        band.indicators = (m.value & SYNC_MIC != 0) as u32 | ((m.value & SYNC_CAM != 0) as u32) << 1 | ((self.screen_share.is_some() as u32) << 2);
+        band.indicators = (m.value & SYNC_MIC != 0) as u32 | ((m.value & SYNC_CAM != 0) as u32) << 1 | self.own_lamps();
         for &b in text[..TITLE].iter().take_while(|&&b| b != 0) {
             band.title[band.len] = trusted::clean(b);
             band.len += 1;
@@ -2071,7 +2095,16 @@ impl Display {
         if pid == 0 || !self.focused || self.off || self.system.is_some() || self.ui.mode() != Mode::App {
             return Err(DENIED);
         }
-        let (ask, manifest) = if trusted::is_owner_cap(cap) {
+        let (ask, manifest) = if cap == trusted::CAP_USB {
+            if !self.disk {
+                return Err(INVALID); // nowhere to keep the answer, now or later
+            }
+            // (known to be off: /data is open)
+            if !self.ui.pass.opened || self.ui.pass.usb {
+                return Err(DENIED);
+            }
+            (Ask::new(pid, cap, b"", false), [0; 32])
+        } else if trusted::is_owner_cap(cap) {
             let mut bytes = [0u8; ota::OWNER_BLOCK];
             // (40 bytes a message: the last starts early enough to end with the manifest)
             for k in 0..bytes.len().div_ceil(40) {
@@ -2142,7 +2175,15 @@ impl Display {
         };
         let s = *s;
         self.withdraw(s.pid);
-        let allow = here && yes && {
+        let allow = here && yes && if s.cap == trusted::CAP_USB {
+            let on = |hw: &mut _, on: u8| key_call(hw, vfsproto::USB_ACCESS, &[on]).is_some_and(|i| i.state == State::Open && i.usb);
+            self.ui.pass.usb = on(hw, 1);
+            if !self.ui.pass.usb {
+                // (not kept for certain: not left for a restart to find, either)
+                on(hw, 0);
+            }
+            self.ui.pass.usb
+        } else {
             let (request, value) = match s.cap {
                 trusted::CAP_OWNER_OS => (1, 0),
                 trusted::CAP_OWNER_TRY => (1, 1),
@@ -2155,6 +2196,53 @@ impl Display {
         };
         self.events = self.events & !EV_ALLOW | EV_ANSWER | if allow { EV_ALLOW } else { 0 };
         self.answered = s.pid;
+    }
+
+    /// USB access off: the cable is told first, then Storage.
+    fn usb_off(&mut self, hw: &mut impl Board, now: u64) -> Message {
+        self.ui.pass.usb = false;
+        self.tell_usb(hw, now);
+        if let Some(s) = self.system.filter(|s| s.cap == trusted::CAP_USB) {
+            self.withdraw(s.pid);
+        }
+        match key_call(hw, vfsproto::USB_ACCESS, &[0]) {
+            None => Message::result(0),
+            Some(i) if i.state == State::Open && !i.usb => Message::result(0),
+            _ => Message::error(INVALID),
+        }
+    }
+
+    /// The band's lamps that are Display's alone: the screen share and USB access.
+    fn own_lamps(&self) -> u32 {
+        (self.screen_share.is_some() as u32) << 2 | (self.ui.pass.usb as u32) << 3
+    }
+
+    /// The lock screen, the pad or a question is on the glass, or may be.
+    fn usb_private_now(&self) -> bool {
+        // (a question of Studio's is there until it has gone down under the foot; what was there
+        // when a built-in app took the front stays until we draw again)
+        self.ui.mode() != Mode::App || self.ask_out_ns != 0 || (self.usb_private && !self.focused && !self.off)
+    }
+
+    /// Say what the cable may do now (protocol.rs USB_*). Called before anything is drawn, so a
+    /// pad or a question is never on the glass while the cable may look or tap.
+    fn tell_usb(&mut self, hw: &mut impl Board, now: u64) {
+        let private = self.usb_private_now();
+        let p = &self.ui.pass;
+        if !private && self.usb_private {
+            self.usb_hold = now + USB_HOLD_NS;
+        }
+        self.usb_private = private;
+        let open = self.started && p.opened;
+        let word = USB_TAG
+            | (open && p.usb) as u32 * USB_ON
+            | (open && !p.locked) as u32 * USB_UNLOCKED
+            | (!private && now >= self.usb_hold) as u32 * USB_CLEAR
+            | (open && self.disk && !p.is_set()) as u32 * USB_SETUP;
+        if self.usb_word != Some(word) {
+            self.usb_word = Some(word);
+            hw.usb_access(word);
+        }
     }
 
     /// After every request: overlays coming and going (covering the client
@@ -2211,7 +2299,7 @@ impl Display {
         } else if self.screen_share.is_some_and(|s| s.one_shot && s.pid != self.front_pid) {
             self.revoke_screen_share(true);
         }
-        self.band.indicators = (self.band.indicators & 3) | ((self.screen_share.is_some() as u32) << 2);
+        self.band.indicators = (self.band.indicators & 3) | self.own_lamps();
         let mode = self.ui.mode();
         if mode != self.shown {
             let from = self.shown;
@@ -2282,6 +2370,7 @@ impl Display {
         self.edge_on = edge_on;
         self.settle_droplet(mode, now, fresh);
         self.settle_edge(mode, now, fresh);
+        self.tell_usb(hw, now);
         // The hardware layer (planes.rs) off before system UI is drawn under
         // it, and while the Open Runtime is not in front or the screen is
         // off; on again once the client's rows are its own.
@@ -2606,7 +2695,7 @@ impl Display {
         // An Agent reveal normally draws only the expanding shape. With live voice
         // or privacy lamps, reconstruct the top from the clean source on every frame.
         let launching = self.droplet.phase == ui::droplet::LAUNCH;
-        let keep_header = alpha_layer && (self.voice.active || self.band.indicators != 0);
+        let keep_header = alpha_layer && (self.voice.active || self.band.indicators & 7 != 0);
         let left = self.comp.overlay_left;
         let top = self.comp.top_wanted;
         let ring_left = self.comp.ring_left;
@@ -2990,7 +3079,7 @@ impl Display {
             // On copied scanout the old page is already visible, including its
             // corners. Redraw the foreground only where the advancing reveal
             // replaced those pixels. Never expose the next app ahead of it.
-            if y < j.band_rows && (j.voice.active || self.band.indicators != 0) {
+            if y < j.band_rows && (j.voice.active || self.band.indicators & 7 != 0) {
                 let mut pen = Pen { hw: &mut *hw, clip, row: Some((y, &mut row[..])) };
                 ui::paint_header(&mut pen, self.band.status, self.band.indicators, &j.voice, j.palette, self.band.studio, self.band.ground);
             }
@@ -3385,5 +3474,5 @@ pub fn key_call(hw: &mut impl Board, op: u32, data: &[u8]) -> Option<Info> {
         vfsproto::UNSURE => State::Unsure,
         _ => State::Closed,
     };
-    Some(Info { state, pin_set: k.pin_set, alnum: k.alnum, failures: k.failures, iterations: k.iterations, wait: k.wait as u64, salt: k.salt })
+    Some(Info { state, pin_set: k.pin_set, alnum: k.alnum, failures: k.failures, iterations: k.iterations, wait: k.wait as u64, salt: k.salt, usb: k.usb })
 }

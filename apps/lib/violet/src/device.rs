@@ -260,6 +260,10 @@ pub fn events() -> std::io::Result<Events> {
     Ok(rx)
 }
 
+/// The answer to "update hand", and to what starts an install, when the last touch came from a
+/// computer on the cable (runtime/open/sysui.rs `needs_a_hand`).
+pub const TOUCH_THE_PHONE: &str = "error touch the phone";
+
 /// Send one command to /dev/violet/sys and return the answer line.
 #[cfg(not(all(target_os = "macos", violet_mac_host)))]
 pub fn sys(line: &str) -> String {

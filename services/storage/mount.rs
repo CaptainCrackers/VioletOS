@@ -236,6 +236,7 @@ fn answer(state: u64, p: Option<crypt::Params>, text: &[u8]) -> Answer {
         info.failures = p.failures;
         info.iterations = p.pin_iterations;
         info.salt = p.pin_salt;
+        info.usb = p.usb && state == proto::OPEN;
     }
     Answer { info, why, why_len }
 }
@@ -262,7 +263,7 @@ pub enum Caller {
 }
 
 pub fn may(who: Caller, r: &proto::Req, data: usize) -> bool {
-    let key = r.op == proto::UNLOCK || r.op == proto::SETPIN;
+    let key = matches!(r.op, proto::UNLOCK | proto::SETPIN | proto::USB_ACCESS);
     let apps = r.op == proto::APPS_SEAL || r.op == proto::APPS_CHECK || r.op == proto::DISK_INFO;
     match who {
         Caller::Display => key,
@@ -388,11 +389,17 @@ impl Mount {
             self.lend(d, |m, _| m.apps_tag(r.op, &data[..n], win));
             return true;
         }
-        if r.op != proto::UNLOCK && r.op != proto::SETPIN {
+        if !matches!(r.op, proto::UNLOCK | proto::SETPIN | proto::USB_ACCESS) {
             self.lend(d, |m, _| m.vfs.serve(win, len));
             return true;
         }
-        let a = if b - a < proto::ENTROPY {
+        let a = if r.op == proto::USB_ACCESS {
+            let byte = if b - a == 1 { win[a] } else { 2 };
+            match byte {
+                0 | 1 => self.usb_access(d, byte == 1),
+                _ => closed(b"DATA BAD REQUEST"),
+            }
+        } else if b - a < proto::ENTROPY {
             closed(b"DATA BAD REQUEST")
         } else {
             let mut data = [0u8; proto::SETPIN_LEN];
@@ -612,6 +619,24 @@ impl Mount {
                 Err(crypt::Error::Io) => answer(proto::UNSURE, crypt::params(&mut keyed, &root).ok(), b"DATA KEY WRITE"),
                 Err(crypt::Error::Invalid) => closed(b"DATA PIN INVALID"),
                 Err(e) => m.refused(e, &mut keyed, &root),
+            }
+        })
+    }
+
+    /// USB_ACCESS: kept in the key block, which needs the volume open.
+    fn usb_access(&mut self, d: &mut Disk, on: bool) -> Answer {
+        let Root::Given(root) = &self.root else { return closed(b"DATA NOT OPEN") };
+        if self.key.is_none() {
+            return closed(b"DATA NOT OPEN");
+        }
+        let root = RootKey::new(root.expose());
+        self.lend(d, |_, at| {
+            let mut keyed = volume::keyed(Extent(at));
+            let kept = crypt::set_access(&mut keyed, &root, on);
+            let p = crypt::params(&mut keyed, &root).ok();
+            match kept {
+                Ok(()) if p.is_some() => answer(proto::OPEN, p, b""),
+                _ => answer(proto::UNSURE, p, b"DATA KEY WRITE"),
             }
         })
     }

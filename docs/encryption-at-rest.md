@@ -60,7 +60,7 @@ volume key (32 random bytes, made once when the volume is formatted)
 passcode secret = PBKDF2-HMAC-SHA-256(passcode, salt, iterations), computed by the trusted UI in Display
 ```
 
-The volume key exists on disk only wrapped, in the key block. The block also holds the passcode's PBKDF2 salt and iteration count, whether the passcode is digits only, and the count of wrong attempts. Every change goes over the older copy and is flushed, so a power cut leaves the old block or the new one ([keys.rs](../services/storage/crypt/keys.rs) has the layout; [tools/root_key.py](../tools/root_key.py) `key_block` builds the same bytes in Python, and both sides' tests check the same vectors).
+The volume key exists on disk only wrapped, in the key block. The block also holds the passcode's PBKDF2 salt and iteration count, whether the passcode is digits only, the count of wrong attempts, and whether USB access is on (bytes 28 to 31, under the seal but outside the wrap tag: Display changes it without the passcode's secret, and nobody does without the root key). Every change goes over the older copy and is flushed, so a power cut leaves the old block or the new one ([keys.rs](../services/storage/crypt/keys.rs) has the layout; [tools/root_key.py](../tools/root_key.py) `key_block` builds the same bytes in Python, and both sides' tests check the same vectors).
 
 Random bytes: Storage has no generator. The boot's request from the Open Runtime carries 96 bytes from the runtime's HMAC_DRBG ([entropy.rs](../runtime/open/entropy.rs), seeded from timer jitter): the new volume key and its salt, and the handset's root key the first time. Display has no generator either: a passcode change gets its salt and the key block's fresh wrapping salt from the Open Runtime's generator with Settings' request (`SCREEN_PASSCODE`), and Display's checks of a passcode carry none (they make nothing). Bytes that are all one value (an unseeded generator sends zeros) make no volume: `DATA NO ENTROPY`.
 
@@ -104,7 +104,7 @@ All of these are on the same eMMC: whoever can write it can
 - put back the whole data extent and the app extent together, from a copy taken earlier (the passcode then in effect included): the phone opens that older state as current;
 - erase both copies of the record and put back a state block from before this build first ran on the volume (without the mark): the next mount takes the metadata and the app store as it finds them and makes a new record;
 - with an older record from a saved image, put it back together with the newest journal record and older metadata blocks or an older app store (the case above);
-- put back an older key block: an older passcode, an attempt count of zero (the key block is used before the volume key is known, so the record cannot cover it).
+- put back an older key block: an older passcode, an attempt count of zero, USB access as it was then (the key block is used before the volume key is known, so the record cannot cover it).
 
 RPMB on this phone's eMMC would hold the counter where none of this reaches. Why it is not used, and what a phone that allows it would need: [hardware root of trust](hardware-root-of-trust.md).
 

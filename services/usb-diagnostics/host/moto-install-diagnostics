@@ -74,5 +74,9 @@ if __name__ == "__main__":
     parser.add_argument("package", type=Path)
     try:
         install(parser.parse_args().package)
+    except subprocess.CalledProcessError as exc:
+        # 4: the phone refused, and moto-package says what to do on it
+        print((exc.stderr or "").strip() or exc, file=sys.stderr)
+        sys.exit(4 if exc.returncode == 4 else 1)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         raise SystemExit(str(exc))

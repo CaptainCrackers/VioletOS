@@ -49,10 +49,14 @@ pub struct State {
     /// that check one never reaches it (the Bluetooth service's).
     pub answers: u32,
     pub system: sysui::SystemAsk,
+    pub usb_asking: bool,
+    pub cable: sysui::CableTouches,
+    /// Word 56 of the install control page: the touches the USB worker took.
+    pub cable_sent: u32,
 }
 thread_local!(static STATE: RefCell<State> = RefCell::new(fresh()));
 fn fresh() -> State {
-    State { consent: sysui::Consent::default(), notes: sysui::Notes::default(), word: 0, shown: Mode::App, front: 0, asked: None, screen_share: None, screen_prompt: None, screen_denied: None, usb: false, asleep: false, pending: None, other_answer: None, bt_up: None, answers: 0, system: sysui::SystemAsk::default() }
+    State { consent: sysui::Consent::default(), notes: sysui::Notes::default(), word: 0, shown: Mode::App, front: 0, asked: None, screen_share: None, screen_prompt: None, screen_denied: None, usb: false, asleep: false, pending: None, other_answer: None, bt_up: None, answers: 0, system: sysui::SystemAsk::default(), usb_asking: false, cable: sysui::CableTouches::default(), cable_sent: 0 }
 }
 pub fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.with(|s| f(&mut s.borrow_mut()))
@@ -94,6 +98,7 @@ pub fn screen_off() {
         s.screen_prompt = None;
         s.screen_denied = None;
         s.system.closed(false);
+        s.usb_asking = false;
     });
     call(Message::new(EXECUTE, SCREEN_SYNC, SYNC_ASLEEP));
     crate::display::blank();
@@ -109,6 +114,30 @@ pub fn ask_system(by: &str, what: sysui::System) -> u32 {
         crate::log!("trusted ui: system prompt");
     }
     r.op
+}
+/// trusted_ui.rs `usb_access`, `ask_usb` and `cable_touched`.
+pub fn usb_access() -> bool {
+    with(|s| s.word & ST_USB != 0)
+}
+fn ask_usb() -> &'static str {
+    if with(|s| s.consent.prompt.is_some()) {
+        return "error not now\n";
+    }
+    match call(Message::new(EXECUTE, SCREEN_PROMPT, sysui::CAP_USB).with_arg(sysui::USB_PROMPT_PID)).op {
+        OK => {
+            with(|s| s.usb_asking = true);
+            crate::log!("trusted ui: usb access prompt");
+            "ok pending\n"
+        }
+        INVALID => "error no storage\n",
+        _ => "error not now\n",
+    }
+}
+fn cable_touched(now: u64) -> bool {
+    with(|s| {
+        s.cable.seen(s.cable_sent, now);
+        s.cable.recent(now)
+    })
 }
 pub fn system_ask<R>(f: impl FnOnce(&mut sysui::SystemAsk) -> R) -> R {
     with(|s| f(&mut s.system))
@@ -337,7 +366,27 @@ impl Runtime {
     pub fn ui_may(&self, i: usize, line: &str) -> Result<(), &'static str> {
         let mut w = line.split_whitespace();
         let Some(verb) = w.next() else { return Ok(()) };
-        sysui::may(verb, w.next(), &self.caller(i))
+        let caller = self.caller(i);
+        sysui::may(verb, w.next(), &caller)?;
+        let agent = self.apps[i].as_ref().is_some_and(|a| a.path == super::INSTALLER);
+        if sysui::needs_a_hand(line, agent) && (caller.usb || cable_touched(clock::now_ns())) {
+            crate::log!("trusted ui: refused: the last touch came from the cable");
+            return Err("error touch the phone\n");
+        }
+        Ok(())
+    }
+    /// trusted_ui.rs `usb_may_install`, as written there.
+    pub fn usb_may_install(&self, name: &str, offset: usize, data: &[u8]) -> bool {
+        let w = with(|s| s.word);
+        let path = name.strip_prefix("data/").map(|rel| String::from("/data/") + rel).unwrap_or_default();
+        sysui::usb_install(name, offset, data.len(), sysui::UsbState {
+            on: usb_access(),
+            pin_set: w & ST_PIN_SET != 0,
+            opened: opened(),
+            paired: self.fs.contents("/data/agent").is_some_and(|d| d.split(|&b| b == b'\n').any(|l| l.starts_with(b"peer "))),
+            key_there: self.fs.contents(&path).is_some_and(|d| !d.is_empty()),
+            same_key: self.fs.contents(&path).is_some_and(|d| d == data),
+        })
     }
     /// trusted_ui.rs `prompt_words`, as written there.
     fn prompt_words(&self, i: Option<usize>, pid: u32) {
@@ -381,6 +430,9 @@ impl Runtime {
                 }
                 ok(r.op == OK)
             }
+            ("usb", None) => format!("on={} busy={} here=1\n", usb_access() as u8, with(|s| s.usb_asking) as u8),
+            ("usb", Some("on")) => String::from(ask_usb()),
+            ("usb", Some("off")) => String::from(if call(Message::new(EXECUTE, SCREEN_USB, 0)).op == OK { "ok\n" } else { "error not saved\n" }),
             ("lock", _) => ok(call(Message::new(EXECUTE, SCREEN_LOCK, 0)).arg == 1),
             ("consent", Some(word)) => {
                 let Some(cap) = Cap::parse(word) else { return String::from("error usage: consent net|mic|camera|bluetooth|install-apps\n") };
@@ -542,6 +594,9 @@ impl Runtime {
             let allow = events & EV_ALLOW != 0;
             with(|s| s.system.closed(allow));
             crate::log!("trusted ui: {}", if allow { "system approved" } else { "system not approved" });
+        } else if events & EV_ANSWER != 0 && answered == sysui::USB_PROMPT_PID {
+            with(|s| s.usb_asking = false);
+            crate::log!("trusted ui: {}", if events & EV_ALLOW != 0 { "usb access on" } else { "usb access not turned on" });
         } else if events & EV_ANSWER != 0 && with(|s| s.screen_prompt.as_ref().is_some_and(|(p, _, _)| *p == answered)) {
             let (pid, owner, one_shot) = with(|s| s.screen_prompt.take().unwrap());
             let allow = events & EV_ALLOW != 0;

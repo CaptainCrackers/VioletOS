@@ -13,6 +13,10 @@ Drives BOTH real `Violet Agent Preview.app` AND real physical Fogona handset
   - Captures side-by-side PNGs of BOTH screens at every step and fails loudly
     on any visual, state, latency, or regression defect.
 
+The phone has to have USB access on (Settings, USB access). The promote scenarios take an offer
+on Home by a tap from the cable, which a phone refuses (`error touch the phone`): they need a
+test image (VIOLET_TEST_USB_PROMPTS=1, targets/moto-g-play-2024/README.md "USB access").
+
 Zero external dependencies (Python 3.9+ stdlib + `ui_eval_harness.py`).
 """
 
@@ -54,6 +58,7 @@ from ui_eval_harness import (
     encode_png_rgb,
     launch_preview_background,
     pid_alive,
+    usb_access,
     verify_no_orphans_after_kill9,
     wait_until,
 )
@@ -431,9 +436,13 @@ class ExtendedFogonaClient(FogonaDeviceClient):
         if not self.fogona_host_bin or not self.fogona_host_bin.exists():
             raise FileNotFoundError(f"fogona-host binary not found: {self.fogona_host_bin}")
         cmd = [str(self.fogona_host_bin), "--location", self.location_hex, *args]
-        return subprocess.run(
+        proc = subprocess.run(
             cmd, input=data, capture_output=True, timeout=timeout_s, check=False
         )
+        refused = usb_access.refusal(proc.returncode, proc.stderr)
+        if refused:
+            raise usb_access.Refused(refused)
+        return proc
 
     def touch(self, x: int, y: int, down: bool) -> None:
         proc = self.run_cmd("touch", str(int(x)), str(int(y)), "1" if down else "0")
@@ -2325,6 +2334,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     t_suite = time.monotonic()
     ctx = SoakContext(cfg)
+    if cfg.fogona_host.exists() and any(not s.scenario_id.startswith("E04") for s in selected):
+        try:
+            ctx.phone.require_access()
+        except usb_access.Refused as refused:
+            print(refused, file=sys.stderr)
+            return usb_access.REFUSED
     results: List[ScenarioResult] = []
     try:
         ctx.connect()

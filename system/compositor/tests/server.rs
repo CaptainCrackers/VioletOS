@@ -21,6 +21,9 @@ struct KeyBlock {
     pin: Option<([u8; 32], [u8; 16], u32, bool)>,
     failures: u32,
     requests: Vec<(u32, usize)>,
+    /// USB access as the block keeps it; a disk that keeps no change of it.
+    usb: bool,
+    usb_stuck: bool,
 }
 
 /// What Storage holds of a system of the owner's (storage.rs `ota::display`).
@@ -95,6 +98,11 @@ struct Phone {
     row_gen: Vec<u32>,
     /// (9 Dec) The backlight levels Display asked the board for, in order (`set_brightness`).
     lit: Vec<u8>,
+    /// What Display told the cable last (`usb_access`), pixels as the app in front has them, and
+    /// each time one was anything else while the cable was told it may look.
+    usb_word: u32,
+    clean: Vec<(u32, u32, u32)>,
+    shown_to_usb: Vec<(u32, u32, u64)>,
     fp: Option<FpState>,
 }
 
@@ -143,6 +151,9 @@ impl Phone {
             frame_wanted: false,
             cleaned_open: Vec::new(),
             lit: Vec::new(),
+            usb_word: 0,
+            clean: Vec::new(),
+            shown_to_usb: Vec::new(),
             layer_switches: 0,
             cached: true,
             surface_reads: Vec::new(),
@@ -168,6 +179,13 @@ impl Phone {
         for &(x, y, c) in &self.watch {
             if self.screen[(y * W + x) as usize] == c {
                 self.caught.push((x, y, self.now));
+            }
+        }
+        if self.usb_word & USB_CLEAR != 0 {
+            for &(x, y, c) in &self.clean {
+                if self.pixel(x, y) != c {
+                    self.shown_to_usb.push((x, y, self.now));
+                }
             }
         }
         let Some(pn) = self.panel.as_mut() else { return };
@@ -365,12 +383,15 @@ impl Board for Phone {
                 });
             }
         }
+        if r.op == vfsproto::USB_ACCESS && !k.usb_stuck {
+            k.usb = data[0] == 1;
+        }
         self.window[..len].fill(0);
         let (pin_set, salt, iterations, alnum) = match k.pin {
             Some((_, salt, n, a)) => (true, salt, n, a),
             None => (false, [0; 16], 0, false),
         };
-        let info = vfsproto::KeyInfo { state, pin_set, alnum, formatted: false, seal: 0, failures: k.failures, iterations, wait: trusted::backoff_secs(k.failures) as u32, salt };
+        let info = vfsproto::KeyInfo { state, pin_set, alnum, formatted: false, seal: 0, failures: k.failures, iterations, wait: trusted::backoff_secs(k.failures) as u32, salt, usb: k.usb && state == vfsproto::OPEN };
         info.encode(&mut self.window[vfsproto::REPLY..vfsproto::REPLY + vfsproto::KEYINFO]);
         vfsproto::reply(&mut self.window, 0, 0, state, vfsproto::KEYINFO, false);
         OK
@@ -401,6 +422,10 @@ impl Board for Phone {
             }
             _ => Message::error(DENIED),
         }
+    }
+    fn usb_access(&mut self, word: u32) {
+        self.at_call();
+        self.usb_word = word;
     }
     fn kdf_iterations(&mut self) -> u32 {
         N
@@ -965,6 +990,173 @@ fn going_back_is_asked_only_when_there_is_a_system_to_go_back_to() {
     assert!(!p.systems.back_approved);
     assert_eq!(enter(&mut d, &mut p, "4826") & YES, YES);
     assert!(p.systems.back_approved && !p.systems.asked.contains(&1));
+}
+
+/// USB access as the switch in Settings asks for it and as the cable reads it.
+const ON: u32 = USB_TAG | USB_ON | USB_UNLOCKED | USB_CLEAR;
+fn usb_off(d: &mut Display, p: &mut Phone) -> u32 {
+    call(d, p, Message::new(EXECUTE, SCREEN_USB, 0)).op
+}
+/// Time passes (each tick as the phone's timer would bring it).
+fn pass(d: &mut Display, p: &mut Phone, ms: u64) {
+    for _ in 0..ms.div_ceil(10) {
+        p.now += 10_000_000;
+        d.tick(p);
+    }
+}
+
+#[test]
+fn usb_access_is_off_until_the_person_says_yes_with_the_passcode() {
+    let (mut d, mut p) = phone(Some("4826"));
+    sync(&mut d, &mut p, SYNC_FOCUSED, "");
+    pass(&mut d, &mut p, 400);
+    // Locked since boot: nothing, not even that the phone is set up.
+    assert_eq!(p.usb_word, USB_TAG);
+    assert_eq!(ask_system(&mut d, &mut p, trusted::CAP_USB), DENIED, "asked over the lock screen");
+    enter(&mut d, &mut p, "4826");
+    pass(&mut d, &mut p, 400);
+    assert_eq!(p.usb_word, USB_TAG | USB_UNLOCKED | USB_CLEAR);
+    assert_eq!(d.state(&mut p) & ST_USB, 0);
+
+    // No, and a wrong passcode, and an allow without one: still off.
+    assert_eq!(ask_system(&mut d, &mut p, trusted::CAP_USB), OK);
+    assert_eq!((press(&mut d, &mut p, trusted::DENY), p.keys.usb), (EV_ANSWER, false));
+    assert_eq!(ask_system(&mut d, &mut p, trusted::CAP_USB), OK);
+    assert_eq!((press(&mut d, &mut p, trusted::ALLOW), p.keys.usb, d.ui.pass.usb), (0, false, false));
+    enter(&mut d, &mut p, "1111");
+    assert!(!p.keys.usb && !d.ui.pass.usb && p.usb_word & (USB_ON | USB_CLEAR) == 0);
+    p.now += 60_000_000_000;
+    assert_eq!(enter(&mut d, &mut p, "4826") & YES, YES);
+    assert!(p.keys.usb && d.ui.pass.usb);
+    pass(&mut d, &mut p, 400);
+    assert_eq!(p.usb_word, ON);
+    assert!(d.state(&mut p) & ST_USB != 0);
+    // It is on: there is nothing to ask.
+    assert_eq!(ask_system(&mut d, &mut p, trusted::CAP_USB), DENIED);
+
+    // Locked, nothing may look or tap; unlocked again, it is still on.
+    call(&mut d, &mut p, Message::new(EXECUTE, SCREEN_LOCK, 0));
+    assert_eq!(p.usb_word, USB_TAG | USB_ON);
+    assert_eq!(d.state(&mut p) & ST_USB, 0);
+    enter(&mut d, &mut p, "4826");
+    pass(&mut d, &mut p, 400);
+    assert_eq!(p.usb_word, ON);
+
+    // Off needs nothing and is at once.
+    assert_eq!(usb_off(&mut d, &mut p), OK);
+    assert_eq!((p.usb_word & USB_ON, p.keys.usb, d.ui.pass.usb), (0, false, false));
+}
+
+#[test]
+fn usb_access_is_kept_and_unknown_until_the_volume_is_open() {
+    for pin in [None, Some("4826")] {
+        let (_, mut p) = phone(pin);
+        p.keys.usb = true;
+        let mut d = Display::new();
+        sync(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "NOTES");
+        if pin.is_some() {
+            assert_eq!(p.usb_word & (USB_ON | USB_UNLOCKED | USB_SETUP), 0);
+            enter(&mut d, &mut p, "4826");
+        }
+        pass(&mut d, &mut p, 400);
+        // (a phone with no passcode may still be set up from a computer: USB_SETUP)
+        assert_eq!(p.usb_word & !USB_SETUP, ON);
+        assert_eq!(p.usb_word & USB_SETUP != 0, pin.is_none());
+    }
+    // No disk: nothing could be kept, so it is never on, and nothing asks.
+    let mut p = Phone::new();
+    p.no_disk = true;
+    let mut d = Display::new();
+    sync(&mut d, &mut p, SYNC_FOCUSED, "");
+    pass(&mut d, &mut p, 400);
+    assert_eq!(ask_system(&mut d, &mut p, trusted::CAP_USB), INVALID, "Settings says why it cannot");
+    assert_eq!(p.usb_word, USB_TAG | USB_UNLOCKED | USB_CLEAR);
+}
+
+#[test]
+fn usb_access_that_cannot_be_kept_is_not_turned_on_and_is_off_for_now() {
+    let (mut d, mut p) = phone(None);
+    p.keys.usb_stuck = true;
+    assert_eq!(ask_system(&mut d, &mut p, trusted::CAP_USB), OK);
+    assert_eq!(press(&mut d, &mut p, trusted::ALLOW), EV_ANSWER, "it was said to be on");
+    assert!(!d.ui.pass.usb && p.usb_word & USB_ON == 0);
+    // Kept on, and the disk takes no change: off for now, and said so; off it stays.
+    p.keys.usb = true;
+    let mut d = Display::new();
+    sync(&mut d, &mut p, SYNC_FOCUSED, "");
+    assert!(p.usb_word & USB_ON != 0);
+    assert_eq!(usb_off(&mut d, &mut p), INVALID);
+    assert_eq!(p.usb_word & USB_ON, 0);
+    pass(&mut d, &mut p, 400);
+    assert_eq!((p.usb_word & USB_ON, d.state(&mut p) & ST_USB), (0, 0));
+    // The same while it is asked for: the question goes away.
+    p.keys.usb_stuck = false;
+    usb_off(&mut d, &mut p);
+    assert_eq!(ask_system(&mut d, &mut p, trusted::CAP_USB), OK);
+    assert_eq!(usb_off(&mut d, &mut p), OK);
+    assert_eq!((mode(&mut d, &mut p), p.keys.usb), (Mode::App, false));
+}
+
+/// Before the first pixel of the pad, the lock screen or a question is on the glass, the cable
+/// has been told it may not look; it may again only once the last of it is gone, and a while more.
+#[test]
+fn the_cable_is_told_before_the_pad_or_a_question_is_drawn() {
+    for layer in [false, true] {
+        for studio in [false, true] {
+            let (mut d, mut p) = phone_with(Some("4826"), layer);
+            enter(&mut d, &mut p, "4826");
+            let mut m = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP);
+            m.put_text(b"Notes");
+            m.tail[7] = (studio as u8) << 1;
+            call(&mut d, &mut p, m);
+            show(&mut d, &mut p, Rect::new(0, 0, W, H));
+            pass(&mut d, &mut p, 1000);
+            assert!(p.usb_word & USB_CLEAR != 0);
+            p.clean = (0..60).map(|k| (k % 6 * 120 + 60, 200 + k / 6 * 130)).map(|(x, y)| (x, y, p.pixel(x, y))).collect();
+            assert!(p.clean.iter().all(|&(x, y, c)| p.surface[(y * W + x) as usize] == c), "the app is not what is shown");
+
+            let ups: [(&str, Message); 4] = [
+                ("the lock screen", Message::new(EXECUTE, SCREEN_LOCK, 0)),
+                ("an app's question", {
+                    let mut m = Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_MIC).with_arg(SYSTEM_PID);
+                    m.put_text(b"Notes");
+                    m
+                }),
+                ("the passcode pad", {
+                    let mut m = Message::new(EXECUTE, SCREEN_PASSCODE, 1);
+                    m.put_text(&core::array::from_fn::<u8, 32, _>(|i| i as u8 * 7 + 1));
+                    m
+                }),
+                ("the question about USB access", Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_USB).with_arg(SYSTEM_PID)),
+            ];
+            for (what, up) in ups {
+                assert_eq!(call(&mut d, &mut p, up).op, OK, "{what}");
+                assert_eq!(p.usb_word & USB_CLEAR, 0, "{what}");
+                pass(&mut d, &mut p, 700);
+                assert_eq!(p.usb_word & USB_CLEAR, 0, "{what}");
+                assert!(p.clean.iter().any(|&(x, y, c)| p.pixel(x, y) != c), "{what} is not on the glass");
+                match mode(&mut d, &mut p) {
+                    Mode::Lock => {
+                        enter(&mut d, &mut p, "4826");
+                    }
+                    Mode::Prompt => {
+                        press(&mut d, &mut p, trusted::DENY);
+                    }
+                    _ => {
+                        let [x, y, w, h] = trusted::pad_rect(12);
+                        tap(&mut d, &mut p, (x + w / 2) as i32, (y + h / 2) as i32);
+                    }
+                }
+                assert_eq!(mode(&mut d, &mut p), Mode::App, "{what}");
+                assert_eq!(p.usb_word & USB_CLEAR, 0, "{what}: told at once");
+                // the runtime draws again what system UI covered
+                show(&mut d, &mut p, Rect::new(0, 0, W, H));
+                pass(&mut d, &mut p, 1200);
+                assert!(p.usb_word & USB_CLEAR != 0, "{what}: never told it has gone");
+                assert!(p.shown_to_usb.is_empty(), "{what}: layer {layer} studio {studio}");
+            }
+        }
+    }
 }
 
 #[test]

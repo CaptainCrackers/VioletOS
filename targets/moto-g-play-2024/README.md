@@ -96,6 +96,10 @@ build/sel4/fogona/fogona-host log
 build/sel4/fogona/fogona-host status
 ```
 
+`log`, and `status` in full, need [USB access](#usb-access) on the phone; so do the
+Wi-Fi counters below. When an image does not reach Home, where that is turned on,
+build it as a [test image](#usb-access) to read its log and faults.
+
 For Wi-Fi trials, use `fogona-host wifi-health`. It requests only the radio
 stage, last AP disconnect reason, modem state change count, packet counters, per-boot totals for each event type, and
 the last 16 Wi-Fi events. Totals continue accumulating after older events
@@ -127,7 +131,7 @@ python3 targets/moto-g-play-2024/wifi_soak.py --location "$FOGONA_LOCATION" --se
 
 The observer reads only `wifi-health` and prints one JSON summary of changes since the first sample. `group_reply_submissions` counts submitted replies. The optional sticky `wifi_gtk_install_seen` flag records a firmware-confirmed group install on a previously unused group index after authorization. Only a 0-to-1 transition between continuous samples of the same connected lease dates a confirmation. An initial 1 is historical. A missing or unchanged flag leaves later rotations unverified. Keepalive submissions count firmware configuration requests. RX/TX progress indicates Radio activity; application RTT and packet delivery need a separate traffic test.
 
-Exit 0 indicates sampled stability, 1 an observed failure, and 2 incomplete evidence. Stage 6 and an existing DHCP success are required. Missing reads, gaps over two intervals, counter decreases and a new lease interrupt continuity. An entirely idle trace with no advancing data or rekey counters cannot establish fresh activity. The USB page has no boot identifier; a reset that recreates every sampled counter between polls is undetectable.
+Exit 0 indicates sampled stability, 1 an observed failure, 2 incomplete evidence, and 4 that the phone refused at the start (turn on USB access). On a phone with a passcode, keep it unlocked for the whole soak: a read refused later is counted as `usb_access_refused`. Stage 6 and an existing DHCP success are required. Missing reads, gaps over two intervals, counter decreases and a new lease interrupt continuity. An entirely idle trace with no advancing data or rekey counters cannot establish fresh activity. The USB page has no boot identifier; a reset that recreates every sampled counter between polls is undetectable.
 
 The regular `status` command also reads application logs.
 
@@ -489,8 +493,91 @@ results, see the [storage migration record](storage-migration.md#handset-verific
 
 Use a temporary timed boot for handset testing. Capture USB status around a
 physical press and release on Settings, then confirm the Settings launch in
-the Open Runtime log. The host’s `touch` command injects input and masks the
-physical panel for the rest of that boot.
+the Open Runtime log. The host’s `touch` command needs [USB access](#usb-access);
+the panel goes on working beside it.
+
+### USB access
+
+A computer on the cable can look at the screen, touch it, read the logs and
+install apps only while **Settings › USB access** is on. It is off on every
+image. Display asks for it on its own screen, with the passcode where there is
+one; turning it off asks nothing and takes effect at the next request. Storage
+keeps it in the sealed key block ([crypt](../../services/storage/README.md)),
+so after a restart it counts once `/data` is open. While it is on the status
+band shows a USB mark.
+
+| | Off, or not known yet | On | On, with a passcode pad or a system question up |
+|---|---|---|---|
+| Finding the phone, restart, restart to bootloader (0x5e, 0x5f) | yes | yes | yes |
+| Status (0x51) | a short health text | all of it | all but touch, motion, microphone and the display's frame counters |
+| Wi-Fi counters (0x57), kernel log (0x52) | no | yes | yes |
+| Installing apps and files (0x48–0x4b) | no, see below | yes | yes |
+| Audio bench (0x4e), fingerprint service (0x56) | no | yes | yes |
+| The screen (0x55) and touches (0x54) | no | yes | no |
+| Enrolling, confirming or erasing a fingerprint (0x56 with 2, 6, 7) | no | no | no |
+
+With a passcode, a locked phone counts as off until it is unlocked; without one
+the phone never locks. The short status has `usb_access` (0 off or not known, 1
+on, 2 on and waiting for the phone to be unlocked), `usb_private` (1 while a
+system question is up), `healthy` (the supervisor's first health check passed)
+and `usb_test_image`.
+
+A phone nobody has set up (no passcode, no paired Mac, `/data` open) takes its
+two publishing keys, `/data/.publish-key` and `/data/.publish-code`, once each
+(the same key again is taken too, in case the cable went before the phone's answer),
+so a station can provision it before it is handed over. Right after a flash
+`fogona-host` waits for the phone to start, for at most a minute. A phone that is
+set up, or has a key, takes a new one only with USB access on.
+
+When the phone refuses, `fogona-host` ends with **exit code 4** and says what to do:
+
+| Standard error | When |
+|---|---|
+| `USB access is off. On the phone: Settings, USB access, then Allow. If it is on already, unlock the phone once.` | off, or on and not unlocked since the phone started |
+| `The phone is locked. Unlock it and try again.` | on, with a passcode, locked |
+| `The phone is showing its passcode pad or a question. Answer it on the phone first.` | `touch`, `screenshot` |
+| `Fingerprints are added and removed on the phone: Settings, Fingerprint.` | `fp enrol`, `fp delete`, `fp clear` |
+| `This phone is already set up or has a key. …` / `The phone is still starting. …` | a publishing key |
+| `The phone refused that just now. Try again.` | it changed while the request ran |
+
+`status` itself always works (exit code 0); while access is off it prints the short
+text and, on standard error, the first or second line above. `violet-moto`,
+`tools/moto.py`, `tools/violet_dev.py`, `tools/locomo_usb_sync.py` (and the Mac app's
+USB music sync, which runs it), the eval and soak scripts and `moto-package` pass the
+same sentences on ([usb_access.py](../../tools/usb_access.py), host tests in
+[test_usb_access.py](../../tools/test_usb_access.py)). An image from before this
+answers everything, as it did. After a restart `tools/moto.py` and
+`tools/violet_dev.py handset` take `healthy 0x1` and no faults for an answer when
+they may not read the log, and say that Home was not checked. `tools/moto.py install`
+then writes the image only with `--seen-home`: you saw Home on the phone.
+
+Two installs are agreed to on an app's page and not on Display's: an official
+update, in Settings or on Home, and an offer on Home. Neither is accepted within
+a minute of a touch from the cable, or of the cable letting go of a finger it held
+(`error touch the phone`); the app then asks for a tap by hand a minute later.
+
+The USB worker makes one check for every vendor request
+([usb_access.h](usb_access.h)), against a word Display writes in its status
+page before it draws a pad or a question. A screen row is checked again after
+it is copied, and an install again as it is handed over; the Open Runtime then
+checks it on its own. A blank or unknown word, a Display that has not started
+and a supervisor that is stopping all mean off. The host tests are
+[usb_access.rs](../../tests/integration/scenarios/usb_access.rs).
+
+**Test images only.** `VIOLET_TEST_USB_PROMPTS=1` builds an image in which, with
+USB access on, a computer can also see and answer the phone's own questions and
+its passcode pad. The build says so, the status says `usb_test_image 0x1`, and
+the build refuses it with `VIOLET_RELEASE=1`. The image carries a mark: the
+release key does not sign it ([ota_bundle.py](../../tools/ota_bundle.py)), and
+`tools/publish_ota.py` puts it on no channel but `test`. `./violet-moto` builds one
+for the command at hand and does not keep it for the next. Use it on a bench phone
+that nobody carries.
+
+It is also the way to see why an image never gets as far as Home: until Display has
+started, `fogona-host log` and the whole fault record (`last_fault0`–`5`,
+`open_fault0`–`5` in `status`) answer on a test image with USB access off. Any other
+image says only `healthy 0x0` and the first word of each fault. Build the same
+sources with the option and start the image from memory.
 
 ### Installed-boot USB diagnostics
 
@@ -589,7 +676,7 @@ serving diagnostics. In `fogona-host status`, `reboot_error` is 1 when Power
 is unavailable and 2 when the preparation call fails.
 
 To verify a temporary build, boot it with Fastboot, wait for Home in
-`fogona-host status`, then run `fogona-host reboot-bootloader`. Confirm the
+`fogona-host status` (for `healthy 0x1` while USB access is off), then run `fogona-host reboot-bootloader`. Confirm the
 same handset returns in `fastboot devices` and answers `getvar product` with
 `fogona`. The USB acknowledgment alone establishes only that the command
 reached the handset.
@@ -599,7 +686,7 @@ and the [PMIC restart-reason encoding](https://github.com/MotorolaMobilityLLC/ke
 
 ### Installing apps over USB
 
-`fogona-host bundle-push=NAME[:TITLE] < FILE.vbdl` installs a VBDL1 bundle
+With [USB access](#usb-access) on, `fogona-host bundle-push=NAME[:TITLE] < FILE.vbdl` installs a VBDL1 bundle
 into `/apps/NAME`, as `moto-package bundle-push` does on the Moto G Pure:
 
 ```sh

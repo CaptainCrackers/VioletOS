@@ -12,6 +12,8 @@
 //!                             "can", "checking" (this start is a try, not yet known to
 //!                             run well) or "on" (it runs well and can be kept). "error
 //!                             the slots cannot be read now": nothing is known by it
+//!   update hand               "ok", or "error touch the phone": the last touch came from a
+//!                             computer (sysui.rs `needs_a_hand`; the manifest is refused too)
 //!   update manifest           the 512-byte manifest (Storage holds it until apply)
 //!   update check              the supervisor checks the manifest: "ok version=V system=S
 //!                             sectors=N key=K" (the image's sectors; the key ID)
@@ -252,6 +254,8 @@ pub fn command<'a>(path: &str, replaced: bool, fs: &mut Files, mut words: impl I
                 alloc::format!("slot={} running={} trial={} try={}\n", v & SIZE, if v >> 31 == 0 { 'a' } else { 'b' }, v >> 30 & 1, try_state(v))
             };
         }
+        // (refused before it comes here: sysui.rs `needs_a_hand`)
+        Some("hand") => return String::from("ok\n"),
         Some("manifest") => match info().map(|v| v & SIZE) {
             None => return String::from(NOT_READ),
             Some(0) => Err("no slot"),
@@ -336,7 +340,7 @@ pub fn command<'a>(path: &str, replaced: bool, fs: &mut Files, mut words: impl I
             trusted_ui::system_ask(|a| a.used());
             return String::from("ok\n");
         }
-        _ => Err("usage: update info|manifest|check|write|hash|apply|ask|keep|answer|can-back|back|back-apply"),
+        _ => Err("usage: update info|hand|manifest|check|write|hash|apply|ask|keep|answer|can-back|back|back-apply"),
     };
     match r {
         Ok(n) => alloc::format!("ok {}\n", n),

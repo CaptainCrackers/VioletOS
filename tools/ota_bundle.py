@@ -61,6 +61,9 @@ QEMU_FILES = ("zImage", "entry.bin", "handoff.dtb", "initfs.cpio")
 CONTAINER = b"VSL1"
 # ota.rs version_note: magic, version and its complement (u32 LE).
 VERSION_NOTE = b"VIOLETSYSVER"
+# usb_access.h FG_USB_TEST_MARK: a computer can answer this image's questions and
+# see its passcode pad (VIOLET_TEST_USB_PROMPTS).
+TEST_MARK = b"VIOLETUSBTESTIMAGE"
 FGIMAGE_MAGIC = b"FGIMAGE1"
 # ota.rs OWNER_KEY_ID and owner_block: a manifest that carries its own key.
 OWNER_KEY_ID = 3
@@ -188,6 +191,8 @@ def manifest(signer, version, layout, image, check_version=True):
                          f"{image_version(bytes(image))})")
     if layout not in LAYOUTS or not image or len(image) >= 1 << 32:
         raise ValueError("bad layout or image")
+    if signer.key_id == sign.RELEASE_KEY_ID and TEST_MARK in bytes(image):
+        raise ValueError("this is a test image (VIOLET_TEST_USB_PROMPTS): the release key never signs one. Build it again without that")
     if (signer.target == sign.TARGETS["fogona"]) != (layout == LAYOUT_ANDROID_V4):
         raise ValueError("manifest layout does not match target")
     digest = hashlib.sha256(pad(image)).digest()
@@ -314,7 +319,10 @@ def main(argv=None):
         key = f"{OWNER_KEY_ID} (owner, code {key_code(owner_block(sector)[0])})"
     else:
         signer = sign.config(ROOT, a.target)
-        data, keys = bundle(signer, version, layout, image), signer.keys
+        try:
+            data, keys = bundle(signer, version, layout, image), signer.keys
+        except ValueError as e:
+            raise SystemExit(f"ota_bundle: {e}")
         key = f"{signer.key_id} ({'release' if signer.release else 'developer'})"
     out.parent.mkdir(parents=True, exist_ok=True)
     verify(data, keys, a.target)

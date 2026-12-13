@@ -158,7 +158,7 @@ While a system is on its way, or waits for the restart, another `staged_offer` i
 
 ## Chariot publishing over the paired link
 
-The authenticated handset hello includes a public `publisher_workspace` when the signed Agent can read its station-provisioned `/data/.publish-key`. A missing key disables publishing. Provision a new phone-only entitlement through the station's handset adapter. Existing paper and account-linked entitlements require a separate provisioning decision.
+The authenticated handset hello includes a public `publisher_workspace` when the signed Agent can read its station-provisioned `/data/.publish-key`. A missing key disables publishing. Provision a new phone-only entitlement through the station's handset adapter, before the phone is set up or with [USB access](../targets/moto-g-play-2024/README.md#usb-access) on. Existing paper and account-linked entitlements require a separate provisioning decision.
 
 For each `publish` (including retirement) or `usage` operation, the companion hashes the exact UTF-8 JSON payload with SHA-256 and requests a 30-second gateway challenge. It sends `publisher_proof_request` with `id`, `workspace`, `operation`, `hash` and `challenge` over the encrypted link. The handset checks the workspace and returns `publisher_proof` with the same ID and a one-use HMAC. The gateway binds the proof to that one payload. Disconnecting invalidates pending requests. A request already submitted can finish. The companion stores app revision numbers by workspace and app key.
 

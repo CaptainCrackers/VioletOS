@@ -492,11 +492,16 @@ pub fn paint_header(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, vo
 pub const SCREEN_SHARE_X0: u32 = 220;
 pub const SCREEN_SHARE_X1: u32 = 288;
 pub const SCREEN_SHARE_PILL: u32 = 0xffff_5a5f;
+/// USB access is on (bit 3, set by Display alone), where the screen share's pill is when that is
+/// not shown. No app draws it or takes it away.
+pub const USB_PILL: u32 = 0xffff_b020;
 
 pub fn screen_share_lamp(p: &mut Pen<impl Hardware>, indicators: u32) {
-    if indicators & 4 == 0 {
-        return;
-    }
+    let (word, pill): (&[u8], u32) = match indicators & 12 {
+        0 => return,
+        8 => (b"USB", USB_PILL),
+        _ => (b"SCR", SCREEN_SHARE_PILL),
+    };
     for dy in 0..24u32 {
         let inset = if dy == 0 || dy == 23 {
             4
@@ -507,9 +512,9 @@ pub fn screen_share_lamp(p: &mut Pen<impl Hardware>, indicators: u32) {
         } else {
             0
         };
-        p.rect(SCREEN_SHARE_X0 + inset, 20 + dy, (SCREEN_SHARE_X1 - SCREEN_SHARE_X0) - 2 * inset, 1, SCREEN_SHARE_PILL);
+        p.rect(SCREEN_SHARE_X0 + inset, 20 + dy, (SCREEN_SHARE_X1 - SCREEN_SHARE_X0) - 2 * inset, 1, pill);
     }
-    p.text(SCREEN_SHARE_X0 + 16, 25, b"SCR", 2, 0xff19_1620);
+    p.text(SCREEN_SHARE_X0 + 16, 25, word, 2, 0xff19_1620);
 }
 
 /// The band on its own ground (a board with the hardware layer: the app's rows start below it),
