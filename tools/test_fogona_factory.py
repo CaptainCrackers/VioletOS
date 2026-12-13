@@ -23,7 +23,7 @@ class BlankFactorySetup(unittest.TestCase):
         parts = []
         for index, name in enumerate(sorted(factory.repair.REQUIRED)):
             head = images.get(name[:-2], bytes(boot)) if name.endswith('_a') else bytes(4096)
-            parts.append({'index': index, 'name': name, 'blocks': 2, 'head': head.hex()})
+            parts.append({'index': index, 'name': name, 'blocks': 2, 'attr': 0, 'head': head.hex()})
         return images, {'fastboot': {'current-slot': 'a', 'slot-successful:a': 'yes',
                                    'slot-unbootable:a': 'no', 'slot-successful:b': 'no',
                                    'slot-unbootable:b': 'yes'}, 'parts': parts, 'firmware_verified': ['a']}
@@ -43,7 +43,7 @@ class BlankFactorySetup(unittest.TestCase):
         part['head'] = images['abl'].hex()
         pending, ranges = factory.plan_factory(report, images)
         self.assertNotIn('abl_b', pending)
-        self.assertEqual(ranges['abl_b'], images['abl'])
+        self.assertEqual(ranges['abl_b'], images['abl'] + bytes(4096))
 
     def test_unknown_headers_quarantine_before_plan(self):
         images, report = self.fixture()
@@ -67,12 +67,17 @@ class BlankFactorySetup(unittest.TestCase):
 
     def run_population(self, *, apply, prewrite_error=None, write_error=None, missing_at=None):
         images, report = self.fixture()
+        report.update(storage='error', storage_detail='missing-logical', ownership='unclaimed')
+        images['boot'] = bytes.fromhex(next(p['head'] for p in report['parts'] if p['name'] == 'boot_a'))
         events = []
+        state = dict(report['fastboot'])
+        report['slot_map'] = {}
         def probe(*args, **kwargs):
             events.append(('probe', kwargs))
             if len(events) == 2 and prewrite_error:
                 raise prewrite_error
             result = copy.deepcopy(report)
+            result['fastboot'] = dict(state)
             result['verified_ranges'] = list(kwargs.get('ranges', {}))
             if len(events) > 2:
                 result['firmware_verified'] = ['a', 'b']
@@ -83,13 +88,18 @@ class BlankFactorySetup(unittest.TestCase):
             events.append(('flash', args))
             if write_error:
                 raise write_error
+            state['slot-unbootable:b'] = 'no'
         api = SimpleNamespace(fastboot=fastboot)
         with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             stack.enter_context(patch.object(factory.repair, 'factory_images', return_value=images))
             stack.enter_context(patch.object(factory.repair, 'installer', return_value=api))
             stack.enter_context(patch.object(factory.repair, 'probe', side_effect=probe))
             stack.enter_context(patch.object(factory.repair, 'device_lock', return_value=nullcontext()))
-            stack.enter_context(patch.object(factory.repair, 'snapshot', return_value=report['fastboot']))
+            stack.enter_context(patch.object(factory.repair, 'snapshot', side_effect=lambda *a: dict(state)))
+            # Full peer and table behaviour is covered in test_fogona_dual_slot.
+            stack.enter_context(patch.object(factory, 'peer_images', return_value={}))
+            stack.enter_context(patch.object(factory, 'torn_copies', return_value={}))
+            stack.enter_context(patch.object(factory, 'require_switchable'))
             try:
                 plan = factory.populate('spare', Path(directory) / 'receipt', Path('factory.zip'), apply=apply)
                 return events, plan, None
@@ -130,7 +140,7 @@ class BlankFactorySetup(unittest.TestCase):
         self.assertTrue(all(args[:3] == ('-s', 'spare', 'flash') and args[3].endswith('_b')
                             and args[3] != 'boot_b' for args in writes))
         self.assertEqual(events[-1][0], 'probe')
-        self.assertEqual(len(events[-1][1]['ranges']), 18)
+        self.assertEqual(len(events[-1][1]['ranges']), 26)
         self.assertTrue(plan['readback_verified'])
 
 
