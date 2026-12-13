@@ -894,6 +894,8 @@ final class MacChat: ObservableObject {
             }
         }
         finishBuildQueueSlot(id)
+        // Stopped while it was copied: it is not installed after all.
+        guard builds.first(where: { $0.id == id })?.status == .running else { return }
 
         updateBuild(id) { b in
             b.steps.append("Checked it on this Mac")
@@ -980,6 +982,8 @@ final class MacChat: ObservableObject {
     }
 
     func stopBuild(_ id: String) {
+        // Already on its way to the phone, which installs it.
+        guard !inFlightHandOff.contains(id) else { return }
         let writer = writers.removeValue(forKey: id)
         writer?.interrupt()
         writer?.stop()
@@ -1038,11 +1042,12 @@ final class MacChat: ObservableObject {
             let active = b.status == .running || b.status == .queued
             var card = BuildCardState(title: b.title, status: b.status, position: b.position, detail: b.detail, steps: b.steps,
                                       seconds: active ? nil : Date().timeIntervalSince(b.started),
-                                      started: active ? b.started : nil, canStop: active,
+                                      started: active ? b.started : nil, canStop: active && !inFlightHandOff.contains(b.id),
                                       retryLabel: b.status == .failed || b.status == .stopped ? "try again" : nil)
             card.code = b.code.isEmpty ? nil : Self.unfenced(b.code)
             card.installed = b.installed
             card.appName = b.name
+            card.macPlan = true
             card.deviceID = b.phoneKey
             // the checked app, as ./build wrote it (the program with its manifest): one file a friend can install
             let built = b.builtBinary ?? b.folder.appendingPathComponent("target/python/\(b.name)")
@@ -1200,7 +1205,10 @@ struct MacConversation: View {
         a.signIn = { chat.signIn() }
         a.signOut = { chat.signOut() }
         a.accountName = chat.account
-        a.retryBuild = { id in if let b = chat.builds.first(where: { $0.id == id }) { chat.build(title: b.title, brief: b.brief) } }
+        a.retryBuild = { id in
+            if let b = chat.builds.first(where: { $0.id == id }) { chat.build(title: b.title, brief: b.brief) }
+            return true
+        }
         a.addModel = { if chat.status == .signIn { chat.signIn() } else { pair() } }
         if chat.status == .signIn { a.fix = ChatGPTBrowser.fix(for: chat) }
         if let localWait { a.fix = localWait.fix }

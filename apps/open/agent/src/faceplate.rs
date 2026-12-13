@@ -9,7 +9,7 @@ use std::cell::{Cell, RefCell};
 use std::time::Instant;
 use violet::{
     faceplate::{
-        self as fp, building,
+        self as fp,
         tokens,
         Typography,
     },
@@ -668,15 +668,9 @@ impl<'a> MissionCard<'a> {
         if queued {
             return "Connecting to Violet Agent…";
         }
-        if let Some(stage) = a.mission_builds.get(&self.number) {
-            return stage.label();
-        }
         if self.app {
-            if latest && a.install.as_ref().is_some_and(|install| install.title.eq_ignore_ascii_case(self.title)) {
-                "Installing app…"
-            } else {
-                "App creation requested"
-            }
+            a.builds.label(self.number, std::time::Instant::now()).unwrap_or(
+                if a.session.is_none() && a.builds.unknown() { violet::faceplate::building::WAITING } else { "App creation requested" })
         } else {
             "Mission sent to Violet Agent"
         }
@@ -701,54 +695,6 @@ impl<'a> MissionCard<'a> {
         let text_y = y + (MISSION_CARD_HEIGHT - title.line - label.line - 3.) / 2.;
         f.label(cv, title, &f.fit(title, self.title, room), text_x, text_y, d.ink_1);
         f.label(cv, label, &f.fit(label, status, room), text_x, text_y + title.line + 3., d.ink_2);
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum MissionStage {
-    Queued,
-    Building,
-    Ready,
-    Installing,
-    Installed,
-    Failed,
-}
-
-impl MissionStage {
-    fn from_wire(stage: &str) -> Option<Self> {
-        Some(match stage {
-            "queued" => Self::Queued,
-            "building" => Self::Building,
-            "ready" => Self::Ready,
-            "installing" => Self::Installing,
-            "installed" => Self::Installed,
-            "failed" => Self::Failed,
-            _ => return None,
-        })
-    }
-
-    /// The stage of Home's tile (violet::faceplate::building); None once installed: the tile
-    /// goes.
-    fn home(self) -> Option<building::Stage> {
-        Some(match self {
-            Self::Queued => building::Stage::Queued,
-            Self::Building => building::Stage::Building,
-            Self::Ready => building::Stage::Ready,
-            Self::Installing => building::Stage::Installing,
-            Self::Installed => return None,
-            Self::Failed => building::Stage::Failed,
-        })
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Queued => "App build queued",
-            Self::Building => "Creating app…",
-            Self::Ready => "App built · awaiting delivery",
-            Self::Installing => "Installing app…",
-            Self::Installed => "Installed on this phone",
-            Self::Failed => "Check Builds in Violet Agent",
-        }
     }
 }
 
@@ -2448,34 +2394,6 @@ impl Agent {
         }
         self.submit_handoff(message);
     }
-    pub(crate) fn receive_mission_build(&mut self, message: &serde_json::Value) {
-        let Some(number) = message["number"].as_u64().filter(|&n| n > 0) else { return };
-        let Some(title) = message["title"].as_str().filter(|s| !s.is_empty() && !s.contains(['\r', '\n'])) else { return };
-        let Some(stage) = message["stage"].as_str().and_then(MissionStage::from_wire) else { return };
-        self.mission_builds.insert(number, stage);
-        // (9 Dec) Home shows the build as its first tile until it is installed (the app itself
-        // arrives on Home then): told through the shared setting `agent.build` (main.rs)
-        self.home_build = Some(match stage.home() {
-            Some(stage) => building::Build { title: title.to_string(), stage }.wire(),
-            None => building::NONE.to_string(),
-        });
-        if !self.lines.iter().any(|(user, text)| {
-            *user && MissionCard::from_brief(text).is_some_and(|card| card.number == number)
-        }) {
-            let card = format!("VioletOS Mission #{number}: {title}\nCategory: Apps | Tier: \nIssue: https://github.com/Immortal-Protocols/VioletOS/issues/{number}");
-            self.lines.push((true, card));
-            if self.lines.len() > 12 {
-                self.lines.remove(0);
-            }
-        }
-        self.mission_builds.retain(|&id, _| {
-            self.lines.iter().any(|(user, text)| {
-                *user && MissionCard::from_brief(text).is_some_and(|card| card.number == id)
-            })
-        });
-        self.dirty = true;
-    }
-
     /// Receive any foreground draft (`/tmp/.faceplate-ask`) or one-tap auto-send
     /// (`/tmp/.faceplate-send`) handoff from built-in image apps.
     pub fn receive_handoff(&mut self) {
@@ -2518,6 +2436,26 @@ impl Agent {
         self.typed_retry_at = None;
         self.flush_pending_send();
         self.dirty = true;
+    }
+    /// A build that failed shows in the chat also when its card is no longer there (scrolled away, a new chat, or
+    /// asked for on the Mac): Home only says that it is over.
+    pub(crate) fn tell_failed_builds(&mut self) {
+        let mut added = false;
+        for (number, title) in self.builds.failed() {
+            if self.lines.iter().any(|(user, text)| {
+                *user && MissionCard::from_brief(text).is_some_and(|card| card.number == number)
+            }) {
+                continue;
+            }
+            self.lines.push((true, format!("VioletOS Mission #{number}: {title}\nCategory: Apps | Tier: \nIssue: https://github.com/Immortal-Protocols/VioletOS/issues/{number}")));
+            if self.lines.len() > 12 {
+                self.lines.remove(0);
+            }
+            added = true;
+        }
+        if added {
+            self.persist_chat();
+        }
     }
     pub(crate) fn persist_chat(&mut self) -> bool {
         let pairing = self.saved.screenshot_pairing().unwrap_or_default();
@@ -2622,7 +2560,6 @@ impl Agent {
         self.pending_send = None;
         self.cancel_dictation();
         self.lines.clear();
-        self.mission_builds.clear();
         self.partial = None;
         self.stop_speaking(true);
         self.activity = Activity::Listening;
@@ -3549,51 +3486,45 @@ mod tests {
         picture(&cv, "agent-mission-build-card");
     }
 
-    /// (9 Dec) Home's tile follows the stage the Mac reports; installed takes it away.
+    /// The Mac's list moves the card of the mission it names, and adds no line: after a reconnection the conversation
+    /// used to be pushed out by the missions of weeks ago.
     #[test]
-    fn the_build_on_home_follows_the_macs_stages() {
+    fn the_macs_builds_update_the_cards_that_are_there() {
         let _look = classic();
-        let mut a = crate::test_agent();
-        assert_eq!(a.home_build, None);
-        for (stage, home) in [
-            ("queued", "queued|Focus~Timer"),
-            ("building", "building|Focus~Timer"),
-            ("ready", "ready|Focus~Timer"),
-            ("installing", "installing|Focus~Timer"),
-            ("installed", "-"),
-            ("failed", "failed|Focus~Timer"),
-        ] {
-            a.on_json(serde_json::json!({
-                "t": "mission_build", "number": 178, "title": "Focus Timer", "stage": stage
-            }));
-            assert_eq!(a.home_build.as_deref(), Some(home), "{stage}");
-        }
-        // a stage it does not know changes nothing
-        a.on_json(serde_json::json!({"t": "mission_build", "number": 178, "title": "Focus Timer", "stage": "shipped"}));
-        assert_eq!(a.home_build.as_deref(), Some("failed|Focus~Timer"));
-        let shown = building::Build::parse(a.home_build.as_deref().unwrap()).unwrap();
-        assert_eq!((shown.heading(), shown.says()), ("Building Focus Timer".into(), "Did not build · see Builds on your Mac".into()));
-    }
-
-    #[test]
-    fn durable_mission_status_updates_a_single_card() {
-        let _look = classic();
-        let mut a = crate::test_agent();
-        for (stage, label) in [
+        let (mut a, rx, mut mac, ..) = crate::tests::connected_agent();
+        let brief = "VioletOS Mission #178: Focus Timer\nCategory: Apps | Tier: Medium\nIssue: https://example.com/178";
+        a.lines = vec![(true, brief.into()), (false, "It will show here.".into())];
+        a.lines.extend((0..10).map(|n| (n % 2 == 0, format!("line {n}"))));
+        let before = a.lines.clone();
+        for (n, (stage, label)) in [
             ("queued", "App build queued"),
             ("building", "Creating app…"),
             ("ready", "App built · awaiting delivery"),
             ("installing", "Installing app…"),
             ("installed", "Installed on this phone"),
-        ] {
-            a.on_json(serde_json::json!({
-                "t": "mission_build", "number": 178, "title": "Focus Timer", "stage": stage
-            }));
-            assert_eq!(a.lines.len(), 1);
-            let card = MissionCard::from_brief(&a.lines[0].1).unwrap();
-            assert_eq!(card.status(&a, false, true), label);
-            assert!(!a.lines[0].1.contains("Instructions:"));
+            ("failed", "Didn’t finish · retry on your Mac"),
+        ].into_iter().enumerate() {
+            let mut rows = vec![serde_json::json!({"id": 178, "title": "Focus Timer", "stage": stage})];
+            rows.extend((1..=20).map(|id| serde_json::json!({"id": id, "title": "Focus Timer", "stage": "failed"})));
+            a.on_json(serde_json::json!({"t": "builds", "sequence": n + 1, "builds": rows}));
+            assert_eq!(MissionCard::from_brief(&a.lines[0].1).unwrap().status(&a, false, true), label);
+            let answer = crate::tests::drain_json(&rx, &mut mac);
+            assert!(answer.iter().any(|m| m["t"] == "builds_applied" && m["sequence"] == n + 1), "{answer:?}");
         }
+        assert_eq!(a.lines, before);
+        // its card has gone from the chat, and then it fails: that is still said, once
+        a.lines.remove(0);
+        for (n, stage) in [(7, "building"), (8, "failed"), (9, "failed")] {
+            a.on_json(serde_json::json!({"t": "builds", "sequence": n, "builds": [{"id": 178, "title": "Focus Timer", "stage": stage}]}));
+            assert_eq!(a.lines.len(), if n == 7 { 11 } else { 12 });
+        }
+        let card = MissionCard::from_brief(&a.lines[11].1).unwrap();
+        assert_eq!((card.number, card.status(&a, false, true)), (178, "Didn’t finish · retry on your Mac"));
+        a.lines = before.clone();
+        // an older Mac's word for one build does the same
+        a.on_json(serde_json::json!({"t": "mission_build", "number": 178, "title": "Focus Timer", "stage": "building"}));
+        assert_eq!(MissionCard::from_brief(&a.lines[0].1).unwrap().status(&a, false, true), "Creating app…");
+        assert_eq!(a.lines, before);
     }
 
     #[test]

@@ -114,6 +114,8 @@ enum HandsetTextQueueAdversarialHost {
         catch let error as NSError where error.domain == "HandsetTextQueueAdversarialHost" { throw error }
         catch {}
         try check(queue.conversation == "old_scope" && queue.next?.id == "pending", "failed reset must preserve pending request and old conversation")
+        queue.fail("pending", "the disk is full")
+        try check(queue.next == nil && queue.turns.first?.error == "the disk is full", "what the phone was told had failed must not run when storage returns")
         try FileManager.default.removeItem(at: directory)
         try check(try queue.reset("new_scope"), "reset must recover after storage returns")
         try check(!(try queue.reset("old_scope")), "successful reset must retire previous conversation")
