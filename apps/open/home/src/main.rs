@@ -1023,6 +1023,14 @@ fn slid_under(hit: usize, slid: Option<Instant>, unsheeted: Option<Instant>, at:
     moves && just(slid) || just(unsheeted)
 }
 
+/// Where what was hit as `i` among the tiles `was` stands among those `now`: none if it is gone.
+fn still_the_tile(i: usize, was: &[ui::App], now: &[ui::App]) -> Option<usize> {
+    match was.get(i) {
+        Some(app) => now.iter().position(|a| a.name == app.name),
+        None => Some(i),
+    }
+}
+
 /// Display asks over this screen about the system in the other slot or the one being tried, and the
 /// answer takes its time: on a thread of its own.
 fn ask_display(act: mac_offer::Act, offer: Option<&mac_offer::Offer>) {
@@ -1780,6 +1788,11 @@ fn main() {
                 s.apps = home.layout.visible(&installed, visit);
                 if moved || prev_snap.apps != s.apps {
                     slid = Some(Instant::now());
+                }
+                // a finger already down holds the app it came down on, not the place it had
+                s.pressed = s.pressed.and_then(|i| still_the_tile(i, &prev_snap.apps, &s.apps));
+                if let Some(d) = drag.as_mut() {
+                    d.tile = d.tile.and_then(|i| still_the_tile(i, &prev_snap.apps, &s.apps));
                 }
                 home.layout.read_names(s.apps.iter().map(|a| a.name.as_str()));
                 let visual_differs = prev_snap.differs_from(&home, &s, look_changed)
@@ -5169,6 +5182,13 @@ mod preview {
         let kept = super::filter_dismissed_offer(Some(newer), &mut dismissed);
         assert_eq!(kept.as_ref().map(|o| o.offer_id.as_str()), Some("off-2"));
         assert!(dismissed.is_none());
+    }
+
+    #[test]
+    fn a_pressed_tile_stays_the_same_app_as_others_come_and_go() {
+        let apps = |names: &[&str]| names.iter().map(|n| ui::App { name: n.to_string(), title: n.to_string() }).collect::<Vec<_>>();
+        let (was, now) = (apps(&["missions", "a", "b"]), apps(&["missions", "new", "a"]));
+        assert_eq!([0, 1, 2, ui::AGENT_KEY].map(|i| super::still_the_tile(i, &was, &now)), [Some(0), Some(2), None, Some(ui::AGENT_KEY)]);
     }
 
     #[test]
