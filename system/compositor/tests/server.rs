@@ -1109,7 +1109,7 @@ fn studio_voice_follows_both_channels_and_clears_the_edges() {
     };
     let side = |p: &Phone, right: bool| (0..128).flat_map(|y| (0..180).map(move |x|
         p.pixel(if right { W-1-x } else { x }, y))).collect::<Vec<_>>();
-    for style in 0..5 {
+    for style in 0..6 {
         send(&mut d, &mut p, 0, 0, 0, 0);
         let opt = style << 3 | 64;
         for _ in 0..16 { send(&mut d, &mut p, VOICE_ACTIVE, opt, 0, 0); }

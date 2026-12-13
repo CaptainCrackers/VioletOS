@@ -14,6 +14,7 @@ pub enum VoiceStyle {
     Wave,
     Gauge,
     Lamp,
+    Glow,
 }
 
 impl VoiceStyle {
@@ -23,6 +24,7 @@ impl VoiceStyle {
             2 => Self::Wave,
             3 => Self::Gauge,
             4 => Self::Lamp,
+            5 => Self::Glow,
             _ => Self::Edge,
         }
     }
@@ -205,6 +207,9 @@ pub(super) fn paint(p: &mut Pen<impl Hardware>, v: &VoiceRender, ink: u32, left_
         }
         return;
     }
+    if v.style == VoiceStyle::Glow {
+        return super::super::draw_voice_band(p, v);
+    }
     if v.style == VoiceStyle::Edge {
         return edge(p, v, ink, accent);
     }
@@ -274,7 +279,7 @@ pub(super) fn paint(p: &mut Pen<impl Hardware>, v: &VoiceRender, ink: u32, left_
                 );
             }
             VoiceStyle::Lamp => disc_rows(p, x + 58., 32., 5. + 12. * level, color, 1., 72),
-            VoiceStyle::Edge => {}
+            VoiceStyle::Edge | VoiceStyle::Glow => {}
         }
     }
 }

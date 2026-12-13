@@ -467,6 +467,12 @@ pub fn paint_header(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, vo
     }
     for (bit, x) in [(1, 184), (2, 204)] {
         if indicators & bit != 0 {
+            // The agent's glow can be the same orange as a privacy lamp.
+            // Leave a contrasting rim even at full output on a dark app.
+            if voice.active && voice.style == VoiceStyle::Glow {
+                let rim = if luma(palette.accent) > 100 { colors::INK_1 } else { LIGHT_INK };
+                disc(p, x as f32 + 6., 32., 9., rim, 1.);
+            }
             for dy in 0..12u32 {
                 let inset = [4, 2, 1, 1, 0, 0, 0, 0, 1, 1, 2, 4][dy as usize];
                 p.rect(x + inset, 26 + dy, 12 - 2 * inset, 1, palette.accent);

@@ -3755,16 +3755,16 @@ mod tests {
         let _held = look::hold_worn();
         let st = Status::default();
         for form in ["faceplate", "studio"] {
-            for chosen in ["edge", "bars", "wave", "gauge", "lamp"] {
+            for chosen in ["edge", "glow", "bars", "wave", "gauge", "lamp"] {
                 look::wear(look::settings_from(&[("form", form), ("agentLook", chosen), ("edgeRows", "ramp")]));
                 assert!(page(Page::Root, &st).iter().any(|p| matches!(p,
                     Part::Rows { rows, .. } if rows.iter().any(|(_, a)| *a == Act::Open(Page::Agent))
                 )), "Agent is reachable in {form}");
                 let parts = page(Page::Agent, &st);
                 let Part::Rows { rows, .. } = parts.iter().find(|p| matches!(p, Part::Rows { label: Some("Voice animation"), .. })).unwrap() else { unreachable!() };
-                assert_eq!(rows.iter().map(|(r, _)| r.label.as_str()).collect::<Vec<_>>(), ["Edge", "Bars", "Wave", "Gauge", "Lamp"]);
+                assert_eq!(rows.iter().map(|(r, _)| r.label.as_str()).collect::<Vec<_>>(), ["Edge", "Glow", "Bars", "Wave", "Gauge", "Lamp"]);
                 assert_eq!(rows.iter().filter(|(r, _)| r.trail == Trail::Check(true)).count(), 1);
-                for ((row, act), style) in rows.iter().zip(["edge", "bars", "wave", "gauge", "lamp"]) {
+                for ((row, act), style) in rows.iter().zip(["edge", "glow", "bars", "wave", "gauge", "lamp"]) {
                     assert_eq!(*act, Act::Set("agentLook", style.into()));
                     assert_eq!(row.trail, Trail::Check(style == chosen));
                 }

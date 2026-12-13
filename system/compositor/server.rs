@@ -572,9 +572,13 @@ impl VoiceState {
             }
             self.dirty = true;
         }
+        let glow = self.style == ui::VoiceStyle::Glow;
         let step_env = |env: &mut f32, level: f32| {
             let target = ui::sqrtf(level.clamp(0.0, 1.0));
-            let tau = if target > *env { 40.0 } else { 180.0 };
+            let tau = match (glow, target > *env) {
+                (true, true) => 45., (true, false) => 190.,
+                (false, true) => 40., (false, false) => 180.,
+            };
             *env += (target - *env) * (1.0 - ui::expf(-dt_ms / tau));
         };
         if self.active {

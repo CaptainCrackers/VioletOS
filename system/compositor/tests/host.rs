@@ -2701,3 +2701,61 @@ fn band_paints_active_theme_grounds_with_adaptive_ink_and_cutout() {
         assert_eq!(hw.screen[360], ground, "uniform ground {ground:#x} must stay seamless");
     }
 }
+
+#[test]
+fn pixel_glow_preserves_the_camera_gap_and_blends_the_same_in_clipped_rows() {
+    let mut v = ui::VoiceRender { style: ui::VoiceStyle::Glow, active: true,
+        in_env: 0.92, out_env: 1., clock_s: 2.4, ..ui::VoiceRender::ZERO };
+    let draw = |voice: &ui::VoiceRender, bg: u32, lamps: u32, clipped: bool| {
+        let mut hw = Fake::new();
+        let h = trusted::BAND_H;
+        let mut band = vec![bg; (W * h) as usize];
+        if clipped {
+            for y in 0..h {
+                let row = &mut band[(y * W) as usize..((y + 1) * W) as usize];
+                for (x0, x1) in [(0, 113), (113, W)] {
+                    let mut pen = ui::Pen { hw: &mut hw, clip: Rect::new(x0, y, x1, y + 1), row: Some((y, row)) };
+                    ui::paint_over(&mut pen, 0, lamps, voice, ui::LIGHT_INK, true);
+                }
+            }
+        } else {
+            hw.screen[..band.len()].fill(bg);
+            let mut pen = ui::Pen::new(&mut hw, Rect::new(0, 0, W, h));
+            ui::paint_over(&mut pen, 0, lamps, voice, ui::LIGHT_INK, true);
+            band.copy_from_slice(&hw.screen[..(W * h) as usize]);
+        }
+        band
+    };
+    for bg in [0, 0xff000000, 0xffe0dfd8] {
+        let band = draw(&v, bg, 3, false);
+        assert!(band == draw(&v, bg, 3, true), "partial update changed the gradient");
+        for line in band.chunks_exact(W as usize) {
+            assert!(line[304..416].iter().all(|&c| c == bg));
+        }
+        let px = |x: usize, y: usize| band[y * W as usize + x];
+        assert_eq!(px(190, 32), 0xffff5a14);
+        assert_ne!(px(183, 32), px(190, 32));
+        assert!(px(72, 12) >> 16 & 255 > px(72, 12) & 255);
+        assert!(px(648, 12) >> 16 & 255 < px(648, 12) & 255);
+        if bg == 0 {
+            assert!((1..255).contains(&(px(72, 12) >> 24)));
+            assert!(px(72, 12) >> 24 > px(72, 60) >> 24);
+        }
+    }
+    let black = 0xff000000;
+    let both = draw(&v, black, 0, true);
+    v.clock_s += 1.;
+    let later = draw(&v, black, 0, true);
+    assert!(later != both);
+    v.muted = true;
+    let muted = draw(&v, black, 0, true);
+    for (on, off) in later.chunks_exact(W as usize).zip(muted.chunks_exact(W as usize)) {
+        assert!(on[..304] == off[..304]);
+        assert!(off[416..600].iter().all(|&c| c == black));
+    }
+    if let Ok(dir) = std::env::var("DUMP_VOICE_GLOW_DIR") {
+        let mut out = format!("P6\n{W} {}\n255\n", trusted::BAND_H).into_bytes();
+        for c in both { out.extend_from_slice(&c.to_be_bytes()[1..]); }
+        std::fs::write(format!("{dir}/pixel-glow.ppm"), out).unwrap();
+    }
+}

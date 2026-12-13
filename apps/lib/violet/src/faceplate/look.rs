@@ -49,7 +49,7 @@ pub const OPTIONS: &[(&str, &[&str])] = &[
     ("status", &["on", "off"]),
     // The live voice header uses this choice everywhere. Missing values take Edge, while
     // explicit choices saved before Edge joined this list retain their original names.
-    ("agentLook", &["edge", "bars", "wave", "gauge", "lamp"]),
+    ("agentLook", &["edge", "glow", "bars", "wave", "gauge", "lamp"]),
     // Retained for the agent page's older drawings and saved settings. The header's only
     // style selector is agentLook in Settings > Agent.
     ("agentForm", &["edge", "voices", "line", "orb", "ring", "grain"]),
@@ -1019,7 +1019,7 @@ mod round26_tests {
         assert_eq!(s.get("agentLook"), "edge");
         assert_eq!(s.get("edgeRows"), "two");
         assert!(s.put("edgeRows", "ramp"));
-        for style in ["edge", "bars", "wave", "gauge", "lamp"] {
+        for style in ["edge", "glow", "bars", "wave", "gauge", "lamp"] {
             assert!(s.put("agentLook", style));
             assert_eq!(s.get("agentLook"), style);
             assert_eq!(s.get("edgeRows"), "ramp");
@@ -1130,7 +1130,7 @@ mod bulk_read_tests {
     #[test]
     fn voice_header_reads_preserve_explicit_choices_and_default_missing_or_invalid_values() {
         for bulk in [false, true] {
-            for saved in [None, Some(""), Some("unknown"), Some("edge"), Some("bars"), Some("wave"), Some("gauge"), Some("lamp")] {
+            for saved in [None, Some(""), Some("unknown"), Some("edge"), Some("glow"), Some("bars"), Some("wave"), Some("gauge"), Some("lamp")] {
                 let mut kv = sample_kv();
                 // An older agentForm value remains independent of the system header.
                 kv.insert("fp.agentForm".into(), "orb".into());
@@ -1148,7 +1148,7 @@ mod bulk_read_tests {
                     }
                 });
                 let expected = match saved {
-                    Some("edge" | "bars" | "wave" | "gauge" | "lamp") => saved.unwrap(),
+                    Some("edge" | "glow" | "bars" | "wave" | "gauge" | "lamp") => saved.unwrap(),
                     _ => "edge",
                 };
                 assert_eq!(s.get("agentLook"), expected, "{saved:?}, bulk={bulk}");
