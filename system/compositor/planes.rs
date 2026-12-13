@@ -22,6 +22,15 @@ pub fn open_layer_rows(scene: &Scene, client: u32) -> Option<Rect> {
     (!r.is_empty() && r.x0 == 0 && r.x1 == W).then_some(r)
 }
 
+/// First row that needs clearing when the alpha plane grows. Before painting,
+/// only the current front is authoritative. The other buffer may still contain
+/// an older, taller overlay. Once scanout_wrote marks the back dirty, the rows
+/// prepared there this frame must survive the second sync at commit. Arming a
+/// flip clears dirty, and writing an opaque screen resets its clean height.
+pub fn alpha_clear_start(band: u32, front_clean: u32, back_clean: u32, dirty: bool) -> u32 {
+    band.max(front_clean).max(if dirty { back_clean } else { 0 })
+}
+
 /// Whether DISP_OVL0 is Display's to write (services/display/process.rs
 /// `probe`): from the supervisor's record of the M4U, on a page Display maps
 /// read-only (supervisor.c `m4u_state`: PT_BASE, the protect page, the
