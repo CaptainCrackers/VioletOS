@@ -3736,6 +3736,11 @@ mod tests {
         assert!(tmp.split_whitespace().any(|n| super::OFFER_TMP_PATH == format!("/tmp/{n}")), "the manifest does not name the offer's file");
         assert_eq!(super::custom_os_value(r#"{"mac_name":"Studio Mac","title":"Blue Home"}"#).as_deref(), Some("Studio~Mac|Blue~Home"));
         assert_eq!(super::custom_os_value("not json"), None);
+        // a value over 64 bytes is refused whole: long names are cut instead
+        let long = super::custom_os_value(&serde_json::json!({"mac_name": "é".repeat(40), "title": "ü".repeat(60)}).to_string()).unwrap();
+        assert_eq!((long.len(), long.split('|').map(|w| w.chars().count()).collect::<Vec<_>>()), (63, vec![16, 15]));
+        let offer = super::StagedOffer::from_json(&serde_json::json!({"offer_id": "o", "kind": "os", "state": "installing", "pct": 100, "title": "A title of more than forty-eight characters, spelled out"}), "").unwrap();
+        assert_eq!(offer.compact_setting(), "os|installing|100|A~title~of~more~than~forty-eight~characters,~s");
         assert!(super::overlay_active("enrolled=1 mac=StudioMac arch=aarch64 base=00 probation=0 active=home:7 rollbacks=0"));
         assert!(!super::overlay_active("enrolled=1 mac=StudioMac arch=aarch64 base=00 probation=0 active=none rollbacks=0"));
         assert!(!super::overlay_active("error"));
@@ -3898,6 +3903,14 @@ fn board_name(emulator: bool) -> &'static str {
     }
 }
 
+/// A shared setting's value is one word of at most 64 bytes (runtime/open/device.rs `sys_set`):
+/// `head` and `title`, the title cut to what fits.
+fn setting_value(head: &str, title: &str) -> String {
+    let mut title = encode_setting_token(title, 48);
+    while head.len() + title.len() > 64 && title.pop().is_some() {}
+    format!("{head}{title}")
+}
+
 fn encode_setting_token(s: &str, max_chars: usize) -> String {
     let cleaned: String = s
         .replace(['|', '\n', '\r', '\t'], " ")
@@ -4015,13 +4028,7 @@ impl StagedOffer {
 
     /// Compact ephemeral setting value `KIND|STATE|PCT|TITLE` (whitespace-free).
     pub(crate) fn compact_setting(&self) -> String {
-        format!(
-            "{}|{}|{}|{}",
-            self.kind,
-            self.state,
-            self.pct.min(100),
-            encode_setting_token(&self.title, 48)
-        )
+        setting_value(&format!("{}|{}|{}|", self.kind, self.state, self.pct.min(100)), &self.title)
     }
 
     pub(crate) fn load_persisted() -> Option<Self> {
@@ -4065,12 +4072,9 @@ fn persist_custom_os(
         "local_seq": local_seq,
     });
     let _ = std::fs::write(CUSTOM_OS_DATA_PATH, payload.to_string());
-    let val = format!(
-        "{}|{}",
-        encode_setting_token(mac_name, 32),
-        encode_setting_token(title, 40)
-    );
-    let _ = violet::sys(&format!("set {CUSTOM_OS_KEY} {val}"));
+    if let Some(value) = custom_os_value(&payload.to_string()) {
+        let _ = violet::sys(&format!("set {CUSTOM_OS_KEY} {value}"));
+    }
 }
 
 fn clear_custom_os() {
@@ -4088,7 +4092,11 @@ fn custom_os_value(raw: &str) -> Option<String> {
     let v: Value = serde_json::from_str(raw).ok()?;
     let mac = v["mac_name"].as_str().unwrap_or("Your Mac");
     let title = v["title"].as_str().unwrap_or("Personal build");
-    Some(format!("{}|{}", encode_setting_token(mac, 32), encode_setting_token(title, 40)))
+    let mut mac = encode_setting_token(mac, 32);
+    while mac.len() > 32 {
+        mac.pop();
+    }
+    Some(setting_value(&format!("{mac}|"), title))
 }
 
 /// Does `overlay status` name an app of the Mac's that runs in place of the image's
