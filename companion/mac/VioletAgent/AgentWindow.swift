@@ -268,7 +268,7 @@ struct PairSheet: View {
     var body: some View {
         VStack(spacing: 24) {
             if !host.pairingKeysAvailable || host.canPairPhysicalPhone || preview {
-                PairingGuide(host: host, preview: preview)
+                PairingGuide(host: host, preview: preview, inSheet: true)
             } else {
                 Text("Choose your Violet first")
                     .font(Violet.display(26)).foregroundStyle(Violet.ink)
@@ -294,6 +294,9 @@ struct PairSheet: View {
 struct PairingGuide: View {
     @ObservedObject var host: HostModel
     var preview = false
+
+    // The sheet already owns Cancel. Inline scanning can return to the code.
+    var inSheet = false
 
     private enum Mode: String, CaseIterable {
         case showCode = "Show QR code"
@@ -322,7 +325,7 @@ struct PairingGuide: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: 340)
             case .camera:
-                ScannerView(host: host, onCancel: { mode = .showCode })
+                ScannerView(host: host, onCancel: inSheet ? nil : { mode = .showCode })
             }
         }
         .frame(maxWidth: .infinity)

@@ -1683,6 +1683,7 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
         ("MultiPhoneStoreHost", [va / "AgentIsolation.swift", va / "Secure.swift", va / "Store.swift", va / "PhoneApps.swift", ts / "MultiPhoneStoreHost.swift"], REPO / "build/tests/companion-store/host", 10),
         ("YourAppsCatalogHost", [va / "PhoneApps.swift", va / "YourAppsCatalog.swift", ts / "YourAppsCatalogHost.swift"], REPO / "build/tests/companion-store/your-apps", 10),
         ("MultiPhoneRoutingHost", [va / "AgentIsolation.swift", va / "Secure.swift", va / "Store.swift", va / "PhoneLink.swift", va / "Direct.swift", va / "Relay.swift", ts / "MultiPhoneRoutingHost.swift"], REPO / "build/tests/companion-store/routing", 8),
+        ("PairingCameraHost", [va / "Secure.swift", va / "PairingCamera.swift", ts / "PairingCameraHost.swift"], REPO / "build/tests/companion-pairing-camera/host", 8),
         ("PairingRecoveryHost", [va / "AgentIsolation.swift", va / "Secure.swift", va / "Store.swift", va / "PhoneLink.swift", va / "Direct.swift", va / "Relay.swift", ts / "PairingRecoveryHost.swift"], REPO / "build/tests/companion-store/pairing-recovery", 8),
         ("PairingStoreRecoveryHost", [va / "AgentIsolation.swift", va / "Secure.swift", va / "Store.swift", ts / "PairingStoreRecoveryHost.swift"], REPO / "build/tests/companion-store/store-recovery", 8),
         ("PublisherHost", [va / "AgentIsolation.swift", va / "HostJobQueue.swift", va / "Publisher.swift", ts / "PublisherHost.swift"], REPO / "build/tests/companion-publisher/host", 10),

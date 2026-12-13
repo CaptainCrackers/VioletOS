@@ -1,7 +1,6 @@
 // Reads the phone's pairing code with the Mac's camera.
 import AVFoundation
 import SwiftUI
-import Vision
 
 final class ScannerController: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     let session = AVCaptureSession()
@@ -64,37 +63,17 @@ final class ScannerController: NSObject, AVCaptureVideoDataOutputSampleBufferDel
     func captureOutput(_ output: AVCaptureOutput, didOutput sample: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard !found, Date().timeIntervalSince(lastLook) > 0.15, let pixels = CMSampleBufferGetImageBuffer(sample) else { return }
         lastLook = Date()
-        let req = VNDetectBarcodesRequest()
-        req.symbologies = [.qr]
-        try? VNImageRequestHandler(cvPixelBuffer: pixels, options: [:]).perform([req])
-        for r in req.results ?? [] {
-            if let code = r.payloadStringValue, let invitation = Invitation(code), !invitation.fromMac {
-                found = true
-                DispatchQueue.main.async {
-                    if self.active { self.onCode(invitation) }
-                }
-                return
-            }
+        guard let invitation = PairingCamera.decode(pixels) else { return }
+        found = true
+        DispatchQueue.main.async {
+            if self.active { self.onCode(invitation) }
         }
     }
 }
 
-struct CameraPreview: NSViewRepresentable {
-    let session: AVCaptureSession
-    func makeNSView(context: Context) -> NSView {
-        let v = NSView()
-        let layer = AVCaptureVideoPreviewLayer(session: session)
-        layer.videoGravity = .resizeAspectFill
-        v.layer = layer
-        v.wantsLayer = true
-        return v
-    }
-    func updateNSView(_ nsView: NSView, context: Context) {}
-}
-
 struct ScannerView: View {
     @ObservedObject var host: HostModel
-    let onCancel: () -> Void
+    let onCancel: (() -> Void)?
     @State private var controller = ScannerController()
     @State private var error: String?
 
@@ -131,9 +110,11 @@ struct ScannerView: View {
                 Button("Try again", action: retry).buttonStyle(Pill(kind: .dark))
                     .accessibilityIdentifier("pairing.camera_retry")
             }
-            Button("Cancel", action: onCancel)
-                .buttonStyle(Pill())
-                .keyboardShortcut(.cancelAction)
+            if let onCancel {
+                Button("Cancel", action: onCancel)
+                    .buttonStyle(Pill())
+                    .keyboardShortcut(.cancelAction)
+            }
         }
         .onAppear { retry() }
         .onDisappear { controller.stop(); host.cancelScanning() }
