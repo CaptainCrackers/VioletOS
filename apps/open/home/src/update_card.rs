@@ -478,6 +478,10 @@ pub fn draw(
     let w = (r.x1 - r.x0) as f32 / s;
 
     let (title, sub, pct): (&str, String, Option<u8>) = match *banner {
+        Banner::Available(_) | Banner::Failed(_) if crate::hand::words().is_some() => {
+            let (title, line) = crate::hand::words().unwrap_or_default();
+            (title, line.into(), None)
+        }
         Banner::Available(v) => ("Update available", format!("VioletOS {v} \u{00B7} Tap to install"), None),
         Banner::Starting(_) => ("Updating VioletOS", "Starting\u{2026}".to_string(), Some(0)),
         Banner::Downloading { pct, .. } => ("Updating VioletOS", format!("Downloading\u{2026} {pct}%"), Some(pct)),

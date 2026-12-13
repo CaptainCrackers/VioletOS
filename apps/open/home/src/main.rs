@@ -10,6 +10,7 @@ mod edit;
 mod foot;
 mod games;
 mod glide;
+mod hand;
 mod hold;
 mod key;
 mod land;
@@ -761,9 +762,9 @@ fn bin_before_pick(home: &mut bento::Home, s: &mut ui::State, installed: &[ui::A
     held.and_then(|n| s.apps.iter().position(|a| a.name == n))
 }
 
-fn send_agent_cmd(seq: &mut u32, cmd: &str) {
+fn send_agent_cmd(seq: &mut u32, cmd: &str) -> String {
     *seq = seq.wrapping_add(1);
-    let _ = violet::sys(&format!("set agent.cmd {}-{}:{cmd}", std::process::id(), *seq));
+    violet::sys(&format!("set agent.cmd {}-{}:{cmd}", std::process::id(), *seq))
 }
 
 /// Snapshot of the layout geometry that the Home surface `c` was last full-drawn for.
@@ -2100,9 +2101,9 @@ fn main() {
                             Some(mac_offer::SheetHit::Primary) => {
                                 violet::haptic("commit");
                                 println!("home: personal OS offer confirmed -> offer_accept");
-                                send_agent_cmd(&mut cmd_seq, "offer_accept");
+                                let by_hand = !hand::wanted(&send_agent_cmd(&mut cmd_seq, "offer_accept"));
                                 s.offer_sheet = None;
-                                if let Some(o) = s.mac_offer.clone() {
+                                if let Some(o) = s.mac_offer.clone().filter(|_| by_hand) {
                                     if take_mac_offer(&mut home, &mut s, Some(o.accept())) {
                                         drop_still(&mut flat, &mut stage);
                                         drop_landing(&mut landing, &mut stage);
@@ -2829,6 +2830,12 @@ fn main() {
                                 draw(&mut c, &mut s, &home, &glance, &mut screen);
                             }
                             Some(update_card::Banner::Available(v)) | Some(update_card::Banner::Failed(v)) => {
+                                // (asked now: the feed is fetched first, and that takes its time)
+                                if hand::wanted(&violet::sys("update hand")) {
+                                    s.pressed = None;
+                                    draw(&mut c, &mut s, &home, &glance, &mut screen);
+                                    break 'up_arm;
+                                }
                                 println!("home: update available -> starting in-place OTA v{v}");
                                 update_card::start_in_place_update(v);
                                 if take_update(&mut home, &mut s, Some(update_card::Banner::Starting(v))) {
@@ -2869,8 +2876,9 @@ fn main() {
                             match offer.tap() {
                                 mac_offer::Tap::Accept => {
                                     println!("home: mac_offer {:?} accepted inline -> offer_accept", offer.kind);
-                                    send_agent_cmd(&mut cmd_seq, "offer_accept");
-                                    if take_mac_offer(&mut home, &mut s, Some(offer.accept())) {
+                                    if !hand::wanted(&send_agent_cmd(&mut cmd_seq, "offer_accept"))
+                                        && take_mac_offer(&mut home, &mut s, Some(offer.accept()))
+                                    {
                                         drop_still(&mut flat, &mut stage);
                                         drop_landing(&mut landing, &mut stage);
                                         land::publish(&home, &s);
@@ -3931,6 +3939,7 @@ fn main() {
                 || build != s.build
                 || prev_update != s.update
                 || prev_mac_offer != s.mac_offer
+                || hand::over(Instant::now())
                 || (cfg!(target_os = "macos") && (tick != shown_tick || wifi != s.wifi || battery != s.battery));
             let running_changed = running != s.running;
             let _ = (&shield, charging, listening, &notice, can_lock);
