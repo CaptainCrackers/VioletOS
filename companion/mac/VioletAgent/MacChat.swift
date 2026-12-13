@@ -11,6 +11,13 @@ final class MacChat: ObservableObject {
         let id: String; let user: Bool; let text: String; let at: Date
         var proposal: String? = nil, brief: String? = nil
         var plan: [String]? = nil
+        /// when it was first said, in a chat taken up again: words from another ChatGPT account are shown, never sent
+        var saidAt: Date? = nil
+
+        func source(_ key: String) -> UnifiedChatSourceLine {
+            UnifiedChatSourceLine(id: id, user: user, text: text, at: at, sourceKey: key, saidAt: saidAt)
+        }
+        var saved: SavedLine { SavedLine(user: user, text: text, at: at, saidAt: saidAt) }
     }
     enum Status: Equatable { case off, starting, signIn, ready, failed(String) }
 
@@ -22,8 +29,11 @@ final class MacChat: ObservableObject {
     var onConversationChanged: (([Line]) -> Void)?
     /// the ChatGPT account this Mac is signed in with (its email), once ChatGPT has started
     @Published private(set) var account: String?
-    /// an earlier chat taken up again: what was said, for ChatGPT with the next message
-    private var earlier: String?
+    /// what was said in this chat, for a Codex that has not heard it: an earlier chat taken up again, or this one
+    /// after its Codex ended
+    private var transcript: [SavedLine] = []
+    /// the Codex that runs now has heard it
+    private var told = false
     @Published private(set) var streaming: String?
     @Published private(set) var thinking: Date?
     @Published private(set) var status: Status = .off
@@ -38,72 +48,58 @@ final class MacChat: ObservableObject {
     /// the line whose stream just ended, so it takes the streamed words' place without a transition
     @Published private(set) var settledID: String?
 
-    /// One of the account's models, for the picker.
-    struct ChatModel: Identifiable, Equatable {
-        let id: String
-        let name: String
-        let line: String
-        /// the thinking levels it offers, lightest first
-        let efforts: [String]
-    }
-    /// the account's models (from ChatGPT, once it has started), and the one and the thinking level chosen
-    @Published private(set) var models: [ChatModel] = []
-    @Published private(set) var model = AgentIsolation.defaults.string(forKey: "violet.chat.model") ?? "gpt-6.2-sol"
-    @Published private(set) var effort = AgentIsolation.defaults.string(forKey: "violet.chat.effort") ?? "high"
-    /// the thinking levels the picker offers ("ultra" hands work to other agents, which a chat without tools has none of)
-    static let efforts = ["low", "medium", "high", "xhigh", "max"]
-    static func effortName(_ e: String) -> String {
-        ["low": "Low", "medium": "Medium", "high": "High", "xhigh": "Extra high", "max": "Max"][e] ?? e.capitalized
-    }
-    static func effortLine(_ e: String) -> String {
-        ["low": "Quick answers, light thinking.", "medium": "Balanced, for everyday questions.",
-         "high": "Thinks it through. The default.", "xhigh": "More depth for hard questions.",
-         "max": "Thinks longest. The slowest."][e] ?? ""
-    }
+    /// The reply being written and the queue behind it: on until both end, whatever ends them (`endTurn`).
+    @Published private(set) var turn = ChatTurn()
+    var inTurn: Bool { turn.active }
+    /// a turn ended and none followed it
+    var onTurnEnded: () -> Void = {}
+    /// what went wrong with the last message, or another model that answered it, in one sentence
+    @Published private(set) var problem: String?
+    /// one more for each message sent here that ended without an answer
+    @Published private(set) var failures = 0
+    /// why the last turn failed, when ChatGPT said so
+    private(set) var lastFailure: ModelFailure?
+    /// the model this chat's Codex is too old for, though the account's list has it
+    @Published private(set) var needsNewChatFor: String?
 
-    /// Answers with this model from the next message on (the chat carries on).
-    func choose(model id: String) {
-        model = id
-        AgentIsolation.defaults.set(id, forKey: "violet.chat.model")
-        codex?.use(model: id)
-        // a level the new model does not offer falls to the nearest one it does
-        if let m = models.first(where: { $0.id == id }), !m.efforts.contains(effort),
-           let near = m.efforts.last(where: { (Self.efforts.firstIndex(of: $0) ?? 0) <= (Self.efforts.firstIndex(of: effort) ?? 2) }) ?? m.efforts.first {
-            choose(effort: near)
+    private var choices: ModelChoices { AppDelegate.shared.modelChoices }
+    /// the model and thinking of the next message, read when it goes
+    private var route: ModelRoute { choices.route(.typedChat) }
+
+    /// What the menu shows for ChatGPT here, and whether a message may go.
+    var decision: ModelDecision {
+        choices.decision(.codex) {
+            $0.path = .typedChat
+            $0.signedIn = status == .signIn ? false : (status == .ready ? true : nil)
+            $0.needsNewChatFor = needsNewChatFor
+            $0.answering = turn.route
         }
     }
 
-    /// Thinks this hard from the next message on.
-    func choose(effort e: String) {
-        effort = e
-        AgentIsolation.defaults.set(e, forKey: "violet.chat.effort")
-        codex?.effort = e
-    }
-
-    /// The model menu's entries: the account's models (once ChatGPT has started), the chosen one ticked.
-    var pickerModels: [ModelChoice] {
-        models.isEmpty
-            ? [ModelChoice(id: model, name: model.split(separator: "-").map { $0 == "gpt" ? "GPT" : $0.prefix(1).uppercased() + $0.dropFirst() }.joined(separator: "-"), line: "", selected: true)]
-            : models.map { ModelChoice(id: $0.id, name: $0.name, line: $0.line, selected: $0.id == model) }
-    }
-
-    /// The thinking slider: the levels the chosen model offers, and the one chosen.
-    var thinkingChoice: ThinkingChoice {
-        let offered = models.first(where: { $0.id == model })?.efforts ?? Self.efforts
-        return ThinkingChoice(levels: offered.map { .init(id: $0, name: Self.effortName($0), line: Self.effortLine($0)) },
-                              selected: effort, pick: { [weak self] in self?.choose(effort: $0) })
+    /// A new choice was made: it answers from the next message on, and what waited for one goes.
+    func choiceChanged() {
+        problem = nil
+        turn.release()
+        if status == .ready, !inTurn { sayWaiting() }
+        sendNext()
     }
 
     private let codexHome: URL
     private let workspace: URL
     private var codex: Codex?
+    /// said before ChatGPT was ready
     private var waiting: [String] = []
+    /// Codex ended by itself after it had answered here: the next message starts it again
+    private(set) var stopped = false
+    /// the last whole message of a reply someone else shows
+    private var asked: String?
     private var partial: [String: String] = [:]
     private var turnTools: Set<String> = []
     private var turnLineIDs: [String] = []
     private var signingIn: ChatGPTSignIn?
     /// someone else shows the answer (the preview): the words so far, then the whole answer
-    private var listener: ((_ partial: String?, _ final: String?) -> Void)?
+    private var listener: Listener?
+    typealias Listener = (_ partial: String?, _ final: String?, _ failed: Bool) -> Void
 
     static let instructions = """
     You are Violet, the agent of the Violet phone (VioletOS, an open phone system on seL4). You are talking in the \
@@ -177,7 +173,7 @@ final class MacChat: ObservableObject {
         // the chat that was open when the app last quit: its words again, and ChatGPT hears them with the next message
         if let data = try? Data(contentsOf: linesFile), let saved = try? JSONDecoder().decode([Line].self, from: data), !saved.isEmpty {
             lines = saved
-            earlier = saved.map { ($0.user ? "Me: " : "You: ") + $0.text }.joined(separator: "\n")
+            transcript = saved.map(\.saved)
         }
     }
 
@@ -187,8 +183,6 @@ final class MacChat: ObservableObject {
         try? FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
         try? JSONEncoder().encode(lines).write(to: linesFile, options: .atomic)
     }
-
-    var busy: Bool { thinking != nil || streaming != nil }
 
     /// Starts the ChatGPT thread (once); what was said meanwhile goes when it is ready.
     func start() {
@@ -205,7 +199,11 @@ final class MacChat: ObservableObject {
             return
         }
         guard let binary = Codex.cloudBinary() else {
-            status = .failed("Codex isn’t on this Mac, so ChatGPT can’t answer here.")
+            let why = "Codex isn’t on this Mac, so ChatGPT can’t answer here."
+            stopped = false
+            status = .failed(why)
+            giveBackWaiting()
+            endTurn(.startFailed, saying: why, failed: true)
             return
         }
         let login = CodexLogin(home: codexHome, binary: binary)
@@ -214,9 +212,11 @@ final class MacChat: ObservableObject {
         let localRepo: URL? = AppDelegate.shared.effectiveLocalRepo ?? Emulator.shared.osWorkspaceURL
         let chatWorkspace = localRepo ?? workspace
         let chatSandbox = localRepo != nil ? "workspace-write" : "read-only"
-        // the model and thinking level chosen in the picker (by default ChatGPT's newest, thinking it through on the
-        // standard tier: a real answer, not an instant one); a change applies from the next message
-        let c = Codex("chat", workspace: chatWorkspace, instructions: Self.instructions, tools: CapabilityCatalog.codexTools(for: .macChat), sandbox: chatSandbox, effort: effort, fast: false)
+        // the model and thinking level of the picker go with every turn (`say`), on the standard tier: a real answer,
+        // not an instant one
+        let first = route
+        let c = Codex("chat", workspace: chatWorkspace, instructions: Self.instructions, tools: CapabilityCatalog.codexTools(for: .macChat), sandbox: chatSandbox, effort: first.effort, fast: false)
+        c.onLog = { AppDelegate.shared.log($0) }
         c.onTool = { [weak self] name, args, done in
             self?.recordTurnTool(name)
             Task {
@@ -241,25 +241,18 @@ final class MacChat: ObservableObject {
                 }
             }
         }
-        c.use(model: model)
         c.modelPerTurn = true
-        c.onModels = { [weak self] list in
+        c.use(model: first.model)
+        c.onReroute = { [weak self] from, to in
             guard let self, self.codex === c else { return }
-            self.models = list.compactMap { m in
-                guard let id = m["id"] as? String else { return nil }
-                let offered = ((m["supportedReasoningEfforts"] as? [[String: Any]]) ?? []).compactMap { $0["reasoningEffort"] as? String }
-                return ChatModel(id: id, name: m["displayName"] as? String ?? id, line: m["description"] as? String ?? "",
-                                 efforts: Self.efforts.filter { offered.isEmpty || offered.contains($0) })
-            }
-            // a model kept from before that the account no longer offers gives way to the one ChatGPT chose
-            if !self.models.contains(where: { $0.id == self.model }) { self.model = c.model }
+            self.problem = ModelFailure.rerouteSentence(from: from, to: to)
         }
         c.onDelta = { [weak self] item, delta in
             guard let self, self.codex === c else { return }
             self.partial[item, default: ""] += delta
             // the build line is for the app, not for reading: it never shows while the answer streams
             let shown = Self.split(self.partial[item] ?? "").text
-            if let listener = self.listener { listener(shown, nil); return }
+            if let listener = self.listener { listener(shown, nil, false); return }
             self.thinking = nil
             self.streaming = shown
         }
@@ -267,10 +260,9 @@ final class MacChat: ObservableObject {
             guard let self, self.codex === c else { return }
             self.partial.removeValue(forKey: item)
             let suppressProposal = Self.shouldSuppressProposal(forInvokedTools: self.turnTools)
-            if let listener = self.listener {
-                self.listener = nil
-                let delivered = suppressProposal ? Self.split(text, suppressProposal: true).text : text
-                listener(nil, delivered)
+            if self.listener != nil {
+                // the whole answer goes when the turn ends: a message before a tool call is not the last one
+                self.asked = suppressProposal ? Self.split(text, suppressProposal: true).text : text
                 return
             }
             self.settledID = item
@@ -278,36 +270,29 @@ final class MacChat: ObservableObject {
             self.thinking = nil
             let (said, proposal) = Self.split(text, suppressProposal: suppressProposal)
             self.turnLineIDs.append(item)
+            self.transcript.append(SavedLine(user: false, text: said, at: Date()))
             self.lines.append(Line(id: item, user: false, text: said, at: Date(), proposal: proposal?.title, brief: proposal?.brief,
                                    plan: proposal == nil ? Self.plan(text) : nil))
         }
         c.onTurnEnd = { [weak self] ok in
             guard let self, self.codex === c else { return }
-            self.turnTools.removeAll()
-            self.turnLineIDs.removeAll()
-            if let listener = self.listener {
-                self.listener = nil
-                listener(nil, self.partial.values.first ?? (ok ? "" : "ChatGPT didn’t finish that answer."))
-                self.partial = [:]
-                return
-            }
-            self.thinking = nil
-            if let left = self.streaming {
-                // a stream that ended without its message: keep what came
-                self.streaming = nil
-                self.lines.append(Line(id: UUID().uuidString, user: false, text: left, at: Date()))
-            }
-            self.sendNext()
+            if !ok, let failure = c.turnFailure { self.turnFailed(ModelFailure(codexErrorInfo: failure.info), client: c.clientVersion) }
+            else { self.endTurn(.finished, saying: ok ? "" : "ChatGPT didn’t finish that answer.") }
         }
         c.onStop = { [weak self] in
             guard let self, self.codex === c else { return }
             self.codex = nil
-            self.thinking = nil
-            self.turnTools.removeAll()
-            self.turnLineIDs.removeAll()
-            if self.status == .ready || self.status == .starting { self.status = .failed("ChatGPT stopped on this Mac. Send again to restart it.") }
+            // it stays true through a restart that fails: the next message tries once more
+            if self.status == .ready { self.stopped = true }
+            let why = self.stopped ? "ChatGPT stopped on this Mac. Send again to restart it." : "ChatGPT couldn’t start on this Mac."
+            if self.status == .ready || self.status == .starting {
+                self.status = .failed(why)
+                self.giveBackWaiting()
+            }
+            self.endTurn(.stopped, saying: why, failed: true)
         }
         codex = c
+        told = false
         status = .starting
         let launchCodex = {
             c.start(login: login, account: { [weak self, weak c] signedIn in
@@ -316,20 +301,20 @@ final class MacChat: ObservableObject {
             }, ready: { [weak self] error in
                 guard let self, self.codex === c else { return }
                 if let error {
-                    if self.status != .signIn { self.status = .failed(error) }
-                    if let listener = self.listener {
-                        self.listener = nil
-                        listener(nil, self.status == .signIn ? "Sign in to ChatGPT first: the model menu has Sign in." : "ChatGPT couldn’t start here: \(error)")
+                    if self.status != .signIn {
+                        self.status = .failed(error)
+                        self.giveBackWaiting()
                     }
-                    self.thinking = nil
-                    c.stop()
                     self.codex = nil
+                    c.stop()
+                    self.endTurn(.startFailed, saying: self.status == .signIn ? "Sign in to ChatGPT first: the model menu has Sign in."
+                                 : "ChatGPT couldn’t start here: \(error)", failed: true)
                     return
                 }
                 self.status = .ready
-                let said = self.waiting
-                self.waiting = []
-                for text in said { c.say(text) }
+                AppDelegate.shared.chatGPTConnected(ChatGPTAccount(email: c.accountEmail, workspace: c.accountWorkspace), client: c.clientVersion)
+                self.sayWaiting()
+                self.sendNext()
             })
         }
         if let localRepo,
@@ -359,16 +344,110 @@ final class MacChat: ObservableObject {
         }
     }
 
-    /// An answer from ChatGPT shown by someone else (the preview); nothing is added to this chat's lines.
-    func ask(_ text: String, _ update: @escaping (_ partial: String?, _ final: String?) -> Void) {
-        if codex?.activeTurn == nil {
-            turnTools.removeAll()
-            turnLineIDs.removeAll()
+    /// What was said before ChatGPT was ready, now that it is, on the choice in force now.
+    private func sayWaiting() {
+        guard !waiting.isEmpty else { return }
+        let said = waiting
+        waiting = []
+        if let why = decision.refusal {
+            // what was typed here goes with the next choice; someone else's question is answered with the refusal
+            waiting = said
+            return endTurn(.failed(.modelUnavailable), saying: why, failed: true)
         }
+        turn.begin(route, again: true)
+        for text in said { say(text) }
+    }
+
+    /// Starts the turn (or adds to it) with the model and thinking it was begun on.
+    private func deliver(_ text: String) {
+        lastFailure = nil
+        turn.begin(route)
+        if status == .ready, codex != nil { say(text) } else { waiting.append(text); start() }
+    }
+
+    private func say(_ text: String) {
+        guard let codex, let route = turn.route else { return }
+        codex.use(model: route.model)
+        codex.effort = route.effort
+        // ChatGPT gets what was said before with the first message a Codex takes, but never what was said under
+        // another account
+        let before = told ? "" : transcript.filter { choices.mayShare($0.said) }
+            .map { ($0.user ? "Me: " : "You: ") + $0.text }.joined(separator: "\n")
+        told = true
+        transcript.append(SavedLine(user: true, text: text, at: Date()))
+        codex.say(before.isEmpty ? text : "Earlier in this chat:\n\(before)\n\nNow: \(text)") { [weak self, weak codex] in
+            // the reply it was added to had just ended: it is asked again as a turn of its own, on the choice in force
+            guard let self, let codex, self.codex === codex else { return }
+            self.transcript.removeLast { $0.user && $0.text == text }
+            self.takeBack([text])
+            self.sendNext()
+        }
+    }
+
+    /// Words ChatGPT did not get wait at the front of the line, not in the chat as if they had been sent.
+    private func takeBack(_ texts: [String]) {
+        for text in texts { lines.removeLast { $0.user && $0.text == text } }
+        queued.takeBack(texts)
+    }
+
+    /// The only way a turn ends: its listener hears, what was streamed is kept, and the queue goes on or is held.
+    private func endTurn(_ why: ChatTurn.End, saying: String = "", failed: Bool = false) {
+        turnTools.removeAll()
+        turnLineIDs.removeAll()
+        let words = partial.values.first, left = streaming, heard = listener, whole = asked, began = turn.began
+        partial = [:]
+        asked = nil
+        listener = nil
+        thinking = nil
+        streaming = nil
+        guard turn.active || heard != nil else { return }
+        let next = turn.end(why, queued: !queued.isEmpty)
+        if let heard {
+            // answered, or told that it failed: either way the question does not go again later
+            waiting = []
+            let final = failed ? saying : whole ?? words ?? saying
+            if !failed { transcript.append(SavedLine(user: false, text: final, at: Date())) }
+            // a failure never passes for the answer
+            heard(nil, final, failed)
+        } else {
+            if failed || !saying.isEmpty { failures += 1 }
+            if let left, why != .newChat {
+                // words cut off belong to the account that was asked, also when another one's chat is what cut them
+                let line = Line(id: UUID().uuidString, user: false, text: left, at: Date(), saidAt: began)
+                transcript.append(line.saved)
+                lines.append(line)
+            }
+        }
+        if next == .sendNext { sendNext() }
+        if !turn.active { onTurnEnded() }
+    }
+
+    private func turnFailed(_ why: ModelFailure, client: String?) {
+        lastFailure = why
+        let asked = turn.route ?? route
+        var said = why.sentence(model: asked.model, effort: asked.effort)
+        if choices.refused(why, route: asked, client: client) {
+            needsNewChatFor = asked.model
+            said = ModelFailure.newChatSentence(asked.model)
+        }
+        if why == .loginRequired {
+            let old = codex
+            codex = nil
+            old?.stop()
+            account = nil
+            status = .signIn
+        }
+        problem = decision.notice(said)
+        endTurn(.failed(why), saying: said, failed: true)
+    }
+
+    /// An answer from ChatGPT shown by someone else (the preview, a phone); nothing is added to this chat's lines.
+    /// It starts a turn of its own: callers wait for `inTurn` to end.
+    func ask(_ text: String, _ update: @escaping Listener) {
+        if let why = decision.refusal { return update(nil, why, true) }
+        problem = nil
         listener = update
-        let said = earlier.map { "Earlier in this chat:\n\($0)\n\nNow: \(text)" } ?? text
-        earlier = nil
-        if status == .ready, let codex { codex.say(said) } else { waiting.append(said); start() }
+        deliver(text)
     }
 
     /// whether ChatGPT can answer here (Codex is on this Mac)
@@ -377,81 +456,131 @@ final class MacChat: ObservableObject {
         return Codex.cloudBinary() != nil
     }
 
-    func send(_ text: String) {
+    /// False when it may not go now: why stands under the composer, and the caller keeps the words.
+    @discardableResult
+    func send(_ text: String) -> Bool {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+        guard !text.isEmpty else { return false }
+        guard decision.canSend else { return false }
+        problem = nil
+        choices.clearNotice()
+        turn.release()
+        // the reply being written is on another model, or is someone else's: this waits for its end
+        if inTurn, listener != nil || !turn.canSteer(route) {
+            queued.append(QueuedMessage(text: text))
+            return true
+        }
         // always after what stands (a chat taken up again is dated from the moment it was)
         let at = max(Date(), (lines.last?.at ?? .distantPast).addingTimeInterval(0.001))
         lines.append(Line(id: UUID().uuidString, user: true, text: text, at: at))
         thinking = Date()
-        // a chat taken up again: ChatGPT gets what was said before with the first new message
-        let said = earlier.map { "Earlier in this chat:\n\($0)\n\nNow: \(text)" } ?? text
-        earlier = nil
-        if codex?.activeTurn == nil {
-            turnTools.removeAll()
-            turnLineIDs.removeAll()
+        deliver(text)
+        return true
+    }
+
+    /// Whether the composer may send now, and what to say when not.
+    var composer: (canCompose: Bool, hint: String) {
+        let now: ChatSendRouter.MacProviderStatus
+        switch status {
+        case .off: now = Self.available ? .off : .unavailable
+        case .starting: now = .starting
+        case .signIn: now = .signIn
+        case .ready: now = .ready
+        case .failed(let why): now = stopped ? .stopped : .failed(why)
         }
-        if status == .ready, let codex { codex.say(said) } else { waiting.append(said); start() }
+        let ready = ChatSendRouter.macReadiness(for: now)
+        if ready.canCompose, let why = decision.refusal { return (false, why) }
+        return ready
     }
 
     /// Cmd-Return: after the answer being written
     func queue(_ text: String) {
-        if busy { queued.append(QueuedMessage(text: text)) } else { send(text) }
+        if inTurn || !send(text) { queued.append(QueuedMessage(text: text)) }
     }
 
     func sendNow(_ id: UUID) {
         guard let i = queued.firstIndex(where: { $0.id == id }) else { return }
-        send(queued.remove(at: i).text)
+        guard decision.canSend else { return }
+        turn.release()
+        let message = queued.remove(at: i)
+        if inTurn, listener != nil || !turn.canSteer(route) { queued.insert(message, at: 0) } else { send(message.text) }
     }
 
     func remove(_ id: UUID) { queued.removeAll { $0.id == id } }
 
+    /// What waits in line goes only with a new choice, or an explicit send.
+    var queueHeld: Bool { turn.held && !queued.isEmpty }
+
+    /// What waited for the phone's own agent; `held`: for a choice, and it still does.
+    func take(_ messages: [QueuedMessage], held: Bool) {
+        guard held, !messages.isEmpty else { return messages.forEach { queue($0.text) } }
+        queued += messages
+        turn.hold()
+    }
+
+    /// What waits in line, for the phone's own agent when it takes over.
+    func takeQueued() -> [QueuedMessage] {
+        defer { queued = [] }
+        return queued
+    }
+
     private func sendNext() {
-        guard !busy, !queued.isEmpty else { return }
+        guard !inTurn, !turn.held, !queued.isEmpty, decision.canSend else { return }
         send(queued.removeFirst().text)
     }
 
     func newChat() {
         let shouldRestart = codex != nil || status == .ready || status == .starting
-        codex?.interrupt()
-        codex?.stop()
+        let previous = codex
         codex = nil
+        previous?.interrupt()
+        previous?.stop()
         // a new chat does not sign anyone in: signed out stays signed out, with its Sign in button
         if status != .signIn { status = .off }
-        lines = []
-        earlier = nil
-        streaming = nil
-        thinking = nil
+        waiting = []
         queued = []
-        partial = [:]
-        turnTools.removeAll()
-        turnLineIDs.removeAll()
+        endTurn(.newChat, saying: "A new chat was started.", failed: true)
+        turn = ChatTurn()
+        lines = []
+        transcript = []
+        stopped = false
+        problem = nil
+        needsNewChatFor = nil
         if shouldRestart {
             start()
         }
     }
 
-    /// End this provider session without discarding the visible current chat.
-    func pause() {
+    /// End this provider session without discarding the visible current chat or what waits in line.
+    func pause(_ why: ChatTurn.End = .paused) {
         let previous = codex
         codex = nil
         previous?.interrupt()
         previous?.stop()
         if status != .signIn { status = .off }
+        stopped = false
+        needsNewChatFor = nil
+        giveBackWaiting()
+        endTurn(why, saying: "The reply was stopped. Send it again.", failed: true)
+    }
+
+    /// The Codex they waited for will not come: what was typed here goes back in line.
+    private func giveBackWaiting() {
+        let unsent = waiting
         waiting = []
-        queued = []
-        streaming = nil
-        thinking = nil
-        partial = [:]
-        listener = nil
-        turnTools.removeAll()
-        turnLineIDs.removeAll()
+        if listener == nil { takeBack(unsent) }
     }
 
     /// A private device chat receives only that device's current conversation.
     func setConversationContext(_ saved: [SavedLine]) {
         pause()
-        earlier = saved.isEmpty ? nil : saved.map { ($0.user ? "Me: " : "You: ") + $0.text }.joined(separator: "\n")
+        transcript = saved
+    }
+
+    /// Another account's chat ended elsewhere: nothing of it goes on here, and what waits in line goes only when asked.
+    func forget() {
+        setConversationContext([])
+        turn.hold()
     }
 
     /// Takes up an earlier chat: its words stand again and the next message carries them to ChatGPT.
@@ -459,8 +588,11 @@ final class MacChat: ObservableObject {
         newChat()
         let now = Date()
         // dated from now, in their order: the current chat shows what was said since it began
-        lines = saved.enumerated().map { i, l in Line(id: UUID().uuidString, user: l.user, text: l.text, at: now.addingTimeInterval(Double(i + 1) * 0.001)) }
-        earlier = saved.map { ($0.user ? "Me: " : "You: ") + $0.text }.joined(separator: "\n")
+        lines = saved.enumerated().map { i, l in
+            Line(id: UUID().uuidString, user: l.user, text: l.text, at: now.addingTimeInterval(Double(i + 1) * 0.001),
+                 saidAt: l.said ?? .distantPast)
+        }
+        transcript = lines.map(\.saved)
     }
 
     private struct WriterContext {
@@ -474,9 +606,8 @@ final class MacChat: ObservableObject {
 
     /// Signs this Mac out of ChatGPT (`codex logout` with the app's Codex home).
     func signOut() {
-        codex?.stop()
-        codex = nil
-        if fixture != nil { account = nil; status = .signIn; return }
+        signedOut()
+        if fixture != nil { return }
         guard let binary = Codex.cloudBinary() else { return }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: binary)
@@ -486,8 +617,25 @@ final class MacChat: ObservableObject {
         p.standardError = FileHandle.nullDevice
         try? p.run()
         p.waitUntilExit()
+        AppDelegate.shared.chatGPTDidSignOut()
+    }
+
+    /// This Mac is signed out, here or from another phone's chat: the reply ends, the words and the queue stay.
+    func signedOut() {
+        let previous = codex
+        codex = nil
+        previous?.stop()
         account = nil
         status = .signIn
+        giveBackWaiting()
+        endTurn(.signedOut, saying: ModelFailure.loginRequired.sentence(model: nil), failed: true)
+    }
+
+    /// Signed in from another chat of this Mac: this one can start again, and what waited for that goes.
+    func signedInElsewhere() {
+        guard status == .signIn, signInPhase != .waiting else { return }
+        status = .off
+        turn.release()
     }
 
     /// ChatGPT sign-in in the browser (the Codex app server's own login, with the app's Codex home; no Terminal);
@@ -531,9 +679,12 @@ final class MacChat: ObservableObject {
                 // the browser kept the focus: Violet comes forward with ChatGPT connected
                 if !already { ChatGPTBrowser.comeBack() }
                 if self.status != .ready && self.status != .starting {
-                    self.codex?.stop()
+                    let previous = self.codex
                     self.codex = nil
+                    previous?.stop()
                     self.status = .off
+                    // signing in again is what the line waited for
+                    self.turn.release()
                     self.start()
                 }
             case .canceled:
@@ -1000,6 +1151,7 @@ final class MacChat: ObservableObject {
     var notice: String? {
         if signInPhase == .waiting { return ChatGPTSignIn.handoff }
         if signInPhase == .failed, status != .ready { return signInProblem ?? ChatGPTSignIn.Failure.didNotFinish }
+        if let problem, status != .signIn { return problem }
         switch status {
         case .signIn: return "Sign in to ChatGPT to talk to Violet on this Mac."
         case .failed(let why): return why
@@ -1030,7 +1182,8 @@ final class MacChat: ObservableObject {
         let building = Set(scopedBuilds.map(\.title))
         var out: [ConversationItem] = []
         for l in lines {
-            out.append(ConversationItem(id: l.id, at: l.at, kind: .message(user: l.user, text: l.text, linkURL: nil, linkLabel: nil)))
+            out.append(ConversationItem(id: l.id, at: l.at, kind: .message(user: l.user, text: l.text, linkURL: nil, linkLabel: nil),
+                                        saidAt: l.saidAt))
             if let steps = l.plan {
                 out.append(ConversationItem(id: l.id + "-plan", at: l.at.addingTimeInterval(0.001), kind: .plan(steps)))
             }
@@ -1055,164 +1208,6 @@ final class MacChat: ObservableObject {
             out.append(ConversationItem(id: b.id, at: b.started, kind: .build(card)))
         }
         return out.sorted { $0.at < $1.at }
-    }
-}
-
-/// The window with no phone's agent: the same unified conversation, with ChatGPT answering from this Mac.
-struct MacConversation: View {
-    @ObservedObject var chat: MacChat
-    @ObservedObject private var chats = ChatStore.forSupport(AppDelegate.shared.support)
-    @ObservedObject private var onboarding = AppDelegate.shared.onboarding
-    @ObservedObject private var host = AppDelegate.shared
-    @State private var draft = ""
-    let pair: () -> Void
-
-    /// Local models alone were chosen at setup: ChatGPT does not answer here, and nothing asks for it. What stands
-    /// in the chat's place is the wait: the download, then a phone (or the emulator) for the local chat to run through.
-    private var localWait: (hint: String, fix: (label: String, run: () -> Void))? {
-        guard onboarding.record.path == .local else { return nil }
-        if host.modelInstallSnapshot.localVoiceGroup.phase.isTerminalReady {
-            return (LocalWait.needsPhone, (LocalWait.startEmulator, { ShellRouter.shared.pending = .emulator }))
-        }
-        let wait = LocalWait.waiting(host.modelInstallSnapshot)
-        return (wait.hint, (wait.label, { ShellRouter.shared.pending = .models }))
-    }
-
-    var body: some View {
-        AgentShell(state: state, actions: actions, chats: chats, draft: $draft, phone: nil, pair: pair) {
-            Text("No phone paired yet. Until it is, ChatGPT answers from this Mac, on your plan.")
-                .font(Violet.text(13.5)).foregroundStyle(Violet.inkSoft)
-        }
-            .onAppear {
-                syncUnifiedStore()
-                chat.start()
-            }
-            .onChange(of: chat.lines) { _, _ in
-                syncUnifiedStore()
-            }
-            .onChange(of: chat.status) { _, now in
-                if now == .off && localWait == nil {
-                    chat.start()
-                }
-            }
-    }
-
-    private func syncUnifiedStore() {
-        guard PreviewScreen.requested == nil, Snapshot.directory == nil else { return }
-        let mapped = chat.lines.map {
-            UnifiedChatSourceLine(id: $0.id, user: $0.user, text: $0.text, at: $0.at, sourceKey: "mac")
-        }
-        chats.syncSource(key: "mac", lines: mapped) { Mission.named($0)?.name }
-    }
-
-    private var state: ConversationState {
-        var s = ConversationState()
-        s.phoneName = "this Mac"
-        s.online = true
-        if !MacChat.available {
-            s.canCompose = false
-            s.composeHint = "ChatGPT is unavailable on this Mac. Set up local models in Settings → Models."
-        } else if case .failed(let why) = chat.status {
-            s.canCompose = false
-            s.composeHint = why
-        } else if chat.status == .ready {
-            s.canCompose = true
-            s.composeHint = ""
-        } else if chat.status == .signIn {
-            s.canCompose = false
-            s.composeHint = chat.signInPhase == .idle ? "Sign in to ChatGPT to talk here." : (chat.notice ?? "")
-        } else {
-            s.canCompose = false
-            s.composeHint = "Connecting to ChatGPT…"
-        }
-        s.chatReady = chat.status == .ready
-        if let localWait {
-            s.canCompose = false
-            s.chatReady = false
-            s.composeHint = localWait.hint
-        }
-        s.items = mergedMacItems
-        s.streaming = chat.streaming
-        s.live = chat.thinking.map { LiveRun(detail: "Thinking", started: $0, steps: []) }
-        s.queued = chat.queued
-        s.settledID = chat.settledID
-        s.notice = chat.notice
-        s.chatGPT = chat.status == .signIn ? false : (chat.status == .ready ? true : nil)
-        // no phone: ChatGPT is the one provider here; its models under it, and how hard it thinks
-        s.models = [ModelChoice(id: "chatgpt", name: "ChatGPT", line: "Answers on your ChatGPT plan.", selected: true)]
-        s.modelOptions = ModelOptions(models: chat.pickerModels, pick: { chat.choose(model: $0) })
-        s.thinking = chat.thinkingChoice
-        if localWait != nil {
-            // local models alone were chosen: the picker names them, not ChatGPT
-            s.models = [ModelChoice(id: "local", name: "Local", line: "Runs on this Mac.", selected: true)]
-            s.modelOptions = nil
-            s.thinking = nil
-        }
-        return s
-    }
-
-    private var mergedMacItems: [ConversationItem] {
-        let since = chats.since
-        let liveItems = chat.unifiedItems
-        let liveMessageIDs = Set(liveItems.compactMap { item -> String? in
-            guard item.at >= since else { return nil }
-            if case .message = item.kind { return item.id }
-            return nil
-        })
-        var liveMacCounts: [String: Int] = [:]
-        for item in liveItems where item.at >= since {
-            if case .message(let user, let text, _, _) = item.kind {
-                liveMacCounts["\(user ? "U" : "A"):\(text)", default: 0] += 1
-            }
-        }
-        var out: [ConversationItem] = []
-        let baseStart = max(chats.live?.started ?? since, since)
-        for (i, line) in (chats.live?.lines ?? []).enumerated() {
-            if let lid = line.lineID, liveMessageIDs.contains(lid) { continue }
-            if line.sourceKey == "mac" || line.lineID == nil {
-                let sig = "\(line.user ? "U" : "A"):\(line.text)"
-                if let count = liveMacCounts[sig], count > 0 {
-                    liveMacCounts[sig] = count - 1
-                    continue
-                }
-            }
-            let safeAt = max(line.at ?? baseStart, since).addingTimeInterval(Double(i) * 0.0001)
-            out.append(ConversationItem(
-                id: "persisted-\(chats.live?.id.uuidString ?? "live")-\(i)",
-                at: safeAt,
-                kind: .message(user: line.user, text: line.text, linkURL: nil, linkLabel: nil)
-            ))
-        }
-        out.append(contentsOf: liveItems)
-        return out.sorted { $0.at < $1.at }
-    }
-
-    private var actions: ConversationActions {
-        var a = ConversationActions()
-        a.send = { chat.send($0) }
-        a.queue = { chat.queue($0) }
-        a.sendNow = { chat.sendNow($0) }
-        a.removeQueued = { chat.remove($0) }
-        a.newChat = { MainActor.assumeIsolated { host.resetActiveConversationsForNewChat() } }
-        a.pair = pair
-        // no phone: the app is written on this Mac, with the emulator started for when it connects
-        a.build = { title, brief in
-            chat.build(title: title, brief: brief)
-            if !Emulator.shared.on { Emulator.shared.start() }
-        }
-        a.stopBuild = { chat.stopBuild($0) }
-        a.resume = { chat.resume($0) }
-        a.signIn = { chat.signIn() }
-        a.signOut = { chat.signOut() }
-        a.accountName = chat.account
-        a.retryBuild = { id in
-            if let b = chat.builds.first(where: { $0.id == id }) { chat.build(title: b.title, brief: b.brief) }
-            return true
-        }
-        a.addModel = { if chat.status == .signIn { chat.signIn() } else { pair() } }
-        if chat.status == .signIn { a.fix = ChatGPTBrowser.fix(for: chat) }
-        if let localWait { a.fix = localWait.fix }
-        return a
     }
 }
 

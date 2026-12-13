@@ -20,7 +20,9 @@ final class VoiceChat: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     /// why voice chat stopped, said plainly
     @Published private(set) var problem: String?
     let ears = Dictation()
-    var send: (String) -> Void = { _ in }
+    /// False when nothing can answer now: the words go to `handBack` and the talk ends.
+    var send: (String) -> Bool = { _ in false }
+    var handBack: (String) -> Void = { _ in }
 
     private let mouth = AVSpeechSynthesizer()
     private var watch: AnyCancellable?
@@ -133,7 +135,11 @@ final class VoiceChat: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         // thinking first, so the ears stopping is not taken for a pause
         phase = .thinking
         ears.cancel()
-        send(said)
+        guard send(said) else {
+            end()
+            handBack(said)
+            return
+        }
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.phase == .thinking else { return }
             self.problem = "No answer came back, so it’s listening again."
@@ -142,6 +148,9 @@ final class VoiceChat: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         waiting = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 90, execute: work)
     }
+
+    /// What was said got no answer: the talk ends, and the chat shows why.
+    func unanswered() { if phase == .thinking { end() } }
 
     /// The agent's reply to what was said: spoken aloud, then it listens again.
     func reply(_ text: String) {

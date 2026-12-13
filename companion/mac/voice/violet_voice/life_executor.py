@@ -139,9 +139,9 @@ class AppLifeExecutor:
         self._check(run,revision=name not in ('memory','retrieve','task_result'))
         store=self.life.diary;job=run['job']
         if name=='memory':
-            ctx=store.context();job['revision']=ctx['meta']['revision']
+            ctx=store.context(run['account']);job['revision']=ctx['meta']['revision']
             return {'ok':True,'context':ctx,'phone':self.phone_context()}
-        if name=='retrieve':return {'ok':True,**store.retrieve(args['query'])}
+        if name=='retrieve':return {'ok':True,**store.retrieve(args['query'],run['account'])}
         if name=='intention':
             store.intention(job,args['text']);return {'ok':True}
         if name=='app_work':
@@ -175,7 +175,8 @@ class AppLifeExecutor:
                     self.engine._close_session(existing,preserve_task=True)
                     if existing.cleanup_uncertain:raise Conflict('Previous app release uncertain')
             # Associate the durable action with the task before its worker can dispatch.
-            task=self.engine.start_phone(package,goal,origin='autonomous',wake_id=job['id'],action_id=action['id'])
+            task=self.engine.start_phone(package,goal,origin='autonomous',wake_id=job['id'],action_id=action['id'],
+                                         asked_by=run['thread'])
             return {'ok':True,'task_id':task.id,'action_id':action['id']}
         if name=='task_result':
             tid=args['task_id'];end=time.monotonic()+10
@@ -202,7 +203,7 @@ class AppLifeExecutor:
     def advance(self,job,cancel):
         name='wake-'+job['id'];events=queue.Queue()
         open_sent=False;clean_start_failure=False
-        run={'job':job,'cancel':cancel,'settled':False,
+        run={'job':job,'cancel':cancel,'settled':False,'account':None,'thread':None,
              'monotonic_end':time.monotonic()+max(0,job['deadline']-self.life.clock())}
         with self._lock:self._run=run
         self.engine._wake_sinks[name]=events
@@ -221,8 +222,9 @@ class AppLifeExecutor:
                                                 'fast_unavailable','model_mode_mismatch','research_isolation_unavailable')
                 raise
             if opened.get('model')!=self.engine.model:raise ValueError('Model mismatch')
+            run['account'],run['thread']=opened.get('account'),opened.get('threadId')
             context={'event':'internal_daily_wake','wake_id':job['id'],'slot':job['slot'],
-                     'context':self.life.context(),'phone':self.phone_context()}
+                     'context':self.life.context(run['account']),'phone':self.phone_context()}
             self.life.diary.capture_context(job,context['context'],context['phone'])
             self.engine.client.request('submit',name,text=json.dumps(context,ensure_ascii=False))
             while not cancel.is_set() and self.life.clock()<job['deadline'] and time.monotonic()<run['monotonic_end']:

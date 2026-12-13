@@ -23,6 +23,8 @@ enum UnifiedChatHost {
         try testNewChatArchivingAndEmptyNoOp()
         try testRenameAndDeleteSavedAndCurrentChats()
         try testReopenAndMacResumeDeduplication()
+        try testWhenItWasSaidSurvives()
+        try testWordsTakenBackLeaveNoChat()
         try testUnifiedBuilderPolicyAndOSWorkspaceDetection()
         print("UnifiedChatHost: all tests passed")
     }
@@ -259,6 +261,62 @@ enum UnifiedChatHost {
     }
 
     // MARK: - 2. Multi-Source Live Merging & Relaunch Persistence
+
+    /// A chat taken up again is dated anew, put away, merged and opened by the next launch: when each line was first
+    /// said, and so whose ChatGPT account it belongs to, stays with it.
+    private static func testWhenItWasSaidSurvives() throws {
+        let support = try makeTempDir(tag: "said")
+        defer { try? FileManager.default.removeItem(at: support) }
+        let before = Date().addingTimeInterval(-1000), boundary = before.addingTimeInterval(500)
+        func old(_ lines: [SavedLine]) -> [SavedLine] { lines.filter { $0.text == "old words" } }
+        func check(_ lines: [SavedLine], _ what: String) throws {
+            try Self.check(!old(lines).isEmpty && old(lines).allSatisfy { ($0.said ?? .distantPast) < boundary }, "\(what): \(lines)")
+        }
+        // dated anew by MacChat.resume, beside a new line
+        let now = Date().addingTimeInterval(1)
+        let again = UnifiedChatSourceLine(id: "r1", user: true, text: "old words", at: now, sourceKey: "mac", saidAt: before)
+        let new = UnifiedChatSourceLine(id: "n1", user: true, text: "new words", at: now.addingTimeInterval(1), sourceKey: "mac")
+        ChatStore(folder: support).syncSource(key: "mac", lines: [again, new])
+        let store = ChatStore(folder: support)
+        try check(store.unifiedLiveLines, "the next launch")
+        try Self.check(store.unifiedLiveLines.last?.said == new.at, "a new line was said when it is dated")
+        // the window's own copies, put away with it
+        let shown = store.unifiedLiveLines.enumerated().map { i, l in
+            SavedLine(user: l.user, text: l.text, at: now.addingTimeInterval(5), lineID: "persisted-x-\(i)", saidAt: l.said ?? .distantPast)
+        }
+        store.newChat(fromLines: shown + [SavedLine(user: true, text: "old words", at: now, lineID: "elsewhere", saidAt: before)])
+        try check(store.chats[0].lines, "put away")
+        try check(ChatStore(folder: support).chats[0].lines, "and saved")
+        try check(DeviceCoexistence.conversationContext(sourceKey: "mac", lines: store.chats[0].lines), "what an agent is given")
+        // one line kept in two places was said when the older says
+        let a = SavedLine(user: true, text: "old words", at: before), b = SavedLine(user: true, text: "old words", at: now)
+        try check(ChatStore.mergeLines(base: [a], incoming: [b]), "merged")
+        try check(ChatStore.mergeArchiveLines(base: [a], incoming: [SavedLine(user: true, text: "old words", at: now, lineID: "z")]), "merged by id")
+        // lines saved before this was kept say nothing of it
+        let legacy = try JSONDecoder().decode(SavedLine.self, from: Data(#"{"user":true,"text":"hi"}"#.utf8))
+        try Self.check(legacy.said == nil, "nobody knows when")
+    }
+
+    /// The first message of a chat, shown and then taken back because nobody got it, is not kept as said.
+    private static func testWordsTakenBackLeaveNoChat() throws {
+        let support = try makeTempDir(tag: "takenback")
+        defer { try? FileManager.default.removeItem(at: support) }
+        let store = ChatStore(folder: support)
+        func line(_ id: String) -> UnifiedChatSourceLine { .init(id: id, user: true, text: "first", at: Date(), sourceKey: "mac") }
+        store.syncSource(key: "mac", lines: [line("1")])
+        store.syncSource(key: "mac", lines: [])
+        try check(store.live == nil && store.unifiedLiveLines.isEmpty, "nothing stands as sent")
+        let again = ChatStore(folder: support)
+        try check(again.live == nil, "nor after a relaunch")
+        again.syncSource(key: "mac", lines: [line("2")])
+        try check(again.live?.lines.count == 1, "sent again, it stands once: \(String(describing: again.live?.lines))")
+        // a chat with anything else in it stays
+        let next = ChatStore(folder: support)
+        next.syncSource(key: "mac", lines: [])
+        next.syncSource(key: "mac", lines: [line("2")])
+        next.syncSource(key: "mac", lines: [])
+        try check(next.live?.lines.count == 1, "what was there at launch stays")
+    }
 
     private static func testMultiSourceLiveTurnMergingAndRelaunch() throws {
         let fm = FileManager.default

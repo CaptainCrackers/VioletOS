@@ -119,7 +119,8 @@ final class VoiceAgent: VoiceBackend {
         login: CodexLogin?,
         assistant: AgentBackendKind,
         nanoPort: Int,
-        emulatorTools: Bool = false
+        emulatorTools: Bool = false,
+        accountSince: Date? = nil
     ) -> Bool {
         guard let env = VoiceAgent.environment(repo: repo, support: support) else {
             onFailed("Download voice models to run Violet on this Mac.")
@@ -144,6 +145,8 @@ final class VoiceAgent: VoiceBackend {
         if let voice { args += ["--voice", voice] }
         if login == nil { args.append("--local-only") }
         if emulatorTools { args.append("--emulator-tools") }
+        // for a journal that has not seen a ChatGPT account yet: what is older was said under another one
+        if let accountSince { args += ["--account-since", String(accountSince.timeIntervalSince1970)] }
         args += ["--nano-port", String(nanoPort)]
         p.arguments = args
 
@@ -247,6 +250,16 @@ final class VoiceAgent: VoiceBackend {
     func setConversation(_ lines: [[String: Any]]) {
         command(["cmd": "conversation", "lines": lines])
     }
+    /// The model and thinking of every ChatGPT turn from here on; only ChatGPT mode takes it.
+    func setChatModel(_ route: ModelRoute) {
+        guard input != nil, route != chatModel else { return }
+        chatModel = route
+        chatModelSeq += 1
+        command(["cmd": "chat_model", "model": route.model, "effort": route.effort ?? NSNull(), "seq": chatModelSeq])
+    }
+    /// the number of the last choice sent; its `chat_model` event says the worker has it
+    private(set) var chatModelSeq = 0
+    private var chatModel: ModelRoute?
     func interrupt() { command(["cmd": "interrupt"]) }
     func instructionSettings() { command(["cmd": "instructions"]) }
     func rename(_ name: String) { command(["cmd": "rename", "name": name]) }

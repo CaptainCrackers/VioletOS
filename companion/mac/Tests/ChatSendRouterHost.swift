@@ -6,6 +6,8 @@ import Foundation
 enum ChatSendRouterHost {
     static func main() throws {
         try testSendReadinessAndDraftPreservation()
+        testFollowUps()
+        testWhoAnswersTyping()
         try testAllThreeMissionStartersMoreChoicesAndCustomIdea()
         try testSharedNanoServerTransient429Policy()
         try testMacChatProposalSuppressionPolicy()
@@ -53,8 +55,53 @@ enum ChatSendRouterHost {
             let d = ChatSendRouter.decide(draft: originalDraft, canCompose: r.canCompose, composeHint: r.hint)
             precondition(d == .blocked(reason: r.hint, preservedDraft: originalDraft))
         }
+        // one that ended by itself is started again by the next message, so that message may go
+        precondition(ChatSendRouter.macReadiness(for: .stopped).canCompose)
         let ready = ChatSendRouter.macReadiness(for: .ready)
         precondition(ready.canCompose && ChatSendRouter.decide(draft: originalDraft, canCompose: ready.canCompose, composeHint: ready.hint) == .send(text: originalDraft))
+    }
+
+    /// What waits in line while a phone's agent works, when that agent's last message did not run.
+    private static func testFollowUps() {
+        var line = FollowUps()
+        line.messages = [QueuedMessage(text: "two"), QueuedMessage(text: "three")]
+        precondition(line.next(busy: true) == nil)
+        precondition(line.next(busy: false)?.text == "two")
+        line.hold()
+        precondition(line.next(busy: false) == nil && line.messages.count == 2, "nothing goes by itself and nothing is lost")
+        line.putBack(["one"])
+        precondition(line.messages.map(\.text) == ["one", "two", "three"], "words never sent go first")
+        line.release()
+        precondition(line.next(busy: false)?.text == "one", "a new choice lets them go")
+        line.hold()
+        precondition(line.takeAll().count == 3 && !line.held && line.messages.isEmpty, "another agent takes them, not the hold")
+        line.hold()
+        precondition(!line.held, "an empty line is not held, so a later message goes")
+        line.putBack(["unsent"])
+        precondition(line.next(busy: false) == nil, "put back, they wait for a choice")
+        line.putBack(["unsent too"])
+        precondition(line.messages.map(\.text) == ["unsent", "unsent too"], "one by one, they keep their order")
+        line = FollowUps()
+        line.take([QueuedMessage(text: "moved")], held: true)
+        precondition(line.next(busy: false) == nil, "what waited for a choice in the other chat waits here too")
+        line.release()
+        line.take([QueuedMessage(text: "more")], held: false)
+        precondition(line.next(busy: false)?.text == "moved" && line.messages.count == 2, "after a new choice they go, in order")
+    }
+
+    private static func testWhoAnswersTyping() {
+        for shown in [true, false] { for chatGPT in [true, false] {
+            precondition(ChatSendRouter.newChatEnds(shown: shown, chatGPT: chatGPT, accountChanged: false), "a new chat is every phone's")
+        } }
+        precondition(!ChatSendRouter.newChatEnds(shown: false, chatGPT: false, accountChanged: true), "one for a new account is not for the others")
+        precondition(ChatSendRouter.newChatEnds(shown: true, chatGPT: false, accountChanged: true)
+                     && ChatSendRouter.newChatEnds(shown: false, chatGPT: true, accountChanged: true))
+        func typed(_ chatGPT: Bool, speech: Bool = true, models: Bool = true, turn: Bool = false) -> Bool {
+            ChatSendRouter.usesTypedChat(chatGPT: chatGPT, speech: speech, voiceModels: models, typedTurn: turn)
+        }
+        precondition(!typed(true), "with a voice worker, what waits in line is the worker's")
+        precondition(typed(true, speech: false) && typed(true, models: false) && typed(true, turn: true))
+        precondition(!typed(false, speech: false), "only ChatGPT has a typed chat")
     }
 
     private static func testAllThreeMissionStartersMoreChoicesAndCustomIdea() throws {

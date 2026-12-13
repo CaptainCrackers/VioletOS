@@ -49,6 +49,8 @@ final class HostModel: ObservableObject {
     @Published private(set) var pairingConnecting = false
     @Published private(set) var pairingCompletion: UUID?
     let appModel = AppModelService()
+    /// the model chosen for ChatGPT and for Bro's tasks, and the lists behind both menus: one for the whole profile
+    let modelChoices = ModelChoices()
     let buildServices = HostBuildServices()
     let promotionService: PromotionService
     let simulatorBuildCoordinator: SimulatorBuildCoordinator
@@ -150,6 +152,16 @@ final class HostModel: ObservableObject {
         pairingError = stored == nil ? Store.lastError : nil
         identity = Store.identity(initial)
         saved = initial
+        modelChoices.onChange = { [weak self] in
+            guard let self else { return }
+            self.objectWillChange.send()
+            // the account or its list can change what goes with the next message, without anyone choosing
+            for tenant in self.tenants.values { tenant.syncChatModel() }
+        }
+        modelChoices.onBroOffers = { [weak self] in self?.tenants.values.forEach { $0.retryBroRoute() } }
+        modelChoices.onPick = { [weak self] provider in self?.modelPicked(provider) }
+        modelChoices.fetchModels = { [weak self] done in self?.fetchChatGPTModels(done) ?? {} }
+        modelChoices.fetchBro = { BroAgent.fetchTaskModels(refresh: $0, $1) }
         appModel.send = { [weak self] key, message in self?.tenants[key]?.sendModel(message) }
         appModel.phoneLog = { [weak self] key, message in self?.tenants[key]?.log(message) }
         appModel.log = { [weak self] in self?.log($0) }
@@ -507,19 +519,82 @@ final class HostModel: ObservableObject {
     func chatGPTDidSignIn(home: URL, source: AgentModel? = nil) {
         guard home == codexHome else { return }
         onboarding.connectedChatGPT()
-        for tenant in tenants.values where tenant !== source {
-            tenant.refreshSharedChatGPTLogin()
+        MacChat.shared.signedInElsewhere()
+        for tenant in tenants.values {
+            tenant.chatGPTSignedIn()
+            if tenant !== source { tenant.refreshSharedChatGPTLogin() }
         }
+    }
+
+    // MARK: model choices
+
+    /// A sign-in check reported ready (the voice worker was started first): whose account it is, then its models.
+    func chatGPTConnected(_ account: ChatGPTAccount, client: String?) {
+        modelChoices.signedIn(account, client: client)
+        // nothing was said yet, so there is no chat to keep from the new account
+        if modelChoices.accountChanged, MacChat.shared.lines.isEmpty, !tenants.values.contains(where: \.hasConversation) {
+            modelChoices.newChat()
+        }
+        DispatchQueue.main.async { [weak self] in
+            self?.modelChoices.refreshModels(.stale)
+            self?.tenants.values.forEach { $0.chatGPTReady() }
+        }
+    }
+
+    /// Signed out from one chat is signed out for every phone of this profile. Nothing local stops.
+    func chatGPTDidSignOut() {
+        for tenant in tenants.values { tenant.chatGPTSignedOut() }
+        if MacChat.shared.status != .signIn { MacChat.shared.signedOut() }
+        objectWillChange.send()
+    }
+
+    /// A pick reaches every agent at once, not only the phone shown.
+    private func modelPicked(_ provider: ModelProvider) {
+        for tenant in tenants.values { tenant.modelChoiceChanged(provider) }
+        if provider == .codex { MacChat.shared.choiceChanged() }
+    }
+
+    /// A phone started a new conversation after the ChatGPT account changed: no other open session may carry the
+    /// old account's words on either.
+    func crossAccountBoundary() {
+        guard modelChoices.accountChanged else { return }
+        // first what is still being written ends, so that it is dated before the new account's time
+        MacChat.shared.forget()
+        for tenant in tenants.values { tenant.forgetCloudContext() }
+        modelChoices.newChat()
+    }
+
+    /// The account's models from the Codex that runs the turns, over a connection of its own that then ends.
+    private func fetchChatGPTModels(_ done: @escaping (FetchedModels?) -> Void) -> () -> Void {
+        guard ChatGPTFixture.from(ProcessInfo.processInfo.environment) == nil, let binary = Codex.cloudBinary() else {
+            done(nil)
+            return {}
+        }
+        let login = CodexLogin(home: codexHome, binary: binary)
+        do { try login.prepare() } catch { done(nil); return {} }
+        let codex = Codex("models", workspace: support, instructions: "", tools: [])
+        codex.start(login: login, listOnly: true, account: { _ in }, ready: { error in
+            guard error == nil else { return done(nil) }
+            done(FetchedModels(account: ChatGPTAccount(email: codex.accountEmail, workspace: codex.accountWorkspace),
+                               client: codex.clientVersion, models: CatalogModel.list(codex.available)))
+        })
+        return { codex.stop() }
     }
 
     static let unifiedChatResetNotification = Notification.Name("violet.unifiedChat.reset")
 
     /// Resets transient chat state and queued messages across MacChat and all paired device models.
-    @MainActor func resetActiveConversationsForNewChat() {
+    /// `source`: the phone whose chat it was asked in.
+    @MainActor func resetActiveConversationsForNewChat(from source: AgentModel? = nil) {
+        let accountChanged = modelChoices.accountChanged
+        if accountChanged { tenants.values.forEach { $0.forgetHandsetWords() } }
+        modelChoices.newChat()
         MacChat.shared.newChat()
         for tenant in tenants.values {
-            tenant.clearActiveChatState()
-            ConversationLedger.of(tenant).queued.removeAll()
+            if ChatSendRouter.newChatEnds(shown: tenant === source, chatGPT: tenant.backendKind == .codex, accountChanged: accountChanged) {
+                tenant.clearActiveChatState()
+            } else { tenant.forgetCloudContext() }
+            ConversationLedger.of(tenant).resetForNewChat()
         }
         NotificationCenter.default.post(name: Self.unifiedChatResetNotification, object: self)
     }
@@ -859,7 +934,7 @@ final class HostModel: ObservableObject {
         let modelSetupEnabled = !CommandLine.arguments.contains("--no-speech")
         let anyVoiceReady = tenants.values.contains(where: \.voiceReady)
         let anyVoiceStarting = tenants.values.contains(where: \.voiceStarting)
-        let anyBroSelected = BroAgent.hasPairToken() && !tenants.isEmpty && tenants.values.allSatisfy { $0.backendKind == .bro }
+        let anyBroSelected = !tenants.isEmpty && tenants.values.allSatisfy { $0.backendKind == .bro }
 
         modelInstaller.reconcileRuntime(ModelInstallRuntimeState(
             inklingInstalled: probe.checkpointInstalled && probe.runtimeInstalled,
@@ -1340,12 +1415,18 @@ final class HostModel: ObservableObject {
         guard let key = source.phone?.key, tenants[key] === source else {
             return "Check your pairing on the Mac."
         }
-        let target = AgentBackendKind.resolved(kind, hasBroPairToken: BroAgent.hasPairToken())
-        guard target == kind else { return "Set up Bro on your Mac first." }
+        let target = kind
+        // the one already chosen: send it to the phone again, which repairs one left on another, and refuse nothing
+        let again = source.backendKind == target
+        guard target.canUse() else {
+            source.sendChatModels(force: true)
+            return again ? nil : "Set up Bro on your Mac first."
+        }
         var proposed = saved
         let keys = proposed.selectConversationBackend(target.rawValue, sourceKey: key)
         guard !keys.isEmpty else { return "Check your pairing on the Mac." }
-        guard !keys.contains(where: { tenants[$0]?.handsetModelPickerBusy == true }) else {
+        guard !keys.contains(where: { tenants[$0]?.backendKind != target && tenants[$0]?.handsetModelPickerBusy == true }) else {
+            if again { source.sendChatModels(force: true); return nil }
             let error = "Try again when the reply or task ends."
             source.sendChatModels(force: true, error: error)
             return error
@@ -1623,7 +1704,7 @@ final class HostModel: ObservableObject {
         clearCode()
     }
 
-    private func log(_ message: String) {
+    func log(_ message: String) {
         let line = Data(("\(ISO8601DateFormatter().string(from: Date())) \(message)\n").utf8)
         let file = support.appendingPathComponent("host.log")
         logLock.lock()
@@ -1642,82 +1723,43 @@ final class HostModel: ObservableObject {
     /// Dispatches a chat message through the active conversation composer path without touching
     /// the user's mouse, keyboard, or window focus.
     @MainActor func sendMacChat(text: String, newChat: Bool = false) -> [String: Any] {
-        let localOnly = onboarding.record.path == .local
         let shown = shownPhone
         let model = shown.flatMap { tenants[$0.key] }
-        let useMac: Bool
-        let canCompose: Bool
-        let composeHint: String
-
-        if let model {
-            useMac = !model.canCompose && MacChat.available && !localOnly
-            if useMac {
-                let mac = MacChat.shared
-                if mac.status == .off { mac.start() }
-                let readiness = Self.macChatReadiness(mac.status, codexSignInRequired: model.codexSignIn == .required)
-                canCompose = readiness.canCompose
-                composeHint = readiness.hint
-            } else {
-                canCompose = model.canCompose
-                composeHint = model.speechEnabled ? "Available when the models are running" : "The agent is off on this Mac"
-            }
-        } else {
-            useMac = true
-            let mac = MacChat.shared
-            if mac.status == .off { mac.start() }
-            let readiness = Self.macChatReadiness(mac.status, codexSignInRequired: false)
-            canCompose = readiness.canCompose
-            composeHint = readiness.hint
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return ["ok": false, "sent": false, "error": "Chat message text is empty."] }
+        // a new chat can be the very thing that lets this message go
+        var started = false
+        if newChat, (model?.modelDecision ?? MacChat.shared.decision).needsNewChat {
+            archiveAndStartNewChat()
+            started = true
         }
-
-        switch ChatSendRouter.decide(
-            draft: text,
-            filePaths: [],
-            canCompose: canCompose,
-            composeHint: composeHint
-        ) {
-        case .ignoreEmpty:
-            return ["ok": false, "sent": false, "error": "Chat message text is empty."]
-        case .blocked(let reason, _):
-            return [
-                "ok": false,
-                "sent": false,
-                "blocked": true,
-                "reason": reason,
-                "provider": useMac ? "mac_chat" : "phone_agent",
-                "phoneKey": shown?.key ?? ""
-            ]
-        case .send(let cleanText):
-            if newChat {
-                archiveAndStartNewChat()
-            }
-            if useMac {
-                let mac = MacChat.shared
-                mac.send(cleanText)
-            } else if let model {
-                let ledger = ConversationLedger.of(model)
-                ledger.send(cleanText)
-            }
-            return [
-                "ok": true,
-                "sent": true,
-                "provider": useMac ? "mac_chat" : "phone_agent",
-                "phoneKey": shown?.key ?? "",
-                "text": cleanText
-            ]
+        // the same route and the same yes or no as the composer
+        let useMac = model?.usesTypedChat ?? true
+        let mac = model?.typedChat ?? MacChat.shared
+        if useMac, mac.status == .off {
+            model?.prepareTypedChat()
+            mac.start()
         }
+        let composer = model?.composer ?? Self.macComposer(mac, localOnly: onboarding.record.path == .local)
+        let provider = useMac ? "mac_chat" : "phone_agent"
+        guard composer.canCompose else {
+            return ["ok": false, "sent": false, "blocked": true,
+                    "reason": composer.hint.isEmpty ? ChatSendRouter.defaultBlockedReason : composer.hint,
+                    "provider": provider, "phoneKey": shown?.key ?? ""]
+        }
+        if newChat, !started { archiveAndStartNewChat() }
+        let sent = useMac ? mac.send(clean) : model.map { ConversationLedger.of($0).send(clean) } ?? false
+        var result: [String: Any] = ["ok": sent, "sent": sent, "provider": provider, "phoneKey": shown?.key ?? "", "text": clean]
+        if !sent {
+            result["blocked"] = true
+            result["reason"] = (model?.modelDecision ?? mac.decision).refusal ?? ChatSendRouter.defaultBlockedReason
+        }
+        return result
     }
 
-    private static func macChatReadiness(_ status: MacChat.Status, codexSignInRequired: Bool) -> (canCompose: Bool, hint: String) {
-        let mapped: ChatSendRouter.MacProviderStatus
-        switch status {
-        case .off: mapped = .off
-        case .starting: mapped = .starting
-        case .signIn: mapped = .signIn
-        case .ready: mapped = codexSignInRequired ? .signIn : .ready
-        case .failed(let why): mapped = .failed(why)
-        }
-        return ChatSendRouter.macReadiness(for: mapped)
+    /// Whether the typed chat on this Mac may send now, and what to say when not.
+    static func macComposer(_ mac: MacChat, localOnly: Bool = false) -> (canCompose: Bool, hint: String) {
+        localOnly ? (false, ChatSendRouter.macReadiness(for: .unavailable).hint) : mac.composer
     }
 
     /// Captures the Violet Agent main window to PNG using `CGWindowListCreateImage` without
