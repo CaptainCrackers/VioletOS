@@ -1637,6 +1637,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
         ("test_tiny", ["tools/shield-trainer/test_tiny.py"], 12),
         ("test_collect", ["tools/shield-trainer/test_collect.py"], 12),
         ("pairing_selftest", ["tools/shield-trainer/pairing.py", "selftest"], 12),
+        ("test_mac_whats_new", ["companion/mac/scripts/test_mac_whats_new.py"], 12),
         ("test_share", ["companion/mac/scripts/test_share.py"], 12),
         ("test_companion_accounts", ["companion/mac/scripts/test_companion_accounts.py"], 12),
         ("test_shield_models", ["companion/mac/scripts/test_shield_models.py"], 12),
@@ -1697,6 +1698,7 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
         ("BuyVioletHost", [va / "AgentIsolation.swift", va / "Secure.swift", va / "Store.swift", va / "PhoneApps.swift", va / "BuyViolet.swift", ts / "BuyVioletHost.swift"], REPO / "build/tests/companion-store/buy-violet", 10),
         ("CodexLoginHost", [va / "CodexLogin.swift", ts / "CodexLoginHost.swift"], REPO / "build/tests/companion-app-model/codex-login", 0),
         ("AppManifestTest", [va / "AppManifest.swift", ts / "AppManifestTest.swift"], REPO / "build/tests/companion-store/app-manifest", 12),
+        ("WhatsNewHost", [va / "WhatsNew.swift", ts / "WhatsNewHost.swift"], REPO / "build/tests/companion-store/whats-new", 12),
         ("AppUpdaterHost", [va / "UpdaterPolicy.swift", ts / "AppUpdaterHost.swift"], REPO / "build/tests/companion-store/app-updater", 12),
         ("ChatSendRouterHost", [va / "ChatSendRouter.swift", ts / "ChatSendRouterHost.swift"], REPO / "build/tests/companion-store/chat-send-router", 12),
     ]
