@@ -28,6 +28,7 @@ def build(out, *, reset_id=None, userdata_bytes=None, apply=False, check_storage
         product = f'-DFOGONA_DIAGNOSE_PRODUCT="VioletOS Diagnose {diagnose_id}"'
         cflags.append(product)
         source = board / "diagnose.rs"
+        rustflags.append("--cfg=fogona_diagnose")
     elif reset_id is not None:
         if not re.fullmatch(r"[a-f0-9]{16}", reset_id) or (not check_storage and (not userdata_bytes or userdata_bytes <= 0)):
             raise ValueError("expected a reset session ID and userdata size")

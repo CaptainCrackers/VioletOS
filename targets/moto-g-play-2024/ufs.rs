@@ -425,8 +425,8 @@ impl Host {
     }
 
     // ---- Isolated UFS W-LUN 0xC4 RPMB courier (strictly KEY_PROG-blocked) ----
-    #[cfg(fogona_fp_rpmb)]
-    fn query_read_desc(&mut self, idn: u8, index: u8, out: &mut [u8]) -> Result<usize, ()> {
+    #[cfg(any(fogona_fp_rpmb, fogona_diagnose))]
+    pub fn query_read_desc(&mut self, idn: u8, index: u8, out: &mut [u8]) -> Result<usize, ()> {
         if !self.usable || out.is_empty() || out.len() > 256 || read(HCI + 0x58) != 0 {
             return Err(());
         }
