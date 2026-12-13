@@ -378,6 +378,10 @@ const APP_WINDOW_SECTORS: usize = 128;
 const READY_PAGE: *mut u32 = 0x0d34_0000 as *mut u32;
 /// "SERV" (supervisor.c STORAGE_SERVING).
 const SERVING: u32 = 0x5652_4553;
+/// Word 7, "TRIA": the running slot is on trial
+/// (targets/moto-g-play-2024/trial_watchdog.h).
+#[cfg(fogona_slot_health)]
+const ON_TRIAL: u32 = 0x4149_5254;
 
 /// AArch64: the page Storage shares with the Bluetooth service alone
 /// (supervisor.c STORAGE_BT_KEY; the service maps it read-only), for that
@@ -465,6 +469,13 @@ pub extern "C" fn storage_task() {
     // XTS on the AES instructions once the CPU is known to have them.
     #[cfg(disk_reports_aes)]
     crypt::use_aes_instructions(disk.as_ref().is_some_and(|d| d.cpu_has_aes()));
+    // Before anything that can take long or fail: the supervisor limits the
+    // time a trial has to become healthy. The loader says so as well, unless
+    // the image has no modem firmware to read from UFS.
+    #[cfg(fogona_slot_health)]
+    if disk.as_mut().is_some_and(|d| d.on_trial()) {
+        unsafe { READY_PAGE.add(7).write_volatile(ON_TRIAL) };
+    }
     // The installed apps move to Android's userdata partition once VioletOS has claimed it.
     // Only a failed move is reported (the Open Runtime logs the room the apps have).
     if let Some(device) = disk.as_mut() {

@@ -54,7 +54,7 @@ python3 tools/ota_bundle.py fogona --owner-key key.pem --owner-name "Studio Mac"
 - The phone asks **"Install a system from Studio Mac?"** with a code for the key, `XXXX-XXXX`, and then for the passcode, if one is set. The same command prints the code: allow it only if the two match.
 - The yes is for that one build. A changed build, another key or a restart of the phone before it is installed needs a new one.
 - It must be built with `VIOLET_SYSTEM_VERSION` equal to the phone's running version or higher. Use the same version to stay able to return to the official system of that version.
-- It starts as a trial like any update and your `/data` stays. The phone goes back by itself only if the system fails in about its first 20 seconds, which can pass before you unlock it: after that it is kept, also when Home or an app does not work.
+- It starts as a trial like any update and your `/data` stays. [What goes back by itself](#what-goes-back-by-itself-moto-g-play-2024) covers a system that does not get through about its first 20 seconds, which can pass before you unlock it. After that it is kept, also when Home or an app does not work.
 - From then on going back to the system in the other slot is in **Settings > Updates**, again after asking on the phone's screen. If neither Home nor Settings opens, it needs the cable: select the other slot in Fastboot (`fastboot set_active a` or `b`) and reboot.
 
 ---
@@ -83,10 +83,29 @@ VioletOS pins its trusted signing keys inside the boot image (`image/packages/si
 Dedicated Fogona handsets run VioletOS across two boot slots (`boot_a` and `boot_b`):
 
 - **Atomic A/B updates:** **Settings › Updates** streams the signed `.vota` bundle over HTTPS (Wi-Fi or cellular LTE) into the **inactive** boot slot, verifies the `VOT1` signature and read-back SHA-256 in the supervisor, and only then switches the active boot slot (`A ↔ B`).
-- **Trial boot & automatic rollback:** On first boot of a newly staged slot, the supervisor waits for the system to settle before marking the slot healthy (`mark_result = 0x2`). If a new image crashes before marking healthy, the bootloader rolls back to the known-good slot. OTA staging is refused while a slot is still on trial.
+- **Trial boot & automatic rollback:** On first boot of a newly staged slot, the supervisor waits for the system to settle before marking the slot healthy (`mark_result = 0x2`). Until then every start spends one of the slot's six tries, and once they are gone the bootloader starts the known-good slot. OTA staging is refused while a slot is still on trial.
 - **Default OTA feed URL:** `targets/moto-g-play-2024/build.py` bakes `https://downloads.tellviolet.com/os/fogona/feed.json` into `VIOLET_UPDATE_URL` by default.
   - To test your own local OTA server or staging bucket, override `VIOLET_UPDATE_URL=https://.../feed.json` and bump `VIOLET_SYSTEM_VERSION` (e.g. `1` → `2`) while keeping the same `build/sel4/<target>/package-keys.json`, then package with `tools/ota_bundle.py` and `tools/ota_feed.py`.
   - To omit the update server entirely in an offline dev build, pass `VIOLET_UPDATE_URL=""`.
+
+### What goes back by itself (Moto G Play 2024)
+
+The bootloader counts starts, so going back needs the phone to restart each time the new system fails. The phone does that by itself when, before the slot is marked:
+
+- the loader, the kernel or the supervisor stops, or the phone freezes: it restarts within 30 seconds;
+- the kernel halts, or the components keep crashing: it restarts at once, or after 20 seconds;
+- the system runs but Storage never starts to serve: it restarts after 15 minutes. A first start that is only slow has that long.
+- the slot cannot be marked because Storage cannot open or write the disk: it restarts after 15 minutes too.
+
+With six tries, a system that freezes at once is gone after a few minutes, and one whose Storage never serves after about an hour and a half.
+
+It does **not** go back by itself when:
+
+- the system got through its first 20 seconds: it is marked then, and the timer that restarts the phone is off. A later freeze needs the power button, and a Home, touch or Wi-Fi that does not work needs **Settings > Updates** or the cable;
+- neither the loader nor Storage can read the slot tables: the phone cannot tell that this is a trial, so it has no time limit;
+- the other slot does not hold a system that starts.
+
+A slot that is already marked is never restarted by a time limit, however long its start takes. Only a true freeze during the start restarts it. The same goes for an image started with `fastboot boot`: if it freezes, the phone returns to the installed system. The details are in the [board guide](../targets/moto-g-play-2024/README.md#going-back-by-itself).
 
 ---
 

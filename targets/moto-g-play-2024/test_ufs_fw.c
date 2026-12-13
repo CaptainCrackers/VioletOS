@@ -787,6 +787,49 @@ int main(void)
     assert(pas.calls == 2 && pas.periphs[0] == FG_MODEM_PERIPH && pas.periphs[1] == FG_ADSP_PERIPH);
     assert(memcmp(pas.mdt0_bytes[0], m14.mdt, 32u) == 0);
 
+    /* The trial word: only this image, in the one active slot, not marked yet. */
+    {
+        uint8_t stamp[40] = "FGIMAGE1", other[40] = "FGIMAGE1";
+        memset(stamp + 8, 0x5b, 32u);
+        memset(other + 8, 0xa5, 32u);
+        memcpy(ufs.luns[5] + 501u * TEST_BLK + 64u, stamp, 40u);
+        memcpy(ufs.luns[3] + 501u * TEST_BLK + 64u, other, 40u);
+        const struct { const uint8_t *stamp; uint8_t a, b; int trial; } cases[] = {
+            {stamp, 0x7au, 0x37u, 1}, /* as Storage leaves an update */
+            {stamp, 0x7au, 0x07u, 1}, /* the last try spent by this start */
+            {stamp, 0x7au, 0x77u, 0}, /* marked */
+            {other, 0x7au, 0x37u, 0}, /* fastboot boot, or the other slot's image */
+            {NULL, 0x7au, 0x37u, 0},
+            {stamp, 0x7fu, 0x37u, 0}, /* two active slots */
+            {stamp, 0x7au, 0xb7u, 0}, /* unbootable */
+            {other, 0x37u, 0x7au, 1}, /* the same with A on trial */
+        };
+        for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+            gpt_set_entry(ufs.luns[3] + 2u * TEST_BLK, 1u, TEST_ACTIVE_GUID, 500u, 531u, cases[i].a, "boot_a");
+            gpt_finalize(ufs.luns[3], TEST_LUN_BLOCKS, 2u);
+            gpt_set_entry(ufs.luns[5] + 2u * TEST_BLK, 1u, TEST_ACTIVE_GUID, 500u, 531u, cases[i].b, "boot_b");
+            gpt_finalize(ufs.luns[5], TEST_LUN_BLOCKS, 2u);
+            req.image_stamp = cases[i].stamp;
+            pas.calls = 0;
+            assert(fg_ufs_load_firmware(&io, &req, &res) == FG_UFS_FW_OK);
+            assert(res.slot_trial == cases[i].trial);
+        }
+        /* Known also when the modem's firmware is refused; not when the slot's LUN cannot be read. */
+        gpt_set_entry(ufs.luns[3] + 2u * TEST_BLK, 1u, TEST_INACTIVE_GUID, 500u, 531u, 0x7au, "boot_a");
+        gpt_finalize(ufs.luns[3], TEST_LUN_BLOCKS, 2u);
+        gpt_set_entry(ufs.luns[5] + 2u * TEST_BLK, 1u, TEST_ACTIVE_GUID, 500u, 531u, 0x37u, "boot_b");
+        gpt_finalize(ufs.luns[5], TEST_LUN_BLOCKS, 2u);
+        req.image_stamp = stamp;
+        req.wlanmdsp_cap = 1u;
+        pas.calls = 0;
+        assert(fg_ufs_load_firmware(&io, &req, &res) != FG_UFS_FW_OK && res.slot_trial == 1);
+        req.wlanmdsp_cap = 512u * 1024u;
+        ufs.fail_lun = 5;
+        assert(fg_ufs_load_firmware(&io, &req, &res) == FG_UFS_FW_OK && res.slot_trial == 0);
+        ufs.fail_lun = -1;
+        req.image_stamp = NULL;
+    }
+
     /* Case J: Once pas_prepare IS entered and fails on ADSP, do NOT re-enter PAS on another slot. */
     populate_modem_ext4(ufs.luns[5] + MODEM_PART_FIRST * TEST_BLK, MODEM_PART_BLKS,
                         &m21, &a21, w21, w21_len, 1);

@@ -451,6 +451,17 @@ fn detect_running_slot_identifies_a_or_b_and_refuses_ram_trial_or_dual_active() 
     assert_eq!((ba.running.slot, ba.target.slot), (BootSlot::B, BootSlot::A));
     assert!(ba.running.active && ba.running.successful && !ba.running.trial);
 
+    // The slot an update switched to is on trial until it is marked; an image
+    // that is not the one in the active slot is never said to be.
+    let (mut dev_t, t_a, t_b) = FogonaUfs::new(BootSlot::A, 0x11, 0x22);
+    slot_health::switch_active_slot_luns(&mut dev_t, BootSlot::A).unwrap();
+    let trial = |d: &mut FogonaUfs, stamp: &[u8; 40]| slot_health::detect_running_slot_luns(d, stamp).map(|s| s.running.trial);
+    assert_eq!(trial(&mut dev_t, &t_b), Ok(true));
+    assert_eq!(trial(&mut dev_t, &t_a), Err(()));
+    let cap = dev_t.cap5;
+    slot_health::mark(&mut dev_t.lun5, cap, &t_b).unwrap();
+    assert_eq!(trial(&mut dev_t, &t_b), Ok(false));
+
     // 3. RAM `fastboot boot` trial (mismatched stamp or stamp of inactive slot) -> refused with 0 writes.
     let mut ram_stamp = stamp_a;
     ram_stamp[8] ^= 0xff;

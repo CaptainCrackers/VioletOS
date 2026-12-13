@@ -3751,6 +3751,9 @@ void root_main(seL4_BootInfo *bi) {
       }
 #endif
       if (!badge) {
+#ifdef VIOLET_FOGONA
+        fogona_watchdog_tick();
+#endif
 #ifdef VIOLET_MOTO
         // Never 0, which Touch reads as no heartbeat at all.
         if (touch_heartbeat) *touch_heartbeat = ++heartbeat ? heartbeat : ++heartbeat;

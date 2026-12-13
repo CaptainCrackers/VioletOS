@@ -317,8 +317,11 @@ static volatile unsigned fg_wire_stage, fg_tk_ticks, fg_started_mask;
 #ifdef FOGONA_WLAN_LOADER
 static volatile struct FgWlanHandoff *fg_wlan_status;
 #endif
+/* The AP watchdog, armed by the loader: RESET at word 1, ENABLE at 2. */
+#include "trial_watchdog.h"
+static volatile unsigned *fg_wdt;
+static struct trial_watchdog fg_trial;
 #if VIOLET_FOGONA_TIMEOUT_SEC > 0
-static volatile unsigned *fg_trial_watchdog;
 static unsigned long long fg_trial_pet;
 #endif
 static seL4_CPtr fg_usb_thread, fg_usb_notify;
@@ -340,7 +343,7 @@ enum fg_usb_phase {
   FG_USB_RUNNING, FG_USB_POWER, FG_USB_CLOCKS, FG_USB_PHY,
 };
 static unsigned fg_reset_error;
-static volatile unsigned fg_mark_attempts, fg_mark_result;
+static volatile unsigned fg_mark_attempts, fg_mark_result, fg_wdt_on;
 static volatile unsigned *fg_power_sample;
 static volatile const unsigned *fg_accel_sample;
 static volatile const unsigned *fg_fp_status;
@@ -805,6 +808,8 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
   }
   p = fg_append_kv(dst, p, cap, "mark_attempts ", fg_mark_attempts);
   p = fg_append_kv(dst, p, cap, "mark_result ", fg_mark_result);
+  p = fg_append_kv(dst, p, cap, "watchdog_on ", fg_wdt_on);
+  p = fg_append_kv(dst, p, cap, "slot_trial ", fg_trial.trial);
   if (fg_power_sample) {
     p = fg_append_kv(dst, p, cap, "battery_sample ", fg_power_sample[0]);
     p = fg_append_kv(dst, p, cap, "battery_temp ", fg_power_sample[2]);
@@ -1916,7 +1921,7 @@ void fogona_usb_tick(void) {
     if (!hz) hz = 19200000ull;
     unsigned long long now = vm_counter();
     if (fg_trial_pet && now - fg_trial_pet >= hz) {
-      fg_trial_watchdog[1] = 1;
+      fg_wdt[1] = 1;
       fg_trial_pet = now;
     }
     if (now - fg_boot_start > (unsigned long long)VIOLET_FOGONA_TIMEOUT_SEC * hz) {
@@ -1924,6 +1929,28 @@ void fogona_usb_tick(void) {
     }
   }
 #endif
+}
+
+/* From the supervisor's health check alone: a loop that stops, or is stuck
+ * in a call, stops serving the watchdog. Timed builds serve it from the
+ * timekeeper instead and never switch it off. */
+static void fogona_watchdog_tick(void) {
+#if VIOLET_FOGONA_TIMEOUT_SEC == 0
+  unsigned long long hz = vm_counter_frequency();
+  bool on_trial = storage_ready && storage_ready[TRIAL_WORD] == TRIAL_MARK;
+  switch (trial_watchdog_step(&fg_trial, vm_counter(), hz ? hz : 19200000ull, on_trial, fg_mark_result)) {
+  case TRIAL_WATCHDOG_PET:
+    fg_wdt[1] = 1;
+    break;
+  case TRIAL_WATCHDOG_OFF:
+    /* Again on the next check should it still be on. */
+    if (fg_wdt[2] & 1) fg_wdt[1] = 1, fg_wdt[2] = 0;
+    break;
+  case TRIAL_WATCHDOG_BITE:
+    break;
+  }
+#endif
+  fg_wdt_on = fg_wdt[2] & 1;
 }
 
 static void fg_usb_main(void) {
@@ -2233,9 +2260,8 @@ static void fogona_wire_devices(void) {
 #ifdef FOGONA_WLAN_LOADER
   fg_radio_window(FG_WLAN_CE, 0xd000u, seL4_AllRights);
 #endif
-#if VIOLET_FOGONA_TIMEOUT_SEC > 0
-  fg_trial_watchdog = device(0, 0x0f017000u, 0x0e060000u, 12);
-#endif
+  fg_wdt = device(0, 0x0f017000u, 0x0e060000u, 12);
+  if (!fg_trial.late) fg_wdt[1] = 1; /* the rest of wire() has its whole time */
 #ifdef FOGONA_WLAN_LOADER
   fg_radio_window(FG_WLAN_DOORBELL, PAGE, seL4_AllRights);
 #endif
@@ -2305,6 +2331,10 @@ static void fogona_wire_devices(void) {
 #endif
   fg_radio_window(FG_IPA_DMA_PA, FG_IPA_DMA_BYTES, seL4_AllRights);
   fg_wlan_status = (void *)0x0e050000u;
+  /* Before any component runs: a Storage that cannot read the disk does not
+   * say that this is a trial. */
+  if (((volatile struct FgFwInfoHandoff *)((uintptr_t)fg_wlan_status + FG_FW_INFO_HANDOFF_OFFSET))->slot_trial)
+    fg_trial.trial = 1;
   fg_radio_window(FG_WLAN_EFS, FG_WLAN_EFS_BYTES, seL4_AllRights);
   fg_radio_window(FG_WLAN_RFS_PRESEED_PA, FG_WLAN_RFS_PRESEED_BYTES, seL4_CanRead);
   fg_radio_window(FG_WLAN_FIRMWARE, FG_WLAN_FW_BYTES, seL4_CanRead);
@@ -2794,14 +2824,14 @@ static void fogona_usb_start(void) {
                            .sp = (seL4_Word)(fg_usb_stack + sizeof(fg_usb_stack))};
   fg_boot_start = vm_counter();
 #if VIOLET_FOGONA_TIMEOUT_SEC > 0
-  /* Keep timed boots recoverable if a bus stall stops the CPU timer. */
-  if (!fg_trial_watchdog[2]) {
-    fg_trial_watchdog[1] = 1;
-    fg_trial_watchdog[4] = 8 * 32765;
-    fg_trial_watchdog[5] = 12 * 32765;
-    fg_trial_watchdog[2] = 1;
-    if (fg_trial_watchdog[2] & 1) fg_trial_pet = fg_boot_start;
-  }
+  /* Keep timed boots recoverable if a bus stall stops the CPU timer. The
+   * timekeeper serves it from here, with a shorter bite than the loader's. */
+  fg_wdt[2] = 0;
+  fg_wdt[1] = 1;
+  fg_wdt[4] = 8 * 32765;
+  fg_wdt[5] = 12 * 32765;
+  fg_wdt[2] = 1;
+  if (fg_wdt[2] & 1) fg_trial_pet = fg_boot_start;
 #endif
 
   fg_wire_stage = 10;

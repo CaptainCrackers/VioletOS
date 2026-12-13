@@ -203,7 +203,7 @@ static void fp_wdt_arm(void) {
     fp_wdt_armed = (fp_r32(FP_AP_WDT + 8u) & 1u) != 0;
 }
 static void fp_wdt_pet(void) {
-    if (fp_wdt_armed) fp_w32(FP_AP_WDT + 4u, 1u);
+    fp_w32(FP_AP_WDT + 4u, 1u); /* whoever armed it */
 }
 static void fp_wdt_disarm(void) {
     if (fp_wdt_armed) {

@@ -654,6 +654,50 @@ Fastboot reported `slot-successful:b: yes` and six retries. After another
 normal boot, Storage reported result 1 and Fastboot still reported six
 retries. Slot A also remained successful.
 
+## Going back by itself
+
+The bootloader spends one try per start of a slot that is not marked, so a
+trial that hangs must reset the phone. The AP watchdog (`0x0f017000`) does
+that in every build:
+
+1. [loader.c](loader/loader.c) arms it first, with a 30 s bite, and serves it
+   with every line it logs. It reads the bite time back and leaves the
+   watchdog off if the register did not keep it (`loader: wdt bite 0x0`).
+   Steps that arm the watchdog for themselves (`ufs_fw.c`,
+   `wlan/bootstrap.c`, `fp_probe.c`) leave it armed if the loader did.
+2. The supervisor's health check serves it every 100 ms, not the timekeeper,
+   which would go on if the supervisor were stuck.
+3. The mark switches it off for good, about 20 s after the components start.
+   So does a refused mark if the slot is not known to be on trial, as for a
+   RAM trial. On a known trial a refused mark (a disk that cannot be written)
+   leaves it on: Storage is asked again, and the limit below ends the start.
+
+The one time limit is 15 minutes from the first health check, over all
+restarts of the components, and only if the running image was found in a slot
+not yet marked. The loader looks while it reads the modem’s firmware from UFS
+(`ufs_fw: slot on trial`, `slot_trial` in the handoff page), so a Storage that
+cannot open the disk does not hide a trial. Storage looks too, before it opens
+the data volume, for builds without that firmware. A marked slot, a RAM trial
+or slot tables that neither can read have no limit.
+[trial_watchdog.h](trial_watchdog.h) holds the decision, and
+`tests/integration/scenarios/corewait.rs` checks it.
+
+It is not served for life, because then every long wait of the supervisor
+(the digest of an update, a flush, a sleep added later) could reset a phone
+that works. A kernel halt resets through PSCI in any case. The price is that
+a marked system that freezes later stays frozen.
+
+`--timeout-sec` builds serve it from the timekeeper with a 12 s bite and
+never switch it off.
+
+In USB status, `watchdog_on` is the timer’s enable bit and `slot_trial`
+whether the loader or Storage found the slot on trial. The loader logs its whole time
+(`loader: ms`) and its longest time without a line (`loader: quiet ms`),
+which must stay well below 30,000.
+
+The 30 s bite, the loader’s times and the return to the other slot have not
+been tried on a handset yet; a 12 s bite has.
+
 ## Physical volume buttons
 
 On RETUS, Volume Up is active-low PM6125 GPIO5 (PPID 0xc4, APID 0x98).

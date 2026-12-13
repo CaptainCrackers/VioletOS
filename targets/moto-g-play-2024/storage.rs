@@ -284,6 +284,13 @@ impl Disk {
         }
         Err(())
     }
+    /// The running image is the one in the active slot, and that slot is not
+    /// marked successful yet. False for a RAM trial and whenever the slot
+    /// tables leave any doubt.
+    pub fn on_trial(&mut self) -> bool {
+        let stamp = unsafe { &*(STAMP_VA as *const [u8; 40]) };
+        slot_health::detect_running_slot_luns(&mut self.host, stamp).is_ok_and(|s| s.running.trial)
+    }
     /// Detect the active running VioletOS slot (LUN 3 `boot_a` or LUN 5 `boot_b`)
     /// by matching its `FGIMAGE1` stamp, verify UFS `bBootLunEn` is readable, and
     /// run the brick-prevention gate verifying that the inactive target slot's

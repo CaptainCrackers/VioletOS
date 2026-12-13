@@ -36,16 +36,24 @@ static unsigned wlan_context_base;
 #include "wlan_dma.inc"
 
 enum { AP_WDT = 0x0f017000, AP_WDT_HZ = 32765 };
+/* Covers one step. The loader normally has it armed already (loader.c
+ * wdt_arm): then the step only starts with the whole time, and it stays armed. */
+static int own_ap_watchdog;
 static int arm_ap_watchdog(void)
 {
-    if (*word(AP_WDT + 8)) return 0;
     dma_write(AP_WDT + 4, 1);
+    own_ap_watchdog = !(*word(AP_WDT + 8) & 1);
+    if (!own_ap_watchdog) return 1;
     dma_write(AP_WDT + 16, 8 * AP_WDT_HZ);
     dma_write(AP_WDT + 20, 12 * AP_WDT_HZ);
     dma_write(AP_WDT + 8, 1);
     return *word(AP_WDT + 8) & 1;
 }
-static void disarm_ap_watchdog(void) { dma_write(AP_WDT + 8, 0); }
+static void disarm_ap_watchdog(void)
+{
+    if (own_ap_watchdog) dma_write(AP_WDT + 8, 0);
+    else dma_write(AP_WDT + 4, 1);
+}
 
 void live_usb_poll(void) {}
 

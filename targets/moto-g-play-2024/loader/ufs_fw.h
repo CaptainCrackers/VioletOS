@@ -164,6 +164,8 @@ struct FgUfsFwRequest {
     fg_ufs_pas_prepare_fn pas_prepare;
     void *pas_ctx;
 
+    const uint8_t *image_stamp; /* Optional: the running image's 40-byte FGIMAGE1 stamp */
+
     fg_ufs_log_fn log;
     int want_modem;
     int want_adsp;
@@ -187,6 +189,7 @@ struct FgUfsFwResult {
     uint32_t modem_sha32;
     uint32_t wlanmdsp_sha32;
     uint8_t allow_any_signed;
+    uint8_t slot_trial; /* image_stamp is in the active boot slot, not marked successful; kept on any status */
     char matched_label[16];
     uint8_t modem_mdt_head[FG_MODEM_MDT_SIZE];
     uint8_t adsp_mdt_head[FG_ADSP_MDT_SIZE];
