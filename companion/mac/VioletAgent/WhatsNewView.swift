@@ -39,6 +39,7 @@ struct WhatsNewPresentation: ViewModifier {
     @ObservedObject private var updater = AppUpdater.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var window: NSWindow?
+    @State private var previousResponder: NSResponder?
 
 
     func body(content: Content) -> some View {
@@ -57,6 +58,13 @@ struct WhatsNewPresentation: ViewModifier {
                 DispatchQueue.main.async { window = found; evaluate() }
             })
             .onAppear { evaluate() }
+            .onChange(of: controller.presented) { _, shown in
+                if shown { previousResponder = window?.firstResponder }
+                else if window?.isKeyWindow == true, let previousResponder {
+                    window?.makeFirstResponder(previousResponder)
+                    self.previousResponder = nil
+                }
+            }
             .onChange(of: onboarding) { _, _ in evaluate() }
             .onChange(of: pairing) { _, _ in evaluate() }
             .onChange(of: updater.showUpdateSheet) { _, _ in evaluate() }
@@ -107,7 +115,7 @@ struct WhatsNewView: View {
                     }
                     Text("Violet for Mac \(controller.version)\(controller.notes.map { " · \($0.date)" } ?? "")")
                         .font(.custom("Inter-Regular", size: 14)).foregroundStyle(ink.opacity(0.56))
-                        .padding(.top, 14)
+                        .padding(.top, 5)
                     VStack(alignment: .leading, spacing: 34) {
                         if let notes = controller.notes {
                             if notes.features.isEmpty {
@@ -133,7 +141,7 @@ struct WhatsNewView: View {
                                 .font(.custom("Inter-Regular", size: 14)).foregroundStyle(ink.opacity(0.56))
                         }
                     }
-                    .padding(.top, 54)
+                    .padding(.top, 45)
                 }
                 .frame(maxWidth: 420, alignment: .leading)
                 .padding(.horizontal, 32).padding(.top, 60).padding(.bottom, 34)
