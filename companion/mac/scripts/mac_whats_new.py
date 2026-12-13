@@ -50,11 +50,11 @@ def version_tuple(version: str) -> tuple[int, ...]:
 def load_baseline(path: pathlib.Path, version: str, build: str, source: str,
                   *, repo: pathlib.Path = REPO, verify_live: bool = False) -> dict:
     data = json.loads(path.read_text())
-    if (data.get('product') != 'Violet Agent' or data.get('bundle_id') != 'com.immortal.violet.agent'
+    if (not isinstance(data, dict) or data.get('product') != 'Violet Agent' or data.get('bundle_id') != 'com.immortal.violet.agent'
             or not SHA.fullmatch(str(data.get('source_commit', '')))
             or not data.get('published_at') or not data.get('evidence')):
         raise ValueError('Baseline requires verified public Mac metadata, publication date and evidence.')
-    if version_tuple(data['version']) >= version_tuple(version):
+    if version_tuple(data.get('version')) >= version_tuple(version):
         raise ValueError('Baseline version must precede the release version.')
     if not str(build).isdigit() or not str(data.get('build', '')).isdigit() or int(build) <= int(data['build']):
         raise ValueError('Refresh verified public baseline. Release build must exceed the verified public build number.')
@@ -66,7 +66,9 @@ def load_baseline(path: pathlib.Path, version: str, build: str, source: str,
         })
         with urllib.request.urlopen(request, timeout=30) as response:
             latest = json.load(response)
-        for key in ('version', 'build', 'source_commit'):
+        if not isinstance(latest, dict):
+            raise ValueError('Invalid public Mac release manifest')
+        for key in ('product', 'bundle_id', 'version', 'build', 'source_commit'):
             if str(latest.get(key)) != str(data.get(key)):
                 raise ValueError(f'Public Mac release changed ({key}). Refresh the baseline receipt.')
     return {key: data[key] for key in ('version', 'build', 'source_commit', 'evidence')}
@@ -147,13 +149,14 @@ def generate(version: str, build: str, date: str, source: str, baseline: dict,
         raise ValueError('Mac release history exceeds prompt limit. Review the verified baseline or use a reviewed override.')
     draft, check = prompts(version, date, commits, baseline, source)
     failures = []
+    model = os.environ.get("VIOLET_MAC_WHATS_NEW_CODEX_MODEL")
     for selected in (['codex', 'claude'] if provider == 'auto' else [provider]):
         try:
             print(f'[mac-whats-new] Draft and independent fact check via {selected}', flush=True)
-            candidate = extract_json(run_llm_cli(selected, draft, timeout=600, repo=repo))
+            candidate = extract_json(run_llm_cli(selected, draft, timeout=600, repo=repo, codex_model=model))
             if not isinstance(candidate, dict):
                 raise ValueError('Draft must be an object')
-            checked = extract_json(run_llm_cli(selected, check + json.dumps(candidate), timeout=600, repo=repo))
+            checked = extract_json(run_llm_cli(selected, check + json.dumps(candidate), timeout=600, repo=repo, codex_model=model))
             if not isinstance(checked, dict):
                 raise ValueError('Fact check must be an object')
             data = dict(schema=1, product='mac', version=version, build=build, date=date,
@@ -165,8 +168,16 @@ def generate(version: str, build: str, date: str, source: str, baseline: dict,
                 raise ValueError('Source changed during generation')
             return data
         except (ValueError, RuntimeError, subprocess.SubprocessError, OSError) as exc:
-            failures.append(f'{selected}: {exc}')
-            print(f'[mac-whats-new] {selected} failed. ' + str(exc), file=sys.stderr)
+            # CalledProcessError includes the entire private release prompt in its string.
+            if isinstance(exc, subprocess.CalledProcessError):
+                detail = next((s for s in (exc.stderr or '').splitlines() if s.startswith('ERROR:')), '')
+                reason = f'exit {exc.returncode} {detail[:240]}'.strip()
+            elif isinstance(exc, subprocess.TimeoutExpired):
+                reason = f'timed out after {exc.timeout}s'
+            else:
+                reason = str(exc)
+            failures.append(f'{selected}: {reason}')
+            print(f'[mac-whats-new] {selected} failed. {reason}', file=sys.stderr)
     raise ValueError('No provider produced verified notes. Use a reviewed override or recover CLI access. ' + '; '.join(failures))
 
 

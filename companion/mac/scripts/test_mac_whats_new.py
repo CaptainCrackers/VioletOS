@@ -78,6 +78,16 @@ class MacWhatsNewTests(unittest.TestCase):
             self.assertEqual(request.full_url, wn.LATEST)
             self.assertEqual(request.get_header('User-agent'), 'Violet-Agent-Mac-Release/1.0')
 
+    def test_release_model_override_and_safe_failure(self):
+        with mock.patch.dict(wn.os.environ, {'VIOLET_MAC_WHATS_NEW_CODEX_MODEL': 'release-model'}), \
+             mock.patch.object(wn, 'run_llm_cli', side_effect=subprocess.CalledProcessError(
+                 1, ['codex', 'private draft'], stderr='ERROR: unsupported model')) as run:
+            with self.assertRaisesRegex(ValueError, 'unsupported model') as failure:
+                wn.generate('1.3.7', '15', '12 December', self.source, self.notes['baseline'],
+                            provider='codex', repo=self.repo)
+            self.assertEqual(run.call_args.kwargs['codex_model'], 'release-model')
+            self.assertNotIn('private draft', str(failure.exception))
+
     def test_actual_two_pass_generation_and_claude_failure_fallback(self):
         response = json.dumps({'features': self.notes['features']})
         with mock.patch.object(wn,'run_llm_cli',side_effect=[RuntimeError('Codex unavailable'),response,response]) as runner:
