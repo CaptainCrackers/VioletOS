@@ -1015,10 +1015,12 @@ fn take_update(home: &mut bento::Home, s: &mut ui::State, banner: Option<update_
 /// finger was on its way to what stood there before.
 const SLID_FOR: Duration = Duration::from_millis(700);
 
-/// Whether what is under a finger that came down at `at` has only just slid there.
-fn slid_under(hit: usize, slid: Option<Instant>, at: Instant) -> bool {
+/// Whether what is under a finger that came down at `at` has only just slid there, or come out from
+/// under an offer's sheet that closed by itself (`unsheeted`; its keys lie over the agent's).
+fn slid_under(hit: usize, slid: Option<Instant>, unsheeted: Option<Instant>, at: Instant) -> bool {
+    let just = |t: Option<Instant>| t.is_some_and(|t| at.saturating_duration_since(t) < SLID_FOR);
     let moves = hit < ui::FIXED || matches!(hit, ui::UPDATE | ui::MAC_OFFER | ui::MAC_OFFER_DISMISS | ui::BUILD);
-    moves && slid.is_some_and(|t| at.saturating_duration_since(t) < SLID_FOR)
+    moves && just(slid) || just(unsheeted)
 }
 
 /// Display asks over this screen about the system in the other slot or the one being tried, and the
@@ -1096,6 +1098,7 @@ fn main() {
     let mut drag: Option<Drag> = None;
     // when the cards over the tiles last moved what stands under them (`slid_under`)
     let mut slid: Option<Instant> = None;
+    let mut unsheeted: Option<Instant> = None;
     let mut home = bento::Home::new();
     let mut pull: Option<pull::Pull> = None;
     // the pull's frames for the log (how many, the first's time and the longest, ms)
@@ -1567,6 +1570,10 @@ fn main() {
                 let next_offer = filter_dismissed_offer(mac_offer::Offer::read(), &mut dismissed_offer);
                 let mac_offer_moved = take_mac_offer(&mut home, &mut s, next_offer);
                 let build_moved = take_build(&mut home, &mut s, violet::faceplate::building::read(), boot_at);
+                // (not for the tiles alone: their order can differ at each return)
+                if update_moved || mac_offer_moved || build_moved {
+                    slid = Some(Instant::now());
+                }
                 // the games their owner put on Home in the Arcade (or took off) since
                 home.layout.games=games::read();
                 if !layout_externally_updated {
@@ -1763,9 +1770,6 @@ fn main() {
                 let next_offer = filter_dismissed_offer(mac_offer::Offer::read(), &mut dismissed_offer);
                 let moved = take_mac_offer(&mut home, &mut s, next_offer)
                     | take_build(&mut home, &mut s, violet::faceplate::building::read(), boot_at);
-                if moved {
-                    slid = Some(Instant::now());
-                }
                 if !deferred_layout_reload && !layout_externally_updated {
                     install_arrival_pending |= record_home_installations(&mut home.layout, &installed);
                 }
@@ -1774,6 +1778,9 @@ fn main() {
                     grid.set(0.0);
                 }
                 s.apps = home.layout.visible(&installed, visit);
+                if moved || prev_snap.apps != s.apps {
+                    slid = Some(Instant::now());
+                }
                 home.layout.read_names(s.apps.iter().map(|a| a.name.as_str()));
                 let visual_differs = prev_snap.differs_from(&home, &s, look_changed)
                     || moved
@@ -2347,7 +2354,7 @@ fn main() {
                 // catches a coasting list; drawing the tile pressed at rest over the moving frame
                 // was a flash)
                 if home.editing || caught || pull.is_some() { s.pressed = None; break 'down_arm; }
-                s.pressed = home.hit_with(&s, e.x, e.y).filter(|&i| home.searching || !slid_under(i, slid, Instant::now()));
+                s.pressed = home.hit_with(&s, e.x, e.y).filter(|&i| home.searching || !slid_under(i, slid, unsheeted, Instant::now()));
                 // (9 Dec) the agent's key (or the bar's microphone) pressed: it grows as the
                 // island does under a finger and settles back when it is let go (key.rs `pulse_at`)
                 if let Some(l) = home.key_layout(&s).filter(|_| matches!(s.pressed, Some(ui::AGENT_KEY) | Some(ui::AGENT_MIC))) {
@@ -3965,7 +3972,11 @@ fn main() {
             let prev_update = s.update.clone();
             let prev_mac_offer = s.mac_offer.clone();
             let next_offer = filter_dismissed_offer(update.mac_offer, &mut dismissed_offer);
+            let had_sheet = s.offer_sheet.is_some();
             let mut moved = take_mac_offer(&mut home, &mut s, next_offer);
+            if had_sheet && s.offer_sheet.is_none() {
+                unsheeted = Some(Instant::now());
+            }
             if full {
                 moved |= take_update(&mut home, &mut s, update.update);
                 moved |= take_polled_build(&mut home, &mut s, update.build, (snap_epoch, apps_epoch), boot_at);
@@ -4033,6 +4044,8 @@ fn main() {
                     home.draw(&mut c, &fonts, &s, band);
                     home.still = false;
                     show(&mut c, &mut screen, band, &home, &s);
+                    // (what a card says may have changed: Home is drawn whole once at Done)
+                    owe_draw = true;
                 } else {
                     // (behind an application, or under one closing over it)
                     draw_settled(&mut c, &mut s, &home, &glance, &mut screen, &mut stage);
@@ -5163,12 +5176,14 @@ mod preview {
         let t = std::time::Instant::now();
         let late = t + super::SLID_FOR;
         for i in [0, 7, ui::UPDATE, ui::MAC_OFFER, ui::MAC_OFFER_DISMISS, ui::BUILD] {
-            assert!(super::slid_under(i, Some(t), t) && super::slid_under(i, Some(t), late - std::time::Duration::from_millis(1)));
-            assert!(!super::slid_under(i, Some(t), late) && !super::slid_under(i, None, t));
+            assert!(super::slid_under(i, Some(t), None, t) && super::slid_under(i, Some(t), None, late - std::time::Duration::from_millis(1)));
+            assert!(!super::slid_under(i, Some(t), None, late) && !super::slid_under(i, None, None, t));
         }
         // what stands over the tiles did not move
         for i in [ui::AGENT_KEY, ui::AGENT_MIC, ui::LOCK, ui::SETUP, super::bento::SEARCH, super::bento::ASK, super::bento::CLEAR] {
-            assert!(!super::slid_under(i, Some(t), t));
+            assert!(!super::slid_under(i, Some(t), None, t));
+            // but a sheet that closed by itself had its keys over it
+            assert!(super::slid_under(i, None, Some(t), t) && !super::slid_under(i, None, Some(t), late));
         }
     }
 
