@@ -303,6 +303,8 @@ final class AgentModel: ObservableObject {
     private var pythonAfterRestart: Bool { pythonRestartPeer != nil && pythonRestartPeer == phone?.key }
     @Published private(set) var phoneArch: String?
     @Published private(set) var phoneSupportsStagedOffers = false
+    /// From its latest hello, kept while it is away.
+    @Published private(set) var ownerOSPhone: OwnerOSPhone?
     @Published private(set) var phoneVersion: Int = 0
     @Published private(set) var overlayEnrolled = false
     @Published private(set) var overlayBaseHex: String?
@@ -2616,6 +2618,7 @@ final class AgentModel: ObservableObject {
                 phoneHelloDone = false
             }
             online = up
+            if let key = phone?.key { host.ownerOS.linkChanged(key) }
             idleSince = up ? nil : Date()
             refreshLocalModels()
             if up { start() }
@@ -3215,11 +3218,33 @@ final class AgentModel: ObservableObject {
         return true
     }
 
+    /// What OwnerOSInstaller needs of this phone's link.
+    var ownerOSLink: OwnerOSInstaller.Link {
+        OwnerOSInstaller.Link(
+            ready: online && phoneHelloDone, phone: ownerOSPhone, piece: Self.bulkPiece,
+            sendPiece: { [link = link!] offset, bytes in
+                var body = Data()
+                withUnsafeBytes(of: UInt32(offset).littleEndian) { body.append(contentsOf: $0) }
+                body.append(bytes)
+                link.send(kind: OwnerOSTransfer.kind, body, bulk: true)
+            },
+            dropPieces: { [link = link!] range in
+                link.dropBulk { kind, body in
+                    guard kind == OwnerOSTransfer.kind else { return false }
+                    let offset = body.prefix(4).enumerated().reduce(0) { $0 | Int($1.element) << (8 * $1.offset) }
+                    return range.contains(offset)
+                }
+            })
+    }
+
     private func phoneMessage(_ o: [String: Any]) {
         switch o["t"] as? String {
         case "accept_offer", "dismiss_offer", "offer_status":
             let arch = phoneArch ?? phone?.architecture ?? "aarch64"
             host.promotionService.handlePhoneMessage(o, fromPhoneKey: phone?.key, targetArch: arch)
+            if let key = phone?.key { host.ownerOS.receive(o, phoneKey: key) }
+        case "os_need", "os_cancel":
+            if let key = phone?.key { host.ownerOS.receive(o, phoneKey: key) }
         case "phone_state_changed":
             if let p = phone, p.relay != PhoneLink.emulatorRelay, host.physicalPhone?.key == p.key,
                let gen = PhoneTwinSyncEngine.parseUInt64(o["generation"]) {
@@ -3320,6 +3345,7 @@ final class AgentModel: ObservableObject {
                 }
             }
             if o["version"] != nil {
+                ownerOSPhone = OwnerOSPhone(hello: o)
                 phoneHello = true
                 phoneHelloDone = true
                 runQueuedMission()
@@ -3342,8 +3368,10 @@ final class AgentModel: ObservableObject {
                     host.promotionService.flushQueuedOffers(
                         forPhoneKey: peer,
                         macName: macName,
-                        baseVersion: baseVersion
+                        baseVersion: baseVersion,
+                        osRefusal: ownerOSPhone?.refusal
                     )
+                    host.ownerOS.phoneReady(peer)
                 }
             }
         case "ensure_python":

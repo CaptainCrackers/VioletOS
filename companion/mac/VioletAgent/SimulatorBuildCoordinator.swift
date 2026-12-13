@@ -383,6 +383,7 @@ final class SimulatorBuildCoordinator {
     /// - `.app`: streams & installs live over PhoneLink via `host.sendAppToPhysicalViolet`.
     /// - `.osOverlay`: ensures P-256 key enrollment, builds `--release` ELF, signs canonical `VOVL1\0`
     ///   payload, and streams `overlay_install` + `0x30` chunks + `overlay_install_end`.
+    /// - `.osFull`: builds, signs and sends a whole system (OwnerOSInstaller.swift).
     func executeAcceptedOffer(
         promotion: StagedPromotion,
         phoneKey: String,
@@ -565,17 +566,7 @@ final class SimulatorBuildCoordinator {
             }
 
         case .osFull:
-            DispatchQueue.main.async {
-                guard let tenant = host.tenants[phoneKey], tenant.online else {
-                    done(false, "Violet phone is offline. Full OS promotion requires a connected A/B Fogona handset.")
-                    return
-                }
-                guard LocalMacOverlaySigner.buildArch(from: targetArch) == "aarch64" else {
-                    done(false, "Full custom OS OTA is only supported on A/B aarch64 handsets (disabled on slot-A-only armv7 devices).")
-                    return
-                }
-                done(false, "Full custom OS OTA transfer is not yet wired; use per-app OS overlays for live promotion.")
-            }
+            host.ownerOS.start(promotion, phoneKey: phoneKey, done: done)
         }
     }
 

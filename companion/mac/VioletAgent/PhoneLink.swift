@@ -343,6 +343,11 @@ final class PhoneLink {
 
     private var bulkQueue: [Data] = []
 
+    /// Forget bulk records that have not left yet.
+    func dropBulk(_ unwanted: (_ kind: UInt8, _ body: Data) -> Bool) {
+        bulkQueue.removeAll { unwanted($0.first ?? 0, $0.dropFirst()) }
+    }
+
     private func sendNow(_ plain: Data) {
         guard let s = session else { return }
         let sealed = s.seal(plain)

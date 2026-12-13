@@ -52,6 +52,9 @@ final class HostModel: ObservableObject {
     let buildServices = HostBuildServices()
     let promotionService: PromotionService
     let simulatorBuildCoordinator: SimulatorBuildCoordinator
+    private(set) lazy var ownerOS = OwnerOSInstaller(
+        promotions: promotionService, support: support, log: { [weak self] in self?.log($0) },
+        link: { [weak self] in self?.tenants[$0]?.ownerOSLink })
     let phoneTwinSync: PhoneTwinSyncEngine
     var legacyWorkspaceOwner: String? { saved.legacyWorkspaceOwner }
     private let logLock = NSLock()
@@ -279,6 +282,7 @@ final class HostModel: ObservableObject {
             tenant.sendPhoneJSON(payload)
             return true
         }
+        _ = ownerOS // goes on with a system that was on its way when the app last ended
         phoneTwinSync.transport = self
         phoneTwinSync.applier = Emulator.shared
 
@@ -604,6 +608,7 @@ final class HostModel: ObservableObject {
 
     /// Offers a staged draft to the paired physical Violet phone (or queues it cleanly if offline).
     /// - `.osOverlay` / `.osFull`: always sends `staged_offer` (state `.offered`); live signed transfer runs on phone `accept_offer`.
+    ///   `.osFull` only to a phone whose hello says it takes one, and from a checkout.
     /// - `.app`: sends `staged_offer` if the phone advertised `staged_offers: true` in `hello`; otherwise installs live immediately.
     func promoteDraftToPhysicalPhone(id: String, done: @escaping (Bool, String) -> Void) {
         guard let physical = DeviceCoexistence.explicitSendToVioletTarget(phones: saved.phones),
@@ -617,6 +622,13 @@ final class HostModel: ObservableObject {
         }
         let macName = Host.current().localizedName ?? "Your Mac"
         let baseVersion = tenant.phoneVersion
+        // A phone that is away may come back with another system: its next hello decides then.
+        let osLink = tenant.ownerOSLink
+        if promo.kind == .osFull, let why = OwnerOSInstaller.refusal(promo, phone: osLink.ready ? osLink.phone : nil) {
+            promotionService.markFailed(id: id, error: why)
+            done(false, why)
+            return
+        }
         if !tenant.online {
             do {
                 _ = try promotionService.offerToPhone(
@@ -663,6 +675,8 @@ final class HostModel: ObservableObject {
                             host: self
                         )
                         done(true, "Building \(offered.title) for \(physical.displayName)…")
+                    } else if promo.kind == .osFull {
+                        done(true, "Continue on \(physical.displayName). Your Mac then builds the system and sends it.")
                     } else {
                         done(true, "Sent offer for \(offered.title) to \(physical.displayName). Tap Install on your phone.")
                     }
@@ -1279,6 +1293,7 @@ final class HostModel: ObservableObject {
     func stop() {
         timer?.invalidate()
         timer = nil
+        ownerOS.appEnds()
         // a download the next launch takes up again ends with the app (its partial files stay); any other is left
         // to finish by itself, as before
         if onboarding.record.path?.wantsLocal == true, !onboarding.record.localPaused {
