@@ -41,6 +41,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT / "targets/qemu"))
 import home_grid
 import run
+import usb_access
 
 APPS = ROOT / "targets/qemu/bench-apps"
 
@@ -135,8 +136,12 @@ def moto_once(port):
         # Right after a boot the Open Runtime may not take a push yet: try for a while.
         for attempt in range(10):
             with binary.open("rb") as f:
-                if subprocess.run([tool, "open-push=loadgen"], stdin=f, env=env, capture_output=True).returncode == 0:
-                    break
+                pushed = subprocess.run([tool, "open-push=loadgen"], stdin=f, env=env, capture_output=True)
+            if pushed.returncode == 0:
+                break
+            refused = usb_access.refusal(pushed.returncode, pushed.stderr)
+            if refused:
+                raise SystemExit(refused)
             time.sleep(3)
         else:
             raise SystemExit("the phone did not take the load program (open-push)")

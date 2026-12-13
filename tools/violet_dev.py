@@ -39,6 +39,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
+import usb_access
+
 # ---------------------------------------------------------------------------
 # Constants (matching VioletOS USB, manifest, VBDL1, and Fogona invariants)
 # ---------------------------------------------------------------------------
@@ -233,6 +235,9 @@ class StatusCheckResult:
     faults: Dict[str, str]
     home_seen: bool
     summary_lines: Tuple[str, ...] = ()
+    # The supervisor's own health check passed, and the phone keeps its log back: USB access
+    # is off, so Home's lines never come.
+    healthy_unseen: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -1381,6 +1386,14 @@ def run_push(args: argparse.Namespace) -> int:
     target_dev = select_fogona_device(discovered, location=args.location)
     fh_bin = ensure_fogona_host(repo_root=repo_root, explicit=args.fogona_host)
 
+    # Before the build: a phone that will refuse the push says so now.
+    status = subprocess.run(
+        [str(fh_bin), "--location", target_dev.location_hex, "status"], capture_output=True, timeout=40
+    )
+    needed = usb_access.needed(status.stdout)
+    if needed:
+        raise DevToolError(needed)
+
     t0 = time.monotonic()
     cargo, cargo_env = _load_aarch64_cargo_env(repo_root)
     cargo_cmd = [str(cargo), *plan["cargo_cmd"][1:]]
@@ -1430,6 +1443,9 @@ def run_push(args: argparse.Namespace) -> int:
     )
     proc = subprocess.run(cmd, input=payload, capture_output=True, timeout=180)
     if proc.returncode != 0:
+        refused = usb_access.refusal(proc.returncode, proc.stderr)
+        if refused:
+            raise DevToolError(refused)
         err = (proc.stderr or proc.stdout or b"").decode("utf-8", errors="replace").strip()
         raise DevToolError(f"fogona-host {push_arg} failed (exit {proc.returncode}): {err}")
     t_push = time.monotonic() - t_push0
@@ -1620,6 +1636,7 @@ def parse_fogona_status(status_text: str) -> StatusCheckResult:
         faults=faults,
         home_seen=home_seen,
         summary_lines=summary,
+        healthy_unseen=bool(usb_access.needed(status_text)) and usb_access.value(status_text, "healthy") == 1,
     )
 
 
@@ -1915,6 +1932,13 @@ def run_handset(args: argparse.Namespace) -> int:
                 print(
                     f"violet-dev handset: HEALTHY (serial={serial}, Home up, 0 faults, "
                     f"total {total:.1f} s).",
+                    flush=True,
+                )
+                return 0
+            if res.healthy_unseen:
+                print(
+                    f"violet-dev handset: HEALTHY (serial={serial}, 0 faults, total {time.monotonic() - t0:.1f} s). "
+                    f"Home not checked. {usb_access.needed(proc.stdout)}",
                     flush=True,
                 )
                 return 0
