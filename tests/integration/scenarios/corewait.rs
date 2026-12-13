@@ -158,9 +158,9 @@ struct TrialWatchdog {
 /// One start of the Moto G Play as its AP watchdog sees it, second by
 /// second: `alive` is whether the supervisor's health check runs then,
 /// `on_trial` what Storage's page or the loader says, `mark` the last answer
-/// to a mark request (0 none, 1 or 2 marked, 3 refused). Returns when the phone resets (30 s after the last
+/// to a mark request (0 none, 1 or 2 marked, 3 refused, 4 a try that is held). Returns when the phone resets (30 s after the last
 /// service), and whether the watchdog was switched off.
-fn fogona_start(seconds: u64, alive: impl Fn(u64) -> bool, on_trial: impl Fn(u64) -> bool, mark: impl Fn(u64) -> u32) -> (Option<u64>, bool) {
+pub fn fogona_start(seconds: u64, alive: impl Fn(u64) -> bool, on_trial: impl Fn(u64) -> bool, mark: impl Fn(u64) -> u32) -> (Option<u64>, bool) {
     const HZ: u64 = 19_200_000;
     let (mut w, mut served) = (TrialWatchdog::default(), 0);
     for s in 0..seconds {
@@ -187,6 +187,9 @@ fn fogona_resets_a_start_that_stops_or_a_trial_that_never_becomes_healthy() {
     for (trial, answer) in [(true, 2), (false, 1)] {
         assert_eq!(fogona_start(hour, always, |_| trial, after(20, answer)), (None, true));
     }
+    // A try that has run as well is not marked, and has no limit either; before that it is a trial.
+    assert_eq!(fogona_start(24 * hour, always, always, after(20, 4)), (None, true));
+    assert_eq!(fogona_start(hour, |s| s < 12, always, after(20, 4)), (Some(41), false));
     // A refused mark leaves a RAM trial's image alone. A known trial has a
     // failed disk then: the timer stays on while the request is repeated,
     // and one that never succeeds ends at the limit.

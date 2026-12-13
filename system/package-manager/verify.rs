@@ -515,6 +515,11 @@ mod root {
     unsafe extern "C" fn ota_mark_result(ok: bool, now: u32, second: u32) {
         (*core::ptr::addr_of_mut!(MARK)).result(ok, now, second)
     }
+    /// The answer was that this start is a try (ota.rs `Mark::hold`).
+    #[no_mangle]
+    unsafe extern "C" fn ota_mark_hold() {
+        (*core::ptr::addr_of_mut!(MARK)).hold()
+    }
 }
 
 // Host tests (system/package-manager/test_verify.sh): the real BearSSL built

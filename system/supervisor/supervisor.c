@@ -409,6 +409,7 @@ extern unsigned ota_system_version(void);
 extern void ota_mark_restart(void);
 extern bool ota_mark_due(bool healthy, unsigned now);
 extern void ota_mark_result(bool ok, unsigned now, unsigned second);
+extern void ota_mark_hold(void);
 // The floor record of the catalog parse() accepted last.
 static const unsigned char *catalog_floors;
 static unsigned catalog_floor_bytes;
@@ -3799,8 +3800,11 @@ void root_main(seL4_BootInfo *bi) {
               unsigned result[12] = {0};
               fg_mark_attempts++;
               bool ok = ota_storage(0x4f54414b, 0, 0, result);
-              fg_mark_result = ok ? 1 + result[0] : 3;
-              ota_mark_result(ok, ticks(), freq);
+              // A system that is only tried is held, not marked: the next
+              // restart goes back unless its owner keeps it (Display).
+              fg_mark_result = trial_mark_result(ok, result[0]);
+              ota_mark_result(fg_mark_result != TRIAL_MARK_FAILED, ticks(), freq);
+              if (fg_mark_result == TRIAL_MARK_HELD) ota_mark_hold();
 #else
               ota_mark_result(ota_storage(0x4f54414b, 0, 0, 0), ticks(), freq);
 #endif

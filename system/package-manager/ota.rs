@@ -157,6 +157,8 @@ pub fn note_version(n: &[u8; NOTE]) -> Option<u32> {
 pub struct Mark {
     healthy: bool,
     done: bool,
+    /// It answered that the slot is only tried: it is not marked.
+    held: bool,
     tries: u32,
     next: u32,
 }
@@ -165,11 +167,15 @@ pub struct Mark {
 pub const MARK_TRIES: u32 = 8;
 impl Mark {
     pub const fn new() -> Mark {
-        Mark { healthy: false, done: false, tries: 0, next: 0 }
+        Mark { healthy: false, done: false, held: false, tries: 0, next: 0 }
     }
     /// The components (re)start: not healthy again until they have run so.
+    /// That a try ran well is known to Storage's memory alone, so a Storage
+    /// that started again is asked again.
     pub fn restart(&mut self) {
         self.healthy = false;
+        self.done &= !self.held;
+        self.held = false;
         self.tries = 0;
     }
     /// Whether to ask Storage now. `healthy`: the health period has passed
@@ -193,6 +199,10 @@ impl Mark {
         self.tries += 1;
         // 4, 8, 16 then 32 s between requests.
         self.next = now.wrapping_add(second.saturating_mul(2 << self.tries.min(4)));
+    }
+    /// The answer was that this start is a try, which Storage holds unmarked.
+    pub fn hold(&mut self) {
+        self.held = self.done;
     }
     pub fn done(&self) -> bool {
         self.done

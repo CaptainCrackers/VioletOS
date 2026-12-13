@@ -9,3 +9,4 @@ int violet_fogona_trial_watchdog(struct trial_watchdog *w, unsigned long long no
                                  _Bool on_trial, unsigned mark) {
   return trial_watchdog_step(w, now, second, on_trial, mark);
 }
+unsigned violet_fogona_mark_result(_Bool ok, unsigned answer) { return trial_mark_result(ok, answer); }
