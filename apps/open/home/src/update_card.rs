@@ -366,10 +366,10 @@ pub fn start_in_place_update(version_hint: u32) {
     }
     let _ = violet::sys(&format!("set ui.update start|{version_hint}"));
     std::thread::spawn(move || {
-        let _ = violet::sys("wakelock on");
+        let _ = violet::sys("wakelock 1");
         let res = run_in_place_ota(url);
         let _ = std::fs::remove_file(STAGING);
-        let _ = violet::sys("wakelock off");
+        let _ = violet::sys("wakelock 0");
         IN_FLIGHT.store(false, Ordering::SeqCst);
         match res {
             Ok(v) => {
