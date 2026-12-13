@@ -1025,6 +1025,7 @@ class AssembleReleaseAppToolchainTests(unittest.TestCase):
              mock.patch.object(ara.bundle_runtime, "bundle_runtime"), \
              mock.patch.object(ara.sparkle_framework, "cmd_embed", return_value=0), \
              mock.patch.object(ara.sparkle_framework, "validate_app_bundle", return_value=[]), \
+             mock.patch.object(ara.mac_whats_new, "prepare"), \
              mock.patch.object(ara.snm, "sign_bundle_inside_out", side_effect=fake_sign_inside_out), \
              mock.patch.object(ara.subprocess, "run", side_effect=fake_subproc):
             ara.assemble_app(
@@ -1137,6 +1138,7 @@ class AssembleReleaseAppToolchainTests(unittest.TestCase):
                  mock.patch.object(ara.bundle_runtime, "bundle_runtime"), \
                  mock.patch.object(ara.sparkle_framework, "cmd_embed", return_value=0), \
                  mock.patch.object(ara.sparkle_framework, "validate_app_bundle", return_value=[]), \
+             mock.patch.object(ara.mac_whats_new, "prepare"), \
                  mock.patch.object(ara.subprocess, "run", side_effect=fake_subproc):
                 ara.assemble_app(
                     built_app=built_app,

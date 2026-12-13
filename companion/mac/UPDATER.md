@@ -73,3 +73,56 @@ swiftc -parse-as-library companion/mac/VioletAgent/UpdaterPolicy.swift companion
 # 3. End-to-end signed staging update test (up-to-date, checks disabled, bad feed & archive signatures, failed download, successful signed DMG install & relaunch)
 /usr/bin/python3 companion/mac/scripts/test_staging_update.py
 ```
+
+## Mac What's new
+
+The public release build paths `scripts/build_release_app.sh` and
+`tools/release_pipeline.py` prepare Mac notes automatically during assembly,
+before signing. They require a clean checkout, record the source commit before
+compilation, and refuse changes during the build. `VioletSourceCommit` binds the
+compiled app to that source. Signing checks the stamp and bundled notes again.
+Dev builds and Dev Preview assembly use no model or network for notes.
+
+The Mac baseline is independent of OS tags. The checked receipt in
+`companion/mac/releases/public-baseline.json` contains the previous public Mac
+release metadata and its evidence URL. Default preparation and signing compare
+its version, build and source commit with the live public Mac manifest. Refresh
+this receipt from the verified public manifest after every public release. Its
+source must be an ancestor of the current source and its version/build must be
+older. A verified baseline permits gaps in build numbers.
+
+On the release machine, the existing `codex exec --sandbox read-only` flow
+selects up to three newly reachable Mac features, corresponding Studio pictures,
+short titles and single sentences. A second model invocation challenges each
+claim against shipping code, exact UI labels, packaging and the public baseline.
+The complete Mac commit history in that range is supplied. Claude is the fallback
+if Codex is missing, fails, times out, or produces invalid notes. Each invocation
+has a ten minute timeout. Oversized history stops with an explicit error so a
+reviewer can provide notes with a verified range rather than silently truncate it.
+
+Finished JSON is cached under `build/mac-whats-new/<version>-<build>-<SHA>.json`
+and bundled as `Contents/Resources/whats-new.json` with the existing Studio PNGs.
+The schema includes version, build, date, exact source commit and verified public
+baseline. Zero features is a valid, explicit result. The app reads these resources
+offline. No AI or network is needed on a customer's Mac.
+
+For editorial review, inspect the cached JSON and compare the claims with the
+actual source and baseline. Set `VIOLET_MAC_WHATS_NEW_NOTES` to the absolute path
+of the reviewed JSON to override generation. The override must retain the exact
+release version, build, source commit and baseline provenance. Invalid, missing,
+stale or mismatched overrides fail preparation. Source changes require fresh
+notes. Never copy a draft from another source commit and relabel it as reviewed.
+
+To prepare with a previously verified public receipt while offline, set
+`VIOLET_MAC_WHATS_NEW_BASELINE` to its absolute path. This explicitly selects that
+verified baseline and skips the live manifest lookup. Confirm its evidence and
+publication before using it. The same setting must be present during signing.
+
+If provider access is unavailable, recover the release machine's Codex/Claude
+login or supply a reviewed override. Preparation stops visibly and does not
+silently ship missing notes. Empty notes ship an explicit empty feature list.
+A malformed bundle, absent illustration, stale version/build, dirty source, or
+changed public baseline stops signing. To diagnose an assembled bundle offline,
+run `python3 companion/mac/scripts/mac_whats_new.py validate --app /path/to/App.app`.
+This command validates bundle contents without approving source provenance for
+signing. The signer performs that additional check.

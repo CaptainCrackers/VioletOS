@@ -27,6 +27,7 @@ import companion_accounts  # noqa: E402
 import shield_models  # noqa: E402
 import sign_and_notarize_macos as snm  # noqa: E402
 import sparkle_framework  # noqa: E402
+import mac_whats_new  # noqa: E402
 from mac_build_utils import clear_xattrs, clone_dir, sha256_file  # noqa: E402
 
 try:
@@ -262,6 +263,18 @@ def assemble_app(
             info_after["VioletAgentProfile"] = preview_profile
         plist_path.write_bytes(plistlib.dumps(info_after))
 
+    # Public release notes are generated and checked before either ad-hoc or Developer ID signing.
+    # Preview builds stay repeatable and offline. They may supply a local fixture explicitly.
+    if not (preview_bundle_id or preview_profile or preview_display_name):
+        baseline_override = os.environ.get("VIOLET_MAC_WHATS_NEW_BASELINE")
+        notes_override = os.environ.get("VIOLET_MAC_WHATS_NEW_NOTES")
+        mac_whats_new.prepare(
+            out_app,
+            baseline_path=Path(baseline_override) if baseline_override else None,
+            override=Path(notes_override) if notes_override else None,
+            verify_live=not bool(baseline_override),
+            repo=repo_root,
+        )
     clear_xattrs(out_app)
 
     if not skip_codesign:
