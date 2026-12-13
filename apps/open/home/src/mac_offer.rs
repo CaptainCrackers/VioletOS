@@ -563,6 +563,12 @@ mod tests {
     }
 
     #[test]
+    fn homes_manifest_names_the_offers_file() {
+        let tmp = include_str!("../manifest.txt").lines().find_map(|l| l.strip_prefix("tmp:")).unwrap();
+        assert!(tmp.split_whitespace().any(|n| OFFER_TMP_PATH == format!("/tmp/{n}")));
+    }
+
+    #[test]
     fn room_and_dismiss_target_geometry() {
         let _ = show(None);
         assert_eq!(room(), 0.0);

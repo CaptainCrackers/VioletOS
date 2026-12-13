@@ -3731,6 +3731,8 @@ mod tests {
             let name = path.strip_prefix("/data/").unwrap();
             assert!(name == "agent" || name.starts_with("agent."), "{path}: another owner's name");
         }
+        let tmp = include_str!("../manifest.txt").lines().find_map(|l| l.strip_prefix("tmp:")).unwrap();
+        assert!(tmp.split_whitespace().any(|n| super::OFFER_TMP_PATH == format!("/tmp/{n}")), "the manifest does not name the offer's file");
         assert_eq!(super::custom_os_value(r#"{"mac_name":"Studio Mac","title":"Blue Home"}"#).as_deref(), Some("Studio~Mac|Blue~Home"));
         assert_eq!(super::custom_os_value("not json"), None);
         assert!(super::overlay_active("enrolled=1 mac=StudioMac arch=aarch64 base=00 probation=0 active=home:7 rollbacks=0"));

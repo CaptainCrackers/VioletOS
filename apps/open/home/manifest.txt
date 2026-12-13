@@ -1,4 +1,5 @@
 # What Home may use (runtime/open/policy.rs; packed into /apps/.manifests by tools/build_initfs.py).
 caps: net system
 # /tmp/.home-under: the picture Home leaves for the agent's pairing card over it (violet::faceplate::under).
-tmp: .faceplate-ask .faceplate-open .faceplate-suggestion .home-tiles .home-under .ui-tree-home.json
+# /tmp/.agent-offer.json: what the Mac offers, from the Agent (src/mac_offer.rs).
+tmp: .agent-offer.json .faceplate-ask .faceplate-open .faceplate-suggestion .home-tiles .home-under .ui-tree-home.json
