@@ -340,5 +340,6 @@ The handset image and handset tests need the factory files and run locally. The 
 - [Cellular](docs/cellular.md), [Biometrics](docs/biometrics.md) and [GPU, video and the display engine](docs/gpu-video.md): what the device has, what VioletOS drives of it, and why the rest is not done.
 - [Shield data](docs/shield-data.md) and [Shield pairing](docs/shield-pairing.md): collecting real traces, and enrolling a companion's key.
 - [Verified boot](docs/verified-boot.md): what the loader checks on QEMU, and why the handset stays unlocked and unverified.
+- [Locking the Moto G Play's bootloader to its owner's key](docs/fogona-bootloader-lock.md): a plan, not a feature: what is known, what has to be built first, and the order to try it in.
 - [Encryption at rest](docs/encryption-at-rest.md): `/data` and the installed apps under the passcode, and what the handset's root key is not.
 - The original design-review slides: [complete lifecycle stack](docs/violetos-complete-lifecycle-stack.png), [folders and layers](docs/violetos-folders-layer-cake.png), [Runtime contract and updates](docs/violetos-runtime-contract-updates.png) and the [earlier proposed stack](docs/proposed-violetos-stack.png).
