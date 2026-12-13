@@ -669,6 +669,13 @@ def main() -> int:
     build = str(info["CFBundleVersion"])
     min_macos = str(info.get("LSMinimumSystemVersion", "15.0"))
     source_commit = args.source_commit or git_head_commit(repo_dir)
+    # Refuse stale/absent notes before copying, signing or contacting notarization.
+    import mac_whats_new
+    if source_commit != mac_whats_new.source_identity(repo_dir):
+        raise SystemExit("--source-commit must identify the clean current release source")
+    if version != str(info["CFBundleShortVersionString"]):
+        raise SystemExit("--version must match the compiled app version")
+    notes = mac_whats_new.verify_for_signing(src_app, source_commit, repo=repo_dir)
 
     work_app = out_dir / "Violet Agent.app"
     dmg_name = f"Violet-Agent-{version}-macos-{args.arch}.dmg"
@@ -792,6 +799,7 @@ def main() -> int:
         "arch": args.arch,
         "min_macos": min_macos,
         "source_commit": source_commit,
+        "whats_new": {"baseline": notes["baseline"], "features": len(notes["features"])},
         "filename": dmg_name,
         "sha256": dmg_sha,
         "size_bytes": dmg_size,

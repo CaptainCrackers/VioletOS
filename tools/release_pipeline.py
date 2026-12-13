@@ -134,6 +134,9 @@ def _read_external_notary_seconds(steps_path: Path) -> tuple[list[dict[str, Any]
 
 
 def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
+    sys.path.insert(0, str(MAC_SCRIPTS))
+    import mac_whats_new
+    release_source = mac_whats_new.source_identity(REPO_ROOT)
     t_pipeline_start = time.monotonic()
     build_dir = REPO_ROOT / "build"
     derived_data = Path(args.derived_data).resolve()
@@ -269,6 +272,8 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
     built_app = derived_data / "Build" / "Products" / "Release" / "Violet Agent.app"
     if not built_app.is_dir():
         raise SystemExit(f"Built Release app not found at {built_app}")
+
+    mac_whats_new.stamp_build(built_app, release_source, repo=REPO_ROOT)
 
     # Stage 2a: Single-pass APFS assembly (skipping intermediate ad-hoc sign when sign_and_notarize_macos signs inside-out!)
     asm_cmd = [

@@ -30,6 +30,8 @@ if [[ "$FETCH_FLAG" = "1" ]]; then
   ASM_FETCH_ARG="--fetch"
 fi
 
+SOURCE_COMMIT="$(/usr/bin/python3 "$SCRIPT_DIR/mac_whats_new.py" source)"
+
 echo "Staging pinned Sparkle 2 framework and tools..."
 /usr/bin/python3 "$SCRIPT_DIR/sparkle_framework.py" stage "$SPARKLE_STAGE" $STAGE_FETCH_ARG --tools
 
@@ -85,6 +87,8 @@ if [[ ! -d "$BUILT_APP" ]]; then
   echo "ERROR: Built app not found at $BUILT_APP" >&2
   exit 1
 fi
+
+/usr/bin/python3 "$SCRIPT_DIR/mac_whats_new.py" stamp-build --app "$BUILT_APP" --source-commit "$SOURCE_COMMIT"
 
 EMULATOR_CACHE="${VIOLET_EMULATOR_CACHE:-$REPO_ROOT/build/emulator-cache}"
 EMULATOR_IMAGE_DIR="${VIOLET_EMULATOR_IMAGE_DIR:-$REPO_ROOT/build/sel4/qemu-aarch64}"
