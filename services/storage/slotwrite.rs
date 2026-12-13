@@ -30,8 +30,18 @@
 //! - The manifest is held in memory until the switch, so a bundle the
 //!   supervisor refuses (`update check`) has changed nothing on the disk,
 //!   the inactive slot's metadata included.
-//! - A switch always makes the slot unbootable first and then active, so the
-//!   activated slot is a counted trial even if it was proven before.
+//! - A switch to a written slot always makes it unbootable first and then
+//!   active, so the activated slot is a counted trial even if it was proven
+//!   before. Going back (below) makes it a counted trial too, in the same
+//!   change that activates it.
+//!
+//! Two things need the person's yes, which only the trusted UI in Display can
+//! record here (`Approvals`): installing a system their own Mac built (a
+//! manifest with key ID 3, system/package-manager/ota.rs), and going back to
+//! the proven system in the other slot without writing it (`go_back`). Both
+//! are held in memory and serve once. Until an owner's manifest is approved
+//! no sector of the other slot is written, so a system nobody said yes to
+//! does not cost the fallback.
 #![allow(dead_code)]
 
 #[path = "sha256.rs"]
@@ -74,10 +84,89 @@ pub enum Error {
     Digest,
     /// The running slot is still a trial: it must be marked successful first.
     Trial,
+    /// The person has not approved this.
+    Approval,
+    /// The other slot holds no proven system to go back to.
+    NoPrevious,
 }
 
 /// Most sectors hashed by one request, so Storage keeps answering others.
 pub const HASH_STEP: u32 = 2048;
+
+/// ota.rs OWNER_KEY_ID and OWNER_BLOCK: a manifest that carries its own key,
+/// and the bytes of it that an approval covers.
+pub const OWNER_KEY_ID: u32 = 3;
+pub const OWNER_BLOCK: usize = 224;
+fn owners(manifest: &Sector) -> bool {
+    manifest[4..8] == OWNER_KEY_ID.to_le_bytes()
+}
+
+/// The manifest sent for this update, which only `switch` writes to the disk,
+/// and what the person has approved since the phone started.
+pub struct Staged {
+    manifest: Option<Sector>,
+    /// The digest of the owner's manifest above, once approved.
+    approved: Option<[u8; 32]>,
+    /// Going back to the system in the other slot was approved.
+    back: bool,
+    /// The other slot was written, or made ready for it, since the phone started.
+    written: bool,
+}
+impl Staged {
+    const fn new() -> Staged {
+        Staged { manifest: None, approved: None, back: false, written: false }
+    }
+    /// A new manifest: whatever was approved was something else.
+    fn put(&mut self, manifest: Option<Sector>) {
+        *self = Staged { manifest, written: self.written, ..Staged::new() };
+    }
+    /// What an approval covers of the owner's manifest waiting for one.
+    pub fn owner(&self) -> Option<&[u8]> {
+        self.manifest.as_ref().filter(|m| owners(m)).map(|m| &m[..OWNER_BLOCK])
+    }
+    /// The person said yes to the owner's manifest whose digest this is.
+    pub fn approve(&mut self, digest: &[u8; 32]) -> Result<(), Error> {
+        let mut sha = Sha256::new();
+        sha.update(self.owner().ok_or(Error::Approval)?);
+        if &sha.finish() != digest {
+            return Err(Error::Approval);
+        }
+        self.approved = Some(*digest);
+        Ok(())
+    }
+    pub fn approved(&self) -> Option<[u8; 32]> {
+        self.approved
+    }
+    /// An owner's system may touch the disk only once it is approved.
+    fn permits(&self, manifest: &Sector) -> Result<(), Error> {
+        if owners(manifest) && self.approved.is_none() { Err(Error::Approval) } else { Ok(()) }
+    }
+}
+
+/// What Display asks of either updater about the person's two approvals
+/// (storage.rs), over its medium `M`.
+pub trait Approvals<M> {
+    fn staged(&mut self) -> &mut Staged;
+    /// Whether the other slot holds a system that ran here, marked itself
+    /// successful and has not been touched since the phone started, and the
+    /// running one is proven too.
+    fn can_go_back(&self, m: &mut M) -> Result<bool, Error>;
+    /// The person said yes to going back: good for one `go_back`.
+    fn approve_back(&mut self, m: &mut M) -> Result<(), Error> {
+        if !self.can_go_back(m)? {
+            return Err(Error::NoPrevious);
+        }
+        self.staged().back = true;
+        Ok(())
+    }
+    /// Spend that approval.
+    fn take_back(&mut self, m: &mut M) -> Result<(), Error> {
+        if !core::mem::take(&mut self.staged().back) {
+            return Err(Error::Approval);
+        }
+        if self.can_go_back(m)? { Ok(()) } else { Err(Error::NoPrevious) }
+    }
+}
 
 pub struct Updater {
     geo: Option<Geometry>,
@@ -86,15 +175,14 @@ pub struct Updater {
     guarded: bool,
     sha: Sha256,
     hashed: u32,
-    /// The manifest sent for this update, written to the disk only by `switch`.
-    pending: Option<Sector>,
+    staged: Staged,
 }
 
 impl Updater {
     /// `running` is the slot the bootloader started; without it nothing is allowed.
     pub fn new(geo: Option<Geometry>, running: Option<usize>) -> Updater {
         let ok = running.is_some_and(|r| r < 2) && geo.is_some_and(|g| g.sectors >= 2);
-        Updater { geo: if ok { geo } else { None }, running: running.unwrap_or(0), guarded: false, sha: Sha256::new(), hashed: 0, pending: None }
+        Updater { geo: if ok { geo } else { None }, running: running.unwrap_or(0), guarded: false, sha: Sha256::new(), hashed: 0, staged: Staged::new() }
     }
     /// The QEMU model: the slot the bootloader recorded in slot_suffix.
     pub fn from_control(geo: Option<Geometry>, m: &mut impl Medium) -> Updater {
@@ -143,6 +231,7 @@ impl Updater {
         }
         if !self.guarded {
             let inactive = self.inactive();
+            self.staged.written = true;
             self.metadata(m, |c| c.set_unbootable(inactive))?;
             self.guarded = true;
         }
@@ -158,11 +247,14 @@ impl Updater {
         self.sha = Sha256::new();
         self.hashed = 0;
         if first == last && sectors.len() == 1 {
-            self.pending = Some(sectors[0]);
+            self.staged.put(Some(sectors[0]));
             return Ok(());
         }
         if first + sectors.len() as u32 > last {
             return Err(Error::Bounds);
+        }
+        if let Some(manifest) = &self.staged.manifest {
+            self.staged.permits(manifest)?;
         }
         if !self.guarded {
             self.guard(m)?;
@@ -209,7 +301,7 @@ impl Updater {
     /// The manifest sector: the last sector of the inactive slot.
     /// The one sent in this boot if there is one, else what the disk holds.
     pub fn manifest(&self, m: &mut impl Medium) -> Result<Sector, Error> {
-        if let Some(p) = self.pending.filter(|_| self.geo.is_some()) {
+        if let Some(p) = self.staged.manifest.filter(|_| self.geo.is_some()) {
             return Ok(p);
         }
         let mut out = [[0u8; 512]; 1];
@@ -232,19 +324,36 @@ impl Updater {
         if &self.digest(sectors)? != expect {
             return Err(Error::Digest);
         }
+        self.staged.permits(&self.manifest(m)?)?;
         self.guard(m)?;
-        if let Some(mut p) = self.pending {
+        if let Some(mut p) = self.staged.manifest {
             let at = self.lba(self.capacity() - 1, 1)?;
             m.write(at, &mut p).map_err(|_| Error::Io)?;
         }
         m.flush().map_err(|_| Error::Io)?;
         let (inactive, running) = (self.inactive(), self.running);
         self.metadata(m, |c| c.set_active(inactive, running).map(|_| true))?;
+        self.switched();
+        Ok(())
+    }
+    fn switched(&mut self) {
         // A later write must make the slot unbootable again first.
         self.guarded = false;
-        self.pending = None;
+        self.staged.put(None);
         self.sha = Sha256::new();
         self.hashed = 0;
+    }
+    /// Start the proven system in the other slot next, as it is, once the
+    /// person has approved that: a counted trial like any switch, in one
+    /// write of the metadata.
+    pub fn go_back(&mut self, m: &mut impl Medium) -> Result<(), Error> {
+        self.take_back(m)?;
+        let (inactive, running) = (self.inactive(), self.running);
+        self.metadata(m, |c| {
+            c.set_unbootable(inactive)?;
+            c.set_active(inactive, running).map(|_| true)
+        })?;
+        self.switched();
         Ok(())
     }
     /// The running system is healthy: stop the bootloader spending tries on it.
@@ -255,16 +364,31 @@ impl Updater {
     }
 }
 
+impl<M: Medium> Approvals<M> for Updater {
+    fn staged(&mut self) -> &mut Staged {
+        &mut self.staged
+    }
+    fn can_go_back(&self, m: &mut M) -> Result<bool, Error> {
+        let g = self.geo.ok_or(Error::Unavailable)?;
+        let s = m.read(g.control).map_err(|_| Error::Io)?;
+        let c = slot::Control::decode(&s).map_err(Error::Metadata)?;
+        let other = self.inactive();
+        Ok(!self.staged.written && c.slot(self.running).successful && c.slot(other).successful && c.bootable(other))
+    }
+}
+
 /// Backend for Fogona A<->B inactive-slot GPT OTA across UFS LUN 3 (`boot_a`)
 /// and LUN 5 (`boot_b`). The running slot is never touched during staging or
 /// read-back hashing; only `switch_to_target()` demotes it to proven fallback.
 pub trait FogonaSlotMedium {
     /// Whether the currently running slot is active and marked successful (read live from its GPT).
     fn running_proven(&mut self) -> Result<bool, ()>;
+    /// Whether the INACTIVE target slot is marked successful and not unbootable (read live from its GPT).
+    fn target_proven(&mut self) -> Result<bool, ()>;
     /// Mark the INACTIVE target slot unbootable (`0x80`, backup GPT then primary GPT)
     /// before writing any image sector. Must never touch the running slot.
     fn guard_target_unbootable(&mut self) -> Result<(), ()>;
-    /// Commit the A<->B switch after manifest write + flush:
+    /// Commit the A<->B switch after manifest write + flush, or to a proven target as it is:
     /// re-verify staged v4/`ARM\x64`/`FGIMAGE1` head on target, arm target as active
     /// counted trial (`0x37`), demote proven running slot to rollback fallback
     /// (`priority=2`, `active=0`, `successful=1` preserved), swap Qualcomm Type GUIDs
@@ -296,7 +420,7 @@ pub struct FogonaAbUpdater {
     guarded: bool,
     sha: Sha256,
     hashed: u32,
-    pending: Option<Sector>,
+    staged: Staged,
 }
 
 impl FogonaAbUpdater {
@@ -307,7 +431,7 @@ impl FogonaAbUpdater {
             guarded: false,
             sha: Sha256::new(),
             hashed: 0,
-            pending: None,
+            staged: Staged::new(),
         }
     }
     pub fn running(&self) -> Option<usize> {
@@ -382,11 +506,14 @@ impl FogonaAbUpdater {
         if first == last && count == 1 {
             let mut s = [0u8; 512];
             s.copy_from_slice(data);
-            self.pending = Some(s);
+            self.staged.put(Some(s));
             return Ok(());
         }
         if first + count > last {
             return Err(Error::Bounds);
+        }
+        if let Some(manifest) = &self.staged.manifest {
+            self.staged.permits(manifest)?;
         }
         if !self.guarded {
             if !self.proven(m)? {
@@ -396,6 +523,7 @@ impl FogonaAbUpdater {
                 return Err(Error::Order);
             }
             Self::validate_incoming_head(m, data, cap)?;
+            self.staged.written = true;
             m.guard_target_unbootable().map_err(|_| Error::Io)?;
             self.guarded = true;
         } else if first == 0 {
@@ -441,7 +569,7 @@ impl FogonaAbUpdater {
     }
     pub fn manifest(&self, m: &mut impl FogonaSlotMedium) -> Result<Sector, Error> {
         let (_, cap) = self.slot.ok_or(Error::Unavailable)?;
-        if let Some(p) = self.pending {
+        if let Some(p) = self.staged.manifest {
             return Ok(p);
         }
         let mut out = [0u8; 512];
@@ -459,22 +587,55 @@ impl FogonaAbUpdater {
         if &self.digest(sectors)? != expect {
             return Err(Error::Digest);
         }
+        self.staged.permits(&self.manifest(m)?)?;
         if !self.proven(m)? {
             return Err(Error::Trial);
         }
         if !self.guarded {
+            self.staged.written = true;
             m.guard_target_unbootable().map_err(|_| Error::Io)?;
             self.guarded = true;
         }
-        if let Some(p) = self.pending {
+        if let Some(p) = self.staged.manifest {
             m.write_target_run(cap - 1, &p).map_err(|_| Error::Io)?;
         }
         m.flush_target().map_err(|_| Error::Io)?;
         m.switch_to_target().map_err(|_| Error::Io)?;
+        self.switched();
+        Ok(())
+    }
+    fn switched(&mut self) {
         self.guarded = false;
-        self.pending = None;
+        self.staged.put(None);
         self.sha = Sha256::new();
         self.hashed = 0;
+    }
+    /// Start the proven system in the target slot next, as it is, once the
+    /// person has approved that: the same counted switch as an update's, with
+    /// nothing of the slot's image or manifest written. The slot is not made
+    /// unbootable first, as its image stays: should the switch fail or the
+    /// power go before it, the target is still the proven fallback it was.
+    pub fn go_back(&mut self, m: &mut impl FogonaSlotMedium) -> Result<(), Error> {
+        self.take_back(m)?;
+        m.switch_to_target().map_err(|_| Error::Io)?;
+        self.switched();
         Ok(())
+    }
+}
+
+impl<M: FogonaSlotMedium> Approvals<M> for FogonaAbUpdater {
+    fn staged(&mut self) -> &mut Staged {
+        &mut self.staged
+    }
+    fn can_go_back(&self, m: &mut M) -> Result<bool, Error> {
+        let (_, cap) = self.slot.ok_or(Error::Unavailable)?;
+        if self.staged.written || !self.proven(m)? || !m.target_proven().map_err(|_| Error::Io)? {
+            return Ok(false);
+        }
+        // `switch_to_target` refuses a slot whose head is not VioletOS's; say
+        // so here, before the person is asked.
+        let mut head = [0u8; 9 * 512];
+        m.read_target_run(0, &mut head).map_err(|_| Error::Io)?;
+        Ok(Self::validate_incoming_head(m, &head, cap).is_ok())
     }
 }

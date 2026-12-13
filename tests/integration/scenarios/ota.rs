@@ -306,7 +306,7 @@ fn attach_slot_handler(state: std::rc::Rc<std::cell::RefCell<(Disk, Updater)>>) 
     use crate::protocol::{Message, DENIED, INVALID, OFFLINE};
     let answer = |r: Result<u32, Error>| match r {
         Ok(v) => Message::result(v),
-        Err(Error::Bounds | Error::Order | Error::Trial) => Message::error(DENIED),
+        Err(Error::Bounds | Error::Order | Error::Trial | Error::Approval | Error::NoPrevious) => Message::error(DENIED),
         Err(Error::Digest | Error::Metadata(_)) => Message::error(INVALID),
         Err(Error::Unavailable | Error::Io) => Message::error(OFFLINE),
     };

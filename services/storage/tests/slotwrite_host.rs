@@ -4,7 +4,7 @@
 mod slotwrite;
 use slotwrite::sha256::Sha256;
 use slotwrite::slot::{Control, Slot, ACTIVE_TRIES};
-use slotwrite::{Error, Geometry, Medium, Sector, Updater, HASH_STEP};
+use slotwrite::{Approvals, Error, Geometry, Medium, Sector, Updater, HASH_STEP, OWNER_BLOCK};
 
 fn hex(d: &[u8]) -> String {
     d.iter().map(|b| format!("{b:02x}")).collect()
@@ -94,6 +94,11 @@ fn digest_of(sectors: &[Sector]) -> [u8; 32] {
     for x in sectors {
         s.update(x);
     }
+    s.finish()
+}
+fn digest_of_bytes(data: &[u8]) -> [u8; 32] {
+    let mut s = Sha256::new();
+    s.update(data);
     s.finish()
 }
 fn running_a() -> Disk {
@@ -351,4 +356,129 @@ fn a_refused_manifest_changes_nothing_on_the_disk() {
     u.hash(&mut d, 0, 2).unwrap();
     u.write(&mut d, 39, &mut manifest).unwrap();
     assert_eq!(u.digest(2), Err(Error::Digest));
+}
+
+/// A manifest with key ID 3 (ota.rs), as far as this module looks at it.
+fn owners(seed: u8) -> Sector {
+    let mut s = [0u8; 512];
+    s[..4].copy_from_slice(b"VOT1");
+    s[4] = 3;
+    s[8..OWNER_BLOCK].fill(seed);
+    s
+}
+fn staged_of(u: &mut Updater) -> &mut slotwrite::Staged {
+    Approvals::<Disk>::staged(u)
+}
+
+#[test]
+fn an_owners_system_touches_the_disk_only_once_approved() {
+    let mut d = running_a();
+    let mut u = Updater::from_control(Some(GEO), &mut d);
+    let own = owners(1);
+    let digest = digest_of_bytes(&own[..OWNER_BLOCK]);
+    assert_eq!(staged_of(&mut u).approve(&digest), Err(Error::Approval), "nothing waits for an approval");
+    u.write(&mut d, 39, &mut [own]).unwrap();
+    assert_eq!(staged_of(&mut u).owner(), Some(&own[..OWNER_BLOCK]));
+    assert_eq!(u.write(&mut d, 0, &mut image(1, 1)), Err(Error::Approval));
+    assert_eq!(staged_of(&mut u).approve(&digest_of_bytes(&owners(2)[..OWNER_BLOCK])), Err(Error::Approval));
+    assert_eq!(staged_of(&mut u).approved(), None);
+    assert!(d.log.is_empty() && d.control().encode() == Control::initial(0).encode(), "the other slot is as it was");
+
+    staged_of(&mut u).approve(&digest).unwrap();
+    let img = image(6, 9);
+    u.write(&mut d, 0, &mut img[..4].to_vec()).unwrap();
+    u.write(&mut d, 4, &mut img[4..].to_vec()).unwrap();
+    assert_eq!(staged_of(&mut u).approved(), Some(digest), "kept while the image is written");
+    u.hash(&mut d, 0, 6).unwrap();
+    // The same manifest sent again asks for a new approval, before the switch too.
+    u.write(&mut d, 39, &mut [own]).unwrap();
+    assert_eq!(staged_of(&mut u).approved(), None);
+    u.hash(&mut d, 0, 6).unwrap();
+    assert_eq!(u.switch(&mut d, 6, &digest_of(&img)), Err(Error::Approval));
+    assert!(!d.control().bootable(1));
+    staged_of(&mut u).approve(&digest).unwrap();
+    u.switch(&mut d, 6, &digest_of(&img)).unwrap();
+    assert_eq!(d.sectors[56 + 39], own);
+    assert_eq!(d.control().slot(1).tries, ACTIVE_TRIES);
+    // It served once, and what the disk holds of it is no approval.
+    assert_eq!(staged_of(&mut u).approved(), None);
+    u.hash(&mut d, 0, 6).unwrap();
+    assert_eq!(u.switch(&mut d, 6, &digest_of(&img)), Err(Error::Approval));
+
+    // An official manifest asks for no approval and cannot be given one.
+    let (mut d, mut u, img) = staged(3, 4);
+    assert_eq!(staged_of(&mut u).owner(), None);
+    assert_eq!(staged_of(&mut u).approve(&digest_of_bytes(&[0x4d; OWNER_BLOCK])), Err(Error::Approval));
+    u.hash(&mut d, 0, 4).unwrap();
+    u.switch(&mut d, 4, &digest_of(&img)).unwrap();
+}
+
+/// Running B, proven, with the proven A it was updated from in the other slot.
+fn proven_pair() -> Disk {
+    let mut d = trial_of_b();
+    Updater::from_control(Some(GEO), &mut d).mark_successful(&mut d).unwrap();
+    d
+}
+
+#[test]
+fn going_back_starts_the_other_slot_as_it_is_once_approved() {
+    let mut d = proven_pair();
+    let image_a = d.sectors[16..56].to_vec();
+    let mut u = Updater::from_control(Some(GEO), &mut d);
+    d.log.clear();
+    assert_eq!(u.can_go_back(&mut d), Ok(true));
+    assert_eq!(u.go_back(&mut d), Err(Error::Approval));
+    assert!(d.log.is_empty());
+    u.approve_back(&mut d).unwrap();
+    u.go_back(&mut d).unwrap();
+    assert_eq!(d.log, vec![Op::Write(4), Op::Flush], "one write of the metadata, nothing of the slot");
+    assert_eq!(d.sectors[16..56], image_a[..]);
+    let c = d.control();
+    assert_eq!(c.slot(0), Slot { priority: 15, tries: ACTIVE_TRIES, successful: false, verity_corrupted: false });
+    assert!(c.slot(1).successful);
+    // The approval served once, and A is a trial now.
+    assert_eq!(u.go_back(&mut d), Err(Error::Approval));
+    assert_eq!(u.approve_back(&mut d), Err(Error::NoPrevious));
+    // A that no longer starts falls back to B.
+    let mut c = d.control();
+    for _ in 0..ACTIVE_TRIES {
+        assert_eq!(c.choose(), Some(0));
+    }
+    assert_eq!(c.choose(), Some(1));
+}
+
+#[test]
+fn going_back_needs_two_proven_systems_and_an_untouched_slot() {
+    // A phone that never updated, and one whose new system is on trial.
+    for mut d in [running_a(), trial_of_b()] {
+        let mut u = Updater::from_control(Some(GEO), &mut d);
+        d.log.clear();
+        assert_eq!(u.can_go_back(&mut d), Ok(false));
+        assert_eq!(u.approve_back(&mut d), Err(Error::NoPrevious));
+        assert_eq!(u.go_back(&mut d), Err(Error::Approval));
+        assert!(d.log.is_empty());
+    }
+    // A slot marked unbootable since it was proven.
+    let mut d = proven_pair();
+    let mut c = d.control();
+    c.put(0, Slot { priority: 0, tries: 0, successful: true, verity_corrupted: false });
+    d.sectors[4][..32].copy_from_slice(&c.encode());
+    assert_eq!(Updater::from_control(Some(GEO), &mut d).can_go_back(&mut d), Ok(false));
+    // An image write ends it for this boot, even after the approval.
+    let mut d = proven_pair();
+    let mut u = Updater::from_control(Some(GEO), &mut d);
+    u.approve_back(&mut d).unwrap();
+    u.write(&mut d, 0, &mut image(1, 1)).unwrap();
+    assert_eq!(u.can_go_back(&mut d), Ok(false));
+    assert_eq!(u.go_back(&mut d), Err(Error::NoPrevious));
+    // A manifest alone does not, but the approval must be given again.
+    let mut d = proven_pair();
+    let mut u = Updater::from_control(Some(GEO), &mut d);
+    u.approve_back(&mut d).unwrap();
+    u.write(&mut d, 39, &mut [owners(1)]).unwrap();
+    assert_eq!(u.go_back(&mut d), Err(Error::Approval));
+    assert_eq!(u.can_go_back(&mut d), Ok(true));
+    // No slots at all.
+    let mut none = Updater::new(None, None);
+    assert_eq!(none.approve_back(&mut d), Err(Error::Unavailable));
 }

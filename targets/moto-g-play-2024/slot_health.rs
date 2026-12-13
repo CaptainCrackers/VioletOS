@@ -1152,7 +1152,7 @@ fn stub_target_init_boot_for_ramdisk(
 /// 2. Re-verifies the staged Android v4 + `ARM\x64` + `FGIMAGE1` image head on `target`.
 /// 3. Demotes `running` byte 54 to proven rollback fallback (`priority=2`, `active=0`,
 ///    `successful=1` preserved, `unbootable=0`, `tries` preserved) while `target` is still
-///    unbootable (`0x80`).
+///    unbootable (`0x80`), or still proven when its system is gone back to unchanged.
 /// 4. Arms `target` as an active counted trial (`TRIAL_ATTR = 0x37`, backup then primary GPT)
 ///    and installs active Qualcomm Type GUIDs onto `target` if `target` currently holds
 ///    `INACTIVE_TYPE_GUID`.
@@ -1217,7 +1217,7 @@ pub fn switch_active_slot_luns(
     };
 
     // Ensure SM6225 ABL does not override the target slot's boot v4 ramdisk with a stock
-    // `init_boot_<target>` ramdisk; done before Step 1 while `target` is still unbootable
+    // `init_boot_<target>` ramdisk; done before Step 1 while `target` is not active yet
     // and `running` (`init_boot_<running>`) remains completely untouched for rollback.
     if target_ramdisk_size > 0 {
         luns.with_lun(target.boot_lun(), |d, cap| {

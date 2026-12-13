@@ -255,6 +255,13 @@ pub const STORAGE_FILE: u32 = 0x200;
 /// `arg` 0 flushes. GET with `arg` 0 answers the extent's size in sectors.
 pub const APPSTORE: u32 = 33;
 pub const STORAGE_APPS: u32 = 0x210;
+/// Display alone asks Storage, for the prompts in which the person approves a
+/// system of their own or going back to the previous one (services/storage/
+/// slotwrite.rs `Approvals`). +0: 40 bytes (data, tail) from `value` of what
+/// an approval covers of the owner's manifest that waits for one; +1: approve
+/// the manifest whose SHA-256 is in data; +2: whether going back is possible
+/// (value 1) or not (0); +3: approve going back.
+pub const STORAGE_OWNER_OS: u32 = 0x220;
 pub fn region(who: u32) -> u32 {
     match who {
         WATCH => 0,

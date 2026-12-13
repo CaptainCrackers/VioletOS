@@ -314,6 +314,13 @@ impl Disk {
             Ok(state.active && state.successful && !state.unbootable)
         })
     }
+    pub fn ab_target_proven(&mut self) -> Result<bool, ()> {
+        let slot = self.ab_ota.ok_or(())?;
+        self.host.on_boot_lun(slot.target.boot_lun(), |host| {
+            let state = slot_health::read_slot_state(host, host.capacity(), slot.target)?;
+            Ok(state.successful && !state.unbootable)
+        })
+    }
     pub fn ab_guard_target_unbootable(&mut self) -> Result<(), ()> {
         let slot = self.ab_ota.ok_or(())?;
         self.host.on_boot_lun(slot.target.boot_lun(), |host| {

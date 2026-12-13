@@ -43,7 +43,7 @@ extern "C" {
 mod slotwrite;
 #[cfg(all(fogona_slot_health, any(slot_ota, not(package_catalog))))]
 mod ota {
-    use super::slotwrite::{Error, FogonaAbUpdater, FogonaSlotMedium, Sector, HASH_STEP};
+    use super::slotwrite::{Approvals, Error, FogonaAbUpdater, FogonaSlotMedium, Sector, HASH_STEP};
     use super::{APP_WINDOW, APP_WINDOW_SECTORS};
     use crate::block::Disk;
     use crate::protocol::*;
@@ -56,9 +56,12 @@ mod ota {
     pub const MANIFEST: u32 = 0x4f54_414d; // "OTAM"
     pub const DIGEST: u32 = 0x4f54_4144; // "OTAD"
     pub const SWITCH: u32 = 0x4f54_4153; // "OTAS"
+    pub const APPROVED: u32 = 0x4f54_4150; // "OTAP"
+    pub const BACK: u32 = 0x4f54_4142; // "OTAB"
     pub struct Raw<'a>(pub &'a mut Disk);
     impl FogonaSlotMedium for Raw<'_> {
         fn running_proven(&mut self) -> Result<bool, ()> { self.0.ab_running_proven() }
+        fn target_proven(&mut self) -> Result<bool, ()> { self.0.ab_target_proven() }
         fn guard_target_unbootable(&mut self) -> Result<(), ()> { self.0.ab_guard_target_unbootable() }
         fn switch_to_target(&mut self) -> Result<(), ()> { self.0.ab_switch_to_target() }
         fn write_target_run(&mut self, first: u32, buf: &[u8]) -> Result<(), ()> { self.0.ab_write_target_run(first, buf) }
@@ -72,7 +75,7 @@ mod ota {
     fn answer(r: Result<u32, Error>) -> Message {
         match r {
             Ok(v) => Message::result(v),
-            Err(Error::Bounds | Error::Order | Error::Trial) => Message::error(DENIED),
+            Err(Error::Bounds | Error::Order | Error::Trial | Error::Approval | Error::NoPrevious) => Message::error(DENIED),
             Err(Error::Digest | Error::Metadata(_)) => Message::error(INVALID),
             Err(Error::Unavailable | Error::Io) => Message::error(OFFLINE),
         }
@@ -121,7 +124,28 @@ mod ota {
         }
         Message::result(count)
     }
-    /// The supervisor's requests (badge 0): info, manifest, read-back digest, switch.
+    /// Display's requests about the person's approvals (protocol.rs STORAGE_OWNER_OS).
+    pub fn display(d: &mut Disk, u: &mut FogonaAbUpdater, m: &Message) -> Message {
+        let mut raw = Raw(d);
+        match m.op - STORAGE_OWNER_OS {
+            0 => {
+                let at = m.value as usize;
+                match Approvals::<Raw>::staged(u).owner().and_then(|b| b.get(at..at.checked_add(40)?)) {
+                    Some(b) => {
+                        let mut r = Message::result(0);
+                        r.data.copy_from_slice(&b[..32]);
+                        r.tail.copy_from_slice(&b[32..]);
+                        r
+                    }
+                    None => Message::error(DENIED),
+                }
+            }
+            1 => answer(Approvals::<Raw>::staged(u).approve(&m.data).map(|_| 0)),
+            2 => answer(u.can_go_back(&mut raw).map(u32::from)),
+            _ => answer(u.approve_back(&mut raw).map(|_| 0)),
+        }
+    }
+    /// The supervisor's requests (badge 0): info, manifest, read-back digest, switch, approval, going back.
     pub fn supervisor(d: &mut Disk, u: &mut FogonaAbUpdater, m: &Message) -> Option<Message> {
         let mut raw = Raw(d);
         let mut r = match m.op {
@@ -146,6 +170,17 @@ mod ota {
                 Err(e) => answer(Err(e)),
             },
             SWITCH => answer(u.switch(&mut raw, m.value, &m.data).map(|_| 0)),
+            // What the person approved on Display, for the supervisor to
+            // compare with the manifest it read; and the switch back.
+            APPROVED => match Approvals::<Raw>::staged(u).approved() {
+                Some(digest) => {
+                    let mut r = Message::result(0);
+                    r.data = digest;
+                    r
+                }
+                None => answer(Err(Error::Approval)),
+            },
+            BACK => answer(u.go_back(&mut raw).map(|_| 0)),
             _ => return None,
         };
         if r.op == OK {
@@ -156,7 +191,7 @@ mod ota {
 }
 #[cfg(all(not(fogona_slot_health), any(slot_ota, not(package_catalog))))]
 mod ota {
-    use super::slotwrite::{Error, Geometry, Medium, Sector, Updater, HASH_STEP};
+    use super::slotwrite::{Approvals, Error, Geometry, Medium, Sector, Updater, HASH_STEP};
     use super::{APP_WINDOW, APP_WINDOW_SECTORS};
     use crate::block::Disk;
     use crate::protocol::*;
@@ -169,6 +204,8 @@ mod ota {
     pub const MANIFEST: u32 = 0x4f54_414d; // "OTAM"
     pub const DIGEST: u32 = 0x4f54_4144; // "OTAD"
     pub const SWITCH: u32 = 0x4f54_4153; // "OTAS"
+    pub const APPROVED: u32 = 0x4f54_4150; // "OTAP"
+    pub const BACK: u32 = 0x4f54_4142; // "OTAB"
     pub const MARK: u32 = 0x4f54_414b; // "OTAK"
     pub struct Raw<'a>(pub &'a mut Disk);
     impl Medium for Raw<'_> {
@@ -196,7 +233,7 @@ mod ota {
     fn answer(r: Result<u32, Error>) -> Message {
         match r {
             Ok(v) => Message::result(v),
-            Err(Error::Bounds | Error::Order | Error::Trial) => Message::error(DENIED),
+            Err(Error::Bounds | Error::Order | Error::Trial | Error::Approval | Error::NoPrevious) => Message::error(DENIED),
             Err(Error::Digest | Error::Metadata(_)) => Message::error(INVALID),
             Err(Error::Unavailable | Error::Io) => Message::error(OFFLINE),
         }
@@ -248,8 +285,29 @@ mod ota {
         }
         Message::result(count)
     }
+    /// Display's requests about the person's approvals (protocol.rs STORAGE_OWNER_OS).
+    pub fn display(d: &mut Disk, u: &mut Updater, m: &Message) -> Message {
+        let mut raw = Raw(d);
+        match m.op - STORAGE_OWNER_OS {
+            0 => {
+                let at = m.value as usize;
+                match Approvals::<Raw>::staged(u).owner().and_then(|b| b.get(at..at.checked_add(40)?)) {
+                    Some(b) => {
+                        let mut r = Message::result(0);
+                        r.data.copy_from_slice(&b[..32]);
+                        r.tail.copy_from_slice(&b[32..]);
+                        r
+                    }
+                    None => Message::error(DENIED),
+                }
+            }
+            1 => answer(Approvals::<Raw>::staged(u).approve(&m.data).map(|_| 0)),
+            2 => answer(u.can_go_back(&mut raw).map(u32::from)),
+            _ => answer(u.approve_back(&mut raw).map(|_| 0)),
+        }
+    }
     /// The supervisor's requests (badge 0): read the manifest, the read-back
-    /// digest, switch, and mark the running slot.
+    /// digest, switch, mark the running slot, what was approved and go back.
     pub fn supervisor(d: &mut Disk, u: &mut Updater, m: &Message) -> Option<Message> {
         let mut raw = Raw(d);
         let mut r = match m.op {
@@ -274,6 +332,17 @@ mod ota {
                 Err(e) => answer(Err(e)),
             },
             SWITCH => answer(u.switch(&mut raw, m.value, &m.data).map(|_| 0)),
+            // What the person approved on Display, for the supervisor to
+            // compare with the manifest it read; and the switch back.
+            APPROVED => match Approvals::<Raw>::staged(u).approved() {
+                Some(digest) => {
+                    let mut r = Message::result(0);
+                    r.data = digest;
+                    r
+                }
+                None => answer(Err(Error::Approval)),
+            },
+            BACK => answer(u.go_back(&mut raw).map(|_| 0)),
             MARK => answer(u.mark_successful(&mut raw).map(u32::from)),
             _ => return None,
         };
@@ -530,6 +599,17 @@ pub extern "C" fn storage_task() {
         if m.op == 0x56434d54 && badge == 0 {
             let bank = catalog::commit(m.value, m.arg);
             (if bank != 0 { Message::result(bank) } else { Message::error(OFFLINE) }).reply();
+            continue;
+        }
+        // What the person approved in a prompt of Display's: its own badge alone.
+        if (STORAGE_OWNER_OS..STORAGE_OWNER_OS + 4).contains(&m.op) {
+            let response = match disk.as_mut() {
+                _ if badge != DISPLAY_COMPONENT => Message::error(DENIED),
+                #[cfg(any(slot_ota, not(package_catalog)))]
+                Some(d) => ota::display(d, &mut updater, &m),
+                _ => Message::error(OFFLINE),
+            };
+            response.reply();
             continue;
         }
         // The passcode's requests to the key block, from the trusted UI in
