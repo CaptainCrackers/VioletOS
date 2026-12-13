@@ -109,6 +109,24 @@ struct PairingStoreRecoveryHost {
         f.data = forwardData
         precondition(store.load()?.inactivePhysicalPhones?.first?.name == "Other phone")
         precondition(f.data == forwardData)
+        // A pre-upgrade identity may need approval and hold multiple physical phones.
+        // Unlocking must never select one or discard any of the saved pairings.
+        let locked = Fake()
+        let other = PairedPhone(key: String(repeating: "7a", count: 32), name: "Other", relay: Store.productionRelay)
+        let originals = try JSONEncoder().encode(Saved(seed: seed, phones: [phone, other]))
+        locked.data = originals
+        locked.approvalRequired = true
+        let upgrade = PairingStore(access: locked.access)
+        precondition(upgrade.load() == nil)
+        var recovered = upgrade.load(allowInteraction: true)!
+        precondition(recovered.requiresPhysicalPhoneSelection && recovered.phones.isEmpty)
+        precondition(locked.updates == 0 && locked.adds == 0 && locked.data == originals)
+        precondition(recovered.choosePhysicalPhone(other.key)?.key == other.key)
+        precondition(!upgrade.save(recovered) && locked.data == originals)
+        precondition(upgrade.save(recovered, allowInteraction: true))
+        let reopened = PairingStore(access: locked.access).load(allowInteraction: true)!
+        precondition(reopened.seed == seed && reopened.phones.map { $0.key } == [other.key])
+        precondition(reopened.inactivePhysicalPhones?.map { $0.key } == [phone.key])
         // Loading a legacy record migrates in memory without writing behind another host.
         var legacy = saved; legacy.phones[0].name = "Moto G Play"; legacy.phones[0].relay = "https://agent-2af29451c05342fcbb9db79b4df48ce1.apps.chariots.sh"
         f.data = try JSONEncoder().encode(legacy)

@@ -427,8 +427,8 @@ final class HostModel: ObservableObject {
         endPairing()
         var next = saved
         guard let phone = next.choosePhysicalPhone(key) else { return }
-        guard Store.save(next) else {
-            issue = "Could not save the phone selection. Try again."
+        guard Store.save(next, allowInteraction: true) else {
+            issue = Store.lastError ?? "Could not save the phone selection. Try again."
             return
         }
         saved = next
