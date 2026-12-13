@@ -265,6 +265,16 @@ class FactoryPreflight(unittest.TestCase):
             moto.proven_b_note("fixture").write_text("digest")
             moto.require_complete_b("fixture", report(modem_b=b"x", boot_a=violet))
 
+    def test_factory_check_passes_the_verifier_through(self):
+        import fogona_factory
+        for extra, expected in ([], None), (["--avbtool", "avb.py"], Path("avb.py")):
+            argv = ["violet-moto", "factory-check", "--serial", "S", "--firmware", "z", "--bundle-a", "a",
+                    "--bundle-b", "b", "--out", "o", *extra]
+            with patch.object(fogona_factory, "verify_handoff") as verify, patch.object(
+                    sys, "argv", argv), patch("builtins.print"):
+                self.assertEqual(moto.main(), 0)
+            self.assertEqual(verify.call_args.kwargs, {"avbtool": expected})
+
     def test_factory_requires_dedicated_storage(self):
         report = self.report()
         report["storage"] = "legacy"

@@ -27,6 +27,10 @@ import xml.etree.ElementTree as ET
 ROOT = Path(__file__).resolve().parents[1]
 BOARD = ROOT / 'targets/moto-g-play-2024'
 FACTORY_SHA256 = '4526020e38b50bf4d4916c290b28fd38518c57c25cfe6d52ee28c1cedfc5d99f'
+JUNE_BUILD = 'U1TF34.100-35-14'  # the one other reviewed release, authenticated by fogona_recover
+# fogona_factory.firmware_digest of its 25 partitions, byte for byte the same on two phones.
+# It also covers the modem, DSP and other copies that the signature readers cannot check.
+JUNE_FIRMWARE_SHA256 = 'c1ee1319f1e7ac11a4c29d5fda0fa98b729d24fcfae601da86b72d71037d6d08'
 BOOTLOADERS = ('xbl', 'xbl_config', 'tz', 'rpm', 'hyp', 'keymaster', 'prov', 'abl', 'uefisecapp', 'devcfg', 'qupfw', 'storsec')
 AUXILIARY = ('dtbo', 'vendor_boot', 'vbmeta', 'vbmeta_system', 'recovery', 'init_boot')
 REPAIRABLE = ('init_boot', 'recovery', 'vbmeta_system')
@@ -221,19 +225,27 @@ def require_unattempted(serial):
         raise RepairError(f'B activation was already attempted on this phone. Never repeat it. Stop for recovery review. Record: {path}')
 
 
-def record_activation(serial, evidence):
-    """Durable before the command. Motorola forces a second request within 30 seconds."""
+def record_activation(serial, evidence, also=lambda: None):
+    """Durable before the command. Motorola forces a second request within 30 seconds.
+
+    also is the caller's own checkpoint. If either cannot be saved, the attempt is not used."""
     require_unattempted(serial)
     path = activation_record(serial)
     with path.open('x') as stream:
-        json.dump(dict(serial=serial, evidence=str(Path(evidence).resolve())), stream)
-        stream.flush()
-        os.fsync(stream.fileno())
-    fd = os.open(path.parent, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+        try:
+            json.dump(dict(serial=serial, evidence=str(Path(evidence).resolve())), stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+            fd = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            also()
+        except BaseException as exc:
+            path.unlink()
+            raise RepairError('The activation attempt could not be recorded, so nothing was sent to the phone. '
+                              f'Fix this computer and repeat the same step. {exc}') from exc
 
 
 @contextmanager
@@ -306,7 +318,8 @@ def usb_read(host, start, count):
     return result.stdout
 
 
-def probe(api, serial, out, images=None, ranges=None, verify_slots=(), backup_names=(), blank_b=False, slot_map=False):
+def probe(api, serial, out, images=None, ranges=None, verify_slots=(), backup_names=(), blank_b=False, slot_map=False, b_may_close=False):
+    """b_may_close accepts Motorola marking a B that was never opened unbootable on this restart."""
     out = Path(out)
     out.mkdir(parents=True, exist_ok=False, mode=0o700)
     state = snapshot(api, serial)
@@ -315,6 +328,7 @@ def probe(api, serial, out, images=None, ranges=None, verify_slots=(), backup_na
     if snapshot(api, serial) != state: raise RepairError('Phone state changed while building diagnostic.')
     api.fastboot('-s', serial, 'boot', str(out / 'boot.img'), timeout=180)
     host = out / 'diagnose-host'
+    closed = dict(state, **{'slot-unbootable:b': 'yes'})
     time.sleep(5)
     location = locate_diagnostic(session)
     if location is not None: (out / 'usb-location').write_text(str(location))
@@ -323,6 +337,8 @@ def probe(api, serial, out, images=None, ranges=None, verify_slots=(), backup_na
         raw_report = usb_read(host, 0, 1)
         (out / 'raw-report.bin').write_bytes(raw_report)
         report = parse_report(raw_report)
+        if b_may_close and next(p['attr'] for p in report['parts'] if p['name'] == 'boot_b') == 0x80:
+            state = closed
         report.update(serial=serial, fastboot=state)
         if report['boot_lun'] != (1 if state['current-slot'] == 'a' else 2):
             raise RepairError('UFS boot LUN disagrees with Fastboot active slot.')
@@ -395,7 +411,9 @@ def probe(api, serial, out, images=None, ranges=None, verify_slots=(), backup_na
             if actual.hexdigest() != hashlib.sha256(expected).hexdigest():
                 raise RepairError(f'Full image readback differs for {name}. Active fallback was preserved.')
             report['verified_ranges'].append(name)
-        report['firmware_verified'] = [slot for slot in 'ab' if {f'{p}_{slot}' for p in BOOTLOADERS} <= set(report['verified_ranges'])]
+        # A range proven blank is not firmware.
+        report['firmware_verified'] = [slot for slot in 'ab' if all(
+            f'{p}_{slot}' in report['verified_ranges'] and any(all_ranges[f'{p}_{slot}']) for p in BOOTLOADERS)]
         (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
         return report
     except BaseException as exc:
@@ -405,14 +423,17 @@ def probe(api, serial, out, images=None, ranges=None, verify_slots=(), backup_na
         raise
     finally:
         try:
-            return_to_fastboot(api, host, serial, state)
+            returned = return_to_fastboot(api, host, serial, state, closed if b_may_close else None)
+            if returned != state and error is None:
+                report['fastboot'] = returned
+                (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
         except Exception as exc:
             if error is None:
                 raise
             raise RepairError(f'{error} Also failed to verify the return to Fastboot: {exc}') from exc
 
 
-def return_to_fastboot(api, host, serial, state):
+def return_to_fastboot(api, host, serial, state, also=None):
     try:
         reboot = subprocess.run([str(host), 'reboot-bootloader'], capture_output=True,
                                 timeout=10, env=transport_env(host))
@@ -423,8 +444,10 @@ def return_to_fastboot(api, host, serial, state):
     if not accepted:
         raise RepairError('Could not return RAM diagnostic to bootloader.')
     api.wait_for_bootloader(serial)
-    if snapshot(api, serial) != state:
+    found = snapshot(api, serial)
+    if found not in (state, also):
         raise RepairError('Slot state changed during read-only RAM diagnostic.')
+    return found
 
 
 def diagnose(serial, out, firmware=None):

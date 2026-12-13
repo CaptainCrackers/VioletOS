@@ -455,7 +455,8 @@ def factory_check(args):
     repair = repair_tools()
     from fogona_factory import verify_handoff
     try:
-        verify_handoff(args.serial, args.out, args.firmware, args.bundle_a, args.bundle_b)
+        verify_handoff(args.serial, args.out, args.firmware, args.bundle_a, args.bundle_b,
+                       avbtool=args.avbtool)
     except repair.RepairError as error:
         raise CliError(str(error)) from None
     print(f"Factory readback passed for {args.serial}. The diagnostic report is in {args.out}.")
@@ -998,6 +999,7 @@ https://github.com/Immortal-Protocols/VioletOS/blob/main/companion/mac/README.md
     factory = commands.add_parser("factory-check", help="read-only factory storage and both-slot preflight")
     factory.add_argument("--serial", required=True, help="exact Fastboot handset serial")
     factory.add_argument("--firmware", required=True, type=Path, help="verified RETUS factory ZIP")
+    factory.add_argument("--avbtool", type=Path, help="pinned AOSP avbtool.py, only for a phone set up on U1TF34.100-35-14")
     factory.add_argument("--bundle-a", required=True, type=Path, help="official signed bundle expected on slot A")
     factory.add_argument("--bundle-b", required=True, type=Path, help="official signed bundle expected on slot B")
     factory.add_argument("--out", required=True, type=Path, help="new directory for this handset's diagnostic evidence")

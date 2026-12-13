@@ -24,8 +24,14 @@ def read_stage(directory, serial):
     receipt, digest = load_record(directory / 'handoff.json')
     report, report_hash = load_record(directory / 'verified' / 'report.json')
     require(receipt['serial'] == report['serial'] == serial and
-            receipt['factory_zip_sha256'] == repair.FACTORY_SHA256 and
-            receipt['report_sha256'] == report_hash, 'Wrong unit, ZIP or readback digest.')
+            receipt['report_sha256'] == report_hash, 'Wrong unit or readback digest.')
+    if 'stock_build' in receipt:
+        firmware = receipt['firmware_sha256']
+        require(receipt['stock_build'] == repair.JUNE_BUILD and 'factory_zip_sha256' not in receipt and
+                firmware == repair.JUNE_FIRMWARE_SHA256, 'Unreviewed firmware release.')
+    else:
+        firmware = receipt['factory_zip_sha256']
+        require(firmware == repair.FACTORY_SHA256, 'Wrong factory ZIP.')
     factory.require_handoff_state(report)
     require(report.get('ownership') == 'violet', 'Unverified storage ownership.')
     repair.check_slot_state(report)
@@ -43,7 +49,7 @@ def read_stage(directory, serial):
                 type(bundle['key_id']) is int and bundle['key_id'] == 1 and
                 all(re.fullmatch('[a-f0-9]{64}', bundle[k]) for k in ('bundle_sha256', 'image_sha256')),
                 'Missing official release identity.')
-    return active, bundles, digest
+    return active, bundles, digest, firmware
 
 
 CHECKS = ('settings_update', 'stored_restart', 'saved_item', 'physical_touch',
@@ -55,11 +61,12 @@ def verify(serial, stages, evidence):
     log, log_hash = load_record(evidence)
     require(log['serial'] == serial and isinstance(log['operator'], str) and log['operator'].strip()
             and len(log['updates']) == 2, 'Missing operator or wrong unit/update count.')
-    initial, previous, digest = read_stage(stages[0], serial)
+    initial, previous, digest, firmware = read_stage(stages[0], serial)
     hashes = [digest]
     source = initial
     for directory, observation in zip(stages[1:], log['updates']):
-        active, bundles, digest = read_stage(directory, serial)
+        active, bundles, digest, found = read_stage(directory, serial)
+        require(found == firmware, 'Firmware changed between readbacks.')
         require(active != source and bundles[source] == previous[source],
                 'Update failed to switch slots or changed its fallback.')
         version = bundles[active]['version']

@@ -125,11 +125,12 @@ violet_stock_setup() {
 violet_stock_setup
 ```
 
-   **Older stock.** Setup accepts only the pinned release on A with a B that has never
-   started. If the first call reports different firmware, hold the unit. Do not take
+   **Older stock.** The steps below need the pinned release on A with a B that has never
+   started. For A on exactly `U1TF34.100-35-14` (June 2025), follow
+   [Unused stock on the June 2025 build](#unused-stock-on-the-june-2025-build) instead.
+   Hold a unit on any other release. Do not take
    Android updates to reach the pinned build. They install to B and start it, which
    setup refuses. Do not flash a newer ZIP over older stock or return to an older release.
-   Order or prepare units on the pinned build until another release is reviewed and pinned.
 
 2. The first call is a read-only plan. It checks the device, A against pinned
    stock boot, auxiliary images and firmware, and both boot capacities. It requires
@@ -202,6 +203,106 @@ how to recover. Do not start a new setup to clear an error. Never repeat a
 rejected or ambiguous activation. A second request can force the switch. After an
 uncertain activation do not audit or boot anything. Follow
 [If activation stops](fogona-recover.md#if-activation-stops).
+
+## Unused stock on the June 2025 build
+
+For an unlocked, unused XT2413-2 RETUS with Android `U1TF34.100-35-14` on A and an entirely
+blank B. There is no factory ZIP for this build, so setup authenticates the phone's own A
+against the keys in the pinned ZIP and the build names Motorola signed, Android's boot
+image included. All 25 firmware partitions must also equal the reviewed June copy. B stays blank until Violet has started twice from A. Then B is
+filled from that A with the tool in [Rebuild a blank B](fogona-recover.md).
+
+The same rules apply as for [new dedicated units](#new-dedicated-units), including the
+claim and the checks before each `--boot-passed`. Read its **Interruption** paragraph too,
+but run the existing-phone audit it names **without `--firmware`**. These phones never match
+the pinned ZIP, so that comparison fails on a healthy one.
+Keep the phone offline without a SIM and turn off automatic system updates in Android's
+developer options, because an update would install to B. Set `avbtool` as in
+[Plan](fogona-recover.md#plan) and keep 12 GiB free on a private disk.
+
+**Two owner decisions are needed before Android is erased.** The claim destroys Android user
+data. Later, the first start of B is the only real test of its firmware. If B fails before
+its own bootloader runs, no automatic way back is known and the phone may need a factory
+service tool. An owner who declines the second one should keep Android, because a phone
+with one working slot cannot be released.
+
+```sh
+umask 077
+june_setup() {
+  ./violet-moto setup --serial "$serial" --firmware "$factory_zip" \
+    --avbtool "$avbtool" --release-bundle "$bundle" --out "$station" "$@"
+}
+june_setup
+```
+
+This first call writes nothing. It saves all 52 slotted partitions, then authenticates A and
+requires a blank B that was never opened, no Violet volume or claim and partition tables that allow a
+complete switch. Review `plan.json` in the printed directory. Its `writes` list shows what
+B will receive much later. B's `boot_b` flag is `0x00` on a new phone and may become `0x80`
+after A changes. Setup accepts both while B is blank.
+
+If anything is refused, hold the unit. Do not loosen a check.
+
+Modem, `fsg`, DSP, Bluetooth, logo and `cmnlib` are unsigned here. Only the reviewed copy,
+which was identical on two phones, vouches for them. The large `super` partition is not checked.
+
+Next allocate the logical volume as in step 3 of the standard route, return to bootloader
+Fastboot and run the first line. Then get both decisions, make the claim as in step 4 and
+continue. **Run one line at a time** and stop at any refusal.
+
+```sh
+june_setup --step check-volume
+# Both owner decisions, then the separate v2 claim and reboot to bootloader Fastboot.
+june_setup --step trial
+# Verify the RAM trial, then return to Fastboot.
+june_setup --step install-a --apply --boot-passed
+# Verify the first stored A boot, then return to Fastboot.
+june_setup --step restart-a --boot-passed
+# Verify the second stored A boot, then return to Fastboot.
+june_setup --step plan-b --boot-passed
+# Have someone else review plan.json. The phone stays in Fastboot for the next two lines.
+june_setup --step fill-b --apply
+june_setup --step install-b --apply --accept-first-boot-risk
+# Verify the first stored B boot, then return to Fastboot.
+june_setup --step restart-b --boot-passed
+# Verify the second stored B boot, then return to Fastboot.
+june_setup --step check --boot-passed
+```
+
+Keep the printed baseline and complete [acceptance](fogona-acceptance.md), adding
+`--avbtool "$avbtool"` to each `factory-check`. Keep the whole setup directory too. Its plan
+is the record of what was on the phone.
+
+- **If `fill-b` stops,** A is still selected. Run `plan-b`, review it and run `fill-b` again.
+  Finished copies are kept.
+- **If `install-b` stops** before selecting B, repeat it. Once the attempt is recorded, only
+  `install-b` is accepted and it never selects B again. It repeats the read-only proof
+  when B's own bootloader is running. Otherwise follow
+  [If activation stops](fogona-recover.md#if-activation-stops).
+- **If setup names `restart-b` but the phone never left Fastboot,** the switch was proven and only
+  the last reboot was lost. Repeat `install-b`. It repeats the proof and sends that reboot.
+- **If Violet never marks A successful,** the phone ends in A's Fastboot and setup refuses to go
+  on. Check the serial and that `current-slot` is `a`. Put Android's own boot image back with
+  the lines below, then stop for review. This way back has not been tried on a phone. Once
+  userdata is claimed, Android would also need to format it.
+
+```sh
+saved=$(python3 - "$station" <<'PY'
+import hashlib, json, pathlib, sys
+station = pathlib.Path(sys.argv[1])
+stock = json.loads((station / 'setup.json').read_text())['stock']
+path = station / stock['evidence'] / 'before/boot_a.before.bin'
+assert hashlib.sha256(path.read_bytes()).hexdigest() == stock['sha256']['boot_a'], 'Saved image changed'
+print(path)
+PY
+) && fastboot -s "$serial" flash boot_a "$saved"
+```
+
+The [three-part repair](#existing-phones) compares with the pinned ZIP, so it refuses these
+phones. B's first fill has been proven on one phone with this firmware whose `boot_b` held an
+older Violet. This route has been replayed offline on the saved partitions of one real unused
+phone. The replay simulated Fastboot and every restart, so opening a `0x00` B is not yet proven.
+If `fill-b` says that Motorola did not open B, keep A active and stop for review.
 
 ## Update and boot acceptance
 

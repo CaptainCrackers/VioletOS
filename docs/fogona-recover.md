@@ -2,7 +2,8 @@
 
 Use this only on an unlocked XT2413-2 RETUS that runs Violet from a **successful,
 selected A** and has a B that never booted. It suits phones that were first set up
-for one slot. For stock Android use [new-unit setup](fogona-factory-and-repair.md#new-dedicated-units).
+for one slot. For stock Android use [new-unit setup](fogona-factory-and-repair.md#new-dedicated-units),
+which runs these same steps itself on the June 2025 build.
 For two proven slots with a damaged `init_boot`, `recovery` or `vbmeta_system`, use the
 [three-part repair](fogona-factory-and-repair.md#existing-phones). These procedures
 do not substitute for each other.
@@ -14,7 +15,8 @@ hardware already runs. The tool authenticates A first. It accepts an exact match
 the pinned factory ZIP, or verifies each older image against the Motorola and Qualcomm
 keys in that ZIP. It never writes a different release beside A. An older A is therefore
 rebuilt at its own release. The reader recognises only the pinned release and the June 2025
-U1TF34.100-35-14 build. Any other release stops here and needs a reviewed reader first.
+U1TF34.100-35-14 build, whose signed build names must match exactly. Any other release
+stops here and needs a reviewed reader first.
 
 Do not flash the factory ZIP's full recipe to fill B. It rewrites the GPT and `super`,
 which holds `violetdata`, erases radio state and user data, and writes only the active
@@ -29,6 +31,8 @@ blank on both slots stays blank.
 - Any accepted write to a B partition makes Motorola clear B's unbootable mark and give
   it new tries. The tool therefore writes the approved Violet image to `boot_b` first
   and verifies it before B gains any firmware. An old image can never start from B.
+  A B that was never opened has flag `0x00`. It is accepted only while its firmware is
+  blank and `boot_b` holds nothing but a first write of the approved image that was cut.
 - The first boot of B is the only real test of its firmware. If B fails before its own
   bootloader runs, no automatic return to A is known and the phone may need a factory
   service tool. Get the owner's decision before `activate`.
@@ -118,7 +122,11 @@ fastboot -s "$serial" getvar running-boot-lun
 
 `_b/_b` with `2` means B's bootloader is running and only the last check is missing. Repeat that
 read-only check with `--step verify --reviewed build/recover-write/after.json` and a new `--out`.
-It never selects a slot. In setup, repeat the `install-b` step for the same effect.
+It never selects a slot. `plan`, `write` and `activate` refuse the phone once an attempt is
+recorded, before any RAM boot. In setup, repeat the `install-b` step for the same effect.
+If setup without flags already names `restart-b` while these replies are `_b/_b` and `2` and
+`slot-successful:b` is `no`, the switch was proven and only the last restart was lost. On the June
+route repeat `install-b`. On the standard route send one `fastboot -s "$serial" reboot`.
 If the tool said that nothing was sent, fix the cable and run `activate` again. `_a/_a`, `_a/_b` with `1`, or `_b/_a` with
 `2` after the restart means a partial switch. With `current-slot: b`, a recovery reviewer can
 return to A with one `set_active a`, then `reboot-bootloader`, and expect `_a/_a` with `1`.
