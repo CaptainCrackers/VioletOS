@@ -14,6 +14,10 @@
 //! is kept of the system in a boot slot, across restarts: to say whether the
 //! phone came back with it or went back to the one before, and whose system
 //! runs. Each slot has its own, as the one before may be the Mac's too.
+//!
+//! The owner may ask only to try it ("Try it first" on Home): the next restart
+//! then goes back by itself unless the owner keeps it. That is Display's and
+//! Storage's doing (`update ask try`); here it is only told.
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -109,6 +113,8 @@ pub struct OsInstall {
     pub mac_name: String,
     /// The slot that runs now, 'a' or 'b': the system goes into the other one.
     pub from: char,
+    /// To be started once, not installed for good.
+    as_try: bool,
     manifest: Vec<u8>,
     sectors: u32,
     step: Step,
@@ -143,6 +149,15 @@ fn refusal(code: Option<u32>) -> &'static str {
     }
 }
 
+pub const NO_TRY: &str = "This phone cannot try a system";
+/// Nothing is installed, and no apps are taken, over a system that is only being tried: the
+/// runtime's `error trying a system`, in words.
+pub const TRYING: &str = "You are trying a system. Keep it or restart first";
+
+fn restart_words(as_try: bool) -> &'static str {
+    if as_try { "Restart the phone to try it" } else { "Restart the phone to start it" }
+}
+
 fn field<T: std::str::FromStr>(answer: &str, key: &str) -> Option<T> {
     violet::fields(answer).get(key).and_then(|v| v.parse().ok())
 }
@@ -153,8 +168,9 @@ fn le32(b: &[u8], at: usize) -> u32 {
 
 impl OsInstall {
     /// Take an `os_install` message: check what it says, give its manifest to Storage, have the
-    /// supervisor check that, and go on to ask the owner. Nothing in the other slot changes.
-    pub fn begin(v: &Value, now: Instant, phone: &mut dyn Phone) -> Result<OsInstall, String> {
+    /// supervisor check that, and go on to ask the owner: to install it, or only to try it
+    /// (`as_try`). Nothing in the other slot changes.
+    pub fn begin(v: &Value, as_try: bool, now: Instant, phone: &mut dyn Phone) -> Result<OsInstall, String> {
         let text = |k: &str| v[k].as_str().unwrap_or("").trim().to_string();
         let damaged = || refusal(Some(1)).to_string();
         let manifest = manifest_of(v).ok_or_else(damaged)?;
@@ -172,6 +188,9 @@ impl OsInstall {
             Some(slot) if sectors >= slot => return Err(refusal(Some(6)).into()),
             _ => {}
         }
+        if violet::previous::trying(&info) == Some(true) {
+            return Err(TRYING.into());
+        }
         if field::<u32>(&info, "trial") != Some(0) {
             return Err("Try again in a minute. This system has only just started. If it goes on, restart the phone".into());
         }
@@ -183,21 +202,19 @@ impl OsInstall {
             return Err(refusal(Some(8)).into());
         }
         let checked = phone.sys("update check");
-        let step = if checked.starts_with("ok") {
-            Step::Pulling
-        } else if field(&checked, "refused") == Some(10) {
-            Step::Asking { until: now + ASK_WAIT, next: now, told: false }
-        } else {
+        // (allowed already: the runtime says at once whether that yes was to this, `update ask`)
+        if !checked.starts_with("ok") && field(&checked, "refused") != Some(10) {
             return Err(refusal(field(&checked, "refused")).into());
-        };
+        }
         Ok(OsInstall {
             offer_id: text("offer_id"),
             title: text("title"),
             mac_name: text("mac_name"),
             from,
+            as_try,
             manifest,
             sectors,
-            step,
+            step: Step::Asking { until: now + ASK_WAIT, next: now, told: false },
             written: 0,
             wants: VecDeque::new(),
             heard: now,
@@ -228,7 +245,7 @@ impl OsInstall {
             Step::Pulling => say("installing", u64::from(self.written) * 80 / u64::from(self.sectors), if self.away.is_some() { "Waiting for your Mac" } else { "" }),
             // (no words: by them Home tells it from the check after the restart, `look_os`)
             Step::Hashing(done) => say("verifying", 80 + u64::from(*done) * 19 / u64::from(self.sectors), ""),
-            Step::Applied => say("restart_ready", 100, "Restart the phone to start it"),
+            Step::Applied => say("restart_ready", 100, restart_words(self.as_try)),
             Step::Failed(why) => say("failed", 0, why),
         }
     }
@@ -268,9 +285,11 @@ impl OsInstall {
     fn go(&mut self, now: Instant, link: Link, phone: &mut dyn Phone) -> Result<(), String> {
         match self.step {
             Step::Asking { until, next, told } if now >= next => {
-                let answer = phone.sys("update ask");
+                let answer = phone.sys(if self.as_try { "update ask try" } else { "update ask" });
                 if answer.starts_with("ok") {
                     self.step = Step::Waiting { since: now, next: now + ANSWER_EVERY };
+                } else if answer.starts_with("error this phone cannot try") {
+                    return Err(NO_TRY.into());
                 } else if unknown(&answer) {
                     return Err(refusal(Some(3)).into());
                 } else if let Some(code) = field(&answer, "refused") {
@@ -401,6 +420,8 @@ pub struct Now {
     pub slot: char,
     /// It may still go back to the one before by itself.
     pub trial: bool,
+    /// It is only being tried, so the next restart does (`violet::previous::trying`).
+    pub trying: Option<bool>,
     /// The image's digest (`overlay status` base).
     pub base: String,
 }
@@ -410,7 +431,7 @@ impl Now {
     /// with one slot has no `Record`).
     pub fn of(info: &str, base: &str) -> Option<Now> {
         let (slot, trial) = (field(info, "running")?, field::<u32>(info, "trial")? != 0);
-        (!base.is_empty()).then(|| Now { slot, trial, base: base.into() })
+        (!base.is_empty()).then(|| Now { slot, trial, trying: violet::previous::trying(info), base: base.into() })
     }
 }
 
@@ -431,6 +452,10 @@ pub struct Record {
     pub linked: bool,
     /// The owner keeps it although it has not reached the Mac.
     pub kept: bool,
+    /// The owner asked only to try it.
+    pub as_try: bool,
+    /// And it ran well: back in the system from before, the phone did what was asked.
+    pub tried: bool,
 }
 
 impl Record {
@@ -446,6 +471,8 @@ impl Record {
             told: false,
             linked: false,
             kept: false,
+            as_try: i.as_try,
+            tried: false,
         }
     }
 
@@ -466,6 +493,8 @@ impl Record {
             told: v["told"] == true,
             linked: v["linked"] == true,
             kept: v["kept"] == true,
+            as_try: v["try"] == true,
+            tried: v["tried"] == true,
         })
     }
 
@@ -473,7 +502,7 @@ impl Record {
         json!({
             "offer_id": self.offer_id, "title": self.title, "mac_name": self.mac_name,
             "slot": self.slot.to_string(), "base": self.base, "outcome": self.outcome.word(),
-            "told": self.told, "linked": self.linked, "kept": self.kept,
+            "told": self.told, "linked": self.linked, "kept": self.kept, "try": self.as_try, "tried": self.tried,
         })
     }
 
@@ -489,7 +518,12 @@ impl Record {
     /// What the Mac is told of it; None while that is not known.
     pub fn stand(&self, now: Option<&Now>) -> Option<Stand> {
         let (state, pct, message) = match self.outcome {
-            Outcome::Restart => ("restart_ready", 100, "Restart the phone to start it"),
+            // (Home has a Keep key by the 100)
+            Outcome::Restart if self.trying(now) == Some(true) => ("trying", 100, ""),
+            Outcome::Restart if self.trying(now).is_some() => ("trying", 0, "Making sure it runs well"),
+            Outcome::Restart => ("restart_ready", 100, restart_words(self.as_try)),
+            Outcome::RolledBack if self.as_try && self.tried => ("went_back", 0, "The system from before is back"),
+            Outcome::RolledBack if self.as_try => ("rolled_back", 0, "It stopped before it was ready, so the phone went back"),
             Outcome::RolledBack => ("rolled_back", 0, "It did not start. The system from before is back"),
             Outcome::Installed if self.runs(now?) => ("installed", 100, ""),
             // (the Mac never heard that it ran; while the other one is on trial the phone may be back)
@@ -515,7 +549,14 @@ impl Record {
             local_seq: None,
             requires_restart: true,
             accepted: true,
+            can_try: false,
+            as_try: self.as_try,
         }
+    }
+
+    /// The phone runs it, but only as a try (`Now::trying`).
+    fn trying(&self, now: Option<&Now>) -> Option<bool> {
+        now.filter(|n| n.slot == self.slot)?.trying
     }
 
     /// How the restart went; `before_restart`: the phone still has to restart since the install.
@@ -625,7 +666,15 @@ impl crate::Agent {
         // a runtime that knows `update ask` knows `can-back`, which asks nobody anything
         if (self.sys_hook)("update can-back").starts_with("ok") {
             hello["owner_os"] = json!(1);
+            if self.can_try() {
+                hello["owner_try"] = json!(1);
+            }
         }
+    }
+
+    /// This phone can start a system once and go back by itself.
+    pub(crate) fn can_try(&mut self) -> bool {
+        field::<String>(&(self.sys_hook)("update info"), "try").is_some_and(|t| t != "no")
     }
 
     /// `offer_status` to the Mac; a failure's words go in both fields, for either reader.
@@ -645,7 +694,13 @@ impl crate::Agent {
     /// Why nothing else is taken meanwhile: it waits, or runs already and is on trial.
     fn os_waits_why(&self) -> Option<&'static str> {
         let r = self.os_records.iter().find(|r| r.outcome == Outcome::Restart)?;
-        Some(if self.os_now.as_ref().is_some_and(|now| r.runs(now)) { BUILD_ON_TRIAL } else { BUILD_WAITS })
+        let now = self.os_now.as_ref();
+        Some(match r.trying(now) {
+            // (also before it can be kept: waiting a minute would change nothing)
+            Some(_) => TRYING,
+            _ if now.is_some_and(|now| r.runs(now)) => BUILD_ON_TRIAL,
+            _ => BUILD_WAITS,
+        })
     }
 
     /// The Mac offers something else while a system is on its way or waits for its restart.
@@ -664,10 +719,10 @@ impl crate::Agent {
         }
     }
 
-    /// Say again where the system on its way, or the one that waits for the restart, is.
+    /// Say again where the system on its way is, or the one that waits for the restart or is tried.
     pub(crate) fn say_os_install(&mut self) {
         let on_its_way = self.os_install.as_ref().map(|i| (i.offer_id.clone(), i.stand()));
-        let waits = || self.os_records.iter().find(|r| r.outcome == Outcome::Restart).and_then(|r| Some((r.offer_id.clone(), r.stand(None)?)));
+        let waits = || self.os_records.iter().find(|r| r.outcome == Outcome::Restart).and_then(|r| Some((r.offer_id.clone(), r.stand(self.os_now.as_ref())?)));
         if let Some((offer_id, stand)) = on_its_way.or_else(waits) {
             self.say_status(&offer_id, &stand);
         }
@@ -683,8 +738,9 @@ impl crate::Agent {
     }
 
     /// The card on Home follows; written down only when the state changes, not at every percent.
-    fn show_os(&mut self, offer_id: &str, stand: &Stand) {
-        let Some(offer) = self.staged_offer.as_mut().filter(|o| o.offer_id == offer_id) else { return };
+    /// True when it did.
+    fn show_os(&mut self, offer_id: &str, stand: &Stand) -> bool {
+        let Some(offer) = self.staged_offer.as_mut().filter(|o| o.offer_id == offer_id) else { return false };
         let turned = offer.state != stand.state || offer.summary != stand.message;
         offer.state = stand.state.into();
         offer.pct = stand.pct;
@@ -693,6 +749,7 @@ impl crate::Agent {
             offer.persist();
         }
         self.offer_pub = Some(offer.compact_setting());
+        turned
     }
 
     /// `os_install`: the Mac has the system whole. Only one the owner asked for on this phone's
@@ -709,7 +766,7 @@ impl crate::Agent {
             return self.say_os_install();
         }
         // (sent again before the Mac heard that it went back: a retry comes as a new offer)
-        if self.staged_offer.as_ref().is_some_and(|o| o.offer_id == offer_id && o.state == "rolled_back") {
+        if self.staged_offer.as_ref().is_some_and(|o| o.offer_id == offer_id && o.went_back()) {
             return self.say_os_results();
         }
         let refused = if let Some(why) = self.os_waits_why() {
@@ -735,9 +792,10 @@ impl crate::Agent {
             return self.os_failed(&offer_id, why.into());
         }
         let now = Instant::now();
-        match self.with_phone(|p| OsInstall::begin(v, now, p)) {
+        let as_try = self.staged_offer.as_ref().is_some_and(|o| o.as_try);
+        match self.with_phone(|p| OsInstall::begin(v, as_try, now, p)) {
             Ok(mut i) => {
-                println!("agent: os_install {offer_id}: {} bytes, asking the owner", i.sectors as usize * SECTOR);
+                println!("agent: os_install {offer_id}: {} bytes, asking the owner{}", i.sectors as usize * SECTOR, if as_try { " to try it" } else { "" });
                 let offer = self.staged_offer.as_ref().unwrap();
                 if i.title.is_empty() {
                     i.title = offer.title.clone();
@@ -754,7 +812,7 @@ impl crate::Agent {
         }
     }
 
-    fn os_failed(&mut self, offer_id: &str, why: String) {
+    pub(crate) fn os_failed(&mut self, offer_id: &str, why: String) {
         println!("agent: os_install {offer_id} failed: {why}");
         let stand = Stand { state: "failed", pct: 0, message: why };
         self.show_os(offer_id, &stand);
@@ -841,7 +899,7 @@ impl crate::Agent {
     /// At start: what became of the last system installed, and of a transfer this process was in.
     pub(crate) fn os_start(&mut self) {
         self.os_records = std::fs::read_to_string(&self.os_files.record).map_or(vec![], |t| Record::read(&t));
-        let lost = self.staged_offer.as_ref().filter(|o| matches!(o.state.as_str(), "approving" | "verifying" | "restart_ready") || o.raw_kind == "os_full" && o.state == "installing").map(|o| o.offer_id.clone());
+        let lost = self.staged_offer.as_ref().filter(|o| matches!(o.state.as_str(), "approving" | "verifying" | "restart_ready" | "trying") || o.raw_kind == "os_full" && o.state == "installing").map(|o| o.offer_id.clone());
         if let Some(offer_id) = lost.filter(|id| !self.os_records.iter().any(|r| r.outcome == Outcome::Restart && r.offer_id == *id)) {
             // (the Mac may still send it again: the owner asked for it)
             self.show_os(&offer_id, &Stand { state: "failed", pct: 0, message: "Stopped before it was installed".into() });
@@ -865,18 +923,37 @@ impl crate::Agent {
         let before_restart = (self.sys_hook)(&format!("get {RESTART_KEY}")).trim() == "1";
         if let Some(i) = self.os_records.iter().position(|r| r.outcome == Outcome::Restart) {
             let outcome = self.os_records[i].look(&now, before_restart);
+            let mut changed = false;
             let r = &mut self.os_records[i];
+            if now.slot == r.slot && now.trying == Some(true) && !r.tried {
+                println!("agent: os_install {}: tried, and it runs well", r.offer_id);
+                r.tried = true;
+                changed = true;
+            }
             if outcome != Outcome::Restart {
                 println!("agent: os_install {}: {} ({})", r.offer_id, outcome.word(), info.trim());
                 r.outcome = outcome;
             }
             let r = r.clone();
             match outcome {
+                // it runs until the next restart, unless the owner keeps it
+                Outcome::Restart if r.trying(Some(&now)).is_some() => {
+                    if !self.staged_offer.as_ref().is_some_and(|o| o.offer_id == r.offer_id) {
+                        self.take_card(r.card());
+                    }
+                    if r.stand(Some(&now)).is_some_and(|stand| self.show_os(&r.offer_id, &stand)) {
+                        self.say_os_install();
+                    }
+                }
                 // it runs, and is kept once it has run without trouble for a moment
-                Outcome::Restart if r.runs(&now) => self.show_os(&r.offer_id, &Stand { state: "verifying", pct: 99, message: "Making sure it runs well".into() }),
+                Outcome::Restart if r.runs(&now) => {
+                    self.show_os(&r.offer_id, &Stand { state: "verifying", pct: 99, message: "Making sure it runs well".into() });
+                }
                 Outcome::Restart => {}
                 Outcome::Installed => {
                     self.os_records[i].base = now.base.clone();
+                    // (kept by the owner's own yes: Home does not ask again if it misses the Mac)
+                    self.os_records[i].kept |= r.as_try;
                     if self.staged_offer.as_ref().is_some_and(|o| o.offer_id == r.offer_id) {
                         self.clear_staged_offer();
                     }
@@ -891,7 +968,9 @@ impl crate::Agent {
                 }
             }
             if outcome != Outcome::Restart {
-                news = true;
+                (news, changed) = (true, true);
+            }
+            if changed {
                 self.save_os_records();
             }
         }
@@ -951,13 +1030,14 @@ impl crate::Agent {
         let tapped = self.staged_offer.as_ref().filter(|o| o.raw_kind == "os_full" && o.accepted && o.state == "building" && self.os_install.is_none());
         if let Some(o) = tapped {
             let accept = json!({"t": "accept_offer", "offer_id": o.offer_id, "kind": o.raw_kind, "target_name": o.target_name, "again": true});
+            let accept = o.saying_try(accept);
             self.send_json(accept);
         }
     }
 
     /// `os_ack`: the Mac knows how it turned out.
     pub(crate) fn receive_os_ack(&mut self, v: &Value) {
-        let shown = self.staged_offer.as_ref().is_some_and(|o| o.state == "rolled_back");
+        let shown = self.staged_offer.as_ref().is_some_and(|o| o.went_back());
         let Some(i) = self.os_records.iter().position(|r| !r.told && r.outcome != Outcome::Restart && v["offer_id"] == r.offer_id.as_str()) else { return };
         self.os_records[i].told = true;
         if self.os_records[i].outcome == Outcome::RolledBack && !shown {
@@ -987,7 +1067,7 @@ impl crate::Agent {
             self.send_json(json!({"t": "dismiss_offer", "offer_id": r.offer_id, "kind": "os_full"}));
             return true;
         }
-        let Some(offer) = self.staged_offer.as_ref().filter(|o| matches!(o.state.as_str(), "rolled_back" | "unreachable")) else { return false };
+        let Some(offer) = self.staged_offer.as_ref().filter(|o| o.went_back() || o.state == "unreachable") else { return false };
         let of = if offer.state == "unreachable" { Outcome::Installed } else { Outcome::RolledBack };
         if let Some(i) = self.os_records.iter().position(|r| r.outcome == of && r.offer_id == offer.offer_id) {
             if of == Outcome::Installed {
@@ -1149,7 +1229,7 @@ mod tests {
 
     fn approved(image: &[u8], now: Instant) -> (Model, OsInstall) {
         let mut p = Model::new();
-        let mut i = OsInstall::begin(&message("o1", image), now, &mut p).unwrap();
+        let mut i = OsInstall::begin(&message("o1", image), false, now, &mut p).unwrap();
         i.step(now, Link::Direct, &mut p);
         assert_eq!(i.stand().state, "approving");
         assert!(p.needs().is_empty() && p.count("update write") == 0, "nothing before the owner's answer");
@@ -1273,7 +1353,7 @@ mod tests {
         // locked: asked again every second until Display takes it
         let mut p = Model::new();
         p.ask = "error locked".into();
-        let mut i = OsInstall::begin(&message("o1", &image), now, &mut p).unwrap();
+        let mut i = OsInstall::begin(&message("o1", &image), false, now, &mut p).unwrap();
         for s in 0..5 {
             i.step(now + Duration::from_secs(s), Link::Direct, &mut p);
         }
@@ -1289,7 +1369,7 @@ mod tests {
         for (ask, answer, code) in [("ok pending", "denied", 10), ("ok pending", "none", 10), ("error usage: update info", "", 3), ("error refused=4", "", 4)] {
             let mut p = Model::new();
             (p.ask, p.answer) = (ask.into(), answer.into());
-            let mut i = OsInstall::begin(&message("o1", &image), now, &mut p).unwrap();
+            let mut i = OsInstall::begin(&message("o1", &image), false, now, &mut p).unwrap();
             i.step(now, Link::Direct, &mut p);
             i.step(now + ANSWER_EVERY, Link::Direct, &mut p);
             assert_eq!(i.stand().message, refusal(Some(code)), "{ask} {answer}");
@@ -1298,7 +1378,7 @@ mod tests {
         // locked for ten minutes
         let mut p = Model::new();
         p.ask = "error locked".into();
-        let mut i = OsInstall::begin(&message("o1", &image), now, &mut p).unwrap();
+        let mut i = OsInstall::begin(&message("o1", &image), false, now, &mut p).unwrap();
         i.step(now + ASK_WAIT, Link::Direct, &mut p);
         assert!(i.failed());
     }
@@ -1307,7 +1387,7 @@ mod tests {
     fn a_system_that_cannot_be_installed_is_refused_before_the_owner_is_asked() {
         let now = Instant::now();
         let image = image(8);
-        let begin = |p: &mut Model, v: &Value| OsInstall::begin(v, now, p).err().unwrap();
+        let begin = |p: &mut Model, v: &Value| OsInstall::begin(v, false, now, p).err().unwrap();
         let good = message("o1", &image);
         let mut p = Model::new();
         let mut wrong = good.clone();
@@ -1319,7 +1399,7 @@ mod tests {
         wrong["manifest"] = json!(good["manifest"].as_str().unwrap().replacen("03", "01", 1));
         assert_eq!(begin(&mut p, &wrong), refusal(Some(1)), "only a system of the owner's comes this way");
         assert!(p.log.is_empty());
-        for (info, why) in [("slot=0", "This phone has only one system slot"), ("slot=8 running=a trial=0", refusal(Some(6))), ("slot=9 running=a trial=1", "Try again in a minute. This system has only just started. If it goes on, restart the phone")] {
+        for (info, why) in [("slot=0", "This phone has only one system slot"), ("slot=8 running=a trial=0", refusal(Some(6))), ("slot=9 running=a trial=1", "Try again in a minute. This system has only just started. If it goes on, restart the phone"), ("slot=9 running=a trial=1 try=on", TRYING)] {
             p.info = info.into();
             assert_eq!(begin(&mut p, &good), why);
         }
@@ -1353,7 +1433,7 @@ mod tests {
     fn calling_it_off_takes_the_question_back_and_touches_nothing_else() {
         let now = Instant::now();
         let mut p = Model::new();
-        let mut i = OsInstall::begin(&message("o1", &image(8)), now, &mut p).unwrap();
+        let mut i = OsInstall::begin(&message("o1", &image(8)), false, now, &mut p).unwrap();
         i.step(now, Link::Direct, &mut p);
         i.cancel(&mut p);
         assert!(p.manifest.iter().all(|&b| b == 0));
@@ -1473,15 +1553,24 @@ mod tests {
             }
             states
         }
+        /// `update info` says this of the running slot from now on, and the Agent has looked.
+        fn info(&mut self, info: &str) {
+            self.phone.lock().unwrap().info = format!("slot=8192 {info}");
+            self.a.os_looked = None;
+            self.a.poll_os(Instant::now());
+        }
         /// The phone starts again, from `slot`: this process and RAM are gone, its files are not.
         fn restart(&mut self, slot: char, trial: u8, linked: bool) {
+            self.start(&format!("running={slot} trial={trial}"), linked);
+        }
+        fn start(&mut self, info: &str, linked: bool) {
             let (record, stage) = (self.a.os_files.record.clone(), self.a.os_files.stage.clone());
             let card = self.a.staged_offer.as_ref().and_then(|o| crate::StagedOffer::from_json(&o.to_json(), "Your Mac"));
             let (a, rx, mac, ..) = crate::tests::connected_agent();
             (self.a, self.rx, self.mac) = (a, rx, mac);
             self.a.os_files = Files { record, stage };
             self.a.staged_offer = card;
-            self.phone.lock().unwrap().info = format!("slot=8192 running={slot} trial={trial}");
+            self.phone.lock().unwrap().info = format!("slot=8192 {info}");
             self.plug();
             if !linked {
                 self.a.session = None;
@@ -1512,6 +1601,27 @@ mod tests {
     fn installed() -> Bench {
         let mut b = Bench::new();
         install(&mut b, "o1");
+        b
+    }
+
+    /// `o1` was offered to be tried, the owner chose that, and it is the next start.
+    fn to_try() -> Bench {
+        let mut b = Bench::new();
+        b.phone.lock().unwrap().info = "slot=8192 running=a trial=0 try=can".into();
+        b.a.on_json(json!({"t": "staged_offer", "offer_id": "o1", "kind": "os_full", "title": "My system", "mac_name": "Studio Mac", "can_try": 1}));
+        assert!(b.a.staged_offer.as_ref().unwrap().can_try);
+        b.said();
+        b.a.handle_agent_cmd("offer_try");
+        let said = b.said();
+        assert!(said.iter().any(|m| m["t"] == "accept_offer" && m["try"] == 1), "the Mac hears which");
+        // an app that writes the other word does not make it an install
+        b.a.handle_agent_cmd("offer_accept");
+        assert!(b.said().is_empty() && b.a.staged_offer.as_ref().unwrap().as_try);
+        b.phone.lock().unwrap().answer = "allowed".into();
+        b.a.on_json(message("o1", &image(300)));
+        assert_eq!(b.run(&image(300), 20), ["approving", "installing", "verifying", "restart_ready"]);
+        assert_eq!(b.phone.lock().unwrap().log.iter().filter(|l| l.starts_with("update ask")).collect::<Vec<_>>(), ["update ask try"]);
+        assert_eq!(b.a.staged_offer.as_ref().unwrap().summary, "Restart the phone to try it");
         b
     }
 
@@ -1915,6 +2025,12 @@ mod tests {
         let mut hello = json!({});
         b.a.owner_os_hello(&mut hello, 8192);
         assert_eq!(hello, json!({"slot_sectors": 8192, "system_version": 4, "owner_os": 1}));
+        for (word, says) in [("no", None), ("can", Some(1)), ("on", Some(1))] {
+            b.phone.lock().unwrap().info = format!("slot=8192 running=a trial=0 try={word}");
+            hello = json!({});
+            b.a.owner_os_hello(&mut hello, 8192);
+            assert_eq!(hello["owner_try"].as_u64(), says, "{word}");
+        }
         b.a.sys_hook = Box::new(|l| if l == "update check" { "error refused=8 system=3".into() } else { "error usage: update info|manifest".into() });
         hello = json!({});
         b.a.owner_os_hello(&mut hello, 8192);
@@ -1922,5 +2038,119 @@ mod tests {
         hello = json!({});
         b.a.owner_os_hello(&mut hello, 0);
         assert_eq!(hello, json!({}));
+    }
+    #[test]
+    fn a_system_being_tried_is_shown_until_the_owner_keeps_it() {
+        let mut b = to_try();
+        b.start("running=b trial=1 try=checking", true);
+        assert_eq!((b.card(), b.a.offer_pub.clone().unwrap()), ("trying".into(), "os|trying|0|My~system".into()));
+        assert_eq!(b.a.staged_offer.as_ref().unwrap().summary, "Making sure it runs well");
+        assert_eq!(b.states(), ["trying"]);
+        b.a.on_json(json!({"t": "staged_offer", "offer_id": "app-0", "kind": "app", "title": "Timer"}));
+        assert_eq!(b.refused("app-0").as_deref(), Some(TRYING), "a minute's wait would change nothing");
+        b.info("running=b trial=1 try=on");
+        assert_eq!((b.card(), b.a.offer_pub.clone().unwrap()), ("trying".into(), "os|trying|100|My~system".into()));
+        b.said();
+        b.info("running=b trial=1 try=on");
+        assert!(b.states().is_empty(), "said once, and at each hello");
+        b.a.os_session();
+        assert_eq!((b.states(), b.a.os_label()), (vec!["trying".to_string()], None));
+        // nothing else comes meanwhile, and the card stays: also when it is tapped, or the Mac is forgotten
+        b.a.on_json(json!({"t": "staged_offer", "offer_id": "app-1", "kind": "app", "title": "Timer"}));
+        assert_eq!(b.refused("app-1").as_deref(), Some(TRYING));
+        b.a.on_json(message("o2", &image(8)));
+        assert_eq!(b.refused("o2").as_deref(), Some(TRYING));
+        for cmd in ["offer_dismiss", "offer_accept", "offer_try"] {
+            b.a.handle_agent_cmd(cmd);
+        }
+        b.a.on_json(json!({"t": "os_cancel", "offer_id": "o1"}));
+        b.a.forget_mac_offers();
+        assert_eq!((b.card(), b.states()), ("trying".into(), vec!["trying".to_string()]));
+        // Storage alone started again: it has to hear anew that the system runs well
+        b.info("running=b trial=1 try=checking");
+        assert_eq!(b.a.offer_pub.as_deref(), Some("os|trying|0|My~system"));
+        b.said();
+        // a record that cannot be read is no Keep
+        b.phone.lock().unwrap().info = "error the slots cannot be read now".into();
+        b.a.os_looked = None;
+        b.a.poll_os(Instant::now());
+        assert_eq!((b.card(), b.states().contains(&"installed".to_string()), b.a.os_restart_waits()), ("trying".into(), false, true));
+        // kept, in Display's prompt
+        b.info("running=b trial=0 try=can");
+        assert_eq!((b.card(), b.states(), b.a.os_label().as_deref()), ("".into(), vec!["installed".to_string()], LABEL));
+        b.a.session = None;
+        b.a.poll_os(b.a.started + UNREACHED * 2);
+        assert_eq!(b.card(), "", "the owner said so already");
+    }
+
+    #[test]
+    fn a_try_that_ended_is_no_failure_and_one_that_stopped_early_says_so() {
+        let mut b = to_try();
+        b.start("running=b trial=1 try=on", true);
+        b.said();
+        // back, where the system from before is itself checked for a moment
+        b.start("running=a trial=1 try=can", true);
+        assert_eq!((b.card(), b.states()), ("went_back".into(), vec!["went_back".to_string()]));
+        b.a.on_json(message("o1", &image(300)));
+        assert_eq!((b.card(), b.states()), ("went_back".into(), vec!["went_back".to_string()]), "nobody is asked again");
+        b.a.handle_agent_cmd("offer_dismiss");
+        assert_eq!(b.card(), "");
+        b.a.os_session();
+        assert_eq!(b.states(), ["went_back"], "until the Mac knows");
+        b.a.on_json(json!({"t": "os_ack", "offer_id": "o1"}));
+        assert!(b.a.os_records.is_empty());
+
+        for started in [true, false] {
+            let mut b = to_try();
+            if started {
+                b.start("running=b trial=1 try=checking", false);
+            }
+            b.start("running=a trial=1 try=can", true);
+            assert_eq!((b.card(), b.a.staged_offer.as_ref().unwrap().summary.as_str()), ("rolled_back".into(), "It stopped before it was ready, so the phone went back"));
+            assert_eq!(b.refused("o1"), None);
+        }
+        // an older build keeps itself
+        let mut b = to_try();
+        b.start("running=b trial=0", true);
+        assert_eq!((b.card(), b.states()), ("".into(), vec!["installed".to_string()]));
+    }
+
+    #[test]
+    fn a_try_is_never_turned_into_an_install() {
+        // a phone that cannot, and a Mac that does not say its build can
+        for (info, can) in [("slot=8192 running=a trial=0", 1), ("slot=8192 running=a trial=0 try=no", 1), ("slot=8192 running=a trial=0 try=can", 0)] {
+            let mut b = Bench::new();
+            b.phone.lock().unwrap().info = info.into();
+            b.a.on_json(json!({"t": "staged_offer", "offer_id": "o1", "kind": "os_full", "title": "My system", "can_try": can}));
+            assert!(!b.a.staged_offer.as_ref().unwrap().can_try);
+            b.said();
+            b.a.handle_agent_cmd("offer_try");
+            let said = b.said();
+            assert!(!said.iter().any(|m| m["t"] == "accept_offer"), "{info}");
+            assert_eq!((b.card(), b.a.staged_offer.as_ref().unwrap().accepted), ("failed".into(), false));
+        }
+        // the runtime has the last word
+        let mut b = Bench::new();
+        b.phone.lock().unwrap().info = "slot=8192 running=a trial=0 try=can".into();
+        b.phone.lock().unwrap().ask = "error this phone cannot try a system".into();
+        b.a.on_json(json!({"t": "staged_offer", "offer_id": "o1", "kind": "os_full", "title": "My system", "can_try": 1}));
+        b.a.handle_agent_cmd("offer_try");
+        // (the Mac was away: it hears which when it is back)
+        b.said();
+        b.a.os_session();
+        assert!(b.said().iter().any(|m| m["t"] == "accept_offer" && m["again"] == true && m["try"] == 1));
+        b.a.on_json(message("o1", &image(8)));
+        b.a.poll_os(Instant::now());
+        assert_eq!(b.refused("o1").as_deref(), Some(NO_TRY));
+        // and the next tap may be for good
+        b.a.handle_agent_cmd("offer_accept");
+        assert!(b.said().iter().any(|m| m["t"] == "accept_offer" && m["try"].is_null()));
+        assert!(!b.a.staged_offer.as_ref().unwrap().as_try);
+    }
+
+    #[test]
+    fn apps_from_the_mac_are_refused_in_words_while_a_system_is_tried() {
+        assert_eq!(crate::in_words("error trying a system"), format!("error {TRYING}"));
+        assert_eq!(crate::in_words("error stale"), "error stale");
     }
 }

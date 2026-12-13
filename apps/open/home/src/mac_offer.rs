@@ -4,7 +4,7 @@
 //! - White `#FFFFFF` surface with a 1.5 pt dashed border
 //! - Laptop / Mac icon (never the official boiling squiggle)
 //! - `"FROM YOUR MAC"` eyebrow provenance
-//! - Right-edge `40x40 pt` `×` dismiss target
+//! - Right-edge `40x40 pt` `×` dismiss target, or Keep while the system is only being tried
 //!
 //! Cooperates with `update_card.rs` and `build.rs` in `bento.rs`'s top stack so the Official
 //! `update_card` is never hidden.
@@ -23,6 +23,9 @@ const ICON_SIZE: f32 = 28.0;
 const WORDS_X: f32 = 58.0;
 const DISMISS_SIZE: f32 = 40.0;
 const DISMISS_RIGHT_PAD: f32 = 8.0;
+/// The Keep key of a system that is being tried, where the × is else.
+const KEEP_W: f32 = 64.0;
+const KEEP_RIGHT_PAD: f32 = 12.0;
 const LINE_IN: f32 = 18.0;
 const LINE_UP: f32 = 10.0;
 const LINE_H: f32 = 3.0;
@@ -55,8 +58,12 @@ pub enum OfferState {
     Verifying(u8),
     /// It is the next start: a tap restarts.
     Restart,
+    /// It runs until the next restart, unless the owner keeps it: known to run well, so that it can be.
+    Trying(bool),
     /// It did not start, and the system from before is back.
     RolledBack,
+    /// It was only tried, and the system from before is back as planned.
+    WentBack,
     /// It runs, but has not reached the Mac since it started.
     Unreachable,
 }
@@ -76,6 +83,10 @@ pub struct Offer {
     pub whole: bool,
     /// The owner asked for it already.
     pub accepted: bool,
+    /// The sheet offers to try it first: the Agent says the build and this phone can.
+    pub can_try: bool,
+    /// The owner asked for that.
+    pub as_try: bool,
 }
 
 /// What a tap on the card does.
@@ -104,16 +115,21 @@ impl Offer {
         match (self.state, self.kind) {
             (OfferState::Building(_), OfferKind::Os) if self.accepted => Tap::Nothing,
             (OfferState::Building(_) | OfferState::Ready | OfferState::Failed, OfferKind::App) => Tap::Accept,
-            (OfferState::Building(_) | OfferState::Ready | OfferState::Failed | OfferState::Unreachable, _) => Tap::Sheet,
+            (OfferState::Building(_) | OfferState::Ready | OfferState::Failed | OfferState::Unreachable | OfferState::Trying(true), _) => Tap::Sheet,
             (OfferState::Restart, _) => Tap::Restart,
             _ => Tap::Nothing,
         }
     }
 
-    /// The card has no × once the system is the next start, nor while it runs on trial: the Agent
-    /// keeps both.
+    /// The card has no × once the system is the next start, nor while it runs on trial or is tried:
+    /// the Agent keeps all of them.
     pub fn dismissible(&self) -> bool {
-        self.state != OfferState::Restart && !self.on_trial()
+        !matches!(self.state, OfferState::Restart | OfferState::Trying(_)) && !self.on_trial()
+    }
+
+    /// The card has Keep in place of its ×.
+    pub fn keeps(&self) -> bool {
+        self.state == OfferState::Trying(true)
     }
 
     /// It runs, but is not kept yet. The Agent has words for this check and none for the read-back
@@ -124,12 +140,14 @@ impl Offer {
 
     /// The other boot slot is this system's now: an official update has to wait.
     pub fn holds_the_slot(&self) -> bool {
-        matches!(self.state, OfferState::Approving | OfferState::Verifying(_) | OfferState::Restart) || self.whole && matches!(self.state, OfferState::Installing(_))
+        matches!(self.state, OfferState::Approving | OfferState::Verifying(_) | OfferState::Restart | OfferState::Trying(_)) || self.whole && matches!(self.state, OfferState::Installing(_))
     }
 
-    /// The owner said yes: what the card shows until the Agent has heard it.
-    pub fn accept(mut self) -> Self {
+    /// The owner said yes, to installing it or only to trying it: what the card shows until the
+    /// Agent has heard it.
+    pub fn accept(mut self, as_try: bool) -> Self {
         self.accepted = true;
+        self.as_try = as_try;
         if self.whole {
             self.state = OfferState::Building(0);
             self.summary = "Your Mac is building it".into();
@@ -167,7 +185,10 @@ impl Offer {
             "approving" => OfferState::Approving,
             "verifying" => OfferState::Verifying(pct),
             "restart_ready" => OfferState::Restart,
+            // (100 once it is known to run well: the Agent's os_install.rs `Record::stand`)
+            "trying" => OfferState::Trying(pct == 100),
             "rolled_back" => OfferState::RolledBack,
+            "went_back" => OfferState::WentBack,
             "unreachable" => OfferState::Unreachable,
             _ => return None,
         };
@@ -183,6 +204,8 @@ impl Offer {
             requires_restart: false,
             whole: false,
             accepted: false,
+            can_try: false,
+            as_try: false,
         })
     }
 
@@ -214,6 +237,8 @@ impl Offer {
         }
         self.whole = v["raw_kind"] == "os_full";
         self.accepted = v["accepted"] == true;
+        self.can_try = self.whole && v["can_try"] == true;
+        self.as_try = v["try"] == true;
         self
     }
 
@@ -247,7 +272,12 @@ impl Offer {
             }
             OfferState::Verifying(_) if self.on_trial() => self.summary.clone(),
             OfferState::Verifying(pct) => format!("Checking\u{2026} {pct}%"),
+            OfferState::Restart if self.as_try => "Ready to try \u{00B7} Tap to restart".into(),
             OfferState::Restart => "Installed \u{00B7} Tap to restart".into(),
+            OfferState::Trying(false) => "Making sure it runs well".into(),
+            OfferState::Trying(true) => "Trying it. Restart to go back".into(),
+            OfferState::WentBack => "Back on the system from before".into(),
+            OfferState::RolledBack if self.as_try => "It stopped early and went back".into(),
             OfferState::RolledBack => "It didn\u{2019}t start, so nothing changed".into(),
             OfferState::Unreachable => "Your build can\u{2019}t reach your Mac".into(),
             OfferState::Building(pct) => {
@@ -314,6 +344,8 @@ impl Offer {
 thread_local! {
     /// Height currently reserved by the personal Mac offer card above Home's tiles (`0.0` when hidden).
     static RESERVED: Cell<f32> = const { Cell::new(0.0) };
+    /// That card has Keep at its end, not a ×.
+    static KEEPS: Cell<bool> = const { Cell::new(false) };
 }
 
 pub fn shown() -> bool {
@@ -321,6 +353,7 @@ pub fn shown() -> bool {
 }
 
 pub fn show(offer: Option<&Offer>) -> bool {
+    KEEPS.with(|k| k.set(offer.is_some_and(Offer::keeps)));
     let next = offer.map_or(0.0, Offer::height);
     let prev = RESERVED.with(|r| r.replace(next));
     (prev - next).abs() > 0.5
@@ -345,16 +378,16 @@ pub fn rest(top: f32) -> Rect {
     )
 }
 
-/// Right-edge `40x40 pt` dismiss (`×`) target inside the card `r`.
+/// Right-edge `40x40 pt` dismiss (`×`) target inside the card `r`, or its Keep.
 pub fn dismiss_rect(r: Rect) -> Rect {
     let s = fp::SCALE;
+    let (w, pad) = if KEEPS.with(Cell::get) { (KEEP_W, KEEP_RIGHT_PAD) } else { (DISMISS_SIZE, DISMISS_RIGHT_PAD) };
     let side = (DISMISS_SIZE * s).round() as i32;
-    let right_pad = (DISMISS_RIGHT_PAD * s).round() as i32;
-    let x1 = (r.x1 - right_pad).max(r.x0);
-    let x0 = (x1 - side).max(r.x0);
+    let x1 = (r.x1 - (pad * s).round() as i32).max(r.x0);
+    let x0 = (x1 - (w * s).round() as i32).max(r.x0);
     let body_h = (HEIGHT * s).round() as i32;
     let y0 = r.y0 + ((body_h - side) / 2).max(0);
-    Rect::new(x0, y0, x0 + side, y0 + side)
+    Rect::new(x0, y0, x1, y0 + side)
 }
 
 /// Draw a crisp monochrome Mac / laptop icon inside `(x, y, size, size)` logical pt.
@@ -448,9 +481,10 @@ fn sub_style() -> Style {
     Style { size: 13.0, line: 18.0, ..st::text_style() }
 }
 
-/// How wide the card's words may be: up to its ×.
+/// How wide the card's words may be: up to its × or its Keep.
 fn words_w(r: Rect) -> f32 {
-    ((r.x1 - r.x0) as f32 / fp::SCALE - WORDS_X - DISMISS_SIZE - DISMISS_RIGHT_PAD - 4.0).max(40.0)
+    let end = if KEEPS.with(Cell::get) { KEEP_W + KEEP_RIGHT_PAD + 8.0 } else { DISMISS_SIZE + DISMISS_RIGHT_PAD + 4.0 };
+    ((r.x1 - r.x0) as f32 / fp::SCALE - WORDS_X - end).max(40.0)
 }
 
 pub fn draw(
@@ -490,8 +524,14 @@ pub fn draw(
     parts::clip(cv, f, title_style, &offer.title, x0 + WORDS_X, y0 + 26.0, text_w, st::INK);
     parts::clip(cv, f, sub_style(), &line, x0 + WORDS_X, y0 + 46.0, text_w, st::SOFT);
 
-    // Right-edge 40x40 pt dismiss target
-    if offer.dismissible() {
+    // Right-edge 40x40 pt dismiss target, or Keep
+    if offer.keeps() {
+        let k = dismiss_rect(r);
+        cv.round_rect(k, 14.0 * s, if dismiss_pressed { st::KEY_PRESSED } else { st::KEY });
+        let x = (k.x0 + k.x1) as f32 * 0.5 / s - f.width(title_style, "Keep") * 0.5;
+        let y = (k.y0 + k.y1) as f32 * 0.5 / s - title_style.line * 0.5;
+        f.label(cv, title_style, "Keep", x, y, st::ON_KEY);
+    } else if offer.dismissible() {
         let dr = dismiss_rect(r);
         if dismiss_pressed {
             cv.round_rect(dr, 12.0 * s, DISMISS_PRESSED);
@@ -515,15 +555,34 @@ pub fn draw(
     cv.set_clip(clip);
 }
 
-/// Faceplate confirmation sheet for Personal OS builds (`kind=os`), and for one that runs but
-/// does not reach the Mac.
+/// Faceplate confirmation sheet for Personal OS builds (`kind=os`), for one that is being tried, and
+/// for one that runs but does not reach the Mac.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SheetHit {
-    /// The wide key: install, or leave a system that does not reach the Mac.
+    /// The wide dark key.
     Primary,
-    /// The other key of that one.
-    Keep,
+    /// The other key with a word, where there is one (`second`).
+    Second,
     Dismiss,
+}
+
+/// What a key of the sheet does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Act {
+    Install,
+    /// The same, for one start of it.
+    Try,
+    /// Leave a system that does not reach the Mac.
+    GoBack,
+    /// The same where no system is left to go back to.
+    Settings,
+    /// Stay on it, and say no more of it.
+    Stay,
+    /// Keep the system that is being tried.
+    Keep,
+    /// Leave that one: the next start is the system from before.
+    Restart,
+    Close,
 }
 
 #[derive(Clone, Debug)]
@@ -539,34 +598,58 @@ impl ConfirmSheet {
         Self { offer, pressed: None, can_back }
     }
 
-    fn leaving(&self) -> bool {
-        self.offer.state == OfferState::Unreachable
-    }
-
     /// Whether the sheet is still about what the card shows now.
     pub fn stands(&self, offer: Option<&Offer>) -> bool {
-        offer.is_some_and(|o| o.tap() == Tap::Sheet && o.offer_id == self.offer.offer_id && o.whole == self.offer.whole && (o.state == OfferState::Unreachable) == self.leaving())
+        let about = |o: &Offer| (o.offer_id.clone(), o.whole, o.can_try, o.state == OfferState::Unreachable, o.keeps());
+        offer.is_some_and(|o| o.tap() == Tap::Sheet && about(o) == about(&self.offer))
     }
 
-    fn label(&self) -> &'static str {
+    /// The dark key: its word, and what it does.
+    fn primary(&self) -> (&'static str, Act) {
         match self.offer.state {
-            OfferState::Unreachable if self.can_back => "Go back",
-            OfferState::Unreachable => "Open Settings",
-            OfferState::Failed => "Try again",
-            _ if self.offer.whole => "Continue",
-            _ if self.offer.requires_restart => "Install & Restart",
-            _ => "Install",
+            OfferState::Unreachable if self.can_back => ("Go back", Act::GoBack),
+            OfferState::Unreachable => ("Open Settings", Act::Settings),
+            OfferState::Trying(_) => ("Keep", Act::Keep),
+            _ if self.offer.can_try => ("Install", Act::Install),
+            OfferState::Failed => ("Try again", Act::Install),
+            _ if self.offer.whole => ("Continue", Act::Install),
+            _ if self.offer.requires_restart => ("Install & Restart", Act::Install),
+            _ => ("Install", Act::Install),
+        }
+    }
+
+    /// The key beside it when it has a word; else a × closes the sheet.
+    fn second(&self) -> Option<(&'static str, Act)> {
+        match self.offer.state {
+            OfferState::Unreachable => Some(("Keep", Act::Stay)),
+            OfferState::Trying(_) => Some(("Go back now", Act::Restart)),
+            _ if self.offer.can_try => Some(("Try it first", Act::Try)),
+            _ => None,
+        }
+    }
+
+    pub fn act(&self, hit: SheetHit) -> Act {
+        match hit {
+            SheetHit::Primary => self.primary().1,
+            SheetHit::Second => self.second().map_or(Act::Close, |k| k.1),
+            SheetHit::Dismiss => Act::Close,
         }
     }
 
     /// The line in ink, and the one under it.
     fn words(&self) -> (&'static str, String) {
-        if self.leaving() {
-            let back = if self.can_back { "Go back to the system from before, or keep this one. Your files stay." } else { "Settings can bring back official VioletOS. Your files stay." };
-            return ("This build can\u{2019}t reach your Mac", back.into());
+        match self.offer.state {
+            OfferState::Unreachable => {
+                let back = if self.can_back { "Go back to the system from before, or keep this one. Your files stay." } else { "Settings can bring back official VioletOS. Your files stay." };
+                return ("This build can\u{2019}t reach your Mac", back.into());
+            }
+            OfferState::Trying(_) => return ("You are trying this system", "The next restart goes back to the one from before. Files you change stay.".into()),
+            _ => {}
         }
         let under = if self.offer.whole && self.offer.state == OfferState::Failed && !self.offer.summary.is_empty() {
             self.offer.summary.clone()
+        } else if self.offer.can_try {
+            "Your Mac builds it, you approve it here. A try ends when you restart again. Your files stay.".into()
         } else if self.offer.whole {
             "Your Mac builds it and sends it here. Then you approve it on this phone. Your files stay.".into()
         } else if !self.offer.summary.is_empty() {
@@ -619,7 +702,7 @@ impl ConfirmSheet {
         let y0 = y1 - kh;
         let x1 = card.x1 - pad;
         // (a square with a ×, or half the row with a word)
-        let x0 = if self.leaving() { (card.x0 + card.x1) / 2 + (5.0 * s).round() as i32 } else { x1 - kh };
+        let x0 = if self.second().is_some() { (card.x0 + card.x1) / 2 + (5.0 * s).round() as i32 } else { x1 - kh };
         Rect::new(x0, y0, x1, y1)
     }
 
@@ -628,7 +711,7 @@ impl ConfirmSheet {
             return Some(SheetHit::Primary);
         }
         if self.dismiss_rect().contains(x, y) {
-            return Some(if self.leaving() { SheetHit::Keep } else { SheetHit::Dismiss });
+            return Some(if self.second().is_some() { SheetHit::Second } else { SheetHit::Dismiss });
         }
         if !self.card_rect().contains(x, y) {
             return Some(SheetHit::Dismiss);
@@ -675,20 +758,20 @@ impl ConfirmSheet {
         let ir = self.install_rect();
         let install_down = self.pressed == Some(SheetHit::Primary);
         cv.round_rect(ir, 18.0 * s, if install_down { st::KEY_PRESSED } else { st::KEY });
-        let label = self.label();
+        let label = self.primary().0;
         let btn_style = Style { size: 15.0, line: 20.0, ..st::text_style() };
         let lw = f.width(btn_style, label);
         let lx = (ir.x0 as f32 / s) + (((ir.x1 - ir.x0) as f32 / s) - lw) * 0.5;
         let ly = (ir.y0 as f32 / s) + (SHEET_KEY_H - btn_style.line) * 0.5;
         f.label(cv, btn_style, label, lx, ly, st::ON_KEY);
 
-        // Right square × dismiss key, or Keep
+        // Right square × dismiss key, or the other key
         let dr = self.dismiss_rect();
-        let dismiss_down = matches!(self.pressed, Some(SheetHit::Dismiss | SheetHit::Keep));
+        let dismiss_down = matches!(self.pressed, Some(SheetHit::Dismiss | SheetHit::Second));
         cv.round_rect(dr, 18.0 * s, if dismiss_down { st::PRESSED } else { st::TILE });
-        if self.leaving() {
-            let x = (dr.x0 + dr.x1) as f32 * 0.5 / s - f.width(btn_style, "Keep") * 0.5;
-            f.label(cv, btn_style, "Keep", x, ly, st::INK);
+        if let Some((word, _)) = self.second() {
+            let x = (dr.x0 + dr.x1) as f32 * 0.5 / s - f.width(btn_style, word) * 0.5;
+            f.label(cv, btn_style, word, x, ly, st::INK);
             return;
         }
         let dcx = (dr.x0 + dr.x1) as f32 * 0.5 / s;
@@ -747,6 +830,10 @@ mod tests {
         let raw_kind = if whole { "os_full" } else { "os_overlay" };
         Offer::parse_setting(setting).unwrap().merge_tmp_json(&serde_json::json!({"offer_id": "o1", "mac_name": "Studio Mac", "raw_kind": raw_kind, "accepted": accepted}).to_string())
     }
+    /// The same, of a build that can be tried, or is.
+    fn tried(setting: &str) -> Offer {
+        Offer { can_try: true, as_try: true, ..offer(setting, true, true) }
+    }
 
     #[test]
     fn a_system_is_never_taken_with_one_tap() {
@@ -766,9 +853,9 @@ mod tests {
 
     #[test]
     fn the_card_says_where_a_whole_system_is() {
-        let asked = offer("os|ready|0|My~system", true, false).accept();
+        let asked = offer("os|ready|0|My~system", true, false).accept(false);
         assert_eq!((asked.state, asked.subtitle().as_str()), (OfferState::Building(0), "Your Mac is building it"));
-        assert_eq!(offer("os|ready|0|My~system", false, false).accept().state, OfferState::Installing(0));
+        assert_eq!(offer("os|ready|0|My~system", false, false).accept(false).state, OfferState::Installing(0));
         for (setting, words, height, slot, dismissible) in [
             ("os|approving|0|My~system", "Approve it on your phone", HEIGHT, true, true),
             ("os|installing|40|My~system", "Installing\u{2026} 40%", HEIGHT_PROGRESS, true, true),
@@ -832,14 +919,56 @@ mod tests {
         let ready = offer("os|ready|0|My~system", true, false);
         let sheet = ConfirmSheet::new(ready.clone(), false);
         let hit = |s: &ConfirmSheet, r: Rect| s.hit(middle(r).0, middle(r).1);
-        assert_eq!((sheet.label(), hit(&sheet, sheet.install_rect()), hit(&sheet, sheet.dismiss_rect())), ("Continue", Some(SheetHit::Primary), Some(SheetHit::Dismiss)));
+        let does = |s: &ConfirmSheet, r: Rect| s.act(hit(s, r).unwrap());
+        assert_eq!((sheet.primary().0, does(&sheet, sheet.install_rect()), does(&sheet, sheet.dismiss_rect())), ("Continue", Act::Install, Act::Close));
         assert!(sheet.stands(Some(&ready)) && sheet.stands(Some(&offer("os|building|3|My~system", true, false))));
         assert!(!sheet.stands(None) && !sheet.stands(Some(&offer("os|approving|0|My~system", true, true))));
         let lost = offer("os|unreachable|0|My~system", true, true);
         let sheet = ConfirmSheet::new(lost.clone(), true);
-        assert_eq!((sheet.label(), hit(&sheet, sheet.dismiss_rect()), sheet.hit(5, 5)), ("Go back", Some(SheetHit::Keep), Some(SheetHit::Dismiss)));
+        assert_eq!((sheet.primary().0, does(&sheet, sheet.dismiss_rect()), sheet.hit(5, 5)), ("Go back", Act::Stay, Some(SheetHit::Dismiss)));
         assert!(sheet.install_rect().x1 < sheet.dismiss_rect().x0 && sheet.stands(Some(&lost)) && !sheet.stands(Some(&ready)));
-        assert_eq!(ConfirmSheet::new(lost, false).label(), "Open Settings");
+        assert_eq!(ConfirmSheet::new(lost, false).primary().0, "Open Settings");
+
+        // one that can be tried: installing for good is the dark key, and closing is a touch beside it
+        let mut choice = tried("os|ready|0|My~system");
+        for state in [OfferState::Ready, OfferState::Failed, OfferState::Building(3)] {
+            (choice.state, choice.accepted) = (state, false);
+            let sheet = ConfirmSheet::new(choice.clone(), false);
+            assert_eq!((sheet.primary(), sheet.second(), sheet.hit(5, 5)), (("Install", Act::Install), Some(("Try it first", Act::Try)), Some(SheetHit::Dismiss)));
+            assert_eq!((does(&sheet, sheet.install_rect()), does(&sheet, sheet.dismiss_rect())), (Act::Install, Act::Try));
+            assert!(!sheet.stands(Some(&ready)), "this one cannot be tried");
+        }
+        let runs = tried("os|trying|100|My~system");
+        let sheet = ConfirmSheet::new(runs.clone(), false);
+        assert_eq!((sheet.primary(), sheet.second()), (("Keep", Act::Keep), Some(("Go back now", Act::Restart))));
+        assert!(sheet.stands(Some(&runs)) && !sheet.stands(Some(&tried("os|trying|0|My~system"))) && !sheet.stands(Some(&choice)));
+    }
+
+    #[test]
+    fn a_system_being_tried_has_its_keep_on_the_card() {
+        let f = Typography::load();
+        let card = |setting: &str| {
+            let o = tried(setting);
+            show(Some(&o));
+            let r = rest(40.0);
+            let line = o.line(|s| f.width(sub_style(), s) <= words_w(r));
+            assert!(f.width(sub_style(), &line) <= words_w(r), "{line}");
+            assert_eq!(line, o.subtitle(), "whole");
+            (line, o.tap(), o.dismissible(), o.keeps(), o.holds_the_slot(), dismiss_rect(r).width() as f32 / fp::SCALE)
+        };
+        assert_eq!(card("os|restart_ready|100|My~system"), ("Ready to try \u{00B7} Tap to restart".into(), Tap::Restart, false, false, true, DISMISS_SIZE));
+        assert_eq!(card("os|trying|0|My~system"), ("Making sure it runs well".into(), Tap::Nothing, false, false, true, DISMISS_SIZE));
+        assert_eq!(card("os|trying|100|My~system"), ("Trying it. Restart to go back".into(), Tap::Sheet, false, true, true, KEEP_W));
+        assert_eq!(card("os|went_back|0|My~system"), ("Back on the system from before".into(), Tap::Nothing, true, false, false, DISMISS_SIZE));
+        assert_eq!(card("os|rolled_back|0|My~system"), ("It stopped early and went back".into(), Tap::Nothing, true, false, false, DISMISS_SIZE));
+        let _ = show(None);
+        // and the sheets say all of it, in the lines they have
+        for setting in ["os|ready|0|My~system", "os|trying|100|My~system"] {
+            let sheet = ConfirmSheet::new(tried(setting), false);
+            let room = sheet.card_rect().width() as f32 / fp::SCALE - 40.0;
+            assert_eq!(sheet.under(&f, room).join(" "), sheet.words().1);
+        }
+        assert!(!offer("os|ready|0|My~system", true, false).merge_tmp_json(r#"{"raw_kind":"os_overlay","can_try":true}"#).can_try, "only a whole system");
     }
 
     /// `HOME_OFFER_PREVIEW=dir`: every card and sheet, as dir/offer-N.rgba.
@@ -848,16 +977,17 @@ mod tests {
     fn preview() {
         let Ok(dir) = std::env::var("HOME_OFFER_PREVIEW") else { return };
         let f = Typography::load();
-        for (i, (setting, why)) in [("ready|0", ""), ("building|45", "Compiling the kernel"), ("approving|0", "Unlock your phone to approve it"), ("installing|40", ""), ("verifying|99", "Making sure it runs well"), ("restart_ready|100", ""), ("failed|0", "The build was not approved"), ("failed|0", "The build failed. error: linking with ld.lld failed: exit status: 1, and the rest of a long report (All of it: /Users/someone/Library/build.log)"), ("rolled_back|0", ""), ("unreachable|0", "")].into_iter().enumerate() {
+        for (i, (setting, why)) in [("ready|0", ""), ("building|45", "Compiling the kernel"), ("approving|0", "Unlock your phone to approve it"), ("installing|40", ""), ("verifying|99", "Making sure it runs well"), ("restart_ready|100", ""), ("failed|0", "The build was not approved"), ("failed|0", "The build failed. error: linking with ld.lld failed: exit status: 1, and the rest of a long report (All of it: /Users/someone/Library/build.log)"), ("rolled_back|0", ""), ("unreachable|0", ""), ("ready|0", ""), ("restart_ready|100", ""), ("trying|0", ""), ("trying|100", ""), ("trying|100", ""), ("went_back|0", ""), ("rolled_back|0", "")].into_iter().enumerate() {
             let mut o = offer(&format!("os|{setting}|My~blue~VioletOS"), true, true);
             o.summary = why.into();
+            (o.can_try, o.as_try) = (i >= 10, i >= 10);
             let mut cv = Canvas::new(W, H);
             let all = cv.bounds();
             cv.fill(all, 0xFFEF_EFEF);
             let _ = show(Some(&o));
             let r = rest(80.0);
             draw(&mut cv, &f, &o, r, all, false, false);
-            if matches!(i, 0 | 6 | 7 | 9) {
+            if matches!(i, 0 | 6 | 7 | 9 | 10 | 14) {
                 ConfirmSheet::new(o, true).draw(&mut cv, &f);
             }
             let raw: Vec<u8> = cv.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();

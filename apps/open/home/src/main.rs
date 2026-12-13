@@ -941,6 +941,15 @@ fn layout_matches_except_scroll(home: &bento::Home, s: &ui::State) -> bool {
     })
 }
 
+/// The offer whose system the owner kept since the phone started.
+static KEPT_NOW: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The Agent looks every few seconds only: until then it says that a system just kept is still
+/// being tried, and its card would offer Keep again, and a restart that no longer goes back.
+fn still_trying(offer: &mac_offer::Offer, kept: Option<&str>) -> bool {
+    matches!(offer.state, mac_offer::OfferState::Trying(_)) && !offer.offer_id.is_empty() && kept == Some(offer.offer_id.as_str())
+}
+
 /// Suppresses an already-in-flight poll from resurrecting a `mac_offer` that the user
 /// just dismissed on Home before Agent's 100 ms `agent.cmd` poll processes `offer_dismiss`.
 fn filter_dismissed_offer(
@@ -948,7 +957,7 @@ fn filter_dismissed_offer(
     dismissed: &mut Option<(String, String, Instant)>,
 ) -> Option<mac_offer::Offer> {
     const GRACE: Duration = Duration::from_millis(1500);
-    let Some(o) = offer else {
+    let Some(o) = offer.filter(|o| !still_trying(o, KEPT_NOW.lock().unwrap().as_deref())) else {
         *dismissed = None;
         return None;
     };
@@ -992,6 +1001,34 @@ fn take_update(home: &mut bento::Home, s: &mut ui::State, banner: Option<update_
         home.arrange_for(&s.apps, s);
     }
     moved
+}
+
+/// Display asks over this screen about the system in the other slot or the one being tried, and the
+/// answer takes its time: on a thread of its own.
+fn ask_display(act: mac_offer::Act, offer: Option<&mac_offer::Offer>) {
+    let id = offer.map(|o| o.offer_id.clone());
+    let keep = act == mac_offer::Act::Keep;
+    println!("home: {}", if keep { "keeping the system being tried" } else { "going back to the system from before" });
+    std::thread::spawn(move || {
+        let answer = if keep { violet::previous::keep() } else { violet::previous::go_back() };
+        if keep && answer == Ok(true) {
+            // (the next look at the offers takes the card away, within half a second)
+            *KEPT_NOW.lock().unwrap() = id;
+        }
+        match answer {
+            Ok(yes) => println!("home: {}: {}", if keep { "keep" } else { "go back" }, if yes { "allowed" } else { "not approved" }),
+            Err(why) => {
+                println!("home: {why}");
+                let _ = violet::sys(&format!("notify {why}"));
+            }
+        }
+    });
+}
+
+fn restart() {
+    if violet::sys("power reboot") != "ok" {
+        let _ = violet::sys("power off");
+    }
 }
 
 fn take_mac_offer(home: &mut bento::Home, s: &mut ui::State, offer: Option<mac_offer::Offer>) -> bool {
@@ -2073,44 +2110,42 @@ fn main() {
                     TOUCH_UP => {
                         let action = s.offer_sheet.as_mut().and_then(|sh| {
                             let p = sh.pressed.take();
-                            if p.is_some() && sh.hit(e.x, e.y) == p {
-                                p
-                            } else {
-                                None
-                            }
+                            p.filter(|_| sh.hit(e.x, e.y) == p).map(|p| sh.act(p))
                         });
                         match action {
-                            Some(mac_offer::SheetHit::Primary) if s.offer_sheet.as_ref().is_some_and(|sh| sh.offer.state == mac_offer::OfferState::Unreachable) => {
+                            Some(act @ (mac_offer::Act::GoBack | mac_offer::Act::Keep)) => {
                                 violet::haptic("commit");
-                                if s.offer_sheet.take().is_some_and(|sh| sh.can_back) {
-                                    println!("home: going back to the system from before");
-                                    // (the answer takes its time: Display asks over this screen)
-                                    std::thread::spawn(|| match violet::previous::go_back() {
-                                        Ok(yes) => println!("home: go back: {}", if yes { "restarting" } else { "not approved" }),
-                                        Err(why) => {
-                                            println!("home: go back: {why}");
-                                            let _ = violet::sys(&format!("notify {why}"));
-                                        }
-                                    });
-                                } else {
-                                    let _ = violet::sys("set ui.settings updates");
-                                    let _ = violet::sys("open /apps/settings");
-                                }
+                                s.offer_sheet = None;
+                                ask_display(act, s.mac_offer.as_ref());
                             }
-                            Some(mac_offer::SheetHit::Primary) => {
+                            Some(mac_offer::Act::Settings) => {
                                 violet::haptic("commit");
-                                println!("home: personal OS offer confirmed -> offer_accept");
-                                send_agent_cmd(&mut cmd_seq, "offer_accept");
+                                s.offer_sheet = None;
+                                let _ = violet::sys("set ui.settings updates");
+                                let _ = violet::sys("open /apps/settings");
+                            }
+                            Some(mac_offer::Act::Restart) => {
+                                violet::haptic("commit");
+                                println!("home: the system being tried is left -> power reboot");
+                                s.offer_sheet = None;
+                                restart();
+                            }
+                            Some(act @ (mac_offer::Act::Install | mac_offer::Act::Try)) => {
+                                violet::haptic("commit");
+                                let as_try = act == mac_offer::Act::Try;
+                                let cmd = if as_try { "offer_try" } else { "offer_accept" };
+                                println!("home: personal OS offer confirmed -> {cmd}");
+                                send_agent_cmd(&mut cmd_seq, cmd);
                                 s.offer_sheet = None;
                                 if let Some(o) = s.mac_offer.clone() {
-                                    if take_mac_offer(&mut home, &mut s, Some(o.accept())) {
+                                    if take_mac_offer(&mut home, &mut s, Some(o.accept(as_try))) {
                                         drop_still(&mut flat, &mut stage);
                                         drop_landing(&mut landing, &mut stage);
                                         land::publish(&home, &s);
                                     }
                                 }
                             }
-                            Some(mac_offer::SheetHit::Keep) => {
+                            Some(mac_offer::Act::Stay) => {
                                 violet::haptic("tick");
                                 println!("home: the Mac's system is kept");
                                 if let Some(o) = &s.mac_offer {
@@ -2123,7 +2158,7 @@ fn main() {
                                     land::publish(&home, &s);
                                 }
                             }
-                            Some(mac_offer::SheetHit::Dismiss) => {
+                            Some(mac_offer::Act::Close) => {
                                 violet::haptic("tick");
                                 s.offer_sheet = None;
                             }
@@ -2825,7 +2860,8 @@ fn main() {
                             Some(update_card::Banner::Available(_) | update_card::Banner::Failed(_)) if s.mac_offer.as_ref().is_some_and(|o| o.holds_the_slot()) => {
                                 // both would write the same boot slot
                                 println!("home: update waits for the Mac's system");
-                                s.launch_error = Some("Your Mac\u{2019}s build is being installed".into());
+                                let trying = s.mac_offer.as_ref().is_some_and(|o| matches!(o.state, mac_offer::OfferState::Trying(_)));
+                                s.launch_error = Some(if trying { "Keep this system or restart first" } else { "Your Mac\u{2019}s build is being installed" }.into());
                                 draw(&mut c, &mut s, &home, &glance, &mut screen);
                             }
                             Some(update_card::Banner::Available(v)) | Some(update_card::Banner::Failed(v)) => {
@@ -2846,6 +2882,13 @@ fn main() {
                         break 'up_arm;
                     }
                     // Personal "From your Mac" staged offer card (`mac_offer.rs`)
+                    if i == ui::MAC_OFFER_DISMISS && s.mac_offer.as_ref().is_some_and(|o| o.keeps()) {
+                        violet::haptic("commit");
+                        ask_display(mac_offer::Act::Keep, s.mac_offer.as_ref());
+                        s.pressed = None;
+                        draw(&mut c, &mut s, &home, &glance, &mut screen);
+                        break 'up_arm;
+                    }
                     // (a card without its × is all card)
                     if i == ui::MAC_OFFER_DISMISS && s.mac_offer.as_ref().is_none_or(|o| o.dismissible()) {
                         violet::haptic("tick");
@@ -2870,7 +2913,7 @@ fn main() {
                                 mac_offer::Tap::Accept => {
                                     println!("home: mac_offer {:?} accepted inline -> offer_accept", offer.kind);
                                     send_agent_cmd(&mut cmd_seq, "offer_accept");
-                                    if take_mac_offer(&mut home, &mut s, Some(offer.accept())) {
+                                    if take_mac_offer(&mut home, &mut s, Some(offer.accept(false))) {
                                         drop_still(&mut flat, &mut stage);
                                         drop_landing(&mut landing, &mut stage);
                                         land::publish(&home, &s);
@@ -2882,9 +2925,7 @@ fn main() {
                                 }
                                 mac_offer::Tap::Restart => {
                                     println!("home: the Mac's system is ready -> power reboot");
-                                    if violet::sys("power reboot") != "ok" {
-                                        let _ = violet::sys("power off");
-                                    }
+                                    restart();
                                 }
                                 mac_offer::Tap::Nothing => {}
                             }
@@ -5059,6 +5100,16 @@ mod preview {
         let kept = super::filter_dismissed_offer(Some(newer), &mut dismissed);
         assert_eq!(kept.as_ref().map(|o| o.offer_id.as_str()), Some("off-2"));
         assert!(dismissed.is_none());
+    }
+
+    #[test]
+    fn a_system_just_kept_is_not_shown_as_being_tried() {
+        let offer = |setting: &str, id: &str| super::mac_offer::Offer { offer_id: id.into(), ..super::mac_offer::Offer::parse_setting(setting).unwrap() };
+        assert!(super::still_trying(&offer("os|trying|100|Mine", "o1"), Some("o1")));
+        assert!(!super::still_trying(&offer("os|trying|100|Mine", "o1"), None));
+        assert!(!super::still_trying(&offer("os|trying|100|Mine", "o2"), Some("o1")));
+        assert!(!super::still_trying(&offer("os|trying|100|Mine", ""), Some("")));
+        assert!(!super::still_trying(&offer("os|ready|0|Mine", "o1"), Some("o1")), "offered anew");
     }
 
     #[test]

@@ -1541,7 +1541,11 @@ impl Agent {
                 true
             }
             "offer_accept" => {
-                self.accept_staged_offer();
+                self.accept_staged_offer(false);
+                false
+            }
+            "offer_try" => {
+                self.accept_staged_offer(true);
                 false
             }
             "offer_dismiss" => {
@@ -1562,9 +1566,11 @@ impl Agent {
             return;
         };
         offer.accepted = false;
+        offer.as_try = false;
         if offer.raw_kind == "os_full" && offer.state != "building" {
             offer.state = "ready".into();
         }
+        offer.can_try = offer.can_try && self.can_try();
         if self.os_install.is_some() || self.os_restart_waits() {
             // the card stays with the system on its way; the same offer again is told where it is
             // (another one would be lost with the restart, so the Mac keeps it to send again)
@@ -1695,14 +1701,26 @@ impl Agent {
     }
 
     /// Home → Agent `offer_accept`: transition in-place to installing (or stay building with queued install) and notify Mac.
-    pub(crate) fn accept_staged_offer(&mut self) {
+    /// `as_try` (`offer_try`): only for one start of it.
+    pub(crate) fn accept_staged_offer(&mut self, as_try: bool) {
         if self.os_install.is_some() || self.os_restart_waits() {
             return;
         }
-        let Some(offer) = self.staged_offer.as_mut().filter(|o| !matches!(o.state.as_str(), "restart_ready" | "rolled_back" | "unreachable")) else {
+        let Some(offer) = self.staged_offer.as_mut().filter(|o| !matches!(o.state.as_str(), "restart_ready" | "rolled_back" | "unreachable" | "trying" | "went_back")) else {
             return;
         };
+        // The owner chose already, and the Mac builds it: that choice stands. (Any app in front can
+        // write `agent.cmd`, and would turn a try into an install.)
+        if offer.raw_kind == "os_full" && offer.accepted && offer.state == "building" {
+            return;
+        }
+        if as_try && !offer.can_try {
+            // (not installed for good instead)
+            let offer_id = offer.offer_id.clone();
+            return self.os_failed(&offer_id, os_install::NO_TRY.into());
+        }
         offer.accepted = true;
+        offer.as_try = as_try;
         let still_building = offer.state == "building";
         if offer.raw_kind == "os_full" {
             // the Mac builds it now, and sends it once it is whole
@@ -1723,13 +1741,14 @@ impl Agent {
         let status_state = offer.state.clone();
         let status_pct = offer.pct;
         self.offer_pub = Some(compact);
-        println!("agent: accept_offer {offer_id} ({kind})");
-        self.send_json(json!({
+        println!("agent: accept_offer {offer_id} ({kind}{})", if as_try { ", to try it" } else { "" });
+        let accept = offer.saying_try(json!({
             "t": "accept_offer",
             "offer_id": offer_id,
             "kind": kind,
             "target_name": target_name
         }));
+        self.send_json(accept);
         self.send_json(json!({
             "t": "offer_status",
             "offer_id": offer_id,
@@ -1786,7 +1805,10 @@ impl Agent {
         let value = self.os_label().or_else(|| {
             let kept = std::fs::read_to_string(CUSTOM_OS_DATA_PATH).ok()?;
             let value = custom_os_value(&kept, "").filter(|_| overlay_active(&(self.sys_hook)("overlay status")));
-            if value.is_none() {
+            // (while a system is tried the apps over the one before are only left out: they come back with it)
+            // (nor when the slots could not be read: then nobody knows)
+            let info = (self.sys_hook)("update info");
+            if value.is_none() && !info.starts_with("error the slots") && violet::previous::trying(&info).is_none() {
                 let _ = std::fs::remove_file(CUSTOM_OS_DATA_PATH);
             }
             value
@@ -1819,9 +1841,7 @@ impl Agent {
         let resp = if pubkey.len() != 130 || !pubkey.bytes().all(|b| b.is_ascii_hexdigit()) {
             String::from("error invalid public key")
         } else {
-            (self.sys_hook)(&format!("overlay enroll {} {}", pubkey, mac_name))
-                .trim()
-                .to_string()
+            in_words((self.sys_hook)(&format!("overlay enroll {} {}", pubkey, mac_name)).trim())
         };
         let (enrolled, base) = self.overlay_status();
         println!("agent: overlay_enroll ({mac_name}) -> {resp} (enrolled={enrolled})");
@@ -2059,7 +2079,7 @@ impl Agent {
                 "overlay apply {} {} {} {} {} {}",
                 ov.name, ov.arch, ov.base, ov.local_seq, ov.sha256, ov.sig
             );
-            (self.sys_hook)(&cmd).trim().to_string()
+            in_words((self.sys_hook)(&cmd).trim())
         };
 
         let ms = ov.started.elapsed().as_millis() as u64;
@@ -3868,7 +3888,7 @@ mod tests {
         assert!(!offer.matches_app_install("other_slug", "Other", Some("other-id")));
 
         // Transition to installing (20%) and verify offer_dismiss clears it immediately.
-        a.accept_staged_offer();
+        a.accept_staged_offer(false);
         assert_eq!(a.staged_offer.as_ref().unwrap().state, "installing");
         let _ = drain_json(&rx, &mut mac_s);
 
@@ -4032,7 +4052,8 @@ pub(crate) struct StagedOffer {
     pub summary: String,
     pub mac_name: String,
     /// `"building"`, `"ready"`, `"installing"` or `"failed"`; of a whole system also `"approving"`,
-    /// `"verifying"`, `"restart_ready"`, `"rolled_back"` and `"unreachable"` (os_install.rs).
+    /// `"verifying"`, `"restart_ready"`, `"trying"`, `"rolled_back"`, `"went_back"` and
+    /// `"unreachable"` (os_install.rs).
     pub state: String,
     pub pct: u8,
     pub base_version: Option<u32>,
@@ -4040,6 +4061,10 @@ pub(crate) struct StagedOffer {
     pub requires_restart: bool,
     /// The owner asked for it on this phone.
     pub accepted: bool,
+    /// Home may offer to try a whole system first: the Mac says the build knows how, and this phone does.
+    pub can_try: bool,
+    /// The owner asked for that.
+    pub as_try: bool,
 }
 
 impl StagedOffer {
@@ -4070,7 +4095,7 @@ impl StagedOffer {
             .to_string();
         let state = match v["state"].as_str().unwrap_or("ready") {
             s @ ("building" | "installing" | "failed") => s.to_string(),
-            s @ ("approving" | "verifying" | "restart_ready" | "rolled_back") if raw_kind == "os_full" => s.to_string(),
+            s @ ("approving" | "verifying" | "restart_ready" | "trying" | "rolled_back" | "went_back") if raw_kind == "os_full" => s.to_string(),
             _ => "ready".to_string(),
         };
         let pct = v["pct"].as_u64().unwrap_or(0).min(100) as u8;
@@ -4093,6 +4118,9 @@ impl StagedOffer {
             local_seq,
             requires_restart,
             accepted: v["accepted"] == true,
+            // (the Mac's 1, or our own file's)
+            can_try: v["can_try"] == 1 || v["can_try"] == true,
+            as_try: v["try"] == true,
         })
     }
 
@@ -4111,7 +4139,22 @@ impl StagedOffer {
             "local_seq": self.local_seq,
             "requires_restart": self.requires_restart,
             "accepted": self.accepted,
+            "can_try": self.can_try,
+            "try": self.as_try,
         })
+    }
+
+    /// The phone was back in the system from before: the new one did not start, or was only tried.
+    pub(crate) fn went_back(&self) -> bool {
+        matches!(self.state.as_str(), "rolled_back" | "went_back")
+    }
+
+    /// `accept_offer`, with whether it is only to be tried.
+    fn saying_try(&self, mut accept: Value) -> Value {
+        if self.as_try {
+            accept["try"] = json!(1);
+        }
+        accept
     }
 
     /// True when an incoming app install (`install` / `install_end`) corresponds to this staged
@@ -4189,6 +4232,11 @@ fn custom_os_value(raw: &str, tail: &str) -> Option<String> {
         mac.pop();
     }
     Some(setting_value(&format!("{mac}|"), title, tail))
+}
+
+/// The runtime's answer about the Mac's apps; its one refusal the owner can do something about, in words.
+fn in_words(answer: &str) -> String {
+    if answer == "error trying a system" { format!("error {}", os_install::TRYING) } else { answer.into() }
 }
 
 /// Does `overlay status` name an app of the Mac's that runs in place of the image's
