@@ -24,7 +24,7 @@ root = Path(__file__).resolve().parents[1]
 mode = (root / "mode").read_text()
 (root / "calls").open("a").write(json.dumps(sys.argv[1:]) + "\n")
 if sys.argv[1] == "source":
-    print(json.dumps({"source": "abc+1"}))
+    print(json.dumps({"source": "abc+1", **({"tries": True} if mode == "tries" else {})}))
     sys.exit()
 (root / "pid").write_text(str(os.getpid()))
 print(json.dumps({"pct": 2, "message": "Building the kernel"}), flush=True)
@@ -194,10 +194,19 @@ private func builds() throws {
     }
     try check(OwnerOSPhone(hello: ["version": 1, "board": "fogona"]).refusal?.contains("Update VioletOS") == true, "An older phone")
 
-    var pinned: String?
-    Task { pinned = try? await b.installer.source(of: b.checkout) }
-    try wait("source") { pinned != nil }
-    try check(pinned == "abc+1", "The source's ID")
+    for (value, tries) in [(nil, false), (0, false), (1, true)] as [(Int?, Bool)] {
+        hello = b.phone.hello
+        hello["owner_try"] = value
+        try check(OwnerOSPhone(hello: hello).tries == tries && OwnerOSPhone(hello: hello).refusal == nil, "owner_try=\(value ?? -1)")
+    }
+
+    for (mode, tries) in [("", false), ("tries", true)] {
+        try b.mode(mode)
+        var pinned: OwnerOSBuild.Source?
+        Task { pinned = try? await b.installer.source(of: b.checkout) }
+        try wait("source") { pinned != nil }
+        try check(pinned == OwnerOSBuild.Source(id: "abc+1", tries: tries), "The source's ID, and whether it can be tried")
+    }
 }
 
 private func wholeWay() throws {

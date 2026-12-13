@@ -4942,7 +4942,7 @@ extension Emulator {
                 host.promotionService.stage(
                     kind: .osFull, targetName: "os", title: "Your VioletOS",
                     summary: summary.isEmpty ? "Applied in Preview" : summary,
-                    workspacePath: root.path, sourceID: source)
+                    workspacePath: root.path, sourceID: source.id, canTry: source.tries)
                 return (true, "Ready to send to a Moto G Play 2024 from Review & Send. Violet Agent builds it for the phone then.")
             }
         } catch {
@@ -5288,7 +5288,7 @@ struct PreviewChanges: View {
 
     var body: some View {
         let items = promotions.activePromotions
-        let ready = items.contains { [.staged, .failed, .rolledBack].contains($0.state) }
+        let ready = items.contains { [.staged, .failed, .rolledBack, .wentBack].contains($0.state) }
         let label = ready ? "Review & Send" : "View Progress"
         VStack(spacing: 6) {
             if !items.isEmpty || showingReview {
@@ -5389,7 +5389,8 @@ private struct PromotionStagingPopover: View {
                 Text(says).font(Violet.text(12)).foregroundStyle(.secondary)
                     .lineLimit(4).help(says).accessibilityIdentifier("promotion.review.notice")
             } else if host.physicalPhone != nil && !promotions.activePromotions.isEmpty {
-                Text(online ? "Send one change at a time. Finish installing on your phone."
+                Text(promotions.isTrying(phoneKey: host.physicalPhone?.key) ? "Keep the system on your phone, or restart it, before you send anything else."
+                        : online ? "Send one change at a time. Finish installing on your phone."
                             : "Queued changes send automatically when your phone reconnects.")
                     .font(Violet.text(12)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -5432,10 +5433,11 @@ private struct PromotionStagingPopover: View {
     private func candidate(_ item: StagedPromotion) -> some View {
         let bound = item.targetPhoneKey == nil || item.targetPhoneKey == host.physicalPhone?.key
         let failed = item.state == .failed || item.state == .rolledBack
-        let ready = item.state == .staged || failed
+        let ready = item.state == .staged || item.state == .wentBack || failed
         let active = item.state == .promoting || busyID == item.id
         let progress = promotions.progress[item.id]
         let sendingOS = item.kind == .osFull && item.state == .promoting
+        let trying = promotions.isTrying(phoneKey: host.physicalPhone?.key)
         let pending = promotions.activePromotions.contains { $0.state == .offered || $0.state == .promoting || $0.state == .queued }
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
@@ -5469,19 +5471,21 @@ private struct PromotionStagingPopover: View {
                             .fixedSize().frame(height: 30)
                     }
                     .buttonStyle(PreviewActionStyle())
-                    .disabled(busyID != nil || pending)
+                    .disabled(busyID != nil || pending || trying)
                     .accessibilityIdentifier("promotion.send.\(item.id)")
                 }
                 if sendingOS {
                     Button("Stop") { host.ownerOS.cancel(id: item.id) }
                         .buttonStyle(.link)
                         .accessibilityIdentifier("promotion.stop.\(item.id)")
-                } else if item.state == .awaitingRestart || item.state == .rolledBack {
+                } else if [.awaitingRestart, .rolledBack, .trying, .wentBack].contains(item.state) {
                     Button { promotions.stopWaiting(id: item.id) } label: {
                         Image(systemName: "minus.circle").font(.system(size: 15)).frame(width: 24, height: 28)
                     }
                     .buttonStyle(.plain).foregroundStyle(.secondary)
-                    .help(failed ? "Remove from List" : "Remove from List. Your phone still starts this system at its next restart.")
+                    .help(item.state == .awaitingRestart
+                        ? "Remove from List. Your phone still starts this system at its next restart."
+                        : item.state == .trying ? "Remove from List. Your phone stays as it is." : "Remove from List")
                     .accessibilityLabel("Remove from List")
                     .accessibilityIdentifier("promotion.remove.\(item.id)")
                 } else if !active && item.state != .offered {
@@ -5510,6 +5514,11 @@ private struct PromotionStagingPopover: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
+            if item.kind == .osFull, item.canTry == false, item.state == .staged || item.state == .offered,
+               host.physicalTenant?.ownerOSPhone?.tries == true {
+                Text("This version has no “Try it first”, so your phone can only install it.")
+                    .font(Violet.text(12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             if let error = item.lastError, !error.isEmpty {
                 Text(error).font(Violet.text(12)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -5530,12 +5539,20 @@ private struct PromotionStagingPopover: View {
     private func status(_ item: StagedPromotion) -> String {
         switch item.state {
         case .staged: return item.kind == .app ? "App" : "System update"
-        case .queued: return "Waiting for \(destination(item)) to connect"
-        case .offered: return "Continue on \(destination(item))"
+        case .queued:
+            return promotions.isTrying(phoneKey: item.targetPhoneKey ?? host.physicalPhone?.key)
+                ? "Waiting until you keep the system you are trying, or restart your phone"
+                : "Waiting for \(destination(item)) to connect"
+        case .offered:
+            return host.physicalTenant?.ownerOSPhone?.tries == true && item.canTry == true
+                ? "Choose Install or Try it first on \(destination(item))" : "Continue on \(destination(item))"
         case .promoting: return promotions.progress[item.id]?.line(phone: destination(item)) ?? "Sending to \(destination(item))…"
-        case .awaitingRestart: return "Waiting for your phone to restart. Unlock it to finish."
+        case .awaitingRestart: return "Waiting for your phone to restart. Unlock it to \(item.asTry == true ? "try the system" : "finish")."
+        case .trying: return "Trying it on \(destination(item)). A restart goes back."
+        case .wentBack: return "Your phone went back to the system from before."
         case .failed: return item.kind == .osFull ? "Not installed on \(destination(item))" : "Couldn’t send to \(destination(item))"
-        case .rolledBack: return "Didn’t start on \(destination(item))"
+        case .rolledBack:
+            return item.asTry == true ? "Stopped early on \(destination(item)) and went back" : "Didn’t start on \(destination(item))"
         case .promoted: return "Installed on \(destination(item))"
         case .dismissed: return "Removed from list"
         case .superseded: return "Replaced by a newer change"

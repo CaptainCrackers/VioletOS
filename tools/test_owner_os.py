@@ -183,6 +183,15 @@ class OwnerBuild(unittest.TestCase):
         self.assertEqual(len({edited, added, owner_os.source_id()}), 3)
         self.refused("while it was being built", "--source", owner_os.source_id(), FAKE="edit")
 
+    def test_whether_it_can_be_tried_first(self):
+        says = lambda: self.run_tool("source")[1][-1]["tries"]
+        health = self.root / "targets/moto-g-play-2024/slot_health.rs"
+        self.assertIs(says(), False)
+        health.write_text("const TRIAL_ATTR: u8 = 0x37;\n")
+        self.assertIs(says(), False)
+        shutil.copy(REPO / "targets/moto-g-play-2024/slot_health.rs", health)
+        self.assertIs(says(), True)
+
     def test_recorded_arguments(self):
         record = self.cache / "owner-build.json"
         record.write_text(json.dumps({"args": ["--fp-service"], "env": {"VIOLET_OPEN_SKIP": "maps"}}))

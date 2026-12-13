@@ -10,12 +10,15 @@ struct OwnerOSPhone: Equatable {
     var accepts = false
     var version: Int?
     var slotSectors: Int?
+    /// It can run a system for one start only, and go back at the next ("Try it first").
+    var tries = false
 
     init(hello o: [String: Any]) {
         board = o["board"] as? String ?? ""
         accepts = o["owner_os"] as? Int == 1
         version = (o["system_version"] as? Int).flatMap { $0 > 0 ? $0 : nil }
         slotSectors = o["slot_sectors"] as? Int
+        tries = o["owner_try"] as? Int == 1
     }
 
     /// Why it cannot take one; nil when it can.

@@ -53,8 +53,8 @@ final class OwnerOSInstaller {
 
     // MARK: build
 
-    /// The ID of what a checkout holds now, to build exactly that later.
-    func source(of checkout: URL) async throws -> String {
+    /// What a checkout holds now, to build exactly that later.
+    func source(of checkout: URL) async throws -> OwnerOSBuild.Source {
         try OwnerOSBuild.source(try await tool(checkout, ["source"]).result())
     }
 

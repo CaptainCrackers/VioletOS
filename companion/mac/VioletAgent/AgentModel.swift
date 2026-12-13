@@ -3369,6 +3369,7 @@ final class AgentModel: ObservableObject {
                         forPhoneKey: peer,
                         macName: macName,
                         baseVersion: baseVersion,
+                        phoneTries: ownerOSPhone?.tries == true,
                         osRefusal: ownerOSPhone?.refusal
                     )
                     host.ownerOS.phoneReady(peer)

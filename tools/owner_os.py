@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Build your own VioletOS for your Moto G Play 2024, to install from your paired Mac.
 
-    python3 tools/owner_os.py source                                    # what would be built, as one ID
+    python3 tools/owner_os.py source                                    # what would be built, as one ID, and
+                                                                        # whether it can be tried first
     python3 tools/owner_os.py build --version N --out DIR [--args-file F] [--source ID]
     python3 tools/owner_os.py sign --key PEM --name NAME IMAGE -o X.vota
 
@@ -64,6 +65,15 @@ def git(*args):
     if r.returncode:
         raise Failed(f"{ROOT} is not a VioletOS checkout git can read: {r.stderr.decode(errors='replace').strip()}")
     return r.stdout
+
+
+def can_be_tried():
+    """Whether a system built here goes back at the next restart when the phone's owner only tries it.
+    An older one would keep itself."""
+    try:
+        return "TRY_ATTR" in (ROOT / BOARD / "slot_health.rs").read_text()
+    except FileNotFoundError:
+        return False
 
 
 def source_id():
@@ -272,7 +282,7 @@ def main(argv=None):
     a = p.parse_args(argv)
     try:
         if a.command == "source":
-            say(source=source_id())
+            say(source=source_id(), tries=can_be_tried())
         elif a.command == "build":
             build(a.version, a.out, a.args_file, a.source)
         else:

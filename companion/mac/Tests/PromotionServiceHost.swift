@@ -541,7 +541,116 @@ private func runAll() throws {
         }
     }
 
+    try tryFirst()
+
     print("PromotionServiceHost: ALL PASSED")
+}
+
+/// A whole system the phone's owner tries first: shown until it is kept or the phone went back.
+private func tryFirst() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("try-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    var svc = PromotionService(supportDirectory: dir)
+    var heard: [[String: Any]] = []
+    func wire() {
+        svc.sendPhoneJSON = { _, o in heard.append(o); return true }
+        svc.onExecuteAcceptedOffer = { _, _, _, _ in }
+    }
+    func offers() -> [[String: Any]] { heard.filter { $0["t"] as? String == "staged_offer" } }
+    func acks() -> Int { heard.filter { $0["t"] as? String == "os_ack" }.count }
+    func system(_ canTry: Bool?) -> StagedPromotion {
+        svc.stage(kind: .osFull, targetName: "os", title: "Your VioletOS", summary: "", canTry: canTry)
+    }
+    func send(_ id: String, phoneTries: Bool = true) throws {
+        _ = try svc.offerToPhone(id: id, phoneKey: "phone", macName: "Mac", isPhoneOnline: true, phoneTries: phoneTries)
+    }
+    func says(_ id: String, _ state: String) {
+        svc.handlePhoneMessage(["t": "offer_status", "offer_id": id, "state": state, "pct": 0], fromPhoneKey: "phone")
+    }
+    func accepts(_ id: String, _ more: [String: Any]) {
+        svc.handlePhoneMessage(["t": "accept_offer", "offer_id": id, "kind": "os_full"].merging(more) { $1 }, fromPhoneKey: "phone")
+    }
+    wire()
+
+    // Offered only where the phone and the build both have it.
+    for (draft, phone, can) in [(true, true, true), (true, false, false), (false, true, false), (nil, true, false)] as [(Bool?, Bool, Bool)] {
+        heard = []
+        try send(system(draft).id, phoneTries: phone)
+        try check((offers().first?["can_try"] as? Int == 1) == can, "can_try for \(String(describing: draft)) and \(phone)")
+    }
+    let app = svc.stage(kind: .app, targetName: "notes", title: "Notes", summary: "", canTry: true)
+    heard = []
+    try send(app.id)
+    try check(offers().first?["can_try"] == nil, "An app has none")
+
+    // Tried: it is on the list, nothing else is sent, and a newer draft leaves it alone.
+    let id = system(true).id
+    _ = try svc.offerToPhone(id: id, phoneKey: "phone", macName: "Mac", isPhoneOnline: false)
+    heard = []
+    _ = svc.flushQueuedOffers(forPhoneKey: "phone", macName: "Mac", phoneTries: true)
+    try check(offers().last?["can_try"] as? Int == 1, "Also when it was queued")
+    accepts(id, ["try": 1])
+    try check(svc.promotion(id: id)?.state == .promoting && svc.promotion(id: id)?.asTry == true, "The owner chose to try it")
+    says(id, "restart_ready")
+    let notice = PromotionNotice(text: "x", offerID: id)
+    try check(notice.message(in: svc.items) == "Restart your phone to try Your VioletOS.", "What to do next")
+    for _ in 0..<2 { says(id, "trying") }
+    svc = PromotionService(supportDirectory: dir)
+    wire()
+    svc.dismissOSEditsOnStockReset()
+    let newer = system(true)
+    try check(svc.promotion(id: id)?.state == .trying && acks() == 0 && newer.supersedesId == nil, "Trying, over a relaunch and a newer draft")
+    try check(svc.isTrying(phoneKey: "phone") && !svc.isTrying(phoneKey: "other") && !svc.isTrying(phoneKey: nil), "On that phone only")
+    for refused in [newer.id, app.id] {
+        do {
+            try send(refused)
+            try check(false, "Nothing is sent while a system is tried")
+        } catch let why as PromotionSafetyError {
+            try check(why.localizedDescription == PromotionService.tryingFirst, "\(why)")
+        }
+    }
+    accepts(id, ["again": true, "try": 1])
+    try check(svc.promotion(id: id)?.state == .trying, "A repeated accept changes nothing")
+
+    // Kept: said as such, with the way back.
+    says(id, "installed")
+    try check(svc.promotion(id: id)?.state == .promoted && acks() == 1, "Kept")
+    try check(svc.installedNotice == "Your VioletOS was kept on your phone. To go back, open Settings > Updates on the phone.", "\(svc.installedNotice ?? "-")")
+
+    // Went back as planned: no failure, acknowledged, and it can be sent again, then for good.
+    try send(newer.id)
+    accepts(newer.id, ["try": 1])
+    let clock = svc.stage(kind: .app, targetName: "clock", title: "Clock", summary: "").id
+    _ = try svc.offerToPhone(id: clock, phoneKey: "phone", macName: "Mac", isPhoneOnline: false)
+    says(newer.id, "restart_ready")
+    heard = []
+    _ = svc.flushQueuedOffers(forPhoneKey: "phone", macName: "Mac", phoneTries: true)
+    try check(offers().isEmpty && svc.promotion(id: clock)?.state == .queued, "The hello after the restart comes first")
+    says(newer.id, "trying")
+    _ = svc.flushQueuedOffers(forPhoneKey: "phone", macName: "Mac", phoneTries: true)
+    try check(offers().isEmpty, "Nor while it is tried")
+    says(newer.id, "went_back")
+    try check(offers().compactMap { $0["offer_id"] as? String } == [clock] && svc.promotion(id: clock)?.state == .offered, "It goes once the try is over")
+    let back = svc.promotion(id: newer.id)
+    try check(back?.state == .wentBack && back?.lastError == nil && acks() == 1 && !svc.isTrying(phoneKey: "phone"), "Went back")
+    try check(PromotionNotice(text: "x", offerID: newer.id).message(in: svc.items) == "Your phone went back to the system from before.", "Said so")
+    try send(newer.id)
+    accepts(newer.id, [:])
+    try check(svc.promotion(id: newer.id)?.state == .promoting && svc.promotion(id: newer.id)?.asTry == false, "For good this time")
+    says(newer.id, "restart_ready")
+    try check(PromotionNotice(text: "x", offerID: newer.id).message(in: svc.items) == "Restart your phone to finish installing Your VioletOS.", "Installing")
+    says(newer.id, "trying")
+    svc.stopWaiting(id: newer.id)
+    says(newer.id, "trying")
+    try check(svc.promotion(id: newer.id)?.state == .dismissed, "Taken off the list")
+
+    // An entry a later version wrote is left out; the others stay.
+    var saved = try String(contentsOf: svc.storeURL, encoding: .utf8)
+    try check(saved.contains("\"state\" : \"dismissed\""), "Saved")
+    saved = saved.replacingOccurrences(of: "\"state\" : \"dismissed\"", with: "\"state\" : \"from_tomorrow\"")
+    try Data(saved.utf8).write(to: svc.storeURL)
+    let reloaded = PromotionService(supportDirectory: dir)
+    try check(reloaded.promotion(id: newer.id) == nil && reloaded.promotion(id: id)?.state == .promoted, "Only the unknown one is lost")
 }
 
 @main

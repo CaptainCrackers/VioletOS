@@ -665,6 +665,7 @@ final class HostModel: ObservableObject {
                     macName: macName,
                     baseVersion: baseVersion,
                     isPhoneOnline: true,
+                    phoneTries: osLink.phone?.tries == true,
                     initialState: startsBuilding ? "building" : "ready",
                     initialPct: startsBuilding ? 10 : 0
                 )
@@ -679,7 +680,8 @@ final class HostModel: ObservableObject {
                         )
                         done(true, "Building \(offered.title) for \(physical.displayName)…")
                     } else if promo.kind == .osFull {
-                        done(true, "Continue on \(physical.displayName). Your Mac then builds the system and sends it.")
+                        let choice = osLink.phone?.tries == true && offered.canTry == true ? "Choose Install or Try it first" : "Continue"
+                        done(true, "\(choice) on \(physical.displayName). Your Mac then builds the system and sends it.")
                     } else {
                         done(true, "Sent offer for \(offered.title) to \(physical.displayName). Tap Install on your phone.")
                     }

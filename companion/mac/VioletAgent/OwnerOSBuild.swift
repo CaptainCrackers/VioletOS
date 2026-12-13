@@ -3,6 +3,12 @@
 import Foundation
 
 enum OwnerOSBuild {
+    struct Source: Equatable, Sendable {
+        let id: String
+        /// A phone can run what is built from it for one start only. An older one would keep itself.
+        let tries: Bool
+    }
+
     struct Image: Equatable, Sendable {
         let file: URL
         let size: Int
@@ -116,9 +122,9 @@ enum OwnerOSBuild {
         }
     }
 
-    static func source(_ o: [String: Any]) throws -> String {
+    static func source(_ o: [String: Any]) throws -> Source {
         guard let id = o["source"] as? String, !id.isEmpty else { throw Problem.said("The checkout’s source could not be read.") }
-        return id
+        return Source(id: id, tries: o["tries"] as? Bool == true)
     }
 
     static func image(_ o: [String: Any]) throws -> Image {
