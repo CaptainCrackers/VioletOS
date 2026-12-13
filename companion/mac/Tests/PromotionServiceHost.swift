@@ -424,6 +424,90 @@ private func runAll() throws {
     try check(hygieneSvc.promotion(id: wsFallbackApp.id)?.state == .staged, "wsFallbackApp must remain staged")
     try check(hygieneSvc.promotion(id: liveApp.id)?.state == .staged, "liveApp must remain staged")
 
+    // A whole system on its way to the phone: its restart is waited for across a relaunch and a Preview reset.
+    var acks: [String] = []
+    hygieneSvc.sendPhoneJSON = { _, o in
+        if o["t"] as? String == "os_ack" { acks.append(o["offer_id"] as? String ?? "") }
+        return true
+    }
+    let system = hygieneSvc.stage(kind: .osFull, targetName: "os", title: "Your VioletOS", summary: "", sourceID: "abc")
+    func phoneSays(_ state: String, _ message: String = "") {
+        hygieneSvc.handlePhoneMessage(["t": "offer_status", "offer_id": system.id, "state": state, "pct": 40, "message": message],
+                                      fromPhoneKey: "phone")
+    }
+    phoneSays("installing")
+    try check(hygieneSvc.promotion(id: system.id)?.state == .staged, "Word about a send that is not under way changes nothing")
+    hygieneSvc.setSending(id: system.id, true)
+    phoneSays("approving")
+    try check(hygieneSvc.progress[system.id]?.line(phone: "Violet") == "Approve on Violet", "The list follows the phone")
+    phoneSays("approving", "Unlock your phone to approve it")
+    try check(hygieneSvc.progress[system.id]?.line(phone: "Violet") == "Unlock your phone to approve it", "Also when it is locked")
+    phoneSays("restart_ready")
+    phoneSays("verifying")
+    hygieneSvc.dismissOSEditsOnStockReset()
+    let relaunched = PromotionService(supportDirectory: hygieneDir)
+    relaunched.reconcileStalePromotions(osOverrideActive: false, isCheckout: false)
+    try check(relaunched.promotion(id: system.id)?.state == .awaitingRestart && relaunched.promotion(id: system.id)?.sourceID == "abc",
+              "Waiting for the restart must survive")
+    // Something newer tried in Preview meanwhile does not end that wait.
+    let newer = hygieneSvc.stage(kind: .osFull, targetName: "os", title: "Your VioletOS", summary: "")
+    try check(hygieneSvc.promotion(id: system.id)?.state == .awaitingRestart && newer.supersedesId == nil, "A newer draft must leave the wait alone")
+    phoneSays("rolled_back")
+    try check(hygieneSvc.promotion(id: system.id)?.state == .rolledBack && acks == [system.id], "rolled_back must be kept and acknowledged")
+    let third = hygieneSvc.stage(kind: .osFull, targetName: "os", title: "Your VioletOS", summary: "")
+    try check(hygieneSvc.activePromotions.filter { $0.kind == .osFull }.map(\.id) == [third.id], "The next draft replaces both")
+    hygieneSvc.handlePhoneMessage(["t": "offer_status", "offer_id": "gone", "state": "installed"], fromPhoneKey: "phone")
+    try check(acks == [system.id, "gone"], "The result of a system this Mac no longer lists must be acknowledged")
+    hygieneSvc.setSending(id: system.id, true)
+    phoneSays("restart_ready")
+    hygieneSvc.stopWaiting(id: system.id)
+    try check(hygieneSvc.promotion(id: system.id)?.state == .dismissed, "stopWaiting must take it off the list")
+    let refused = hygieneSvc.stage(kind: .osFull, targetName: "os", title: "Your VioletOS", summary: "")
+    _ = try hygieneSvc.offerToPhone(id: refused.id, phoneKey: "phone", macName: "Mac", isPhoneOnline: false)
+    let offered = hygieneSvc.flushQueuedOffers(forPhoneKey: "phone", macName: "Mac", osRefusal: "Update VioletOS first.")
+    try check(offered.isEmpty && hygieneSvc.promotion(id: refused.id)?.lastError == "Update VioletOS first.",
+              "A phone that cannot take a system must not be offered one")
+
+    // The phone repeats an accept after its hello. Only an offer still open here is started by it.
+    var started: [String] = []
+    hygieneSvc.onExecuteAcceptedOffer = { promo, _, _, _ in started.append(promo.id) }
+    let repeated = hygieneSvc.stage(kind: .osFull, targetName: "os", title: "Your VioletOS", summary: "")
+    func phoneAccepts(_ id: String, again: Bool = true) {
+        var o: [String: Any] = ["t": "accept_offer", "offer_id": id, "kind": "os_full"]
+        if again { o["again"] = true }
+        hygieneSvc.handlePhoneMessage(o, fromPhoneKey: "phone")
+    }
+    phoneAccepts(repeated.id)
+    try check(started.isEmpty && hygieneSvc.promotion(id: repeated.id)?.state == .staged, "A stopped draft must stay stopped")
+    hygieneSvc.markFailed(id: repeated.id, error: "No room")
+    phoneAccepts(repeated.id)
+    try check(started.isEmpty && hygieneSvc.promotion(id: repeated.id)?.state == .failed, "A failed draft must stay failed")
+    _ = try hygieneSvc.offerToPhone(id: repeated.id, phoneKey: "phone", macName: "Mac", isPhoneOnline: false)
+    _ = hygieneSvc.flushQueuedOffers(forPhoneKey: "phone", macName: "Mac")
+    phoneAccepts(repeated.id)
+    try check(started.isEmpty && hygieneSvc.promotion(id: repeated.id)?.state == .offered, "An offer sent anew must wait for a new yes")
+    _ = hygieneSvc.flushQueuedOffers(forPhoneKey: "phone", macName: "Mac")
+    phoneAccepts(repeated.id)
+    phoneAccepts(repeated.id)
+    try check(started == [repeated.id] && hygieneSvc.promotion(id: repeated.id)?.state == .promoting, "An accept that was lost must start it, once")
+
+    // One that was discarded here, or is no longer listed, is not built, and its card on the phone goes.
+    hygieneSvc.setSending(id: repeated.id, false)
+    _ = try hygieneSvc.offerToPhone(id: repeated.id, phoneKey: "phone", macName: "Mac", isPhoneOnline: true)
+    hygieneSvc.dismissOSEditsOnStockReset()
+    var cancelled: [String] = []
+    hygieneSvc.sendPhoneJSON = { _, o in
+        if o["t"] as? String == "os_cancel" { cancelled.append(o["offer_id"] as? String ?? "") }
+        return true
+    }
+    started = []
+    phoneAccepts(repeated.id, again: false)
+    phoneAccepts(repeated.id)
+    phoneAccepts("long gone", again: false)
+    hygieneSvc.handlePhoneMessage(["t": "accept_offer", "offer_id": "an app", "kind": "app"], fromPhoneKey: "phone")
+    try check(started.isEmpty && hygieneSvc.promotion(id: repeated.id)?.state == .dismissed, "A discarded system must not be built")
+    try check(cancelled == [repeated.id, repeated.id, "long gone"], "The phone must hear that it is off: \(cancelled)")
+
     print("PromotionServiceHost: ALL PASSED")
 }
 

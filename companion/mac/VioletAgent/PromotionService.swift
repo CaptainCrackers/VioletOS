@@ -17,14 +17,18 @@ enum PromotionState: String, Codable, Sendable, Hashable {
     case queued
     case offered
     case promoting
+    /// The phone holds the new system and starts it at its next restart.
+    case awaitingRestart = "awaiting_restart"
     case promoted
     case dismissed
     case superseded
     case failed
+    /// The phone held the new system, which did not start: the one before runs again.
+    case rolledBack = "rolled_back"
 
     var isActive: Bool {
         switch self {
-        case .staged, .queued, .offered, .promoting, .failed:
+        case .staged, .queued, .offered, .promoting, .awaitingRestart, .failed, .rolledBack:
             return true
         case .promoted, .dismissed, .superseded:
             return false
@@ -273,6 +277,8 @@ struct PromotionNotice {
         case .superseded, .dismissed: return nil
         case .queued: return "Queued \(item.title) for your phone."
         case .offered: return "Tap Install on your phone to add \(item.title)."
+        case .awaitingRestart: return "Restart your phone to finish installing \(item.title)."
+        case .rolledBack: return item.lastError ?? "\(item.title) didn’t start, so your phone went back."
         case .staged: return text
         }
     }
@@ -295,8 +301,38 @@ struct StagedPromotion: Codable, Identifiable, Equatable, Sendable {
     var localSeq: Int
     var targetPhoneKey: String?
     var lastError: String?
+    /// The checkout's source when an `.osFull` draft was applied in Preview (tools/owner_os.py source).
+    var sourceID: String?
+    /// The phone that accepted an `.osFull` draft, until it has heard how that ended: its card waits for this Mac.
+    var waitingPhone: String?
 
     var slotKey: String { "\(kind.rawValue):\(targetName)" }
+
+    /// A system on its way to the phone was built from its own copy: what Preview does no longer matters to it.
+    var leftPreview: Bool { kind == .osFull && (state == .promoting || state == .awaitingRestart) }
+}
+
+/// How far an `.osFull` draft is, for the Mac's list. Not saved.
+struct PromotionProgress: Equatable, Sendable {
+    /// `building` here, then what the phone reports: `approving`, `installing`, `verifying`.
+    var stage: String
+    var pct: Int = 0
+    var message: String = ""
+    /// The code the phone shows for this Mac's key while it asks its owner.
+    var keyCode: String?
+    /// What the phone will lack, as the build reported it.
+    var warnings: [String] = []
+
+    func line(phone: String) -> String {
+        switch stage {
+        case "building": return "\(message.isEmpty ? "Building" : message)… \(pct)%"
+        case "approving": return message.isEmpty ? "Approve on \(phone)" : message // (or to unlock it first)
+        case "installing": return "Sending to \(phone)… \(pct)%"
+        case "verifying": return "Checking on \(phone)…"
+        case "away": return "Waiting for \(phone) to reconnect…"
+        default: return "Sending to \(phone)…"
+        }
+    }
 }
 
 struct PromotionStoreSnapshot: Codable, Equatable, Sendable {
@@ -310,18 +346,23 @@ final class PromotionService: ObservableObject {
     static let maxHistoryItems = 64
 
     @Published private(set) var items: [StagedPromotion] = []
+    /// By draft ID, on the main queue.
+    @Published private(set) var progress: [String: PromotionProgress] = [:]
     private(set) var nextLocalSeq: Int = 1
 
     let storeURL: URL
     private let fm: FileManager
     private let stateLock = NSLock()
     private var lockedItems: [StagedPromotion] = []
+    /// Offers that went out at the phone's last hello: an accept it repeats then is of an earlier sending.
+    private var sentAtHello: Set<String> = []
 
     /// Sends a PhoneLink JSON payload to the given physical phone key. Returns true if sent online.
     var sendPhoneJSON: ((_ phoneKey: String, _ payload: [String: Any]) -> Bool)?
 
     /// Executes a phone-accepted offer (`accept_offer` from the phone) — NEVER re-sends `staged_offer`.
     /// For `.app`: streams & installs live over PhoneLink.
+    /// For `.osFull`: builds, signs and describes the system, which the phone then asks for (OwnerOSInstaller).
     /// For `.osOverlay`: enrolls key if needed, builds `--release` ELF, signs `VOVL1\0`, and streams via `0x30`.
     /// Signature: (promotion, phoneKey, targetArch, completion(ok, message))
     var onExecuteAcceptedOffer: ((_ promotion: StagedPromotion, _ phoneKey: String, _ targetArch: String, _ done: @escaping (Bool, String) -> Void) -> Void)?
@@ -341,7 +382,7 @@ final class PromotionService: ObservableObject {
     // MARK: - Queries
 
     /// Active (non-superseded, non-promoted, non-dismissed) staged drafts, newest first.
-    /// Guaranteed at most 1 active draft per `(kind, targetName)`.
+    /// Guaranteed at most 1 active draft per `(kind, targetName)`, besides a system the phone starts next or went back from.
     var activePromotions: [StagedPromotion] {
         stateLock.withLock { lockedItems }
             .filter { $0.state.isActive }
@@ -436,6 +477,7 @@ final class PromotionService: ObservableObject {
         artifactPath: String? = nil,
         workspacePath: String? = nil,
         diffSummary: String? = nil,
+        sourceID: String? = nil,
         id: String = UUID().uuidString,
         createdAt: Date = Date()
     ) -> StagedPromotion {
@@ -450,7 +492,8 @@ final class PromotionService: ObservableObject {
                 if lockedItems[idx].revision > maxRevision {
                     maxRevision = lockedItems[idx].revision
                 }
-                if lockedItems[idx].state.isActive {
+                // (the phone starts that one whatever is tried here next)
+                if lockedItems[idx].state.isActive && lockedItems[idx].state != .awaitingRestart {
                     previousActiveId = lockedItems[idx].id
                     lockedItems[idx].state = .superseded
                 }
@@ -475,7 +518,8 @@ final class PromotionService: ObservableObject {
                 diffSummary: diffSummary,
                 localSeq: seq,
                 targetPhoneKey: nil,
-                lastError: nil
+                lastError: nil,
+                sourceID: sourceID
             )
             lockedItems.append(staged)
             Self.pruneHistoryIfNeeded(&lockedItems)
@@ -539,6 +583,9 @@ final class PromotionService: ObservableObject {
             if lockedItems[idx].state == .superseded {
                 return (false, .failure(.supersededPromotion("Draft '\(lockedItems[idx].title)' was superseded by a newer revision.")))
             }
+            if lockedItems[idx].kind == .osFull, Self.awaitsRestart(lockedItems, phoneKey) {
+                return (false, .failure(.physicalPhoneUnavailable("Restart your phone first. Another system on it waits to start.")))
+            }
             lockedItems[idx].targetPhoneKey = phoneKey
             lockedItems[idx].lastError = nil
             if !isPhoneOnline {
@@ -566,16 +613,38 @@ final class PromotionService: ObservableObject {
         }
     }
 
-    /// Flushes all `.queued` promotions for a physical phone as soon as it comes online.
+    /// A phone with a system to start would lose the offer of another at that restart.
+    private static func awaitsRestart(_ items: [StagedPromotion], _ phoneKey: String) -> Bool {
+        items.contains { $0.state == .awaitingRestart && $0.targetPhoneKey == phoneKey }
+    }
+
+    /// Flushes all `.queued` promotions for a physical phone as soon as it comes online,
+    /// after word of what ended here while it was away.
+    /// `osRefusal`: why this phone cannot take a whole system, which fails a queued one.
     @discardableResult
     func flushQueuedOffers(
         forPhoneKey phoneKey: String,
         macName: String,
-        baseVersion: Int = 0
+        baseVersion: Int = 0,
+        osRefusal: String? = nil
     ) -> [StagedPromotion] {
+        tellEnds()
+        if let osRefusal {
+            mutateStore {
+                var changed = false
+                for idx in lockedItems.indices where lockedItems[idx].kind == .osFull && lockedItems[idx].state == .queued
+                    && (lockedItems[idx].targetPhoneKey ?? phoneKey) == phoneKey {
+                    lockedItems[idx].state = .failed
+                    lockedItems[idx].lastError = osRefusal
+                    changed = true
+                }
+                return (changed, ())
+            }
+        }
         let queued: [(id: String, payload: [String: Any])] = stateLock.withLock {
             lockedItems.compactMap { item in
                 guard item.state == .queued else { return nil }
+                if item.kind == .osFull, Self.awaitsRestart(lockedItems, phoneKey) { return nil }
                 if let target = item.targetPhoneKey, target != phoneKey { return nil }
                 var copy = item
                 copy.targetPhoneKey = phoneKey
@@ -589,8 +658,9 @@ final class PromotionService: ObservableObject {
                 sentIDs.append(entry.id)
             }
         }
-        guard !sentIDs.isEmpty else { return [] }
         let sentSet = Set(sentIDs)
+        stateLock.withLock { sentAtHello = sentSet }
+        guard !sentIDs.isEmpty else { return [] }
         return mutateStore {
             var out: [StagedPromotion] = []
             for idx in lockedItems.indices where sentSet.contains(lockedItems[idx].id) {
@@ -616,16 +686,26 @@ final class PromotionService: ObservableObject {
         switch type {
         case "accept_offer":
             guard let offerId = payload["offer_id"] as? String else { return true }
-            enum AcceptCheck { case missing, superseded, alreadyPromoting, ready(String) }
+            enum AcceptCheck { case missing, superseded, alreadyPromoting, stale, ready(String) }
             let check: AcceptCheck = stateLock.withLock {
                 guard let item = lockedItems.first(where: { $0.id == offerId }) else { return .missing }
                 if item.state == .superseded { return .superseded }
-                if item.state == .promoting { return .alreadyPromoting }
+                if item.kind == .osFull, item.state == .dismissed { return .missing }
+                if item.state == .promoting || item.state == .awaitingRestart { return .alreadyPromoting }
+                // The phone says it again after its hello, in case the first was lost. A draft that was stopped,
+                // failed or sent anew here since then waits for a new yes.
+                if payload["again"] as? Bool == true, item.state != .offered || sentAtHello.contains(offerId) { return .stale }
                 guard let effectivePhoneKey = phoneKey ?? item.targetPhoneKey else { return .missing }
                 return .ready(effectivePhoneKey)
             }
             switch check {
-            case .missing, .alreadyPromoting:
+            case .alreadyPromoting, .stale:
+                return true
+            case .missing:
+                // (its card would say this Mac builds it)
+                if payload["kind"] as? String == PromotionKind.osFull.rawValue, let phoneKey {
+                    _ = sendPhoneJSON?(phoneKey, ["t": "os_cancel", "offer_id": offerId])
+                }
                 return true
             case .superseded:
                 if let phoneKey {
@@ -645,6 +725,7 @@ final class PromotionService: ObservableObject {
             mutateStore {
                 guard let idx = lockedItems.firstIndex(where: { $0.id == offerId }) else { return (false, ()) }
                 lockedItems[idx].state = .dismissed
+                lockedItems[idx].waitingPhone = nil
                 return (true, ())
             }
             return true
@@ -654,7 +735,18 @@ final class PromotionService: ObservableObject {
             let rawState = (payload["state"] as? String ?? "").lowercased()
             let errorText = [payload["error"], payload["message"]]
                 .compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .first { !$0.isEmpty } ?? "Promotion failed on phone."
+                .first { !$0.isEmpty } ?? (rawState == "rolled_back" && promotion(id: offerId)?.kind == .osFull
+                    ? "Your system did not start, so the phone went back to the one before." : "Promotion failed on phone.")
+            let known = promotion(id: offerId)
+            if known?.kind == .osFull {
+                handleOSStatus(rawState, payload, id: offerId, reason: errorText)
+            }
+            // The phone repeats how a new system fared at each hello until this Mac has it; one this
+            // Mac no longer lists is answered too.
+            if ["installed", "rolled_back"].contains(rawState), known == nil || known?.kind == .osFull, let phoneKey {
+                _ = sendPhoneJSON?(phoneKey, ["t": "os_ack", "offer_id": offerId])
+            }
+            if known?.kind == .osFull { return true }
             mutateStore {
                 guard let idx = lockedItems.firstIndex(where: { $0.id == offerId }) else { return (false, ()) }
                 switch rawState {
@@ -680,6 +772,106 @@ final class PromotionService: ObservableObject {
 
         default:
             return false
+        }
+    }
+
+    private func handleOSStatus(_ state: String, _ payload: [String: Any], id: String, reason: String) {
+        let next: PromotionState
+        switch state {
+        case "approving", "installing", "verifying": next = .promoting
+        case "restart_ready": next = .awaitingRestart
+        case "installed": next = .promoted
+        case "failed": next = .failed
+        case "rolled_back": next = .rolledBack
+        default: return
+        }
+        let applies: Bool = mutateStore {
+            guard let idx = lockedItems.firstIndex(where: { $0.id == id }) else { return (false, false) }
+            let was = lockedItems[idx].state
+            let ends = next != .promoting && lockedItems[idx].waitingPhone != nil
+            if ends { lockedItems[idx].waitingPhone = nil }
+            // Word still on its way when this Mac stopped, replaced or removed a draft changes nothing,
+            // unless the phone holds, held or runs the system after all.
+            let applies: Bool
+            switch next {
+            case .promoting: applies = was == .promoting
+            case .failed: applies = [.offered, .promoting, .awaitingRestart, .failed].contains(was)
+            case .awaitingRestart, .rolledBack: applies = was.isActive || was == .superseded
+            default: applies = true
+            }
+            guard applies else { return (ends, false) }
+            lockedItems[idx].state = next
+            let why = next == .failed || next == .rolledBack ? reason : nil
+            let changed = ends || was != next || lockedItems[idx].lastError != why
+            lockedItems[idx].lastError = why
+            return (changed, true)
+        }
+        guard applies else { return }
+        setProgress(id: id) { old in
+            guard next == .promoting else { return nil }
+            // The phone's card says "installing" from the tap on; the build comes first.
+            if let old, old.stage == "building" { return old }
+            var p = old ?? PromotionProgress(stage: state)
+            p.stage = state
+            p.pct = max(0, min(100, payload["pct"] as? Int ?? 0))
+            p.message = payload["message"] as? String ?? ""
+            return p
+        }
+    }
+
+    /// Change what the list shows for a draft under way; nil shows nothing.
+    func setProgress(id: String, _ change: @escaping (PromotionProgress?) -> PromotionProgress?) {
+        let apply = { [weak self] in
+            guard let self else { return }
+            self.progress[id] = change(self.progress[id])
+        }
+        if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
+    }
+
+    /// Ends a send that had been accepted, here and on the phone's card.
+    func fail(id: String, phoneKey: String, reason: String) {
+        setProgress(id: id) { _ in nil }
+        markFailed(id: id, error: reason)
+        if promotion(id: id)?.kind == .osFull { return } // (told by tellEnds, now or when the phone is back)
+        _ = sendPhoneJSON?(phoneKey, Self.endedPayload(offerId: id, reason: reason))
+    }
+
+    /// Tell each phone how a system it accepted ended here, whatever ended it: failed, stopped, removed, replaced,
+    /// or lost with the app. One that is away hears it when it is back.
+    private func tellEnds() {
+        let ended = stateLock.withLock { lockedItems }
+            .filter { $0.waitingPhone != nil && $0.state != .promoting && $0.state != .awaitingRestart }
+        let heard = Set(ended.filter { draft in
+            let word = draft.state == .failed ? Self.endedPayload(offerId: draft.id, reason: draft.lastError ?? "It failed on your Mac.")
+                : ["t": "os_cancel", "offer_id": draft.id]
+            return draft.waitingPhone.flatMap { sendPhoneJSON?($0, word) } ?? false
+        }.map(\.id))
+        guard !heard.isEmpty else { return }
+        mutateStore {
+            for idx in lockedItems.indices where heard.contains(lockedItems[idx].id) { lockedItems[idx].waitingPhone = nil }
+            return (true, ())
+        }
+    }
+
+    /// Back to a draft that can be sent again (stopped here), or to one on its way
+    /// (this app restarted while the phone still holds its half).
+    func setSending(id: String, _ sending: Bool) {
+        setProgress(id: id) { sending ? $0 : nil }
+        mutateStore {
+            guard let idx = lockedItems.firstIndex(where: { $0.id == id }), lockedItems[idx].state.isActive else { return (false, ()) }
+            lockedItems[idx].state = sending ? .promoting : .staged
+            lockedItems[idx].lastError = nil
+            return (true, ())
+        }
+    }
+
+    /// Take a system the phone will start, or went back from, out of the list. Preview and the phone stay as they are.
+    func stopWaiting(id: String) {
+        mutateStore {
+            guard let idx = lockedItems.firstIndex(where: { $0.id == id }),
+                  [.awaitingRestart, .rolledBack].contains(lockedItems[idx].state) else { return (false, ()) }
+            lockedItems[idx].state = .dismissed
+            return (true, ())
         }
     }
 
@@ -738,6 +930,7 @@ final class PromotionService: ObservableObject {
             lockedItems[idx].state = .promoting
             lockedItems[idx].targetPhoneKey = phoneKey
             lockedItems[idx].lastError = nil
+            if lockedItems[idx].kind == .osFull { lockedItems[idx].waitingPhone = phoneKey }
             return (true, .success(lockedItems[idx]))
         }
         let snapshot: StagedPromotion
@@ -751,8 +944,7 @@ final class PromotionService: ObservableObject {
 
         guard let handler = onExecuteAcceptedOffer ?? releaseDeployHandler else {
             let err = "Accepted offer execution handler is not configured."
-            markFailed(id: id, error: err)
-            _ = sendPhoneJSON?(phoneKey, Self.endedPayload(offerId: id, reason: err))
+            fail(id: id, phoneKey: phoneKey, reason: err)
             done(false, err)
             return
         }
@@ -764,14 +956,13 @@ final class PromotionService: ObservableObject {
             }
             if ok {
                 // For `.app`, live PhoneLink install waits for `install_result` before calling `done(true, ...)`.
-                // For `.osOverlay`, keep `.promoting` until the phone's `offer_status` (`installed`/`failed`) arrives
+                // For `.osOverlay` and `.osFull`, keep `.promoting` until the phone's `offer_status` (`installed`/`failed`) arrives
                 // (unless `offer_status` already transitioned the state).
                 if snapshot.kind == .app {
                     self.markPromoted(id: id)
                 }
             } else {
-                self.markFailed(id: id, error: message)
-                _ = self.sendPhoneJSON?(phoneKey, Self.endedPayload(offerId: id, reason: message))
+                self.fail(id: id, phoneKey: phoneKey, reason: message)
             }
             done(ok, message)
         }
@@ -796,9 +987,11 @@ final class PromotionService: ObservableObject {
         }
     }
 
-    func markFailed(id: String, error: String) {
+    /// `phoneKnows`: it ended there.
+    func markFailed(id: String, error: String, phoneKnows: Bool = false) {
         mutateStore {
             guard let idx = lockedItems.firstIndex(where: { $0.id == id }) else { return (false, ()) }
+            if phoneKnows { lockedItems[idx].waitingPhone = nil }
             lockedItems[idx].state = .failed
             lockedItems[idx].lastError = error
             return (true, ())
@@ -839,7 +1032,7 @@ final class PromotionService: ObservableObject {
     func dismissOSEditsOnStockReset() -> Int {
         mutateStore {
             var count = 0
-            for idx in lockedItems.indices where lockedItems[idx].state.isActive {
+            for idx in lockedItems.indices where lockedItems[idx].state.isActive && !lockedItems[idx].leftPreview {
                 if lockedItems[idx].kind == .osOverlay || lockedItems[idx].kind == .osFull {
                     lockedItems[idx].state = .dismissed
                     count += 1
@@ -855,7 +1048,7 @@ final class PromotionService: ObservableObject {
     func dismissAllOnFactoryReset() -> Int {
         mutateStore {
             var count = 0
-            for idx in lockedItems.indices where lockedItems[idx].state.isActive {
+            for idx in lockedItems.indices where lockedItems[idx].state.isActive && !lockedItems[idx].leftPreview {
                 lockedItems[idx].state = .dismissed
                 count += 1
             }
@@ -908,7 +1101,7 @@ final class PromotionService: ObservableObject {
     ) -> Int {
         mutateStore {
             var dismissed = 0
-            for idx in lockedItems.indices where lockedItems[idx].state.isActive {
+            for idx in lockedItems.indices where lockedItems[idx].state.isActive && !lockedItems[idx].leftPreview {
                 let promo = lockedItems[idx]
                 switch promo.kind {
                 case .osOverlay:
@@ -942,14 +1135,16 @@ final class PromotionService: ObservableObject {
         let seq = nextLocalSeq
         stateLock.unlock()
         if outcome.changed {
+            saveSnapshot(PromotionStoreSnapshot(version: 1, nextLocalSeq: seq, items: snapshot))
             if Thread.isMainThread {
                 items = snapshot
+                tellEnds()
             } else {
                 DispatchQueue.main.async { [weak self] in
                     self?.items = snapshot
+                    self?.tellEnds()
                 }
             }
-            saveSnapshot(PromotionStoreSnapshot(version: 1, nextLocalSeq: seq, items: snapshot))
         }
         return outcome.result
     }
@@ -978,8 +1173,10 @@ final class PromotionService: ObservableObject {
         }
 
         // 2. Enforce the single-slot invariant ("at most 1 active draft per slotKey") on load.
+        // What the phone starts next, or went back from, sits beside a newer draft.
         var newestIdxBySlot: [String: Int] = [:]
-        for idx in normalized.indices where normalized[idx].state.isActive {
+        for idx in normalized.indices where normalized[idx].state.isActive
+            && ![.awaitingRestart, .rolledBack].contains(normalized[idx].state) {
             let key = normalized[idx].slotKey
             if let prevIdx = newestIdxBySlot[key] {
                 let prev = normalized[prevIdx]
