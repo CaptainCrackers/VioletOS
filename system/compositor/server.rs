@@ -2283,6 +2283,14 @@ impl Display {
         let cover = self.droplet.covers();
         if cover != self.droplet_cover {
             self.droplet_cover = cover;
+            if cover && self.comp.layer.is_some() {
+                // sync_layer copies the bare app into scanout, replacing the entire
+                // alpha overlay. Rebuild the tab and header with that copy (even
+                // if deferred until a flip retires). Neither the swept spans nor
+                // edge blending may assume any of the held tab survived.
+                *printed() = ui::Droplet::new();
+                self.drop_force = true;
+            }
             // covered, the app's contact under it reaches no one: it is owed a lift
             if self.comp.scene.set_cover(cover || mode != Mode::App || self.ask_out_ns != 0) == Some(OPEN) {
                 self.lift_owed = true;
@@ -2455,10 +2463,10 @@ impl Display {
         if self.drawn_band != Some(band) {
             self.band_dirty = true;
         }
-        // An Agent reveal normally draws only the expanding shape. With live voice
-        // or privacy lamps, reconstruct the top from the clean source on every frame.
+        // A layer copy loses the whole header. Otherwise only the advancing
+        // shape needs painting on copied scanout.
         let launching = self.droplet.phase == ui::droplet::LAUNCH;
-        let keep_header = alpha_layer && (self.voice.active || self.band.indicators != 0);
+        let keep_header = self.drop_force || (alpha_layer && (self.voice.active || self.band.indicators != 0));
         let left = self.comp.overlay_left;
         let top = self.comp.top_wanted;
         let ring_left = self.comp.ring_left;
@@ -2819,7 +2827,11 @@ impl Display {
         let cw = if j.top { Some(&c[1][..]) } else { None };
         let row = row_buf();
         let clip = Rect::new(a, y, b, y + 1);
-        if j.launching && !(j.band && y < j.band_rows) {
+        // Restore a lost header from the cached app surface while it is
+        // still ours. A page submitted during a pending flip can already be
+        // Agent's, so use the copied background in that case.
+        let rebuild_header = j.band && y < j.band_rows && (j.alpha_overlay || !self.page_handed);
+        if j.launching && !rebuild_header {
             // over what scanout shows: the pour covers more of it each frame, each pixel it now
             // covers whole in its colour, its edge's pixel worked out of what lay under it
             let (colour, was_colour) = (self.droplet.colour() & 0x00ff_ffff, printed().colour() & 0x00ff_ffff);
@@ -2840,9 +2852,10 @@ impl Display {
                 };
             }
             // On copied scanout the old page is already visible, including its
-            // corners. Redraw the foreground only where the advancing reveal
-            // replaced those pixels. Never expose the next app ahead of it.
-            if y < j.band_rows && (j.voice.active || self.band.indicators != 0) {
+            // corners after the first print. Restore the full header on the
+            // layer switch, then only where the advancing reveal replaced it.
+            // Never expose the next app ahead of it.
+            if y < j.band_rows && (j.band || j.voice.active || self.band.indicators != 0) {
                 let mut pen = Pen { hw: &mut *hw, clip, row: Some((y, &mut row[..])) };
                 ui::paint_header(&mut pen, self.band.status, self.band.indicators, &j.voice, j.palette, self.band.studio, self.band.ground);
             }
