@@ -208,6 +208,37 @@ enum TurnOrigin: String {
     case phoneText = "phone_text"
 }
 
+/// The device owns the user's voice session, independently of the selected assistant.
+/// A hello or reconnect is not permission to open a new cloud voice session.
+final class VoiceSession {
+    private enum State { case off, listening, muted }
+    private var state: State = .off
+
+    func setListening(_ listening: Bool, explicitToggle: Bool, endSession: Bool, on backend: VoiceBackend) {
+        if explicitToggle { state = listening ? .listening : (endSession ? .off : .muted) }
+        backend.setListening(listening, explicitToggle: explicitToggle, endSession: endSession)
+    }
+
+    func end() { state = .off }
+
+    /// Local speech consumes every PCM frame it receives, so mute/end must gate
+    /// input here as well as stopping the handset's microphone.
+    func feed(_ pcm: Data, to backend: VoiceBackend) {
+        if state == .listening { backend.feed(pcm) }
+    }
+
+    /// Called once after a replacement backend starts, never from its ready event:
+    /// Bro emits further ready events when it connects, mutes or unmutes.
+    func restore(on backend: VoiceBackend, online: Bool) {
+        guard online else { return }
+        switch state {
+        case .off: break
+        case .listening: backend.setListening(true, explicitToggle: true, endSession: false)
+        case .muted: backend.setListening(false, explicitToggle: true, endSession: false)
+        }
+    }
+}
+
 protocol VoiceBackend: AnyObject {
     var onBus: ([String: Any]) -> Void { get set }
     var onControl: ([String: Any]) -> Void { get set }

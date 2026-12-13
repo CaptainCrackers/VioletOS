@@ -120,6 +120,7 @@ final class AgentModel: ObservableObject {
 
     @Published var relayUp = false
     @Published var online = false
+    private let voiceSession = VoiceSession()
     @Published var phone: PairedPhone?
     @Published private(set) var hasMadeFirstApp = false
 
@@ -1063,6 +1064,7 @@ final class AgentModel: ObservableObject {
         if bro.start() {
             bro.phone(online: online)
             bro.setSpeakMacReplies(phoneSpeakMacReplies)
+            voiceSession.restore(on: bro, online: online)
         }
         refreshLocalModels()
     }
@@ -1084,6 +1086,7 @@ final class AgentModel: ObservableObject {
             voice.setConversation(handsetTexts.conversation != nil ? handsetTexts.history : activeConversationContext.map { ["user": $0.user, "text": $0.text] })
             voice.phone(online: online)
             voice.setSpeakMacReplies(phoneSpeakMacReplies)
+            voiceSession.restore(on: voice, online: online)
         }
         refreshLocalModels()
     }
@@ -2619,6 +2622,7 @@ final class AgentModel: ObservableObject {
             if let session = shieldSession { shield.disconnectAgent(session) }
             shieldSession = up ? UUID() : nil
             if !up {
+                voiceSession.end()
                 handsetDictation.cancel()
                 shield.setEnabled(false)
                 disconnectPublisher()
@@ -2693,7 +2697,7 @@ final class AgentModel: ObservableObject {
             if let notice = phoneVoiceUnavailable {
                 sendPhoneVoiceNotice(notice, speech: pcm)
             }
-            agent.feed(pcm)
+            voiceSession.feed(pcm, to: agent)
             micBytes += pcm.count
             if Date().timeIntervalSince(micSince) >= 10 {
                 log(String(format: "microphone: %.1f KB/s from the phone", Double(micBytes) / Date().timeIntervalSince(micSince) / 1000))
@@ -3298,7 +3302,7 @@ final class AgentModel: ObservableObject {
                 let explicitToggle = (o["version"] == nil)
                 log("phone listening=\(listening) (toggle=\(explicitToggle))")
                 if listening, explicitToggle, let notice = phoneVoiceUnavailable { sendPhoneVoiceNotice(notice) }
-                agent.setListening(listening, explicitToggle: explicitToggle, endSession: !listening)
+                voiceSession.setListening(listening, explicitToggle: explicitToggle, endSession: !listening, on: agent)
             }
             // Violet Shield runs only while the phone's Settings has it on
             // (an older phone that does not say is treated as off).
@@ -3460,7 +3464,7 @@ final class AgentModel: ObservableObject {
                 let endSession = o["end"] as? Bool ?? !listening
                 log("home mic listening=\(listening) end=\(endSession)")
                 if listening, let notice = phoneVoiceUnavailable { sendPhoneVoiceNotice(notice) }
-                agent.setListening(listening, explicitToggle: true, endSession: endSession)
+                voiceSession.setListening(listening, explicitToggle: true, endSession: endSession, on: agent)
             }
         case "stop":
             log("tapped to interrupt")
@@ -4454,15 +4458,15 @@ final class AgentModel: ObservableObject {
     func triggerHostAgentCommand(_ verb: String) {
         switch verb {
         case "talk":
-            agent.setListening(true, explicitToggle: true, endSession: false)
+            voiceSession.setListening(true, explicitToggle: true, endSession: false, on: agent)
         case "mute":
-            agent.setListening(false, explicitToggle: true, endSession: false)
+            voiceSession.setListening(false, explicitToggle: true, endSession: false, on: agent)
         case "barge":
             agent.interrupt()
-            agent.setListening(true, explicitToggle: true, endSession: false)
+            voiceSession.setListening(true, explicitToggle: true, endSession: false, on: agent)
         case "end":
             agent.interrupt()
-            agent.setListening(false, explicitToggle: true, endSession: true)
+            voiceSession.setListening(false, explicitToggle: true, endSession: true, on: agent)
         default:
             break
         }

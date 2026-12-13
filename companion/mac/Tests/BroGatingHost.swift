@@ -22,7 +22,78 @@ enum BroGatingHost {
         try testTokenPathAndPairTokenValidation()
         try testBackendKindGating()
         try testLiveModelChoicesAndPickAction()
+        testVoiceSessionHandoff()
         print("BroGatingHost: ok")
+    }
+
+    private static func testVoiceSessionHandoff() {
+        let first = ListeningBackend(), replacement = ListeningBackend(), preview = ListeningBackend()
+        let session = VoiceSession()
+        let otherDevice = VoiceSession()
+        let pcm = Data([1, 0, 2, 0])
+        session.feed(pcm, to: replacement)
+        assertTrue(replacement.input.isEmpty, "an idle device must ignore late PCM")
+        session.restore(on: replacement, online: true)
+        assertTrue(replacement.controls.isEmpty, "a fresh backend must stay in standby")
+        session.setListening(true, explicitToggle: false, endSession: false, on: first)
+        session.restore(on: replacement, online: true)
+        assertTrue(replacement.controls.isEmpty, "a hello must not grant permission to start voice")
+        session.setListening(true, explicitToggle: true, endSession: false, on: first)
+        session.setListening(false, explicitToggle: false, endSession: true, on: first)
+        for _ in 0..<4 { session.restore(on: replacement, online: true) }
+        session.feed(pcm, to: replacement)
+        assertEqual(replacement.input, pcm, "an active call must forward its microphone")
+        replacement.input.removeAll()
+        assertEqual(replacement.controls.count, 4, "every replacement must inherit the active call")
+        assertTrue(replacement.controls.allSatisfy { $0 == [true, true, false] }, "handoff must explicitly wake the replacement")
+        otherDevice.restore(on: preview, online: true)
+        otherDevice.end()
+        otherDevice.feed(pcm, to: preview)
+        assertTrue(preview.input.isEmpty, "another device must not inherit microphone input")
+        assertTrue(preview.controls.isEmpty, "another handset or Preview must not inherit the call")
+        replacement.controls.removeAll()
+        session.setListening(false, explicitToggle: true, endSession: false, on: first)
+        session.restore(on: replacement, online: true)
+        assertEqual(replacement.controls, [[false, true, false]], "handoff must preserve mute")
+        session.feed(pcm, to: replacement)
+        assertTrue(replacement.input.isEmpty, "muted PCM must not reach the replacement, including local speech")
+        replacement.controls.removeAll()
+        session.setListening(false, explicitToggle: true, endSession: true, on: first)
+        session.restore(on: replacement, online: true)
+        assertTrue(replacement.controls.isEmpty, "an ended call must stay ended")
+        session.feed(pcm, to: replacement)
+        assertTrue(replacement.input.isEmpty, "ended calls must ignore late PCM")
+        session.setListening(true, explicitToggle: true, endSession: false, on: first)
+        session.restore(on: replacement, online: false)
+        assertTrue(replacement.controls.isEmpty, "an offline phone must not open a call")
+        session.end()
+        session.restore(on: replacement, online: true)
+        session.feed(pcm, to: replacement)
+        assertTrue(replacement.input.isEmpty, "reconnecting must not pass microphone input until explicitly resumed")
+        assertTrue(replacement.controls.isEmpty, "disconnect must revoke the previous call intent")
+
+        // Exercise Bro's actual standby contract. A nonexistent private token
+        // proves whether connect was attempted without making any network request.
+        let oldToken = ProcessInfo.processInfo.environment["BRO_PAIR_TOKEN_PATH"]
+        setenv("BRO_PAIR_TOKEN_PATH", "/tmp/violet-no-token-\(UUID().uuidString)", 1)
+        defer {
+            if let oldToken { setenv("BRO_PAIR_TOKEN_PATH", oldToken, 1) }
+            else { unsetenv("BRO_PAIR_TOKEN_PATH") }
+        }
+        let bro = BroAgent(buildReceipt: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        var failures = 0
+        bro.onFailed = { _ in failures += 1 }
+        assertTrue(bro.start(), "Bro must enter standby successfully")
+        session.restore(on: bro, online: true)
+        assertEqual(failures, 0, "an idle handoff must not attempt connection")
+        session.setListening(false, explicitToggle: true, endSession: false, on: first)
+        session.restore(on: bro, online: true)
+        assertTrue(bro.telemetrySnapshot(selected: true, activity: "listening").muted, "real Bro must inherit mute")
+        assertEqual(failures, 0, "a muted handoff must not open its microphone or connect")
+        session.setListening(true, explicitToggle: true, endSession: false, on: first)
+        session.restore(on: bro, online: true)
+        assertEqual(failures, 1, "active handoff must attempt to wake the real Bro backend")
+        bro.terminate()
     }
 
     private static func testTokenPathAndPairTokenValidation() throws {
@@ -212,4 +283,32 @@ enum BroGatingHost {
         assertEqual(AgentModelChoices.pickActionBackend(for: "bro"), .bro,
                     "default pickActionBackend allows bro when token valid")
     }
+}
+
+private final class ListeningBackend: VoiceBackend {
+    var onBus: ([String: Any]) -> Void = { _ in }
+    var onControl: ([String: Any]) -> Void = { _ in }
+    var onPCM: (UInt32, Data) -> Void = { _, _ in }
+    var onCall: (Int, String, [String: Any]) -> Void = { _, _, _ in }
+    var onBuild: (Int, String) -> Void = { _, _ in }
+    var onBuildUpdate: (Int, String) -> Void = { _, _ in }
+    var onBuildCancel: (Int) -> Void = { _ in }
+    var onFailed: (String) -> Void = { _ in }
+    var ready = true
+    var controls: [[Bool]] = []
+    var input = Data()
+    func setListening(_ listening: Bool, explicitToggle: Bool, endSession: Bool) {
+        controls.append([listening, explicitToggle, endSession])
+    }
+    func feed(_ pcm: Data) { input.append(pcm) }
+    func phone(online: Bool) {}
+    func setSpeakMacReplies(_ enabled: Bool) {}
+    func client(_ msg: [String: Any]) {}
+    func text(_ t: String, origin: TurnOrigin) {}
+    func interrupt() {}
+    func rename(_ name: String) {}
+    func answer(_ id: Int, _ result: [String: Any]) {}
+    func buildProgress(_ task: Int, _ detail: String) {}
+    func buildDone(_ task: Int, status: String, result: String) {}
+    func terminate() {}
 }
