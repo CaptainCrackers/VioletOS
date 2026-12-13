@@ -686,7 +686,6 @@ final class EmulatorAudioEngine {
     private var inUnderrunEpisode = false
     private var idleEnteredNs: UInt64 = 0
     private var pendingMuteAfterFade = false
-    private var pendingMuteDrainCallbacks: Int = 0
     private var lastBufferEndedSilent = false
 
     // DSP envelope & metering state (mutated solely on `workQueue`)
@@ -862,7 +861,6 @@ final class EmulatorAudioEngine {
             self.consecutiveZeroFramesPlaying = 0
             self.inUnderrunEpisode = false
             self.pendingMuteAfterFade = false
-            self.pendingMuteDrainCallbacks = 0
 
             let targetMap: VaudMapping?
             let tempOwned: Bool
@@ -1008,7 +1006,6 @@ final class EmulatorAudioEngine {
         self.consecutiveZeroFramesPlaying = 0
         self.inUnderrunEpisode = false
         self.pendingMuteAfterFade = false
-        self.pendingMuteDrainCallbacks = 0
 
         // Preserve existing valid VAUH session prepared before launch, or mint one now.
         if map.hostMagic() == VaudABI.hostMagic, map.hostSessionID() != 0 {
@@ -1038,6 +1035,8 @@ final class EmulatorAudioEngine {
 
     private func performDetach() {
         performDetachLocked(disposeSink: true)
+        // A stop after a failed resume must not leave the next boot's attach in `.vmPaused`.
+        vmPaused = false
         publishTelemetryLocked()
     }
 
@@ -1051,6 +1050,8 @@ final class EmulatorAudioEngine {
             sink.dispose()
             audioQueueDisposes &+= 1
         }
+        // Without HOST_READY the guest drops frames instead of blocking on a full ring.
+        mapping?.setHostFlags(0)
         mapping?.unmap()
         mapping = nil
         attachedURL = nil
@@ -1063,7 +1064,6 @@ final class EmulatorAudioEngine {
         consecutiveZeroFramesPlaying = 0
         inUnderrunEpisode = false
         pendingMuteAfterFade = false
-        pendingMuteDrainCallbacks = 0
         resetDSPStateLocked(keepUserControls: true)
         state = .detached
     }
@@ -1079,7 +1079,6 @@ final class EmulatorAudioEngine {
         shortBurstFirstSeenNs = nil
         consecutiveZeroFramesPlaying = 0
         pendingMuteAfterFade = false
-        pendingMuteDrainCallbacks = 0
         if let map = mapping {
             syncHostHeaderFlagsAndVolume(in: map, playing: false, sleeping: true)
         }
@@ -1113,15 +1112,17 @@ final class EmulatorAudioEngine {
                 // Smooth 128-frame fade-out before parking hardware and entering mute drain.
                 startGainRampLocked(target: 0.0, frames: Self.fadeFrames)
                 pendingMuteAfterFade = true
-                pendingMuteDrainCallbacks = sink.inFlightBufferCount + 1
             } else {
                 transitionIntoMutedDrainLocked()
             }
         } else {
             pendingMuteAfterFade = false
-            pendingMuteDrainCallbacks = 0
             cancelMuteDrainTimerLocked()
             sink.setHardwareVolume(1.0)
+            if state == .playing {
+                // Unmuted before the fade-out parked the queue: fade back in.
+                startGainRampLocked(target: volume, frames: Self.fadeFrames)
+            }
             if mapping != nil, !vmPaused {
                 if state == .mutedDrain {
                     state = .idlePaused
@@ -1187,7 +1188,6 @@ final class EmulatorAudioEngine {
             consecutiveZeroFramesPlaying = 0
             inUnderrunEpisode = false
             pendingMuteAfterFade = false
-            pendingMuteDrainCallbacks = 0
 
             if pendingFastForwardOnValidGuest {
                 localReadFrame = writeFrame
@@ -1366,7 +1366,6 @@ final class EmulatorAudioEngine {
         consecutiveZeroFramesPlaying = 0
         inUnderrunEpisode = false
         pendingMuteAfterFade = false
-        pendingMuteDrainCallbacks = 0
 
         // Click-free 128-frame linear fade-in from silence.
         currentGain = 0.0
@@ -1399,15 +1398,15 @@ final class EmulatorAudioEngine {
         guard let map = mapping, !vmPaused, state == .playing else { return }
 
         if pendingMuteAfterFade {
-            pendingMuteDrainCallbacks = max(0, pendingMuteDrainCallbacks - 1)
             if currentGain > 0.0001 {
                 _ = sink.enqueueAvailableBuffers(minInFlight: 2) { dst, maxFrames in
                     fillAudioBufferLocked(map: map, dst: dst, maxFrames: maxFrames)
                 }
             }
-            if currentGain <= 0.0001 && pendingMuteDrainCallbacks <= 0 {
+            // One wake can return several buffers, so wait for the queue to run empty
+            // instead of counting wakes.
+            if currentGain <= 0.0001 && sink.inFlightBufferCount == 0 {
                 pendingMuteAfterFade = false
-                pendingMuteDrainCallbacks = 0
                 transitionIntoMutedDrainLocked()
             }
             publishTelemetryLocked()

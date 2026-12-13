@@ -104,6 +104,7 @@ final class EmulatorDiagnostics: ObservableObject {
         compositorTelemetry = nil
         powerState = nil
         shmTelemetry = nil
+        audioTelemetry = .empty
         if vhspReady { vhspReady = false }
     }
 }
@@ -434,6 +435,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
         diagnostics.powerState = ramInspector.readPowerState()
         let shm = ramInspector.shmRing.readTelemetry()
         diagnostics.shmTelemetry = shm
+        diagnostics.audioTelemetry = audioEngine.telemetrySnapshot()
         updateDisplayStatus(from: shm)
         pollVHSPStateAndHandleRollback()
     }
@@ -2516,10 +2518,6 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
            now.timeIntervalSince(lastHotswapPoll) >= 0.25 {
             lastHotswapPoll = now
             pollVHSPStateAndHandleRollback()
-            let nextAudio = audioEngine.telemetrySnapshot()
-            if nextAudio != audioTelemetry {
-                audioTelemetry = nextAudio
-            }
         }
 
         if now.timeIntervalSince(lastSlowPoll) >= 0.5 {

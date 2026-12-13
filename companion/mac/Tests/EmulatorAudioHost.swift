@@ -133,11 +133,19 @@ private final class MockAudioOutputSink: AudioOutputSink {
 
     /// Simulates CoreAudio playing one enqueued buffer and firing its callback.
     func drainOneBuffer(engine: EmulatorAudioEngine) {
+        drainBuffers(1, engine: engine)
+    }
+
+    /// Returns up to `count` buffers with a single wake, as the live sink's coalescing
+    /// dispatch source does.
+    func drainBuffers(_ count: Int, engine: EmulatorAudioEngine) {
         guard !inFlightBuffers.isEmpty else { return }
-        let buf = inFlightBuffers.removeFirst()
-        let frameCount = buf.count / Int(channels)
-        for f in 0..<frameCount {
-            renderedSamples.append((buf[f * 2], buf[f * 2 + 1]))
+        for _ in 0..<min(count, inFlightBuffers.count) {
+            let buf = inFlightBuffers.removeFirst()
+            let frameCount = buf.count / Int(channels)
+            for f in 0..<frameCount {
+                renderedSamples.append((buf[f * 2], buf[f * 2 + 1]))
+            }
         }
         engine.workQueue.sync {
             onNeedBuffers?()
@@ -282,6 +290,9 @@ struct EmulatorAudioHost {
         try testFrameDoorbellWakeupIntegration()
         try testMutedFadeOutAnd48kHzDrain()
         try testPauseResumeSnapshotFastForwardOverrunAndReset()
+        try testUnmuteWhilePlayingFadesBackIn()
+        try testMuteReachesDrainWhenWakesCoalesce()
+        try testDetachClearsVMPauseAndHostReady()
         try testLiveAudioQueueSinkCreationAndFDLeaks()
         print("EmulatorAudioHost: ALL TESTS PASSED")
     }
@@ -718,7 +729,89 @@ struct EmulatorAudioHost {
         engine.detachSync()
     }
 
-    // 9. LiveAudioQueueSink smoke check + FD leak check across repeated start/stop cycles
+    // 9. Unmute before the fade-out has parked the queue must fade back in
+    private static func testUnmuteWhilePlayingFadesBackIn() throws {
+        let harness = GuestVaudHarness(fileSize: VaudABI.regionSize, offset: 0)
+        let sink = MockAudioOutputSink()
+        let clock = SimulatedClock()
+        let engine = EmulatorAudioEngine(regionOffset: 0, sink: sink, clockNowNs: { clock.nowNs() }, useWallClockTimers: false)
+        harness.initGuestSession(id: 0x1009)
+        engine.attach(ramURL: harness.url)
+        harness.pushFrames(count: 12_000) { _, _ in (12_000, 12_000) }
+        engine.stepEvaluationSync()
+        for _ in 0..<4 {
+            sink.drainOneBuffer(engine: engine)
+        }
+
+        // Mute, let the fade-out buffer be filled, then unmute while buffers are still queued.
+        engine.setMuted(true)
+        sink.drainOneBuffer(engine: engine)
+        engine.setMuted(false)
+        precondition(engine.telemetrySnapshotSync().state == .playing, "queue must still be playing")
+
+        for _ in 0..<12 {
+            sink.drainOneBuffer(engine: engine)
+        }
+        precondition(engine.telemetrySnapshotSync().state == .playing)
+        precondition(sink.renderedSamples.last! == (12_000, 12_000),
+                     "unmute while playing must ramp back to full volume, got \(sink.renderedSamples.last!)")
+        engine.detachSync()
+    }
+
+    // 10. Mute while playing reaches mutedDrain when one wake returns two buffers (as CoreAudio does)
+    private static func testMuteReachesDrainWhenWakesCoalesce() throws {
+        let harness = GuestVaudHarness(fileSize: VaudABI.regionSize, offset: 0)
+        let sink = MockAudioOutputSink()
+        let clock = SimulatedClock()
+        let engine = EmulatorAudioEngine(regionOffset: 0, sink: sink, clockNowNs: { clock.nowNs() }, useWallClockTimers: false)
+        harness.initGuestSession(id: 0x100A)
+        engine.attach(ramURL: harness.url)
+        harness.pushFrames(count: 6_000) { _, _ in (12_000, 12_000) }
+        engine.stepEvaluationSync()
+        for _ in 0..<4 {
+            sink.drainOneBuffer(engine: engine)
+        }
+
+        engine.setMuted(true)
+        var wakes = 0
+        while sink.inFlightBufferCount > 0 && wakes < 12 {
+            sink.drainBuffers(2, engine: engine)
+            wakes += 1
+        }
+        let snap = engine.telemetrySnapshotSync()
+        precondition(snap.state == .mutedDrain && !sink.isRunning,
+                     "mute must reach mutedDrain once the queue is empty, got \(snap.state)")
+        precondition(sink.renderedSamples.last! == (0, 0), "fade-out must finish at silence")
+        engine.detachSync()
+    }
+
+    // 11. Detach clears the VM pause and tells the guest nobody is reading
+    private static func testDetachClearsVMPauseAndHostReady() throws {
+        let harness = GuestVaudHarness(fileSize: VaudABI.regionSize, offset: 0)
+        let sink = MockAudioOutputSink()
+        let clock = SimulatedClock()
+        let engine = EmulatorAudioEngine(regionOffset: 0, sink: sink, clockNowNs: { clock.nowNs() }, useWallClockTimers: false)
+        harness.initGuestSession(id: 0x100B)
+
+        // Snapshot restore pauses before it attaches: that attach stays paused.
+        engine.pauseForVMStop()
+        engine.attach(ramURL: harness.url)
+        precondition(engine.telemetrySnapshotSync().state == .vmPaused)
+        precondition((harness.hostFlags() & VaudABI.hostFlagReady) != 0)
+
+        // The resume fails and the emulator stops, then boots cold.
+        engine.detachSync()
+        precondition((harness.hostFlags() & VaudABI.hostFlagReady) == 0,
+                     "detach must clear HOST_READY so the guest's writer does not block")
+        engine.attach(ramURL: harness.url)
+        let snap = engine.telemetrySnapshotSync()
+        precondition(snap.state == .idlePaused, "attach after detach must not stay vmPaused, got \(snap.state)")
+        precondition((harness.hostFlags() & VaudABI.hostFlagReady) != 0)
+        engine.detachSync()
+    }
+
+    // 12. LiveAudioQueueSink smoke check + FD leak check across repeated start/stop cycles.
+    // Only zeros reach CoreAudio, so the test is silent.
     private static func testLiveAudioQueueSinkCreationAndFDLeaks() throws {
         let baseFDs = openFDCount()
         precondition(baseFDs > 0)
@@ -729,17 +822,23 @@ struct EmulatorAudioHost {
         for _ in 0..<3 {
             let liveEngine = EmulatorAudioEngine(regionOffset: 0, sink: nil, useWallClockTimers: true)
             liveEngine.attach(ramURL: harness.url)
-            harness.pushFrames(count: 512) { i, _ in
-                let sample = Int16(sin(Double(i) * 0.05) * 4_000.0)
-                return (sample, sample)
-            }
-            liveEngine.stepEvaluationSync()
-            // Do not assert AudioQueueStart == true strictly in case headless CI has no output device,
-            // only assert state is clean (.playing OR .idlePaused fallback) and clean detach leaves 0 leaks.
             let st = liveEngine.telemetrySnapshotSync().state
-            precondition(st == .playing || st == .idlePaused, "unexpected state on live sink: \(st)")
+            precondition(st == .idlePaused, "unexpected state on live sink: \(st)")
             liveEngine.detachSync()
             precondition(!liveEngine.telemetrySnapshotSync().sinkQueueAlive, "sink must dispose on detach")
+
+            // Do not assert AudioQueueStart == true strictly in case headless CI has no output device,
+            // only that a queue that was created is disposed.
+            let queue = DispatchQueue(label: "test.vaud.live-sink")
+            let liveSink = LiveAudioQueueSink(workQueue: queue)
+            queue.sync {
+                liveSink.start { dst, maxFrames in
+                    memset(dst, 0, maxFrames * VaudABI.bytesPerFrame)
+                    return maxFrames
+                }
+                liveSink.dispose()
+            }
+            precondition(!liveSink.hasAllocatedQueue && !liveSink.isRunning, "sink must dispose")
         }
 
         let endFDs = openFDCount()
