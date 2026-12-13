@@ -93,6 +93,7 @@ struct CompanionSettingsView: View {
 /// voice profile live in the selected phone's Settings tab.
 struct HostPrivacySettings: View {
     @Environment(\.openWindow) private var openWindow
+    @ObservedObject private var onboarding = AppDelegate.shared.onboarding
     @AppStorage("authenticatePhoneInspection") private var authenticate = false
     @ObservedObject private var updater = AppUpdater.shared
     @State private var error: String?
@@ -105,7 +106,7 @@ struct HostPrivacySettings: View {
                     AppDelegate.shared.whatsNew.reopen()
                     openWindow(id: "host")
                 }
-                .disabled(AppDelegate.shared.onboarding.needed)
+                .disabled(onboarding.needed)
                 .accessibilityIdentifier("settings.updates.whatsnew")
                 Toggle("Check for updates automatically", isOn: updater.isConfigured ? $updater.automaticChecksEnabled : .constant(false))
                     .disabled(!updater.isConfigured)
