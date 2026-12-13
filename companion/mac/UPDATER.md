@@ -118,6 +118,9 @@ To prepare with a previously verified public receipt while offline, set
 verified baseline and skips the live manifest lookup. Confirm its evidence and
 publication before using it. The same setting must be present during signing.
 
+If the CLI default model is unavailable to the signed-in account, set
+`VIOLET_MAC_WHATS_NEW_CODEX_MODEL` to a supported model for this release command.
+This only affects the two Mac notes passes. It leaves global CLI settings alone.
 If provider access is unavailable, recover the release machine's Codex/Claude
 login or supply a reviewed override. Preparation stops visibly and does not
 silently ship missing notes. Empty notes ship an explicit empty feature list.

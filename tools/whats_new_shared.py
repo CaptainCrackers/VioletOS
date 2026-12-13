@@ -26,13 +26,14 @@ def extract_json(text: str) -> dict:
     return json.loads(m.group(0))
 
 
-def run_llm_cli(provider: str, prompt: str, *, timeout: float | None = None, repo: pathlib.Path = REPO) -> str:
+def run_llm_cli(provider: str, prompt: str, *, timeout: float | None = None, repo: pathlib.Path = REPO,
+                codex_model: str | None = None) -> str:
     if provider == "codex":
         exe = shutil.which("codex")
         if not exe:
             raise RuntimeError("`codex` CLI not found on PATH")
         res = subprocess.run(
-            [exe, "exec", "--sandbox", "read-only", prompt],
+            [exe, "exec", "--sandbox", "read-only", *(["--model", codex_model] if codex_model else []), prompt],
             cwd=repo,
             capture_output=True,
             text=True,
