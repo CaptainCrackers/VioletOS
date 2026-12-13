@@ -53,3 +53,4 @@ void violet_fogona_ep0_reset(_Bool broken) {
 _Bool violet_fogona_ep0_start(unsigned ep) { return fg_ep0_start(ep, 0, 0), fg_ep0_active[ep]; }
 void violet_fogona_ep0_end(unsigned ep) { fg_ep0_end(ep); }
 _Bool violet_fogona_ep0_stuck(_Bool idle) { return fg_ep0_stuck(idle); }
+_Bool violet_fogona_ep0_needs_empty(unsigned sent, unsigned asked) { return fg_ep0_needs_empty(sent, asked); }

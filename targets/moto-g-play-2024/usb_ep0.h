@@ -34,3 +34,10 @@ static _Bool fg_ep0_stuck(_Bool idle) {
   }
   return 0;
 }
+
+/* An answer shorter than what was asked ends with a packet that is not full.
+ * When its length fills whole packets, an empty one has to follow, or the
+ * computer keeps waiting for the rest. */
+static inline _Bool fg_ep0_needs_empty(unsigned sent, unsigned asked) {
+  return sent && sent < asked && !(sent & 63u);
+}

@@ -579,6 +579,7 @@ extern "C" {
     fn violet_fogona_ep0_start(ep: u32) -> bool;
     fn violet_fogona_ep0_end(ep: u32);
     fn violet_fogona_ep0_stuck(idle: bool) -> bool;
+    fn violet_fogona_ep0_needs_empty(sent: u32, asked: u32) -> bool;
 }
 
 /// The Moto G Play's control endpoint (targets/moto-g-play-2024/usb_ep0.h): a request the
@@ -613,5 +614,18 @@ fn fogona_usb_answers_again_after_a_request_that_was_cut_short() {
         assert!(!start(0) && !stuck(true));
         reset(false);
         assert!(start(0) && !stuck(true));
+    }
+}
+
+/// How the computer reads one answer: packets of 64 bytes until one is not full, or it has all
+/// it asked for. The phone sends the same number of packets, whatever the length.
+#[test]
+fn fogona_usb_ends_an_answer_where_the_computer_expects_it() {
+    for asked in [2u32, 18, 64, 255, 3584] {
+        for sent in 1..=asked {
+            let expects = if sent == asked { sent.div_ceil(64) } else { sent / 64 + 1 };
+            let sends = sent.div_ceil(64) + unsafe { violet_fogona_ep0_needs_empty(sent, asked) } as u32;
+            assert_eq!(sends, expects, "{sent} of {asked}");
+        }
     }
 }

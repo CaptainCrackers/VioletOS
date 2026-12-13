@@ -335,7 +335,7 @@ static unsigned long fg_pa_evt, fg_pa_ep0;
 static volatile unsigned *fg_evt_buf;
 static volatile struct fg_dwc3_trb *fg_ep0_trbs;
 static volatile unsigned char *fg_setup_buf, *fg_ep0_data_buf;
-static unsigned fg_evt_pos, fg_ep0_state, fg_ep0_tx_len;
+static unsigned fg_evt_pos, fg_ep0_state, fg_ep0_tx_len, fg_ep0_asked;
 static unsigned long long fg_ep0_busy_since;
 static volatile unsigned fg_usb_ep0_err, fg_usb_erratic, fg_usb_reinit_count;
 enum fg_usb_phase {
@@ -1435,6 +1435,8 @@ static void fg_handle_setup(void) {
   unsigned short wVal = (unsigned short)(fg_setup_buf[2] | (fg_setup_buf[3] << 8));
   unsigned short wIdx = (unsigned short)(fg_setup_buf[4] | (fg_setup_buf[5] << 8));
   unsigned short wLen = (unsigned short)(fg_setup_buf[6] | (fg_setup_buf[7] << 8));
+  fg_ep0_tx_len = 0;
+  fg_ep0_asked = wLen;
 
   if ((bmReq & 0x60) == 0) {
     if (bReq == 5) {
@@ -1931,7 +1933,12 @@ static void fg_dwc3_poll(void) {
           fg_trace->usb_setup++;
           fg_handle_setup();
         } else if (ep == 1u && fg_ep0_state == 1u) {
-          fg_ep0_state = 3u;
+          if (fg_ep0_needs_empty(fg_ep0_tx_len, fg_ep0_asked)) {
+            fg_ep0_tx_len = 0;
+            fg_ep0_trb(1, fg_pa_ep0 + 256, 0, 5);
+          } else {
+            fg_ep0_state = 3u;
+          }
         } else if (ep == 0u && fg_ep0_state == 5u) {
           fg_install_out_done();
           fg_ep0_state = 6u;
