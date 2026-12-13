@@ -181,6 +181,12 @@ final class LocalMacOverlaySigner {
         return Self.encodeHex(fallback.derRepresentation)
     }
 
+    /// The raw `r || s` over SHA-256 of an owner build's manifest (OwnerOSBundle.swift). Its bytes start
+    /// "VOT1", an overlay's "VOVL1", so neither signature passes as the other.
+    func signOwnerBuild(_ manifest: Data) throws -> Data {
+        try privateKey.signature(for: manifest).rawRepresentation
+    }
+
     /// Verifies a 64-byte raw `r || s` (or DER) hex signature against the canonical `VOVL1\0` payload and 65-byte uncompressed pubkey hex.
     static func verifyOverlaySignature(
         pubkeyHex: String,
