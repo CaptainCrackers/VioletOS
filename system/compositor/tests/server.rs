@@ -44,6 +44,7 @@ struct Phone {
     layer_capable: bool,
     /// Full-screen app plane with a shadow-latched transparent system overlay.
     layer_alpha: bool,
+    flip_pending: bool,
     layer: Option<Rect>,
     /// The surface the layer reads, and whether the end of the panel's frame
     /// is asked for (a surface waits for it).
@@ -118,6 +119,7 @@ impl Phone {
             no_disk: false,
             layer_capable: false,
             layer_alpha: false,
+            flip_pending: false,
             layer: None,
             layer_buf: 0,
             frame_wanted: false,
@@ -258,6 +260,9 @@ impl Hardware for Phone {
         self.layer_buf = buf;
         self.layer_switches += 1;
         true
+    }
+    fn scanout_ready(&self) -> bool {
+        !self.flip_pending
     }
     fn open_layer_alpha(&self) -> bool {
         self.layer_alpha
@@ -2357,6 +2362,25 @@ fn held_from_the_bottom_edge_the_agents_screen_is_the_outline_at_the_fingers_p()
 }
 
 #[test]
+fn both_lips_hide_the_surface_switch_at_every_corner() {
+    for top in [false, true] {
+        for going in [false, true] {
+            let mut d = ui::Droplet::new();
+            d.set_top(top);
+            for p in [0.865, 0.872, 0.88] {
+                d.track(p - 1.0, going);
+                assert_eq!(d.alpha(), 1.0);
+                for x in [0, W - 1] {
+                    for y in [0, H - 1] {
+                        assert_eq!(d.cover(x, y), 1.0, "top={top} going={going} p={p} ({x},{y})");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn let_go_it_closes_from_where_it_stands_at_the_hands_speed() {
     use ui::{droplet, Droplet};
     // slow (the hand slower than the curve begins): the closing's own tau 0.075 from p, no jump
@@ -2753,6 +2777,83 @@ fn pull_open(d: &mut Display, p: &mut Phone, isle: [u8; 4]) {
     }
     finger(d, p, 452, 595, false);
     assert_eq!(sync_island(d, p, isle).arg & EV_AGENT_OPEN, EV_AGENT_OPEN);
+}
+
+#[cfg(band_over_app)]
+#[test]
+fn launch_keeps_the_held_tab_when_the_app_layer_is_copied() {
+    for (top, background, steps, ms) in [(false, HOME, 26, 50), (false, 0xff35_5260, 13, 17), (false, HOME, 3, 12), (true, HOME, 13, 17)] {
+        let mut p = Phone::new();
+        p.layer_capable = true;
+        p.layer_alpha = true;
+        let mut d = Display::new();
+        let live = |d: &mut Display, p: &mut Phone| {
+            let mut m = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP | SYNC_MIC | SYNC_CAM);
+            m.put_text(b"Home");
+            m.tail[4] = VOICE_ACTIVE | VOICE_AGENT_MIC_ONLY;
+            m.tail[7] = (5 << 3) | top as u8;
+            m.data[28..32].copy_from_slice(&NO_EDGE);
+            call(d, p, m)
+        };
+        live(&mut d, &mut p);
+        p.surface.fill(background);
+        show(&mut d, &mut p, Rect::new(0, 0, W, H));
+        for _ in 0..40 {
+            p.now += 16_700_000;
+            live(&mut d, &mut p);
+        }
+        let at = |distance| if top { (360, 40 + distance) } else { (712 - distance, 595) };
+        let (x, y) = at(0);
+        finger(&mut d, &mut p, x, y, true);
+        for k in 1..=steps {
+            p.now += ms * 1_000_000;
+            let (x, y) = at(k * 260 / steps);
+            finger(&mut d, &mut p, x, y, true);
+        }
+        assert!(p.layer.is_some());
+        let inside = (if top { 120 * W + 360 } else { 640 * W + 650 }) as usize;
+        let black = 0xff00_0000;
+        assert_eq!(p.screen[inside], black, "inside the held tab");
+        // The normal drag releases with a flip still pending. The layer copy
+        // and forced redraw must both survive until the next writable frame.
+        p.flip_pending = steps == 13;
+        let (x, y) = at(260);
+        finger(&mut d, &mut p, x, y, false);
+        assert_eq!(live(&mut d, &mut p).arg & EV_AGENT_OPEN, EV_AGENT_OPEN);
+        assert!(p.layer.is_none());
+        if p.flip_pending {
+            // An early Agent page must not leak through the rebuilt header.
+            p.surface.fill(0xff20_4060);
+            show_only(&mut d, &mut p, Rect::new(0, 0, W, H));
+            p.flip_pending = false;
+            p.now += 16_700_000;
+            live(&mut d, &mut p);
+        }
+        // The old interior and fractional boundary must both come from a
+        // fresh composition against the app, including the slow pull's tail.
+        if !top {
+            assert_eq!(p.pixel(80, 60), background, "the original app still under the header");
+            for y in [500, 595, 640, 720] {
+                for x in 0..W {
+                    let coverage = d.liquid().1.cover(x, y);
+                    let expected = ui::regrow(background, 0, 0.0, black, coverage);
+                    assert_eq!(p.pixel(x, y), expected, "({x},{y}) at release, {steps} steps");
+                }
+            }
+        }
+        let start = p.put_px;
+        for frame in 0..16 {
+            assert_eq!(p.screen[inside], black, "exposed app at frame {frame}, top={top}, steps={steps}");
+            assert_eq!(p.pixel(210, 32), 0xffff5a14, "camera lamp");
+            let glow = p.pixel(W - 72, 0);
+            assert!(glow & 255 > (glow >> 16) & 255, "live voice glow");
+            p.now += 16_700_000;
+            live(&mut d, &mut p);
+        }
+        if !top {
+            assert!(p.put_px - start < 2 * PIXELS as u64, "only repaint the moving edge after the copy");
+        }
+    }
 }
 
 #[test]

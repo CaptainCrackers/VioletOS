@@ -1273,6 +1273,10 @@ final class HostModel: ObservableObject {
         if LocalWait.resumes(record: onboarding.record, snapshot: modelInstallSnapshot, support: onboarding.support,
                              fixture: madeUp) {
             modelInstaller.installAllLocalVoice()
+        } else if !madeUp, !onboarding.record.localPaused,
+                  tenants.values.contains(where: { $0.backendKind == .local && $0.speechEnabled }),
+                  InklingAssetProbe.needsRuntimeUpgrade() {
+            installInkling()
         }
     }
 
