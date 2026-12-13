@@ -523,7 +523,7 @@ pub fn draw(
     let eyebrow_style = Style { size: 10.5, line: 14.0, tracking_em: 0.06, ..st::text_style() };
     let title_style = title_style();
     let line = offer.line(|s| f.width(sub_style(), s) <= text_w);
-    let hand = crate::hand::words().filter(|_| matches!(offer.tap(), Tap::Accept | Tap::Sheet));
+    let hand = crate::hand::words(crate::hand::Card::Mac).filter(|_| matches!(offer.tap(), Tap::Accept | Tap::Sheet));
     let (title, line) = hand.unwrap_or((offer.title.as_str(), line.as_str()));
 
     parts::clip(cv, f, eyebrow_style, &offer.eyebrow(), x0 + WORDS_X, y0 + 11.0, text_w, st::SOFT);

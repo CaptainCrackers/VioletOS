@@ -477,9 +477,10 @@ pub fn draw(
     let y0 = r.y0 as f32 / s;
     let w = (r.x1 - r.x0) as f32 / s;
 
+    let hand = crate::hand::words(crate::hand::Card::Update);
     let (title, sub, pct): (&str, String, Option<u8>) = match *banner {
-        Banner::Available(_) | Banner::Failed(_) if crate::hand::words().is_some() => {
-            let (title, line) = crate::hand::words().unwrap_or_default();
+        Banner::Available(_) | Banner::Failed(_) if hand.is_some() => {
+            let (title, line) = hand.unwrap_or_default();
             (title, line.into(), None)
         }
         Banner::Available(v) => ("Update available", format!("VioletOS {v} \u{00B7} Tap to install"), None),

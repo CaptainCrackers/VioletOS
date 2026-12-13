@@ -1,39 +1,48 @@
 //! What needs a hand: when the last touch came from a computer on the cable, the system refuses
 //! to start an install or a try, to keep a system or to go back to the one before
 //! (runtime/open/sysui.rs `needs_a_hand`). The card that was tapped stays as it was and says so
-//! for a minute.
+//! for a minute; the other one keeps its own words, for a tap on it does something else.
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 const FOR: Duration = Duration::from_secs(60);
 
-thread_local! {
-    static UNTIL: Cell<Option<Instant>> = const { Cell::new(None) };
+/// The cards with such keys.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Card {
+    /// The official update (`update_card.rs`).
+    Update,
+    /// A system or an app from the Mac, and its sheet (`mac_offer.rs`).
+    Mac,
 }
 
-/// Whether the system's `answer` to a tap is that it needs a hand.
-pub fn wanted(answer: &str) -> bool {
+thread_local! {
+    static UNTIL: Cell<Option<(Card, Instant)>> = const { Cell::new(None) };
+}
+
+/// Whether the system's `answer` to a tap on this card is that it needs a hand.
+pub fn wanted(card: Card, answer: &str) -> bool {
     let wanted = answer == violet::TOUCH_THE_PHONE;
     if wanted {
         println!("home: this needs a hand on the phone");
     }
-    UNTIL.set(wanted.then(|| Instant::now() + FOR));
+    UNTIL.set(wanted.then(|| (card, Instant::now() + FOR)));
     wanted
 }
 
 /// Asked as a key is tapped whose own command comes later, or is none of these: it was a hand.
-pub fn here() -> bool {
-    !wanted(&violet::sys("update hand"))
+pub fn here(card: Card) -> bool {
+    !wanted(card, &violet::sys("update hand"))
 }
 
-/// What a card with such a key says meanwhile: its title and the line under it.
-pub fn words() -> Option<(&'static str, &'static str)> {
-    UNTIL.get().map(|_| violet::A_HAND_LINES)
+/// What the card says meanwhile: its title and the line under it.
+pub fn words(card: Card) -> Option<(&'static str, &'static str)> {
+    UNTIL.get().filter(|(tapped, _)| *tapped == card).map(|_| violet::A_HAND_LINES)
 }
 
 /// The minute is over: true once, and the cards are drawn with their own words again.
 pub fn over(now: Instant) -> bool {
-    let over = UNTIL.get().is_some_and(|t| now >= t);
+    let over = UNTIL.get().is_some_and(|(_, t)| now >= t);
     if over {
         UNTIL.set(None);
     }
@@ -46,11 +55,16 @@ mod tests {
 
     #[test]
     fn the_card_asks_for_a_hand_for_a_minute() {
-        assert!(!wanted("ok") && !wanted("error not allowed") && !wanted("") && words().is_none());
-        assert!(wanted("error touch the phone") && words() == Some(violet::A_HAND_LINES));
-        assert!(!over(Instant::now()) && words().is_some());
+        use Card::{Mac, Update};
+        let touch = "error touch the phone";
+        assert!(!wanted(Mac, "ok") && !wanted(Mac, "error not allowed") && !wanted(Mac, "") && words(Mac).is_none());
+        for (tapped, other) in [(Mac, Update), (Update, Mac)] {
+            assert!(wanted(tapped, touch) && words(tapped) == Some(violet::A_HAND_LINES));
+            assert!(words(other).is_none(), "{other:?} was not tapped");
+        }
+        assert!(!over(Instant::now()) && words(Update).is_some());
         let later = Instant::now() + FOR;
-        assert!(over(later) && !over(later) && words().is_none());
-        assert!(wanted("error touch the phone") && !wanted("ok") && words().is_none(), "a hand did it");
+        assert!(over(later) && !over(later) && words(Update).is_none());
+        assert!(wanted(Mac, touch) && !wanted(Mac, "ok") && words(Mac).is_none(), "a hand did it");
     }
 }

@@ -2117,7 +2117,7 @@ fn main() {
                             Some(act @ (mac_offer::Act::GoBack | mac_offer::Act::Keep)) => {
                                 violet::haptic("commit");
                                 s.offer_sheet = None;
-                                if hand::here() {
+                                if hand::here(hand::Card::Mac) {
                                     ask_display(act, s.mac_offer.as_ref());
                                 }
                             }
@@ -2131,7 +2131,7 @@ fn main() {
                                 violet::haptic("commit");
                                 s.offer_sheet = None;
                                 // (the keys of one sheet say the same; a computer may restart the phone anyway)
-                                if hand::here() {
+                                if hand::here(hand::Card::Mac) {
                                     println!("home: the system being tried is left -> power reboot");
                                     restart();
                                 }
@@ -2141,7 +2141,7 @@ fn main() {
                                 let as_try = act == mac_offer::Act::Try;
                                 let cmd = if as_try { "offer_try" } else { "offer_accept" };
                                 println!("home: personal OS offer confirmed -> {cmd}");
-                                let by_hand = !hand::wanted(&send_agent_cmd(&mut cmd_seq, cmd));
+                                let by_hand = !hand::wanted(hand::Card::Mac, &send_agent_cmd(&mut cmd_seq, cmd));
                                 s.offer_sheet = None;
                                 if let Some(o) = s.mac_offer.clone().filter(|_| by_hand) {
                                     if take_mac_offer(&mut home, &mut s, Some(o.accept(as_try))) {
@@ -2872,7 +2872,7 @@ fn main() {
                             }
                             Some(update_card::Banner::Available(v)) | Some(update_card::Banner::Failed(v)) => {
                                 // (asked now: the feed is fetched first, and that takes its time)
-                                if !hand::here() {
+                                if !hand::here(hand::Card::Update) {
                                     s.pressed = None;
                                     draw(&mut c, &mut s, &home, &glance, &mut screen);
                                     break 'up_arm;
@@ -2896,7 +2896,7 @@ fn main() {
                     // Personal "From your Mac" staged offer card (`mac_offer.rs`)
                     if i == ui::MAC_OFFER_DISMISS && s.mac_offer.as_ref().is_some_and(|o| o.keeps()) {
                         violet::haptic("commit");
-                        if hand::here() {
+                        if hand::here(hand::Card::Mac) {
                             ask_display(mac_offer::Act::Keep, s.mac_offer.as_ref());
                         }
                         s.pressed = None;
@@ -2926,7 +2926,7 @@ fn main() {
                             match offer.tap() {
                                 mac_offer::Tap::Accept => {
                                     println!("home: mac_offer {:?} accepted inline -> offer_accept", offer.kind);
-                                    if !hand::wanted(&send_agent_cmd(&mut cmd_seq, "offer_accept"))
+                                    if !hand::wanted(hand::Card::Mac, &send_agent_cmd(&mut cmd_seq, "offer_accept"))
                                         && take_mac_offer(&mut home, &mut s, Some(offer.accept(false)))
                                     {
                                         drop_still(&mut flat, &mut stage);
