@@ -68,10 +68,10 @@ def git(*args):
 
 
 def can_be_tried():
-    """Whether a system built here goes back at the next restart when the phone's owner only tries it.
-    An older one would keep itself."""
+    """Whether a system built here goes back at the next restart when the phone's owner only tries it
+    (an older one would keep itself), and has the same USB access switch as the one it goes back to."""
     try:
-        return "TRY_ATTR" in (ROOT / BOARD / "slot_health.rs").read_text()
+        return "TRY_ATTR" in (ROOT / BOARD / "slot_health.rs").read_text() and (ROOT / BOARD / "usb_access.h").is_file()
     except FileNotFoundError:
         return False
 

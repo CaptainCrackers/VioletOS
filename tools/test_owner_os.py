@@ -190,6 +190,8 @@ class OwnerBuild(unittest.TestCase):
         health.write_text("const TRIAL_ATTR: u8 = 0x37;\n")
         self.assertIs(says(), False)
         shutil.copy(REPO / "targets/moto-g-play-2024/slot_health.rs", health)
+        self.assertIs(says(), False)
+        shutil.copy(REPO / "targets/moto-g-play-2024/usb_access.h", health.parent)
         self.assertIs(says(), True)
 
     def test_recorded_arguments(self):
