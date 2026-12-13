@@ -255,7 +255,7 @@ Choose a provisioning mode from the Chariot menu.
 
 Use `--paste-token`, `--gcloud`, or `--skip-provision` to select a mode directly. For the test-ticket workflow, sign in with `gcloud auth login` and use an account with access to the Chariot fulfillment signing key in `chariot-500921`. The Google Cloud option also needs access to the station token. Fulfillment stations with a signed ticket can use `--shipment-ticket`.
 
-After the phone reboots, the CLI waits for VioletOS USB and writes the issued key. To provision an already-running phone or retry just the key, run `./violet-moto provision`. Once the handset acknowledges it, link the phone in [Settings → Chariot](companion/mac/README.md#metered-chariot-publishing) on the Mac.
+After the phone reboots, the CLI waits for VioletOS USB and writes the issued key. To provision an already-running phone or retry just the key, run `./violet-moto provision`. A phone that already has a passcode, a paired Mac or a key takes a new one only with [USB access](targets/moto-g-play-2024/README.md#usb-access) on (Settings › USB access). Once the handset acknowledges it, link the phone in [Settings → Chariot](companion/mac/README.md#metered-chariot-publishing) on the Mac.
 
 #### Reset a Moto G Play for testing
 

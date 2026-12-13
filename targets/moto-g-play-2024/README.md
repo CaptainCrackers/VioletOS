@@ -489,8 +489,67 @@ results, see the [storage migration record](storage-migration.md#handset-verific
 
 Use a temporary timed boot for handset testing. Capture USB status around a
 physical press and release on Settings, then confirm the Settings launch in
-the Open Runtime log. The host’s `touch` command injects input and masks the
-physical panel for the rest of that boot.
+the Open Runtime log. The host’s `touch` command needs [USB access](#usb-access);
+the panel goes on working beside it.
+
+### USB access
+
+A computer on the cable can look at the screen, touch it, read the logs and
+install apps only while **Settings › USB access** is on. It is off on every
+image. Display asks for it on its own screen, with the passcode where there is
+one; turning it off asks nothing and takes effect at the next request. Storage
+keeps it in the sealed key block ([crypt](../../services/storage/README.md)),
+so after a restart it counts once `/data` is open. While it is on the status
+band shows a USB mark.
+
+| | Off, or not known yet | On | On, with a passcode pad or a system question up |
+|---|---|---|---|
+| Finding the phone, restart, restart to bootloader (0x5e, 0x5f) | yes | yes | yes |
+| Status (0x51) | a short health text | all of it | all but touch, motion, microphone and the display's frame counters |
+| Wi-Fi counters (0x57), kernel log (0x52) | no | yes | yes |
+| Installing apps and files (0x48–0x4b) | no, see below | yes | yes |
+| Audio bench (0x4e), fingerprint service (0x56) | no | yes | yes |
+| The screen (0x55) and touches (0x54) | no | yes | no |
+| Enrolling, confirming or erasing a fingerprint (0x56 with 2, 6, 7) | no | no | no |
+
+With a passcode, a locked phone counts as off until it is unlocked; without one
+the phone never locks. The short status has `usb_access` (0 off or not known, 1
+on, 2 on and waiting for the phone to be unlocked), `usb_private` (1 while a
+system question is up), `healthy` (the supervisor's first health check passed)
+and `usb_test_image`.
+
+A phone nobody has set up (no passcode, no paired Mac, `/data` open) takes its
+two publishing keys, `/data/.publish-key` and `/data/.publish-code`, once each
+(the same key again is taken too, in case the cable went before the phone's answer),
+so a station can provision it before it is handed over.
+
+Two installs are agreed to on an app's page and not on Display's: an official
+update, in Settings or on Home, and an offer on Home. Neither is accepted within
+a minute of a touch from the cable, or of the cable letting go of a finger it held
+(`error touch the phone`); the app then asks for a tap by hand a minute later.
+
+The USB worker makes one check for every vendor request
+([usb_access.h](usb_access.h)), against a word Display writes in its status
+page before it draws a pad or a question. A screen row is checked again after
+it is copied, and an install again as it is handed over; the Open Runtime then
+checks it on its own. A blank or unknown word, a Display that has not started
+and a supervisor that is stopping all mean off. The host tests are
+[usb_access.rs](../../tests/integration/scenarios/usb_access.rs).
+
+**Test images only.** `VIOLET_TEST_USB_PROMPTS=1` builds an image in which, with
+USB access on, a computer can also see and answer the phone's own questions and
+its passcode pad. The build says so, the status says `usb_test_image 0x1`, and
+the build refuses it with `VIOLET_RELEASE=1`. The image carries a mark: the
+release key does not sign it ([ota_bundle.py](../../tools/ota_bundle.py)), and
+`tools/publish_ota.py` puts it on no channel but `test`. `./violet-moto` builds one
+for the command at hand and does not keep it for the next. Use it on a bench phone
+that nobody carries.
+
+It is also the way to see why an image never gets as far as Home: until Display has
+started, `fogona-host log` and the whole fault record (`last_fault0`–`5`,
+`open_fault0`–`5` in `status`) answer on a test image with USB access off. Any other
+image says only `healthy 0x0` and the first word of each fault. Build the same
+sources with the option and start the image from memory.
 
 ### Installed-boot USB diagnostics
 
@@ -599,7 +658,7 @@ and the [PMIC restart-reason encoding](https://github.com/MotorolaMobilityLLC/ke
 
 ### Installing apps over USB
 
-`fogona-host bundle-push=NAME[:TITLE] < FILE.vbdl` installs a VBDL1 bundle
+With [USB access](#usb-access) on, `fogona-host bundle-push=NAME[:TITLE] < FILE.vbdl` installs a VBDL1 bundle
 into `/apps/NAME`, as `moto-package bundle-push` does on the Moto G Pure:
 
 ```sh
