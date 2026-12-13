@@ -14,6 +14,7 @@ pub mod http;
 pub mod keyboard;
 pub mod location;
 pub mod paper;
+pub mod previous;
 pub mod store;
 pub mod text;
 pub mod time;
