@@ -42,6 +42,21 @@ If you are changing the kernel, supervisor, drivers, compositor, runtime, or bui
    - Local dev builds enable USB diagnostics (`fogona-host` status, logs, screenshots) and signed USB component hot-push using your local Key ID 2.
    - See `tools/violet_dev.py` for the fast local preview + handset loop.
 
+### Installing your build without the cable (Moto G Play 2024)
+
+A build of your own can also be installed as a full-system update into the other boot slot, signed by a key of yours instead of one the phone pins:
+
+```sh
+python3 tools/ota_bundle.py fogona --owner-key key.pem --owner-name "Studio Mac" -o build/ota/own.vota
+```
+
+- The manifest has **Key ID 3** and carries your public key (P-256) and the Mac's name. This works on a Release image too: the phone pins nothing new and keeps nothing of your key.
+- The phone asks **"Install a system from Studio Mac?"** with a code for the key, `XXXX-XXXX`, and then for the passcode, if one is set. The same command prints the code: allow it only if the two match.
+- The yes is for that one build. A changed build, another key or a restart of the phone before it is installed needs a new one.
+- It must be built with `VIOLET_SYSTEM_VERSION` equal to the phone's running version or higher. Use the same version to stay able to return to the official system of that version.
+- It starts as a trial like any update and your `/data` stays. The phone goes back by itself only if the system fails in about its first 20 seconds, which can pass before you unlock it: after that it is kept, also when Home or an app does not work.
+- From then on going back to the system in the other slot is in **Settings > Updates**, again after asking on the phone's screen. If neither Home nor Settings opens, it needs the cable: select the other slot in Fastboot (`fastboot set_active a` or `b`) and reboot.
+
 ---
 
 ## Key Pinning & Security Model

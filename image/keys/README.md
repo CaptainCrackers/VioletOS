@@ -1,11 +1,13 @@
 # Package signing keys
 
-Every VioletOS package (VPK2) carries an ECDSA P-256 signature over its header, image, security version and target ([sign.py](../packages/sign.py)). The supervisor runs a package only if a key pinned in its boot image signed it ([verify.rs](../../system/package-manager/verify.rs)). Two kinds of key exist, with different IDs so one can never stand in for the other.
+Every VioletOS package (VPK2) carries an ECDSA P-256 signature over its header, image, security version and target ([sign.py](../packages/sign.py)). The supervisor runs a package only if a key pinned in its boot image signed it ([verify.rs](../../system/package-manager/verify.rs)). Two kinds of key exist for packages, with different IDs so one can never stand in for the other.
 
 | Key | ID | Where the private half lives | Pinned in |
 | --- | --- | --- | --- |
 | Developer | 2 | `build/sel4/<target>/developer-signing.pem`, generated on the first build of that target on this machine, mode 0600, never checked in | Developer images (the default build) only |
 | Release root | 1 | Outside this repository (an offline machine or an HSM) | Release images; also developer images, when the public key file exists |
+
+Key ID 3 is neither: it marks a full-system update that the phone's owner built, whose manifest carries its own public key. It is never pinned in an image and never valid for a package, and such an update installs only after the person approves it on the phone's screen ([the package manager's notes](../../system/package-manager/README.md#full-system-updates-ota)).
 
 ## Developer builds
 
