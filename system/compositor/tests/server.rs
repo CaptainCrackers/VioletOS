@@ -1088,6 +1088,37 @@ fn header_uses_each_corners_background_and_reserves_contrast_on_orange() {
     assert_eq!(orange.fade, None);
 }
 
+#[test]
+fn the_blue_glow_replaces_only_the_live_agents_own_mic_dot() {
+    let (mut d, mut p) = phone(None);
+    p.surface.fill(ui::HOME_BAND_BG);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    let glow = 5 << 3;
+    let listening = VOICE_ACTIVE | VOICE_AGENT_MIC_ONLY;
+    let mut draw = |voice: u8, style: u8, sensors: u32| {
+        let mut m = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP | sensors);
+        m.put_text(b"Home");
+        m.tail[4] = voice;
+        m.tail[7] = style | 6;
+        p.now += 34_000_000;
+        call(&mut d, &mut p, m);
+        (p.pixel(190, 32), p.pixel(210, 32), p.pixel(W - 72, 0))
+    };
+    let lamp = 0xffff5a14;
+    let both = SYNC_MIC | SYNC_CAM;
+    let (mic, camera, blue) = draw(listening, glow, both);
+    assert_ne!(mic, lamp);
+    assert_eq!(camera, lamp);
+    assert!(blue & 255 > (blue >> 16) & 255, "the blue edge remains visible at silence");
+    assert_eq!(draw(VOICE_ACTIVE, glow, both).0, lamp, "another mic reader");
+    assert_ne!(draw(listening, glow, both).0, lamp, "second reader closed");
+    assert_eq!(draw(listening, glow | 128, both).0, lamp, "connecting without blue");
+    assert_eq!(draw(listening | VOICE_MUTED, glow, both).0, lamp, "muted while still open");
+    assert_eq!(draw(listening, 0, both).0, lamp, "dotted Edge");
+    assert_eq!(draw(0, glow, SYNC_MIC).0, lamp, "recorder without a call");
+    assert_ne!(draw(0, glow, 0).0, lamp);
+}
+
 #[cfg(band_over_app)]
 #[test]
 fn studio_voice_follows_both_channels_and_clears_the_edges() {

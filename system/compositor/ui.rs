@@ -47,6 +47,7 @@ const VOICE_GRID_COLS: usize = (VOICE_EAR_W as usize / VOICE_CELL as usize) + 1;
 /// Voice glow parameters passed from Display to `band_app`.
 #[derive(Clone, Copy, Default, PartialEq)]
 pub struct VoiceRender {
+    pub agent_mic_only: bool,
     pub style: VoiceStyle,
     pub three: bool,
     pub reduced: bool,
@@ -66,7 +67,7 @@ pub struct VoiceRender {
 
 impl VoiceRender {
     /// No voice.
-    pub const ZERO: VoiceRender = VoiceRender { style: VoiceStyle::Edge, three: false, reduced: false, connecting: false, thinking: false, out_history: [0; 12], in_history: [0; 12], active: false, muted: false, out_env: 0.0, in_env: 0.0, clock_s: 0.0, flash_ear: 0, flash_env: 0.0 };
+    pub const ZERO: VoiceRender = VoiceRender { agent_mic_only: false, style: VoiceStyle::Edge, three: false, reduced: false, connecting: false, thinking: false, out_history: [0; 12], in_history: [0; 12], active: false, muted: false, out_env: 0.0, in_env: 0.0, clock_s: 0.0, flash_ear: 0, flash_env: 0.0 };
 }
 
 /// Whether a touch in the trusted band hits the active screen-share indicator (tap to revoke).

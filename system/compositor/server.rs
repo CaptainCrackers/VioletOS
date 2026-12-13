@@ -478,6 +478,7 @@ impl IslandState {
 
 #[derive(Clone, Copy, Default)]
 struct VoiceState {
+    agent_mic_only: bool,
     style: ui::VoiceStyle,
     three: bool,
     reduced: bool,
@@ -507,6 +508,7 @@ impl VoiceState {
     }
 
     fn update(&mut self, flags: u8, out_u8: u8, in_u8: u8, look: u8, island: u8) {
+        self.agent_mic_only = flags & VOICE_AGENT_MIC_ONLY != 0;
         self.style = ui::VoiceStyle::decode(look);
         self.reduced = look & 64 != 0;
         self.connecting = look & 128 != 0;
@@ -606,6 +608,7 @@ impl VoiceState {
 
     fn render(&self) -> ui::VoiceRender {
         ui::VoiceRender {
+            agent_mic_only: self.agent_mic_only,
             style: self.style,
             connecting: self.connecting,
             reduced: self.reduced,

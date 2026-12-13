@@ -735,3 +735,5 @@ pub const EV_SCREEN_REVOKED: u32 = 4096;
 /// Voice glow state flags in SCREEN_SYNC request tail[4].
 pub const VOICE_ACTIVE: u8 = 1;
 pub const VOICE_MUTED: u8 = 2;
+/// Runtime verified the Agent is the sole mic reader. SYNC_MIC still reports actual use.
+pub const VOICE_AGENT_MIC_ONLY: u8 = 4;

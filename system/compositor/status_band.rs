@@ -465,8 +465,12 @@ pub fn paint_header(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, vo
             battery(p, (status >> 18) & 0x7f, ink, number, status & ST_CHARGING != 0, corner, studio);
         }
     }
+    // Glow's blue edge is visible even at silence. It replaces only the
+    // Agent's own mic lamp, and only while that edge is actually drawn.
+    let mic_glow = voice.active && voice.style == VoiceStyle::Glow
+        && voice.agent_mic_only && !voice.muted && !voice.connecting;
     for (bit, x) in [(1, 184), (2, 204)] {
-        if indicators & bit != 0 {
+        if indicators & bit != 0 && !(bit == 1 && mic_glow) {
             // The agent's glow can be the same orange as a privacy lamp.
             // Leave a contrasting rim even at full output on a dark app.
             if voice.active && voice.style == VoiceStyle::Glow {

@@ -1178,6 +1178,9 @@ pub mod mic {
     pub fn active() -> bool {
         READERS.load(Ordering::Relaxed) > 0
     }
+    pub fn single_reader() -> bool {
+        READERS.load(Ordering::Relaxed) == 1
+    }
     /// The microphone again after the app in front changed (it turns off then).
     pub fn resume(keep_asleep: bool) {
         let mode = super::super::trusted_ui::word() & SCREEN_MODE;

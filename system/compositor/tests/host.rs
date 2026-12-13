@@ -2743,6 +2743,12 @@ fn pixel_glow_preserves_the_camera_gap_and_blends_the_same_in_clipped_rows() {
         }
     }
     let black = 0xff000000;
+    let solo = ui::VoiceRender { agent_mic_only: true, ..v };
+    let protected = draw(&solo, black, 7, true);
+    let idx = |x: usize| 32 * W as usize + x;
+    assert_eq!(protected[idx(190)], draw(&solo, black, 0, true)[idx(190)]);
+    assert_eq!(protected[idx(210)], 0xffff5a14);
+    assert_eq!(protected[idx(227)], ui::SCREEN_SHARE_PILL);
     let both = draw(&v, black, 0, true);
     v.clock_s += 1.;
     let later = draw(&v, black, 0, true);

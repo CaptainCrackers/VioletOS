@@ -613,7 +613,14 @@ impl Runtime {
         }
         let host_demo = !cfg!(any(moto_board, fogona_board)) && st().agent_paired == Some(false);
         let was_live = st().voice.active;
-        let (v_flags, v_out, v_in) = voice_pack(now, host_demo);
+        let (mut v_flags, v_out, v_in) = voice_pack(now, host_demo);
+        // A live call alone does not tell us who is recording. A second reader
+        // must always bring the mic lamp back, even if the Agent is still live.
+        if v_flags == VOICE_ACTIVE && device::mic::single_reader()
+            && self.background_listener().is_some_and(|n| self.started_from(n, "/apps/agent"))
+        {
+            v_flags |= VOICE_AGENT_MIC_ONLY;
+        }
         if was_live && !st().voice.active {
             // A stalled Agent must process End before it can resume the old call.
             // Give it a fresh token so its queued pre-timeout telemetry stays stale.
