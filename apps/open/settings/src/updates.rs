@@ -43,8 +43,6 @@ const PIECE: usize = 64 << 10;
 const HASH_STEP: u32 = 2048;
 /// How often the open page looks again which system runs, until that is settled.
 const LOOK_EVERY: std::time::Duration = std::time::Duration::from_secs(3);
-/// How long the page says that a computer tapped a key: the system refuses those keys that long.
-const HAND_FOR: std::time::Duration = std::time::Duration::from_secs(60);
 /// Settings' own file, which no other app can write or read (runtime/open/update.rs `staging`).
 const STAGING: &str = "/data/settings.ota-staging";
 const INTERRUPTED_MSG: &str = "The download was interrupted. Tap Download and install to try again.";
@@ -622,7 +620,7 @@ pub struct App {
     looked: std::time::Instant,
     /// Display asks whether to go back, or to keep this one: nothing else is started meanwhile.
     leaving: Arc<AtomicBool>,
-    /// The key that was refused because a computer tapped it (`tapped_lines`), and when.
+    /// The key that was refused because a computer tapped it (`tapped_lines`), and until when.
     tapped: Arc<Mutex<Option<(Option<MacKey>, std::time::Instant)>>>,
     cmd_seq: u32,
     /// How far its two keys have gone down: on the spring `press`, not in one frame. 0 the
@@ -732,18 +730,18 @@ impl App {
         self.presses.moving()
     }
     /// Asked as a key is tapped: the last touch did not come from a computer on the cable. Else
-    /// the page says so for a minute, or until a hand taps.
+    /// the page says so until a hand's tap counts again, or one taps.
     fn by_hand(&self, key: Option<MacKey>) -> bool {
         self.heard(key, &violet::sys("update hand"))
     }
     fn heard(&self, key: Option<MacKey>, answer: &str) -> bool {
         let by_hand = answer != violet::TOUCH_THE_PHONE;
-        *self.tapped.lock().unwrap() = (!by_hand).then(|| (key, std::time::Instant::now()));
+        *self.tapped.lock().unwrap() = (!by_hand).then(|| (key, std::time::Instant::now() + violet::hand_wait()));
         by_hand
     }
-    /// The key a computer tapped within the last minute.
+    /// The key a computer tapped, while the system refuses it.
     fn tapped(&self) -> Option<Option<MacKey>> {
-        self.tapped.lock().unwrap().filter(|(_, at)| at.elapsed() < HAND_FOR).map(|(key, _)| key)
+        self.tapped.lock().unwrap().filter(|(_, until)| std::time::Instant::now() < *until).map(|(key, _)| key)
     }
     pub fn start(&mut self) {
         let Some(url) = URL else { return };
@@ -817,7 +815,7 @@ impl App {
                 Err(e) => {
                     println!("settings: update failed: {e}");
                     if e == violet::A_HAND {
-                        *tapped.lock().unwrap() = Some((None, std::time::Instant::now()));
+                        *tapped.lock().unwrap() = Some((None, std::time::Instant::now() + violet::hand_wait()));
                         set(Phase::Idle);
                     } else {
                         set(Phase::Failed(e));
@@ -942,7 +940,7 @@ impl App {
                 Err(why) => {
                     println!("settings: {why}");
                     if why == violet::A_HAND {
-                        *tapped.lock().unwrap() = Some((Some(if keep { MacKey::Keep } else { MacKey::GoBack }), std::time::Instant::now()));
+                        *tapped.lock().unwrap() = Some((Some(if keep { MacKey::Keep } else { MacKey::GoBack }), std::time::Instant::now() + violet::hand_wait()));
                     } else {
                         *phase.lock().unwrap() = Phase::Failed(why.into());
                     }
@@ -2272,7 +2270,7 @@ mod tests {
             assert!(app.heard(key, "ok") && app.tapped().is_none() && !app.line(&app.phase()).1);
             // the minute is over
             app.heard(key, violet::TOUCH_THE_PHONE);
-            app.tapped.lock().unwrap().as_mut().unwrap().1 -= HAND_FOR;
+            app.tapped.lock().unwrap().as_mut().unwrap().1 -= violet::hand_wait();
             assert!(app.tapped().is_none() && !app.line(&app.phase()).1);
         }
         *app.phase.lock().unwrap() = Phase::Failed("The phone cannot keep it now".into());

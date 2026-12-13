@@ -397,13 +397,13 @@ fn a_computer_on_the_cable_neither_tries_nor_keeps_a_system() {
 fn usb_access_changed_during_a_try_lasts_after_going_back() {
     let mut h = trying();
     run(&h, HOUR, NEVER);
-    assert_eq!(h.sys("settings", "usb"), "on=0 busy=0 here=1");
+    assert_eq!(h.sys("settings", "usb"), "on=0 busy=0 here=1 wait=0");
     turn_on(&mut h.w, None);
     assert!(Cable.open());
     let mut h = h.reboot();
     assert_eq!(state(&mut h), "running=a trial=1 try=can");
     h.w.advance_ms(500);
-    assert_eq!(h.sys("settings", "usb"), "on=1 busy=0 here=1");
+    assert_eq!(h.sys("settings", "usb"), "on=1 busy=0 here=1 wait=0");
     assert!(Cable.open());
     run(&h, HOUR, NEVER);
 
@@ -415,6 +415,6 @@ fn usb_access_changed_during_a_try_lasts_after_going_back() {
     let mut h = h.reboot();
     assert_eq!(state(&mut h), "running=a trial=1 try=can");
     h.w.advance_ms(500);
-    assert_eq!(h.sys("settings", "usb"), "on=0 busy=0 here=1");
+    assert_eq!(h.sys("settings", "usb"), "on=0 busy=0 here=1 wait=0");
     assert!(Cable.shut());
 }

@@ -123,7 +123,7 @@ pub(super) fn turn_on(w: &mut World, code: Option<&str>) {
         w.type_code(code);
     }
     w.advance_ms(500);
-    assert_eq!(w.app(settings).sys("usb"), "on=1 busy=0 here=1", "{}", w.log());
+    assert_eq!(w.app(settings).sys("usb"), "on=1 busy=0 here=1 wait=0", "{}", w.log());
 }
 
 #[test]
@@ -255,7 +255,7 @@ fn a_new_phone_keeps_computers_out_until_the_person_turns_it_on() {
         let mut w = phone(code);
         assert!(Cable.shut(), "{:#x}", word());
         let settings = w.open_app("settings");
-        assert_eq!(w.app(settings).sys("usb"), "on=0 busy=0 here=1");
+        assert_eq!(w.app(settings).sys("usb"), "on=0 busy=0 here=1 wait=0");
 
         // Don't allow.
         assert_eq!(w.app(settings).sys("usb on"), "ok pending");
@@ -295,7 +295,7 @@ fn a_new_phone_keeps_computers_out_until_the_person_turns_it_on() {
         assert_eq!(w.app(settings).sys("usb on"), "error not now");
         assert_eq!(w.app(settings).sys("usb off"), "ok");
         assert!(Cable.shut());
-        assert_eq!(w.app(settings).sys("usb"), "on=0 busy=0 here=1");
+        assert_eq!(w.app(settings).sys("usb"), "on=0 busy=0 here=1 wait=0");
     }
 }
 
@@ -308,7 +308,7 @@ fn only_settings_in_front_asks_and_only_the_person_answers() {
         for line in ["usb on", "usb off"] {
             assert!(w.app(i).sys(line).starts_with("error not allowed"), "{who}: {line}");
         }
-        assert_eq!(w.app(i).sys("usb"), "on=0 busy=0 here=1", "anyone may know");
+        assert_eq!(w.app(i).sys("usb"), "on=0 busy=0 here=1 wait=0", "anyone may know");
     }
     // Settings behind another app, and the cable speaking for the app in front.
     let settings = w.open_app("settings");
@@ -539,7 +539,11 @@ fn an_install_is_not_agreed_to_with_a_touch_from_the_cable() {
     assert!(refused(&mut w) && w.logged("refused: the last touch came from the cable") == 11, "{}", w.log());
     w.advance_secs(58);
     assert!(refused(&mut w));
+    // a refused tap does not start the minute anew, and the app can say when it is over
+    let left = |w: &mut World| w.app(home).sys("usb").rsplit_once("wait=").and_then(|(_, s)| s.parse::<u32>().ok()).unwrap();
+    assert!((1..=2).contains(&left(&mut w)));
     w.advance_secs(3);
+    assert_eq!(left(&mut w), 0);
     assert!(!refused(&mut w), "a minute later it is the person's hand again");
     // Sent after the runtime last looked: it looks again as it is asked.
     assert!(Cable.touch(360, 800, true) && Cable.touch(360, 800, false));

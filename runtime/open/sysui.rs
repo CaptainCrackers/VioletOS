@@ -287,7 +287,11 @@ impl CableTouches {
         }
     }
     pub fn recent(&self, now: u64) -> bool {
-        self.at.is_some_and(|t| now.saturating_sub(t) < CABLE_TOUCH_NS)
+        self.wait(now) != 0
+    }
+    /// Seconds until a touch counts as a hand's again, begun ones too.
+    pub fn wait(&self, now: u64) -> u64 {
+        self.at.map_or(0, |t| CABLE_TOUCH_NS.saturating_sub(now.saturating_sub(t)).div_ceil(1_000_000_000))
     }
 }
 

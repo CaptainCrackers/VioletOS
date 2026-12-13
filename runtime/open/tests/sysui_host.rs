@@ -804,6 +804,7 @@ fn the_cable_does_not_agree_to_an_install() {
     t.seen(2, 100);
     t.seen(2, 100 + CABLE_TOUCH_NS / 2);
     assert!(t.recent(100) && t.recent(99 + CABLE_TOUCH_NS) && !t.recent(100 + CABLE_TOUCH_NS));
+    assert_eq!([100, 99 + CABLE_TOUCH_NS, 100 + CABLE_TOUCH_NS].map(|now| t.wait(now)), [60, 1, 0]);
     t.seen(0, 1000 + CABLE_TOUCH_NS); // another generation of the page
     assert!(t.recent(1000 + CABLE_TOUCH_NS));
 }

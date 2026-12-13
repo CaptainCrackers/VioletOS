@@ -248,10 +248,14 @@ pub fn cable_touch(now: u64) {
 }
 /// The last touch may have come from the cable and not from the person's hand.
 fn cable_touched(now: u64) -> bool {
+    cable_wait(now) != 0
+}
+/// How many seconds that lasts yet.
+fn cable_wait(now: u64) -> u64 {
     // the Moto G Play's worker counts them (usb_access.h FG_USB_TOUCHES)
     #[cfg(fogona_board)]
     st().cable.seen(unsafe { (0x0950_0000 as *const u32).add(56).read_volatile() }, now);
-    st().cable.recent(now)
+    st().cable.wait(now)
 }
 /// Keep the state word from a call made elsewhere (touches, presents).
 pub fn note_word(w: u32) {
@@ -1275,7 +1279,7 @@ impl Runtime {
     /// "passcode" (set=0|1 busy=0|1), "passcode set", "passcode off" (Settings
     /// in front; Display's keypad asks for the digits), "lock", "consent
     /// CAP" (allow, deny or pending), "notify TEXT", "notifications" (Home),
-    /// "usb" (on=0|1 busy=0|1 here=0|1), "usb on" (Settings: Display asks), "usb off".
+    /// "usb" (on=0|1 busy=0|1 here=0|1 wait=SECONDS until a touch is a hand's), "usb on" (Settings: Display asks), "usb off".
     pub fn ui_sys(&mut self, i: usize, verb: &str, line: &str) -> String {
         let mut words = line.split_whitespace().skip(1);
         let ok = |b: bool| String::from(if b { "ok\n" } else { "error\n" });
@@ -1302,7 +1306,7 @@ impl Runtime {
             ("usb", None) => {
                 let bit = |b: bool| if b { "1" } else { "0" };
                 // (the emulator has no cable: Settings leaves the row out)
-                alloc::format!("on={} busy={} here={}\n", bit(usb_access()), bit(st().usb_asking), bit(cfg!(any(moto_board, fogona_board))))
+                alloc::format!("on={} busy={} here={} wait={}\n", bit(usb_access()), bit(st().usb_asking), bit(cfg!(any(moto_board, fogona_board))), cable_wait(sys::now_ns()))
             }
             ("usb", Some("on")) => String::from(ask_usb()),
             ("usb", Some("off")) => {

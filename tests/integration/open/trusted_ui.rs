@@ -134,9 +134,12 @@ fn ask_usb() -> &'static str {
     }
 }
 fn cable_touched(now: u64) -> bool {
+    cable_wait(now) != 0
+}
+fn cable_wait(now: u64) -> u64 {
     with(|s| {
         s.cable.seen(s.cable_sent, now);
-        s.cable.recent(now)
+        s.cable.wait(now)
     })
 }
 pub fn system_ask<R>(f: impl FnOnce(&mut sysui::SystemAsk) -> R) -> R {
@@ -430,7 +433,7 @@ impl Runtime {
                 }
                 ok(r.op == OK)
             }
-            ("usb", None) => format!("on={} busy={} here=1\n", usb_access() as u8, with(|s| s.usb_asking) as u8),
+            ("usb", None) => format!("on={} busy={} here=1 wait={}\n", usb_access() as u8, with(|s| s.usb_asking) as u8, cable_wait(clock::now_ns())),
             ("usb", Some("on")) => String::from(ask_usb()),
             ("usb", Some("off")) => String::from(if call(Message::new(EXECUTE, SCREEN_USB, 0)).op == OK { "ok\n" } else { "error not saved\n" }),
             ("lock", _) => ok(call(Message::new(EXECUTE, SCREEN_LOCK, 0)).arg == 1),
