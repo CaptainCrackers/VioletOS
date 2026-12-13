@@ -71,9 +71,6 @@ targets:
           /usr/bin/python3 "$SRCROOT/scripts/bundle_runtime.py" \
             "$SRCROOT/../.." \
             "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH"
-          if [ "$CONFIGURATION" = "Release" ]; then
-            /usr/libexec/PlistBuddy -c "Delete :VioletRepoPath" "$TARGET_BUILD_DIR/$INFOPLIST_PATH" 2>/dev/null || true
-          fi
     dependencies:
       - package: swift-transformers
         product: Tokenizers
@@ -93,19 +90,18 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.immortal.violet.agent
         CODE_SIGN_ENTITLEMENTS: VioletAgent/VioletAgent.entitlements
         SWIFT_OBJC_BRIDGING_HEADER: VioletAgent/FrameAtomics.h
+        VIOLET_REPO_PATH: $(SRCROOT)/../..
         ENABLE_HARDENED_RUNTIME: YES
         MARKETING_VERSION: "1.3.7"
         CURRENT_PROJECT_VERSION: "16"
       configs:
         Debug:
-          VIOLET_REPO_PATH: $(SRCROOT)/../..
           VIOLET_AGENT_PROFILE: Dev
           PRODUCT_NAME: Violet Agent Dev
           PRODUCT_BUNDLE_IDENTIFIER: com.immortal.violet.agent.dev
           CODE_SIGN_IDENTITY: "-"
           DEVELOPMENT_TEAM: ""
         Release:
-          VIOLET_REPO_PATH: ""
           DEPLOYMENT_POSTPROCESSING: YES
           STRIP_INSTALLED_PRODUCT: YES
           COPY_PHASE_STRIP: YES
@@ -127,7 +123,7 @@ targets:
         NSLocalNetworkUsageDescription: Violet Agent talks to your VioletOS phone directly over your Wi-Fi network, which is much faster than going through the internet relay.
         NSSpeechRecognitionUsageDescription: Violet Agent turns what you dictate into text on this Mac.
         NSMicrophoneUsageDescription: Violet Agent listens through this Mac's microphone only while you dictate a message to your agent.
-        # Populated in Debug builds only; stripped from Release Info.plist.
+        # Xcode builds use the checkout. Release assembly strips this path.
         VioletRepoPath: $(VIOLET_REPO_PATH)
         VioletAgentProfile: $(VIOLET_AGENT_PROFILE)
 schemes:
