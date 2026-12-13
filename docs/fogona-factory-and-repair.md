@@ -34,6 +34,9 @@ caused the rejection. The completeness check deliberately flags the second phone
 
 ## Existing phones
 
+For a populated Violet with missing B firmware, follow
+[populated-phone recovery](fogona-recover.md). Do not use new-stock setup or reset.
+
 1. Reserve one handset. Save the user's files, recovery image and current slot details.
    Verify the serial on the device's Fastboot screen and with `fastboot devices`.
    A USB port and the generic VioletOS serial do not identify a phone.
@@ -96,60 +99,98 @@ Run a fresh audit and complete the real boot and update checks below before clea
 
 ## New dedicated units
 
-Only use this path on new stock authorized for conversion. Keep Android A working while
-checking firmware and creating the logical volume. The factory commands require full
-firmware provenance. A normal developer flash, a Chariot key, or a working Home screen
-cannot certify a shipment. The A-only developer tools `tools/moto.py` and
-`tools/violet_dev.py handset` do not provision the other slot.
+Use **`./violet-moto setup`** for a newly unlocked, unused 64 GB XT2413-2 RETUS.
+The earlier manual route could stop after a single A flash. The old
+`flash --factory-initialize` command now stops and directs the operator here.
+`tools/moto.py`, `tools/violet_dev.py handset`, a development flash, Mac Preview
+reset and Chariot key provisioning cannot complete factory setup.
 
-1. With a proven Android A and unused blank boot B, preview the B firmware plan before
-   changing storage. Existing exact firmware is kept. The full blank checks include
-   boot B. Unexpected data requires a reviewed plan. On an already populated handset
-   use the audit route instead.
-
-```sh
-./violet-moto factory-populate --serial "$serial" --firmware "$factory_zip" --out build/new-plan
-```
-
-2. Review the plan. Repeat with `--out build/new-write --apply` only for approved
-   blanks. Require complete readback, A still selected and unchanged, and both bootloader
-   sets verified. This command leaves both OS boot partitions and storage alone.
-3. Follow the [dedicated storage instructions](../targets/moto-g-play-2024/README.md#violetos-only-first-install-on-a-64-gb-g-play)
-   to allocate 500 MiB and initialize the v2 layout. **The new-phone userdata claim destroys
-   Android user data.** After the claim, keep the phone in Fastboot or VioletOS.
-   Run the RAM trial with the approved release. Check Home, touch and storage.
+1. Confirm stock Android A starts normally. Save anything wanted, check the SKU and
+   serial on the phone and disconnect other phones. Keep the phone charged. Start
+   in **bootloader Fastboot**, with A successful and bootable. Use the pinned ZIP
+   from the board guide and one approved release-key-signed Fogona bundle. Keep
+   the original ZIP and bundle for recovery. Run from the repository root.
+   Replace the example serial and bundle path. Use a new private directory per phone.
 
 ```sh
-./violet-moto trial --serial "$serial" --release-bundle "$bundle_a"
+umask 077
+fastboot devices
+serial=SERIAL
+bundle=/absolute/path/to/approved.vota
+station="build/setup-$serial"
+violet_stock_setup() {
+  ./violet-moto setup --serial "$serial" --firmware "$factory_zip" \
+    --release-bundle "$bundle" --out "$station" "$@"
+}
+violet_stock_setup
 ```
 
-4. Return to bootloader Fastboot between steps. Confirm serial, active slot and healthy
-   boot each time. Use the same approved bundle for both slots unless testing a release pair.
-   The installer verifies the release signature and extracts the boot image before flashing.
+2. The first call is a read-only plan. It checks the device, A against pinned
+   stock boot, auxiliary images and firmware, and both boot capacities. It requires
+   no logical Violet volume, no detected Violet ownership marker, completely
+   blank boot B and only blank or exact B firmware with zero padding. These checks
+   cannot establish ownership or prove the absence of old files. Stop for any
+   uncertain history. Review the printed `factory-plan.json`. For approved
+   blank B firmware only, run `violet_stock_setup --step populate --apply`.
+   It rechecks the plan, writes only missing firmware and reads it back.
+   A remains Android. The OS boot partitions and storage are still untouched.
+
+3. Return to Android A and follow [logical allocation](../targets/moto-g-play-2024/README.md#storage)
+   only. Review both `lpdump` layouts, free space and absence of any previous
+   allocation. Verify the same serial, unlocked fastbootd and no active snapshot.
+   Use `./violet-moto storage --serial "$serial"` and, when approved, repeat
+   with `--apply`. Verify both layouts and the new 524288000-byte allocation
+   in Android. Return to bootloader Fastboot and run
+   `violet_stock_setup --step check-volume`. Stop if it cannot prove the new
+   volume, unclaimed userdata and unchanged stock boot and firmware.
+
+4. **Stop for separate owner authorization to destroy Android user data.**
+   Setup never writes the ownership marker. Only on this confirmed new phone,
+   enter userspace Fastboot (`fastboot -s "$serial" reboot fastboot`).
+   Recheck `fastboot devices`, product, serial, unlocked state, current A,
+   `is-userspace: yes`, `snapshot-update-status: none`, logical violetdata
+   size 524288000 bytes and userdata size at least 50000004096 bytes.
+   If any check fails, stop. Follow the
+   [v2 marker instructions](../targets/moto-g-play-2024/README.md#violetos-only-first-install-on-a-64-gb-g-play)
+   through **reboot bootloader** only. Do not return to Android, repeat a claim,
+   use reset or boot a development image. Verify the same serial again.
+   Run `violet_stock_setup --step trial`. It checks dedicated v2 storage
+   before booting the approved release from RAM.
+
+5. **Run one line at a time.** Before **each** command, personally check Home,
+   touch on the glass, saved data and Wi-Fi on the preceding boot. For a stored
+   boot, wait for a healthy mark. Record the result and return the same handset
+   to bootloader Fastboot. `--boot-passed` records your observation. A successful
+   diagnostic or injected touch cannot substitute for it. Only the first command
+   below replaces Android A. B stays blank until A has run twice from storage.
 
 ```sh
-./violet-moto flash --factory-initialize --serial "$serial" --firmware "$factory_zip" \
-  --slot a --release-bundle "$bundle_a" --skip-provision --apply
+violet_stock_setup --step install-a --apply --boot-passed
+# Verify the first stored A boot, then return to Fastboot.
+violet_stock_setup --step restart-a --boot-passed
+# Verify the second stored A boot, then return to Fastboot.
+violet_stock_setup --step install-b --apply --boot-passed
+# Verify the first stored B boot, then return to Fastboot.
+violet_stock_setup --step restart-b --boot-passed
+# Verify the second stored B boot, then return to Fastboot.
+violet_stock_setup --step check --boot-passed
 ```
 
-After A boots normally, verify its mark and restart it once. Only then install B.
+6. The last call performs factory-check and also requires B still active.
+   Keep its printed baseline directory. **Hold the unit** until
+   [acceptance](fogona-acceptance.md) verifies both real signed Settings update
+   directions and operator observations. Provision any customer credentials
+   separately through the authorized station workflow.
 
-```sh
-./violet-moto flash --serial "$serial" --firmware "$factory_zip" \
-  --slot b --release-bundle "$bundle_b" --skip-provision --apply
-```
-
-5. After B boots normally, verify it again after a restart. Confirm both successful marks,
-   the expected signed release images and the dedicated storage layout before handoff.
-
-```sh
-./violet-moto factory-check --serial "$serial" --firmware "$factory_zip" \
-  --bundle-a "$bundle_a" --bundle-b "$bundle_b" --out build/acceptance
-```
-
-Use the actual installed signed bundles for each slot, including when they differ.
-Keep the report with the unit and record the checks below. Provision customer credentials
-only through the separately authorized station workflow.
+**Interruption.** Keep the private directory. Recreate the shell function with
+the same inputs and run `violet_stock_setup` without flags to see the next
+checkpoint. Each step rechecks live state. A partially completed firmware batch
+can resume after review with the same populate step. It skips exact matches,
+refuses new destinations and stops on unknown data. If a volume, claim, flash
+or activation outcome is uncertain, keep the phone in Fastboot. Preserve the
+reports and run the [existing-phone audit](#existing-phones) before deciding
+how to recover. Do not start a new setup to clear an error. Never repeat a
+rejected or ambiguous activation. A second request can force the switch.
 
 ## Update and boot acceptance
 

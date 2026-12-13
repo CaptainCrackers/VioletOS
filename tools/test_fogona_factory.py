@@ -23,7 +23,7 @@ class BlankFactorySetup(unittest.TestCase):
         parts = []
         for index, name in enumerate(sorted(factory.repair.REQUIRED)):
             head = images.get(name[:-2], bytes(boot)) if name.endswith('_a') else bytes(4096)
-            parts.append({'index': index, 'name': name, 'blocks': 2, 'head': head.hex()})
+            parts.append({'index': index, 'name': name, 'blocks': 2, 'attr': 0, 'head': head.hex()})
         return images, {'fastboot': {'current-slot': 'a', 'slot-successful:a': 'yes',
                                    'slot-unbootable:a': 'no', 'slot-successful:b': 'no',
                                    'slot-unbootable:b': 'yes'}, 'parts': parts, 'firmware_verified': ['a']}
@@ -43,7 +43,7 @@ class BlankFactorySetup(unittest.TestCase):
         part['head'] = images['abl'].hex()
         pending, ranges = factory.plan_factory(report, images)
         self.assertNotIn('abl_b', pending)
-        self.assertEqual(ranges['abl_b'], images['abl'])
+        self.assertEqual(ranges['abl_b'], images['abl'] + bytes(4096))
 
     def test_unknown_headers_quarantine_before_plan(self):
         images, report = self.fixture()
@@ -67,6 +67,8 @@ class BlankFactorySetup(unittest.TestCase):
 
     def run_population(self, *, apply, prewrite_error=None, write_error=None, missing_at=None):
         images, report = self.fixture()
+        report.update(storage='error', storage_detail='missing-logical', ownership='unclaimed')
+        images['boot'] = bytes.fromhex(next(p['head'] for p in report['parts'] if p['name'] == 'boot_a'))
         events = []
         def probe(*args, **kwargs):
             events.append(('probe', kwargs))
@@ -130,7 +132,7 @@ class BlankFactorySetup(unittest.TestCase):
         self.assertTrue(all(args[:3] == ('-s', 'spare', 'flash') and args[3].endswith('_b')
                             and args[3] != 'boot_b' for args in writes))
         self.assertEqual(events[-1][0], 'probe')
-        self.assertEqual(len(events[-1][1]['ranges']), 18)
+        self.assertEqual(len(events[-1][1]['ranges']), 26)
         self.assertTrue(plan['readback_verified'])
 
 

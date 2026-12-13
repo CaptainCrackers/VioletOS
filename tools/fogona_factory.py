@@ -53,7 +53,7 @@ def plan_factory(report, images):
                     raise repair.RepairError(f'Factory image exceeds {name}.')
                 pending.append(name)
         elif name != 'boot_b' and head == images[name[:-2]][:4096].ljust(4096, b'\0'):
-            ranges[name] = images[name[:-2]]
+            ranges[name] = images[name[:-2]].ljust(blocks * 4096, b'\0')
             total += len(ranges[name])
         else:
             raise repair.RepairError(f'{name} contains unknown firmware. Quarantine the handset.')
@@ -62,18 +62,45 @@ def plan_factory(report, images):
     return pending, ranges
 
 
-def populate(serial, out, firmware, *, apply=False):
-    images = repair.factory_images(firmware)
+def require_unused_storage(report):
+    if (report.get('storage') != 'error' or report.get('storage_detail') != 'missing-logical'
+            or report.get('ownership') != 'unclaimed'):
+        raise repair.RepairError('Expected new stock with no violetdata or prior Violet claim. '
+                                 'Use existing-phone diagnosis and preserve storage.')
+
+
+def geometry(report):
+    return {p['name']: (p['blocks'], p['attr']) for p in report['parts']}
+
+
+def check_capacity(api, serial, report, release_size):
+    for name in ('boot_a', 'boot_b'):
+        extent = next(p['blocks'] for p in report['parts'] if p['name'] == name) * 4096
+        if not 0 < release_size <= extent or api.partition_size(serial, name) != extent:
+            raise repair.RepairError(f'Insufficient or conflicting Fastboot/GPT capacity for {name}.')
+
+
+def populate(serial, out, firmware, *, apply=False, approved=None, release_size=None):
+    images = repair.factory_images(firmware, include_boot=True).copy()
+    stock = {'boot_a': images.pop('boot')}
+    stock.update({part + '_a': images[part] for part in repair.AUXILIARY})
     api = repair.installer()
     out = Path(out)
     out.mkdir(parents=True, exist_ok=False, mode=0o700)
     with repair.device_lock(serial):
         before = repair.probe(api, serial, out / 'before', images, verify_slots=('active',))
+        require_unused_storage(before)
         pending, ranges = plan_factory(before, images)
+        if release_size is not None:
+            check_capacity(api, serial, before, release_size)
+        if approved is not None and not set(pending) <= set(approved):
+            raise repair.RepairError('New blank destinations since preview. Review a fresh stock plan.')
+        ranges.update(stock)
         state = before['fastboot']
         checked = repair.probe(api, serial, out / 'prewrite', images, ranges=ranges,
                                verify_slots=('active',))
-        if checked['fastboot'] != state:
+        require_unused_storage(checked)
+        if checked['fastboot'] != state or geometry(checked) != geometry(before):
             raise repair.RepairError('Handset state changed during factory preflight.')
         if 'a' not in checked.get('firmware_verified', []) or not set(ranges) <= set(checked.get('verified_ranges', [])):
             raise repair.RepairError('Incomplete factory preflight readback.')
@@ -88,6 +115,8 @@ def populate(serial, out, firmware, *, apply=False):
         for name in pending:
             image = out / (name + '.img')
             image.write_bytes(images[name[:-2]])
+            if repair.digest_file(image) != hashlib.sha256(images[name[:-2]]).hexdigest():
+                raise repair.RepairError(f'Staged factory image changed for {name}.')
             if repair.snapshot(api, serial) != state:
                 raise repair.RepairError('Handset state changed before factory write.')
             try:
@@ -95,14 +124,16 @@ def populate(serial, out, firmware, *, apply=False):
             except Exception as exc:
                 raise repair.RepairError(f'Factory setup stopped at {name}. Keep slot A active. '
                                          f'Inspect the evidence and run a new diagnosis before retrying. {exc}') from exc
-        verified = repair.probe(api, serial, out / 'after', images,
-                                ranges={f'{part}_b': data for part, data in images.items()},
+        expected = dict(ranges)
+        for name in pending:
+            expected[name] = images[name[:-2]].ljust(len(ranges[name]), b'\0')
+        verified = repair.probe(api, serial, out / 'after', images, ranges=expected,
                                 verify_slots=('active',))
-        if verified['fastboot'] != state:
+        require_unused_storage(verified)
+        if verified['fastboot'] != state or geometry(verified) != geometry(before):
             raise repair.RepairError('Handset state changed after factory write.')
-        expected = {f'{part}_b' for part in images}
         if (set(verified.get('firmware_verified', [])) != {'a', 'b'}
-                or not expected <= set(verified.get('verified_ranges', []))):
+                or not set(expected) <= set(verified.get('verified_ranges', []))):
             raise repair.RepairError('Incomplete factory firmware readback. Keep slot A active.')
         plan.update(applied=True, readback_verified=True)
         plan_path.write_text(json.dumps(plan, indent=2) + '\n')
@@ -180,7 +211,7 @@ def require_handoff_state(report):
             raise repair.RepairError(f'Slot {slot.upper()} lacks a VioletOS Image build stamp.')
 
 
-def verify_handoff(serial, out, firmware, bundle_a, bundle_b):
+def verify_handoff(serial, out, firmware, bundle_a, bundle_b, *, expected_active=None):
     boot_images = {}
     bundles = {}
     for slot, path in (('a', bundle_a), ('b', bundle_b)):
@@ -192,15 +223,19 @@ def verify_handoff(serial, out, firmware, bundle_a, bundle_b):
     with repair.device_lock(serial):
         before = repair.probe(api, serial, out / 'before', images, verify_slots=('a', 'b'))
         require_handoff_state(before)
+        if expected_active is not None and before['fastboot']['current-slot'] != expected_active:
+            raise repair.RepairError('Unexpected fallback after stored restart. Hold for recovery review.')
         ranges = handoff_ranges(before, images, boot_images)
         after = repair.probe(api, serial, out / 'verified', images, ranges=ranges,
                              verify_slots=('a', 'b'))
         require_handoff_state(after)
         if not set(ranges) <= set(after.get('verified_ranges', [])):
             raise repair.RepairError('Incomplete signed handoff readback.')
-        if after['fastboot'] != before['fastboot']:
-            raise repair.RepairError('Handset state changed during handoff verification.')
+        if (after['fastboot'] != before['fastboot'] or geometry(before) != geometry(after)
+                or any(r.get('ownership') != 'violet' for r in (before, after))):
+            raise repair.RepairError('Handset state changed or storage ownership unverified during handoff.')
         receipt = {'serial': serial, 'release_bundles': bundles,
+                   'report_sha256': repair.digest_file(out / 'verified' / 'report.json'),
                    'factory_zip_sha256': repair.FACTORY_SHA256,
                    'full_readback_verified': sorted(ranges),
                    'acceptance_pending': ['signed Settings OTA A to B and B to A receipts',

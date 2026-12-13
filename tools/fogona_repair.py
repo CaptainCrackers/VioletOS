@@ -80,8 +80,9 @@ def unpack_bootloader(data):
     raise RepairError('Missing bootloader bundle footer.')
 
 
-def factory_images(path):
+def factory_images(path, *, include_boot=False):
     """Return only pinned archive bytes, never caller-provided extracted files."""
+    payloads = AUXILIARY + (('boot',) if include_boot else ())
     images = {}
     with Path(path).open('rb') as source:
         before = os.fstat(source.fileno())
@@ -106,7 +107,7 @@ def factory_images(path):
                 if part not in BOOTLOADERS or part in images or filename not in container:
                     raise RepairError('Unexpected or duplicate factory bootloader recipe entry.')
                 images[part] = container[filename]
-            for part in AUXILIARY:
+            for part in payloads:
                 members = [n for n in names if Path(n).name == part + '.img']
                 if len(members) != 1:
                     raise RepairError(f'Expected exactly one {part}.img in factory ZIP.')
@@ -114,7 +115,7 @@ def factory_images(path):
         after = os.fstat(source.fileno())
         if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
             raise RepairError('Factory ZIP changed during verification.')
-    if set(images) != set(BOOTLOADERS + AUXILIARY) or any(not b for b in images.values()):
+    if set(images) != set(BOOTLOADERS + payloads) or any(not b for b in images.values()):
         raise RepairError('Factory archive has an incomplete firmware image set.')
     return images
 
@@ -138,6 +139,9 @@ def parse_report(data):
                 if name not in REQUIRED or not 0 <= part['index'] < len(REQUIRED) or not 1 <= part['blocks'] <= 65536 or not 0 <= part['attr'] <= 255:
                     raise ValueError('invalid partition range')
                 report['parts'].append(part)
+            elif fields[0] == 'ownership' and len(fields) == 2 and fields[1] in ('unclaimed', 'violet', 'unknown'):
+                if 'ownership' in report: raise ValueError('duplicate ownership')
+                report['ownership'] = fields[1]
             elif fields[0] == 'storage' and len(fields) == 2 and fields[1] in ('dedicated', 'legacy', 'error', 'invalid-map', 'read-failed', 'missing-logical'):
                 if 'storage' in report: raise ValueError('duplicate storage')
                 if fields[1] in ('dedicated', 'legacy'):
@@ -172,13 +176,13 @@ def valid_header(name, head):
     return False
 
 
-def inspect_report(report, require_dedicated=False, install_slot=None, factory_initialize=False):
+def inspect_report(report, require_dedicated=False, install_slot=None):
     if install_slot not in (None, 'a', 'b'): raise RepairError('Invalid installation slot.')
     if report['storage'] == 'error' or require_dedicated and report['storage'] != 'dedicated':
         raise RepairError('Storage is missing, invalid, or unsuitable for this installation. Diagnose storage separately without erasing it.')
     if set(p['name'] for p in report['parts']) != REQUIRED:
         raise RepairError('Incomplete partition report.')
-    bad = [p['name'] for p in report['parts'] if p['name'] != f'boot_{install_slot}' and not (factory_initialize and p['name'][:-2] == 'boot') and not valid_header(p['name'], bytes.fromhex(p['head']))]
+    bad = [p['name'] for p in report['parts'] if p['name'] != f'boot_{install_slot}' and not valid_header(p['name'], bytes.fromhex(p['head']))]
     if bad: raise RepairError('Missing or invalid headers in ' + ', '.join(bad))
 
 

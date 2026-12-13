@@ -303,21 +303,35 @@ fn resolve(
     }
     let mut buf = [0u8; 4096];
     let mut candidate = None;
+    let mut stock_headers = [[0u8; 32]; 3];
     // Select the allocation recorded for Android A, then check both metadata
     // copies of every slot for overlaps before exposing even one writable sector.
     for slot in 0..6 {
         for (i, chunk) in buf.chunks_exact_mut(512).enumerate() {
             chunk.copy_from_slice(&read(sup.first + 24 + slot * 128 + i as u64)?);
         }
+        // A missing entry is used to authorize stock setup. Check every
+        // metadata copy first, including unused slots. The validated header
+        // digest covers the digest of the LP tables as well.
+        if candidate.is_none() {
+            let primary = &mut stock_headers[(slot % 3) as usize];
+            if slot < 3 {
+                primary.copy_from_slice(&buf[12..44]);
+            } else if *primary != buf[12..44] {
+                return Err(FORMAT);
+            }
+        }
         if slot % 3 != 0 && buf.iter().all(|b| *b == 0) {
             continue;
         }
         let result = metadata(&mut buf, length, candidate.as_ref())?;
-        if slot % 3 == 0 {
-            candidate = Some(result.ok_or(b"NO VIOLETDATA" as &[u8])?);
+        if slot == 0 {
+            candidate = result;
+        } else if (candidate.is_none() && result.is_some()) || (slot == 3 && candidate != result) {
+            return Err(FORMAT);
         }
     }
-    let mut map = candidate.ok_or(FORMAT)?;
+    let mut map = candidate.ok_or(b"NO VIOLETDATA" as &[u8])?;
     map.base = sup.first;
     if let Some(area) = userdata.filter(|_| daily) {
         let marker = read(area.first)?;
@@ -345,6 +359,25 @@ fn resolve(
 pub const APP_SECTORS: usize = (10_000_000_000u64.div_ceil(4096) * 8) as usize;
 pub const CLAIM: &[u8] = b"VioletOS XT2413-2 userdata v2\n";
 pub const CLAIM_V1: &[u8] = b"VioletOS XT2413-2 userdata v1\n";
+
+/// Stock-only setup must check for a prior claim even when the logical
+/// volume is missing. Never expose the contents of Android userdata over USB.
+#[allow(dead_code)]
+pub fn unclaimed_userdata(
+    mut io: impl FnMut(u64) -> core::result::Result<Sector, ()>,
+    capacity: u32,
+) -> Result<bool> {
+    if capacity < 64 {
+        return Err(FORMAT);
+    }
+    let mut read = |lba| io(lba).map_err(|_| IO);
+    let (_, area) = partitions(&mut read, capacity, USERDATA_NAME)?;
+    let area = area.ok_or(FORMAT)?;
+    if (area.end - area.first) * 512 < 50_000_004_096 {
+        return Err(FORMAT);
+    }
+    Ok(!read(area.first)?.starts_with(b"VioletOS"))
+}
 
 /// A legacy backup contains the logical partition only.
 pub fn find(io: impl FnMut(u64) -> core::result::Result<Sector, ()>, capacity: u32) -> Result<Allocation> {

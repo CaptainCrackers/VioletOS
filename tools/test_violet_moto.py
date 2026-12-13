@@ -165,7 +165,7 @@ class FactoryPreflight(unittest.TestCase):
             "parts": [{"name": name, "status": "factory-prefix-match"} for name in names] +
                      [{"name": f"boot_{side}", "image_head": image.hex()} for side in ("a", "b")]}
 
-    def check(self, report, *, initialize=False, slot=None, firmware=Path("factory.zip")):
+    def check(self, report):
         class RepairError(Exception):
             pass
         calls = []
@@ -173,44 +173,28 @@ class FactoryPreflight(unittest.TestCase):
             calls.append(kwargs)
             if value["storage"] != "dedicated":
                 raise RepairError("dedicated storage required")
-        if not initialize:
-            sys.path.insert(0, str(ROOT / "tools"))
-            import fogona_factory
-            with patch.object(fogona_factory.repair, "inspect_report", side_effect=inspect):
-                try:
-                    fogona_factory.require_handoff_state(report)
-                except (RepairError, fogona_factory.repair.RepairError) as exc:
-                    raise moto.CliError(str(exc)) from exc
-            return calls
-        module = SimpleNamespace(probe=lambda *a, **k: report, installer=lambda: None,
-                                 factory_images=lambda f: {"fixture": True},
-                                 inspect_report=inspect, RepairError=RepairError, valid_header=lambda *args: True)
-        with patch.dict(sys.modules, {"fogona_repair": module}):
-            moto.inspect_installation("test-phone", "/tmp/report", slot=slot, firmware=firmware,
-                                     initialize=initialize)
+        sys.path.insert(0, str(ROOT / "tools"))
+        import fogona_factory
+        with patch.object(fogona_factory.repair, "inspect_report", side_effect=inspect):
+            try:
+                fogona_factory.require_handoff_state(report)
+            except (RepairError, fogona_factory.repair.RepairError) as exc:
+                raise moto.CliError(str(exc)) from exc
         return calls
 
-    def test_factory_install_requires_serial_and_release_before_usb(self):
-        for serial, release in [(None, Path("official.vota")), ("fixture", None)]:
+    def test_retired_first_flash_cannot_skip_setup(self):
+        for serial, release in [(None, Path("official.vota")), ("fixture", None), ("fixture", Path("official.vota"))]:
             with patch.object(moto, "require_device") as device, self.assertRaises(moto.CliError):
                 moto.boot_or_flash(SimpleNamespace(factory_initialize=True, serial=serial, release_bundle=release))
             device.assert_not_called()
 
-    def test_first_install_accepts_only_active_a_with_pinned_source(self):
+    def test_developer_flash_cannot_replace_stock_a(self):
+        import fogona_repair
         report = self.report()
-        report["fastboot"]["current-slot"] = "a"
-        with self.assertRaisesRegex(moto.CliError, "blank boot_b"):
-            self.check(report, initialize=True, slot="a")
-        report["fastboot"]["slot-successful:b"] = "no"
-        report["verified_ranges"] = ["boot_b"]
-        self.assertEqual(self.check(report, initialize=True, slot="a"),
-                         [{"require_dedicated": True, "install_slot": "a", "factory_initialize": True}])
-        report["fastboot"]["current-slot"] = "b"
-        with self.assertRaisesRegex(moto.CliError, "slot A active"):
-            self.check(report, initialize=True, slot="a")
-        report["fastboot"]["current-slot"] = "a"
-        with self.assertRaisesRegex(moto.CliError, "verified factory ZIP"):
-            self.check(report, initialize=True, slot="a", firmware=None)
+        next(p for p in report["parts"] if p["name"] == "boot_a")["image_head"] = bytes(4096).hex()
+        with patch.object(fogona_repair, "probe", return_value=report), patch.object(
+                fogona_repair, "inspect_report"), self.assertRaisesRegex(moto.CliError, "Use setup"):
+            moto.inspect_installation("fixture", "unused", slot="a")
 
     def test_factory_requires_dedicated_storage(self):
         report = self.report()

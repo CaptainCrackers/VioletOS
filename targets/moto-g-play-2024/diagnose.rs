@@ -54,7 +54,13 @@ impl Audit {
             Err(b"UFS READ") => "read-failed",
             Err(_) => "invalid-map",
         };
+        let ownership = match storage_layout::unclaimed_userdata(|s| host.sector(s), cap) {
+            Ok(true) => "unclaimed",
+            Ok(false) => "violet",
+            Err(_) => "unknown",
+        };
         let mut report = Report { bytes: [0; BLOCK], len: 0 };
+        writeln!(report, "ownership\t{ownership}").map_err(|_| ())?;
         writeln!(report, "storage\t{storage}").map_err(|_| ())?;
         writeln!(report, "boot_lun\t{}", host.read_boot_lun_en()?).map_err(|_| ())?;
         let mut parts = [None; COUNT];
