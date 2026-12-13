@@ -55,7 +55,8 @@ class RunnerRules(unittest.TestCase):
             with self.subTest(what):
                 ok, out = self.run_file(source)
                 self.assertFalse(ok, out)
-                self.assertIn("test_scratch.py", out)
+                # Python 3.12 and later fail such a file themselves ("NO TESTS RAN", exit 5); before that the runner does, naming the file.
+                self.assertTrue("test_scratch.py" in out or "NO TESTS RAN" in out, out)
 
     def test_unittest_saying_it_ran_nothing_fails(self):
         for out in ("Ran 0 tests in 0.000s\n\nOK\n", "Ran 0 tests in 0.000s\n\nNO TESTS RAN\n", ""):
