@@ -62,7 +62,8 @@ class FakeCodex:
         self.now = {}
         self.set(account=account(), pages=[[TERRA, SOL], [ASTRA]], config=CONFIG, turns=[{}])
         program = self.dir / "codex"
-        program.write_text(f"#!/bin/sh\nexec '{sys.executable}' '{HERE / 'fake_codex_voice.py'}' \"$@\"\n")
+        # the version without starting Python: the bridge waits 3 s for it, which a busy machine can exceed
+        program.write_text(f"#!/bin/sh\n[ \"$1\" = --version ] && echo 'codex-cli 0.169.0' && exit\nexec '{sys.executable}' '{HERE / 'fake_codex_voice.py'}' \"$@\"\n")
         program.chmod(program.stat().st_mode | stat.S_IXUSR)
         env = patch.dict(os.environ, {"VIOLET_CODEX_BIN": str(program), "FAKE_CODEX_DIR": str(self.dir),
                                       "VIOLET_NODE_BIN": NODE})
