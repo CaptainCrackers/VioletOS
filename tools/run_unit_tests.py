@@ -1623,6 +1623,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
         ("test_fogona_repair", ["tools/test_fogona_repair.py"], 5),
         ("test_fogona_dev_guards", ["tools/test_fogona_dev_guards.py"], 5),
         ("test_fogona_repair_redteam", ["tools/test_fogona_repair_redteam.py"], 5),
+        ("test_owner_os", ["tools/test_owner_os.py"], 5),
         ("test_package_format", ["image/packages/test_package_format.py"], 5),
         ("test_local_inkling", ["companion/mac/voice/violet_voice/tests/test_local_inkling.py"], 8),
         ("test_mac_typed_audio", ["companion/mac/voice/violet_voice/tests/test_mac_typed_audio.py"], 8),
