@@ -37,17 +37,9 @@ import sys
 REPO = pathlib.Path(__file__).resolve().parent.parent
 OUT_DIR = REPO / "image" / "whats-new"
 
-VALID_MARKS = {
-    "tree", "music", "recorder", "calculator", "compass", "notes", "maps",
-    "arcade", "health", "pixels", "store", "settings", "community", "browser",
-    "weather", "messages", "camera", "clock", "calendar", "chess", "dice",
-    "meld", "missions", "moonlander", "hypernova", "orbit", "stack", "bastion",
-    "skybreak", "violetcity", "scorekeeper", "myviolet", "build", "plant",
-    "bluetooth",
-}
-VALID_PHONES = {"both", "play", "pure", "fogona", "moto"}
-MAX_LINE_CHARS = 75
+from whats_new_shared import VALID_MARKS, MAX_LINE_CHARS, extract_json, run_llm_cli
 
+VALID_PHONES = {"both", "play", "pure", "fogona", "moto"}
 
 def latest_os_tag() -> str | None:
     res = subprocess.run(
@@ -114,39 +106,6 @@ Draft JSON:
 """
 
 
-def extract_json(text: str) -> dict:
-    m = re.search(r"\{.*\}", text, re.DOTALL)
-    if not m:
-        raise ValueError("LLM output did not contain a JSON object")
-    return json.loads(m.group(0))
-
-
-def run_llm_cli(provider: str, prompt: str) -> str:
-    if provider == "codex":
-        exe = shutil.which("codex")
-        if not exe:
-            raise RuntimeError("`codex` CLI not found on PATH")
-        res = subprocess.run(
-            [exe, "exec", "--sandbox", "read-only", prompt],
-            cwd=REPO,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        return res.stdout.strip()
-    if provider == "claude":
-        exe = shutil.which("claude")
-        if not exe:
-            raise RuntimeError("`claude` CLI not found on PATH")
-        res = subprocess.run(
-            [exe, "-p", prompt],
-            cwd=REPO,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        return res.stdout.strip()
-    raise ValueError(f"Unsupported provider: {provider}")
 
 
 def validate_notes(data: dict) -> list[str]:
