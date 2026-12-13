@@ -92,6 +92,7 @@ struct CompanionSettingsView: View {
 /// macOS Settings contains the shared inspection policy. Publishing and the
 /// voice profile live in the selected phone's Settings tab.
 struct HostPrivacySettings: View {
+    @Environment(\.openWindow) private var openWindow
     @AppStorage("authenticatePhoneInspection") private var authenticate = false
     @ObservedObject private var updater = AppUpdater.shared
     @State private var error: String?
@@ -100,6 +101,12 @@ struct HostPrivacySettings: View {
     var body: some View {
         Form {
             Section("Updates") {
+                Button("What’s new") {
+                    AppDelegate.shared.whatsNew.reopen()
+                    openWindow(id: "host")
+                }
+                .disabled(AppDelegate.shared.onboarding.needed)
+                .accessibilityIdentifier("settings.updates.whatsnew")
                 Toggle("Check for updates automatically", isOn: updater.isConfigured ? $updater.automaticChecksEnabled : .constant(false))
                     .disabled(!updater.isConfigured)
                 Text("Checks for signed Violet Agent updates at launch and periodically while open. You choose when to install.")
