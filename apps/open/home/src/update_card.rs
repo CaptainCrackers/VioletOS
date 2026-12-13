@@ -457,6 +457,13 @@ fn draw_chevron(cv: &mut Canvas, cx: f32, cy: f32, ink: Color) {
     cv.line((cx + 2.0) * s, cy * s, (cx - 2.5) * s, (cy + 4.5) * s, w, ink);
 }
 
+#[cfg(test)]
+pub fn waiting_fits(f: &Typography, waits: &str) -> bool {
+    let w = (rest(0.0).width() as f32 / fp::SCALE - WORDS_X - WORDS_RIGHT).max(40.0);
+    f.width(st::text_style(), waits) <= w
+}
+
+/// `waits`: what has to be done before it can be installed (mac_offer.rs `update_waits`).
 pub fn draw(
     cv: &mut Canvas,
     f: &Typography,
@@ -465,6 +472,7 @@ pub fn draw(
     visible: Rect,
     pressed: bool,
     ms: f64,
+    waits: Option<&str>,
 ) {
     let s = fp::SCALE;
     let clip = cv.clip();
@@ -478,7 +486,9 @@ pub fn draw(
     let w = (r.x1 - r.x0) as f32 / s;
 
     let hand = crate::hand::words(crate::hand::Card::Update);
+    let waits = waits.filter(|_| matches!(banner, Banner::Available(_) | Banner::Failed(_)));
     let (title, sub, pct): (&str, String, Option<u8>) = match *banner {
+        Banner::Available(_) | Banner::Failed(_) if waits.is_some() => ("Update available", waits.unwrap_or_default().into(), None),
         Banner::Available(_) | Banner::Failed(_) if hand.is_some() => {
             let (title, line) = hand.unwrap_or_default();
             (title, line.into(), None)
@@ -508,7 +518,7 @@ pub fn draw(
         let fill_w = (bar_w * (pct as f32 / 100.0)).max(LINE_H);
         let done = fp::bounds(bar_x, bar_y, fill_w.min(bar_w), LINE_H);
         cv.round_rect(done, (LINE_H * 0.5) * s, st::INK);
-    } else {
+    } else if waits.is_none() {
         draw_chevron(cv, x0 + w - CHEVRON_RIGHT, y0 + HEIGHT * 0.5, st::FAINT);
     }
 

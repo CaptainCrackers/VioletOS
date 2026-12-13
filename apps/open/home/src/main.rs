@@ -1011,6 +1011,16 @@ fn take_update(home: &mut bento::Home, s: &mut ui::State, banner: Option<update_
     moved
 }
 
+/// How long after a card came, went or grew by itself a touch presses nothing that it moved: the
+/// finger was on its way to what stood there before.
+const SLID_FOR: Duration = Duration::from_millis(700);
+
+/// Whether what is under a finger that came down at `at` has only just slid there.
+fn slid_under(hit: usize, slid: Option<Instant>, at: Instant) -> bool {
+    let moves = hit < ui::FIXED || matches!(hit, ui::UPDATE | ui::MAC_OFFER | ui::MAC_OFFER_DISMISS | ui::BUILD);
+    moves && slid.is_some_and(|t| at.saturating_duration_since(t) < SLID_FOR)
+}
+
 /// Display asks over this screen about the system in the other slot or the one being tried, and the
 /// answer takes its time: on a thread of its own.
 fn ask_display(act: mac_offer::Act, offer: Option<&mac_offer::Offer>) {
@@ -1084,6 +1094,8 @@ fn main() {
         offer_sheet: None,
     };
     let mut drag: Option<Drag> = None;
+    // when the cards over the tiles last moved what stands under them (`slid_under`)
+    let mut slid: Option<Instant> = None;
     let mut home = bento::Home::new();
     let mut pull: Option<pull::Pull> = None;
     // the pull's frames for the log (how many, the first's time and the longest, ms)
@@ -1751,6 +1763,9 @@ fn main() {
                 let next_offer = filter_dismissed_offer(mac_offer::Offer::read(), &mut dismissed_offer);
                 let moved = take_mac_offer(&mut home, &mut s, next_offer)
                     | take_build(&mut home, &mut s, violet::faceplate::building::read(), boot_at);
+                if moved {
+                    slid = Some(Instant::now());
+                }
                 if !deferred_layout_reload && !layout_externally_updated {
                     install_arrival_pending |= record_home_installations(&mut home.layout, &installed);
                 }
@@ -2332,7 +2347,7 @@ fn main() {
                 // catches a coasting list; drawing the tile pressed at rest over the moving frame
                 // was a flash)
                 if home.editing || caught || pull.is_some() { s.pressed = None; break 'down_arm; }
-                s.pressed = home.hit_with(&s, e.x, e.y);
+                s.pressed = home.hit_with(&s, e.x, e.y).filter(|&i| home.searching || !slid_under(i, slid, Instant::now()));
                 // (9 Dec) the agent's key (or the bar's microphone) pressed: it grows as the
                 // island does under a finger and settles back when it is let go (key.rs `pulse_at`)
                 if let Some(l) = home.key_layout(&s).filter(|_| matches!(s.pressed, Some(ui::AGENT_KEY) | Some(ui::AGENT_MIC))) {
@@ -2873,10 +2888,9 @@ fn main() {
                                 }
                             }
                             Some(update_card::Banner::Available(_) | update_card::Banner::Failed(_)) if s.mac_offer.as_ref().is_some_and(|o| o.holds_the_slot()) => {
-                                // both would write the same boot slot
+                                // both would write the same boot slot; the card says what it waits for
                                 println!("home: update waits for the Mac's system");
-                                let trying = s.mac_offer.as_ref().is_some_and(|o| matches!(o.state, mac_offer::OfferState::Trying(_)));
-                                s.launch_error = Some(if trying { "Keep this system or restart first" } else { "Your Mac\u{2019}s build is being installed" }.into());
+                                s.pressed = None;
                                 draw(&mut c, &mut s, &home, &glance, &mut screen);
                             }
                             Some(update_card::Banner::Available(v)) | Some(update_card::Banner::Failed(v)) => {
@@ -3976,6 +3990,7 @@ fn main() {
             }
             if apps != s.apps || moved {
                 home.arrange_for(&s.apps, &s);
+                slid = Some(Instant::now());
                 // the tiles moved: a landing's box is not its tile's any more, and the runtime
                 // and UI tree are told where they stand now (land.rs)
                 drop_landing(&mut landing, &mut stage);
@@ -5141,6 +5156,20 @@ mod preview {
         let kept = super::filter_dismissed_offer(Some(newer), &mut dismissed);
         assert_eq!(kept.as_ref().map(|o| o.offer_id.as_str()), Some("off-2"));
         assert!(dismissed.is_none());
+    }
+
+    #[test]
+    fn a_card_that_just_slid_under_the_finger_is_not_pressed() {
+        let t = std::time::Instant::now();
+        let late = t + super::SLID_FOR;
+        for i in [0, 7, ui::UPDATE, ui::MAC_OFFER, ui::MAC_OFFER_DISMISS, ui::BUILD] {
+            assert!(super::slid_under(i, Some(t), t) && super::slid_under(i, Some(t), late - std::time::Duration::from_millis(1)));
+            assert!(!super::slid_under(i, Some(t), late) && !super::slid_under(i, None, t));
+        }
+        // what stands over the tiles did not move
+        for i in [ui::AGENT_KEY, ui::AGENT_MIC, ui::LOCK, ui::SETUP, super::bento::SEARCH, super::bento::ASK, super::bento::CLEAR] {
+            assert!(!super::slid_under(i, Some(t), t));
+        }
     }
 
     #[test]

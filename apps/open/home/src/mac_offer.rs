@@ -143,6 +143,15 @@ impl Offer {
         matches!(self.state, OfferState::Approving | OfferState::Verifying(_) | OfferState::Restart | OfferState::Trying(_)) || self.whole && matches!(self.state, OfferState::Installing(_))
     }
 
+    /// What the official update's card says meanwhile, in place of "Tap to install".
+    pub fn update_waits(&self) -> Option<&'static str> {
+        self.holds_the_slot().then_some(match self.state {
+            OfferState::Trying(_) => "Keep your build or restart first",
+            OfferState::Restart => "Restart into your build first",
+            _ => "Your Mac\u{2019}s build goes first",
+        })
+    }
+
     /// The owner said yes, to installing it or only to trying it: what the card shows until the
     /// Agent has heard it.
     pub fn accept(mut self, as_try: bool) -> Self {
@@ -978,6 +987,21 @@ mod tests {
             assert_eq!(sheet.under(&f, room).join(" "), sheet.words().1);
         }
         assert!(!offer("os|ready|0|My~system", true, false).merge_tmp_json(r#"{"raw_kind":"os_overlay","can_try":true}"#).can_try, "only a whole system");
+    }
+
+    #[test]
+    fn the_official_update_says_what_it_waits_for() {
+        let f = Typography::load();
+        let says = |setting: &str| {
+            let waits = tried(setting).update_waits();
+            assert!(crate::update_card::waiting_fits(&f, waits.unwrap_or_default()), "{setting}");
+            waits
+        };
+        assert_eq!(says("os|trying|0|My~system"), Some("Keep your build or restart first"));
+        assert_eq!(says("os|trying|100|My~system"), Some("Keep your build or restart first"));
+        assert_eq!(says("os|restart_ready|100|My~system"), Some("Restart into your build first"));
+        assert_eq!(says("os|installing|40|My~system"), Some("Your Mac\u{2019}s build goes first"));
+        assert_eq!((says("os|ready|0|My~system"), says("os|went_back|0|My~system")), (None, None));
     }
 
     /// `HOME_OFFER_PREVIEW=dir`: every card and sheet, as dir/offer-N.rgba.

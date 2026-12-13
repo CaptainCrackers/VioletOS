@@ -12,6 +12,8 @@ pub fn center_baseline(face: &violet::Face, r: Rect) -> i32 {
 
 // Special hit indices (above apps.len())
 pub const PILL: usize = usize::MAX;
+/// Hits below this are tiles; those from it on have names of their own.
+pub const FIXED: usize = usize::MAX - 63;
 pub const LOCK: usize = usize::MAX - 1;
 pub const MIC: usize = usize::MAX - 2;
 pub const MIC_END: usize = usize::MAX - 3;
