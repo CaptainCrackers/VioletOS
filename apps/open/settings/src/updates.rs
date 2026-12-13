@@ -477,55 +477,9 @@ impl CustomBuild {
         })
     }
 
+    /// What the Agent says of it (its own files are not Settings' to read).
     pub fn read() -> Option<Self> {
-        let raw = violet::sys("get agent.custom_os");
-        if let Some(cb) = Self::parse_setting(&raw) {
-            return Some(cb);
-        }
-        let body = std::fs::read_to_string("/data/custom_os.json").ok()?;
-        let b = body.as_bytes();
-        let mut i = 0;
-        let mut mac_name = None;
-        let mut title = None;
-        skip_ws(b, &mut i);
-        if b.get(i) != Some(&b'{') {
-            return None;
-        }
-        i += 1;
-        while i < b.len() {
-            skip_ws(b, &mut i);
-            if b.get(i) == Some(&b'}') {
-                break;
-            }
-            let key = parse_json_str(b, &mut i)?;
-            skip_ws(b, &mut i);
-            if b.get(i) != Some(&b':') {
-                break;
-            }
-            i += 1;
-            skip_ws(b, &mut i);
-            if b.get(i) == Some(&b'"') {
-                let val = parse_json_str(b, &mut i)?;
-                match key.as_str() {
-                    "mac_name" => mac_name = Some(val),
-                    "title" => title = Some(val),
-                    _ => {}
-                }
-            } else {
-                while i < b.len() && b[i] != b',' && b[i] != b'}' {
-                    i += 1;
-                }
-            }
-            skip_ws(b, &mut i);
-            if b.get(i) == Some(&b',') {
-                i += 1;
-            }
-        }
-        let mac = mac_name.filter(|s| !s.trim().is_empty())?;
-        Some(Self {
-            mac_name: mac,
-            title: title.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "Personal build".into()),
-        })
+        Self::parse_setting(&violet::sys("get agent.custom_os"))
     }
 }
 
@@ -736,7 +690,6 @@ impl App {
         self.cmd_seq = self.cmd_seq.wrapping_add(1);
         println!("settings: returning to official VioletOS (cmd_seq={})", self.cmd_seq);
         let _ = violet::sys("overlay revert");
-        let _ = std::fs::remove_file("/data/custom_os.json");
         let _ = violet::sys("set agent.custom_os -");
         let _ = violet::sys(&format!("set agent.cmd {}:revert_custom_os", self.cmd_seq));
         self.custom_build = None;

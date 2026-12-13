@@ -1691,6 +1691,18 @@ impl Agent {
         }));
     }
 
+    /// At start: tell Settings of the Mac's build again (the setting lives in RAM), unless its
+    /// apps are gone. The runtime drops them when the system under them changes.
+    fn hydrate_custom_os(&mut self) {
+        let kept = std::fs::read_to_string(CUSTOM_OS_DATA_PATH).ok();
+        match kept.as_deref().and_then(custom_os_value) {
+            Some(value) if overlay_active(&(self.overlay_sys_hook)("overlay status")) => {
+                let _ = violet::sys(&format!("set {CUSTOM_OS_KEY} {value}"));
+            }
+            _ => clear_custom_os(),
+        }
+    }
+
     /// Query runtime `overlay status` and parse `(enrolled, base_os_digest_hex)`.
     pub(crate) fn overlay_status(&mut self) -> (bool, String) {
         let raw = (self.overlay_sys_hook)("overlay status");
@@ -2519,7 +2531,7 @@ fn main() {
         let _ = std::fs::remove_file(OFFER_TMP_PATH);
         a.offer_pub = Some("-".into());
     }
-    hydrate_custom_os_setting();
+    a.hydrate_custom_os();
     a.receive_handoff();
     let mut touch_start=None;
     a.connect();
@@ -3714,6 +3726,19 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_build_is_in_the_agents_own_files_and_is_told_only_while_its_apps_run() {
+        for path in [super::OFFER_DATA_PATH, super::CUSTOM_OS_DATA_PATH, super::SAVED] {
+            let name = path.strip_prefix("/data/").unwrap();
+            assert!(name == "agent" || name.starts_with("agent."), "{path}: another owner's name");
+        }
+        assert_eq!(super::custom_os_value(r#"{"mac_name":"Studio Mac","title":"Blue Home"}"#).as_deref(), Some("Studio~Mac|Blue~Home"));
+        assert_eq!(super::custom_os_value("not json"), None);
+        assert!(super::overlay_active("enrolled=1 mac=StudioMac arch=aarch64 base=00 probation=0 active=home:7 rollbacks=0"));
+        assert!(!super::overlay_active("enrolled=1 mac=StudioMac arch=aarch64 base=00 probation=0 active=none rollbacks=0"));
+        assert!(!super::overlay_active("error"));
+    }
+
+    #[test]
     fn staged_app_offer_matches_install_and_dismiss_clears_installing_state() {
         use serde_json::json;
         let (mut a, rx, mut mac_s, _, _, _) = connected_agent();
@@ -3816,7 +3841,8 @@ fn handshake_device_name(emulator: bool) -> &'static str {
 
 const OFFER_DATA_PATH: &str = "/data/agent.offer.json";
 const OFFER_TMP_PATH: &str = "/tmp/.agent-offer.json";
-const CUSTOM_OS_DATA_PATH: &str = "/data/custom_os.json";
+/// (/data/agent.*: the only names in /data the Agent may write, system/sentinel `owns_data`)
+const CUSTOM_OS_DATA_PATH: &str = "/data/agent.custom_os.json";
 const OFFER_KEY: &str = "agent.offer";
 const CUSTOM_OS_KEY: &str = "agent.custom_os";
 /// Matches `runtime/open/overlay.rs:staging_path("/apps/agent")`.
@@ -4041,21 +4067,18 @@ fn clear_custom_os() {
     let _ = violet::sys(&format!("set {CUSTOM_OS_KEY} -"));
 }
 
-fn hydrate_custom_os_setting() {
-    if let Ok(raw) = std::fs::read_to_string(CUSTOM_OS_DATA_PATH) {
-        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-            let mac = v["mac_name"].as_str().unwrap_or("Your Mac");
-            let title = v["title"].as_str().unwrap_or("Personal build");
-            let val = format!(
-                "{}|{}",
-                encode_setting_token(mac, 32),
-                encode_setting_token(title, 40)
-            );
-            let _ = violet::sys(&format!("set {CUSTOM_OS_KEY} {val}"));
-            return;
-        }
-    }
-    let _ = violet::sys(&format!("set {CUSTOM_OS_KEY} -"));
+/// The `agent.custom_os` value for the build kept in `CUSTOM_OS_DATA_PATH`.
+fn custom_os_value(raw: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(raw).ok()?;
+    let mac = v["mac_name"].as_str().unwrap_or("Your Mac");
+    let title = v["title"].as_str().unwrap_or("Personal build");
+    Some(format!("{}|{}", encode_setting_token(mac, 32), encode_setting_token(title, 40)))
+}
+
+/// Does `overlay status` name an app of the Mac's that runs in place of the image's
+/// (`active=none`, or `active=home:7,...`)?
+fn overlay_active(status: &str) -> bool {
+    violet::fields(status).get("active").is_some_and(|v| v != "none")
 }
 
 /// What Display is told of the agent's island and liquid (runtime/open/trusted_ui.rs
