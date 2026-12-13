@@ -1692,6 +1692,16 @@ static void fg_mdss_release(void) {
   fg_open_surf_mapped = 0;
   fg_disp_status_mapped = 0;
   fg_disp_status = 0;
+  // What Display drew last would be shown again, and be read over USB, before the next
+  // Display draws: under an app's layer it may be a recovery code from a while ago. The
+  // rows above are the band's, and the stop record's.
+  if (fg_fb1_top_mapped) {
+    volatile uint64_t *front = (volatile uint64_t *)FG_VA_FB_TOP;
+    volatile uint64_t *back = (volatile uint64_t *)FG_VA_FB1_TOP;
+    for (unsigned i = 72u * 360u; i < 1600u * 360u; i++)
+      front[i] = back[i] = 0xff000000ff000000ull;
+    __asm__ volatile("dsb sy" ::: "memory");
+  }
   if (!fg_mdss_root_mapped) return;
   fg_mdss_root_mapped = 0;
   *(volatile unsigned *)(FG_VA_MDSS_MDP_TOP + 0x010u) = 0u;

@@ -126,8 +126,8 @@ pub struct Board {
     /// Touch's interrupt ring (the handset's): reports not yet read.
     pub ring: VecDeque<(i32, i32, bool)>,
     pub ring_live: bool,
-    /// Display said a recovery code was coming, with none on the screen yet.
-    pub code_coming: bool,
+    /// What Display said USB may not show, before it drew it.
+    pub hiding: u32,
     window: Vec<u8>,
     key_page: Vec<u32>,
 }
@@ -177,8 +177,8 @@ impl server::Board for Board {
     fn now_ns(&mut self) -> u64 {
         clock::now_ns()
     }
-    fn code_coming(&mut self) {
-        self.code_coming = true;
+    fn hide(&mut self, hide: u32) {
+        self.hiding |= hide;
     }
     fn ring_next(&mut self) -> Option<(i32, i32, bool)> {
         self.ring.pop_front()
@@ -270,7 +270,7 @@ pub fn start() {
         mt_sample: None,
         ring: VecDeque::new(),
         ring_live: false,
-        code_coming: false,
+        hiding: 0,
         window: vec![0; 4096],
         key_page: vec![0; 1024],
     };

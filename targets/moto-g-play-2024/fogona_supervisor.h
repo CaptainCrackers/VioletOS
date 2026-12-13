@@ -1245,8 +1245,13 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
     p = fg_append_kv(dst, p, cap, "touch_ok     ", tm[2]);
     p = fg_append_kv(dst, p, cap, "touch_err    ", tm[3]);
     p = fg_append_kv(dst, p, cap, "touch_irq_lo ", tm[4]);
-    p = fg_append_kv(dst, p, cap, "touch_xy     ", ((unsigned long)tm[5] << 16) | (tm[6] & 0xffffu));
-    p = fg_append_kv(dst, p, cap, "touch_down   ", tm[7]);
+    /* Where the finger is on the system's own keys is what is being typed: not said
+     * (services/display/process.rs HIDE_WORD). */
+    unsigned long xy = ((unsigned long)tm[5] << 16) | (tm[6] & 0xffffu), down = tm[7];
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (fg_disp_status_mapped && fg_disp_status && (fg_disp_status[450] & 2u)) xy = down = 0;
+    p = fg_append_kv(dst, p, cap, "touch_xy     ", xy);
+    p = fg_append_kv(dst, p, cap, "touch_down   ", down);
   }
   if (fg_touch_ring_mapped) {
     volatile const unsigned *tr = (volatile const unsigned *)FG_VA_TOUCH_RING;
@@ -1538,9 +1543,9 @@ static void fg_handle_setup(void) {
           fg_ep0_data_buf[i * 3u + 2u] = (unsigned char)(px & 0xffu);
         }
         /* A recovery code is, or was a moment ago, on the glass (Display sets the word before the
-         * first pixel, services/display/process.rs CODE_WORD): read after the pixels. */
+         * first pixel, services/display/process.rs HIDE_WORD): read after the pixels. */
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        if (fg_disp_status_mapped && fg_disp_status && fg_disp_status[450])
+        if (fg_disp_status_mapped && fg_disp_status && (fg_disp_status[450] & 1u))
           for (unsigned i = 0; i < len; i++) fg_ep0_data_buf[i] = 0;
       }
       fg_ep0_tx_len = len; fg_ep0_state = 1;

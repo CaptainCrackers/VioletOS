@@ -167,6 +167,10 @@ pub struct TouchSample {
     pub slots: [TouchSlot; TOUCH_SLOTS],
 }
 
+/// `Board::hide`: the pixels of the screen, and where the finger is.
+pub const HIDE_CODE: u32 = 1;
+pub const HIDE_TOUCH: u32 = 2;
+
 pub trait Board: Hardware {
     /// A monotonic clock.
     fn now_ns(&mut self) -> u64;
@@ -223,9 +227,9 @@ pub trait Board: Hardware {
     fn key_page(&mut self) -> Option<keypage::Page> {
         None
     }
-    /// A recovery code is about to be drawn: from now on nothing but the glass may show the
-    /// screen (USB screenshots read scanout). `Display::code_showing` says when it is over.
-    fn code_coming(&mut self) {}
+    /// The lock screen or a pad is about to be drawn: from now on USB Diagnostics may not say
+    /// what `hide` names (HIDE_TOUCH, HIDE_CODE). `Display::hidden` says when it is over.
+    fn hide(&mut self, _hide: u32) {}
     /// Latest read-only snapshot from the Fingerprint service (None if not mapped).
     fn fp_state(&mut self) -> Option<FpState> {
         None
@@ -1226,12 +1230,15 @@ impl Display {
         r
     }
 
-    /// The state word every answer to the Open Runtime carries.
-    /// A recovery code is on the glass, or in what was last drawn.
-    pub fn code_showing(&self) -> bool {
-        self.code_drawn || self.ui.pass.step.is_some_and(|s| s.code())
+    /// What USB Diagnostics may not say now: the screen's pixels while a recovery code is on the
+    /// glass or in what was last drawn, the finger's place while the system's keys are.
+    pub fn hidden(&self) -> u32 {
+        let code = self.code_drawn || self.ui.pass.step.is_some_and(|s| s.code());
+        let keys = code || matches!(self.ui.underlying_mode(), Mode::Lock | Mode::Entry);
+        keys as u32 * HIDE_TOUCH | code as u32 * HIDE_CODE
     }
 
+    /// The state word every answer to the Open Runtime carries.
     pub fn state(&mut self, hw: &mut impl Board) -> u32 {
         let p = &self.ui.pass;
         self.ui.mode() as u32
@@ -3093,8 +3100,8 @@ impl Display {
             if studio {
                 hw.scanout_sync_back();
             }
-            if mode != Mode::Prompt && self.ui.pass.step.is_some_and(|s| s.code()) {
-                hw.code_coming();
+            if mode != Mode::Prompt {
+                hw.hide(self.hidden());
             }
             let was_clear = self.clear || studio;
             let (y0, y1) = {

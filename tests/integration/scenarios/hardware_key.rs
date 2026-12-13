@@ -74,11 +74,11 @@ fn read(w: &World) -> bool {
 fn stage(w: &mut World) -> String {
     assert_eq!(asks(w, "passcode protect"), "ok");
     assert_eq!(step(), Some(Step::Protect(true)));
-    let private = |_: &mut World| crate::display::with(|d, b| (std::mem::take(&mut b.code_coming), d.code_showing()));
-    assert_eq!(private(w), (false, false));
+    let private = |_: &mut World| crate::display::with(|d, b| (std::mem::take(&mut b.hiding), d.hidden()));
+    assert_eq!(private(w), (2, 2), "USB does not say where the finger is on the keys");
     w.enter("1357");
     assert_eq!(step(), Some(Step::ShowCode), "{}", note());
-    assert_eq!(private(w), (true, true), "USB's screenshots are told before it is drawn");
+    assert_eq!(private(w), (3, 3), "nor what the screen shows, from before it is drawn");
     String::from_utf8(crate::display::with(|d, _| d.ui.pass.code().unwrap().to_vec())).unwrap()
 }
 fn protect(w: &mut World) -> String {
@@ -88,7 +88,7 @@ fn protect(w: &mut World) -> String {
     assert_eq!(step(), Some(Step::TypeCode));
     w.type_code(&code.to_lowercase());
     assert_eq!(step(), None, "{}", note());
-    assert!(!crate::display::with(|d, b| { b.code_coming = false; d.code_showing() }), "and when it is gone");
+    assert_eq!(crate::display::with(|d, b| { b.hiding = 0; d.hidden() }), 0, "and when it is gone");
     assert_eq!(hw(w), "hw=restart");
     code
 }
