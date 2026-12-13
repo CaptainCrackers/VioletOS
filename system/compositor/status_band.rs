@@ -1419,6 +1419,8 @@ pub mod droplet {
         pub phase: u8,
         /// At the top edge (round 33) rather than beside the power key.
         top: bool,
+        // The touch origin also anchors the return from chat.
+        left_y: Option<f32>,
         out: Spr,
         plateau: Spr,
         cy: Spr,
@@ -1545,7 +1547,7 @@ pub mod droplet {
     impl Droplet {
         pub const fn new() -> Self {
             Droplet {
-                phase: HIDDEN, top: false, out: Spr::at(0.0), plateau: Spr::at(SIDE.plateau), cy: Spr::at(KEY_Y), wobble: Spr::at(0.0),
+                phase: HIDDEN, top: false, left_y: None, out: Spr::at(0.0), plateau: Spr::at(SIDE.plateau), cy: Spr::at(KEY_Y), wobble: Spr::at(0.0),
                 pour: Spr::at(0.0), from: (0.0, 0.0, KEY_Y, SIDE.shoulder), alpha: 1.0, arrived: false, fade_t: 0.0, late: false,
                 close_t: 0.0, going: false, waiting: false, close_p: 1.0, close_tau: CLOSE_TAU, lip_base: 1.0, page_wait: false, leaving: false, leave_t: 0.0, leave_tau: CLOSE_TAU, leave_from: (0.0, 0.0),
                 hint: Spr::at(0.0), answered: false, start: (0.0, 0.0), held_cy: KEY_Y,
@@ -1554,7 +1556,7 @@ pub mod droplet {
         }
 
         fn g(&self) -> Shape {
-            if self.top { TOP } else { SIDE }
+            if let Some(mid) = self.left_y { Shape { mid, ..SIDE } } else if self.top { TOP } else { SIDE }
         }
         /// The edge's length and the screen's depth from it (logical px).
         fn along(&self) -> f32 {
@@ -1565,13 +1567,14 @@ pub mod droplet {
         }
         /// A logical point in the edge's terms: (along it, in from it).
         fn edge_xy(&self, x: f32, y: f32) -> (f32, f32) {
-            if self.top { (x, y) } else { (y, W - x) }
+            if self.left() { (y, x) } else if self.top { (x, y) } else { (y, W - x) }
         }
 
         /// A new droplet that keeps what is not its own movement: the tone, the edge it is on,
         /// its clock and whether the agent had answered.
         fn fresh(&self) -> Droplet {
             let mut d = Droplet::new();
+            d.left_y = self.left_y;
             (d.tone, d.top, d.t, d.answered, d.calm, d.dots_ink) = (self.tone, self.top, self.t, self.answered, self.calm, self.dots_ink);
             d
         }
@@ -1593,6 +1596,28 @@ pub mod droplet {
                 self.phase = SHOWN;
                 self.out = Spr { x: 0.0, v: 0.0, to: g.out };
             }
+        }
+
+        pub fn left(&self) -> bool {
+            self.left_y.is_some()
+        }
+
+        pub fn forget_left(&mut self) {
+            if !self.visible() {
+                self.left_y = None;
+            }
+        }
+
+        /// A committed inward drag begins flush with the glass edge.
+        pub fn pull_left(&mut self, x: f32, y: f32) {
+            *self = self.fresh();
+            self.top = false;
+            self.left_y = Some(y);
+            self.cy = Spr::at(y);
+            self.phase = HELD;
+            self.start = (y, x);
+            self.held_cy = y;
+            self.last = (x, 0.0);
         }
 
         pub fn top(&self) -> bool {
@@ -1916,7 +1941,7 @@ pub mod droplet {
                 self.last = (d, t);
             }
             let follow = (a - self.start.0).clamp(-70.0, 70.0) * FOLLOWS;
-            let out = if self.pull >= 0.0 { g.out + self.pull } else { (g.out + self.pull * 0.5).max(3.0) };
+            let out = if self.left() { d } else if self.pull >= 0.0 { g.out + self.pull } else { (g.out + self.pull * 0.5).max(3.0) };
             for (s, to) in [(&mut self.out, out), (&mut self.plateau, g.plateau + self.pull.max(0.0) / 4.0), (&mut self.cy, self.held_cy + follow)] {
                 s.to = to;
                 s.x = to;
@@ -1935,6 +1960,14 @@ pub mod droplet {
             self.forget(t);
             // (os/agent.js: pulled `commit − out` from where it stands, or flicked in)
             // (a tap opens it too, os/agent.js: the dots say it can be opened)
+            if self.left() {
+                if self.pull >= COMMIT || (self.pull >= 16.0 && self.speed >= FLICK) {
+                    self.launch();
+                    return OPEN;
+                }
+                self.leave((-self.speed).max(0.0));
+                return NOTHING;
+            }
             if self.pull >= COMMIT - g.out || self.speed >= FLICK || self.moved < TAP_SLOP {
                 self.launch();
                 return OPEN;
@@ -2115,7 +2148,9 @@ pub mod droplet {
         fn device(&self, a0: f32, a1: f32, d: f32) -> (u32, u32, u32, u32) {
             let (a0, a1) = (a0.max(0.0), a1.min(self.along()));
             let d = d.min(self.depth());
-            if self.top {
+            if self.left() {
+                (0, (a0 * SCALE) as u32, (d * SCALE) as u32, (a1 * SCALE) as u32)
+            } else if self.top {
                 ((a0 * SCALE) as u32, 0, (a1 * SCALE) as u32, (d * SCALE) as u32)
             } else {
                 (((W - d) * SCALE) as u32, (a0 * SCALE) as u32, (W * SCALE) as u32, (a1 * SCALE) as u32)
@@ -2141,7 +2176,7 @@ pub mod droplet {
 
         /// How much of the device pixel (px, py) the droplet covers, 0 to 1.
         pub fn cover(&self, px: u32, py: u32) -> f32 {
-            let (a, d) = if self.top { (px, py) } else { (py, (W * SCALE) as u32 - 1 - px) };
+            let (a, d) = if self.left() { (py, px) } else if self.top { (px, py) } else { (py, (W * SCALE) as u32 - 1 - px) };
             let reach = self.reach_at((a as f32 + 0.5) / SCALE) * SCALE;
             ((reach - d as f32).clamp(0.0, 1.0)) * self.alpha
         }
@@ -2184,7 +2219,7 @@ pub mod droplet {
                 let a = cy + (i as f32 - 1.0) * DOT_GAP;
                 let u = 0.5 + 0.5 * sinf((self.t / DOT_PERIOD - i as f32 * 0.18) * core::f32::consts::TAU);
                 let r = DOT_R * (DOT_LOW + (1.0 - DOT_LOW) * u) * seen;
-                let (x, y) = if self.top { (a, d) } else { (W - d, a) };
+                let (x, y) = if self.left() { (d, a) } else if self.top { (a, d) } else { (W - d, a) };
                 f(x * SCALE, y * SCALE, r * SCALE);
             }
         }
@@ -2208,6 +2243,7 @@ fn mix_w(a: u32, b: u32, w: u32) -> u32 {
 
 /// The side outline alone over transparent scanout, identical to paint_droplet.
 pub fn side_mask(row: &mut [u32], x: u32, y: u32, d: &droplet::Droplet, o: &droplet::Outline) {
+    let x = if d.left() { W - x - row.len() as u32 } else { x };
     let edge = W as f32 - o.at((y as f32 + 0.5) / 2.0) * 2.0;
     let i = (edge as u32).saturating_sub(x).min(row.len() as u32) as usize;
     row[..i].fill(0);
@@ -2220,6 +2256,7 @@ pub fn side_mask(row: &mut [u32], x: u32, y: u32, d: &droplet::Droplet, o: &drop
             row[i] = mix(0, rgb, cover * alpha);
         }
     }
+    if d.left() { row.reverse(); }
 }
 
 /// The droplet over what is under it, inside its bounds and the pen's clip: beside the power key
@@ -2263,9 +2300,12 @@ pub fn paint_droplet(p: &mut Pen<impl Hardware>, d: &droplet::Droplet, o: &dropl
                 continue;
             }
             let edge = W as f32 - reach;
-            let Some((first, row)) = p.span(py, floor(edge).max(0) as u32, x1) else { continue };
+            let start = if d.left() { 0 } else { floor(edge).max(0) as u32 };
+            let Some((first, row)) = p.span(py, start, x1) else { continue };
             for (i, px) in row.iter_mut().enumerate() {
-                let cover = ((first + i as u32) as f32 + 1.0 - edge).clamp(0.0, 1.0);
+                let x = first + i as u32;
+                let column = if d.left() { W - 1 - x } else { x };
+                let cover = (column as f32 + 1.0 - edge).clamp(0.0, 1.0);
                 if cover >= 1.0 {
                     *px = if alpha >= 1.0 { solid } else { mix_w(*px, colour, weight) };
                 } else if cover > 0.0 {
@@ -2310,7 +2350,8 @@ pub fn droplet_row(d: &droplet::Droplet, o: &droplet::Outline, y: u32, cols: Opt
         (a < b).then_some((a, b))
     } else {
         let reach = o.at((y as f32 + 0.5) / 2.0) * 2.0;
-        (reach > 0.0).then(|| ((floor(W as f32 - reach).max(0) as u32), W))
+        let start = floor(W as f32 - reach).max(0) as u32;
+        (reach > 0.0).then(|| if d.left() { (0, W - start) } else { (start, W) })
     }
 }
 

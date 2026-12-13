@@ -1888,17 +1888,20 @@ fn closing_mask_matches_the_full_painter() {
     let mut hw = Fake::new();
     let mut d = ui::Droplet::new();
     d.tone = 0xffdc_caff;
-    for way in [0.0, -0.04, -0.128, -0.29, -0.51, -0.819, -0.98] {
-        d.track(way, false);
-        let o = d.outline();
-        hw.screen[..PIXELS].fill(0);
-        let mut pen = ui::Pen::new(&mut hw, SCREEN);
-        ui::paint_droplet(&mut pen, &d, &o, None, false, true);
-        for y in trusted::BAND_H..H {
-            let mut row = [0xdead_beef; W as usize];
-            ui::side_mask(&mut row, 0, y, &d, &o);
-            let at = (y * W) as usize;
-            assert!(row == hw.screen[at..at + W as usize], "way={way} row={y}");
+    for left in [false, true] {
+        if left { d.pull_left(4.0, 621.0); }
+        for way in [0.0, -0.04, -0.128, -0.29, -0.51, -0.819, -0.98] {
+            d.track(way, false);
+            let o = d.outline();
+            hw.screen[..PIXELS].fill(0);
+            let mut pen = ui::Pen::new(&mut hw, SCREEN);
+            ui::paint_droplet(&mut pen, &d, &o, None, false, true);
+            for y in trusted::BAND_H..H {
+                let mut row = [0xdead_beef; W as usize];
+                ui::side_mask(&mut row, 0, y, &d, &o);
+                let at = (y * W) as usize;
+                assert!(row == hw.screen[at..at + W as usize], "way={way} row={y}");
+            }
         }
     }
 }

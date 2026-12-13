@@ -100,6 +100,8 @@ const PAGE_WAIT_NS: u64 = 250_000_000;
 /// (the owner, 3 December: the top-edge pull "still buggy"; a pull begun on the band never
 /// reached Home). Twenty px is Home's own slop for that pull, ten logical px.
 const BAND_HANDOFF: i32 = 20;
+/// Reserve the bottom navigation strip and leave the status band alone.
+const CHAT_EDGE: Rect = Rect::new(0, BAND_H, 24, H - 64);
 const SNAPSHOT_ANSWER_NS: u64 = 12_000_000_000;
 const SNAPSHOT_READ_NS: u64 = 4_000_000_000;
 
@@ -749,9 +751,13 @@ pub struct Display {
     mt_dirty: bool,
     /// When the last finger came down: the idle lock's clock.
     pub touched_ns: u64,
+    /// Runtime support for opening chat independently of voice.
+    chat_tab: bool,
+    /// Initial contact while the left-edge drag direction is undecided.
+    left_press: Option<(i32, i32, u64)>,
     /// A press on the band that began then (while no overlay is up).
     band_press: Option<BandPress>,
-    /// A press on the band handed to the app (BAND_HANDOFF): its touches are the app's until
+    /// A band or left-edge press handed to the app: its touches are the app's until
     /// it lifts; `band_down` the press the app is still to be told of, where it began.
     band_handed: bool,
     band_down: Option<(i32, i32)>,
@@ -852,6 +858,8 @@ impl Display {
             mt_latched: false,
             mt_dirty: false,
             touched_ns: 0,
+            chat_tab: false,
+            left_press: None,
             band_press: None,
             band_handed: false,
             band_down: None,
@@ -1522,7 +1530,12 @@ impl Display {
         if was_off && !self.off {
             hw.set_brightness(self.brightness);
         }
-        self.front_pid = u32::from_le_bytes([m.tail[0], m.tail[1], m.tail[2], m.tail[3]]);
+        let pid = u32::from_le_bytes([m.tail[0], m.tail[1], m.tail[2], m.tail[3]]);
+        if self.front_pid != pid {
+            self.left_press = None;
+        }
+        self.front_pid = pid;
+        self.chat_tab = m.value & SYNC_CHAT_TAB != 0;
         self.voice.update(m.tail[4], m.tail[5], m.tail[6], m.tail[7], m.data[31]);
         self.island.update([m.data[28], m.data[29], m.data[30], m.data[31]], m.tail[4] & VOICE_ACTIVE != 0);
         self.drop_top = m.tail[7] & 1 != 0;
@@ -1736,10 +1749,10 @@ impl Display {
             let (x, y) = self.last_xy;
             push(x, y, false, REPORT_CANCELLED, 0, &mut n);
         }
-        // (a press on the band may be handed over: room for it and the move that hands it)
+        // (a press on the band or left edge may be handed over: room for it and the move that hands it)
         let room = |n: usize, band: bool| n + (band as usize) < TOUCH_REPORTS;
         let mut ring_primary_seen = false;
-        while room(n, self.band_press.is_some()) {
+        while room(n, self.band_press.is_some() || self.left_press.is_some()) {
             let Some((x, y, down, slot_meta, t_ns)) = hw.ring_next_meta_ns() else { break };
             ring_primary_seen = true;
             self.sampled = Some((x, y, down));
@@ -1755,7 +1768,7 @@ impl Display {
             ring_mt_seen = true;
             self.route_mt_slots(&ms, now);
         }
-        if m.value & TOUCH_SAMPLE != 0 && room(n, self.band_press.is_some()) && !(hw.ring_live() && (ring_primary_seen || ring_mt_seen)) {
+        if m.value & TOUCH_SAMPLE != 0 && room(n, self.band_press.is_some() || self.left_press.is_some()) && !(hw.ring_live() && (ring_primary_seen || ring_mt_seen)) {
             if let Some(ms) = hw.sample_multi() {
                 let meta = (ms.primary_id & 0x0f) | 0x80;
                 if let Some(s) = self.primary_changed((ms.x, ms.y, ms.down)) {
@@ -1764,7 +1777,7 @@ impl Display {
                     // last sample is a move first, else the lift is judged where the finger was
                     // last seen (agent-11: a 494-pt swipe read as its first step and 0 p/s)
                     let on_screen = (0..W as i32).contains(&s.0) && (0..H as i32).contains(&s.1);
-                    if !s.2 && self.down && on_screen && (s.0, s.1) != (0, 0) && (s.0, s.1) != self.last_xy && room(n + 1, self.band_press.is_some()) {
+                    if !s.2 && self.down && on_screen && (s.0, s.1) != (0, 0) && (s.0, s.1) != self.last_xy && room(n + 1, self.band_press.is_some() || self.left_press.is_some()) {
                         if let Some((x, y, down)) = self.panel(s.0, s.1, true, now) {
                             if let Some((bx, by)) = self.band_down.take() {
                                 push(bx, by, true, meta, 0, &mut n);
@@ -1789,7 +1802,8 @@ impl Display {
     /// A report from the panel. Some: the Open Runtime's to pass on.
     pub fn panel(&mut self, x: i32, y: i32, down: bool, now: u64) -> Option<(i32, i32, bool)> {
         let (x, y) = if down || x != 0 || y != 0 { self.last_xy = (x, y); (x, y) } else { self.last_xy };
-        if down && !self.down {
+        let first = down && !self.down;
+        if first {
             self.touched_ns = now;
         }
         self.down = down;
@@ -1816,6 +1830,24 @@ impl Display {
         match self.comp.scene.route(x, y, down, false, false) {
             Route::Client(c) if c == OPEN && self.focused => Some((x, y, down)),
             Route::System => {
+                // Wait for direction before taking the contact. A tap or a
+                // vertical scroll gets its original press back, as for the band.
+                if first && CHAT_EDGE.contains(x, y) && self.left_ready() {
+                    self.left_press = Some((x, y, now));
+                    return None;
+                }
+                if let Some((sx, sy, start)) = self.left_press {
+                    let (dx, dy) = (x - sx, (y - sy).abs());
+                    if down && dx.abs().max(dy) < 12 { return None; }
+                    self.left_press = None;
+                    if !down || dx < 12 || dx <= dy {
+                        self.band_handed = down;
+                        self.band_down = Some((sx, sy));
+                        return Some((x, y, down));
+                    }
+                    self.droplet.pull_left(sx as f32 / 2.0, sy as f32 / 2.0);
+                    self.droplet_t0 = start;
+                }
                 self.system_touch(x, y, down, now);
                 None
             }
@@ -2214,7 +2246,12 @@ impl Display {
         // the key says what the agent does there, and a tap on it opens the agent)
         let want = self.over_app && self.focused && !self.off && mode == Mode::App && (self.voice.active || self.edge.draining()) && !agent_front && !self.key_home;
         let before = (self.droplet.phase, self.droplet.visible(), self.droplet.waiting());
-        self.droplet.set_top(self.drop_top);
+        if !agent_front || self.voice.active {
+            self.droplet.forget_left();
+        }
+        if !self.droplet.left() {
+            self.droplet.set_top(self.drop_top);
+        }
         // the agent's page has left (its key, or the power key pressed twice): it runs back into
         // the liquid in one movement, and the liquid with it into the edge if the agent has gone
         // too (rounds 33 and 34)
@@ -2253,9 +2290,10 @@ impl Display {
         // dots white)
         self.droplet.calm = self.edge_on || self.edge.visible();
         self.droplet.dots_ink = if self.band.studio { 0xffff_ffff } else { ui::DOTS_ACCENT };
-        if want {
+        let pulling = self.droplet.left() && self.droplet.phase == ui::droplet::HELD && self.focused && !self.off && mode == Mode::App;
+        if want && !self.droplet.left() {
             self.droplet.show();
-        } else if !self.droplet.covers() {
+        } else if !pulling && !self.droplet.covers() {
             self.droplet.hide();
         }
         if agent_front || !self.droplet.covers() {
@@ -2318,7 +2356,12 @@ impl Display {
             self.drop_dirty = true;
         }
         let claim = self.droplet.hit().map_or(Rect::new(0, 0, 0, 0), |(x0, y0, x1, y1)| Rect::new(x0, y0, x1, y1));
-        self.comp.scene.set_claim(claim);
+        if self.left_ready() {
+            self.comp.scene.set_claim(CHAT_EDGE);
+        } else {
+            self.left_press = None;
+            self.comp.scene.set_claim(claim);
+        }
         // the liquid as it stands and as it was printed: the composition never copies the app's
         // pixels bare there (agent-4); it leaves them to the overlay's print
         let (x0, y0, x1, y1) = self.droplet.bounds();
@@ -2406,6 +2449,12 @@ impl Display {
         let mut r = Message::result(0);
         r.arg = self.droplet.tracked().map_or(0.0f32, |(p, _)| p).to_bits();
         r
+    }
+
+    fn left_ready(&self) -> bool {
+        self.chat_tab && self.over_app && self.focused && !self.off && self.ui.mode() == Mode::App
+            && !self.ui.snapshot_prompt && self.ask_out_ns == 0 && !self.voice.active
+            && !self.droplet.visible() && &self.band.title[..self.band.len] != b"AGENT"
     }
 
     /// A finger on the droplet: taken, pulled in, let go (true if it was the droplet's).
@@ -2524,7 +2573,7 @@ impl Display {
         // the liquid round the screen with it
         job.ring = job.drop && self.edge.printing();
         job.whole = ring_left;
-        job.swept = !top_drop && drawn_now && was && self.droplet.colour() == printed().colour() && self.droplet.alpha() >= 1.0 && printed().alpha() >= 1.0;
+        job.swept = !top_drop && self.droplet.left() == printed().left() && drawn_now && was && self.droplet.colour() == printed().colour() && self.droplet.alpha() >= 1.0 && printed().alpha() >= 1.0;
         job.launching = launching;
         job.now = drawn_now;
         job.was = was;
@@ -2848,7 +2897,8 @@ impl Display {
                     let (en, ew) = (W as f32 - j.on.at(at) * 2.0, W as f32 - j.ow.at(at) * 2.0);
                     if en != ew && (en > 0.0 || ew > 0.0) {
                         let lo = en.min(ew).max(0.0) as u32;
-                        take(Some((lo, (en.max(ew) + 2.0).max(0.0) as u32)));
+                        let hi = ((en.max(ew) + 2.0).max(0.0) as u32).min(W);
+                        take(Some(if self.droplet.left() { (W - hi, W - lo) } else { (lo, hi) }));
                     }
                 }
                 (n, w) => {
@@ -2885,12 +2935,12 @@ impl Display {
                 None => (x as f32 + 1.0 - (W as f32 - reach)).clamp(0.0, 1.0),
             };
             for x in a..b {
-                let now = if j.now { cover(x, sn, cn) } else { 0.0 };
+                let now = if j.now { cover(if self.droplet.left() { W - 1 - x } else { x }, sn, cn) } else { 0.0 };
                 row[x as usize] = if now >= 1.0 {
                     0xff00_0000 | colour
                 } else {
                     let cur = hw.scanout().get((y * W + x) as usize).copied().unwrap_or(0);
-                    if now <= 0.0 { cur } else { ui::regrow(cur, was_colour, if j.was { cover(x, sw, cw) * walpha } else { 0.0 }, colour, now) }
+                    if now <= 0.0 { cur } else { ui::regrow(cur, was_colour, if j.was { cover(if printed().left() { W - 1 - x } else { x }, sw, cw) * walpha } else { 0.0 }, colour, now) }
                 };
             }
             // On copied scanout the old page is already visible, including its
