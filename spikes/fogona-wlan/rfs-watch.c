@@ -1,4 +1,5 @@
 /* Host USB diagnostics tool for VioletOS on Moto G Play 2024 (fogona, 1209:0001).
+ * A spike's copy: an image of today answers it in full only with USB access on (Settings).
  * Build: cc -O2 fogona_host.c $(pkg-config --cflags --libs libusb-1.0) -o fogona-host
  */
 #include <libusb.h>

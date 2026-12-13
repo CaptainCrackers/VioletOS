@@ -1,4 +1,6 @@
 // Developer handset package transfer, signed Radio activation and diagnostics.
+// Exit code 4: the phone refused (services/usb-diagnostics/README.md "USB access");
+// standard error then says what to do on the phone.
 #include <libusb.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,10 +17,34 @@ static uint32_t crc(const unsigned char *p,size_t n) {
     while(n--){ v^=*p++; for(unsigned b=0;b<8;b++)v=(v>>1)^((0u-(v&1u))&0xedb88320u); }
     return ~v;
 }
+// Whether the phone stalled a request or the Open Runtime said "not allowed" (result 2), and
+// to which request.
+static int refused, refused_op;
+static int control(libusb_device_handle *h, uint8_t dir, uint8_t op, uint16_t value, uint16_t index,
+                   unsigned char *data, uint16_t length, unsigned timeout) {
+    int rc=libusb_control_transfer(h,dir,op,value,index,data,length,timeout);
+    if (rc==LIBUSB_ERROR_PIPE) { refused=1; refused_op=op; }
+    return rc;
+}
+// What a refusal means: Display's word of what the cable may do now (its status page, word
+// 451; runtime/protocol.rs USB_WORD), or NULL when it is something else, or an older image.
+// tools/usb_access.py has the same sentences (tools/test_usb_access.py compares them).
+static const char *why_refused(libusb_device_handle *h, int key, int glass) {
+    unsigned char page[64];
+    if (libusb_control_transfer(h,0xc0,0x46,0,28,page,64,3000)!=64) return NULL;
+    uint32_t may=word(page+12);
+    if ((may&0xffffff00u)!=0x55534200u) return NULL;
+    if (!(may&1)) return key ? "This phone is already set up or has a key. On the phone: Settings, USB access, then Allow. Then try again."
+                             : "USB access is off. On the phone: Settings, USB access, then Allow. If it is on already, unlock the phone once.";
+    if (!(may&2)) return "The phone is locked. Unlock it and try again.";
+    if (glass && !(may&4)) return "The phone is showing its passcode pad or a question. Answer it on the phone first.";
+    return NULL;
+}
 static int transfer(libusb_device_handle *h, uint8_t dir, uint8_t op, uint32_t address,
                     unsigned char *data,uint16_t length) {
-    int rc=libusb_control_transfer(h,dir,op,address&65535,address>>16,data,length,3000);
+    int rc=control(h,dir,op,address&65535,address>>16,data,length,3000);
     if(rc==length)return 0;
+    if(refused)return 1; // main says why
     fprintf(stderr,"USB request %02x at %u: %s (%d of %u)\n",op,address,
             rc<0?libusb_error_name(rc):"short transfer",rc,length);
     return 1;
@@ -144,7 +170,7 @@ int main(int argc,char **argv) {
         } else if (!strcmp(argv[1],"radio-state")) {
             // Radio's progress words 5-15; word 10 is its stage (70-73: rejoining Wi-Fi; 74: gave up, left for a fresh scan and join).
             unsigned char r[52];
-            rc=libusb_control_transfer(chosen,0xc0,0x53,0,0,r,52,3000)!=52 || memcmp(r,"VRD2",4);
+            rc=control(chosen,0xc0,0x53,0,0,r,52,3000)!=52 || memcmp(r,"VRD2",4);
             if (!rc) printf("Radio stage %u; words 5-9 %08x %08x %08x, 8-9 %08x %08x, 11-15 %08x %08x %08x %08x %08x\n",
                             word(r+28),word(r+4),word(r+8),word(r+12),word(r+20),word(r+24),word(r+32),word(r+36),word(r+40),word(r+44),word(r+48));
         } else if (!strcmp(argv[1],"stopwatch")) {
@@ -172,8 +198,8 @@ int main(int argc,char **argv) {
         } else if (!strcmp(argv[1],"bt-state")) {
             // Radio's Bluetooth words (targets/moto-g-pure/bt.rs), then the first bytes the controller sent.
             unsigned char page[64], extra[64];
-            rc=libusb_control_transfer(chosen,0xc0,0x74,0,0,page,64,3000)!=64 ||
-               libusb_control_transfer(chosen,0xc0,0x74,0,1,extra,64,3000)!=64;
+            rc=control(chosen,0xc0,0x74,0,0,page,64,3000)!=64 ||
+               control(chosen,0xc0,0x74,0,1,extra,64,3000)!=64;
             if (!rc) {
                 static const char *states[]={"off","starting","on","failed"};
                 unsigned state=word(page+4);
@@ -183,7 +209,7 @@ int main(int argc,char **argv) {
                        word(page+28),word(page+24),word(page+32),word(page+36),word(page+40),word(page+44));
                 unsigned total=word(extra); if (total>1024) total=1024;
                 for (uint16_t p=8;p<24 && !rc && (p-8)*64u<total;p++) {
-                    rc=libusb_control_transfer(chosen,0xc0,0x74,0,p,page,64,3000)!=64;
+                    rc=control(chosen,0xc0,0x74,0,p,page,64,3000)!=64;
                     for (unsigned i=0;i<64 && (p-8)*64u+i<total && !rc;i++) printf("%02x%s",page[i],i%32==31?"\n":" ");
                 }
                 printf("\n");
@@ -194,8 +220,8 @@ int main(int argc,char **argv) {
             unsigned char page[64];
             rc=0;
             for (uint16_t p=0;p<6 && !rc;p++) {
-                rc=libusb_control_transfer(chosen,0xc0,0x4f,0,p,page,64,3000)!=64;
-                if (rc && p>=4) { rc=0; break; }
+                rc=control(chosen,0xc0,0x4f,0,p,page,64,3000)!=64;
+                if (rc && p>=4) { rc=0; refused=0; break; }
                 for (unsigned i=0;i<16 && !rc;i++) printf("%2u %08x\n",p*16+i,word(page+4*i));
             }
         } else if (!strncmp(argv[1],"audio=",6)) {
@@ -208,11 +234,12 @@ int main(int argc,char **argv) {
             // registers as they read now.
             static unsigned char d[36*64];
             rc=0;
-            for (uint16_t p=0;p<28 && !rc;p++) rc=libusb_control_transfer(chosen,0xc0,0x46,0,p,d+64*p,64,3000)!=64;
+            for (uint16_t p=0;p<28 && !rc;p++) rc=control(chosen,0xc0,0x46,0,p,d+64*p,64,3000)!=64;
             // The supervisor's record of the M4U (words 512-518), a page Display
             // cannot write; an image older than it answers no such index.
             int m4u_record=!rc && libusb_control_transfer(chosen,0xc0,0x46,0,64,d+64*32,64,3000)==64;
             #define W(i) word(d+4*(i))
+            if (!rc && !W(0) && why_refused(chosen,0,1)) { refused=1; refused_op=0x46; rc=1; } // zeros
             if (!rc && W(0)!=0x31534456) { fputs("Display has not written its status page (an older image?)\n",stderr); rc=1; }
             if (!rc) {
                 unsigned flags=W(2), rate=W(6)?W(6):1, frames=W(7);
@@ -257,7 +284,7 @@ int main(int argc,char **argv) {
             unsigned char page[64];
             rc=0;
             for (uint16_t p=0;p<6 && !rc;p++) {
-                rc=libusb_control_transfer(chosen,0xc0,0x43,0,p,page,64,3000)!=64;
+                rc=control(chosen,0xc0,0x43,0,p,page,64,3000)!=64;
                 for (unsigned i=0;i<16 && !rc;i++) printf("%2u %08x\n",p*16+i,word(page+4*i));
             }
         } else if (!strncmp(argv[1],"camera=",7)) {
@@ -270,7 +297,7 @@ int main(int argc,char **argv) {
             unsigned char chunk[64];
             rc=0;
             for (uint16_t c=0;c*64<sizeof(preview) && !rc;c++) {
-                rc=libusb_control_transfer(chosen,0xc0,0x42,0,c,chunk,64,3000)!=64;
+                rc=control(chosen,0xc0,0x42,0,c,chunk,64,3000)!=64;
                 if (!rc) memcpy(preview+c*64,chunk,c*64+64<=sizeof(preview)?64:sizeof(preview)-c*64);
             }
             FILE *out=rc?NULL:fopen(argv[1]+12,"wb");
@@ -285,7 +312,7 @@ int main(int argc,char **argv) {
             static unsigned char window[65536];
             rc=0;
             for (uint16_t c=0;c<1024 && !rc;c++)
-                rc=libusb_control_transfer(chosen,0xc0,0x42,0,c,window+c*64,64,3000)!=64;
+                rc=control(chosen,0xc0,0x42,0,c,window+c*64,64,3000)!=64;
             FILE *out=rc?NULL:fopen(argv[1]+11,"wb");
             if (out) { fwrite(window,1,sizeof(window),out); fclose(out); printf("Wrote %s\n",argv[1]+11); }
             else if (!rc) rc=1;
@@ -294,13 +321,13 @@ int main(int argc,char **argv) {
             unsigned char ring[4096];
             rc=0;
             for (uint16_t c=0;c<64 && !rc;c++)
-                rc=libusb_control_transfer(chosen,0xc0,0x4d,0,c,ring+64*c,64,3000)!=64;
+                rc=control(chosen,0xc0,0x4d,0,c,ring+64*c,64,3000)!=64;
             if (!rc && !memcmp(ring,"OLOG",4)) {
                 uint32_t head=word(ring+4), size=4088, start=head>size?head%size:0, n=head>size?size:head;
                 for (uint32_t i=0;i<n;i++) putchar(ring[8+(start+i)%size]);
             } else if (!rc) { fputs("The Open Runtime has not started.\n",stderr); rc=1; }
             unsigned char fault[56];
-            if (libusb_control_transfer(chosen,0xc0,0x4b,0,0,fault,56,3000)==56) {
+            if (control(chosen,0xc0,0x4b,0,0,fault,56,3000)==56) {
                 if (!memcmp(fault,"FALT",4))
                     printf("Open Runtime fault: label %u, words %08x %08x %08x %08x\n",word(fault+4),word(fault+8),word(fault+12),word(fault+16),word(fault+20));
                 fprintf(stderr,"Open Runtime setup: stage %u, slots %#x, loader %s, image %u bytes\n",word(fault+24),word(fault+28),
@@ -351,7 +378,7 @@ int main(int argc,char **argv) {
                     break;
                 }
                 if (block && use_bulk) {
-                    if (libusb_control_transfer(chosen, 0x40, 0x4b, 0, 0, NULL, 0, 3000) < 0) { rc = 1; break; }
+                    if (control(chosen, 0x40, 0x4b, 0, 0, NULL, 0, 3000) < 0) { rc = 1; break; }
                     int xfer = 0;
                     int r = libusb_bulk_transfer(chosen, 0x01, block_buf, (int)block, &xfer, 5000);
                     if (r != 0 || xfer != (int)block) {
@@ -369,18 +396,21 @@ int main(int argc,char **argv) {
                 uint32_t fields[2] = {(uint32_t)total, (uint32_t)block};
                 memcpy(commit, fields, 8);
                 memcpy(commit + 8, full, (size_t)fl);
-                if (rc || libusb_control_transfer(chosen, 0xc0, 0x48, 0, 0, state, 12, 3000) != 12) { rc = 1; break; }
+                if (rc || control(chosen, 0xc0, 0x48, 0, 0, state, 12, 3000) != 12) { rc = 1; break; }
                 uint32_t serial = word(state) + 1;
                 rc = transfer(chosen, 0x40, 0x49, 0, commit, (uint16_t)(8 + fl));
                 for (int tries = 0; !rc; tries++) {
-                    if (libusb_control_transfer(chosen, 0xc0, 0x48, 0, 0, state, 12, 3000) == 12 && word(state + 4) == serial) {
+                    if (control(chosen, 0xc0, 0x48, 0, 0, state, 12, 3000) == 12 && word(state + 4) == serial) {
                         rc = word(state + 8) != 0;
+                        if ((refused = word(state + 8) == 2)) refused_op = 0x49;
                         break;
                     }
+                    if (refused) { rc = 1; break; }
                     if (tries > 2000) { fputs("The Open Runtime did not take the bundle block\n", stderr); rc = 1; break; }
                     usleep(5000);
                 }
-                if (!block) break;
+                if (rc && total) fputc('\n', stderr);
+                if (rc || !block) break;
                 total += block;
                 fprintf(stderr, "\r%zu KiB", total >> 10);
             }
@@ -416,7 +446,7 @@ int main(int argc,char **argv) {
             for (size_t at=0; !rc; at+=65536) {
                 size_t block=at>=size?0:size-at<65536?size-at:65536;
                 if (block && use_bulk) {
-                    if (libusb_control_transfer(chosen, 0x40, 0x4b, 0, 0, NULL, 0, 3000) < 0) { rc = 1; break; }
+                    if (control(chosen, 0x40, 0x4b, 0, 0, NULL, 0, 3000) < 0) { rc = 1; break; }
                     int xfer = 0;
                     int r = libusb_bulk_transfer(chosen, 0x01, file + at, (int)block, &xfer, 5000);
                     if (r != 0 || xfer != (int)block) {
@@ -434,18 +464,21 @@ int main(int argc,char **argv) {
                 uint32_t fields[2]={(uint32_t)(block?at:size),(uint32_t)block};
                 memcpy(commit,fields,8);
                 memcpy(commit+8,full,(size_t)fl);
-                if (rc || libusb_control_transfer(chosen,0xc0,0x48,0,0,state,12,3000)!=12) { rc=1; break; }
+                if (rc || control(chosen,0xc0,0x48,0,0,state,12,3000)!=12) { rc=1; break; }
                 uint32_t serial=word(state)+1;
                 rc=transfer(chosen,0x40,0x49,0,commit,(uint16_t)(8+fl));
                 for (int tries=0; !rc; tries++) {
-                    if (libusb_control_transfer(chosen,0xc0,0x48,0,0,state,12,3000)==12 && word(state+4)==serial) {
+                    if (control(chosen,0xc0,0x48,0,0,state,12,3000)==12 && word(state+4)==serial) {
                         rc=word(state+8)!=0;
+                        if ((refused=word(state+8)==2)) refused_op=0x49;
                         break;
                     }
+                    if (refused) { rc=1; break; }
                     if (tries>5000) { fputs("The Open Runtime did not take the block\n",stderr); rc=1; }
                     usleep(use_bulk ? 300 : 2000);
                 }
-                if (!block) break;
+                if (rc && at) fputc('\n',stderr);
+                if (rc || !block) break;
                 fprintf(stderr,"\r%zu of %zu KiB",(at+block)>>10,size>>10);
             }
             if (use_bulk) libusb_release_interface(chosen, 0);
@@ -472,14 +505,14 @@ int main(int argc,char **argv) {
                 rc=transfer(chosen,0x40,0x4c,0,(unsigned char *)request,(uint16_t)n);
                 int ready=0;
                 for (int tries=0; !rc && tries<2000 && !ready; tries++) {
-                    if (libusb_control_transfer(chosen,0xc0,0x47,0,0,strip,64,3000)!=64) { rc=1; break; }
+                    if (control(chosen,0xc0,0x47,0,0,strip,64,3000)!=64) { rc=1; break; }
                     ready=!memcmp(strip,"SHOT",4) && word(strip+4)==nonce;
                     if (!ready) usleep(1000);
                 }
                 if (!rc && !ready) { fputs("The Open Runtime did not answer the screenshot request\n",stderr); rc=1; }
                 unsigned rows=ready?word(strip+28):0, bytes=32+rows*w*2;
                 for (uint16_t c=1; !rc && c*64u<bytes; c++)
-                    rc=libusb_control_transfer(chosen,0xc0,0x47,0,c,strip+64*c,64,3000)!=64;
+                    rc=control(chosen,0xc0,0x47,0,c,strip+64*c,64,3000)!=64;
                 for (unsigned i=0; !rc && i<rows*w; i++) {
                     unsigned v=strip[32+2*i]|strip[33+2*i]<<8, at=(k*per*w+i)*3;
                     image[at]=(unsigned char)((v>>11)<<3); image[at+1]=(unsigned char)(((v>>5)&63)<<2); image[at+2]=(unsigned char)((v&31)<<3);
@@ -497,6 +530,11 @@ int main(int argc,char **argv) {
             if (!rc) puts("Reboot requested. Verify USB reconnect and check the active catalog.");
         } else {
             rc=!strcmp(argv[1],"status")?status(chosen,b):stage(chosen,argv[1]);
+        }
+        if (rc && refused) {
+            const char *why=why_refused(chosen, !strncmp(argv[1],"data-push=.publish-",19), !strncmp(argv[1],"screenshot",10)||!strcmp(argv[1],"display-status"));
+            if (why) { fprintf(stderr,"%s\n",why); rc=4; }
+            else fprintf(stderr,"The phone refused USB request %02x\n",refused_op);
         }
         libusb_close(chosen);
     }else fprintf(stderr,"Connect one VioletOS handset with USB diagnostics.\n");

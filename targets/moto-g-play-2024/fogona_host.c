@@ -6,6 +6,9 @@
  *   specific attached handset by macOS IOKit locationID (`bus<<24 | p0<<20 | p1<<16 ...`).
  *   Use `fogona-host list` to print all attached VioletOS Fogona units and their locationIDs.
  *   If >1 VioletOS Fogona units are connected without `--location`, refuses to proceed.
+ *
+ * Exit codes: 0 done, 1 failed, 2 no phone, 3 several phones, 4 the phone refused
+ * (README "USB access"); standard error then says what to do on the phone.
  */
 #include <libusb.h>
 #include <stdint.h>
@@ -68,17 +71,83 @@ static int valid_data_relpath(const char *rel) {
     return 1;
 }
 
-static int dump_req(libusb_device_handle *h, uint8_t req) {
-    unsigned char buf[3584];
+static char text[19 * 3584 + 1]; /* what read_req read last */
+static size_t text_len;
+
+static int read_req(libusb_device_handle *h, uint8_t req) {
+    int rc = 0;
+    text_len = 0;
     for (uint16_t chunk = 0; chunk < 256; chunk += 14) {
-        int rc = libusb_control_transfer(h, 0xc0, req, chunk, 0, buf, sizeof(buf), 1000);
-        if (rc < 0) return rc;
-        if (rc == 0) break;
-        fwrite(buf, 1, (size_t)rc, stdout);
-        if (rc < (int)sizeof(buf)) break;
+        rc = libusb_control_transfer(h, 0xc0, req, chunk, 0, (unsigned char *)text + text_len, 3584, 1000);
+        if (rc > 0) text_len += (size_t)rc;
+        if (rc < 3584) break;
     }
+    text[text_len] = 0;
+    return rc < 0 ? rc : 0;
+}
+
+static int dump_req(libusb_device_handle *h, uint8_t req) {
+    int rc = read_req(h, req);
+    fwrite(text, 1, text_len, stdout);
     fflush(stdout);
+    return rc;
+}
+
+/* What the phone refuses until its owner allows it. tools/usb_access.py has the
+ * same sentences for the Python tools (tools/test_usb_access.py compares them). */
+#define SAY_OFF "USB access is off. On the phone: Settings, USB access, then Allow. If it is on already, unlock the phone once."
+#define SAY_LOCKED "The phone is locked. Unlock it and try again."
+#define SAY_PRIVATE "The phone is showing its passcode pad or a question. Answer it on the phone first."
+#define SAY_FINGERS "Fingerprints are added and removed on the phone: Settings, Fingerprint."
+#define SAY_SET_UP "This phone is already set up or has a key. On the phone: Settings, USB access, then Allow. Then try again."
+#define SAY_STARTING "The phone is still starting. Wait for Home, then try again."
+#define SAY_AGAIN "The phone refused that just now. Try again."
+
+enum ask { ASK_ANY, ASK_GLASS, ASK_FINGERS, ASK_KEY, ASK_BENCH };
+
+/* One value of the status in `text`, from the lines before the app log. */
+static int status_value(const char *name, unsigned long *value) {
+    const char *end = strstr(text, "--- open log ---");
+    size_t n = strlen(name);
+    for (const char *p = text; p && *p && (!end || p < end); p = strchr(p, '\n'), p = p ? p + 1 : p)
+        if (!strncmp(p, name, n) && p[n] == ' ') {
+            *value = strtoul(p + n, NULL, 0);
+            return 1;
+        }
     return 0;
+}
+
+/* Why the phone refused, or NULL when it is not USB access (an image from
+ * before it, or one without the audio bench). */
+static const char *why_refused(libusb_device_handle *h, enum ask ask) {
+    unsigned long access = 0, private_now = 0, test = 0, healthy = 0;
+    if (read_req(h, 0x51) < 0 || !status_value("usb_access", &access)) return NULL;
+    status_value("usb_private", &private_now);
+    status_value("usb_test_image", &test);
+    status_value("healthy", &healthy);
+    if (access == 2 && test) access = 1; /* a test image does not wait for that */
+    if (access == 2) return SAY_LOCKED;
+    if (access == 0) return ask != ASK_KEY ? SAY_OFF : healthy ? SAY_SET_UP : SAY_STARTING;
+    if (ask == ASK_FINGERS && !test) return SAY_FINGERS;
+    if (ask == ASK_GLASS && private_now && !test) return SAY_PRIVATE;
+    return ask == ASK_BENCH ? NULL : SAY_AGAIN;
+}
+
+/* A phone that has just started cannot say yet that nobody has set it up (its
+ * /data is still closed) and refuses its first key: wait for its first health
+ * check and 10 s more, for at most a minute. 1: try again. */
+static int wait_for_start(libusb_device_handle *h) {
+    static unsigned waited, more;
+    unsigned long access = 0, healthy = 0;
+    if (waited >= 60000 || read_req(h, 0x51) < 0 || !status_value("usb_access", &access) ||
+        !status_value("healthy", &healthy) || access == 2) return 0;
+    if (!healthy) more = 10000;
+    else if (!more) return 0;
+    else more -= 500;
+    if (!waited) fprintf(stderr, "Waiting for the phone to start…\n");
+    usleep(500000);
+    waited += 500;
+    return 1;
 }
 
 int main(int argc, char **argv) {
@@ -186,29 +255,37 @@ int main(int argc, char **argv) {
     }
 
     int rc = 0;
+    enum ask ask = ASK_ANY;
     if (strcmp(cmd, "wifi-health") == 0) {
         rc = dump_req(h, 0x57);
     } else if (strcmp(cmd, "status") == 0) {
         rc = dump_req(h, 0x51);
+        unsigned long access = 1, test = 0;
+        status_value("usb_test_image", &test);
+        if (rc == 0 && status_value("usb_access", &access) && access != 1 && !(access && test))
+            fprintf(stderr, "%s\n", access ? SAY_LOCKED : SAY_OFF);
     } else if (strcmp(cmd, "log") == 0) {
         rc = dump_req(h, 0x52);
     } else if (strcmp(cmd, "all") == 0) {
         rc = dump_req(h, 0x51);
-        if (rc == 0) {
+        if (rc == 0 && (rc = read_req(h, 0x52)) == 0) {
             printf("\n=== Kernel/Loader Log ===\n");
-            rc = dump_req(h, 0x52);
+            fwrite(text, 1, text_len, stdout);
         }
     } else if (strcmp(cmd, "touch") == 0 && argi + 3 < argc) {
         uint16_t x = (uint16_t)atoi(argv[argi + 1]);
         uint16_t y = (uint16_t)atoi(argv[argi + 2]);
         uint16_t down = (uint16_t)(atoi(argv[argi + 3]) ? 1 : 0);
+        ask = ASK_GLASS;
         rc = libusb_control_transfer(h, 0x40, 0x54, (uint16_t)((x & 0x7fff) | (down << 15)), y, NULL, 0, 1000);
         if (rc == 0) fprintf(stderr, "Injected touch (%u, %u, down=%u)\n", x, y, down);
     } else if (!strcmp(cmd, "route-speaker") || !strcmp(cmd, "route-auto")) {
+        ask = ASK_BENCH;
         rc = libusb_control_transfer(h, 0x40, 0x4e, !strcmp(cmd, "route-speaker"), 0x0400, NULL, 0, 1000);
     } else if (!strcmp(cmd, "mic-record") || !strcmp(cmd, "mic-stop") || !strcmp(cmd, "mic-play")) {
         uint16_t op = !strcmp(cmd, "mic-play") ? 0x0700 : 0x0600;
         uint16_t arg = !strcmp(cmd, "mic-record") ? 2 : 0;
+        ask = ASK_BENCH;
         rc = libusb_control_transfer(h, 0x40, 0x4e, arg, op, NULL, 0, 1000);
     } else if (strcmp(cmd, "fp") == 0 && argi + 1 < argc) {
         const char *sub = argv[argi + 1];
@@ -226,22 +303,27 @@ int main(int argc, char **argv) {
             rc = LIBUSB_ERROR_INVALID_PARAM;
             fprintf(stderr, "Usage: %s [--location HEX] fp [wakeup|enrol|cancel|identify|stop|delete ID|clear|sleep|ids]\n", argv[0]);
         } else {
+            if (op == 2 || op == 6 || op == 7) ask = ASK_FINGERS;
             rc = libusb_control_transfer(h, 0x40, 0x56, op, arg, NULL, 0, 1000);
             if (rc == 0) fprintf(stderr, "Sent fp cmd=%s (op=%u arg=%u)\n", sub, op, arg);
         }
     } else if (strcmp(cmd, "screenshot") == 0 && argi + 1 < argc) {
-        FILE *f = fopen(argv[argi + 1], "wb");
-        if (!f) { perror(argv[argi + 1]); rc = -1; }
-        else {
-            fprintf(f, "P6\n360 800\n255\n");
-            unsigned char row[1080];
-            for (uint16_t y = 0; y < 1600; y += 2) {
-                int got = libusb_control_transfer(h, 0xc0, 0x55, y, 0, row, sizeof(row), 1000);
-                if (got != (int)sizeof(row)) { rc = got < 0 ? got : LIBUSB_ERROR_IO; break; }
-                fwrite(row, 1, sizeof(row), f);
+        /* The file is written once the whole picture is here. */
+        static unsigned char picture[800][1080];
+        ask = ASK_GLASS;
+        for (uint16_t y = 0; y < 1600 && rc == 0; y += 2) {
+            int got = libusb_control_transfer(h, 0xc0, 0x55, y, 0, picture[y / 2], sizeof(picture[0]), 1000);
+            if (got != (int)sizeof(picture[0])) rc = got < 0 ? got : LIBUSB_ERROR_IO;
+        }
+        if (rc == 0) {
+            FILE *f = fopen(argv[argi + 1], "wb");
+            if (!f) { perror(argv[argi + 1]); rc = LIBUSB_ERROR_IO; }
+            else {
+                fprintf(f, "P6\n360 800\n255\n");
+                fwrite(picture, 1, sizeof(picture), f);
+                if (fclose(f)) { perror(argv[argi + 1]); rc = LIBUSB_ERROR_IO; }
+                else fprintf(stderr, "Saved 360x800 screenshot to %s\n", argv[argi + 1]);
             }
-            fclose(f);
-            if (rc == 0) fprintf(stderr, "Saved 360x800 screenshot to %s\n", argv[argi + 1]);
         }
     } else if (!strncmp(cmd, "bundle-push=", 12) || !strncmp(cmd, "data-push=", 10)) {
         /* bundle-push=NAME[:TITLE] < FILE.vbdl or data-push=RELPATH < FILE, as
@@ -252,6 +334,7 @@ int main(int argc, char **argv) {
         const int is_data = !strncmp(cmd, "data-push=", 10);
         const char *spec = is_data ? cmd + 10 : cmd + 12, *colon = strchr(spec, ':');
         const int provisioning = is_data && (!strcmp(spec, ".publish-code") || !strcmp(spec, ".publish-key"));
+        if (provisioning) ask = ASK_KEY;
         char full[192];
         int fl = is_data ? snprintf(full, sizeof full, "data/%s", spec)
                        : colon ? snprintf(full, sizeof full, "bundle/%.*s\t%s", (int)(colon - spec), spec, colon + 1)
@@ -263,7 +346,8 @@ int main(int argc, char **argv) {
         static unsigned char block[65536];
         size_t total = 0;
         unsigned char state[12];
-        int bulk = 0, active = 0;
+        int bulk = 0, active = 0, again = 0;
+        size_t n = 0;
         struct libusb_config_descriptor *cfg = NULL;
         /* macOS leaves a vendor-class device unconfigured: select the
          * configuration, which also starts the handset's bulk endpoint. */
@@ -280,20 +364,27 @@ int main(int argc, char **argv) {
         }
         struct timespec t0, t1;
         clock_gettime(CLOCK_MONOTONIC, &t0);
-        while (rc >= 0) {
-            size_t n = 0, got;
-            while (n < sizeof block && (got = fread(block + n, 1, sizeof block - n, stdin)) > 0) n += got;
+        for (;;) {
+            if (rc == LIBUSB_ERROR_PIPE && provisioning && !total && wait_for_start(h)) {
+                rc = 0;
+                again = 1;
+            }
+            if (rc < 0) break;
+            size_t got;
+            if (!again)
+                for (n = 0; n < sizeof block && (got = fread(block + n, 1, sizeof block - n, stdin)) > 0;) n += got;
+            again = 0;
             if (!n && !total) { fprintf(stderr, "%s: empty input\n", is_data ? "data-push" : "bundle-push"); rc = LIBUSB_ERROR_INVALID_PARAM; break; }
             if (n && bulk) {
                 int xfer = 0, w = libusb_control_transfer(h, 0x40, 0x4b, 0, 0, NULL, 0, 3000);
-                if (w < 0) { rc = w; break; }
+                if (w < 0) { rc = w; continue; }
                 w = libusb_bulk_transfer(h, 0x01, block, (int)n, &xfer, 5000);
-                if (w || xfer != (int)n) { fprintf(stderr, "\nbulk transfer failed (%d, %d of %zu)\n", w, xfer, n); rc = w ? w : LIBUSB_ERROR_IO; break; }
+                if (w || xfer != (int)n) { fprintf(stderr, "\nbulk transfer failed (%d, %d of %zu)\n", w, xfer, n); rc = w ? w : LIBUSB_ERROR_IO; continue; }
                 /* The handset's transfer ends at 64 KiB or at a short packet: a
                  * shorter block that fills its last packet needs an empty one. */
                 if (n < sizeof block && !(n % 512)) {
                     w = libusb_bulk_transfer(h, 0x01, block, 0, &xfer, 5000);
-                    if (w) { fprintf(stderr, "\nbulk end packet failed (%d)\n", w); rc = w; break; }
+                    if (w) { fprintf(stderr, "\nbulk end packet failed (%d)\n", w); rc = w; continue; }
                 }
             }
             for (size_t at = 0; !bulk && at < n && rc >= 0; at += 4096) {
@@ -301,29 +392,39 @@ int main(int argc, char **argv) {
                 int w = libusb_control_transfer(h, 0x40, 0x4a, (uint16_t)at, (uint16_t)(at >> 16), block + at, len, 3000);
                 if (w != len) rc = w < 0 ? w : LIBUSB_ERROR_IO;
             }
-            if (rc < 0) break;
-            if (libusb_control_transfer(h, 0xc0, 0x48, 0, 0, state, 12, 3000) != 12) { rc = LIBUSB_ERROR_IO; break; }
+            if (rc < 0) continue;
+            int w = libusb_control_transfer(h, 0xc0, 0x48, 0, 0, state, 12, 3000);
+            if (w != 12) { rc = w < 0 ? w : LIBUSB_ERROR_IO; continue; }
             uint32_t serial, done, result, fields[2] = {(uint32_t)total, (uint32_t)n};
             memcpy(&serial, state, 4);
             serial++;
             unsigned char commit[208] = {0};
             memcpy(commit, fields, 8);
             memcpy(commit + 8, full, (size_t)fl);
-            int w = libusb_control_transfer(h, 0x40, 0x49, 0, 0, commit, (uint16_t)(8 + fl), 3000);
-            if (w != 8 + fl) { rc = w < 0 ? w : LIBUSB_ERROR_IO; break; }
+            w = libusb_control_transfer(h, 0x40, 0x49, 0, 0, commit, (uint16_t)(8 + fl), 3000);
+            if (w != 8 + fl) { rc = w < 0 ? w : LIBUSB_ERROR_IO; continue; }
             for (int tries = 0;; tries++) {
-                if (libusb_control_transfer(h, 0xc0, 0x48, 0, 0, state, 12, 3000) == 12) {
+                w = libusb_control_transfer(h, 0xc0, 0x48, 0, 0, state, 12, 3000);
+                /* USB access went off before the block was taken: it never will be. */
+                if (w == LIBUSB_ERROR_PIPE) { rc = w; break; }
+                if (w == 12) {
                     memcpy(&done, state + 4, 4);
                     memcpy(&result, state + 8, 4);
-                    if (done == serial) { if (result) { fprintf(stderr, "\nThe Open Runtime refused the block at %zu\n", total); rc = LIBUSB_ERROR_IO; } break; }
+                    if (done == serial) {
+                        if (result == 2) rc = LIBUSB_ERROR_PIPE; /* not allowed */
+                        else if (result) { fprintf(stderr, "\nThe Open Runtime refused the block at %zu\n", total); rc = LIBUSB_ERROR_IO; }
+                        break;
+                    }
                 }
                 if (tries > 30000) { fprintf(stderr, "\nThe Open Runtime did not take the block at %zu\n", total); rc = LIBUSB_ERROR_TIMEOUT; break; }
                 usleep(1000);
             }
-            if (rc < 0 || !n) break;
+            if (rc < 0) continue;
+            if (!n) break;
             total += n;
             fprintf(stderr, "\r%zu KiB", total >> 10);
         }
+        if (rc < 0 && total) fputc('\n', stderr);
         clock_gettime(CLOCK_MONOTONIC, &t1);
         double secs = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
         if (rc >= 0 && provisioning) puts("Phone publishing code committed.");
@@ -343,8 +444,11 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Usage: %s [--location HEX] [list|status|wifi-health|log|all|touch X Y DOWN|fp ...|screenshot OUT|bundle-push=NAME[:TITLE] < FILE|data-push=RELPATH < FILE|mic-record|mic-stop|mic-play|reboot-bootloader|reboot]\n", argv[0]);
     }
 
-    if (rc < 0) fprintf(stderr, "%s: %s\n", cmd, libusb_error_name(rc));
+    /* Nothing refuses `status`: a stall there is a fault of the cable or the phone. */
+    const char *refused = rc == LIBUSB_ERROR_PIPE && strcmp(cmd, "status") ? why_refused(h, ask) : NULL;
+    if (refused) fprintf(stderr, "%s\n", refused);
+    else if (rc < 0) fprintf(stderr, "%s: %s\n", cmd, libusb_error_name(rc));
     libusb_close(h);
     libusb_exit(ctx);
-    return rc < 0 ? 1 : 0;
+    return refused ? 4 : rc < 0 ? 1 : 0;
 }
