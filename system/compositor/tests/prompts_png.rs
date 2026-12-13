@@ -2,7 +2,7 @@
 //! old look's, for a comparison by eye with the Faceplate reference (handoff/screens/owner-allow
 //! and owner-pair). Not part of `make test-unit`:
 //!
-//!   rustc --edition=2021 --test -O system/compositor/tests/prompts_png.rs -o build/tests/display/prompts
+//!   rustc --edition=2021 --test -O --cfg band_over_app system/compositor/tests/prompts_png.rs -o build/tests/display/prompts
 //!   build/tests/display/prompts --ignored          (writes build/tests/display/prompt-pictures/*.ppm)
 //!
 //! Under the prompt lies a stand-in for Studio's Home (white, its boxes #f0f0f0), the system
@@ -201,7 +201,9 @@ fn pictures() {
     }
     // a system of the owner's, with the longest name a manifest holds, and going back to the last
     for (ask, name) in [
-        (Ask::owner_os(7, b"Wilhelmina's MacBook Pro", *b"1A2B-3C4D"), "owner-os"),
+        (Ask::owner_os(7, trusted::CAP_OWNER_OS, b"Wilhelmina's MacBook Pro", *b"1A2B-3C4D"), "owner-os"),
+        (Ask::owner_os(7, trusted::CAP_OWNER_TRY, b"Wilhelmina's MacBook Pro", *b"1A2B-3C4D"), "owner-try"),
+        (Ask::new(7, trusted::CAP_OS_KEEP, b"", false), "os-keep"),
         (Ask::new(7, trusted::CAP_OS_BACK, b"", false), "os-back"),
     ] {
         draw(&ask, Some(true), &format!("studio-{name}"));

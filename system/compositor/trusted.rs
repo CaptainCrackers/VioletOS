@@ -61,6 +61,10 @@ pub const CAP_SCREEN_APP: u32 = 1 << 15;
 /// (server.rs `settle_owner`); the Open Runtime only asks for them and hears what came of it.
 pub const CAP_OWNER_OS: u32 = 1 << 16;
 pub const CAP_OS_BACK: u32 = 1 << 17;
+/// The same for trying the owner's system, which the next restart ends, and for keeping the one
+/// that is being tried.
+pub const CAP_OWNER_TRY: u32 = 1 << 18;
+pub const CAP_OS_KEEP: u32 = 1 << 19;
 pub const PAIR_NUMERIC: u8 = 1;
 pub const PAIR_JUST_WORKS: u8 = 2;
 pub const PAIR_PASSKEY: u8 = 3;
@@ -86,7 +90,11 @@ pub fn is_screen_share_cap(cap: u32) -> bool {
     cap == CAP_SCREEN_ONCE || cap == CAP_SCREEN_APP
 }
 pub fn is_system_cap(cap: u32) -> bool {
-    cap == CAP_OWNER_OS || cap == CAP_OS_BACK
+    is_owner_cap(cap) || cap == CAP_OS_BACK || cap == CAP_OS_KEEP
+}
+/// The prompts worded from the owner's manifest that waits in Storage.
+pub fn is_owner_cap(cap: u32) -> bool {
+    cap == CAP_OWNER_OS || cap == CAP_OWNER_TRY
 }
 
 /// A button on an overlay counts only for a press that began this long
@@ -821,7 +829,7 @@ pub struct Ask {
     /// CAP_PAIR: the six digits (ASCII; zeros for none) and which prompt (PAIR_*).
     pub code: [u8; 6],
     pub kind: u8,
-    /// CAP_OWNER_OS: the code of the key that signed the system, "XXXX-XXXX".
+    /// CAP_OWNER_OS and CAP_OWNER_TRY: the code of the key that signed the system, "XXXX-XXXX".
     pub key: [u8; 9],
     /// Who asked: 0 the Open Runtime, or the badge of the component that
     /// did (the Bluetooth service's pairing prompt). Only the asker may
@@ -851,9 +859,10 @@ impl Ask {
         a.kind = if matches!(kind, PAIR_NUMERIC | PAIR_JUST_WORKS | PAIR_PASSKEY) { kind } else { PAIR_JUST_WORKS };
         a
     }
-    /// The prompt for a system built on the Mac called `name`, and its key's code.
-    pub fn owner_os(pid: u32, name: &[u8], key: [u8; 9]) -> Ask {
-        let mut a = Ask::new(pid, CAP_OWNER_OS, name, false);
+    /// The prompt for a system built on the Mac called `name`, and its key's code: to install it
+    /// (CAP_OWNER_OS) or to try it (CAP_OWNER_TRY).
+    pub fn owner_os(pid: u32, cap: u32, name: &[u8], key: [u8; 9]) -> Ask {
+        let mut a = Ask::new(pid, cap, name, false);
         for (t, _) in a.title.iter_mut().zip(name).filter(|(_, &c)| c == b'\'') {
             // (Studio's type has its apostrophe; the system font leaves a space)
             *t = 0x92;

@@ -29,6 +29,11 @@ struct Systems {
     /// What an approval covers of the manifest that waits for one.
     manifest: Option<[u8; 224]>,
     approved: Option<[u8; 32]>,
+    /// That yes was to a try.
+    as_try: bool,
+    /// A try runs that has run well, and the person kept it.
+    held: bool,
+    kept: bool,
     /// The system before can be gone back to, and the person said so.
     back: bool,
     back_approved: bool,
@@ -381,11 +386,17 @@ impl Board for Phone {
             }
             (1, Some(b)) if trusted::sha256(&[&b]) == m.data => {
                 s.approved = Some(m.data);
+                s.as_try = m.value == 1;
                 Message::result(0)
             }
             (2, _) => Message::result(s.back as u32),
             (3, _) if s.back => {
                 s.back_approved = true;
+                Message::result(0)
+            }
+            (4, _) => Message::result(s.held as u32),
+            (5, _) if s.held => {
+                s.kept = true;
                 Message::result(0)
             }
             _ => Message::error(DENIED),
@@ -954,6 +965,37 @@ fn going_back_is_asked_only_when_there_is_a_system_to_go_back_to() {
     assert!(!p.systems.back_approved);
     assert_eq!(enter(&mut d, &mut p, "4826") & YES, YES);
     assert!(p.systems.back_approved && !p.systems.asked.contains(&1));
+}
+
+#[test]
+fn a_try_is_approved_as_one_and_kept_without_the_passcode() {
+    let (mut d, mut p) = phone(Some("4826"));
+    p.systems.manifest = Some(owners_manifest("Studio Mac", 7));
+    p.systems.held = true;
+    for cap in [trusted::CAP_OWNER_TRY, trusted::CAP_OS_KEEP] {
+        assert_eq!(ask_system(&mut d, &mut p, cap), DENIED, "locked");
+    }
+    sync(&mut d, &mut p, SYNC_FOCUSED, "");
+    enter(&mut d, &mut p, "4826");
+    // Trying: the Mac's name, its key and the passcode, as for an install, and Storage hears which.
+    for (cap, as_try) in [(trusted::CAP_OWNER_TRY, true), (trusted::CAP_OWNER_OS, false)] {
+        assert_eq!(ask_system(&mut d, &mut p, cap), OK);
+        assert_eq!((d.ui.prompt.unwrap().title(), d.ui.prompt.unwrap().key[4]), (&b"Studio Mac"[..], b'-'));
+        assert_eq!(press(&mut d, &mut p, trusted::ALLOW), 0);
+        assert_eq!(enter(&mut d, &mut p, "4826") & YES, YES);
+        assert_eq!((p.systems.approved.take().is_some(), p.systems.as_try), (true, as_try));
+    }
+    // Keeping: the person's button on Display's own prompt, and no more.
+    assert_eq!(ask_system(&mut d, &mut p, trusted::CAP_OS_KEEP), OK);
+    assert_eq!((press(&mut d, &mut p, trusted::DENY), p.systems.kept), (EV_ANSWER, false));
+    assert_eq!(ask_system(&mut d, &mut p, trusted::CAP_OS_KEEP), OK);
+    assert_eq!((press(&mut d, &mut p, trusted::ALLOW), p.systems.kept, mode(&mut d, &mut p)), (YES, true, Mode::App));
+    // Nothing to keep: no prompt. Gone by the time of the answer: not kept, and not told so.
+    p.systems.kept = false;
+    assert_eq!(ask_system(&mut d, &mut p, trusted::CAP_OS_KEEP), OK);
+    p.systems.held = false;
+    assert_eq!((press(&mut d, &mut p, trusted::ALLOW), p.systems.kept), (EV_ANSWER, false));
+    assert_eq!(ask_system(&mut d, &mut p, trusted::CAP_OS_KEEP), INVALID);
 }
 
 #[test]

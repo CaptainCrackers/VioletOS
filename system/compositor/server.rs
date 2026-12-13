@@ -652,8 +652,10 @@ enum SystemStage {
 #[derive(Clone, Copy)]
 struct SystemAsk {
     pid: u32,
-    /// The SHA-256 of the manifest the prompt was worded from; None: going back.
-    manifest: Option<[u8; 32]>,
+    /// Which of trusted.rs `is_system_cap`'s.
+    cap: u32,
+    /// The SHA-256 of the manifest the prompt was worded from, for the two worded from one.
+    manifest: [u8; 32],
     stage: SystemStage,
 }
 
@@ -802,7 +804,7 @@ pub struct Display {
     brightness: u8,
     /// Ephemeral user-authorized screen share grant bound to a foreground pid.
     screen_share: Option<ScreenShare>,
-    /// The person is being asked about a whole system (CAP_OWNER_OS, CAP_OS_BACK).
+    /// The person is being asked about a whole system (trusted.rs `is_system_cap`).
     system: Option<SystemAsk>,
     snapshot: Snapshot,
     /// Biometric unlock state (user toggle persisted in Settings, enabled when unlocked).
@@ -2060,15 +2062,16 @@ impl Display {
         }
     }
 
-    /// The prompt to install the owner's system that waits in Storage, or to go back to the one
-    /// before. The Open Runtime has no say in what it says: the Mac's name and the key's code are
-    /// read from the manifest in Storage, and the yes is for that manifest alone. DENIED: not now
+    /// The prompt to install or try the owner's system that waits in Storage, to keep the one that
+    /// is being tried, or to go back to the one before. The Open Runtime has no say in what it
+    /// says: the Mac's name and the key's code are read from the manifest in Storage, and the yes
+    /// is for that manifest alone. DENIED: not now
     /// (locked, asleep, another prompt or the pad is up); INVALID: Storage holds nothing to ask about.
     fn ask_system(&mut self, hw: &mut impl Board, pid: u32, cap: u32) -> Result<(), u32> {
         if pid == 0 || !self.focused || self.off || self.system.is_some() || self.ui.mode() != Mode::App {
             return Err(DENIED);
         }
-        let (ask, manifest) = if cap == trusted::CAP_OWNER_OS {
+        let (ask, manifest) = if trusted::is_owner_cap(cap) {
             let mut bytes = [0u8; ota::OWNER_BLOCK];
             // (40 bytes a message: the last starts early enough to end with the manifest)
             for k in 0..bytes.len().div_ceil(40) {
@@ -2081,18 +2084,19 @@ impl Display {
             }
             let sha256 = |b: &[u8]| trusted::sha256(&[b]);
             let owner = ota::owner_block(&bytes).ok_or(INVALID)?;
-            (Ask::owner_os(pid, owner.name().as_bytes(), owner.code(sha256)), Some(sha256(&bytes)))
+            (Ask::owner_os(pid, cap, owner.name().as_bytes(), owner.code(sha256)), sha256(&bytes))
         } else {
-            let r = hw.owner_os(Message::new(STORAGE_OWNER_OS + 2, 0, 0));
+            let possible = if cap == trusted::CAP_OS_KEEP { 4 } else { 2 };
+            let r = hw.owner_os(Message::new(STORAGE_OWNER_OS + possible, 0, 0));
             if r.op != OK || r.value != 1 {
                 return Err(INVALID);
             }
-            (Ask::new(pid, cap, b"", false), None)
+            (Ask::new(pid, cap, b"", false), [0; 32])
         };
         if !self.ui.ask(ask) {
             return Err(DENIED);
         }
-        self.system = Some(SystemAsk { pid, manifest, stage: SystemStage::Asked });
+        self.system = Some(SystemAsk { pid, cap, manifest, stage: SystemStage::Asked });
         // The answer to the prompt before, not collected yet, is not this one's.
         if self.answered == pid {
             self.answered = 0;
@@ -2113,7 +2117,9 @@ impl Display {
     /// The prompt about a whole system, from its answer on: the passcode, then Storage is told,
     /// and only when Storage took it does the Open Runtime hear yes. Storage takes it only for the
     /// manifest the prompt was worded from. The phone locking, the screen going off, a built-in
-    /// app in front or the pad's CANCEL is a no.
+    /// app in front or the pad's CANCEL is a no. Keeping the system being tried asks for no
+    /// passcode: that very image was allowed with it, nothing is installed or erased, and Settings
+    /// still goes back. Storage marks the slot then and there, so that yes means it is kept.
     fn settle_system(&mut self, hw: &mut impl Board) {
         let Some(s) = self.system.as_mut() else { return };
         let here = !self.ui.pass.locked && self.focused && !self.off;
@@ -2121,7 +2127,8 @@ impl Display {
         if here && s.stage == SystemStage::Asked && step.is_none() && self.ui.prompt.is_some_and(|p| trusted::is_system_cap(p.cap)) {
             return;
         }
-        if here && s.stage == SystemStage::Allowed && self.ui.pass.approve() {
+        let keep = s.cap == trusted::CAP_OS_KEEP;
+        if here && s.stage == SystemStage::Allowed && !keep && self.ui.pass.approve() {
             s.stage = SystemStage::Passcode;
             return;
         }
@@ -2129,15 +2136,21 @@ impl Display {
             return;
         }
         let yes = match s.stage {
-            SystemStage::Allowed => !self.ui.pass.is_set(),
+            SystemStage::Allowed => keep || !self.ui.pass.is_set(),
             SystemStage::Confirmed => true,
             _ => false,
         };
         let s = *s;
         self.withdraw(s.pid);
         let allow = here && yes && {
-            let mut m = Message::new(STORAGE_OWNER_OS + if s.manifest.is_some() { 1 } else { 3 }, 0, 0);
-            m.data = s.manifest.unwrap_or_default();
+            let (request, value) = match s.cap {
+                trusted::CAP_OWNER_OS => (1, 0),
+                trusted::CAP_OWNER_TRY => (1, 1),
+                trusted::CAP_OS_KEEP => (5, 0),
+                _ => (3, 0),
+            };
+            let mut m = Message::new(STORAGE_OWNER_OS + request, 0, value);
+            m.data = s.manifest;
             hw.owner_os(m).op == OK
         };
         self.events = self.events & !EV_ALLOW | EV_ANSWER | if allow { EV_ALLOW } else { 0 };

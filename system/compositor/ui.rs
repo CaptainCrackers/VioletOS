@@ -650,15 +650,30 @@ fn pair_prompt<B: Hardware>(p: &mut Pen<B>, ask: &Ask) {
     prompt_keys(p, b"CANCEL", b"PAIR");
 }
 
-/// Installing a system the owner built (the Mac it comes from and its key's
-/// code, as the Mac shows it) or going back to the one before, and what it does.
+/// Installing or trying a system the owner built (the Mac it comes from and its key's
+/// code, as the Mac shows it), keeping the one tried or going back to the one before, and
+/// what it does.
 fn system_prompt<B: Hardware>(p: &mut Pen<B>, ask: &Ask) {
     let y = PROMPT_Y;
-    if ask.cap == trusted::CAP_OWNER_OS {
-        p.centered(y + 90, b"INSTALL A SYSTEM FROM", 3, INK);
+    if ask.cap == trusted::CAP_OS_KEEP {
+        p.centered(y + 120, b"KEEP THIS", 4, INK);
+        p.centered(y + 170, b"SYSTEM", 4, INK);
+        p.centered(y + 310, b"IT WILL START FROM NOW ON.", 2, INK);
+        p.centered(y + 340, b"YOU CAN STILL GO BACK.", 2, INK);
+        return prompt_keys(p, b"NOT NOW", b"KEEP");
+    }
+    if trusted::is_owner_cap(ask.cap) {
+        let tried = ask.cap == trusted::CAP_OWNER_TRY;
+        let lead: &[u8] = if tried { b"TRY A SYSTEM FROM" } else { b"INSTALL A SYSTEM FROM" };
+        p.centered(y + 90, lead, 3, INK);
         p.centered(y + 130, mac_name(ask), 4, INK);
         p.centered(y + 195, b"CODE", 3, INK);
         p.centered(y + 230, &ask.key, 7, ACCENT);
+        if tried {
+            p.centered(y + 310, b"IT RUNS ONCE. RESTARTING AGAIN GOES BACK.", 2, INK);
+            p.centered(y + 340, b"FILES YOU CHANGE STAY.", 2, INK);
+            return prompt_keys(p, b"DENY", b"ALLOW");
+        }
         p.centered(y + 310, b"IT REPLACES VIOLETOS ON THIS PHONE.", 2, INK);
     } else {
         p.centered(y + 120, b"GO BACK TO THE", 4, INK);
@@ -705,6 +720,9 @@ const WHY_SHARE: u32 = 143;
 const SYSTEM_INK: u32 = 0xff17_1717;
 const SYSTEM_PRINT: u32 = 0xffc5_c5c5;
 const DONT_ALLOW: &[u8] = b"Don\x92t allow";
+/// What trying a system means.
+#[cfg(band_over_app)]
+const TRY_WHY: &[u8] = b"It starts at the next restart. The one after brings back the system you have now. Files you change stay.";
 
 /// The type (prompt_type.rs): the question 17/22, why 14/20, the keys 15/20, the band's 14/20,
 /// a pairing's figures 50/52 (tracked 0.02 em, 2 px). The reference's Inter Variable sets its
@@ -740,6 +758,13 @@ fn studio_prompt<B: Hardware>(p: &mut Pen<B>, ask: &Ask, scrim: bool, lift: u32)
     if ask.cap == trusted::CAP_OWNER_OS {
         let n = join(&mut line, &[b"Install a system from ", mac_name(ask), b"?"]);
         return studio_card(p, false, &line[..n], b"It replaces VioletOS on this phone. Your files stay.", None, Some(&ask.key), [b"Allow", DONT_ALLOW], lift);
+    }
+    if ask.cap == trusted::CAP_OWNER_TRY {
+        let n = join(&mut line, &[b"Try a system from ", mac_name(ask), b"?"]);
+        return studio_card(p, false, &line[..n], TRY_WHY, None, Some(&ask.key), [b"Allow", DONT_ALLOW], lift);
+    }
+    if ask.cap == trusted::CAP_OS_KEEP {
+        return studio_card(p, false, b"Keep this system?", b"It will start from now on. You can still go back in Settings.", None, None, [b"Keep", b"Not now"], lift);
     }
     if ask.cap == trusted::CAP_OS_BACK {
         return studio_card(p, false, b"Go back to the previous system?", b"The phone restarts. Your files stay.", None, None, [b"Allow", DONT_ALLOW], lift);
