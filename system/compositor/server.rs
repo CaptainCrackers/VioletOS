@@ -339,7 +339,7 @@ struct Job {
     /// reaches, and its print.
     band: bool,
     band_rows: u32,
-    ink: u32,
+    palette: ui::HeaderColors,
     voice: ui::VoiceRender,
     /// What the composition left (the app's pixels under the liquid).
     left: Rect,
@@ -380,7 +380,7 @@ impl Job {
     const EMPTY: Job = Job {
         band: false,
         band_rows: 0,
-        ink: 0,
+        palette: ui::HeaderColors::INITIAL,
         voice: ui::VoiceRender::ZERO,
         left: Rect::new(0, 0, 0, 0),
         drop: false,
@@ -478,6 +478,12 @@ impl IslandState {
 
 #[derive(Clone, Copy, Default)]
 struct VoiceState {
+    style: ui::VoiceStyle,
+    three: bool,
+    reduced: bool,
+    connecting: bool,
+    thinking: bool,
+    history_ms: f32,
     out_history: [u8; 12],
     in_history: [u8; 12],
     active: bool,
@@ -500,7 +506,12 @@ impl VoiceState {
         self.dirty = true;
     }
 
-    fn update(&mut self, flags: u8, out_u8: u8, in_u8: u8) {
+    fn update(&mut self, flags: u8, out_u8: u8, in_u8: u8, look: u8, island: u8) {
+        self.style = ui::VoiceStyle::decode(look);
+        self.reduced = look & 64 != 0;
+        self.connecting = look & 128 != 0;
+        self.three = island & 128 != 0;
+        self.thinking = island & 3 == ui::PHASE_THINKING;
         let active = flags & VOICE_ACTIVE != 0;
         let muted = flags & VOICE_MUTED != 0;
         if active != self.active || muted != self.muted {
@@ -515,31 +526,28 @@ impl VoiceState {
                 self.in_env = 0.0;
             }
         }
-        if active {
-            self.out_history.rotate_left(1);
-            self.out_history[11] = out_u8;
-            self.in_history.rotate_left(1);
-            self.in_history[11] = if muted { 0 } else { in_u8 };
-            // the bars are these histories: they moved
-            self.dirty = true;
-        } else {
-            self.out_history = [0; 12];
-            self.in_history = [0; 12];
+        if !active || self.connecting {
+            self.out_history.fill(0);
+            self.in_history.fill(0);
+            self.out_env = 0.;
+            self.in_env = 0.;
+            self.history_ms = 0.;
+        } else if muted {
+            self.in_history.fill(0);
         }
+        self.dirty |= active;
         self.active = active;
         self.muted = muted;
-        self.out_target = if active { out_u8 as f32 * (1.0 / 255.0) } else { 0.0 };
-        self.in_target = if active && !muted { in_u8 as f32 * (1.0 / 255.0) } else { 0.0 };
+        self.out_target = if active && !self.connecting { out_u8 as f32 * (1.0 / 255.0) } else { 0.0 };
+        self.in_target = if active && !muted && !self.connecting { in_u8 as f32 * (1.0 / 255.0) } else { 0.0 };
     }
 
     fn animating(&self) -> bool {
         self.active || self.out_env > 0.002 || self.in_env > 0.002 || self.flash_env > 0.01
     }
 
-    /// The envelopes and the tap's flash a frame on. `glow`: the band draws the glow they shape
-    /// (its own ground, band_app), so it is to be drawn again; over the app the band shows only
-    /// the bars, which change with `update` (agent-5: it was reprinted at every call).
-    fn step(&mut self, now: u64, glow: bool) {
+    /// Animation is timed by Display, independent of app refresh and SYNC frequency.
+    fn step(&mut self, now: u64) {
         if !self.animating() {
             return;
         }
@@ -562,7 +570,7 @@ impl VoiceState {
                 self.flash_env = 0.0;
                 self.flash_ear = 0;
             }
-            self.dirty |= glow;
+            self.dirty = true;
         }
         let step_env = |env: &mut f32, level: f32| {
             let target = ui::sqrtf(level.clamp(0.0, 1.0));
@@ -579,11 +587,26 @@ impl VoiceState {
         } else {
             self.in_env = 0.0;
         }
-        self.dirty |= glow;
+        if self.active {
+            self.history_ms += dt_ms;
+            while self.history_ms >= 1000. / 30. {
+                self.history_ms -= 1000. / 30.;
+                self.out_history.rotate_left(1);
+                self.out_history[11] = (self.out_env * 255.) as u8;
+                self.in_history.rotate_left(1);
+                self.in_history[11] = (self.in_env * 255.) as u8;
+            }
+            self.dirty = true;
+        }
     }
 
     fn render(&self) -> ui::VoiceRender {
         ui::VoiceRender {
+            style: self.style,
+            connecting: self.connecting,
+            reduced: self.reduced,
+            three: self.three,
+            thinking: self.thinking,
             out_history: self.out_history,
             in_history: self.in_history,
             active: self.active,
@@ -608,6 +631,7 @@ pub struct Display {
     over_app: bool,
     /// True once transparent ARGB8888 overlay pixels have been painted into `SCANOUT` while `open_layer_alpha()`.
     alpha_band_live: bool,
+    printed_rows: u32,
     /// Pixel V10 dual-ear top voice glow animation state.
     voice: VoiceState,
     /// The island between the agent's two sides (round 22).
@@ -631,7 +655,7 @@ pub struct Display {
     drop_force: bool,
     band_dirty: bool,
     /// The band's print (`band_ink`) as last worked out.
-    ink: u32,
+    palette: ui::HeaderColors,
     /// The panel's frames: the one the overlays moved in last (stepped), the one they were
     /// printed in last, and a print waiting for the beam to leave its rows (when to come back).
     pace: Pace,
@@ -762,6 +786,7 @@ impl Display {
             drawn_band: None,
             over_app: false,
             alpha_band_live: false,
+            printed_rows: BAND_H,
             voice: VoiceState::default(),
             island: IslandState::default(),
             edge: ui::Edge::new(),
@@ -774,7 +799,7 @@ impl Display {
             drop_dirty: false,
             drop_force: false,
             band_dirty: true,
-            ink: ui::band_ink(|_, _| 0xffff_ffff, 0),
+            palette: ui::HeaderColors::INITIAL,
             pace: Pace::new(),
             frame_now: 0,
             stepped_frame: 0,
@@ -1330,7 +1355,7 @@ impl Display {
             if moving {
                 // (with a beam, a moment into the frame: once it has left the band's and the
                 // edge's rows, which then print at once, the liquid's further down still ahead of it)
-                let lead = if self.pace.lines > 0 { (BAND_H + display::BEAM_MARGIN) as u64 * self.pace.line_ns() } else { 0 };
+                let lead = if self.pace.lines > 0 { (self.comp.top_rows.max(BAND_H) + display::BEAM_MARGIN) as u64 * self.pace.line_ns() } else { 0 };
                 let next = self.printed_frame.max(self.stepped_frame) + self.pace.period + lead;
                 let at_ns = if self.print_at > now { self.print_at.min(next) } else { next };
                 at((at_ns.saturating_sub(now).div_ceil(1_000_000) as u32).clamp(1, ISLAND_ANIM_MS));
@@ -1475,7 +1500,7 @@ impl Display {
             hw.set_brightness(self.brightness);
         }
         self.front_pid = u32::from_le_bytes([m.tail[0], m.tail[1], m.tail[2], m.tail[3]]);
-        self.voice.update(m.tail[4], m.tail[5], m.tail[6]);
+        self.voice.update(m.tail[4], m.tail[5], m.tail[6], m.tail[7], m.data[31]);
         self.island.update([m.data[28], m.data[29], m.data[30], m.data[31]], m.tail[4] & VOICE_ACTIVE != 0);
         self.drop_top = m.tail[7] & 1 != 0;
         self.key_home = m.tail[7] & 4 != 0;
@@ -2066,8 +2091,13 @@ impl Display {
         self.over_app = cfg!(band_over_app) && mode == Mode::App && (!hw.has_open_layer() || hw.open_layer_alpha());
         self.comp.scene.set_band(BAND_H);
         self.comp.scene.set_under(self.over_app);
+        self.comp.top_rows = if self.over_app && self.voice.active && self.voice.style == ui::VoiceStyle::Edge {
+            ui::CORNER_ROWS
+        } else {
+            0
+        };
         if mode == Mode::App && self.focused && !self.off {
-            self.voice.step(now, !self.over_app);
+            self.voice.step(now);
         }
         // the panel's frame now: over the app, what moves on its own (the edge, the liquid) moves
         // once a frame, and is printed once a frame (agent-9)
@@ -2418,12 +2448,15 @@ impl Display {
         if self.drawn_band != Some(band) {
             self.band_dirty = true;
         }
+        // An Agent reveal normally draws only the expanding shape. With live voice
+        // or privacy lamps, reconstruct the top from the clean source on every frame.
         let launching = self.droplet.phase == ui::droplet::LAUNCH;
+        let keep_header = alpha_layer && (self.voice.active || self.band.indicators != 0);
         let left = self.comp.overlay_left;
         let top = self.comp.top_wanted;
         let ring_left = self.comp.ring_left;
         // (pouring, the band's rows wait for the fade: they do not make a print that cannot wait)
-        let app = !left.is_empty() || (top && !launching) || ring_left;
+        let app = !left.is_empty() || (top && (!launching || keep_header)) || ring_left;
         let force = self.drop_force || entering_alpha;
         let due = (self.band_dirty || self.drop_dirty) && (self.pace.after(self.frame_now, self.printed_frame) || (self.print_at != 0 && now >= self.print_at));
         if !app && !force && !due {
@@ -2437,9 +2470,11 @@ impl Display {
         let job = job_buf();
         // (pouring, the band's rows are not given back: the surface holds the agent's page by
         // now, and the pour covers them as it comes, agent-7; they are when it fades)
-        job.band = band_want && !launching;
-        job.band_rows = BAND_H;
-        job.ink = self.ink;
+        job.band = if launching { keep_header } else { band_want };
+        // Restore the old extra rows once on end/style change, even on a still app.
+        let rows_rendered = BAND_H.max(self.comp.top_rows);
+        job.band_rows = rows_rendered.max(self.printed_rows);
+        job.palette = self.palette;
         job.voice = self.voice.render();
         job.left = left;
         // (a closing that waits keeps the screen as it is: nothing of it moves until it goes)
@@ -2458,7 +2493,7 @@ impl Display {
         job.dn = if drawn_now { ui::dots_box(&self.droplet) } else { None };
         job.dw = if was { ui::dots_box(printed()) } else { None };
         job.buf = buf;
-        job.alpha_overlay = alpha_layer && !launching;
+        job.alpha_overlay = alpha_layer;
         job.cached = hw.open_surface_rows(buf, 0, 0).is_some();
         let (jb, jd) = (job.band, job.drop);
         // its rows: the band's, and the liquid's as it stands and as it was printed
@@ -2481,7 +2516,7 @@ impl Display {
             }
         }
         if alpha_layer {
-            hw.set_overlay_height(BAND_H.max(drop_span.1).min(H));
+            hw.set_overlay_height(rows_rendered.max(drop_span.1).min(H));
         }
         // what is printed over reads what lies under it: the buffer as it will be shown (and
         // extends alpha clear below BAND_H if `dma_h > BAND_H`)
@@ -2492,9 +2527,9 @@ impl Display {
             if was { ui::reach_columns(printed(), &mut c[1]) } else { c[1].fill(0.0) }
         }
         // the band's print, worked out once a print from what will lie under it (agent-5)
-        if jb {
-            job.ink = self.band_ink(hw, job);
-            self.ink = job.ink;
+        if jb || (launching && jd) {
+            job.palette = self.header_colors(hw, job);
+            self.palette = job.palette;
         }
         let t0 = hw.ticks();
         let mut pixels = 0u64;
@@ -2558,6 +2593,7 @@ impl Display {
             hw.scanout_wrote(Rect::new(0, rows.0, W, rows.1));
         }
         if band_done {
+            self.printed_rows = rows_rendered;
             self.band_dirty = false;
             self.drawn_band = Some(band);
             self.comp.top_wanted = false;
@@ -2668,25 +2704,21 @@ impl Display {
         }
     }
 
-    /// The band's print for this one (`band_ink`): from what will lie under it, the app's own
-    /// pixels with the liquid over them, read from the app's surface (scanout only on a board
-    /// that does not let Display read the surface). Pouring, the pour where it stands.
-    fn band_ink<B: Board>(&self, hw: &mut B, j: &Job) -> u32 {
+    /// Use the submitted surface, including a pending hardware flip, never a
+    /// previously painted header. Account for the Agent reveal in the same pass.
+    fn header_colors<B: Board>(&self, hw: &mut B, j: &Job) -> ui::HeaderColors {
         let d = &self.droplet;
-        let colour = d.colour();
         let near = j.now && d.alpha() > 0.0 && d.bounds().1 < 48;
-        let cover = |x: u32, y: u32| if near { d.cover(x, y) } else { 0.0 };
-        if j.launching {
-            let last = if self.ink == ui::LIGHT_INK { 0xff20_2020 } else { 0xffe0_e0e0 };
-            return ui::band_ink(|x, y| mix_px(last, colour, cover(x, y)), self.ink);
-        }
+        let resolve = |s: &[u32]| ui::header_colors(|x, y| {
+            let bg = s.get((y * W + x) as usize).copied().unwrap_or(0);
+            if near { mix_px(bg, d.colour(), d.cover(x, y)) } else { bg }
+        }, self.palette, self.band.studio, self.band.ground);
         if j.cached {
             if let Some(s) = hw.open_surface_rows(j.buf, 16, 48) {
-                return ui::band_ink(|x, y| mix_px(s.get((y * W + x) as usize).copied().unwrap_or(0), colour, cover(x, y)), self.ink);
+                return resolve(s);
             }
         }
-        let s = hw.scanout();
-        ui::band_ink(|x, y| mix_px(s.get((y * W + x) as usize).copied().unwrap_or(0), colour, cover(x, y)), self.ink)
+        resolve(hw.scanout())
     }
 
     /// One row of an overlay print: the columns that change on it (the band's whole row, what
@@ -2780,7 +2812,7 @@ impl Display {
         let cw = if j.top { Some(&c[1][..]) } else { None };
         let row = row_buf();
         let clip = Rect::new(a, y, b, y + 1);
-        if j.launching {
+        if j.launching && !(j.band && y < j.band_rows) {
             // over what scanout shows: the pour covers more of it each frame, each pixel it now
             // covers whole in its colour, its edge's pixel worked out of what lay under it
             let (colour, was_colour) = (self.droplet.colour() & 0x00ff_ffff, printed().colour() & 0x00ff_ffff);
@@ -2799,6 +2831,13 @@ impl Display {
                     let cur = hw.scanout().get((y * W + x) as usize).copied().unwrap_or(0);
                     if now <= 0.0 { cur } else { ui::regrow(cur, was_colour, if j.was { cover(x, sw, cw) * walpha } else { 0.0 }, colour, now) }
                 };
+            }
+            // On copied scanout the old page is already visible, including its
+            // corners. Redraw the foreground only where the advancing reveal
+            // replaced those pixels. Never expose the next app ahead of it.
+            if y < j.band_rows && (j.voice.active || self.band.indicators != 0) {
+                let mut pen = Pen { hw: &mut *hw, clip, row: Some((y, &mut row[..])) };
+                ui::paint_header(&mut pen, self.band.status, self.band.indicators, &j.voice, j.palette, self.band.studio, self.band.ground);
             }
             hw.put_row(y, a, &row[a as usize..b as usize]);
         } else if j.alpha_overlay {
@@ -2841,23 +2880,10 @@ impl Display {
             return;
         }
         let band_row = y < j.band_rows;
-        // Fade scrolled content into the active ground when its light/dark polarity matches `j.ink`.
-        let fade = if self.band.studio {
-            match self.band.ground {
-                Some(g) if (ui::luma(g) < 128) == (ui::luma(j.ink) >= 128) => Some(g & 0x00ff_ffff),
-                None if ui::luma(j.ink) < 128 => Some(0x00ff_ffff),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        if band_row && !self.edge_on {
-            if let Some(rgb) = fade {
+        if band_row && y < BAND_H && !j.launching {
+            if let Some(rgb) = j.palette.fade {
                 ui::head_fade_in(pen, y, rgb);
             }
-            ui::paint_over_on(pen, self.band.status, self.band.indicators, &j.voice, j.ink, self.band.studio, self.band.ground);
-        } else if band_row {
-            ui::screen_share_lamp(pen, self.band.indicators);
         }
         ui::paint_edge(pen, &self.edge);
         if j.hold {
@@ -2869,6 +2895,9 @@ impl Display {
         } else if j.now {
             let dots = j.dn.is_some_and(|b| y >= b.1 && y < b.3);
             ui::paint_droplet(pen, &self.droplet, &j.on, cols, dots, !self.edge.visible());
+        }
+        if band_row {
+            ui::paint_header(pen, self.band.status, self.band.indicators, &j.voice, j.palette, self.band.studio, self.band.ground);
         }
     }
 

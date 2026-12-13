@@ -1292,6 +1292,12 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
   }
   if (fg_mdss_ro_mapped) {
     unsigned hw_st = *(volatile unsigned *)(FG_VA_MDSS_HW_RO + 0x010u);
+    if (fg_mdss_root_mapped) {
+      unsigned pipes = *(volatile unsigned *)(FG_VA_MDSS_CTL0 + 0xfcu);
+      unsigned dma_h = *(volatile unsigned *)(FG_VA_MDSS_DMA0_RO + 0x0cu) >> 16;
+      unsigned dma_addr = *(volatile unsigned *)(FG_VA_MDSS_DMA0_RO + 0x14u);
+      p = fg_append_kv(dst, p, cap, "mdss_header  ", ((unsigned long)pipes << 32) | (dma_h << 8) | (dma_addr == FG_PA_FB1 ? 2u : dma_addr == FG_PA_FB ? 1u : 0u));
+    }
     unsigned fc = *(volatile unsigned *)(FG_VA_MDSS_INTF1_RO + 0x8acu);
     p = fg_append_kv(dst, p, cap, "mdss_hw_fc   ", ((unsigned long)hw_st << 32) | fc);
   }
@@ -1493,13 +1499,18 @@ static void fg_handle_setup(void) {
               row_va = (unsigned long)(FG_VA_OPEN_SURF_BASE + idx * SURFACE_STEP) +
                        (unsigned long)wVal * 720ul * 4ul;
             }
-            if ((pipe_act & 1u) && fg_mdss_ro_mapped) {
+            /* CTL_FETCH_PIPE_ACTIVE can read zero while the app plane and
+             * DMA0 header are live (fogona). Display publishes the active
+             * dual-plane state separately. Only accept known scanout buffers. */
+            unsigned dual = fg_disp_status_mapped && fg_disp_status && (fg_disp_status[2] & 128u);
+            if (((pipe_act & 1u) || dual) && fg_mdss_ro_mapped) {
               unsigned dma0_out_y = (*(volatile unsigned *)(FG_VA_MDSS_DMA0_RO + 0x10u) >> 16) & 0xffffu;
               unsigned dma0_out_h = (*(volatile unsigned *)(FG_VA_MDSS_DMA0_RO + 0x0cu) >> 16) & 0xffffu;
               if (wVal >= dma0_out_y && wVal < dma0_out_y + dma0_out_h) {
                 unsigned dma0_addr = *(volatile unsigned *)(FG_VA_MDSS_DMA0_RO + 0x14u);
                 unsigned fb_va = (fg_fb1_top_mapped && dma0_addr == FG_PA_FB1) ? FG_VA_FB1_TOP : FG_VA_FB_TOP;
-                overlay_va = (unsigned long)fb_va + (unsigned long)(wVal - dma0_out_y) * 720ul * 4ul;
+                if (dma0_addr == FG_PA_FB || (fg_fb1_top_mapped && dma0_addr == FG_PA_FB1))
+                  overlay_va = (unsigned long)fb_va + (unsigned long)(wVal - dma0_out_y) * 720ul * 4ul;
               }
             }
           } else if ((vig0_addr & 0xff000000u) == 0xd6000000u && wVal < vig0_out_y &&

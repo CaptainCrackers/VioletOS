@@ -429,6 +429,9 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             "-Cpanic=abort",
             "-Copt-level=s" if name == "open" and arch == "aarch64" and target == "moto" else
             "-Copt-level=z" if name in ("open", "sentinel", "procmgr", "net", "bluetooth", "files")
+            # Preview draws the full handset overlay. Use the same size profile as
+            # the Play display to keep the catalog inside the QEMU root window.
+            or (target == "qemu" and name == "display" and env_snapshot.get("VIOLET_PHONE_BAND") == "1")
             or (arch == "aarch64" and target == "moto")
             or (arch == "aarch32" and name in ("runtime", "display", "storage", "radio", "audio", "touch", "power", "camera", "launcher"))
             or (target == "fogona" and name in ("fingerprint", "power", "touch", "storage", "radio", "display", "camera", "audio")) else "-Copt-level=s",

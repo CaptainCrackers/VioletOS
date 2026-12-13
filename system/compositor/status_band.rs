@@ -195,27 +195,57 @@ fn glyph_over(p: &mut Pen<impl Hardware>, at: usize, w: usize, h: usize, x: u32,
     }
 }
 
-fn voice_bars(p: &mut Pen<impl Hardware>, x: u32, levels: &[u8; 12], color: u32) {
-    for (index, level) in levels.iter().copied().enumerate() {
-        let height = (u32::from(level) * 40 / 255).max(if index == 11 { 6 } else { 0 });
-        if height == 0 {
-            continue;
+#[path = "voice_corners.rs"]
+mod voice_corners;
+pub use voice_corners::{VoiceStyle, CORNER_ROWS};
+
+#[derive(Clone, Copy)]
+pub struct HeaderColors {
+    pub left: u32,
+    pub accent: u32,
+    pub right: u32,
+    pub fade: Option<u32>,
+}
+
+impl HeaderColors {
+    pub const INITIAL: Self = Self { left: colors::INK_1, accent: colors::ACCENT, right: colors::INK_1, fade: None };
+}
+
+fn near_accent(rgb: u32) -> bool {
+    [0, 8, 16].iter().all(|shift| ((rgb >> shift) & 255u32).abs_diff((colors::ACCENT >> shift) & 255) < 76)
+}
+
+/// Resolve each end against the *current* app or transition. A Studio soft edge is safe
+/// only on surfaces close to the selected paper. Never tint a game toward Home just
+/// because the two happen to be on the same side of the light/dark threshold.
+pub fn header_colors(mut under: impl FnMut(u32, u32) -> u32, last: HeaderColors, studio: bool, ground: Option<u32>) -> HeaderColors {
+    let paper = ground.unwrap_or(STUDIO_NUMBER);
+    let mut matched = 0;
+    let mut orange = 0;
+    let mut total = 0;
+    let mut sample = |start: u32, previous| {
+        let mut sum = 0;
+        let mut count = 0;
+        for y in (GAP..GAP + 32).step_by(4) {
+            for x in (start..start + 288).step_by(8) {
+                let rgb = under(x, y);
+                sum += luma(rgb);
+                count += 1;
+                if start == 0 && near_accent(rgb) {
+                    orange += 1;
+                }
+                if studio && [0, 8, 16].iter().all(|shift| ((rgb >> shift) & 255u32).abs_diff((paper >> shift) & 255) <= 24) {
+                    matched += 1;
+                }
+            }
         }
-        let left = x + index as u32 * 10;
-        let top = 32 - height / 2;
-        let cap = height.min(6) / 2;
-        for dy in 0..height {
-            let edge = dy.min(height - dy - 1);
-            let inset = if edge == 0 && cap >= 2 {
-                2
-            } else if edge == 1 && cap >= 3 {
-                1
-            } else {
-                0
-            };
-            p.rect(left + inset, top + dy, 6 - 2 * inset, 1, color);
-        }
-    }
+        total += count;
+        contrast(sum / count, previous)
+    };
+    let left = sample(0, last.left);
+    let right = sample(W - 288, last.right);
+    let accent = if orange * 8 >= total { left } else { colors::ACCENT };
+    HeaderColors { left, accent, right, fade: (studio && matched * 4 >= total * 3).then_some(paper) }
 }
 
 /// Light print where what lies under the band is dark, dark print where it is light: the mean
@@ -231,7 +261,10 @@ pub fn band_ink(mut under: impl FnMut(u32, u32) -> u32, last: u32) -> u32 {
             n += 1;
         }
     }
-    let mean = sum / n.max(1);
+    contrast(sum / n.max(1), last)
+}
+
+fn contrast(mean: u32, last: u32) -> u32 {
     let light = (last & 0x00ff_ffff) == (LIGHT_INK & 0x00ff_ffff);
     if mean < if light { 140 } else { 116 } { LIGHT_INK } else { colors::INK_1 }
 }
@@ -377,16 +410,18 @@ pub fn paint_over(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, voic
 /// Draw status glyphs over an existing band background, matching the battery cutout to `ground`
 /// when provided and contrasting cleanly against dark/light ink.
 pub fn paint_over_on(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, voice: &VoiceRender, ink: u32, studio: bool, ground: Option<u32>) {
-    let ink = if studio && ink == colors::INK_1 { STUDIO_INK } else { ink };
-    // (9 Dec, night, the owner: "on the agent view remove the orange and white lines at the top"; faceplate
-    // e684639) in Studio the voice bars are not drawn: the time, the signal and the charge stay
-    if voice.active && !studio {
-        voice_bars(p, INSET, &voice.out_history, colors::ACCENT);
-        if !voice.muted {
-            voice_bars(p, W - INSET - 116, &voice.in_history, ink);
-        }
+    let accent = if ground.is_some_and(near_accent) { ink } else { colors::ACCENT };
+    paint_header(p, status, indicators, voice, HeaderColors { left: ink, accent, right: ink, fade: None }, studio, ground);
+}
+
+/// One foreground for both hardware overlays and boards with a separate status area.
+pub fn paint_header(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, voice: &VoiceRender, palette: HeaderColors, studio: bool, ground: Option<u32>) {
+    let adapt = |ink| if studio && ink == colors::INK_1 { STUDIO_INK } else { ink };
+    let ink = adapt(palette.right);
+    if voice.active {
+        voice_corners::paint(p, voice, ink, palette.left, palette.accent);
     } else if status & (1 << 31) != 0 {
-        time(p, (status & 0xffff).min(1439), ink);
+        time(p, (status & 0xffff).min(1439), adapt(palette.left));
         // each thing 8 left of the one after it (the band's gap), from the battery's left end
         // (as wide as its figure)
         let (bat_x, ..) = battery_box_in((status >> 18) & 0x7f, status & ST_CHARGING != 0, studio);
@@ -434,7 +469,7 @@ pub fn paint_over_on(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, v
         if indicators & bit != 0 {
             for dy in 0..12u32 {
                 let inset = [4, 2, 1, 1, 0, 0, 0, 0, 1, 1, 2, 4][dy as usize];
-                p.rect(x + inset, 26 + dy, 12 - 2 * inset, 1, colors::ACCENT);
+                p.rect(x + inset, 26 + dy, 12 - 2 * inset, 1, palette.accent);
             }
         }
     }
@@ -585,7 +620,7 @@ fn over(p: &mut Pen<impl Hardware>, x: i32, y: i32, color: u32, alpha: f32) {
 /// A rectangle with round corners, its edge smoothed, cut by the band.
 fn round_box(p: &mut Pen<impl Hardware>, x: f32, y: f32, w: f32, h: f32, r: f32, color: u32) {
     let r = r.min(w / 2.0).min(h / 2.0);
-    for py in floor(y).max(0)..ceil(y + h).min(BAND_H as i32) {
+    for py in floor(y).max(p.clip.y0 as i32)..ceil(y + h).min(BAND_H.min(p.clip.y1) as i32) {
         for px in floor(x).max(0)..ceil(x + w).min(W as i32) {
             let (cx, cy) = (px as f32 + 0.5, py as f32 + 0.5);
             // the distance outside the box's rounded outline

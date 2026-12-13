@@ -47,15 +47,18 @@ pub const OPTIONS: &[(&str, &[&str])] = &[
     ("searchMove", &["recede", "drop", "cut"]),
     ("home", &["bento", "index"]),
     ("status", &["on", "off"]),
-    ("agentLook", &["bars", "wave", "gauge", "lamp"]),
-    // round 20: edge is the agent's form and the default; motes are gone; the others stay
+    // The live voice header uses this choice everywhere. Missing values take Edge, while
+    // explicit choices saved before Edge joined this list retain their original names.
+    ("agentLook", &["edge", "bars", "wave", "gauge", "lamp"]),
+    // Retained for the agent page's older drawings and saved settings. The header's only
+    // style selector is agentLook in Settings > Agent.
     ("agentForm", &["edge", "voices", "line", "orb", "ring", "grain"]),
     ("agentShade", &["grey", "warm"]),
     // round 22: what stood in the middle of the top edge while the agent was there. Withdrawn
     // in round 31 (no island; Display draws none): kept only so a stored value still reads, and
     // no page of Settings offers it.
     ("agentIsle", &["word", "tab", "hidden", "line"]),
-    // the agent's edge (`interactions::edge_rows`; Settings › Look › The agent's edge): round
+    // the agent's edge (`interactions::edge_rows`; Settings › Agent › Edge rows): round
     // 32, two rows, or three as a ramp (round 27's "three" is now the ramp)
     ("edgeRows", &["two", "ramp"]),
     // round 34: the black liquid the agent's screen is pulled out of, beside the power key or at
@@ -1011,6 +1014,21 @@ mod round26_tests {
     }
 
     #[test]
+    fn the_voice_header_defaults_to_edge_and_accepts_every_style() {
+        let mut s = Settings::default();
+        assert_eq!(s.get("agentLook"), "edge");
+        assert_eq!(s.get("edgeRows"), "two");
+        assert!(s.put("edgeRows", "ramp"));
+        for style in ["edge", "bars", "wave", "gauge", "lamp"] {
+            assert!(s.put("agentLook", style));
+            assert_eq!(s.get("agentLook"), style);
+            assert_eq!(s.get("edgeRows"), "ramp");
+        }
+        assert!(!s.put("agentLook", "orb"));
+        assert_eq!(s.get("agentLook"), "lamp", "an invalid choice leaves the selected style intact");
+    }
+
+    #[test]
     fn a_field_is_its_ramps_steps_in_light_appearance() {
         for &(name, g, b) in FIELD {
             let look = Look::of(settings_from(&[("theme", name)]));
@@ -1107,6 +1125,38 @@ mod bulk_read_tests {
             return "QEMU".into();
         }
         "ok".into()
+    }
+
+    #[test]
+    fn voice_header_reads_preserve_explicit_choices_and_default_missing_or_invalid_values() {
+        for bulk in [false, true] {
+            for saved in [None, Some(""), Some("unknown"), Some("edge"), Some("bars"), Some("wave"), Some("gauge"), Some("lamp")] {
+                let mut kv = sample_kv();
+                // An older agentForm value remains independent of the system header.
+                kv.insert("fp.agentForm".into(), "orb".into());
+                kv.insert("fp.edgeRows".into(), "three".into());
+                if let Some(value) = saved {
+                    kv.insert("fp.agentLook".into(), value.into());
+                }
+                let mut calls = Vec::new();
+                let s = read_with(&mut |cmd| {
+                    if bulk && cmd == "get-prefix fp." {
+                        calls.push(cmd.into());
+                        kv.iter().map(|(k, v)| format!("{k}={v}\n")).collect()
+                    } else {
+                        per_key_sys(&kv, cmd, &mut calls)
+                    }
+                });
+                let expected = match saved {
+                    Some("edge" | "bars" | "wave" | "gauge" | "lamp") => saved.unwrap(),
+                    _ => "edge",
+                };
+                assert_eq!(s.get("agentLook"), expected, "{saved:?}, bulk={bulk}");
+                assert_eq!(s.get("edgeRows"), "ramp", "the legacy three-row choice survives");
+                assert_eq!(s.get("agentForm"), "orb");
+                assert!(!calls.iter().any(|c| c.starts_with("set fp.agentLook ") || c.starts_with("set fp.edgeRows ")), "reading preferences never overwrites them");
+            }
+        }
     }
 
     #[test]

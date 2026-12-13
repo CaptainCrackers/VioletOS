@@ -1852,12 +1852,30 @@ impl Motion {
         }
     }
 
+    /// Let the top land as the tile gives way to the app. Otherwise the last few
+    /// rows of Home hang above a dark app throughout the spring's slow tail.
+    /// Only lift within the header, keeping the foot and horizontal path intact.
+    fn land_header(mut rect: Tile, p: f32) -> Tile {
+        let band = tokens::device::HANDSET.safe_top * tokens::device::HANDSET.scale;
+        if rect.y > 0 && (rect.y as f32) < band {
+            let t = ((p - 0.35) / (FACE_GONE - 0.35)).clamp(0., 1.);
+            let lift = (band - rect.y as f32).min(rect.y as f32);
+            let dy = round(lift * t * t * (3. - 2. * t));
+            rect.y -= dy;
+            rect.h += dy;
+        }
+        rect
+    }
+
     /// What is drawn now; `corner`: the tile's own corner (device px).
     pub fn look(&self, corner: i32) -> Look {
         let tile = self.tile;
         let (card, rect, rounded) = match self.mode {
             Mode::Path | Mode::Follow { .. } => {
-                let rect = tile.at(self.p);
+                let mut rect = tile.at(self.p);
+                if cfg!(band_over_app) {
+                    rect = Self::land_header(rect, self.p);
+                }
                 (Card::path(tile, self.p), rect, tile.cut_corner(rect, self.p, corner))
             }
             _ => {
@@ -2739,6 +2757,22 @@ mod tests {
                 assert!(step(was, r) <= 4, "{tile:?}: no jump at {y}: {was:?} then {r:?}");
                 was = r;
             }
+        }
+    }
+
+    #[test]
+    fn header_lands_with_the_app_without_moving_its_foot() {
+        let tile = Tile { x: 368, y: 80, w: 328, h: 330 };
+        let mut top = tile.y;
+        for i in 0..=100 {
+            let p = i as f32 / 100.;
+            let rect = tile.at(p);
+            let shown = Motion::land_header(rect, p);
+            assert!(shown.y <= top);
+            assert_eq!(shown.y + shown.h, rect.y + rect.h);
+            if p <= 0.35 { assert_eq!(shown, rect); }
+            if p >= FACE_GONE { assert_eq!(shown.y, 0); }
+            top = shown.y;
         }
     }
 

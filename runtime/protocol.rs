@@ -484,7 +484,9 @@ pub const DISPLAY_COMPONENT: u32 = 5;
 /// last SYNC; data[0..4]: the pid whose prompt was answered (EV_ANSWER). The request's
 /// tail[0..4] is the pid of the app in front (0: none), which a pairing prompt is shown over;
 /// tail[4..7] is the voice glow state (VOICE_* flags, agent output level 0..=255, mic input
-/// level 0..=255); tail[7] carries look flags (bit 0 drop_top, bit 1 studio, bit 2 key_home).
+/// level 0..=255); tail[7] bits 0..2 are drop_top, studio, key_home. Bits 3..5 select
+/// Edge (0), Bars, Wave, Gauge, Lamp. Bit 6 reduces motion, bit 7 indicates connecting.
+/// data[31] bit 7 selects the three-row Edge ramp.
 pub const SCREEN_SYNC: u32 = 0x5c01;
 /// A frame is drawn: data[0] the surface it is in (0 or 1, the Open
 /// Runtime's two), of which rows changed: value x0 | y0 << 16, arg x1 | y1

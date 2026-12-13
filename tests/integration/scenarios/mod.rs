@@ -28,3 +28,4 @@ mod integrity;
 mod time;
 mod trusted_ui;
 mod wifi;
+mod voice_header;

@@ -42,6 +42,8 @@ struct Phone {
     /// The board has the hardware layer (planes.rs), and the rows it shows
     /// the surface on now; the surface's rows cleaned for it.
     layer_capable: bool,
+    /// Full-screen app plane with a shadow-latched transparent system overlay.
+    layer_alpha: bool,
     layer: Option<Rect>,
     /// The surface the layer reads, and whether the end of the panel's frame
     /// is asked for (a surface waits for it).
@@ -53,6 +55,7 @@ struct Phone {
     /// asks of it): the band and the liquid are composed in Display's own memory, never read
     /// back from scanout. False: the old way, painted in scanout over a copy.
     cached: bool,
+    surface_reads: Vec<usize>,
     /// Calls of `scanout()` (each one at least a read or a write of device memory on the phone),
     /// and the rows and pixels written by `put_row` (a row at y < 128 counted apart: the band's).
     scanout_calls: u64,
@@ -114,6 +117,7 @@ impl Phone {
             keys: KeyBlock::default(),
             no_disk: false,
             layer_capable: false,
+            layer_alpha: false,
             layer: None,
             layer_buf: 0,
             frame_wanted: false,
@@ -121,6 +125,7 @@ impl Phone {
             lit: Vec::new(),
             layer_switches: 0,
             cached: true,
+            surface_reads: Vec::new(),
             scanout_calls: 0,
             put_rows: 0,
             put_px: 0,
@@ -219,6 +224,7 @@ impl Hardware for Phone {
     }
     fn open_surface(&mut self, buf: usize) -> Option<&[u32]> {
         self.at_call();
+        self.surface_reads.push(buf);
         if self.cached { Some(&self.surfaces[buf & 1]) } else { None }
     }
     fn put_row(&mut self, y: u32, x0: u32, px: &[u32]) {
@@ -244,7 +250,7 @@ impl Hardware for Phone {
     }
     fn open_layer(&mut self, rows: Option<Rect>, buf: usize) -> bool {
         assert!(self.layer_capable, "a layer asked of a board without one");
-        if rows.is_some() && self.layer.is_some() {
+        if rows.is_some() && self.layer.is_some() && !self.layer_alpha {
             // Only its surface changes, between two of the panel's frames.
             assert!(self.frame_wanted, "the layer's surface changed outside the end of a frame");
         }
@@ -252,6 +258,12 @@ impl Hardware for Phone {
         self.layer_buf = buf;
         self.layer_switches += 1;
         true
+    }
+    fn open_layer_alpha(&self) -> bool {
+        self.layer_alpha
+    }
+    fn open_layer_shadow_latched(&self) -> bool {
+        self.layer_alpha
     }
     fn clean_open(&mut self, _buf: usize, r: Rect) {
         self.cleaned_open.push(r);
@@ -1061,7 +1073,179 @@ fn sync_voice(d: &mut Display, p: &mut Phone, flags: u32, title: &str, v_flags: 
     m.tail[4] = v_flags;
     m.tail[5] = out_u8;
     m.tail[6] = in_u8;
+    m.tail[7] = 1 << 3; // Explicitly select Bars for the existing voice-bar assertions.
     call(d, p, m)
+}
+
+#[test]
+fn header_uses_each_corners_background_and_reserves_contrast_on_orange() {
+    let split = ui::header_colors(|x, _| if x < W/2 { 0xff000000 } else { 0xffffffff },
+        ui::HeaderColors::INITIAL, true, Some(0xffffffff));
+    assert!(ui::luma(split.left) > 200 && ui::luma(split.right) < 60);
+    assert_eq!(split.fade, None);
+    let orange = ui::header_colors(|_, _| 0xffff5a14, split, true, None);
+    assert_ne!(orange.accent, 0xffff5a14);
+    assert_eq!(orange.fade, None);
+}
+
+#[cfg(band_over_app)]
+#[test]
+fn studio_voice_follows_both_channels_and_clears_the_edges() {
+    let (mut d, mut p) = phone(None);
+    let black = 0xff000000;
+    p.surface.fill(black);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    let send = |d: &mut Display, p: &mut Phone, flags, options: u8, out, input| {
+        p.now += 34_000_000;
+        let mut m = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP | SYNC_MIC | SYNC_CAM);
+        m.put_text(b"Dots");
+        m.tail[4] = flags;
+        m.tail[5] = out;
+        m.tail[6] = input;
+        m.tail[7] = options | 2 | 4;
+        m.data[31] = 128;
+        m.data[24..28].copy_from_slice(&0x8000_0111u32.to_le_bytes());
+        call(d, p, m);
+    };
+    let side = |p: &Phone, right: bool| (0..128).flat_map(|y| (0..180).map(move |x|
+        p.pixel(if right { W-1-x } else { x }, y))).collect::<Vec<_>>();
+    for style in 0..5 {
+        send(&mut d, &mut p, 0, 0, 0, 0);
+        let opt = style << 3 | 64;
+        for _ in 0..16 { send(&mut d, &mut p, VOICE_ACTIVE, opt, 0, 0); }
+        let (quiet_l, quiet_r) = (side(&p, false), side(&p, true));
+        for _ in 0..16 { send(&mut d, &mut p, VOICE_ACTIVE, opt, 255, 0); }
+        assert!(side(&p, false) != quiet_l, "agent responds, style {style}");
+        assert!(side(&p, true) == quiet_r, "microphone is independent and still, style {style}");
+        for _ in 0..16 { send(&mut d, &mut p, VOICE_ACTIVE, opt, 255, 255); }
+        assert!(side(&p, true) != quiet_r, "microphone responds, style {style}");
+        assert_ne!(p.pixel(190, 32), black, "mic lamp");
+        assert_ne!(p.pixel(210, 32), black, "camera lamp");
+        let tails = |p: &Phone| side(p, false)[72 * 180..].iter().any(|&px| px != black);
+        assert_eq!(tails(&p), style == 0, "only Edge extends below the band");
+        send(&mut d, &mut p, VOICE_ACTIVE, 8, 255, 255);
+        assert!(!tails(&p), "no residual dots on style change");
+        send(&mut d, &mut p, VOICE_ACTIVE | VOICE_MUTED, opt | 128, 255, 255);
+        assert_ne!(p.pixel(W - 76, 32), black, "mute survives connection");
+        send(&mut d, &mut p, VOICE_ACTIVE, opt, 255, 255);
+        send(&mut d, &mut p, 0, 0, 0, 0);
+        assert!(!tails(&p), "no residual dots on End");
+    }
+}
+
+#[cfg(band_over_app)]
+#[test]
+fn alpha_layer_damage_repaints_header_from_the_pending_surface_immediately() {
+    let mut p = Phone::new();
+    p.layer_capable = true;
+    p.layer_alpha = true;
+    let mut d = Display::new();
+    let mut m = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP);
+    m.put_text(b"Dots");
+    m.data[24..28].copy_from_slice(&((1u32 << 31) | 8 * 60 + 14).to_le_bytes());
+    call(&mut d, &mut p, m);
+    p.surface.fill(0xffff_ffff);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    assert_eq!(p.layer, Some(Rect::new(0, 0, W, H)));
+
+    let time_ink = |p: &Phone, bright: bool| {
+        (16..48).flat_map(|y| (32..150).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let px = p.screen[(y * W + x) as usize];
+                px >> 24 > 200 && (ui::luma(px) > 200) == bright
+            }).count()
+    };
+    assert!(time_ink(&p, false) > 10);
+    // No clock or voice change, and no elapsed frame, to mask missing damage invalidation.
+    let old_buf = d.comp.front.unwrap();
+    let next_buf = d.comp.back().buf;
+    let rows_before = p.put_rows;
+    p.cleaned_open.clear();
+    p.surface_reads.clear();
+    p.surface.fill(0xff00_0000);
+    assert_eq!(show_only(&mut d, &mut p, Rect::new(0, 0, W, H)).op, OK);
+    assert_ne!(old_buf, next_buf);
+    assert_eq!(d.comp.pending.map(|(b, _)| b), Some(next_buf));
+    assert_eq!(p.layer_buf, next_buf, "app plane and header use the same staged surface");
+    assert!(!p.surface_reads.is_empty());
+    assert!(p.surface_reads.iter().all(|&b| b == next_buf), "ink must read the handed-over frame");
+    assert!(time_ink(&p, true) > 10, "a dark launch needs light time ink in this SHOW call");
+    assert_eq!(p.put_rows - rows_before, BAND_H as u64);
+    assert_eq!(p.cleaned_open, vec![Rect::new(0, 0, W, H)], "alpha layer keeps every damaged row");
+    assert!(!d.comp.top_wanted);
+    assert!(d.comp.frame_done(&mut p, false));
+
+    // A partial repaint in the header also invalidates the adaptive ink, while cleaning only
+    // the submitted app rectangle. This catches partial frames after the launch settles.
+    p.surface[(16 * W) as usize..(48 * W) as usize].fill(0xffff_ffff);
+    p.cleaned_open.clear();
+    let rows_before = p.put_rows;
+    let header_damage = Rect::new(0, 16, W, 48);
+    show_only(&mut d, &mut p, header_damage);
+    assert_eq!(p.cleaned_open, vec![header_damage]);
+    assert_eq!(p.put_rows - rows_before, BAND_H as u64);
+    assert!(time_ink(&p, false) > 10);
+    assert!(d.comp.frame_done(&mut p, false));
+
+    // Game frames below the header incur no header rasterization or surface sampling.
+    p.surface_reads.clear();
+    p.cleaned_open.clear();
+    let rows_before = p.put_rows;
+    let below = Rect::new(100, BAND_H, 300, BAND_H + 30);
+    show_only(&mut d, &mut p, below);
+    assert_eq!(p.cleaned_open, vec![below]);
+    assert_eq!(p.put_rows, rows_before);
+    assert!(p.surface_reads.is_empty());
+}
+
+#[cfg(band_over_app)]
+#[test]
+fn expanded_header_damage_keeps_touch_band_and_below_header_work_unchanged() {
+    for alpha in [false, true] {
+        let mut p = Phone::new();
+        p.layer_capable = alpha;
+        p.layer_alpha = alpha;
+        let mut d = Display::new();
+        sync(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "Home");
+        p.surface.fill(0xff00_0000);
+        show(&mut d, &mut p, Rect::new(0, 0, W, H));
+        d.comp.top_rows = 128;
+        assert_eq!(d.comp.scene.band_rows(), BAND_H);
+        let changed = Rect::new(0, 96, W, 120);
+        let buf = d.comp.back().buf;
+        p.cleaned_open.clear();
+        let rows_before = p.put_rows;
+        d.comp.present_open(&mut p, OPEN, changed, buf).unwrap();
+        assert!(d.comp.top_wanted, "alpha={alpha}: voice pixels below the touch band need repaint");
+        assert_eq!(p.put_rows, rows_before, "reserved overlay rows are never copied bare");
+        if alpha {
+            assert_eq!(p.cleaned_open, vec![changed]);
+            assert!(d.comp.frame_done(&mut p, false));
+        }
+        d.comp.top_wanted = false;
+        let below = Rect::new(0, 128, W, 140);
+        let buf = d.comp.back().buf;
+        d.comp.present_open(&mut p, OPEN, below, buf).unwrap();
+        assert!(!d.comp.top_wanted, "alpha={alpha}: damage below the overlay is independent");
+        assert_eq!(d.comp.scene.band_rows(), BAND_H);
+    }
+}
+
+#[cfg(band_over_app)]
+#[test]
+fn copied_app_damage_still_repaints_header_without_copying_it_bare() {
+    let (mut d, mut p) = phone(None);
+    p.surface.fill(0xffff_ffff);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    let before = p.put_rows;
+    p.surface.fill(0xff00_0000);
+    show(&mut d, &mut p, Rect::new(0, 0, W, BAND_H));
+    assert_eq!(p.put_rows - before, BAND_H as u64);
+    assert_eq!(p.pixel(360, 6), 0xff00_0000);
+    assert!(!d.comp.top_wanted);
+    let before = p.put_rows;
+    show(&mut d, &mut p, Rect::new(0, BAND_H, W, BAND_H + 20));
+    assert_eq!(p.put_rows, before, "below-header frames do not repaint the band");
 }
 
 #[test]
@@ -1139,7 +1323,7 @@ fn faceplate_band_shows_live_voice_bars_and_routes_short_taps() {
     }
     assert!(d.next_tick_ms(p.now, false).is_some_and(|ms| ms <= 50), "animates smoothly while active");
     assert_eq!(p.pixel(160, 32), 0xffff5a14, "left bars use the agent's accent (round 25: #FF5A14)");
-    assert_eq!(p.pixel(668, 32), 0xff1e1e1d, "right bars use voice ink");
+    assert_eq!(p.pixel(W - 1 - 160, 32), 0xff1e1e1d, "right bars use voice ink");
     assert_eq!(p.pixel(360, 12), ui::HOME_BAND_BG, "center camera cutout stays untouched");
     dump("voice_home_both", &p);
 
@@ -1147,7 +1331,7 @@ fn faceplate_band_shows_live_voice_bars_and_routes_short_taps() {
     p.now += 33_000_000;
     sync_voice(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "Home", VOICE_ACTIVE | VOICE_MUTED, 210, 200);
     assert_eq!(p.pixel(560, 35), ui::HOME_BAND_BG, "muted right ear shows resting hairline");
-    assert_eq!(p.pixel(668, 32), ui::HOME_BAND_BG, "muted voice clears its bars");
+    assert_eq!(p.pixel(W - 1 - 160, 32), ui::HOME_BAND_BG, "muted voice clears its bars");
     dump("voice_home_muted", &p);
 
     // Dark app with active dual glow: both glows render cleanly over dark BAND_BG.

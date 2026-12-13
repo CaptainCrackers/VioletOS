@@ -465,10 +465,7 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
                 seg("pixelGrid", "Pixel grid", Some("Fine: a grid twice as large, lines of one pixel. Coarse: the grid of the dots.")),
                 pick("notesIcon", "The picture of Notes", options("notesIcon").iter().map(|o| o.to_string()), s.get("notesIcon")),
                 pick("switchStyle", "Switch", options("switchStyle").iter().map(|o| o.to_string()), s.get("switchStyle")),
-                pick("agentForm", "The agent at the top", options("agentForm").iter().map(|o| o.to_string()), s.get("agentForm")),
                 seg("agentDrop", "The agent\u{2019}s liquid", Some("The black liquid the agent\u{2019}s screen is pulled out of. Side: beside the power key. Top: over the front camera, pulled down.")),
-                seg("edgeRows", "The agent\u{2019}s edge", Some("The rows of dots in the top corners while the agent is there. Two rows, or three that thin out toward the screen.")),
-                Part::Note("Edge: two rows of fine dots along the edge in the two top corners, the agent at the left in orange, you at the right; a voice runs along them. Voices: two voices, left and right. Or one line, or one figure of fine points that a voice runs over: a sphere, a ring of dust, a ball in halftone."),
                 // (the review panel's, HANDOFF section 0: no page of the reference has them)
                 seg("agentShade", "The tone of its screen", None),
                 seg("recKeys", "Recorder keys", None),
@@ -548,7 +545,15 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
                     label: Some("Summon"),
                     rows: vec![info("Power key", "hold"), info("Send it away", "swipe up from the foot"), info("Power off", "press twice"), (Row::new("Try it now"), Act::TryAgent)],
                 },
-                seg("agentLook", "Its voice is drawn as", Some("The agent is orange, at the left of the band. Your own voice is ink, at the right.")),
+                Part::Rows {
+                    label: Some("Voice animation"),
+                    rows: options("agentLook").iter().map(|&style| {
+                        (Row::new(capital(style)).small().trail(Trail::Check(s.is("agentLook", style))), Act::Set("agentLook", style.into()))
+                    }).collect(),
+                    lamps: Vec::new(),
+                },
+                Part::Note("The left corner follows the agent’s voice. The right follows yours. Tap the right corner to mute or unmute, and the left to end. Privacy indicators stay visible."),
+                seg("edgeRows", "Edge rows", Some("Used by Edge. Two rows of dots, or a ramp of three that thin out toward the screen.")),
             ]
         }
         // settings.js `display`: the brightness, dark appearance, the theme. "Adapt to the light"
@@ -3406,11 +3411,11 @@ mod tests {
         look::wear(Settings::default());
         let st = Status::default();
         let table: &[(Page, &[&str])] = &[
-            (Page::Look, &["look", "corner", "typeScale", "keys", "density", "tones", "fullIcon", "depth", "iconTheme", "pixelGrid", "notesIcon", "switchStyle", "agentForm", "agentDrop", "edgeRows", "agentShade", "recKeys", "buildIcon", "agentKey"]),
+            (Page::Look, &["look", "corner", "typeScale", "keys", "density", "tones", "fullIcon", "depth", "iconTheme", "pixelGrid", "notesIcon", "switchStyle", "agentDrop", "agentShade", "recKeys", "buildIcon", "agentKey"]),
             (Page::Colours, &["presets", "ground", "box"]),
             (Page::Display, &["appearance", "theme"]),
             (Page::Home, &["home", "searchBar", "topEdge", "dots", "join", "icons", "motion", "searchMove"]),
-            (Page::Agent, &["agentSpeakMac", "agentLook"]),
+            (Page::Agent, &["agentSpeakMac", "agentLook", "edgeRows"]),
             (Page::Sound, &["haptics", "reduce"]),
         ];
         for (at, keys) in table {
@@ -3428,11 +3433,10 @@ mod tests {
         let st = Status::default();
         for at in PAGES.into_iter().chain([Page::Root]) {
             let keys = keys_of(at, &st);
-            assert!(!keys.contains(&"accentKey") && !keys.contains(&"agentIsle"), "{at:?}: {keys:?}");
+            assert!(!keys.contains(&"accentKey") && !keys.contains(&"agentIsle") && !keys.contains(&"agentForm"), "{at:?}: {keys:?}");
         }
         let all = names(&st);
-        // ("grain" stays: it is also a form of the agent at the top)
-        for gone in ["The accent key", "The island", "plain", "live", "tab", "hidden"] {
+        for gone in ["The accent key", "The island", "The agent at the top", "plain", "live", "tab", "hidden"] {
             assert!(!all.iter().any(|(name, _)| name == gone), "{gone}");
         }
     }
@@ -3663,7 +3667,7 @@ mod tests {
         assert_eq!(voice_rows[0].0.trail, Trail::Switch(0.0), "off by default for new and existing installs");
         assert!(matches!(voice_rows[0].1, Act::Switch { key: "agentSpeakMac", on: "on", off: "off" }));
         assert!(matches!(&parts[4], Part::Rows { label: Some("Summon"), .. }));
-        assert!(matches!(&parts[5], Part::Seg { key: "agentLook", .. }));
+        assert!(matches!(&parts[5], Part::Rows { label: Some("Voice animation"), .. }));
         let paired = page(Page::Agent, &Status { agent_paired: true, ..st.clone() });
         let Part::Rows { rows, lamps, .. } = &paired[1] else { panic!() };
         assert_eq!((rows[0].0.label.as_str(), lamps[0]), ("Your Mac", Lamp::On));
@@ -3744,22 +3748,34 @@ mod tests {
         cv.reset_clip();
     }
 
-    /// settings.js `look` (rounds 27, 32, 34): right after the form at the top, the agent's
-    /// liquid, then the rows of its edge, with the design's words. Round 31: no island after
-    /// them.
+    /// The header's choices live together on Agent, which remains reachable in Studio.
+    /// Selecting a style checks exactly that stored value and leaves the row count intact.
     #[test]
-    fn the_liquid_and_the_edge_follow_the_form_at_the_top() {
+    fn voice_animation_and_edge_rows_are_reachable_in_every_look() {
         let _held = look::hold_worn();
-        look::wear(Settings::default());
-        let parts = page(Page::Look, &Status::default());
-        let form = parts.iter().position(|p| matches!(p, Part::Rows { label: Some("The agent at the top"), .. })).unwrap();
-        let Part::Seg { key, label, options, caption } = &parts[form + 1] else { panic!("the liquid after the form") };
-        assert_eq!((*key, *label, *options), ("agentDrop", "The agent\u{2019}s liquid", &["side", "top"][..]));
-        assert_eq!(caption.unwrap(), "The black liquid the agent\u{2019}s screen is pulled out of. Side: beside the power key. Top: over the front camera, pulled down.");
-        let Part::Seg { key, label, options, caption } = &parts[form + 2] else { panic!("the edge's rows after the liquid") };
-        assert_eq!((*key, *label, *options), ("edgeRows", "The agent\u{2019}s edge", &["two", "ramp"][..]));
-        assert_eq!(caption.unwrap(), "The rows of dots in the top corners while the agent is there. Two rows, or three that thin out toward the screen.");
-        assert!(matches!(&parts[form + 3], Part::Note(t) if t.starts_with("Edge: two rows of fine dots")), "the words on the forms, and no island");
+        let st = Status::default();
+        for form in ["faceplate", "studio"] {
+            for chosen in ["edge", "bars", "wave", "gauge", "lamp"] {
+                look::wear(look::settings_from(&[("form", form), ("agentLook", chosen), ("edgeRows", "ramp")]));
+                assert!(page(Page::Root, &st).iter().any(|p| matches!(p,
+                    Part::Rows { rows, .. } if rows.iter().any(|(_, a)| *a == Act::Open(Page::Agent))
+                )), "Agent is reachable in {form}");
+                let parts = page(Page::Agent, &st);
+                let Part::Rows { rows, .. } = parts.iter().find(|p| matches!(p, Part::Rows { label: Some("Voice animation"), .. })).unwrap() else { unreachable!() };
+                assert_eq!(rows.iter().map(|(r, _)| r.label.as_str()).collect::<Vec<_>>(), ["Edge", "Bars", "Wave", "Gauge", "Lamp"]);
+                assert_eq!(rows.iter().filter(|(r, _)| r.trail == Trail::Check(true)).count(), 1);
+                for ((row, act), style) in rows.iter().zip(["edge", "bars", "wave", "gauge", "lamp"]) {
+                    assert_eq!(*act, Act::Set("agentLook", style.into()));
+                    assert_eq!(row.trail, Trail::Check(style == chosen));
+                }
+                let Part::Seg { key, label, options, caption } = parts.iter().find(|p| matches!(p, Part::Seg { key: "edgeRows", .. })).unwrap() else { unreachable!() };
+                assert_eq!((*key, *label, *options), ("edgeRows", "Edge rows", &["two", "ramp"][..]));
+                assert!(caption.unwrap().starts_with("Used by Edge."));
+                assert!(fp::look().is("edgeRows", "ramp"));
+                let old_keys = keys_of(Page::Look, &st);
+                assert!(!old_keys.contains(&"agentForm") && !old_keys.contains(&"agentLook") && !old_keys.contains(&"edgeRows"));
+            }
+        }
     }
 
     fn touch_at(menu: &mut Menu, st: &Status, kind: u16, x: f32, y: f32) -> Option<Action> {

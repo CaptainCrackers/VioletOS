@@ -24,10 +24,11 @@ mod status_band;
 // keeps the plain prompts (CI: "catalog exceeds boot window").
 #[cfg(band_over_app)]
 mod prompt_type;
+pub use status_band::{paint_header, header_colors, HeaderColors, VoiceStyle, CORNER_ROWS};
 pub use status_band::droplet::{self, Droplet};
 pub use status_band::edge::{self, Edge};
 pub use status_band::{paint_droplet, DOTS_ACCENT};
-pub use status_band::{luma, band_ink, dots_box, droplet_row, paint_edge, paint_over, paint_over_on, reach_columns, regrow, screen_share_lamp, LIGHT_INK, SCREEN_SHARE_PILL, SCREEN_SHARE_X0, SCREEN_SHARE_X1};
+pub use status_band::{luma, band_ink, dots_box, droplet_row, paint_edge, paint_over, reach_columns, regrow, LIGHT_INK, SCREEN_SHARE_PILL, SCREEN_SHARE_X0, SCREEN_SHARE_X1};
 pub use status_band::{IslandView, PHASE_SPEAKING, PHASE_THINKING};
 #[allow(unused_imports)]
 pub use status_band::{battery_box, battery_box_in, BATTERY, LOW, ST_CHARGING, ST_LTE, ST_NO_SIM, STUDIO_INK};
@@ -48,6 +49,11 @@ const VOICE_GRID_COLS: usize = (VOICE_EAR_W as usize / VOICE_CELL as usize) + 1;
 /// Voice glow parameters passed from Display to `band_app`.
 #[derive(Clone, Copy, Default, PartialEq)]
 pub struct VoiceRender {
+    pub style: VoiceStyle,
+    pub three: bool,
+    pub reduced: bool,
+    pub connecting: bool,
+    pub thinking: bool,
     pub out_history: [u8; 12],
     pub in_history: [u8; 12],
     pub active: bool,
@@ -62,7 +68,7 @@ pub struct VoiceRender {
 
 impl VoiceRender {
     /// No voice.
-    pub const ZERO: VoiceRender = VoiceRender { out_history: [0; 12], in_history: [0; 12], active: false, muted: false, out_env: 0.0, in_env: 0.0, clock_s: 0.0, flash_ear: 0, flash_env: 0.0 };
+    pub const ZERO: VoiceRender = VoiceRender { style: VoiceStyle::Edge, three: false, reduced: false, connecting: false, thinking: false, out_history: [0; 12], in_history: [0; 12], active: false, muted: false, out_env: 0.0, in_env: 0.0, clock_s: 0.0, flash_ear: 0, flash_env: 0.0 };
 }
 
 /// Whether a touch in the trusted band hits the active screen-share indicator (tap to revoke).

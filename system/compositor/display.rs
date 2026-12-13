@@ -350,6 +350,8 @@ pub struct Compositor {
     /// The client's rows under the band changed and wait for the band to be printed over
     /// them (`recopy_top`, then the band, at once: never one without the other).
     pub top_wanted: bool,
+    /// Overlay rows that must be recomposed on app damage, without changing touch ownership.
+    pub top_rows: u32,
     /// The agent's liquid edge round the screen (how far in from the top, the right, the foot
     /// and the left, device px, as it stands and as it was printed): the composition never
     /// copies the app's pixels bare there; it leaves them to the overlay's print (`ring_left`),
@@ -383,6 +385,7 @@ impl Compositor {
             flips: 0,
             late_flips: 0,
             top_wanted: false,
+            top_rows: 0,
             ring: [0; 4],
             ring_left: false,
             overlay: Rect::new(0, 0, 0, 0),
@@ -640,17 +643,20 @@ impl Compositor {
         let beam = if hw.scanout_double_buffered() { no_beam::<H> } else { beam };
         let t0 = hw.ticks();
         let (mut pixels, mut lo, mut hi) = (0, H, 0);
-        // under the band the rows are left for the band's own step (`recopy_top`), which
-        // copies them and prints the band over them at once
-        let under = layer.is_none() && self.scene.under();
-        let band = self.scene.band_rows();
+        // Damage under the protected band changes its adaptive ink even when the app is
+        // shown directly by an alpha-blended hardware layer. Keep cleaning the layer's
+        // whole damaged rectangle, while asking the overlay to repaint in the same draw.
+        let under = self.scene.under();
+        let band = self.scene.band_rows().max(self.top_rows);
         let f = self.ring;
         let inner = Rect::new(f[3], f[0], W - f[1], H - f[2]);
         for i in 0..self.scene.damage.len() {
             let mut r = self.scene.damage.rect(i).intersect(&allowed);
             if under && r.y0 < band {
                 self.top_wanted |= !r.is_empty();
-                r = r.intersect(&Rect::new(0, band, W, H));
+                if layer.is_none() {
+                    r = r.intersect(&Rect::new(0, band, W, H));
+                }
             }
             if f != [0; 4] && layer.is_none() {
                 let c = r.intersect(&inner);

@@ -48,16 +48,9 @@ enum VoiceAction {
     ToggleMute,
 }
 
-#[derive(Default)]
-struct VoiceUi {
-    active: bool,
-    muted: bool,
-    out_level: u8,
-    in_level: u8,
-    last_agent_ns: u64,
-    started_ns: u64,
-    cmd_seq: u32,
-}
+#[path = "voice_header.rs"]
+mod voice_header;
+use voice_header::VoiceUi;
 
 struct State {
     consent: sysui::Consent,
@@ -94,6 +87,10 @@ struct State {
     /// edge over the front camera (round 34's `agentDrop`: top) or beside the power key; bit 1,
     /// the prompts in Studio (`fp.form` studio). Read once, and again whenever look settings change.
     pub(super) drop_top: Option<u8>,
+    /// Cached voice style and reduced motion in SCREEN_SYNC tail[7].
+    header_options: Option<u8>,
+    /// Actual pairing, seeded from disk once and updated by Agent's state publications.
+    agent_paired: Option<bool>,
     /// True when the stored look settings deviate from untouched classic Ivory defaults.
     pub(super) non_classic: bool,
     /// Active theme ground (`0xffRRGGBB`) resolved from `fp.*` look settings.
@@ -148,6 +145,8 @@ fn st() -> &'static mut State {
             hush_at: 0,
             edge_rows: None,
             drop_top: None,
+            header_options: None,
+            agent_paired: None,
             non_classic: false,
             fp_ground: None,
             prefer_home_ground: false,
@@ -319,28 +318,36 @@ pub fn voice_active() -> bool {
 }
 
 /// Live audio levels reported by the Agent app (or USB diagnostics).
-pub fn set_voice(active: bool, muted: bool, out_level: u8, in_level: u8, now: u64) {
-    let v = &mut st().voice;
-    if active && !v.active {
-        v.started_ns = now;
-    }
-    v.active = active;
-    v.muted = muted;
-    v.out_level = if active { out_level } else { 0 };
-    v.in_level = if active && !muted { in_level } else { 0 };
-    v.last_agent_ns = now;
+pub fn set_voice(active: bool, muted: bool, out_level: u8, in_level: u8, token: Option<&str>, connecting: bool, now: u64) {
+    st().voice.report(active, muted, out_level, in_level, token, connecting, now);
 }
 
-/// Mirror `agent.cmd` writes from Home's bottom mic button into the top voice glow immediately.
 /// `fp.edgeRows` was set: the agent's edge in three rows, or two.
 pub fn edge_rows_set(three: bool) {
     st().edge_rows = Some(three);
+}
+
+/// Agent publications update the pairing cache. Runtime's optimistic UI writes bypass this.
+pub fn voice_agent_ui(value: &str) {
+    if let Some((paired, _)) = value.split_once('|') {
+        match paired {
+            "0" => st().agent_paired = Some(false),
+            "1" => st().agent_paired = Some(true),
+            _ => {}
+        }
+    }
+}
+
+/// Voice style and motion settings leave the current app's ground unchanged.
+pub fn voice_header_set() {
+    st().header_options = None;
 }
 
 /// `fp.*` look settings changed: invalidate cached look/ground state so the next tick reloads it.
 pub fn drop_top_set() {
     let s = st();
     s.drop_top = None;
+    s.header_options = None;
     s.non_classic = false;
     s.fp_ground = None;
     s.prefer_home_ground = false;
@@ -356,36 +363,11 @@ pub fn time_24h_set(hour_24: bool) {
     st().time_24h = Some(hour_24);
 }
 
+/// Mirror Home's voice commands in the header immediately.
 pub fn on_voice_cmd(cmd: &str, now: u64) {
-    let verb = cmd.split_once(':').map_or(cmd, |(_, v)| v);
-    let s = st();
-    let v = &mut s.voice;
-    match verb {
-        "talk" | "barge" => {
-            if !v.active {
-                v.started_ns = now;
-            }
-            v.active = true;
-            v.muted = false;
-            s.told[6] = u32::MAX;
-        }
-        "mute" => {
-            if !v.active {
-                v.started_ns = now;
-            }
-            v.active = true;
-            v.muted = true;
-            v.in_level = 0;
-            s.told[6] = u32::MAX;
-        }
-        "end" => {
-            v.active = false;
-            v.muted = true;
-            v.out_level = 0;
-            v.in_level = 0;
-            s.told[6] = u32::MAX;
-        }
-        _ => {}
+    let (token, verb) = cmd.split_once(':').unwrap_or((cmd, cmd));
+    if st().voice.command(token, verb, now) {
+        st().told[6] = u32::MAX;
     }
 }
 
@@ -411,7 +393,8 @@ fn band_status(minute: u32, wifi: bool, cell: u32, battery: bool, percent: u32, 
 const CHARGE_EVERY_NS: u64 = 5_000_000_000;
 
 /// Pack `(VOICE_* flags, out_u8, in_u8)` for `SCREEN_SYNC` request `tail[4..7]`.
-fn voice_pack(now: u64) -> (u8, u8, u8) {
+fn voice_pack(now: u64, host_demo: bool) -> (u8, u8, u8) {
+    st().voice.expire(now, host_demo);
     let v = &st().voice;
     if !v.active {
         return (0, 0, 0);
@@ -420,13 +403,13 @@ fn voice_pack(now: u64) -> (u8, u8, u8) {
     if v.muted {
         flags |= VOICE_MUTED;
     }
-    let fresh = v.last_agent_ns != 0 && now.saturating_sub(v.last_agent_ns) < 1_200_000_000;
-    if fresh {
-        return (flags, v.out_level, if v.muted { 0 } else { v.in_level });
+    if !v.demo(host_demo) {
+        let (out, input) = v.levels(now);
+        return (flags, out, input);
     }
     // On QEMU (no live paired Mac voice relay), synthesize a lively conversational
     // cadence so both ears respond organically to Start / Mute / Stop taps.
-    if !cfg!(any(moto_board, fogona_board)) {
+    if v.demo(host_demo) {
         let elapsed_ms = now.saturating_sub(v.started_ns) / 1_000_000;
         // Start in the both-active window so tapping either ear immediately blooms both glows.
         let phase = (elapsed_ms + 3_300) % 10_000;
@@ -625,7 +608,22 @@ impl Runtime {
         }
         let counts = (st().notes.list.len() as u32).min(0xffff) | (self.sentinel.warnings.min(0xffff) as u32) << 16;
         let key = sysui::band_key(Mode::App, app.and_then(|f| self.apps[f].as_ref()).map_or(0, |a| a.pid), title.as_bytes(), flags);
-        let (v_flags, v_out, v_in) = voice_pack(now);
+        if st().agent_paired.is_none() {
+            st().agent_paired = Some(self.agent_paired());
+        }
+        let host_demo = !cfg!(any(moto_board, fogona_board)) && st().agent_paired == Some(false);
+        let was_live = st().voice.active;
+        let (v_flags, v_out, v_in) = voice_pack(now, host_demo);
+        if was_live && !st().voice.active {
+            // A stalled Agent must process End before it can resume the old call.
+            // Give it a fresh token so its queued pre-timeout telemetry stays stale.
+            st().voice.cmd_seq = st().voice.cmd_seq.wrapping_add(1);
+            let end = alloc::format!("expired{}:end", st().voice.cmd_seq);
+            on_voice_cmd(&end, now);
+            self.ephemeral_settings.insert(String::from("agent.cmd"), end);
+            let state = if st().agent_paired == Some(true) { "1|idle|0" } else { "0|unpaired|0" };
+            self.ephemeral_settings.insert(String::from("agent.ui"), String::from(state));
+        }
         let voice_word = (v_flags as u32) | ((v_out as u32) << 8) | ((v_in as u32) << 16);
         if st().battery_checked.is_none_or(|t| now.saturating_sub(t) >= 30_000_000_000) {
             let battery = super::request(GET, POWER, 0);
@@ -658,9 +656,17 @@ impl Runtime {
         let (drop_top, non_classic, active_ground) = self.sync_band_look();
         // tail[7]: bit 0, the agent's liquid at the top edge (round 34); bit 1, Studio's prompts;
         // bit 2 (9 Dec), the agent's key stands at the foot of Home and Home is in front: the
-        // droplet gives way to it there (Faceplate os/agentkey.js)
+        // droplet gives way to it there (Faceplate os/agentkey.js). Bits 3..5 are the voice
+        // style, bit 6 is reduced motion, and bit 7 is a connecting live voice session.
         let home_front = app.is_some() && app == self.home;
-        let drop = drop_top & if home_front { 7 } else { 3 };
+        let layout = drop_top & if home_front { 7 } else { 3 };
+        if st().header_options.is_none() {
+            let style = self.setting("fp.agentLook").unwrap_or_default();
+            let reduce = self.setting("fp.reduce").is_some_and(|v| v.trim() == "on");
+            st().header_options = Some(voice_header::options(0, &style, reduce, false));
+        }
+        let drop = voice_header::options(layout, "", false, st().voice.active && st().voice.connecting && !st().voice.demo(host_demo))
+            | st().header_options.unwrap_or(0);
         if let Some(rgb) = sysui::select_sync_ground(home_front, non_classic, active_ground) {
             flags |= sync_ground_bits(rgb);
         }
@@ -946,26 +952,11 @@ impl Runtime {
             let v = &mut s.voice;
             let prev = v.active;
             v.cmd_seq = v.cmd_seq.wrapping_add(1);
-            let verb = if !v.active {
-                v.active = true;
-                v.muted = false;
-                v.started_ns = now;
-                "talk"
-            } else if matches!(action, VoiceAction::ToggleStop) {
-                v.active = false;
-                v.muted = true;
-                v.out_level = 0;
-                v.in_level = 0;
-                "end"
-            } else {
-                v.muted = !v.muted;
-                if v.muted {
-                    v.in_level = 0;
-                    "mute"
-                } else {
-                    "talk"
-                }
-            };
+            let verb = if !v.active { "talk" }
+                else if matches!(action, VoiceAction::ToggleStop) { "end" }
+                else if v.muted { "talk" } else { "mute" };
+            let token = alloc::format!("t{}", v.cmd_seq);
+            v.command(&token, verb, now);
             s.told[6] = u32::MAX;
             (v.cmd_seq, verb, prev, v.active, v.muted)
         };
@@ -978,7 +969,7 @@ impl Runtime {
                 "1|idle|0"
             } else if muted {
                 "1|muted|0"
-            } else if !cfg!(any(moto_board, fogona_board)) {
+            } else if !cfg!(any(moto_board, fogona_board)) && st().agent_paired == Some(false) {
                 "1|listening|65"
             } else if !was_active {
                 "1|connecting|0"

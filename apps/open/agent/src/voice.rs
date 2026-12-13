@@ -4,6 +4,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError};
 use std::sync::Arc;
@@ -34,7 +35,9 @@ pub fn microphone(on: Arc<AtomicBool>, out: SyncSender<Mic>) {
         while !on.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(50));
         }
-        let mut f = match File::open("/dev/violet/mic") {
+        // A silent device (especially Preview) may never complete a blocking read.
+        // Check Mute/End even there, so the fd and its privacy indicator close together.
+        let mut f = match OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open("/dev/violet/mic") {
             Ok(f) => f,
             Err(e) => {
                 if is_permission_denied(&e) {
@@ -57,6 +60,10 @@ pub fn microphone(on: Arc<AtomicBool>, out: SyncSender<Mic>) {
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
                 Err(e) => {
                     if is_permission_denied(&e) {
                         on.store(false, Ordering::Relaxed);

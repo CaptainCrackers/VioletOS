@@ -2389,12 +2389,23 @@ fn fogona_alpha_blended_dma0_full_vig0_and_decoupled_flips() {
     assert_eq!(b.shown_pixel(360, 800), 0xffcc_eedd);
     assert_eq!(b.blit_open_calls, 0);
 
-    // 3. Conversely, when `VIG0` is in-flight (`zc_pending`), `DMA0` band update still paints (`scanout_ready == true`)!
+    // The previous clock flip occupied DMA0. The intervening app changed
+    // contrast, so the queued repaint must run as soon as DMA0 becomes free.
+    assert!(b.fb_pending.is_some());
+    assert!(b.vsync(&mut d));
+    // 3. Conversely, when VIG0 is in flight, DMA0 can still update the clock.
     b.fill_open_gpu(0, SCREEN, 0xff11_3355);
     let mut show2 = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SHOW, 0);
     show2.arg = (H << 16) | W;
     show2.data[0] = 0;
     show2.data[1] = 1;
+    assert_eq!(d.call(&mut b, open, show2).op, protocol::OK);
+    assert!(b.zc_pending.is_some() && b.fb_pending.is_some(), "changed top also updates ink");
+    assert!(b.vsync(&mut d));
+    // A below-header update still leaves DMA0 available to the clock.
+    b.fill_open_gpu(1, SCREEN, 0xff11_3355);
+    show2.value = trusted::BAND_H << 16;
+    show2.data[0] = 1;
     assert_eq!(d.call(&mut b, open, show2).op, protocol::OK);
     assert!(b.zc_pending.is_some() && b.scanout_ready());
     b.now += 20_000_000;
@@ -2434,10 +2445,12 @@ fn fogona_alpha_blended_dma0_full_vig0_and_decoupled_flips() {
     assert_eq!(b.shown_pixel(360, 800), 0xff11_3355);
 
     // 5. Prompt arrives while a `VIG0` flip (`zc_pending`) is still in-flight: must NOT drop Prompt!
-    b.fill_open_gpu(1, SCREEN, 0xff55_6677);
-    let mut show3 = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SHOW, 0);
+    let next = 1 - b.zc_vig0_buf;
+    b.fill_open_gpu(next, SCREEN, 0xff11_3355);
+    b.fill_open_gpu(next, Rect::new(0, trusted::BAND_H, W, H), 0xff55_6677);
+    let mut show3 = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SHOW, trusted::BAND_H << 16);
     show3.arg = (H << 16) | W;
-    show3.data[0] = 1;
+    show3.data[0] = next as u8;
     show3.data[1] = 1;
     assert_eq!(d.call(&mut b, open, show3).op, protocol::OK);
     assert!(b.zc_pending.is_some() && b.fb_pending.is_none());

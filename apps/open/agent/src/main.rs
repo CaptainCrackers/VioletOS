@@ -780,12 +780,12 @@ impl Agent {
             "shield": self.shield_on,
             "speak_mac_replies": self.speak_mac_replies
         }));
-        if self.pending_mic_wake || (self.home_session && !self.muted) {
-            self.pending_mic_wake = false;
-            self.pending_mic_since = None;
+        if !self.muted && (self.pending_mic_wake || self.home_session) {
             println!("agent: waking Mac voice session after handshake");
             self.send_json(json!({"t": "mic", "listening": true}));
         }
+        self.pending_mic_wake = false;
+        self.pending_mic_since = None;
         self.flush_pending_send();
         self.python_requested = None;
         self.ensure_python();
@@ -1298,7 +1298,14 @@ impl Agent {
     /// inside an active session or while awaiting initial handshake after tapping Talk).
     pub(crate) fn voice_session_active(&self) -> bool {
         (self.home_session || !self.muted || self.speaking)
-            && (self.session.is_some() || self.pending_mic_wake)
+            && (self.session.is_some() || self.pending_mic_since.is_some())
+    }
+
+    /// Header corners describe a live conversation. Playback from a typed message or
+    /// a delayed Audible event after End does not start that conversation.
+    pub(crate) fn header_voice_active(&self) -> bool {
+        (self.home_session || !self.muted)
+            && (self.session.is_some() || self.pending_mic_since.is_some())
     }
 
     /// Hold a CPU wake lock only while a live voice session is active, renewing before the
@@ -1350,7 +1357,7 @@ impl Agent {
     /// so a failed start neither leaks a wake lock nor wakes capture unexpectedly later.
     pub(crate) fn check_pending_mic_timeout(&mut self, now: Instant) {
         if self.session.is_none()
-            && self.pending_mic_wake
+            && (self.pending_mic_wake || self.home_session)
             && self.pending_mic_since.is_some_and(|at| now.saturating_duration_since(at) >= PENDING_MIC_TIMEOUT)
         {
             println!("agent: voice connect timed out");
@@ -1400,7 +1407,13 @@ impl Agent {
                 self.home_session = true;
                 self.muted = true;
                 self.pending_mic_wake = false;
-                self.pending_mic_since = None;
+                // Muting a pending call keeps its connection deadline. The handshake
+                // will stay muted, and failure to connect still ends the session.
+                if self.session.is_some() {
+                    self.pending_mic_since = None;
+                } else if self.pending_mic_since.is_none() {
+                    self.pending_mic_since = Some(Instant::now());
+                }
                 self.update_mic();
                 self.gate.reset_buffers();
                 self.silence = 0;
@@ -2480,6 +2493,10 @@ fn main() {
     let mut last_voice_active = false;
     let mut mic_glow_level: f32 = 0.0;
     let mut last_cmd = String::new();
+    let mut voice_command_token = String::from("-");
+    let mut last_voice_command_token = String::new();
+    let mut last_voice_muted = true;
+    let mut last_voice_connecting = false;
     let mut last_ui_pub = String::new();
     let mut last_isle = String::new();
     let mut last_home_build: Option<String> = None;
@@ -2672,7 +2689,10 @@ fn main() {
             let cmd_s = cmd_raw.trim();
             if !cmd_s.is_empty() && cmd_s != last_cmd && !cmd_s.starts_with("error") {
                 last_cmd = cmd_s.to_string();
-                if let Some((_, verb)) = cmd_s.split_once(':') {
+                if let Some((token, verb)) = cmd_s.split_once(':') {
+                    if matches!(verb, "talk" | "mute" | "barge" | "end") {
+                        voice_command_token = token.to_string();
+                    }
                     if a.handle_agent_cmd(verb) {
                         while mic_rx.try_recv().is_ok() {}
                     }
@@ -2747,15 +2767,21 @@ fn main() {
         // os/agent.js feeds its edge: at 80 ms the light running out along the edge went in
         // stair-steps of 26 px, display-agent-18; Display's 40 ms attack follows each).
         if !a.emulator || a.paired() {
-            let voice_active = a.home_session || !a.muted || a.speaking || a.activity == Activity::Speaking;
+            let voice_active = a.header_voice_active();
             let interval = if voice_active { VOICE_LEVEL_EVERY } else { Duration::from_millis(500) };
-            if voice_active != last_voice_active || (voice_active && last_voice_pub.elapsed() >= interval) {
+            let connecting = voice_active && a.session.is_none();
+            if voice_active != last_voice_active || a.muted != last_voice_muted
+                || connecting != last_voice_connecting || voice_command_token != last_voice_command_token
+                || (voice_active && last_voice_pub.elapsed() >= interval) {
                 last_voice_active = voice_active;
+                last_voice_muted = a.muted;
+                last_voice_connecting = connecting;
+                last_voice_command_token = voice_command_token.clone();
                 last_voice_pub = Instant::now();
                 let out_peak = playing.load(Ordering::Relaxed).min(32767) as f32;
                 let out_u8 = if voice_active { ((out_peak / 7500.0).clamp(0.0, 1.0) * 255.0) as u8 } else { 0 };
                 let in_u8 = if voice_active && !a.muted { (mic_glow_level.clamp(0.0, 1.0) * 255.0) as u8 } else { 0 };
-                let _ = violet::sys(&format!("voice {} {} {} {}", voice_active as u8, a.muted as u8, out_u8, in_u8));
+                let _ = violet::sys(&format!("voice {} {} {} {} {} {}", voice_active as u8, a.muted as u8, out_u8, in_u8, voice_command_token, connecting as u8));
             }
         }
         if a.session.is_none() {
@@ -3181,6 +3207,80 @@ mod tests {
         a.check_pending_mic_timeout(started + super::PENDING_MIC_TIMEOUT);
         assert!(!a.pending_mic_wake && !a.home_session && a.muted && !a.wakelock_held);
         assert_eq!(*locks.lock().unwrap(), vec![true, false]);
+    }
+
+    #[test]
+    fn muting_a_connecting_call_keeps_its_timeout_and_releases_power_on_failure() {
+        let (mut a, _, _, _, _, locks) = connected_agent();
+        a.session = None;
+        a.handle_agent_cmd("talk");
+        let started = a.pending_mic_since.unwrap();
+        a.handle_agent_cmd("mute");
+        assert!(a.home_session && a.muted && !a.pending_mic_wake);
+        assert_eq!(a.pending_mic_since, Some(started));
+        assert!(a.voice_session_active() && a.wakelock_held);
+        assert!(!a.listening.load(Ordering::Relaxed));
+        a.check_pending_mic_timeout(started + super::PENDING_MIC_TIMEOUT);
+        assert!(!a.voice_session_active() && !a.home_session && !a.wakelock_held);
+        assert_eq!(*locks.lock().unwrap(), vec![true, false]);
+    }
+
+    #[test]
+    fn a_muted_connecting_call_stays_muted_when_the_mac_answers() {
+        let (mut a, rx, _, mac, room, _) = connected_agent();
+        a.session = None;
+        a.handle_agent_cmd("talk");
+        a.handle_agent_cmd("mute");
+        a.offer_hello();
+        let offer = rx.try_recv().expect("offer hello sent");
+        let hp = secure::parse_hello(&offer, &room).unwrap();
+        let answer = secure::answer(&mac, secure::MAC, secure::SESSION, &room, None, &hp.x);
+        let message = answer.message.clone();
+        let mut mac_session = secure::complete(answer, &hp, secure::MAC, &room, &a.me.public(), &mac.public()).unwrap();
+        a.on_hello(&message);
+        assert!(a.session.is_some() && a.home_session && a.muted);
+        assert!(!a.pending_mic_wake && a.pending_mic_since.is_none());
+        assert!(!a.listening.load(Ordering::Relaxed));
+        assert!(a.voice_session_active() && a.wakelock_held);
+        let messages = drain_json(&rx, &mut mac_session);
+        assert!(messages.iter().any(|m| m["t"] == "hello" && m["listening"] == false));
+        assert!(!messages.iter().any(|m| m["t"] == "mic" && m["listening"] == true));
+    }
+
+    #[test]
+    fn disconnected_or_old_speaking_activity_is_not_a_live_voice_session() {
+        let (mut a, _, _, _, _, _) = connected_agent();
+        a.activity = Activity::Speaking;
+        assert!(!a.voice_session_active());
+        a.home_session = true;
+        a.session = None;
+        assert!(!a.voice_session_active());
+        a.pending_mic_since = Some(Instant::now());
+        assert!(a.voice_session_active());
+    }
+
+    #[test]
+    fn a_delayed_playback_event_after_end_cannot_restore_live_call_corners() {
+        let (mut a, _, _, _, _, _) = connected_agent();
+        a.handle_agent_cmd("talk");
+        assert!(a.header_voice_active());
+        a.handle_agent_cmd("mute");
+        assert!(a.header_voice_active(), "muting keeps the call visible");
+        a.handle_agent_cmd("end");
+        assert!(!a.header_voice_active());
+        // The playback thread may already have queued Audible(true) before End.
+        a.speaking = true;
+        a.activity = Activity::Speaking;
+        a.sync_wakelock();
+        assert!(!a.header_voice_active());
+        assert!(a.voice_session_active() && a.wakelock_held, "existing playback power behavior is preserved");
+        a.handle_agent_cmd("talk");
+        assert!(a.header_voice_active());
+        a.handle_agent_cmd("end");
+        assert!(!a.header_voice_active());
+        // Opt-in replies to typed messages use playback without opening a live call.
+        a.speaking = true;
+        assert!(!a.header_voice_active());
     }
 
     #[test]

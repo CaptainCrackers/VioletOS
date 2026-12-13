@@ -3699,14 +3699,16 @@ impl Runtime {
                 out
             }
             // Live voice glow state from the Agent app (or USB diagnostics):
-            // "voice ACTIVE MUTED OUT_U8 IN_U8"
+            // "voice ACTIVE MUTED OUT_U8 IN_U8 [COMMAND_TOKEN CONNECTING]"
             Some("voice") => {
                 let active = words.next().and_then(|w| w.parse::<u8>().ok());
                 let muted = words.next().and_then(|w| w.parse::<u8>().ok());
                 let out_lvl = words.next().and_then(|w| w.parse::<u8>().ok()).unwrap_or(0);
                 let in_lvl = words.next().and_then(|w| w.parse::<u8>().ok()).unwrap_or(0);
                 if let (Some(a), Some(m)) = (active, muted) {
-                    super::trusted_ui::set_voice(a != 0, m != 0, out_lvl, in_lvl, sys::now_ns());
+                    let token = words.next();
+                    let connecting = words.next().is_some_and(|w| w == "1");
+                    super::trusted_ui::set_voice(a != 0, m != 0, out_lvl, in_lvl, token, connecting, sys::now_ns());
                     String::from("ok\n")
                 } else {
                     String::from("error usage: voice ACTIVE MUTED OUT IN\n")
@@ -4144,6 +4146,9 @@ impl Runtime {
         if key == "fp.edgeRows" {
             super::trusted_ui::edge_rows_set(matches!(value, "ramp" | "three"));
         }
+        if matches!(key, "fp.agentLook" | "fp.reduce") {
+            super::trusted_ui::voice_header_set();
+        }
         if matches!(
             key,
             "fp.agentDrop" | "fp.form" | "fp.agentKey" | "fp.theme" | "fp.appearance" | "fp.ground" | "fp.box" | "fp.depth" | "fp.look"
@@ -4180,6 +4185,9 @@ impl Runtime {
             self.ephemeral_settings.insert(String::from(key), String::from(value));
             if key == "agent.cmd" {
                 super::trusted_ui::on_voice_cmd(value, sys::now_ns());
+            }
+            if key == "agent.ui" {
+                super::trusted_ui::voice_agent_ui(value);
             }
             return String::from("ok\n");
         }
