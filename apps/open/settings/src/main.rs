@@ -972,6 +972,9 @@ fn main() {
         if app.section == Section::Updates {
             // The download runs in its own thread; follow its progress.
             dirty = true;
+            if !behind {
+                app.updates.tick();
+            }
         } else if app.section == Section::Wifi {
             dirty |= app.wifi.tick(&mut wifi_poll);
         } else if app.section == Section::Bluetooth {
