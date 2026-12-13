@@ -144,6 +144,12 @@ def check_boot_slot(serial, slot):
             and getvar(serial, "slot-successful:b") == "yes"
             and getvar(serial, "slot-unbootable:b") == "no"):
         return True
+    if slot == "b" and active == "b":
+        raise CliError(
+            "Slot B is active but not marked successful: it is only being tried, or its first start was not finished. "
+            "Restart the phone normally (a tried system goes back to slot A), wait until it has run for 20 seconds, "
+            "then return to Fastboot and flash the slot that is active."
+        )
     expect(serial, "slot-successful:a", "yes")
     expect(serial, "slot-unbootable:a", "no")
     return False
@@ -446,13 +452,15 @@ def require_complete_b(serial, report):
     fogona_factory.require_switchable(report)
     if report["fastboot"]["slot-successful:b"] == "yes" or proven_b(serial):
         return
-    repair.require_unattempted(serial)
     heads = {p["name"]: bytes.fromhex(p["head"]) for p in report["extras"]}
     blank = [part for part in repair.EXTRAS if any(heads[f"{part}_a"]) and not any(heads[f"{part}_b"])]
     boot = next(p for p in report["parts"] if p["name"] == "boot_a")
     if blank or bytes.fromhex(boot.get("image_head", ""))[64:72] == b"FGIMAGE1":
-        raise repair.RepairError("B has no proven boot on this phone. Use recover for an existing Violet "
-                                 "or setup for new stock. A single flash cannot verify B.")
+        raise repair.RepairError("B has no proven boot on this phone. A system that was only tried, or an update that "
+                                 "did not finish, also clears B's mark. If B has run before, use flash --slot a, or "
+                                 "install from the phone and keep it, which marks B again. Otherwise use recover for an "
+                                 "existing Violet or setup for new stock. A single flash cannot verify B.")
+    repair.require_unattempted(serial)
 
 
 def factory_populate(args):

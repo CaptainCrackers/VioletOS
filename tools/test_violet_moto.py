@@ -236,6 +236,17 @@ class FactoryPreflight(unittest.TestCase):
         for stuck in (dict(after=("_a/_a", "1")), dict(after=("_a/_b", "1")), dict(early=True)):
             self.assertIn("did not restart", str(self.activation(leaves=False, **stuck)[1]))
 
+    def test_a_slot_b_that_is_being_tried_is_named_as_such(self):
+        state = {"current-slot": "b", "slot-successful:b": "no", "slot-unbootable:b": "no",
+                 "slot-successful:a": "yes", "slot-unbootable:a": "no"}
+        with patch.object(moto, "getvar", lambda serial, name: state[name]):
+            with self.assertRaisesRegex(moto.CliError, "only being tried"):
+                moto.check_boot_slot("fixture", "b")
+            state["slot-successful:b"] = "yes"
+            self.assertTrue(moto.check_boot_slot("fixture", "b"))
+            state["current-slot"] = "a"
+            self.assertFalse(moto.check_boot_slot("fixture", "b"))
+
     def test_single_flash_cannot_start_an_unproven_b(self):
         import fogona_factory
         import fogona_repair
@@ -261,6 +272,9 @@ class FactoryPreflight(unittest.TestCase):
             with self.assertRaisesRegex(fogona_repair.RepairError, "already attempted"):
                 moto.require_complete_b("fixture", report(modem_b=b"x", boot_a=stock))
             moto.require_complete_b("fixture", report(modem_b=b"x", boot_a=violet, proven="yes"))
+            # After a try on B the phone is back on A with B unmarked: that is no case for recovery.
+            with self.assertRaisesRegex(fogona_repair.RepairError, "only tried.*flash --slot a"):
+                moto.require_complete_b("fixture", report(modem_b=b"x", boot_a=violet))
             # A cut rewrite of a working B clears its mark. The retry must still be possible.
             moto.proven_b_note("fixture").write_text("digest")
             moto.require_complete_b("fixture", report(modem_b=b"x", boot_a=violet))
