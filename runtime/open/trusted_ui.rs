@@ -120,6 +120,8 @@ struct State {
     voice: VoiceUi,
     /// Pending LocalMac overlay signing key enrollment prompt: `(sentinel_pid, pubkey, mac_name)`.
     enroll_prompt: Option<(u32, [u8; 65], String)>,
+    /// The prompt about a whole system (`ask_system`).
+    system: sysui::SystemAsk,
 }
 
 const ENROLL_PROMPT_PID: u32 = 0x7fff_fffe;
@@ -164,6 +166,7 @@ fn st() -> &'static mut State {
             usb: false,
             voice: VoiceUi::default(),
             enroll_prompt: None,
+            system: sysui::SystemAsk::default(),
         })
     }
 }
@@ -232,7 +235,38 @@ pub fn screen_off() {
     if let Some((pid, _, _)) = s.enroll_prompt.take() {
         call(Message::new(EXECUTE, SCREEN_PROMPT, 0).with_arg(pid));
     }
+    // (Display refuses it by itself as the screen goes off)
+    s.system.closed(false);
     call(Message::new(EXECUTE, SCREEN_SYNC, SYNC_ASLEEP));
+}
+/// Ask the person, for the app at `by`, about the owner's system whose
+/// manifest Storage holds, or (`back`) about going back to the previous one.
+/// Display words the prompt and tells Storage of a yes; `system_ask` only
+/// hears of it. OK, DENIED (not now) or INVALID (nothing to ask about).
+pub fn ask_system(by: &str, back: bool) -> u32 {
+    let cap = if back { sysui::CAP_OS_BACK } else { sysui::CAP_OWNER_OS };
+    if st().consent.prompt.is_some() {
+        return DENIED;
+    }
+    let r = call(Message::new(EXECUTE, SCREEN_PROMPT, cap).with_arg(sysui::SystemAsk::PID));
+    if r.op == OK {
+        st().system.raised(by, back);
+        note("system prompt");
+    }
+    r.op
+}
+pub fn system_ask<R>(f: impl FnOnce(&mut sysui::SystemAsk) -> R) -> R {
+    f(&mut st().system)
+}
+/// The manifest Storage held was replaced: a prompt about it goes.
+pub fn system_replaced() {
+    if st().system.replaced() {
+        call(Message::new(EXECUTE, SCREEN_PROMPT, 0).with_arg(sysui::SystemAsk::PID));
+    }
+}
+/// Whether there is a previous system to go back to.
+pub fn can_go_back() -> bool {
+    call(Message::new(EXECUTE, SCREEN_OS_BACK, 0)).arg == 1
 }
 /// Active ephemeral screen share, if Display still holds it.
 pub fn screen_share_active() -> Option<(u32, String, bool)> {
@@ -802,6 +836,10 @@ impl Runtime {
             note("screen share revoked");
         }
         if bt_answered {
+        } else if events & EV_ANSWER != 0 && answered == sysui::SystemAsk::PID {
+            let allow = events & EV_ALLOW != 0;
+            st().system.closed(allow);
+            note(if allow { "system approved" } else { "system not approved" });
         } else if events & EV_ANSWER != 0 && st().enroll_prompt.as_ref().is_some_and(|(p, _, _)| *p == answered) {
             let (_, pubkey, mac_name) = st().enroll_prompt.take().unwrap();
             let allow = events & EV_ALLOW != 0;

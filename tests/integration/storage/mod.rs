@@ -144,5 +144,16 @@ pub fn serve_display(win: &mut [u8], len: usize) -> u32 {
         if st.mount.serve(&mut st.d, win, len, now, mount::Caller::Display) { OK } else { DENIED }
     })
 }
+/// storage.rs `ota::display`: what a component asks about a system that waits
+/// for the person's approval, by its badge, served over the slots a scenario
+/// has (scenarios/ota.rs); OFFLINE on a phone without them.
+pub type OwnerOs = Box<dyn FnMut(u32, crate::protocol::Message) -> crate::protocol::Message>;
+thread_local!(static OWNER_OS: RefCell<Option<OwnerOs>> = const { RefCell::new(None) });
+pub fn set_owner_os(serve: Option<OwnerOs>) {
+    OWNER_OS.with(|s| *s.borrow_mut() = serve);
+}
+pub fn serve_owner_os(badge: u32, m: crate::protocol::Message) -> crate::protocol::Message {
+    OWNER_OS.with(|s| s.borrow_mut().as_mut().map_or(crate::protocol::Message::error(crate::protocol::OFFLINE), |serve| serve(badge, m)))
+}
 mod fogona;
 mod fogona_slot;

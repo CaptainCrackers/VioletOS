@@ -129,6 +129,64 @@ impl Consent {
     }
 }
 
+/// The prompt about a whole system (update.rs `update ask` and `update back`):
+/// which app raised it and what came of it, for that app alone to hear. It
+/// decides nothing: Display records the person's yes in Storage itself.
+#[derive(Default)]
+pub struct SystemAsk {
+    by: String,
+    back: bool,
+    /// None: never asked, or what was asked about is no longer there.
+    answer: Option<Decision>,
+}
+impl SystemAsk {
+    /// The pid Display shows the prompt for: no app's.
+    pub const PID: u32 = 0x7fff_fffd;
+    pub fn raised(&mut self, by: &str, back: bool) {
+        *self = SystemAsk { by: String::from(by), back, answer: Some(Decision::Prompt) };
+    }
+    pub fn up(&self) -> bool {
+        self.answer == Some(Decision::Prompt)
+    }
+    /// `by`'s own prompt is up already.
+    pub fn asking(&self, by: &str, back: bool) -> bool {
+        self.up() && self.by == by && self.back == back
+    }
+    /// The prompt is gone, with the person's yes or without it.
+    pub fn closed(&mut self, allow: bool) {
+        if self.up() {
+            self.answer = Some(if allow { Decision::Allow } else { Decision::Deny });
+        }
+    }
+    /// Another manifest took the place of the one asked about. True: its
+    /// prompt is still up and has to go.
+    pub fn replaced(&mut self) -> bool {
+        let up = self.up() && !self.back;
+        if up {
+            self.closed(false);
+        } else if !self.back {
+            self.answer = None;
+        }
+        up
+    }
+    /// The yes was used: the next system is asked about again.
+    pub fn used(&mut self) {
+        self.answer = None;
+    }
+    /// `by` asked to go back, and the person said yes.
+    pub fn may_go_back(&self, by: &str) -> bool {
+        self.back && self.by == by && self.answer == Some(Decision::Allow)
+    }
+    pub fn answer(&self, by: &str) -> &'static str {
+        match self.answer.filter(|_| self.by == by) {
+            None => "none",
+            Some(Decision::Prompt) => "pending",
+            Some(Decision::Allow) => "allowed",
+            Some(Decision::Deny) => "denied",
+        }
+    }
+}
+
 // ---- notifications ----
 
 #[derive(Default)]

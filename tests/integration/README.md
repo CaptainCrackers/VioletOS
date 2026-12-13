@@ -54,7 +54,7 @@ A restart (`w.reboot()`, `w.shutdown()`) is a clean shutdown: it keeps what the 
 
 ## What they are not
 
-Eight files of the Open Runtime are **not** built here: `mod.rs`, `syscall.rs`, `device.rs`, `sockets.rs`, `trusted_ui.rs`, `data.rs`, `update.rs` and `guard.rs` (data.rs's `AppWindow`, the app store's window and calls, is among them). They reach memory at fixed 32-bit addresses (the pool at `0x2000_0000`, the framebuffer, the shared pages) or seL4 directly, and a 64-bit host cannot map those addresses (macOS reserves everything below 4 GiB).
+Seven files of the Open Runtime are **not** built here: `mod.rs`, `syscall.rs`, `device.rs`, `sockets.rs`, `trusted_ui.rs`, `data.rs` and `guard.rs` (data.rs's `AppWindow`, the app store's window and calls, is among them). They reach memory at fixed 32-bit addresses (the pool at `0x2000_0000`, the framebuffer, the shared pages) or seL4 directly, and a 64-bit host cannot map those addresses (macOS reserves everything below 4 GiB).
 
 Stand-ins take their place: the same decisions called in the same order, each function naming the one it follows. Some of them are copies of shipped glue, not just calls (guard.rs `subject`, `gate_open`, `fd_write_error`; syscall.rs `fault_signal`'s classification; trusted_ui.rs `caller`, `ui_tick` with its SYNC, prompt and events, `bt_prompt` and its EV_ANSWER branch (the gate itself is bluetooth.rs `prompt_gate`, shipped), `ui_sys`, and data.rs's boot `unlock`; mod.rs's touch poll in `display_touch`), so a change to the shipped copy is not seen here. docs/test-map.md lists each property that rests on one.
 

@@ -133,6 +133,9 @@ impl server::Board for Board {
     fn key_send(&mut self, len: usize) -> u32 {
         crate::storage::serve_display(&mut self.window, len)
     }
+    fn owner_os(&mut self, m: Message) -> Message {
+        crate::storage::serve_owner_os(crate::protocol::DISPLAY_COMPONENT, m)
+    }
     fn kdf_iterations(&mut self) -> u32 {
         // The phone times kdf::PROBE iterations on its clock; this clock
         // stands still, so the key block's least count.

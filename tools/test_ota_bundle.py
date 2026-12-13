@@ -85,6 +85,7 @@ def fixtures(directory):
     base = {"version": 3, "layout": 1, "length": len(IMAGE)}
     files = {
         "good.manifest": ota_bundle.manifest(keys.dev, 3, 1, IMAGE, check_version=False),
+        "developer.manifest": ota_bundle.manifest(keys.dev, 4, 1, IMAGE, check_version=False),
         "release.manifest": ota_bundle.manifest(keys.root, 7, 2, IMAGE, check_version=False),
         "version0.manifest": raw_manifest(keys.dev, {**base, "version": 0}, digest),
         "other-target.manifest": raw_manifest(keys.dev, {**base, "target": b"MOTO"}, digest),

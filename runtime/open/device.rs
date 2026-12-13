@@ -3599,7 +3599,8 @@ impl Runtime {
             // Full-system updates into the inactive boot slot (update.rs), for Settings and the agent.
             Some("update") => {
                 let path = self.apps[i].as_ref().map_or(String::new(), |a| a.path.clone());
-                super::update::command(&path, &mut self.fs, words)
+                let replaced = self.fs.from_layer(&path);
+                super::update::command(&path, replaced, &mut self.fs, words)
             }
             // Signed personal `/apps/*` overlays + probation watchdog (overlay.rs).
             Some("overlay") => {

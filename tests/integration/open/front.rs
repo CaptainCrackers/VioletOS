@@ -798,6 +798,11 @@ impl Runtime {
                 let (pid, name) = self.apps[i].as_ref().map(|a| (a.pid, a.name.clone())).unwrap();
                 super::powerctl::command(pid, &name, line)
             }
+            "update" => {
+                let path = self.apps[i].as_ref().map_or(String::new(), |a| a.path.clone());
+                let replaced = self.fs.from_layer(&path);
+                super::update::command(&path, replaced, &mut self.fs, words)
+            }
             // A command the policy and the trusted UI let through and that
             // this stand-in does not carry out.
             _ => String::from("ok\n"),

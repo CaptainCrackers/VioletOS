@@ -9,20 +9,36 @@
 //!                             (no updates); trial=1: the running slot is not yet
 //!                             marked successful, and Storage refuses to write
 //!   update manifest           the 512-byte manifest (Storage holds it until apply)
-//!   update check              the supervisor checks the manifest: "ok version=V system=S"
+//!   update check              the supervisor checks the manifest: "ok version=V system=S
+//!                             sectors=N key=K" (the image's sectors; the key ID)
 //!   update write SECTOR       the piece into the inactive slot from SECTOR
 //!   update hash FIRST COUNT   Storage reads back and hashes COUNT (<= 2048) sectors
 //!   update apply              the supervisor checks signature, version and the
 //!                             read-back digest and makes the slot the next boot
+//!   update ask                for a system the phone's owner built (key ID 3), which
+//!                             the check refuses with 10 until the person has said yes:
+//!                             "ok pending", Display's prompt is up for the manifest held
+//!   update answer             "none", "pending", "allowed" or "denied": what came of the
+//!                             prompt this app raised
+//!   update can-back           "ok yes|no": the other slot holds a system that ran well
+//!   update back               "ok pending": Display asks about going back to it
+//!   update back-apply         the next boot is that system, once the person has said yes
+//!                             to this app
 //!
-//! A refusal answers "error refused=N system=S" (N as in ota_verify,
-//! supervisor.c). Only the supervisor can make a slot bootable: whatever an
-//! app writes here is booted only if it is a signed system for this phone,
-//! no older than the running one (system/package-manager/ota.rs).
+//! A refusal answers "error refused=N system=S sectors=N key=K" (N as in
+//! ota_verify, supervisor.c). The answer to a prompt is only told here: what
+//! the supervisor goes by is the approval Display itself left in Storage, for
+//! that one manifest, gone after a restart. The Agent takes its systems from
+//! the paired Mac, so it may write and apply only one the person approved:
+//! the other slot's system is not lost to anything else it sends. A Home or
+//! Settings that the Mac replaced (overlay.rs) may write and apply only a
+//! release or such a system. Only the supervisor can make a slot bootable: whatever an app writes here is booted
+//! only if it is a signed system for this phone, no older than the running
+//! one (system/package-manager/ota.rs).
 use crate::protocol::*;
 use alloc::string::String;
 
-use super::Files;
+use super::{trusted_ui, Files};
 
 /// Where `app` (/apps/NAME) stages each piece: /data/NAME.ota-staging.
 pub fn staging(app: &str) -> String {
@@ -33,7 +49,7 @@ pub fn staging(app: &str) -> String {
 /// window (data.rs). On AArch64 the file bridge makes them itself, with the
 /// staged pieces it holds under /data (datalink.rs `update`, services/files
 /// proto.rs UPDATE): this process reaches no sector of the slot.
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(any(target_arch = "aarch64", test)))]
 mod slot {
     use super::*;
     const WINDOW: *mut u8 = super::super::data::WINDOW;
@@ -72,7 +88,7 @@ mod slot {
         Ok(n as u32)
     }
 }
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", test))]
 mod slot {
     use super::*;
     use super::super::data::{proto, update};
@@ -101,6 +117,13 @@ use slot::write;
 const HASH: u32 = 1 << 30;
 const CHECK: u32 = 0x3141_544f; // "OTA1"
 const APPLY: u32 = 0x3241_544f; // "OTA2"
+const BACK: u32 = 0x3441_544f; // "OTA4"
+/// The key ID of a manifest that carries its owner's key, and the refusal of
+/// one that only waits for the person's yes (system/package-manager/ota.rs).
+const OWNER_KEY_ID: u32 = 3;
+/// The key ID of a release (image/keys/README.md).
+const RELEASE_KEY_ID: u32 = 1;
+const NOT_APPROVED: u32 = 10;
 /// The apps that may update the system.
 pub fn allowed(path: &str) -> bool {
     path == super::wifi::SETTINGS_APP || path == super::appstore::INSTALLER || path == "/apps/home"
@@ -110,7 +133,64 @@ fn number(w: Option<&str>) -> Option<u32> {
     w.and_then(|w| w.parse::<u32>().ok()).filter(|&v| v < HASH)
 }
 
-pub fn command<'a>(path: &str, fs: &mut Files, mut words: impl Iterator<Item = &'a str>) -> String {
+/// The supervisor's answer to one of its requests (`value`).
+struct Verdict(Message);
+impl Verdict {
+    fn ask(value: u32) -> Verdict {
+        Verdict(super::request(EXECUTE, INSTALL, value))
+    }
+    fn ok(&self) -> bool {
+        self.0.op == OK
+    }
+    fn word(&self, at: usize) -> u32 {
+        u32::from_le_bytes(self.0.data[at..at + 4].try_into().unwrap())
+    }
+    /// The manifest is right and of the owner's key, approved or not.
+    fn owners(&self) -> bool {
+        self.word(4) == OWNER_KEY_ID && (self.ok() || self.0.value == NOT_APPROVED)
+    }
+    fn line(&self) -> String {
+        let what = if self.ok() { "ok version" } else { "error refused" };
+        alloc::format!("{}={} system={} sectors={} key={}\n", what, self.0.value, self.0.arg, self.word(0), self.word(4))
+    }
+}
+
+/// Put up `path`'s prompt about a whole system, unless it is up already.
+fn raise(path: &str, back: bool) -> String {
+    let up = if trusted_ui::system_ask(|a| a.asking(path, back)) { OK } else { trusted_ui::ask_system(path, back) };
+    String::from(match up {
+        OK => "ok pending\n",
+        INVALID if back => "error no previous system\n",
+        // (the check went by the one an earlier update left in the slot)
+        INVALID => "error no manifest\n",
+        _ => "error busy\n",
+    })
+}
+
+/// What `path` may put in the other slot: the image's own Settings and Home
+/// anything (the supervisor says what may start), the Agent only the owner's
+/// system that the supervisor finds right and approved now, and a Settings or
+/// Home that the Mac `replaced` that or a release: a build's developer key is
+/// on the Mac too, and nobody is asked about a system it signed. Err: the answer.
+fn may_install(path: &str, replaced: bool) -> Result<(), String> {
+    let agent = path == super::appstore::INSTALLER;
+    if !agent && !replaced {
+        return Ok(());
+    }
+    let held = Verdict::ask(CHECK);
+    if !held.ok() {
+        Err(held.line())
+    } else if held.owners() || !agent && held.word(4) == RELEASE_KEY_ID {
+        Ok(())
+    } else if agent {
+        Err(String::from("error only Settings and Home install a release\n"))
+    } else {
+        Err(String::from("error an app from the Mac installs only a release or an approved system\n"))
+    }
+}
+
+/// `replaced`: the program at `path` is not the image's own.
+pub fn command<'a>(path: &str, replaced: bool, fs: &mut Files, mut words: impl Iterator<Item = &'a str>) -> String {
     if !allowed(path) {
         return String::from("error only Settings and the agent update the system\n");
     }
@@ -128,10 +208,21 @@ pub fn command<'a>(path: &str, fs: &mut Files, mut words: impl Iterator<Item = &
         }
         Some("manifest") => match info() & SIZE {
             0 => Err("no slot"),
-            cap => write(fs, &chunk, cap - 1, Some(512)),
+            cap => {
+                let r = write(fs, &chunk, cap - 1, Some(512));
+                if r.is_ok() {
+                    trusted_ui::system_replaced();
+                }
+                r
+            }
         },
         Some("write") => match number(words.next()) {
-            Some(sector) => write(fs, &chunk, sector, None),
+            Some(sector) => {
+                if let Err(answer) = may_install(path, replaced) {
+                    return answer;
+                }
+                write(fs, &chunk, sector, None)
+            }
             None => Err("usage: update write SECTOR"),
         },
         Some("hash") => match (number(words.next()), number(words.next())) {
@@ -139,15 +230,49 @@ pub fn command<'a>(path: &str, fs: &mut Files, mut words: impl Iterator<Item = &
             _ => Err("usage: update hash FIRST COUNT"),
         },
         Some(verb @ ("check" | "apply")) => {
-            let r = super::request(EXECUTE, INSTALL, if verb == "apply" { APPLY } else { CHECK });
-            crate::log!("update {}: {} {}", verb, if r.op == OK { "version" } else { "refused" }, r.value);
-            return if r.op == OK {
-                alloc::format!("ok version={} system={}\n", r.value, r.arg)
+            if verb == "apply" {
+                if let Err(answer) = may_install(path, replaced) {
+                    return answer;
+                }
+            }
+            let r = Verdict::ask(if verb == "apply" { APPLY } else { CHECK });
+            crate::log!("update {}: {} {}", verb, if r.ok() { "version" } else { "refused" }, r.0.value);
+            if verb == "apply" && r.ok() {
+                trusted_ui::system_ask(|a| a.used());
+            }
+            return r.line();
+        }
+        Some("ask") => {
+            let held = Verdict::ask(CHECK);
+            return if !held.owners() {
+                if held.ok() { String::from("error a release needs no approval\n") } else { held.line() }
+            } else if held.ok() && !trusted_ui::system_ask(|a| a.up()) {
+                // Approved already, and still the one held.
+                trusted_ui::system_ask(|a| {
+                    a.raised(path, false);
+                    a.closed(true);
+                });
+                String::from("ok pending\n")
             } else {
-                alloc::format!("error refused={} system={}\n", r.value, r.arg)
+                raise(path, false)
             };
         }
-        _ => Err("usage: update info|manifest|check|write|hash|apply"),
+        Some("answer") => return String::from(trusted_ui::system_ask(|a| a.answer(path))) + "\n",
+        Some("can-back") => return String::from(if trusted_ui::can_go_back() { "ok yes\n" } else { "ok no\n" }),
+        Some("back") => return raise(path, true),
+        Some("back-apply") => {
+            if !trusted_ui::system_ask(|a| a.may_go_back(path)) {
+                return String::from("error not approved\n");
+            }
+            let r = Verdict::ask(BACK);
+            crate::log!("update back: {} {}", if r.ok() { "ok" } else { "refused" }, r.0.value);
+            if !r.ok() {
+                return r.line();
+            }
+            trusted_ui::system_ask(|a| a.used());
+            return String::from("ok\n");
+        }
+        _ => Err("usage: update info|manifest|check|write|hash|apply|ask|answer|can-back|back|back-apply"),
     };
     match r {
         Ok(n) => alloc::format!("ok {}\n", n),

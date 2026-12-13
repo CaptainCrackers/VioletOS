@@ -299,6 +299,28 @@ fn shipped_owner_verify(manifest: &Sector, digest: Option<[u8; 32]>, approved: O
     (version, sectors, why)
 }
 
+/// supervisor.c `ota_request`: the version, or the refusal; the image's
+/// sectors and the manifest's key ID beside it.
+fn ota_request(disk: &mut Disk, updater: &mut Updater, apply: bool, sectors: &mut u32, key: &mut u32) -> Result<u32, u32> {
+    *sectors = 0;
+    let m = updater.manifest(disk).map_err(|_| 8u32)?;
+    *key = u32::from_le_bytes(m[4..8].try_into().unwrap());
+    let approved = Approvals::<Disk>::staged(updater).approved();
+    let mut checked = |digest| {
+        let (version, n, why) = if *key == 3 { shipped_owner_verify(&m, digest, approved) } else { shipped_verify(&m, digest) };
+        *sectors = n;
+        if version == 0 { Err(why) } else { Ok((version, n)) }
+    };
+    let (version, n) = checked(None)?;
+    if !apply {
+        return Ok(version);
+    }
+    let digest = updater.digest(n).map_err(|_| 8u32)?;
+    checked(Some(digest))?;
+    updater.switch(disk, n, &digest).map_err(|_| 9u32)?;
+    Ok(version)
+}
+
 /// One boot where the supervisor is the shipped check (its floor is 4, run.sh)
 /// and the person answers on Display.
 struct Phone {
@@ -322,22 +344,9 @@ impl Phone {
     fn manifest(&mut self, name: &str) {
         self.write(GEO.sectors - 1, &fixture(name)).unwrap();
     }
-    /// supervisor.c `ota_request`: the version, or the refusal.
     fn request(&mut self, apply: bool) -> Result<u32, u32> {
-        let checked = |phone: &mut Phone, m: &Sector, digest| {
-            let approved = Approvals::<Disk>::staged(&mut phone.updater).approved();
-            let (version, sectors, why) = if m[4] == 3 { shipped_owner_verify(m, digest, approved) } else { shipped_verify(m, digest) };
-            if version == 0 { Err((why, sectors)) } else { Ok((version, sectors)) }
-        };
-        let m = self.updater.manifest(&mut self.disk).map_err(|_| 8u32)?;
-        let (version, sectors) = checked(self, &m, None).map_err(|e| e.0)?;
-        if !apply {
-            return Ok(version);
-        }
-        let digest = self.updater.digest(sectors).map_err(|_| 8u32)?;
-        checked(self, &m, Some(digest)).map_err(|e| e.0)?;
-        self.updater.switch(&mut self.disk, sectors, &digest).map_err(|_| 9u32)?;
-        Ok(version)
+        let (mut sectors, mut key) = (0, 0);
+        ota_request(&mut self.disk, &mut self.updater, apply, &mut sectors, &mut key)
     }
     /// The person's yes to what Display read from Storage.
     fn approve(&mut self) {
@@ -966,4 +975,300 @@ fn the_supervisor_and_storage_number_their_requests_alike() {
     }
     assert_eq!(crate::storage::slotwrite::OWNER_KEY_ID, ota::OWNER_KEY_ID);
     assert_eq!(crate::storage::slotwrite::OWNER_BLOCK, ota::OWNER_BLOCK);
+}
+
+/// A phone with its screen: the shipped `update` commands (runtime/open/update.rs), Display's
+/// prompts and pad, the file bridge's steps into the slot, Storage's slot writer and the
+/// supervisor's check. What joins them is stood in for: supervisor.c's answer to INSTALL and
+/// storage.rs `ota::display`.
+struct Handset {
+    w: crate::world::World,
+    files: crate::filebridge::Runtime,
+    slots: std::rc::Rc<std::cell::RefCell<(Disk, Updater)>>,
+    _guard: SlotHandlerGuard,
+}
+impl Handset {
+    fn start(mut disk: Disk) -> Handset {
+        use crate::filebridge::App;
+        use crate::protocol::*;
+        use crate::world::{serve_through_runtime, Image, World};
+        assert!(disk.bootloader().is_some());
+        let updater = Updater::from_control(Some(GEO), &mut disk);
+        let slots = std::rc::Rc::new(std::cell::RefCell::new((disk, updater)));
+        let w = World::boot(Image::new().app("settings", "caps: system\n").app("agent", "caps: system\n").app("home", "caps: system\n").app("notes", ""));
+        let app = |name: &str| Some(App { owner: name.into(), origin: 0, manifest: "caps: system\n".into() });
+        let (files, _) = crate::filebridge::phone(vec![app("settings"), app("agent"), app("home")]);
+        let _guard = attach_slot_handler(slots.clone());
+        let supervisor = slots.clone();
+        serve_through_runtime(move |m| {
+            let (disk, updater) = &mut *supervisor.borrow_mut();
+            let (mut sectors, mut key) = (0, 0);
+            let r = match (m.key, m.value) {
+                (INSTALL, 0x3141_544f) => ota_request(disk, updater, false, &mut sectors, &mut key),
+                (INSTALL, 0x3241_544f) => ota_request(disk, updater, true, &mut sectors, &mut key),
+                (INSTALL, 0x3441_544f) => updater.go_back(disk).map(|_| 1).map_err(|_| 9),
+                _ => return Message::error(DENIED),
+            };
+            let mut a = match r {
+                Ok(v) => Message::result(v),
+                Err(why) => Message::new(DENIED, 0, why),
+            }.with_arg(4);
+            a.data[..4].copy_from_slice(&sectors.to_le_bytes());
+            a.data[4..8].copy_from_slice(&key.to_le_bytes());
+            a
+        });
+        let storage = slots.clone();
+        crate::storage::set_owner_os(Some(Box::new(move |badge, m| {
+            let (disk, updater) = &mut *storage.borrow_mut();
+            let answer = |r: Result<u32, Error>| r.map_or(Message::error(DENIED), Message::result);
+            if badge != DISPLAY_COMPONENT {
+                return Message::error(DENIED);
+            }
+            match m.op - STORAGE_OWNER_OS {
+                0 => {
+                    let at = m.value as usize;
+                    match Approvals::<Disk>::staged(updater).owner().and_then(|b| b.get(at..at + 40)) {
+                        Some(b) => {
+                            let mut r = Message::result(0);
+                            r.put_text(b);
+                            r
+                        }
+                        None => Message::error(DENIED),
+                    }
+                }
+                1 => answer(Approvals::<Disk>::staged(updater).approve(&m.data).map(|_| 0)),
+                2 => answer(updater.can_go_back(disk).map(u32::from)),
+                _ => answer(updater.approve_back(disk).map(|_| 0)),
+            }
+        })));
+        Handset { w, files, slots, _guard }
+    }
+    fn sys(&mut self, app: &str, line: &str) -> String {
+        let path = format!("/apps/{app}");
+        let i = self.w.rt.apps.iter().position(|a| a.as_ref().is_some_and(|a| a.path == path));
+        let i = i.unwrap_or_else(|| self.w.open_app(app));
+        let answer = self.w.app(i).sys(line);
+        self.w.settle();
+        answer
+    }
+    /// One piece staged by `app` and the command that takes it.
+    fn put(&mut self, app: &str, bytes: &[u8], line: &str) -> String {
+        let path = format!("/data/{app}.ota-staging");
+        let who = self.files.who(["settings", "agent", "home"].iter().position(|a| *a == app).unwrap(), &path);
+        assert!(self.files.fs.create_as(&who, &path, true, true, 10));
+        assert_eq!(self.files.fs.write_as(&who, &path, 0, false, bytes, 10), Ok(bytes.len() as u64));
+        self.sys(app, line)
+    }
+    fn image(&mut self, app: &str) -> String {
+        let image = fixture("image.bin");
+        let wrote = self.put(app, &image, "update write 0");
+        if !wrote.starts_with("ok") {
+            return wrote;
+        }
+        self.sys(app, &format!("update hash 0 {}", image.len().div_ceil(512)))
+    }
+    fn reboot(self) -> Handset {
+        let disk = self.slots.borrow().0.clone();
+        drop(self);
+        Handset::start(disk)
+    }
+}
+impl Drop for Handset {
+    fn drop(&mut self) {
+        crate::storage::set_owner_os(None);
+    }
+}
+
+#[test]
+fn the_agent_installs_the_owners_system_once_the_person_allows_it() {
+    use crate::open::sysui::Mode;
+    let sectors = fixture("image.bin").len().div_ceil(512);
+    let mut h = Handset::start(Disk::factory());
+    assert_eq!(h.sys("notes", "update ask"), "error not allowed (needs system)");
+    assert_eq!(h.sys("agent", "update answer"), "none");
+    assert_eq!(h.sys("agent", "update ask"), "error refused=1 system=4 sectors=0 key=0");
+    // Anything else wrong with it is never asked about.
+    assert_eq!(h.put("agent", &fixture("owner-old.manifest"), "update manifest"), "ok 1");
+    assert_eq!(h.sys("agent", "update ask"), "error refused=5 system=4 sectors=0 key=3");
+
+    assert_eq!(h.put("agent", &fixture("owner.manifest"), "update manifest"), "ok 1");
+    let waits = format!("error refused=10 system=4 sectors={sectors} key=3");
+    assert_eq!((h.sys("agent", "update check"), h.sys("agent", "update apply")), (waits.clone(), waits.clone()));
+    // Not a sector before the yes: the runtime refuses the Agent, Storage whoever asks.
+    assert_eq!((h.image("agent"), h.image("settings")), (waits.clone(), "error write failed".into()));
+    assert_eq!(h.sys("agent", "update ask"), "ok pending");
+    assert_eq!(h.w.mode(), Mode::Prompt);
+    assert_eq!(crate::display::with(|d, _| d.ui.prompt.unwrap().title().to_vec()), b"Studio Mac");
+    assert_eq!((h.sys("agent", "update ask"), h.sys("agent", "update answer")), ("ok pending".into(), "pending".into()));
+    assert_eq!((h.sys("settings", "update ask"), h.sys("settings", "update answer")), ("error busy".into(), "none".into()));
+    // The Open Runtime's word to Storage is worth nothing: it has another badge.
+    let digest = crate::open::sha256(&fixture("owner.manifest")[..ota::OWNER_BLOCK]);
+    let mut forged = crate::protocol::Message::new(crate::protocol::STORAGE_OWNER_OS + 1, 0, 0);
+    forged.data = digest;
+    assert_eq!(crate::storage::serve_owner_os(3, forged).op, crate::protocol::DENIED);
+    assert_eq!(h.sys("agent", "update check"), waits);
+
+    h.w.answer_prompt(false);
+    assert_eq!((h.sys("agent", "update answer"), h.sys("agent", "update check")), ("denied".into(), waits.clone()));
+    // Another manifest while the prompt is up: the prompt goes, and nothing is approved.
+    assert_eq!(h.sys("agent", "update ask"), "ok pending");
+    assert_eq!(h.put("agent", &fixture("owner-other-key.manifest"), "update manifest"), "ok 1");
+    assert_eq!((h.w.mode(), h.sys("agent", "update answer")), (Mode::App, "denied".into()));
+
+    assert_eq!(h.put("agent", &fixture("owner.manifest"), "update manifest"), "ok 1");
+    assert_eq!((h.sys("agent", "update answer"), h.sys("agent", "update ask")), ("none".into(), "ok pending".into()));
+    h.w.answer_prompt(true);
+    assert_eq!(h.sys("agent", "update answer"), "allowed");
+    let fine = format!("ok version=4 system=4 sectors={sectors} key=3");
+    assert_eq!(h.sys("agent", "update check"), fine);
+    assert_eq!((h.sys("agent", "update ask"), h.w.mode()), ("ok pending".into(), Mode::App), "not asked twice");
+    assert_eq!(h.sys("agent", "update answer"), "allowed");
+    assert_eq!(h.image("agent"), format!("ok {sectors}"));
+    assert_eq!(h.sys("agent", "update apply"), fine);
+    assert_eq!(h.sys("agent", "update answer"), "none");
+
+    // It runs, and once it has run well the person can go back; the other way needs their yes too.
+    let mut h = h.reboot();
+    assert!(h.sys("settings", "update info").contains("running=b trial=1"));
+    assert_eq!((h.sys("settings", "update can-back"), h.sys("settings", "update back")), ("ok no".into(), "error no previous system".into()));
+    {
+        let (disk, updater) = &mut *h.slots.borrow_mut();
+        updater.mark_successful(disk).unwrap();
+    }
+    assert_eq!(h.sys("settings", "update can-back"), "ok yes");
+    assert_eq!(h.sys("settings", "update back-apply"), "error not approved");
+    assert_eq!(h.sys("settings", "update back"), "ok pending");
+    assert_eq!(h.sys("settings", "update back-apply"), "error not approved");
+    h.w.answer_prompt(true);
+    assert_eq!(h.sys("agent", "update back-apply"), "error not approved", "it did not ask");
+    assert_eq!((h.sys("settings", "update answer"), h.sys("settings", "update back-apply")), ("allowed".into(), "ok".into()));
+    let mut h = h.reboot();
+    assert!(h.sys("settings", "update info").contains("running=a trial=1"));
+    // The manifest left in the other slot is not one sent: it is not asked about.
+    assert_eq!((h.sys("agent", "update check"), h.sys("agent", "update ask")), (waits, "error no manifest".into()));
+}
+
+#[test]
+fn an_owners_system_stopped_half_sent_leaves_none_to_go_back_to() {
+    let image = fixture("image.bin");
+    let mut a = Phone::start(Disk::factory());
+    a.manifest("release.manifest");
+    a.image(&image).unwrap();
+    assert_eq!(a.request(true), Ok(7));
+    let mut b = Phone::start(a.disk);
+    b.updater.mark_successful(&mut b.disk).unwrap();
+
+    let mut h = Handset::start(b.disk);
+    assert_eq!(h.put("agent", &fixture("owner.manifest"), "update manifest"), "ok 1");
+    assert_eq!(h.sys("agent", "update ask"), "ok pending");
+    h.w.answer_prompt(true);
+    assert_eq!((h.sys("agent", "update answer"), h.sys("settings", "update can-back")), ("allowed".into(), "ok yes".into()));
+    // The first piece comes, then the owner stops it: the other slot holds no whole system.
+    assert_eq!(h.put("agent", &image[..512], "update write 0"), "ok 1");
+    for _ in 0..2 {
+        assert_eq!((h.sys("settings", "update can-back"), h.sys("settings", "update back")), ("ok no".into(), "error no previous system".into()));
+        h = h.reboot();
+        assert!(h.sys("settings", "update info").contains("running=b trial=0"));
+    }
+}
+
+#[test]
+fn only_settings_and_home_install_a_release() {
+    let mut h = Handset::start(Disk::factory());
+    let sectors = fixture("image.bin").len().div_ceil(512);
+    let release = format!("ok version=7 system=4 sectors={sectors} key=1");
+    let only = "error only Settings and Home install a release";
+    // The Agent cannot cost the phone its fallback: not with no manifest, one nobody signed or a
+    // release, nor once Settings has sent the image.
+    let untouched = h.slots.borrow().0.sectors.clone();
+    let unsigned = "error refused=1 system=4 sectors=0 key=0";
+    assert_eq!((h.image("agent"), h.sys("agent", "update apply")), (unsigned.into(), unsigned.into()));
+    assert_eq!(h.put("agent", &fixture("wrong-key.manifest"), "update manifest"), "ok 1");
+    assert!(h.image("agent").starts_with("error refused=4 "));
+    for app in ["agent", "settings"] {
+        assert_eq!(h.put(app, &fixture("release.manifest"), "update manifest"), "ok 1");
+        assert_eq!(h.sys(app, "update check"), release);
+        assert_eq!(h.sys(app, "update ask"), "error a release needs no approval");
+    }
+    assert_eq!((h.image("agent"), h.sys("agent", "update apply")), (only.into(), only.into()));
+    assert!(h.slots.borrow().0.sectors == untouched, "the other slot and its metadata are as they were");
+    assert_eq!(h.image("settings"), format!("ok {sectors}"));
+    assert_eq!(h.sys("agent", "update apply"), only);
+    assert_eq!(h.slots.borrow_mut().0.bootloader(), Some(0));
+    assert_eq!(h.sys("settings", "update apply"), release);
+    assert_eq!(h.slots.borrow_mut().0.bootloader(), Some(1));
+}
+
+#[test]
+fn a_home_from_the_mac_installs_a_release_but_no_developers_system() {
+    let mut h = Handset::start(Disk::factory());
+    let sectors = fixture("image.bin").len().div_ceil(512);
+    // The Mac's Home over the image's, as `overlay apply` leaves it.
+    let program = h.w.rt.fs.image_contents("/apps/home").unwrap().to_vec();
+    *h.w.rt.fs.writable("/apps/home", true, true, 0).unwrap() = program;
+    let home = h.w.open_app("home");
+    h.w.rt.apps[home].as_mut().unwrap().new_hash = false;
+
+    let untouched = h.slots.borrow().0.sectors.clone();
+    let only = "error an app from the Mac installs only a release or an approved system";
+    assert!(h.image("home").starts_with("error refused=1 "), "nothing staged");
+    assert_eq!(h.put("home", &fixture("developer.manifest"), "update manifest"), "ok 1");
+    let developers = format!("ok version=4 system=4 sectors={sectors} key=2");
+    assert_eq!(h.sys("home", "update check"), developers);
+    assert_eq!((h.image("home"), h.sys("home", "update apply")), (only.into(), only.into()));
+    assert!(h.image("home") == only && h.slots.borrow().0.sectors == untouched);
+    // The owner's system still needs the person's yes.
+    assert_eq!(h.put("home", &fixture("owner.manifest"), "update manifest"), "ok 1");
+    assert!(h.image("home").starts_with("error refused=10 "));
+
+    assert_eq!(h.put("home", &fixture("release.manifest"), "update manifest"), "ok 1");
+    assert_eq!(h.image("home"), format!("ok {sectors}"));
+    assert_eq!(h.sys("home", "update apply"), format!("ok version=7 system=4 sectors={sectors} key=1"));
+    assert_eq!(h.slots.borrow_mut().0.bootloader(), Some(1));
+
+    // The image's own Settings installs what the supervisor takes.
+    let mut h = Handset::start(Disk::factory());
+    assert_eq!(h.put("settings", &fixture("developer.manifest"), "update manifest"), "ok 1");
+    assert_eq!((h.image("settings"), h.sys("settings", "update apply")), (format!("ok {sectors}"), developers));
+}
+
+#[test]
+fn the_owners_system_needs_the_passcode_and_a_phone_that_stays_awake() {
+    use crate::open::sysui::Mode;
+    let mut h = Handset::start(Disk::factory());
+    let settings = h.w.open_app("settings");
+    assert_eq!(h.w.app(settings).sys("passcode set"), "ok");
+    h.w.settle();
+    h.w.enter("1357");
+    h.w.enter("1357");
+    assert_eq!(h.w.logged("trusted ui: passcode set"), 1, "{}", h.w.log());
+    assert_eq!(h.put("agent", &fixture("owner.manifest"), "update manifest"), "ok 1");
+    let approved = |h: &Handset| Approvals::<Disk>::staged(&mut h.slots.borrow_mut().1).approved().is_some();
+
+    // CANCEL on the pad, and the screen going off over the prompt and over the pad.
+    for how in ["cancel", "prompt", "pad"] {
+        assert_eq!(h.sys("agent", "update ask"), "ok pending", "{how}");
+        if how != "prompt" {
+            h.w.answer_prompt(true);
+            assert_eq!((h.w.mode(), h.sys("agent", "update answer")), (Mode::Entry, "pending".into()));
+        }
+        if how == "cancel" {
+            h.w.key(12);
+        } else {
+            crate::open::trusted_ui::screen_off();
+            crate::open::trusted_ui::screen_on();
+            h.w.settle();
+            assert!(h.w.locked());
+            assert_eq!(h.sys("agent", "update ask"), "error busy", "locked");
+            h.w.enter("1357");
+        }
+        assert_eq!((h.w.mode(), h.sys("agent", "update answer"), approved(&h)), (Mode::App, "denied".into(), false), "{how}");
+    }
+    assert_eq!(h.sys("agent", "update ask"), "ok pending");
+    h.w.answer_prompt(true);
+    h.w.enter("0000");
+    assert_eq!((h.sys("agent", "update answer"), approved(&h)), ("pending".into(), false));
+    h.w.enter("1357");
+    assert_eq!((h.sys("agent", "update answer"), approved(&h)), ("allowed".into(), true));
+    assert!(h.sys("agent", "update check").starts_with("ok version=4"));
 }

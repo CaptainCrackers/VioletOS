@@ -48,10 +48,11 @@ pub struct State {
     /// Every answer Display handed this process (EV_ANSWER), for the tests
     /// that check one never reaches it (the Bluetooth service's).
     pub answers: u32,
+    pub system: sysui::SystemAsk,
 }
 thread_local!(static STATE: RefCell<State> = RefCell::new(fresh()));
 fn fresh() -> State {
-    State { consent: sysui::Consent::default(), notes: sysui::Notes::default(), word: 0, shown: Mode::App, front: 0, asked: None, screen_share: None, screen_prompt: None, screen_denied: None, usb: false, asleep: false, pending: None, other_answer: None, bt_up: None, answers: 0 }
+    State { consent: sysui::Consent::default(), notes: sysui::Notes::default(), word: 0, shown: Mode::App, front: 0, asked: None, screen_share: None, screen_prompt: None, screen_denied: None, usb: false, asleep: false, pending: None, other_answer: None, bt_up: None, answers: 0, system: sysui::SystemAsk::default() }
 }
 pub fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.with(|s| f(&mut s.borrow_mut()))
@@ -92,9 +93,34 @@ pub fn screen_off() {
         s.screen_share = None;
         s.screen_prompt = None;
         s.screen_denied = None;
+        s.system.closed(false);
     });
     call(Message::new(EXECUTE, SCREEN_SYNC, SYNC_ASLEEP));
     crate::display::blank();
+}
+/// trusted_ui.rs `ask_system`, `system_ask`, `system_replaced` and `can_go_back`.
+pub fn ask_system(by: &str, back: bool) -> u32 {
+    let cap = if back { sysui::CAP_OS_BACK } else { sysui::CAP_OWNER_OS };
+    if with(|s| s.consent.prompt.is_some()) {
+        return DENIED;
+    }
+    let r = call(Message::new(EXECUTE, SCREEN_PROMPT, cap).with_arg(sysui::SystemAsk::PID));
+    if r.op == OK {
+        with(|s| s.system.raised(by, back));
+        crate::log!("trusted ui: system prompt");
+    }
+    r.op
+}
+pub fn system_ask<R>(f: impl FnOnce(&mut sysui::SystemAsk) -> R) -> R {
+    with(|s| f(&mut s.system))
+}
+pub fn system_replaced() {
+    if with(|s| s.system.replaced()) {
+        call(Message::new(EXECUTE, SCREEN_PROMPT, 0).with_arg(sysui::SystemAsk::PID));
+    }
+}
+pub fn can_go_back() -> bool {
+    call(Message::new(EXECUTE, SCREEN_OS_BACK, 0)).arg == 1
 }
 pub fn screen_share_active() -> Option<(u32, String, bool)> {
     with(|s| {
@@ -513,6 +539,10 @@ impl Runtime {
                 s.other_answer = Some((answered, allow));
             });
             crate::log!("trusted ui: {}", if allow { "pairing confirmed" } else { "pairing refused" });
+        } else if events & EV_ANSWER != 0 && answered == sysui::SystemAsk::PID {
+            let allow = events & EV_ALLOW != 0;
+            with(|s| s.system.closed(allow));
+            crate::log!("trusted ui: {}", if allow { "system approved" } else { "system not approved" });
         } else if events & EV_ANSWER != 0 && with(|s| s.screen_prompt.as_ref().is_some_and(|(p, _, _)| *p == answered)) {
             let (pid, owner, one_shot) = with(|s| s.screen_prompt.take().unwrap());
             let allow = events & EV_ALLOW != 0;
