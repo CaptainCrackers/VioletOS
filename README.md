@@ -47,8 +47,8 @@ The look is dark layered paper with cream icons pressed into it ([paper.rs](apps
 | Command | What you get |
 | --- | --- |
 | `tools/violet_dev.py mac <app>` | Native Mac preview (~2 s incremental) via `VIOLET_MAC_HOST=1 cargo run --manifest-path apps/Cargo.toml -p <app>` in a managed `VIOLET_HOST_SESSION` (supports `--scene` and `--screenshot`). |
-| `tools/violet_dev.py push <app> [--location 0x...]` | Cross-compiles `<app>` for `aarch64-unknown-linux-musl` (`--release --features violet/image-fonts`), builds its `VMF1` envelope when `manifest.txt` exists, and hot-pushes over USB via `fogona-host` (`bundle-push` or `--mode data`) with zero reboot. Warns when `manifest.txt` declares `tmp:` dot-files that require an `Origin::Image` `boot.img` flash. |
-| `tools/violet_dev.py handset [--branches b1,b2] [--serial SERIAL] [--build-only]` | Merges branches in a detached integration worktree, runs a warm incremental `targets/moto-g-play-2024/build.py` (~35 s), verifies the exact `fastboot devices` serial + `fogona` / `current-slot: a`, flashes only `boot_a` (never `misc`/`xbl`/`abl`/`tz`/`userdata`/`boot_b` or `set_active`), and checks `fogona-host status`. |
+| `tools/violet_dev.py push <app> [--location 0x...]` | Cross-compiles `<app>` for `aarch64-unknown-linux-musl` (`--release --features violet/image-fonts`), builds its `VMF1` envelope when `manifest.txt` exists, and hot-pushes over USB via `fogona-host` (`bundle-push` or `--mode data`) with zero reboot. Needs [USB access](targets/moto-g-play-2024/README.md#usb-access) on the phone, and says so before it builds. Warns when `manifest.txt` declares `tmp:` dot-files that require an `Origin::Image` `boot.img` flash. |
+| `tools/violet_dev.py handset [--branches b1,b2] [--serial SERIAL] [--build-only]` | Merges branches in a detached integration worktree, runs a warm incremental `targets/moto-g-play-2024/build.py` (~35 s), verifies the exact `fastboot devices` serial + `fogona` / `current-slot: a`, flashes only `boot_a` (never `misc`/`xbl`/`abl`/`tz`/`userdata`/`boot_b` or `set_active`), and checks `fogona-host status` (with USB access off: the phone's own health check, and Home is not checked). |
 | `tools/violet_dev.py list-devices` | Lists connected `VioletOS Fogona` USB devices and their IOKit `location=0x...` IDs via macOS `ioreg`. |
 
 ### Prerequisites
@@ -297,7 +297,7 @@ services/usb-diagnostics/host/moto-flash --take-userdata build/sel4/moto-aarch64
 
 Useful tools on the Mac:
 
-- `build/moto-debug` prints a status snapshot; `build/moto-package` stages packages, reboots, plays sounds, reads the Open Runtime's log and starts open apps. See [USB Diagnostics](services/usb-diagnostics/README.md).
+- `build/moto-debug` prints a status snapshot; `build/moto-package` stages packages, reboots, plays sounds, reads the Open Runtime's log and starts open apps. See [USB Diagnostics](services/usb-diagnostics/README.md). Apart from the snapshot and a restart these need **Settings › USB access** on the phone; a refusal says so.
 - `services/usb-diagnostics/host/moto-wifi-profile` provisions a WPA2 network for the current boot (it asks for the password privately), then `build/moto-package join-wifi` joins it and fetches a UUID over HTTPS.
 - `services/usb-diagnostics/host/moto-relay` hosts the Phone Internet network for [Violet Relay](companion/ios/README.md) on an iPhone.
 

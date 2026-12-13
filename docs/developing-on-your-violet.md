@@ -39,9 +39,10 @@ If you are changing the kernel, supervisor, drivers, compositor, runtime, or bui
    ```
    Flashing `boot_a` (or `--slot b` for `boot_b`) **preserves your `/data`, installed apps, saved Wi-Fi, and Mac pairing**.
 4. **Iterate quickly:**
-   - Turn on **USB access** on the phone: **Settings › USB access**, then **Turn on** and your passcode. It is off on every image, dev builds too. Until it is on, `fogona-host` can only find the phone, read a short health status and restart it; logs, screenshots, touches and app installs are refused. It stays on after a restart once the phone is unlocked, so turn it off when you are done.
+   - Turn on **USB access** on the phone: **Settings › USB access**, then **Allow** on the phone's question, and your passcode if you have one. It is off on every image, dev builds too. Until it is on, `fogona-host` can only find the phone, read a short health status and restart it; logs, screenshots, touches and app installs are refused. It stays on after a restart once the phone is unlocked, so turn it off when you are done.
    - While the passcode pad or one of the phone's own questions is up, the computer can neither see nor touch the screen: answer those by hand. A bench phone that nobody carries can run a test image that lifts this (`VIOLET_TEST_USB_PROMPTS=1`, refused with `VIOLET_RELEASE=1`; see [USB access](../targets/moto-g-play-2024/README.md#usb-access)).
    - On a Moto G Pure, USB access also allows signed component hot-push with your local Key ID 2.
+   - A tool the phone refuses ends with exit code 4 and one sentence that says what to do on the phone (turn on USB access, unlock it, or answer its question first).
    - See `tools/violet_dev.py` for the fast local preview + handset loop.
 
 ### Installing your build without the cable (Moto G Play 2024)
