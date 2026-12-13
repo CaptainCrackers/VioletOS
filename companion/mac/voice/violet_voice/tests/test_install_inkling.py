@@ -42,6 +42,17 @@ def make_tar_gz(entries: dict[str, bytes]) -> bytes:
 
 
 class ProductionPins(unittest.TestCase):
+    def test_write_failure_is_not_evidence_of_disk_full(self):
+        classify = runpy.run_path(str(SCRIPT_PATH))["_classify_curl_error"]
+        for reason, code in (("Permission denied", "access_denied"),
+                             ("Read-only file system", "access_denied"),
+                             ("Failed writing body", "write_error"),
+                             ("", "write_error"), ("No space left on device", "disk_full")):
+            error = classify(23, f"curl: (23) /private/path {reason}", "model", True)
+            self.assertEqual(error.code, code)
+            self.assertTrue(error.resumable)
+            self.assertNotIn("/private/path", error.message)
+
     def test_runtime_hashes_are_full_sha256_values(self):
         installer = runpy.run_path(str(SCRIPT_PATH))
         for key in ("RUNTIME_SOURCE_SHA256", "RUNTIME_BINARY_SHA256"):
@@ -332,6 +343,10 @@ class TestInstallInkling(unittest.TestCase):
         env = self.base_env()
         env["VIOLET_INKLING_SKIP_RUNTIME"] = "1"
         env["VIOLET_INKLING_MIN_FREE_BYTES"] = str(10**18)
+        stage = self.assets / ".checkpoint-download"
+        stage.mkdir(exist_ok=True)
+        oversized = stage / "config.json"
+        oversized.write_bytes(b"x" * 65536)
         disk_full = subprocess.run(
             [sys.executable, str(SCRIPT_PATH), str(self.assets), "--progress-file", str(self.progress)],
             env=env,
@@ -344,6 +359,12 @@ class TestInstallInkling(unittest.TestCase):
         self.assertEqual(payload["phase"], "failed")
         self.assertEqual(payload["errorCode"], "disk_full")
         self.assertIn("free disk space", payload["error"].lower())
+        self.assertIn("GB available", payload["error"])
+        self.assertFalse(oversized.exists())
+        env["VIOLET_INKLING_MIN_FREE_BYTES"] = "0"
+        retry = subprocess.run(disk_full.args, env=env, capture_output=True, timeout=15)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertTrue((self.assets / "checkpoint/config.json").exists())
 
 
 if __name__ == "__main__":

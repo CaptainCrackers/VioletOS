@@ -259,7 +259,7 @@ final class HostModel: ObservableObject {
         setup = Onboarding(support: support, codexHome: codexHome, savedPhones: saved.phones.count, facts: { [weak self] in
             if let made = MacFacts.fixture(ProcessInfo.processInfo.environment) { return made }
             let installed = self?.modelInstallSnapshot.localVoiceGroup.phase.isTerminalReady ?? false
-            return MacFacts.live(installed: installed, volume: FileManager.default.homeDirectoryForCurrentUser)
+            return MacFacts.live(installed: installed, volume: InklingAssetProbe.assetsDirectory())
         })
         onboarding.startLocalInstall = { [weak self] in self?.installAllLocalVoice() }
         onboarding.selectConversationAssistant = { [weak self] path in

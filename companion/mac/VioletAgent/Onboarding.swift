@@ -142,7 +142,14 @@ struct MacFacts: Equatable {
         #endif
         // Important-usage capacity includes purgeable data that the Python installers
         // cannot allocate yet. File-system free space matches shutil.disk_usage().free.
-        let attributes = try? FileManager.default.attributesOfFileSystem(forPath: volume.path)
+        // First run can precede creation of the model directory.
+        var directory = volume.standardizedFileURL
+        while !FileManager.default.fileExists(atPath: directory.path) {
+            let parent = directory.deletingLastPathComponent()
+            guard parent.path != directory.path else { break }
+            directory = parent
+        }
+        let attributes = try? FileManager.default.attributesOfFileSystem(forPath: directory.path)
         let free = (attributes?[.systemFreeSize] as? NSNumber)?.int64Value
         return MacFacts(appleSilicon: silicon, memoryBytes: ProcessInfo.processInfo.physicalMemory,
                         freeBytes: free, localInstalled: installed)

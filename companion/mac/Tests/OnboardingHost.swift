@@ -78,7 +78,7 @@ struct OnboardingHost {
         let output = diskOutput.fileHandleForReading.readDataToEndOfFile()
         diskProbe.waitUntilExit()
         let pythonFree = Int64(String(decoding: output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
-        let live = MacFacts.live(installed: false, volume: FileManager.default.homeDirectoryForCurrentUser)
+        let live = MacFacts.live(installed: false, volume: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("missing-\(UUID())/models"))
         check(diskProbe.terminationStatus == 0 && pythonFree != nil && live.freeBytes != nil, "actual disk probe succeeds")
         if let pythonFree, let actualFree = live.freeBytes {
             check(abs(actualFree - pythonFree) < 256 * 1_024 * 1_024,

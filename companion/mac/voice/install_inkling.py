@@ -117,6 +117,9 @@ def _check_cancelled():
         raise InstallCancelled()
 
 
+ACCESS_ERROR = "Violet cannot write to the Inkling folder. Check folder permissions and retry."
+
+
 def _classify_curl_error(returncode: int, stderr_text: str, label: str, resumable: bool) -> InstallError:
     if _cancel_requested or returncode in (-signal.SIGTERM, -signal.SIGINT, 130, 143):
         raise InstallCancelled()
@@ -133,10 +136,19 @@ def _classify_curl_error(returncode: int, stderr_text: str, label: str, resumabl
             code="offline",
             resumable=resumable,
         )
-    if returncode == 23 or "no space left on device" in lower or "failed writing" in lower:
+    if "no space left on device" in lower or "enospc" in lower:
         return InstallError(
             "Not enough free disk space to finish downloading Inkling 2 Mini. Free up space and retry.",
             code="disk_full",
+            resumable=resumable,
+        )
+    if any(reason in lower for reason in ("permission denied", "operation not permitted", "read-only file system")):
+        return InstallError(ACCESS_ERROR, code="access_denied", resumable=resumable)
+    # curl 23 covers any local write failure, including a closed pipe.
+    if returncode == 23 or "failed writing" in lower:
+        return InstallError(
+            "Could not save the Inkling download. Check that the model folder is writable and retry.",
+            code="write_error",
             resumable=resumable,
         )
     if returncode == 22 or "the requested url returned error" in lower:
@@ -412,17 +424,25 @@ def install_checkpoint(assets: Path, reporter: ProgressReporter) -> None:
     stage = assets / ".checkpoint-download"
     stage.mkdir(mode=0o700, exist_ok=True)
     total_bytes = sum(int(item["size"]) for item in files)
-    existing_bytes = sum(
-        min(int(item["size"]), (stage / item["path"]).stat().st_size)
-        if (stage / item["path"]).is_file()
-        else 0
-        for item in files
-    )
-    needed = max(0, total_bytes - existing_bytes)
-    min_free_headroom = int(os.environ.get("VIOLET_INKLING_MIN_FREE_BYTES", str(1 << 30)))
-    if shutil.disk_usage(stage).free < needed + min_free_headroom:
+    existing_bytes = 0
+    for item in files:
+        target = stage / item["path"]
+        if target.is_file():
+            size = target.stat().st_size
+            if size > int(item["size"]):
+                target.unlink()
+            else:
+                existing_bytes += size
+    reserve = int(os.environ.get("VIOLET_INKLING_MIN_FREE_BYTES", str(1 << 30)))
+    required = total_bytes - existing_bytes + reserve
+    free = shutil.disk_usage(stage).free
+    if free < required:
+        # Round required up and available down, in decimal GB like Finder.
+        unit = 100_000_000
         raise InstallError(
-            "Not enough free disk space for Inkling 2 Mini. Free up space and retry.",
+            f"Not enough free disk space for Inkling 2 Mini. "
+            f"{(required + unit - 1) // unit / 10:.1f} GB needed including reserve, "
+            f"{free // unit / 10:.1f} GB available. Free up space and retry.",
             code="disk_full",
             resumable=_has_partial_files(stage),
         )
@@ -547,10 +567,10 @@ def main() -> int:
     progress_path = args.progress_file or (Path(progress_env) if progress_env else None)
     reporter = ProgressReporter(progress_path)
 
-    args.assets.mkdir(mode=0o700, parents=True, exist_ok=True)
     stage = args.assets / ".checkpoint-download"
 
     try:
+        args.assets.mkdir(mode=0o700, parents=True, exist_ok=True)
         reporter.emit(
             phase="preparing",
             title="Preparing Inkling 2 Mini",
@@ -602,6 +622,8 @@ def main() -> int:
         if exc.errno == errno.ENOSPC:
             msg = "Not enough free disk space for Inkling 2 Mini. Free up space and retry."
             code = "disk_full"
+        elif exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+            msg, code = ACCESS_ERROR, "access_denied"
         else:
             msg = f"Could not write Inkling files: {exc.strerror or exc}."
             code = "unknown"
