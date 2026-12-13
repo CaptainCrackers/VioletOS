@@ -10,6 +10,10 @@ xcodebuild -scheme VioletAgent -configuration Release -derivedDataPath ../../bui
 cp -R "../../build/mac-agent/Build/Products/Release/Violet Agent.app" ~/Applications/   # launch it from Finder
 ```
 
+An app built directly in Xcode uses this checkout for its local tools.
+Install Python 3.12 on the Mac before installing Speech from the app.
+See [the release guide](UPDATER.md) to assemble a distributable app with its own interpreter.
+
 ## The window
 
 The window is your agent ([Sidebar.swift](VioletAgent/Sidebar.swift), [AgentView.swift](VioletAgent/AgentView.swift), [Composer.swift](VioletAgent/Composer.swift)), in a look drawn from references measured with extract-taste ([taste](taste): apple.com, 1x.tech/neo, truffle.net, gentle.systems, the ChatGPT iPhone app) and from ChatGPT's Mac app read with REA ([taste/chatgpt-study.md](taste/chatgpt-study.md)). The values are in [Style.swift](VioletAgent/Style.swift).

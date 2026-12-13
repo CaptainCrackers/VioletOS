@@ -998,6 +998,10 @@ class AssembleReleaseAppToolchainTests(unittest.TestCase):
         out_app = tmp / "out" / "Violet Agent.app"
         repo_root = tmp / "repo"
         repo_root.mkdir()
+        build_plist = built_app / "Contents" / "Info.plist"
+        info = plistlib.loads(build_plist.read_bytes())
+        info["VioletRepoPath"] = str(repo_root)
+        build_plist.write_bytes(plistlib.dumps(info))
         sparkle_stage = tmp / "sparkle"
         sparkle_stage.mkdir()
         cli_archives = tmp / "cli"
@@ -1045,6 +1049,8 @@ class AssembleReleaseAppToolchainTests(unittest.TestCase):
                 skip_codesign=skip_codesign,
                 entitlements=ent,
             )
+        assembled_plist = out_app / "Contents" / "Info.plist"
+        self.assertNotIn("VioletRepoPath", plistlib.loads(assembled_plist.read_bytes()))
         return recorded_subprocs, recorded_snm
 
     def test_missing_toolchain_cache_raises_system_exit_and_no_toolchain_skips(self) -> None:
