@@ -4238,11 +4238,12 @@ extension Emulator {
                 rebootIfRunning: input.reboot
             )
             let statusObj = try JSONSerialization.jsonObject(with: try Self.encodeCapabilityJSON(res.status))
-            return .json(try Self.encodeCapabilityJSONObject([
-                "ok": true,
-                "rebooted": res.rebooted,
-                "status": statusObj,
-            ]))
+            var applied: [String: Any] = ["ok": true, "rebooted": res.rebooted, "status": statusObj]
+            let (staged, note) = await stageForPhone(files: [initfsURL, imageURL].compactMap { $0 },
+                                                     localRepo: context.localRepo, description: input.description)
+            applied["phoneStaged"] = staged
+            applied["phoneNote"] = note
+            return .json(try Self.encodeCapabilityJSONObject(applied))
 
         case .osReset:
             let input = try Self.decodeCapabilityInput(OSResetInput.self, from: argumentsData)
@@ -4919,6 +4920,34 @@ extension Emulator {
 
     private static func encodeCapabilityJSONObject(_ dict: [String: Any]) throws -> Data {
         try JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys])
+    }
+
+    /// A whole system applied here can go to the phone too, rebuilt for it from the same source:
+    /// the checkout this app works in, pinned as it is now. Files built anywhere else stay in Preview:
+    /// the phone would get something other than what was tried, and building runs that folder's tools.
+    /// Returns what to tell whoever applied it.
+    private func stageForPhone(files: [URL], localRepo: URL?, description: String?) async -> (Bool, String) {
+        guard !files.isEmpty else { return (false, "Nothing in it runs on a phone.") }
+        let host = AppDelegate.shared
+        guard let root = [localRepo, host.effectiveLocalRepo].compactMap({ $0 }).first(where: OwnerOSBuild.isPhoneCheckout) else {
+            return (false, OwnerOSBuild.checkoutOnly)
+        }
+        guard files.allSatisfy({ OwnerOSBuild.checkout(containing: $0)?.resolvingSymlinksInPath().path == root.resolvingSymlinksInPath().path }) else {
+            return (false, "Not ready to send to a phone: these files were not built in \(root.path).")
+        }
+        do {
+            let source = try await host.ownerOS.source(of: root)
+            return await MainActor.run {
+                let summary = description?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                host.promotionService.stage(
+                    kind: .osFull, targetName: "os", title: "Your VioletOS",
+                    summary: summary.isEmpty ? "Applied in Preview" : summary,
+                    workspacePath: root.path, sourceID: source)
+                return (true, "Ready to send to a Moto G Play 2024 from Review & Send. Violet Agent builds it for the phone then.")
+            }
+        } catch {
+            return (false, "Not ready to send to a phone: \(error.localizedDescription)")
+        }
     }
 
     /// Reads both outputs while it runs: a child that fills one unread pipe never ends.
