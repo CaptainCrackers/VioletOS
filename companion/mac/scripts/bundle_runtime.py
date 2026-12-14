@@ -51,6 +51,7 @@ SOURCE_SKIP_DIRS = SKIP_DIRS | frozenset({
 SKIP_FILES = frozenset({
     ".DS_Store",
     "bro-chat.patch",
+    "bro-task-models.patch",
 })
 
 # Companion helper scripts (explicit allowlist: no tests, no build/signing scripts)

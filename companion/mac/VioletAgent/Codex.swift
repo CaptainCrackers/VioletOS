@@ -13,6 +13,10 @@ final class Codex {
     var onProgress: (String) -> Void = { _ in }
     /// A turn ended (true when it completed rather than failed or was interrupted).
     var onTurnEnd: (Bool) -> Void = { _ in }
+    /// OpenAI answered with another model than the one asked: from, to.
+    var onReroute: (String, String) -> Void = { _, _ in }
+    /// Codex's own word for why the last turn failed (`codexErrorInfo`); nil when it did not fail.
+    private(set) var turnFailure: (info: Any?, message: String)?
 
     private var process: Process?
     private var stdin: FileHandle?
@@ -30,6 +34,10 @@ final class Codex {
     var modelPerTurn = false
     /// the ChatGPT account signed in, as account/read gives it
     private(set) var accountEmail: String?
+    /// the ChatGPT workspace, when this Codex names it
+    private(set) var accountWorkspace: String?
+    /// this Codex's version, as `initialize` gives it
+    private(set) var clientVersion: String?
     private var tier = "ultrafast"
     private let workspace: URL
     private let instructions: String
@@ -69,8 +77,8 @@ final class Codex {
         return ["--strict-config", "-c", "default_permissions=\"\(Self.builderPermissions)\"", "-c", profile]
     }
     private let sandbox: String
-    /// how hard it thinks: low, medium, high, xhigh or max; a change applies from the next turn
-    var effort: String
+    /// how hard it thinks: low, medium, high, xhigh or max (nil: the model has no levels); a change applies from the next turn
+    var effort: String?
     let label: String
     var architecture: String?
     var deniedDirectories: [URL] = []
@@ -79,7 +87,7 @@ final class Codex {
     /// false: the standard tier, for answers that should take their time rather than come at once
     private var fast = true
 
-    init(_ label: String, workspace: URL, instructions: String, tools: [[String: Any]], sandbox: String = "workspace-write", effort: String = "low", fast: Bool = true) {
+    init(_ label: String, workspace: URL, instructions: String, tools: [[String: Any]], sandbox: String = "workspace-write", effort: String? = "low", fast: Bool = true) {
         self.fast = fast
         self.label = label
         self.workspace = workspace
@@ -97,7 +105,12 @@ final class Codex {
 
     /// Answers with another of the account's models from the next turn on (the thread and what was said stay).
     func use(model id: String) {
-        guard let entry = available.first(where: { $0["id"] as? String == id }) else { model = id; return }
+        guard let entry = available.first(where: { $0["id"] as? String == id }) else {
+            model = id
+            // never the last model's faster tier for a model this Codex does not list
+            if modelPerTurn { tier = "default" }
+            return
+        }
         model = id
         tier = tier(for: entry)
     }
@@ -131,7 +144,8 @@ final class Codex {
     private static let launchQueue = DispatchQueue(label: "violet.codex.launch", qos: .userInitiated)
     private var stopped = false
 
-    func start(login: CodexLogin, accountOnly: Bool = false, account: @escaping (Bool) -> Void, ready: @escaping (String?) -> Void) {
+    /// `accountOnly` ends at the sign-in check; `listOnly` ends with every page of the account's models in `available`.
+    func start(login: CodexLogin, accountOnly: Bool = false, listOnly: Bool = false, account: @escaping (Bool) -> Void, ready: @escaping (String?) -> Void) {
         stopped = false
         let p = Process()
         p.executableURL = URL(fileURLWithPath: login.binary)
@@ -182,8 +196,9 @@ final class Codex {
                 }
                 self.process = p
                 self.stdin = inPipe.fileHandleForWriting
-                self.call("initialize", ["clientInfo": ["name": "violet-agent", "version": "1.0"], "capabilities": ["experimentalApi": true]]) { [weak self] _, err in
+                self.call("initialize", ["clientInfo": ["name": "violet-agent", "version": "1.0"], "capabilities": ["experimentalApi": true]]) { [weak self] hello, err in
                     guard let self else { return }
+                    self.clientVersion = hello?["userAgent"] as? String
                     if let err { return ready(err) }
                     self.write(["method": "initialized", "params": [String: Any]()])
                     let handleAccount: ([String: Any]?, String?) -> Void = { [weak self] r, err in
@@ -194,9 +209,20 @@ final class Codex {
                         }
                         let signedIn = (r?["account"] as? [String: Any])?["type"] as? String == "chatgpt"
                         self.accountEmail = signedIn ? (r?["account"] as? [String: Any])?["email"] as? String : nil
+                        self.accountWorkspace = signedIn ? (r?["workspaceRouting"] as? [String: Any])?["chatgptAccountId"] as? String : nil
                         account(signedIn)
                         if accountOnly { return ready(nil) }
                         guard signedIn else { return ready("Builder is waiting for ChatGPT sign-in") }
+                        if listOnly || self.modelPerTurn {
+                            return self.listModels { models in
+                                guard models != nil || !listOnly else { return ready("Could not list the models.") }
+                                self.available = models ?? []
+                                if listOnly { return ready(nil) }
+                                // the person's model goes with every turn as it is: never another in its place
+                                self.use(model: self.model)
+                                self.newThread(ready)
+                            }
+                        }
                         self.call("model/list", [:]) { r, error in
                             if self.isAppAnswerer, let error { return ready(error) }
                             let models = ((r?["data"] as? [[String: Any]]) ?? []).filter { $0["hidden"] as? Bool != true }
@@ -224,12 +250,27 @@ final class Codex {
         }
     }
 
+    /// Every page of the account's models, or nil when any of them failed.
+    private func listModels(after cursor: String? = nil, _ got: [[String: Any]] = [], page: Int = 1, _ done: @escaping ([[String: Any]]?) -> Void) {
+        call("model/list", cursor.map { ["cursor": $0] } ?? [:]) { [weak self] r, err in
+            guard let self, err == nil, let data = r?["data"] as? [[String: Any]] else { return done(nil) }
+            let all = got + data
+            guard let next = r?["nextCursor"] as? String else { return done(all.filter { $0["hidden"] as? Bool != true }) }
+            guard page < 20 else { return done(nil) }
+            self.listModels(after: next, all, page: page + 1, done)
+        }
+    }
+
     func newThread(_ ready: @escaping (String?) -> Void) {
         let expectedRoots = builderWriteRoots.map(\.path)
         var params: [String: Any] = [
             "cwd": workspace.path, "approvalPolicy": "never", "sandbox": sandbox,
             "model": model, "serviceTier": tier, "developerInstructions": instructions, "dynamicTools": tools,
         ]
+        if modelPerTurn, !available.isEmpty, !available.contains(where: { $0["id"] as? String == model }) {
+            // opening a thread asks no model anything: a removed choice is refused at its turn, not here
+            params["model"] = available.first { $0["isDefault"] as? Bool == true }?["id"] ?? available[0]["id"]
+        }
         if isBuilder {
             params["ephemeral"] = true
             params.removeValue(forKey: "sandbox")
@@ -319,13 +360,15 @@ final class Codex {
         asked.done(error == nil ? asked.reply : nil, error)
     }
 
-    /// A user turn, or more input for the turn in progress.
-    func say(_ text: String) {
+    /// A user turn, or more input for the turn in progress. `refused`: that turn took no more, so the caller, who
+    /// keeps account of its turns, sends the words again; without it they start a turn of their own here.
+    func say(_ text: String, refused: (() -> Void)? = nil) {
         guard let thread else { return }
         let input: [[String: Any]] = [["type": "text", "text": text]]
         if let turn = activeTurn {
             call("turn/steer", ["threadId": thread, "expectedTurnId": turn, "input": input]) { [weak self] _, err in
-                if err != nil { self?.startTurn(input) }
+                guard err != nil, let self else { return }
+                if let refused { refused() } else { self.startTurn(input) }
             }
         } else {
             startTurn(input)
@@ -335,11 +378,23 @@ final class Codex {
     private func startTurn(_ input: [[String: Any]]) {
         guard let thread else { return }
         onActivity("thinking")
-        var params: [String: Any] = ["threadId": thread, "input": input, "effort": effort, "serviceTierForTurn": tier]
-        if modelPerTurn { params["model"] = model }
+        turnFailure = nil
+        var params: [String: Any] = ["threadId": thread, "input": input, "serviceTierForTurn": tier]
+        // a level left out would keep the last turn's: a model without levels is asked with its own default
+        params["effort"] = effort ?? available.first { $0["id"] as? String == model }?["defaultReasoningEffort"] as? String
+        if modelPerTurn {
+            params["model"] = model
+            onLog("Codex \(label): requested \(model), \(effort ?? "no level"), \(tier)")
+        }
         if isBuilder { params["permissions"] = Self.builderPermissions }
         call("turn/start", params) { [weak self] r, err in
-            if let err { self?.onLog("Codex \(self?.label ?? "") turn failed: \(err)"); self?.onActivity("idle"); self?.onTurnEnd(false); return }
+            if let err {
+                self?.onLog("Codex \(self?.label ?? "") turn failed\(self?.modelPerTurn == true ? "" : ": " + err)")
+                self?.turnFailure = (self?.refusal, err)
+                self?.onActivity("idle")
+                self?.onTurnEnd(false)
+                return
+            }
             if let id = (r?["turn"] as? [String: Any])?["id"] as? String { self?.activeTurn = id }
         }
     }
@@ -363,6 +418,9 @@ final class Codex {
         write(["id": id, "method": method, "params": params])
     }
 
+    /// `codexErrorInfo` of the reply being handled, when it is an error
+    private var refusal: Any?
+
     private func received(_ d: Data) {
         buffer.append(d)
         while let nl = buffer.firstIndex(of: 0x0a) {
@@ -378,6 +436,7 @@ final class Codex {
         if let id = e["id"] as? Int, method == nil {
             let done = pending.removeValue(forKey: id)
             let err = (e["error"] as? [String: Any])?["message"] as? String
+            refusal = ((e["error"] as? [String: Any])?["data"] as? [String: Any])?["codexErrorInfo"]
             done?(e["result"] as? [String: Any], err)
             return
         }
@@ -421,10 +480,27 @@ final class Codex {
             }
         case "turn/started":
             if let t = (p["turn"] as? [String: Any])?["id"] as? String { activeTurn = t }
+        case "model/rerouted":
+            guard let from = p["fromModel"] as? String, let to = p["toModel"] as? String else { break }
+            onLog("Codex \(label): rerouted from \(from) to \(to)")
+            onReroute(from, to)
+        case "thread/settings/updated":
+            if modelPerTurn, let set = p["threadSettings"] as? [String: Any], let model = set["model"] as? String {
+                onLog("Codex \(label): accepted \(model), \(set["effort"] as? String ?? "no level")")
+            }
+        case "error":
+            if p["willRetry"] as? Bool != true, let error = p["error"] as? [String: Any] {
+                turnFailure = (error["codexErrorInfo"], error["message"] as? String ?? "")
+            }
         case "turn/completed":
             activeTurn = nil
             onActivity("idle")
-            let status = (p["turn"] as? [String: Any])?["status"] as? String ?? "completed"
+            let turn = p["turn"] as? [String: Any]
+            let status = turn?["status"] as? String ?? "completed"
+            if status != "failed" { turnFailure = nil }
+            else if let error = turn?["error"] as? [String: Any] {
+                turnFailure = (error["codexErrorInfo"], error["message"] as? String ?? "")
+            } else if turnFailure == nil { turnFailure = (nil, "") }
             if asking != nil {
                 finishQuestion(error: status == "completed" ? nil : "The turn \(status).")
                 return

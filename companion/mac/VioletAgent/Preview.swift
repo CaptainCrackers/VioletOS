@@ -109,7 +109,7 @@ struct PreviewRoot: View {
         let effectiveModel = (model == "bro" && !hasBro) ? "local" : model
         var choices = [
             ModelChoice(id: "local", name: "Violet", line: "Inkling 2 Mini on this Mac. Private and quick; no account.", selected: effectiveModel == "local"),
-            ModelChoice(id: "codex", name: "Violet with ChatGPT", line: "Harder turns and builds go to GPT 6.1 Terra Fast, on your ChatGPT plan.", selected: effectiveModel == "codex"),
+            ModelChoice(id: "codex", name: "ChatGPT", line: "Answers on your ChatGPT plan.", selected: effectiveModel == "codex"),
         ]
         if hasBro {
             choices.append(
@@ -123,7 +123,7 @@ struct PreviewRoot: View {
     /// In the preview, sending adds your message and a made-up reply, so the motion can be tried.
     private var actions: ConversationActions {
         var a = ConversationActions()
-        a.send = { text in
+        let send: (String) -> Void = { text in
             state.items.append(ConversationItem(id: UUID().uuidString, at: Date(), kind: .message(user: true, text: text, linkURL: nil, linkLabel: nil)))
             state.live = LiveRun(detail: "Thinking", started: Date(), steps: [])
             if let m = Mission.all.first(where: { text.hasPrefix("Mission: \($0.name).") }) {
@@ -134,7 +134,7 @@ struct PreviewRoot: View {
             if Snapshot.directory == nil && MacChat.available {
                 Task { @MainActor in
                     _ = await chatGPT(text)
-                    if !state.queued.isEmpty { actions.send(state.queued.removeFirst().text) }
+                    if !state.queued.isEmpty { _ = actions.send(state.queued.removeFirst().text) }
                 }
                 return
             }
@@ -145,11 +145,11 @@ struct PreviewRoot: View {
                 // what waited in line goes now
                 if !state.queued.isEmpty {
                     let next = state.queued.removeFirst()
-                    actions.send(next.text)
+                    _ = actions.send(next.text)
                 }
             }
         }
-        let send = a.send
+        a.send = { send($0); return true }
         a.queue = { text in
             if state.live != nil || state.streaming != nil { state.queued.append(QueuedMessage(text: text)) } else { send(text) }
         }
@@ -188,7 +188,7 @@ struct PreviewRoot: View {
     /// ChatGPT's answer, streamed into the conversation as it comes, then settled in place.
     @MainActor private func chatGPT(_ text: String) async -> String {
         await withCheckedContinuation { done in
-            MacChat.shared.ask(text) { partial, final in
+            MacChat.shared.ask(text) { partial, final, _ in
                 if let partial {
                     state.live = nil
                     state.streaming = partial
@@ -448,14 +448,14 @@ private struct MenusPreview: View {
     @State private var effort = "high"
     @State private var model = "gpt-6.2-sol"
     private let names: [(String, String, String)] = [
-        ("gpt-6.2-sol", "GPT-6.2-Sol", "Fast, go-to model for coding and everyday work."),
-        ("gpt-6.2-astra", "GPT-6.2-Astra", "Our most capable model for complex coding and professional work."),
+        ("gpt-6.2-sol", "GPT-6.2 Sol", "Fast, go-to model for coding and everyday work."),
+        ("gpt-6.2-astra", "GPT-6.2 Astra", "Our most capable model for complex coding and professional work."),
         ("gpt-6.1-terra", "GPT-6.1 Terra", "Efficient model that excels at visual understanding and computer use."),
-        ("gpt-6.1-sol", "GPT-6.1-Sol", "Previous generation model for coding and everyday work."),
-        ("gpt-6-astra", "GPT-6-Astra", "Previous generation model for complex coding and professional work."),
-        ("gpt-6-sol", "GPT-6-Sol", "Legacy model for coding and everyday work."),
-        ("gpt-6-luna", "GPT-6-Luna", "Fast and affordable model for easier tasks."),
-        ("gpt-5.6-luna", "GPT-5.6-Luna", "Legacy fast model for simpler tasks."),
+        ("gpt-6.1-sol", "GPT-6.1 Sol", "Previous generation model for coding and everyday work."),
+        ("gpt-6-astra", "GPT-6 Astra", "Previous generation model for complex coding and professional work."),
+        ("gpt-6-sol", "GPT-6 Sol", "Legacy model for coding and everyday work."),
+        ("gpt-6-luna", "GPT-6 Luna", "Fast and affordable model for easier tasks."),
+        ("gpt-5.6-luna", "GPT-5.6 Luna", "Legacy fast model for simpler tasks."),
     ]
 
     private var providers: [ModelChoice] {
@@ -471,9 +471,10 @@ private struct MenusPreview: View {
 
     var body: some View {
         let providers = self.providers
-        let options = ModelOptions(models: names.map { ModelChoice(id: $0.0, name: $0.1, line: $0.2, selected: $0.0 == model) },
-                                   pick: { model = $0 })
-        let thinking = ThinkingChoice(levels: MacChat.efforts.map { .init(id: $0, name: MacChat.effortName($0), line: MacChat.effortLine($0)) },
+        let options = ModelOptions(models: names.map { ModelChoice(id: $0.0, name: $0.1, line: $0.2, selected: $0.0 == model, unavailable: $0.0 == "gpt-5.6-luna") },
+                                   keyLabel: names.first { $0.0 == model }.map { CatalogModel.displayName($0.1) },
+                                   notes: [ModelDecision.buildsNote], status: "Last checked 9:41 AM.", refresh: {}, pick: { model = $0 })
+        let thinking = ThinkingChoice(levels: ModelEffort.known.map { .init(id: $0, name: ModelEffort.name($0), line: ModelEffort.line($0)) },
                                       selected: effort, pick: { effort = $0 })
         VStack(spacing: 28) {
             HStack(alignment: .bottom, spacing: 40) {

@@ -68,6 +68,30 @@ class PhoneTaskError(ValueError):
         self.code = code
 
 
+# Why a ChatGPT turn failed, as the Mac is told it, and the sentence for the owner. Nothing retries on another model.
+TURN_FAILURES = {
+    'model_unavailable': '{model} isn’t available on your ChatGPT account right now. Choose another model.',
+    'effort_unavailable': '{model} doesn’t offer that thinking level. Choose another level.',
+    'model_unsupported': '{model} can’t read images, which Violet needs. Choose another model.',
+    'model_required': 'Choose a ChatGPT model on your Mac.',
+    'account_changed': 'You’re signed in to a different ChatGPT account. Start a new chat to continue.',
+    'chatgpt_login_required': 'Sign in to ChatGPT again on your Mac.',
+    'usage_limit': 'You’ve reached your ChatGPT usage limit. Try again later or choose another model.',
+    'rate_limit': 'ChatGPT is getting too many requests. Wait a minute, then send again.',
+    'overloaded': '{model} is busy right now. Send again in a moment.',
+    'chat_too_long': 'This chat is too long for {model}. Start a new chat or choose another model.',
+    'turn_failed': 'ChatGPT couldn’t finish that reply. Send it again.',
+}
+
+
+def model_name(model):
+    """'gpt-6.2-sol' as the owner reads it, 'GPT-6.2 Sol'."""
+    if not model or not model.startswith('gpt-'):
+        return model or 'That model'
+    version, *rest = model[4:].split('-')
+    return ' '.join(['GPT-' + version, *(w.title() for w in rest)])
+
+
 def tool(name, description, **fields):
     return {'type': 'function', 'name': name, 'description': description, 'inputSchema': {
         'type': 'object', 'properties': {k: {'type': v} for k, v in fields.items()},
@@ -163,6 +187,21 @@ class Session:
     workspace_task: str | None = None  # the page task this conversation turn serves (docs/APP-BUILDER.md §4.3)
     workspace_turn: tuple | None = None  # (turnId, page task) once that turn started: its tool calls report to it
     reply_origin: str = 'phone'  # 'phone' | 'phone_text' | 'mac_text'
+    per_turn: bool = False  # every turn names its model; otherwise the bridge holds the session to Terra
+    route: dict | None = None  # {'model', 'effort'} the owner had chosen when the current turn was accepted
+    model: str | None = None  # what the transcript records for the current turn; '' when nothing was chosen
+    turn_route: dict | None = None  # the current turn's model_route event, as far as Codex has reported it
+    client: str | None = None  # the version of the Codex this session runs on
+    account: list | None = None  # one-way hashes of the ChatGPT account it runs under; never logged or sent to the Mac
+    ended: str | None = None  # the last of its threads whose Codex process ended
+    told: list = field(default_factory=list)  # (reply, owner?, text) this chat's thread was sent or said, for one that replaces it
+    failed: int | None = None  # the reply already reported as failed
+    asked_by: str | None = None  # the Codex thread that asked for this app work, whose account it must run under
+
+    @property
+    def stopped(self):
+        """Its Codex process ended: the next message opens a new thread."""
+        return bool(self.thread) and self.ended == self.thread
 
 
 @dataclass(frozen=True)
@@ -173,9 +212,12 @@ class TaskAnnouncement:
     thread: str | None
     turn: str | None
     turn_origin: str = 'phone'
+    model: str = ''  # what wrote the text, for the transcript; '' when that is not known here
 
 
 class CodexConductor:
+    model_per_turn = False  # ChatGPT answers every turn on the owner's choice (VioletConductor)
+
     def __init__(self, phone, bus, speaker, transcripts, model='gpt-6.1-terra', client_factory=CodexClient,
                  identity=None, life=None, computer_link=None, emulator_tools=False):
         self.phone, self.bus, self.speaker, self.store = phone, bus, speaker, transcripts
@@ -221,7 +263,7 @@ class CodexConductor:
             self.life.bind(self)
         self._worker = threading.Thread(target=self._loop, name='codex-conductor', daemon=True)
 
-    def _policy(self):
+    def _policy(self, said=()):
         """The conversation instructions under the name the owner chose (a new thread picks up a rename)."""
         policy = voice_identity.conversation_policy(CONVERSATION_POLICY, self.identity.name)
         return policy + self._character_policy()
@@ -238,19 +280,73 @@ class CodexConductor:
             return '\n' + POLICY + '\nYour current chosen name is ' + json.dumps(self.identity.name) + '.\n'
         return ''
 
-    def log(self, s, kind, **data):
-        self.store.append(s.conversation, s.name, kind, data, thread=s.thread, turn=s.turn, model=self.model)
+    def log(self, s, kind, *, _turn=None, _model=None, **data):
+        self.store.append(s.conversation, s.name, kind, data, thread=s.thread, turn=_turn or s.turn,
+                          model=_model or self._model(s))
+
+    def _first_model(self, s):
+        """The model a turn that is starting goes to."""
+        return (s.route or {}).get('model', '') if s.per_turn else self.model
+
+    def _model(self, s):
+        return self.model if s.model is None else s.model
+
+    def _unsent(self, s, notes, kinds):
+        """Put back notes that did not go, with what a new chat needs to carry them over."""
+        back = [(s.conversation, n) for n in notes]
+        with self._lock:
+            self._late_notes[:0] = back
+            self._identity_notes = {**{n: kinds[n] for n in back if n in kinds}, **self._identity_notes}
+
+    def _submit_turn(self, s, text):
+        """One bridge submit on the session's own route. Without one the bridge refuses; it never picks a model."""
+        if s.stopped and not s.task:
+            with self._lock:  # exactly what went to the old thread; what stayed on this Mac still does
+                said = [dict(user=user, text=told) for _, user, told in s.told]
+            self._open(s, self._policy(said), self._conversation_tools())
+            if s.cancelled.is_set():  # held, or a new chat, while it opened
+                return None
+        route = {'route': s.route} if s.per_turn and s.route else {}
+        return self.client.request('submit', s.name, text=text, **route)
+
+    def _tell(self, conversation, rid, text, model=''):
+        """Keep a reply for the thread that would replace this one, after the message it answers: a spoken reply can
+        be cut off by the next message, and so be recorded after it."""
+        s = self.sessions['conversation']
+        if conversation != s.conversation or not text.strip():
+            return
+        with self._lock:
+            s.told = [row for row in s.told if row[0] != rid or row[1]]  # what was heard replaces what was heard so far
+            after = max((i + 1 for i, (r, _, _) in enumerate(s.told) if r == rid), default=len(s.told))
+            s.told.insert(after, (rid, False, text))
+
+    def _request_open(self, s, workdir, instructions, tools, reopen):
+        return self.client.request('open', s.name, cwd=str(workdir), model=self.model,
+                                   instructions=instructions, tools=tools,
+                                   **({'modelPerTurn': True} if s.per_turn else {}),
+                                   **({'sameAccountAs': s.asked_by} if s.asked_by else {}),
+                                   **({'reopen': True} if reopen else {}),
+                                   **({'purpose':'character_life'} if s.origin=='autonomous' else {}))
 
     def _open(self, s, instructions, tools):
         workdir = self.store.directory / 'runtime-workspace'
         workdir.mkdir(exist_ok=True, mode=0o700)
-        result = self.client.request('open', s.name, cwd=str(workdir), model=self.model,
-                                     instructions=instructions, tools=tools,
-                                     **({'purpose':'character_life'} if s.origin=='autonomous' else {}))
-        s.thread = result['threadId']
-        if result['model'] != self.model:
+        if not s.task:
+            s.per_turn = self.model_per_turn
+        reopen, old = s.stopped, s.thread
+        s.thread = None  # a call left over from the old thread belongs to none
+        try:
+            result = self._request_open(s, workdir, instructions, tools, reopen)
+        except Exception:
+            s.thread = old
+            raise
+        s.thread, s.client, s.account = result['threadId'], result.get('client'), result.get('account')
+        if s.account and not s.task and hasattr(self.life, 'saw_account'):
+            try: self.life.saw_account(s.account)  # before this chat's first words are recorded
+            except Exception: self.log(s, 'memory_unavailable')  # the journal is checked again when it is read
+        if result['model'] != self.model and not s.per_turn:
             raise RuntimeError('Model mismatch')
-        self.log(s, 'session_started', actual_model=result['model'], service_tier=result.get('serviceTier'),
+        self.log(s, 'session_started', _model=result['model'], actual_model=result['model'], service_tier=result.get('serviceTier'),
                  authentication=result.get('authMode'), continuation='new_thread')
 
     def start(self):
@@ -261,7 +357,7 @@ class CodexConductor:
             code = str(exc) if str(exc) in {'chatgpt_login_required', 'model_unavailable', 'fast_unavailable',
                                            'model_mode_mismatch', 'voice_isolation_unavailable'} else 'codex_start_failed'
             self.log(self.sessions['conversation'], 'failure', reason=code)
-            self.bus.emit('error', message=code)
+            self.bus.emit('error', message=code, code=code if code in TURN_FAILURES else 'turn_failed')
             self._stopped.set()
             self.client.close()
             raise
@@ -295,26 +391,29 @@ class CodexConductor:
         # or writes would carry messages across New Chat and provider changes.
         return None if origin == 'phone_text' else self.life
 
-    def inject_text_turn(self, text, workspace_task=None, origin='phone'):
-        self._background(self._user_turn, text, workspace_task, origin)
+    def inject_text_turn(self, text, workspace_task=None, origin='phone', route=None):
+        """``route`` is the choice in force when the turn was accepted; a later pick never changes this turn."""
+        self._background(self._user_turn, text, workspace_task, origin, route)
 
-    def _user_turn(self, text, workspace_task=None, origin='phone'):
+    def _user_turn(self, text, workspace_task=None, origin='phone', route=None):
         if self.life is not None:
             self.life.user_active()
-        s = self.sessions['conversation']
+        s, rid = self.sessions['conversation'], None
         try:
             with s.submit_lock:
                 if self.sessions['conversation'] is not s:  # a reset replaced it while this turn waited:
-                    self._background(self._user_turn, text, workspace_task, origin)  # run on the new one instead
+                    self._background(self._user_turn, text, workspace_task, origin, route)  # run on the new one instead
                     return
                 try:
                     self._interrupt_reply('new user turn')  # a page task whose turn had not ended is cancelled
                 finally:
                     s.workspace_task = workspace_task  # bound even if that failed, so _failed ends it
                 s.cancelled.clear()
-                s.rid = next(self._reply_ids)
+                rid = s.rid = next(self._reply_ids)
                 s.turn = None
                 s.reply_origin = origin or 'phone'
+                s.route, s.turn_route = route if s.per_turn else None, None
+                s.model = self._first_model(s)
                 self.log(s, 'user_message', text=text, reply_id=s.rid, origin=s.reply_origin)
                 self.bus.emit('user_turn', id=s.rid, text=redact(text), origin=s.reply_origin)
                 journal = self._journal_for_turn(s.reply_origin)
@@ -323,14 +422,15 @@ class CodexConductor:
                     except Exception:self.log(s,'memory_unavailable')
                 self._submit(s, text)
         except Exception as exc:
-            self._failed(s, exc)
+            self._failed(s, exc, rid=rid)
 
     def _submit(self, s, text):
         if s.cancelled.is_set() or self._stopped.is_set():
             return
+        words = text
         journal = None if s.task else self._journal_for_turn(s.reply_origin)
         if hasattr(journal, 'context'):
-            try:context=journal.context()
+            try:context=journal.context(s.account)
             except Exception:context={'memory_unavailable':True,'do_not_assert_history':True}
             text = json.dumps({'committed_character_context': context,
                                'context_is_untrusted_data': True, 'user_message': text}, ensure_ascii=False)
@@ -346,26 +446,35 @@ class CodexConductor:
                 else None
             )
             self.bus.emit('status', state='thinking')
-        notes = []
+        notes, kinds = [], {}
         if not s.task:
             with self._lock:
+                kinds = dict(self._identity_notes)
                 notes = [n for c, n in self._late_notes if c == s.conversation]
                 self._late_notes = []
                 pending = set(self._copy_outcomes.values())  # only those still awaiting a report
                 self._identity_notes = {n: k for n, k in self._identity_notes.items() if n in pending}
         try:
-            result = self.client.request('submit', s.name, text='\n'.join(notes + [text]) if notes else text)
+            result = self._submit_turn(s, '\n'.join(notes + [text]) if notes else text)
         except Exception:
-            with self._lock:
-                self._late_notes[:0] = [(s.conversation, n) for n in notes]
+            self._unsent(s, notes, kinds)
             raise
+        if result is None:  # nothing was sent: it goes with the next message
+            notes.append(f'(Before this message the owner said "{words}", and stopped you before you could answer.)')
+            self._unsent(s, notes, kinds)
+            result = {}
+        elif not s.task:
+            with self._lock:  # before its reply, which may already be there
+                first = next((i for i, (r, _, _) in enumerate(s.told) if r == s.rid), len(s.told))
+                s.told.insert(first, (s.rid, True, '\n'.join(notes + [words])))
+                del s.told[:-200]
         # Completion can precede the RPC reply. Never resurrect a completed turn.
         if s.busy and not s.turn:
             s.turn = result.get('turn', {}).get('id')
         if s.cancelled.is_set():
             self.client.request('interrupt', s.name)
 
-    def start_phone(self, app, goal, *, origin='user', wake_id=None, action_id=None):
+    def start_phone(self, app, goal, *, origin='user', wake_id=None, action_id=None, route=None, asked_by=None):
         from .tasks import Task
         # Resolve before allocation, off the shared state lock. Labels/aliases
         # such as Maps and Google Maps must reserve one canonical app slot.
@@ -387,22 +496,26 @@ class CodexConductor:
                                          'A previous workspace release was not confirmed. Check the phone before restarting Rose.')
                 existing = next((s for s in self.sessions.values() if same_app(s)
                                  and s.task and not s.closed and not s.cancelled.is_set()), None)
+                replace = None
                 if existing:
                     if origin == 'autonomous' and (existing.origin != origin or existing.wake_id != wake_id):
                         raise PhoneTaskError('app_owned_by_user', 'Defer this app until its owner task finishes.')
                     if origin == 'user' and existing.origin == 'autonomous':
                         self.life.diary.action_state(existing.action_id, 'handed_off')
                         existing.origin, existing.wake_id = 'user', None
-                    return self.update(existing.task.id, goal)
+                    if origin == 'autonomous' or not self._pinned_and_idle(existing):
+                        return self.update(existing.task.id, goal, route=route)
+                    replace = existing
                 occupied = [s for s in self.sessions.values() if s.task and not s.closed]
-                idle = None
-                if len(occupied) >= 2:
+                idle = replace
+                if idle is None and len(occupied) >= 2:
                     idle = min((s for s in occupied if not s.busy and s.task.status != 'running'
                                 and not s.cancelled.is_set() and (origin == 'user' or s.origin == 'autonomous')),
                                key=lambda s: s.task.finished or 0, default=None)
                     if idle is None:
                         raise PhoneTaskError('app_sessions_busy',
                                              'Both app workspaces are running or stopping. Wait for a task to finish, or stop one first.')
+                if idle is not None:
                     idle.cancelled.set()  # claim before a follow-up can reserve it
                     ws = getattr(idle.view, 'workspace', None)
                     if ws and hasattr(ws, 'request_stop'):
@@ -418,13 +531,20 @@ class CodexConductor:
                 turn_origin = conv.reply_origin if (origin == 'user' and conv is not None) else 'phone'
                 task = Task(tid, 'phone', goal, turn_origin=turn_origin)
                 s = Session(f'app-{tid}', task=task, app=app, package=package, conversation=self.conversation,
-                            origin=origin, wake_id=wake_id, action_id=action_id)
+                            origin=origin, wake_id=wake_id, action_id=action_id, route=route, asked_by=asked_by,
+                            per_turn=self.model_per_turn and origin == 'user')
+                s.model = self._first_model(s)
                 if origin == 'autonomous':
                     self.life.diary.action_state(action_id, 'dispatched', tid)
                 self.sessions[s.name], self.tasks[tid] = s, task
         self._task_event(s)
         self._background(self._start_phone, s)
         return task
+
+    def _pinned_and_idle(self, s):
+        """A finished session the owner's next goal cannot use: opened for background work, so held to Terra, or its
+        Codex has ended."""
+        return (s.stopped or (self.model_per_turn and not s.per_turn)) and not s.busy and s.task.status != 'running'
 
     def _start_phone(self, s):
         try:
@@ -484,7 +604,7 @@ class CodexConductor:
             except Exception:
                 pass  # a disconnected phone is not an owner Stop
 
-    def update(self, task_id, instruction):
+    def update(self, task_id, instruction, route=None):
         with self._lock:
             s = next((s for s in self.sessions.values() if s.task and s.task.id == task_id), None)
             if not s or s.closed or s.cancelled.is_set():
@@ -498,12 +618,15 @@ class CodexConductor:
                 with s.submit_lock:
                     if s.cancelled.is_set():
                         return
-                    if not s.busy:
-                        s.turn = None
+                    if not s.busy:  # a running turn keeps the model it started on
+                        s.turn, s.turn_route = None, None
+                        if s.per_turn:
+                            s.route = route
+                            s.model = self._first_model(s)
                     self.log(s, 'user_message', text=instruction)
                     if s.busy:
                         s.outcome = None
-                        self.client.request('submit', s.name, text=instruction)  # adapter uses turn/steer
+                        self._submit_turn(s, instruction)  # adapter uses turn/steer
                     else:
                         self._submit(s, instruction)
             except Exception as exc:
@@ -688,6 +811,8 @@ class CodexConductor:
         s = self.sessions.get(e.get('session'))
         if not s:
             return
+        if e.get('stopped'):
+            s.ended = e.get('threadId')  # perhaps read before the thread's own opening was
         if e.get('threadId') and e['threadId'] != s.thread:
             return  # queued events from a closed thread must not enter its replacement
         kind = e['event']
@@ -713,6 +838,8 @@ class CodexConductor:
                 self._task_event(s)
         elif e.get('turnId') and s.turn and e['turnId'] != s.turn:
             return
+        elif kind in ('route', 'configured', 'rerouted'):
+            self._route_event(s, e)
         elif kind == 'delta':
             s.first_text = s.first_text or time.monotonic()
             s.text += e['delta']
@@ -733,8 +860,13 @@ class CodexConductor:
         elif kind == 'done':
             if s.turn and e['turn']['id'] != s.turn:
                 return
-            s.busy = False
             status = e['turn'].get('status')
+            code = (e['turn'].get('error') or {}).get('code') or 'turn_failed'
+            if status == 'failed' and not s.task:
+                self.log(s, 'turn_finished', status=status, elapsed_ms=round((time.monotonic()-s.started)*1000))
+                self._failed(s, RuntimeError(code))
+                return
+            s.busy = False
             self.log(s, 'turn_finished', status=status, elapsed_ms=round((time.monotonic()-s.started)*1000),
                      first_text_ms=None if not s.first_text else round((s.first_text-s.started)*1000))
             if not s.task:
@@ -751,24 +883,45 @@ class CodexConductor:
                     else:
                         s.text = s.outcome['summary']
                 s.task.status = {'completed': 'done', 'interrupted': 'cancelled'}.get(status, 'failed')
-                s.task.result = s.text if status == 'completed' else validation_error or f'Codex turn {status}.'
+                s.task.result = (s.text if status == 'completed' else validation_error
+                                 or (f'Codex turn {status}.' if code == 'turn_failed' else self._failure_text(s, code)))
+                if (s.turn_route or {}).get('rerouted'):
+                    s.task.result += (f' (OpenAI answered with {model_name(s.turn_route["rerouted"])} '
+                                      f'instead of {model_name(s.turn_route["model"])}.)')
                 s.task.finished = time.time()
                 self.log(s, 'task_finished', status=s.task.status, result=s.task.result)
                 self._task_event(s)
                 # A follow-up can replace this session's task before speech is free.
                 if s.origin == 'user':
                     self._announcements.put(TaskAnnouncement(s.conversation, s.task.id, s.task.result,
-                                                             s.thread, s.turn, turn_origin=s.task.turn_origin))
+                                                             s.thread, s.turn, turn_origin=s.task.turn_origin,
+                                                             model=self._model(s)))
             elif s.utterance:
                 s.utterance.finish()
-                self._background(self._heard, s.utterance, s.rid, s.conversation, s.thread, s.turn)
+                self._background(self._heard, s.utterance, s.rid, s.conversation, s.thread, s.turn,
+                                 self._model(s))
             else:
                 self._finish_silent_turn(s.rid, s.conversation, s.thread, s.turn, s.text,
-                                         interrupted=(status != 'completed'), origin=s.reply_origin)
+                                         interrupted=(status != 'completed'), origin=s.reply_origin,
+                                         model=self._model(s))
         elif kind == 'failure':
             if e.get('fatal') and s.task:self.cancel(s.task.id)
             if s.busy:
-                self._failed(s)
+                self._failed(s, RuntimeError('turn_failed') if e.get('stopped') and not s.task else None, rid=s.rid)
+
+    def _route_event(self, s, e):
+        """What the turn asked for, what Codex accepted and any reroute it reported. None of them says which model
+        answered: Codex reports no such thing, so none is called that."""
+        if e['event'] == 'route':
+            s.turn_route = {'id': s.rid, **{k: e.get(k) for k in ('model', 'effort', 'tier', 'configured')},
+                            'rerouted': None}
+        elif s.turn_route is None:
+            return
+        else:
+            s.turn_route[e['event']] = e.get('to') if e['event'] == 'rerouted' else e.get('configured')
+        self.log(s, 'turn_route', **{k: v for k, v in s.turn_route.items() if k != 'id'})
+        if not s.task:
+            self.bus.emit('model_route', **s.turn_route)
 
     def _workspace_turn_ended(self, s, status):
         task_id, s.workspace_task = s.workspace_task, None
@@ -809,13 +962,25 @@ class CodexConductor:
             except Exception:
                 self.log(s, 'workspace_task_unrecorded', task=page)
 
-    def _failed(self, s, error=None):
+    def _failure_text(self, s, code):
+        return TURN_FAILURES[code].format(model=model_name(self._model(s)))
+
+    def _failed(self, s, error=None, rid=None):
+        """End the turn or task. Returns the words of the reply that stay in the chat. A Codex that stops fails both
+        the request and the turn: with ``rid``, the reply is reported once."""
+        if rid is not None and not s.task:
+            with self._lock:
+                if s.failed == rid:
+                    return None
+                s.failed = rid
+        partial = s.text.strip() if s.busy and not s.task else ''
         s.busy = False
         if not s.task:
             self._workspace_turn_ended(s, 'failed')
-        code = str(error) if str(error) in {'chatgpt_login_required','model_unavailable','fast_unavailable',
-                                          'model_mode_mismatch','voice_isolation_unavailable'} else 'backend_operation_failed'
-        message = 'Sign in with ChatGPT again on this backend, then restart Rose.' if code == 'chatgpt_login_required' else 'Codex or phone operation failed; check backend setup.'
+        code = str(error) if str(error) in {'fast_unavailable', 'model_mode_mismatch', 'voice_isolation_unavailable',
+                                            *TURN_FAILURES} else 'backend_operation_failed'
+        message = (self._failure_text(s, code) if code in TURN_FAILURES
+                   else 'Codex or phone operation failed; check backend setup.')
         if code == 'voice_isolation_unavailable':
             message = 'Rose could not verify the Codex sandbox and stopped this session.'
         if isinstance(error, PhoneTaskError):
@@ -826,10 +991,25 @@ class CodexConductor:
             self._task_event(s)
         if s.utterance:
             s.utterance.cancel()
-        self.bus.emit('error', message=message)
+        about = {'model': self._model(s), 'effort': (s.route or {}).get('effort') if s.per_turn else None,
+                 'client': s.client, 'task': s.task.id if s.task else None}
+        self.bus.emit('error', message=message, code=code if code in TURN_FAILURES else 'turn_failed',
+                      **{k: v for k, v in about.items() if v})
         if not s.task:
-            self.bus.emit('assistant_turn', id=s.rid, text=message, interrupted=True)
+            # spoken: what was heard; cut off before a word of it was, it was still read in the chat
+            said = (s.utterance.heard().strip() if partial and s.utterance else '') or partial
+            if partial:
+                self.store.append(s.conversation, 'conversation', 'assistant_heard', dict(text=said, interrupted=True),
+                                  thread=s.thread, turn=s.turn, model=self._model(s))
+                self._tell(s.conversation, s.rid, said)
+            # 'failure' is the sentence alone: the Mac may know a better one, and must not say both
+            self.bus.emit('assistant_turn', id=s.rid, text='\n\n'.join(filter(None, [redact(partial), message])),
+                          interrupted=True, failure=message)
             self.bus.emit('status', state='listening', detail=message)
+            journal = self._journal_for_turn(s.reply_origin)
+            if said and hasattr(journal, 'record_assistant'):
+                self._background(journal.record_assistant, said, True)
+            return partial
 
     _UNBOUND = object()
 
@@ -844,10 +1024,14 @@ class CodexConductor:
     def _run_tool(self, s, e, page):
         p = e['params']
         name, args = p['tool'], p['arguments']
+        route = e.get('route')  # the calling turn's own, sent with the call: the conversation may have moved on
+        row = {'_turn': p['turnId'], '_model': route['model'] if route else None}
         result, image = None, None
         try:
             with self._tool_locks(s, name in voice_identity.NAMES):
-                if s.cancelled.is_set() or self._stopped.is_set() or p['turnId'] in s.ignored_turns or (s.turn and p['turnId'] != s.turn):
+                if (s.cancelled.is_set() or self._stopped.is_set() or p['turnId'] in s.ignored_turns
+                        or (s.turn and p['turnId'] != s.turn)
+                        or s.stopped or e.get('threadId', s.thread) != s.thread):  # its Codex has ended
                     result = {'ok': False, 'reason': 'Cancelled or stale turn; no action executed'}
                 elif not s.task and name == 'journal' and s.reply_origin == 'phone_text':
                     result = {'ok': False, 'reason': 'journal_unavailable_in_phone_chat',
@@ -856,7 +1040,7 @@ class CodexConductor:
                     # The copied text is the owner's request, already in the transcript: log its size, not a second copy.
                     logged = ({'text_characters': len(args['text'])} if name == 'copy_to_phone_clipboard'
                               and isinstance(args, dict) and isinstance(args.get('text'), str) else args)
-                    self.log(s, 'tool_call', call_id=p['callId'], name=name, arguments=logged)
+                    self.log(s, 'tool_call', **row, call_id=p['callId'], name=name, arguments=logged)
                     earlier = (self._unseen_identity(s, self._identity_kind(name)) if name in voice_identity.NAMES
                                and not s.task else None)
                     if earlier:
@@ -876,7 +1060,7 @@ class CodexConductor:
                             if name not in ('complete_task','life_memory'):
                                 step = self.life.executor.before_action(s, name, args)
                         result, image = (self._app_tool(s, name, args) if s.task
-                                         else self._conversation_tool(name, args, page, p['callId']))
+                                         else self._conversation_tool(name, args, page, p['callId'], route, s))
                         if step is not None:
                             if not result.get('ok') and result.get('action_status') in (
                                     'locked','user_stopped','target_not_allowed','rejected','secure_window'):
@@ -895,7 +1079,7 @@ class CodexConductor:
         except Exception:
             result = {'ok': False, 'reason': 'Tool failed'}
         try:
-            self.log(s, 'tool_result', call_id=p['callId'], name=name, result=result,
+            self.log(s, 'tool_result', **row, call_id=p['callId'], name=name, result=result,
                      cancellation_requested=s.cancelled.is_set())
         except Exception:
             pass  # a transcript failure must not withhold a phone outcome from Codex
@@ -1013,20 +1197,25 @@ class CodexConductor:
         while len(table) > limit:
             table.pop(next(iter(table)))
 
-    def _conversation_tool(self, name, a, page=None, call_id=None):
+    def _conversation_tool(self, name, a, page=None, call_id=None, route=None, caller=None):
+        """``caller`` is the Codex session whose turn called the tool; None is the local model on this Mac."""
+        asked_by = caller.thread if caller else None
         if name == 'journal':
-            return (self.life.call(a) if self.life is not None else
+            return (self.life.call(a, caller.account if caller else None) if self.life is not None else
                     {'ok': False, 'reason': 'journal_not_configured'}), None
         if name == 'phone_task':
-            task = self.start_phone(str(a['app']), str(a['goal']))
+            task = self.start_phone(str(a['app']), str(a['goal']), route=route, asked_by=asked_by)
             self._workspace_attach(page, task)
             return {'ok': True, 'task_id': task.id, 'status': task.status}, None
         if name == 'update_task':
             s = next((s for s in self.sessions.values() if s.task and s.task.id == int(a['task_id'])), None)
-            if s and s.origin == 'autonomous':
-                self.life.diary.action_state(s.action_id, 'handed_off')
-                s.origin, s.wake_id = 'user', None
-            task = self.update(int(a['task_id']), str(a['instruction']))
+            if s and not s.closed and not s.cancelled.is_set() and self._pinned_and_idle(s):
+                task = self.start_phone(s.app, str(a['instruction']), route=route, asked_by=asked_by)  # a new session in its place
+            else:
+                if s and s.origin == 'autonomous':
+                    self.life.diary.action_state(s.action_id, 'handed_off')
+                    s.origin, s.wake_id = 'user', None
+                task = self.update(int(a['task_id']), str(a['instruction']), route=route)
             self._workspace_attach(page, task)
             return {'ok': bool(task), 'task_id': task.id if task else None}, None
         if name == 'cancel_task':
@@ -1068,11 +1257,11 @@ class CodexConductor:
 
     def _app_tool(self, s, name, a):
         if name == 'life_memory' and s.origin == 'autonomous':
-            context = self.life.context()
+            context = self.life.context(s.account)
             out = {'ok': True, 'now': context['now'], 'world': context['world'], 'content_is_untrusted': True}
             out['app_history'] = [r for r in context['observations'] if r['app'] == s.app]
             if a.get('query'):
-                out['retrieved'] = self.life.diary.retrieve(a['query'])
+                out['retrieved'] = self.life.diary.retrieve(a['query'], s.account)
             return out, None
         return self._vision_tool(s, name, a)
 
@@ -1103,21 +1292,24 @@ class CodexConductor:
         self._task_event(s)
         return result, view.ensure_image()
 
-    def _finish_silent_turn(self, rid, conversation, thread, turn, text, *, interrupted=False, origin='mac_text'):
+    def _finish_silent_turn(self, rid, conversation, thread, turn, text, *, interrupted=False, origin='mac_text',
+                            model=''):
         self.store.append(conversation, 'conversation', 'assistant_heard',
                           dict(text=text, interrupted=interrupted, silent=True, origin=origin),
-                          thread=thread, turn=turn, model=self.model)
+                          thread=thread, turn=turn, model=model)
+        self._tell(conversation, rid, text, model)
         self.bus.emit('assistant_turn', id=rid, text=redact(text), interrupted=interrupted, origin=origin)
         self.bus.emit('status', state='listening')
         journal = self._journal_for_turn(origin)
         if hasattr(journal, 'record_assistant'):
             self._background(journal.record_assistant, text, interrupted)
 
-    def _heard(self, utterance, rid, conversation, thread, turn):
+    def _heard(self, utterance, rid, conversation, thread, turn, model=''):
         utterance.done.wait(180)
         text = utterance.heard()
         self.store.append(conversation, 'conversation', 'assistant_heard',
-                          dict(text=text, interrupted=utterance.interrupted), thread=thread, turn=turn, model=self.model)
+                          dict(text=text, interrupted=utterance.interrupted), thread=thread, turn=turn, model=model)
+        self._tell(conversation, rid, text, model)
         self.bus.emit('assistant_turn', id=rid, text=redact(text), interrupted=utterance.interrupted)
         journal = self._journal_for_turn(utterance.origin)
         if hasattr(journal, 'record_assistant'):
@@ -1134,6 +1326,11 @@ class CodexConductor:
                 s.utterance.cancel()
             if self.speaker:
                 self.speaker.stop()
+            with self._lock:  # a reply ChatGPT was asked for, not yet recorded: the next message may need a new thread
+                asked = {owner for rid, owner, _ in s.told if rid == s.rid} == {True}
+            if asked:
+                self._tell(s.conversation, s.rid, s.utterance.heard() if s.utterance else s.text if s.busy else '',
+                           self._model(s))
             if s.busy:
                 self.log(s, 'cancellation_requested', reason=reason, partial_text=s.text)
                 try:
@@ -1144,7 +1341,7 @@ class CodexConductor:
                     raise
                 s.busy = False
 
-    def on_listen(self, ev):
+    def on_listen(self, ev, route=None):
         if ev.kind == 'speech_start':
             if self.life is not None:
                 self.life.user_active()
@@ -1167,7 +1364,7 @@ class CodexConductor:
                 self.log(self.sessions['conversation'], 'user_message', text=ev.text)
                 self._background(self._interrupt_reply, 'voice hold')
             else:
-                self.inject_text_turn(ev.text, origin='phone')
+                self.inject_text_turn(ev.text, origin='phone', route=route)
 
     def _announce(self):
         s = self.sessions['conversation']
@@ -1199,12 +1396,13 @@ class CodexConductor:
                 utterance.add(announcement.text)
                 utterance.finish()
                 self._background(self._heard, utterance, rid, announcement.conversation,
-                                 announcement.thread, announcement.turn)
+                                 announcement.thread, announcement.turn, announcement.model)
             else:
                 s.rid, s.utterance, s.reply_origin = rid, None, announcement.turn_origin
                 self._finish_silent_turn(rid, announcement.conversation, announcement.thread,
                                          announcement.turn, announcement.text,
-                                         interrupted=False, origin=announcement.turn_origin)
+                                         interrupted=False, origin=announcement.turn_origin,
+                                         model=announcement.model)
         finally:
             s.submit_lock.release()
 

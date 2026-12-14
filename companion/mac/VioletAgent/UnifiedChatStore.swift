@@ -11,20 +11,29 @@ struct SavedLine: Codable, Equatable {
     var at: Date? = nil
     var sourceKey: String? = nil
     var lineID: String? = nil
+    /// When it was first said, kept when a chat taken up again is dated anew: whose ChatGPT account it belongs to.
+    var saidAt: Date? = nil
+    /// Nil when nobody knows: such a line is never taken for this account's once the account has changed.
+    var said: Date? { saidAt ?? at }
 
     init(
         user: Bool,
         text: String,
         at: Date? = nil,
         sourceKey: String? = nil,
-        lineID: String? = nil
+        lineID: String? = nil,
+        saidAt: Date? = nil
     ) {
         self.user = user
         self.text = text
         self.at = at
         self.sourceKey = sourceKey
         self.lineID = lineID
+        self.saidAt = saidAt
     }
+
+    /// One line kept in two places was said when the older of them says.
+    static func firstSaid(_ a: Date?, _ b: Date?) -> Date? { [a, b].compactMap { $0 }.min() }
 
     func matchesContent(_ other: SavedLine) -> Bool {
         user == other.user && text == other.text
@@ -37,6 +46,8 @@ struct UnifiedChatSourceLine: Equatable {
     let text: String
     let at: Date
     let sourceKey: String
+    /// when it was first said, when that is not `at`
+    var saidAt: Date? = nil
 }
 
 struct ChatRecord: Codable, Identifiable, Equatable {
@@ -247,7 +258,14 @@ final class ChatStore: ObservableObject {
             // Fast path when this source is unchanged; still allow initial sync if needed.
             if sourceLines[key] != nil { return }
         }
+        let emptied = filtered.isEmpty && !(sourceLines[key] ?? []).isEmpty
         sourceLines[key] = filtered
+        // its only words were taken back unsent: nothing of this chat was said
+        if emptied, live != nil, combinedLiveLines().lines.isEmpty {
+            live = nil
+            save()
+            return
+        }
         recomputeLive(missionTitleResolver: missionTitleResolver)
     }
 
@@ -320,7 +338,7 @@ final class ChatStore: ObservableObject {
         var result = restoredLiveLines
         if !distantPastLines.isEmpty {
             let incomingPast = distantPastLines.map {
-                SavedLine(user: $0.user, text: $0.text, at: nil, sourceKey: $0.sourceKey, lineID: $0.id)
+                SavedLine(user: $0.user, text: $0.text, at: nil, sourceKey: $0.sourceKey, lineID: $0.id, saidAt: $0.saidAt)
             }
             result = Self.mergeLines(base: result, incoming: incomingPast)
         }
@@ -356,6 +374,7 @@ final class ChatStore: ObservableObject {
                 let matchIdx = indices.removeFirst()
                 legacyIndicesBySig[sig] = indices
                 result[matchIdx].lineID = line.id
+                result[matchIdx].saidAt = SavedLine.firstSaid(result[matchIdx].said, line.saidAt)
                 if result[matchIdx].at == nil { result[matchIdx].at = line.at }
                 if result[matchIdx].sourceKey == nil { result[matchIdx].sourceKey = line.sourceKey }
                 existingIDs.insert(line.id)
@@ -367,7 +386,8 @@ final class ChatStore: ObservableObject {
                 text: line.text,
                 at: line.at,
                 sourceKey: line.sourceKey,
-                lineID: line.id
+                lineID: line.id,
+                saidAt: line.saidAt
             ))
         }
 
@@ -504,7 +524,8 @@ final class ChatStore: ObservableObject {
                     text: b.text,
                     at: inc.at ?? b.at,
                     sourceKey: inc.sourceKey ?? b.sourceKey,
-                    lineID: inc.lineID ?? b.lineID
+                    lineID: inc.lineID ?? b.lineID,
+                    saidAt: SavedLine.firstSaid(b.said, inc.said)
                 )
             }
             return enrichedPrefix + incoming.dropFirst(base.count)
@@ -558,6 +579,7 @@ final class ChatStore: ObservableObject {
                     let matchIdx = indices.removeFirst()
                     unIDdIndicesByContent[sig] = indices
                     result[matchIdx].lineID = id
+                    result[matchIdx].saidAt = SavedLine.firstSaid(result[matchIdx].said, line.saidAt)
                     if result[matchIdx].at == nil { result[matchIdx].at = line.at }
                     if result[matchIdx].sourceKey == nil { result[matchIdx].sourceKey = line.sourceKey }
                     knownIDs.insert(id)
