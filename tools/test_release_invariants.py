@@ -58,9 +58,14 @@ import sparkle_framework as sf  # noqa: E402
 import violet_build_cas as vbc  # noqa: E402
 
 CPU_LOCK_PATH = Path("/tmp/violet-speed-cpu.lock")
+# Set by --audit-artifacts. Without it (make test-unit) nothing under build/ is
+# judged: an image left by an older branch would fail a change that is sound.
+AUDIT_BUILT_IMAGES = False
 
 
 def _make_thin_arm64_exe(dst: Path, c_src: bytes = b"int main(void) { return 0; }\n") -> None:
+    if sys.platform != "darwin":
+        raise unittest.SkipTest("needs the macOS toolchain to build a Mach-O")
     dst.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(
         ["/usr/bin/cc", "-arch", "arm64", "-x", "c", "-", "-o", str(dst)],
@@ -199,6 +204,7 @@ class ReproducibilityAndLeakTests(unittest.TestCase):
                 )
             self.assertFalse(rep["passed"], "Nested bundle signed with non-Developer-ID cert must fail verify_signed")
 
+    @unittest.skipUnless(sys.platform == "darwin", "compares with lipo and otool on macOS binaries")
     def test_macho_parser_parity_and_fat64_struct(self) -> None:
         # Compare in-process Mach-O parser against lipo + otool on real system binaries
         for cand in (Path("/usr/bin/true"), Path("/usr/bin/python3"), Path("/bin/ls")):
@@ -276,6 +282,8 @@ class ReproducibilityAndLeakTests(unittest.TestCase):
         qemu_dir = REPO_ROOT / "build" / "sel4" / "qemu-aarch64"
         qbin = qemu_dir / "qemu64.bin"
         initfs = qemu_dir / "initfs.cpio"
+        if not AUDIT_BUILT_IMAGES:
+            self.skipTest("scans the built image only with --audit-artifacts")
         if not (qbin.is_file() and initfs.is_file()):
             self.skipTest("build/sel4/qemu-aarch64 not present")
         bin_leaks = mbu.scan_user_paths(qbin, smb.USER_PATH_RE)
@@ -1072,12 +1080,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--dist-dir", type=Path, default=REPO_ROOT / "build" / "release-mac" / "dist")
     ap.add_argument("-v", "--verbose", action="store_true")
     args, remaining = ap.parse_known_args(argv)
+    global AUDIT_BUILT_IMAGES
+    AUDIT_BUILT_IMAGES = args.audit_artifacts
 
     suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
     runner = unittest.TextTestRunner(verbosity=2 if args.verbose else 1)
     e2e_reports: list[dict] = []
     with open(CPU_LOCK_PATH, "w", encoding="utf-8") as lk:
-        fcntl.flock(lk, fcntl.LOCK_EX)
+        # Only the timed audits wait for the lock: make test-unit runs the unit
+        # tests, and must not stall behind a release build elsewhere on this Mac.
+        if args.cold_audit or args.e2e_audit:
+            fcntl.flock(lk, fcntl.LOCK_EX)
         t0 = time.monotonic()
         res = runner.run(suite)
         unit_sec = round(time.monotonic() - t0, 3)

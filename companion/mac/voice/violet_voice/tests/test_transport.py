@@ -5,12 +5,16 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock
 
-import numpy as np
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from violet_voice import frames, transport  # noqa: E402
+try:  # numpy comes with the voice server's packages, not with a bare Python (CI)
+    import numpy as np
+except ImportError:
+    np = None
+if np:  # transport needs numpy; any other failure to import it is a failure, not a skip
+    from violet_voice import frames, transport  # noqa: E402
 
 
+@unittest.skipUnless(np, "needs numpy")
 class PhoneTransportTest(unittest.TestCase):
     def setUp(self):
         self.sent = []
@@ -87,6 +91,7 @@ class PhoneTransportTest(unittest.TestCase):
         self.assertEqual(self.reports, [{"type": "stopped", "seg": -1, "samples": 0, "reason": "disconnected"}])
 
 
+@unittest.skipUnless(np, "needs numpy")
 class ListenerConnectionTest(unittest.TestCase):
     def test_silence_needs_no_gpu_and_a_disconnect_releases_the_active_stream(self):
         from violet_voice.bus import Bus
