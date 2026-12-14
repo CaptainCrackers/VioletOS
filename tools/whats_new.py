@@ -7,8 +7,9 @@ missing notes never fail a build).
 
 Workflow (two LLM passes, never template-only):
   1. Range:     collect commits since the previous `os-v*` git tag (or `--since`).
-  2. Draft:     ask an LLM (`codex` or `claude` CLI) for the top 3 owner-facing
-                changes per board, in plain sentence case (<= 75 chars each).
+  2. Draft:     ask an LLM (`codex` or `claude` CLI) for up to 6 owner-facing
+                changes per board, in plain sentence case (<= 75 chars each;
+                about 60 where one phone gets 5 or 6, which have two lines each).
   3. Fact-check: run a second LLM pass with repo access to refute any claim that
                 does not exist, is unreachable on that phone, or misspells a label.
   4. Approve:   validate schema + Studio marks and save `image/whats-new/v<N>.json`.
@@ -40,6 +41,21 @@ OUT_DIR = REPO / "image" / "whats-new"
 from whats_new_shared import VALID_MARKS, MAX_LINE_CHARS, extract_json, run_llm_cli
 
 VALID_PHONES = {"both", "play", "pure", "fogona", "moto"}
+# The phone's screen (apps/open/home/src/whats_new.rs): at most MAX_ITEMS features on one
+# phone. Up to ROOMY_ITEMS of them have a sentence in three lines; 5 and 6 have two lines of
+# about 30 characters, and a longer sentence is cut with an ellipsis. Home's own test
+# (`shipped_notes_are_shown_whole`, in `make test-unit`) measures the real text; the count
+# below only warns.
+MAX_ITEMS = 6
+ROOMY_ITEMS = 4
+TWO_LINE_CHARS = 60
+BOARDS = {"play": {"both", "play", "fogona"}, "pure": {"both", "pure", "moto"}}
+
+
+def for_board(features: list, board: str) -> list[dict]:
+    """The features one phone shows, as `ReleaseNotes::for_board` filters them (uncapped)."""
+    return [f for f in features if isinstance(f, dict) and str(f.get("phones", "both")).strip() in BOARDS[board]]
+
 
 def latest_os_tag() -> str | None:
     res = subprocess.run(
@@ -71,14 +87,14 @@ def draft_prompt(version: int, date: str, commits: str) -> str:
     return f"""You are writing the "What's new" screen for VioletOS {version} ({date}).
 
 Rules (follow strictly):
-- Pick UP TO 3 owner-facing phone changes strictly from the commits below (since the previous release).
-- 3 is the MAXIMUM, not a quota: if only 1 or 2 user-facing things changed, output only 1 or 2 items. NEVER pad with older features from earlier releases.
+- Pick UP TO {MAX_ITEMS} owner-facing phone changes for each phone, strictly from the commits below (since the previous release), the most important first.
+- {MAX_ITEMS} is the MAXIMUM, not a quota: most releases have 1 to 3. If only 1 or 2 user-facing things changed, output only 1 or 2 items. NEVER pad with older features from earlier releases.
 - If none of the commits below are owner-facing phone changes, output `"features": []`.
-- You may include a 4th item only if one of the top 3 is specific to `play` or `pure` AND there is a genuine 4th new change in the commits below.
+- The list may hold more than {MAX_ITEMS} items only where some are specific to `play` or `pure`: no phone may be shown more than {MAX_ITEMS} (items for `both` count on each).
 - Ignore Mac companion changes, CI, build scripts, tests, and internal refactors.
 - Each item has:
   - `title`: 1 to 4 words, plain sentence case, no jargon or marketing fluff.
-  - `line`: ONE plain sentence of at most {MAX_LINE_CHARS} characters (fits comfortably within 3 lines on the phone). Spell UI labels exactly as they appear on the phone.
+  - `line`: ONE plain sentence of at most {MAX_LINE_CHARS} characters (fits within 3 lines on the phone). If one phone gets more than {ROOMY_ITEMS} items, each of its lines has only 2 lines there: keep those to about {TWO_LINE_CHARS} characters. Spell UI labels exactly as they appear on the phone.
   - `phones`: one of `"both"`, `"play"` (Moto G Play 2024 / Fogona), or `"pure"` (Moto G Pure).
   - `mark`: one Studio marker picture name from: {marks}.
 - Output ONLY valid JSON matching:
@@ -99,7 +115,9 @@ Try to refute every feature in the JSON below against the actual codebase in thi
 4. Are every UI label and app name spelled exactly as the phone spells them?
 5. Is every `line` a single plain sentence <= {MAX_LINE_CHARS} characters with a valid `mark`?
 
-Drop any inaccurate or stale item (1 or 2 items is completely fine — 3 is a maximum, not a quota; `"features": []` is valid if nothing owner-facing changed) and output ONLY the final verified JSON object (no markdown fences).
+6. Does either phone get more than {MAX_ITEMS} items (those for `both` count on each), or more than {ROOMY_ITEMS} with a `line` much over {TWO_LINE_CHARS} characters? Then drop the least important or shorten.
+
+Drop any inaccurate or stale item (1 or 2 items is completely fine — {MAX_ITEMS} for one phone is a maximum, not a quota; `"features": []` is valid if nothing owner-facing changed) and output ONLY the final verified JSON object (no markdown fences).
 
 Draft JSON:
 {draft_json}
@@ -137,7 +155,25 @@ def validate_notes(data: dict) -> list[str]:
             errs.append(f"features[{i}].mark {mark!r} is not in VALID_MARKS")
         if phones not in VALID_PHONES:
             errs.append(f"features[{i}].phones {phones!r} must be one of {sorted(VALID_PHONES)}")
+    for board in BOARDS:
+        count = len(for_board(features, board))
+        if count > MAX_ITEMS:
+            errs.append(f"{count} features for {board}: the phone shows the first {MAX_ITEMS} only")
     return errs
+
+
+def two_line_warnings(data: dict) -> list[str]:
+    """Sentences that may be cut where a phone shows them in two lines (more than ROOMY_ITEMS)."""
+    out: list[str] = []
+    for board in BOARDS:
+        shown = for_board(data.get("features") or [], board)[:MAX_ITEMS]
+        if len(shown) <= ROOMY_ITEMS:
+            continue
+        for item in shown:
+            line = str(item.get("line", "")).strip()
+            if len(line) > TWO_LINE_CHARS:
+                out.append(f"{board} shows {len(shown)} features, two lines each: {item.get('title')!r} has {len(line)} characters (about {TWO_LINE_CHARS} fit); Home's test shipped_notes_are_shown_whole says whether it is cut")
+    return out
 
 
 def cmd_validate(args: argparse.Namespace) -> int:
@@ -148,7 +184,10 @@ def cmd_validate(args: argparse.Namespace) -> int:
         for e in errs:
             print(f"ERROR: {e}", file=sys.stderr)
         return 1
-    print(f"OK: {path} (VioletOS {data['version']} · {data['date']}, {len(data['features'])} features)")
+    for w in two_line_warnings(data):
+        print(f"WARN: {w}", file=sys.stderr)
+    shown = ", ".join(f"{len(for_board(data['features'], b))} on {b}" for b in BOARDS)
+    print(f"OK: {path} (VioletOS {data['version']} · {data['date']}, {len(data['features'])} features: {shown})")
     return 0
 
 
@@ -190,6 +229,9 @@ def cmd_generate(args: argparse.Namespace) -> int:
         for e in errs:
             print(f"  - {e}", file=sys.stderr)
         return 1
+
+    for w in two_line_warnings(final_obj):
+        print(f"WARN: {w}", file=sys.stderr)
 
     out_path = pathlib.Path(args.out) if args.out else (OUT_DIR / f"v{args.version}.json")
     out_path.parent.mkdir(parents=True, exist_ok=True)

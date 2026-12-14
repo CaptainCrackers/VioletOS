@@ -93,7 +93,7 @@ python3 tools/whats_new.py generate --version <N> --date "10 December"
 python3 tools/whats_new.py validate image/whats-new/v<N>.json
 ```
 
-1. **Pass 1 (Draft):** `tools/whats_new.py` gathers commits since the previous `os-v*` git tag and invokes the local LLM CLI (`codex` or `claude`) to draft the top 3 owner-facing phone features (plain sentence case, <= 75 chars, valid Studio marker picture).
+1. **Pass 1 (Draft):** `tools/whats_new.py` gathers commits since the previous `os-v*` git tag and invokes the local LLM CLI (`codex` or `claude`) to draft up to 6 owner-facing phone features for each phone (plain sentence case, <= 75 chars, about 60 where a phone gets 5 or 6, valid Studio marker picture).
 2. **Pass 2 (Fact-check):** A second LLM pass checks every line against the codebase (feature exists, reachable on that handset, exact UI labels) and writes `image/whats-new/v<N>.json`.
 3. **Pack & graceful fallback:** `tools/build_initfs.py` automatically packs `image/whats-new/v<VIOLET_SYSTEM_VERSION>.json` into `/etc/whats-new.json` inside the signed image. If notes are missing for a version, the build still succeeds cleanly and Home simply skips the screen.
 4. **Tagging:** Tag shipped OS versions as `os-v<N>` so the next release automatically scopes its commit range.

@@ -7,9 +7,15 @@
 //! - Boiling squiggly update mark at right of title: 36 × 36, right 30, top 62
 //!   (reuses `update_card::draw_squiggly_icon`).
 //! - "VioletOS {version} · {date}": left 32, top 106, `SOFT`.
-//! - Up to 3 features starting at top 168, 32 in from both sides, 34 apart:
-//!   title 17/22 in ink, 4 under it one sentence 14/20 in `SOFT` (max 2 lines),
+//! - Up to 6 features starting at top 168, 32 in from both sides:
+//!   title 17/22 in ink, 4 under it one sentence 14/20 in `SOFT`,
 //!   48 × 48 Studio marker picture on the right (`pixels-96.bin`), 20 from text.
+//!   Up to 4 features: 34 apart, the sentence in up to 3 lines (as when 3 was the most), so
+//!   a row is 86 high at most (22 + 4 + 3 × 20) and four end at 168 + 4 × 86 + 3 × 34 = 614.
+//!   5 and 6: the sentence in up to 2 lines, a row 66 high at most; 5 stay 34 apart and end
+//!   at 634, 6 are 26 apart and end at 168 + 6 × 66 + 5 × 26 = 694, 31 over the foot key's
+//!   top at 725 (34 apart they would end at 734, under it). A longer sentence is cut with an
+//!   ellipsis. No scrolling: a seventh feature is not shown.
 //! - Foot: one black key 336 × 63, 12 from sides and bottom, "Go to Home".
 //! - Motion: arrives in 380 ms, dismisses downward in 320 ms, cubic-bezier(.16, 1, .3, 1).
 //!   Swipe up from the foot also dismisses. Respects `reduce` motion.
@@ -34,11 +40,19 @@ const MARK_TOP_Y: f32 = 62.0;
 
 const LIST_TOP: f32 = 168.0;
 const ITEM_GAP: f32 = 34.0;
+/// Between six features, which would not fit over the foot key 34 apart.
+const ITEM_GAP_SIX: f32 = 26.0;
+const ITEM_TITLE_H: f32 = 22.0;
+const ITEM_LINE_TOP: f32 = 26.0;
+const ITEM_LINE_H: f32 = 20.0;
 const ITEM_MARK_SIDE: f32 = 48.0;
 const ITEM_MARK_GAP: f32 = 20.0;
 const ITEM_MARK_X: f32 = W - PAD_X - ITEM_MARK_SIDE;
 const ITEM_TEXT_W: f32 = ITEM_MARK_X - ITEM_MARK_GAP - PAD_X;
-const MAX_ITEMS: usize = 3;
+const MAX_ITEMS: usize = 6;
+/// Up to this many features have room for a sentence in three lines; more have two.
+const ROOMY_ITEMS: usize = 4;
+
 
 const ARRIVE_MS: f64 = 380.0;
 const DISMISS_MS: f64 = 320.0;
@@ -65,7 +79,8 @@ impl ReleaseNotes {
     }
 
     /// Filter features for `board` (`"fogona"` / `"play"`, `"moto"` / `"pure"`,
-    /// or `"qemu"` treated as matching `"both"` / `"play"`), capped at 3 items.
+    /// or `"qemu"` treated as matching `"both"` / `"play"`), capped at 6 items: the first six
+    /// that are for this phone, in the file's order.
     pub fn for_board(&self, board: &str) -> Vec<Feature> {
         let want = match board.trim().to_ascii_lowercase().as_str() {
             "moto" | "pure" | "moto-g-pure" => "pure",
@@ -171,6 +186,50 @@ pub fn ease_out_expo_bezier(t: f64) -> f64 {
     by(0.5 * (lo + hi))
 }
 
+/// How many lines a feature's sentence may take, and how far apart features are, for `count`
+/// of them (see the layout at the top of this file).
+fn list_metrics(count: usize) -> (usize, f32) {
+    match count {
+        0..=ROOMY_ITEMS => (3, ITEM_GAP),
+        5 => (2, ITEM_GAP),
+        _ => (2, ITEM_GAP_SIX),
+    }
+}
+
+/// One feature as set on the page: its top and height in logical points (at rest), and its
+/// sentence in lines, the last cut with an ellipsis where it was longer.
+struct ItemRow {
+    top: f32,
+    height: f32,
+    lines: Vec<String>,
+}
+
+/// Where each feature stands (at most `MAX_ITEMS` of them), from `LIST_TOP` down.
+fn item_rows(f: &Typography, features: &[Feature]) -> Vec<ItemRow> {
+    let body_style = st::text_style();
+    let shown = &features[..features.len().min(MAX_ITEMS)];
+    let (max_lines, gap) = list_metrics(shown.len());
+    let mut y = LIST_TOP;
+    shown
+        .iter()
+        .map(|item| {
+            let mut lines = parts::wrap(f, body_style, &item.line, ITEM_TEXT_W);
+            if lines.len() > max_lines {
+                lines.truncate(max_lines);
+                if let Some(last) = lines.last_mut() {
+                    let trimmed = last.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '.' | ',' | ';' | ':'));
+                    *last = parts::one_line_text(f, body_style, &format!("{trimmed}\u{2026}"), ITEM_TEXT_W);
+                }
+            }
+            let text_h = ITEM_TITLE_H + 4.0 + (lines.len().max(1) as f32) * ITEM_LINE_H;
+            let height = text_h.max(ITEM_MARK_SIDE);
+            let row = ItemRow { top: y, height, lines };
+            y += height + gap;
+            row
+        })
+        .collect()
+}
+
 /// The "Go to Home" black key rect at the foot (in device pixels, at rest).
 pub fn key_rect() -> Rect {
     let x = st::FOOT_SIDE;
@@ -268,29 +327,17 @@ impl Screen {
         let sub = format!("VioletOS {} \u{00B7} {}", self.notes.version, self.notes.date);
         f.label(cv, st::text_style(), &sub, PAD_X, SUB_Y + dy, st::SOFT);
 
-        // Up to 3 features (each description wraps up to 3 lines cleanly).
-        const MAX_DESC_LINES: usize = 3;
+        // The features (`item_rows` has where each stands and its sentence in lines).
         let title_style = fp::t().title;
         let body_style = st::text_style();
-        let mut y = LIST_TOP + dy;
-        for item in self.notes.features.iter().take(MAX_ITEMS) {
-            let mut lines = parts::wrap(f, body_style, &item.line, ITEM_TEXT_W);
-            if lines.len() > MAX_DESC_LINES {
-                lines.truncate(MAX_DESC_LINES);
-                if let Some(last) = lines.last_mut() {
-                    let trimmed = last.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '.' | ',' | ';' | ':'));
-                    *last = parts::one_line_text(f, body_style, &format!("{trimmed}\u{2026}"), ITEM_TEXT_W);
-                }
-            }
-            let text_h = 22.0 + 4.0 + (lines.len().max(1) as f32) * 20.0;
-            let row_h = text_h.max(ITEM_MARK_SIDE);
-
+        for (item, row) in self.notes.features.iter().zip(item_rows(f, &self.notes.features)) {
+            let y = row.top + dy;
             parts::one_line(cv, f, title_style, &item.title, PAD_X, y, ITEM_TEXT_W, st::INK);
-            for (li, line) in lines.iter().enumerate() {
-                f.label(cv, body_style, line, PAD_X, y + 26.0 + li as f32 * 20.0, st::SOFT);
+            for (li, line) in row.lines.iter().enumerate() {
+                f.label(cv, body_style, line, PAD_X, y + ITEM_LINE_TOP + li as f32 * ITEM_LINE_H, st::SOFT);
             }
 
-            let mark_y = y + (row_h - ITEM_MARK_SIDE) * 0.5;
+            let mark_y = y + (row.height - ITEM_MARK_SIDE) * 0.5;
             let frame = if reduce {
                 0
             } else {
@@ -298,8 +345,6 @@ impl Screen {
             };
             let s = fp::SCALE;
             let _ = marks::draw(cv, &item.mark, frame, ITEM_MARK_X * s, mark_y * s, ITEM_MARK_SIDE * s, st::INK);
-
-            y += row_h + ITEM_GAP;
         }
 
         // Foot black key: "Go to Home"
@@ -342,19 +387,156 @@ mod tests {
     }
 
     #[test]
-    fn board_filtering_and_three_item_cap() {
+    fn board_filtering_and_six_item_cap() {
         let notes: ReleaseNotes = serde_json::from_str(sample_json()).unwrap();
-        let play = notes.for_board("fogona");
-        assert_eq!(play.len(), 3);
-        assert_eq!(play[0].title, "A new look");
-        assert_eq!(play[1].title, "Updates on Home");
-        assert_eq!(play[2].title, "Live browser");
+        let titles = |board: &str, notes: &ReleaseNotes| notes.for_board(board).into_iter().map(|f| f.title).collect::<Vec<_>>();
+        assert_eq!(titles("fogona", &notes), ["A new look", "Updates on Home", "Live browser", "Privacy"]);
+        assert_eq!(titles("moto", &notes), ["A new look", "Live browser", "Privacy"]);
 
-        let pure = notes.for_board("moto");
-        assert_eq!(pure.len(), 3);
-        assert_eq!(pure[0].title, "A new look");
-        assert_eq!(pure[1].title, "Live browser");
-        assert_eq!(pure[2].title, "Privacy");
+        // Eight for one phone: the first six, in the file's order.
+        let mut many = notes.clone();
+        many.features = (1..=8).map(|i| feature(&format!("Item {i}"), "One.", if i == 2 { "pure" } else { "both" })).collect();
+        assert_eq!(titles("play", &many), ["Item 1", "Item 3", "Item 4", "Item 5", "Item 6", "Item 7"]);
+        assert_eq!(titles("pure", &many), ["Item 1", "Item 2", "Item 3", "Item 4", "Item 5", "Item 6"]);
+    }
+
+    fn feature(title: &str, line: &str, phones: &str) -> Feature {
+        Feature { title: title.into(), line: line.into(), mark: "settings".into(), phones: Some(phones.into()) }
+    }
+
+    /// The notes this checkout ships (image/whats-new/v<N>.json), by version.
+    fn shipped() -> Vec<(u32, ReleaseNotes)> {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../image/whats-new");
+        let mut all: Vec<(u32, ReleaseNotes)> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| {
+                let path = e.ok()?.path();
+                let n = path.file_name()?.to_str()?.strip_prefix('v')?.strip_suffix(".json")?.parse().ok()?;
+                Some((n, serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap_or_else(|e| panic!("{}: {e}", path.display()))))
+            })
+            .collect();
+        all.sort_by_key(|(n, _)| *n);
+        all
+    }
+
+    /// Version 20: six on the Moto G Play 2024, and the three of them the Moto G Pure has.
+    #[test]
+    fn version_20_has_six_for_the_play_and_three_for_the_pure() {
+        let (_, notes) = shipped().into_iter().find(|(n, _)| *n == 20).expect("image/whats-new/v20.json");
+        let titles = |board: &str| notes.for_board(board).into_iter().map(|f| f.title).collect::<Vec<_>>();
+        let play = ["Your own system", "Try it first", "A way back", "USB access", "Official VioletOS", "Build progress"];
+        assert_eq!(titles("fogona"), play);
+        assert_eq!(titles("play"), play);
+        assert_eq!(titles("qemu"), play);
+        let pure = ["USB access", "Build progress", "Back to your mission"];
+        assert_eq!(titles("moto"), pure);
+        assert_eq!(titles("pure"), pure);
+    }
+
+    /// No shipped sentence is cut on either phone, and no title: with more than four features
+    /// a sentence has two lines only.
+    #[test]
+    fn shipped_notes_are_shown_whole() {
+        let f = Typography::load();
+        for (n, notes) in shipped() {
+            for board in ["play", "pure"] {
+                let features = notes.for_board(board);
+                for (item, row) in features.iter().zip(item_rows(&f, &features)) {
+                    assert_eq!(row.lines.join(" "), item.line, "v{n} on {board}: \"{}\" is cut", item.title);
+                    assert_eq!(parts::one_line_text(&f, fp::t().title, &item.title, ITEM_TEXT_W), item.title, "v{n} on {board}: title cut");
+                }
+            }
+        }
+    }
+
+    const LONG: &str = "A sentence long enough that it takes more lines than there is any room for, however many of them a feature may have on this page.";
+    const TWO: &str = "Just long enough that it takes two lines here.";
+
+    /// One to six features, each with a sentence of the most lines it may have: none overlaps
+    /// the next, and the last ends over the foot key with room to spare.
+    #[test]
+    fn up_to_six_features_fit_over_the_foot_key() {
+        let f = Typography::load();
+        let key_top = H - st::FOOT_BOTTOM - st::KEY_H;
+        assert_eq!(key_top, 725.0);
+        assert_eq!(fp::px(key_top), key_rect().y0);
+        for count in 1..=MAX_ITEMS + 2 {
+            let features: Vec<Feature> = (0..count).map(|i| feature(&format!("Feature {i}"), LONG, "both")).collect();
+            let rows = item_rows(&f, &features);
+            assert_eq!(rows.len(), count.min(MAX_ITEMS));
+            assert_eq!(rows[0].top, LIST_TOP);
+            let lines = if count <= ROOMY_ITEMS { 3 } else { 2 };
+            for (i, row) in rows.iter().enumerate() {
+                assert_eq!(row.lines.len(), lines, "{count} features");
+                assert!(row.lines[lines - 1].ends_with('\u{2026}'));
+                assert!(row.lines.iter().all(|l| f.width(st::text_style(), l) <= ITEM_TEXT_W));
+                assert!(row.height >= ITEM_MARK_SIDE, "the picture is inside its row");
+                if let Some(next) = rows.get(i + 1) {
+                    assert!(row.top + row.height + 24.0 <= next.top, "{count} features: {i} and the next are too close");
+                }
+            }
+            let last = rows.last().unwrap();
+            assert!(last.top + last.height + 24.0 <= key_top, "{count} features end at {}, the key is at {key_top}", last.top + last.height);
+        }
+        // Six of two lines: 168 + 6 x 66 + 5 x 26.
+        let six: Vec<Feature> = (0..6).map(|_| feature("Feature", TWO, "both")).collect();
+        let rows = item_rows(&f, &six);
+        assert_eq!(rows.iter().map(|r| r.top).collect::<Vec<_>>(), [168.0, 260.0, 352.0, 444.0, 536.0, 628.0]);
+        assert_eq!(rows[5].top + rows[5].height, 694.0);
+    }
+
+    /// Up to three features stand where they did when three was the most: 34 apart, a sentence
+    /// in up to three lines. Four are set the same.
+    #[test]
+    fn up_to_three_features_stand_where_they_did() {
+        let f = Typography::load();
+        let tops = |lines: &[&str]| {
+            let features: Vec<Feature> = lines.iter().map(|l| feature("Feature", l, "both")).collect();
+            item_rows(&f, &features).iter().map(|r| (r.top, r.height, r.lines.len())).collect::<Vec<_>>()
+        };
+        // One line: the row is the picture's 48. Two: 22 + 4 + 40. Three (and more, cut): 22 + 4 + 60.
+        assert_eq!(tops(&["Short."]), [(168.0, 48.0, 1)]);
+        assert_eq!(tops(&["Short.", "Short.", "Short."]), [(168.0, 48.0, 1), (250.0, 48.0, 1), (332.0, 48.0, 1)]);
+        assert_eq!(tops(&[TWO, TWO, TWO]), [(168.0, 66.0, 2), (268.0, 66.0, 2), (368.0, 66.0, 2)]);
+        assert_eq!(tops(&[LONG, "Short.", LONG]), [(168.0, 86.0, 3), (288.0, 48.0, 1), (370.0, 86.0, 3)]);
+        assert_eq!(tops(&[LONG, LONG, LONG, LONG]), [(168.0, 86.0, 3), (288.0, 86.0, 3), (408.0, 86.0, 3), (528.0, 86.0, 3)]);
+        // Five keep the 34, with two lines at most.
+        assert_eq!(tops(&[LONG, LONG, LONG, LONG, LONG]), [(168.0, 66.0, 2), (268.0, 66.0, 2), (368.0, 66.0, 2), (468.0, 66.0, 2), (568.0, 66.0, 2)]);
+    }
+
+    /// The page with six features, as a picture to look at:
+    /// `WHATS_NEW_PPM_DIR=/abs/path` writes `whats-new-v<N>-<board>.ppm` for every shipped
+    /// version there. Without it, this only draws them.
+    #[test]
+    fn shipped_notes_draw() {
+        let f = Typography::load();
+        let dir = std::env::var("WHATS_NEW_PPM_DIR").ok();
+        for (n, notes) in shipped() {
+            for board in ["play", "pure"] {
+                let mut notes = notes.clone();
+                notes.features = notes.for_board(board);
+                if notes.features.is_empty() {
+                    continue;
+                }
+                let t0 = Instant::now();
+                let scr = Screen::open(notes, None, t0);
+                let mut cv = Canvas::new(violet::W, violet::H);
+                scr.draw(&mut cv, &f, t0 + std::time::Duration::from_millis(400));
+                // Nothing of the list is under the key: the row over it is the page's white.
+                let kr = key_rect();
+                assert!((0..violet::W as i32).all(|x| cv.get(x, kr.y0 - 2) & 0xFFFFFF == 0xFFFFFF), "v{n} on {board}");
+                if let Some(dir) = &dir {
+                    let mut out = format!("P6\n{} {}\n255\n", violet::W, violet::H).into_bytes();
+                    for y in 0..violet::H as i32 {
+                        for x in 0..violet::W as i32 {
+                            let p = cv.get(x, y);
+                            out.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
+                        }
+                    }
+                    std::fs::write(format!("{dir}/whats-new-v{n}-{board}.ppm"), out).unwrap();
+                }
+            }
+        }
     }
 
     #[test]

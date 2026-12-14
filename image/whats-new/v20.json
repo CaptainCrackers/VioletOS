@@ -3,21 +3,39 @@
   "date": "13 December",
   "features": [
     {
-      "title": "Build progress",
-      "line": "Home shows a build until it is installed. If it fails, the chat says so.",
-      "phones": "both",
-      "mark": "build"
+      "title": "Your own system",
+      "line": "Build your own VioletOS on your Mac and install it over Wi-Fi.",
+      "phones": "play",
+      "mark": "myviolet"
+    },
+    {
+      "title": "Try it first",
+      "line": "Try a new system, then keep it or go back.",
+      "phones": "play",
+      "mark": "plant"
+    },
+    {
+      "title": "A way back",
+      "line": "A system that will not start goes back by itself.",
+      "phones": "play",
+      "mark": "compass"
     },
     {
       "title": "USB access",
-      "line": "Off by default. Turn it on in Settings to let a computer use your phone.",
+      "line": "Computers are kept out until you turn it on in Settings.",
       "phones": "both",
       "mark": "settings"
     },
     {
-      "title": "Your own system",
-      "line": "Build your own VioletOS on your Mac and try it before you keep it.",
+      "title": "Official VioletOS",
+      "line": "In Settings, Return to official VioletOS leaves your build.",
       "phones": "play",
+      "mark": "store"
+    },
+    {
+      "title": "Build progress",
+      "line": "Home shows a build until it is installed. The chat says if it fails.",
+      "phones": "both",
       "mark": "build"
     },
     {
