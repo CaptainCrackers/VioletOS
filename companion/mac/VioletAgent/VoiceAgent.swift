@@ -154,6 +154,7 @@ final class VoiceAgent: VoiceBackend {
         if let login {
             environment.removeValue(forKey: "VIOLET_LOCAL_ONLY")
             environment["VIOLET_CODEX_BIN"] = login.binary
+            if let node = CodexLogin.node(environment: environment) { environment["VIOLET_NODE_BIN"] = node }
             environment["VIOLET_CODEX_WRAPPER"] = repo.appendingPathComponent("companion/mac/voice/codex.sh").path
         } else {
             environment["VIOLET_LOCAL_ONLY"] = "1"

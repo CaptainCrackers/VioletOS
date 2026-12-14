@@ -19,6 +19,7 @@ class CodexClient:
         self.ids = itertools.count(1)
         self.pending = {}
         self.closed = False
+        # Violet Agent sets VIOLET_NODE_BIN to the Node it bundles.
         node_bin = os.environ.get("VIOLET_NODE_BIN") or os.environ.get("ROSE_NODE_BIN") or "node"
         self.process = subprocess.Popen(
             command or [node_bin, str(bridge_dir / "bridge.mjs")],
