@@ -332,7 +332,7 @@ struct LookStage: View {
             }
             .padding(.leading, 8)
             .frame(height: 34)
-            row("New chat", symbol: "square.and.pencil")
+            row("Chat", symbol: "square.and.pencil")
             row("Missions", symbol: "flag")
             row("Rain today", chosen: true)
             Spacer(minLength: 0)

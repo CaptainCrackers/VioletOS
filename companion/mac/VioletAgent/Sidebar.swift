@@ -732,6 +732,14 @@ struct Sidebar: View {
                     .accessibilityIdentifier("sidebar.toggle.hide")
             }
             .frame(height: 52)
+            // Return to the live composer without archiving the conversation or clearing its draft.
+            // Once the chat has a title, its history row owns the selection.
+            row(selected: place == .current && !hasCurrent, action: { place = .current }) {
+                Image(systemName: "square.and.pencil").font(.system(size: 13)).frame(width: 16)
+                Text("Chat")
+            }
+            .accessibilityIdentifier("sidebar.nav.chat")
+            .help("Return to the current chat")
             row(selected: place == .missions, action: { place = .missions }) {
                 Image(systemName: "flag").font(.system(size: 12.5)).frame(width: 16)
                 Text("Missions")
@@ -746,88 +754,14 @@ struct Sidebar: View {
                 }
             }
             .accessibilityIdentifier("sidebar.nav.apps")
-            // what is being made now, or needs you, stands under it; the rest is on its page
-            ForEach(builders.filter { $0.build.status != .done && $0.build.status != .stopped }) { b in
-                row(selected: place == .builder(b.id), action: { place = .builder(b.id) }) {
-                    VStack(alignment: .leading, spacing: 5) {
-                        HStack(spacing: 6) {
-                            Text(b.build.title).lineLimit(1)
-                            Spacer(minLength: 6)
-                            BuilderGlyph(status: b.build.status)
-                        }
-                        if b.build.status == .running || b.build.status == .queued {
-                            BuildProgress(position: b.build.position)
-                            Text(b.stage).font(Violet.text(11.5)).lineLimit(1).foregroundStyle(Violet.inkFaint)
-                        }
-                    }
-                    .padding(.leading, 26)
-                }
-                .help("Open it to follow it, stop it or try again.")
-                .transition(.opacity)
-            }
-            if let buildsProblem {
-                Text(buildsProblem).font(Violet.text(11.5)).foregroundStyle(Violet.inkSoft)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.leading, 38).padding(.trailing, 12).padding(.vertical, 4)
-                    .accessibilityIdentifier("sidebar.builds_problem")
-            }
-            Spacer().frame(height: 16)
             ScrollView {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack {
-                        Text("Chats").font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft)
-                        Spacer()
-                        Button(action: newChat) {
-                            Image(systemName: "square.and.pencil")
-                                .font(.system(size: 13))
-                                .foregroundStyle(Violet.inkSoft)
-                                .frame(width: 28, height: 28)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("New chat")
-                        .accessibilityIdentifier("sidebar.new_chat")
-                        .help("New chat  ⌘N")
-                        .keyboardShortcut("n", modifiers: .command)
-                    }
-                    .padding(.leading, 12)
-                    .padding(.trailing, 4)
-                    if hasCurrent {
-                        row(selected: place == .current, action: { place = .current }) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(currentTitle).lineLimit(1)
-                                Text(currentSubtitle).font(Violet.text(11.5)).foregroundStyle(Violet.inkFaint)
-                            }
-                            Spacer(minLength: 0)
-                            if currentMission != nil { Image(systemName: "flag").font(.system(size: 10.5)).foregroundStyle(Violet.inkSoft) }
-                        }
-                        .contextMenu {
-                            Button("Rename…") { newTitle = currentTitle; renaming = .current }
-                            Button("Delete chat", role: .destructive) { deleteCurrent() }
-                        }
-                    }
-                    ForEach(chats) { chat in
-                        row(selected: place == .chat(chat.id), action: { place = .chat(chat.id) }) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(chat.title).lineLimit(1)
-                                Text((chat.mission != nil ? "Mission · " : "") + chat.ended.formatted(.relative(presentation: .named)))
-                                    .font(Violet.text(11.5)).foregroundStyle(Violet.inkFaint)
-                            }
-                            Spacer(minLength: 0)
-                            if chat.mission != nil { Image(systemName: "flag").font(.system(size: 10.5)).foregroundStyle(Violet.inkSoft) }
-                        }
-                        .contextMenu {
-                            Button("Rename…") { newTitle = chat.title; renaming = .saved(chat) }
-                            Button("Delete chat", role: .destructive) { delete(chat.id) }
-                        }
-                    }
+                VStack(alignment: .leading, spacing: 0) {
+                    activeBuilds
+                    chatHistory.padding(.top, 16)
                 }
             }
             .scrollIndicators(.never)
-            // small update item above the last two rows, only when a newer compatible build is available
             SidebarUpdateItem(updater: updater)
-            // the local models while they arrive, and once when local chat is ready; it opens Settings → Models
-            SidebarModelsItem(host: AppDelegate.shared, onboarding: AppDelegate.shared.onboarding, open: openModels)
             if showBuyViolet {
                 row(selected: place == .buyViolet, action: { place = .buyViolet }) {
                     Image(systemName: "bag").font(.system(size: 13)).frame(width: 16)
@@ -835,6 +769,7 @@ struct Sidebar: View {
                 }
                 .transition(.opacity)
             }
+            SidebarModelsItem(host: AppDelegate.shared, onboarding: AppDelegate.shared.onboarding, open: openModels)
             row(selected: true, destination: .phone, action: {}) {
                 Image(systemName: "iphone").font(.system(size: 13)).frame(width: 16)
                 Text("Violet")
@@ -870,7 +805,88 @@ struct Sidebar: View {
         }
     }
 
-    /// A row; the chosen one carries a fill that slides from row to row.
+    // Builds and history share the scroll area so long build lists never displace the footer.
+    @ViewBuilder private var activeBuilds: some View {
+        // what is being made now, or needs you, stands under it; the rest is on its page
+        ForEach(builders.filter { $0.build.status != .done && $0.build.status != .stopped }) { b in
+            row(selected: place == .builder(b.id), action: { place = .builder(b.id) }) {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        Text(b.build.title).lineLimit(1)
+                        Spacer(minLength: 6)
+                        BuilderGlyph(status: b.build.status)
+                    }
+                    if b.build.status == .running || b.build.status == .queued {
+                        BuildProgress(position: b.build.position)
+                        Text(b.stage).font(Violet.text(11.5)).lineLimit(1).foregroundStyle(Violet.inkFaint)
+                    }
+                }
+                .padding(.leading, 26)
+            }
+            .help("Open it to follow it, stop it or try again.")
+            .transition(.opacity)
+        }
+        if let buildsProblem {
+            Text(buildsProblem).font(Violet.text(11.5)).foregroundStyle(Violet.inkSoft)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.leading, 38).padding(.trailing, 12).padding(.vertical, 4)
+                .accessibilityIdentifier("sidebar.builds_problem")
+        }
+    }
+
+    private var chatHistory: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Text("Chats").font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft)
+                Spacer()
+                Button(action: newChat) {
+                    Image(systemName: "square.and.pencil")
+                        .font(.system(size: 13))
+                        .foregroundStyle(Violet.inkSoft)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("New chat")
+                .accessibilityIdentifier("sidebar.new_chat")
+                .help("New chat  ⌘N")
+                .keyboardShortcut("n", modifiers: .command)
+            }
+            .padding(.leading, 12)
+            .padding(.trailing, 4)
+            if hasCurrent {
+                row(selected: place == .current, action: { place = .current }) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(currentTitle).lineLimit(1)
+                        Text(currentSubtitle).font(Violet.text(11.5)).foregroundStyle(Violet.inkFaint)
+                    }
+                    Spacer(minLength: 0)
+                    if currentMission != nil { Image(systemName: "flag").font(.system(size: 10.5)).foregroundStyle(Violet.inkSoft) }
+                }
+                .contextMenu {
+                    Button("Rename…") { newTitle = currentTitle; renaming = .current }
+                    Button("Delete chat", role: .destructive) { deleteCurrent() }
+                }
+            }
+            ForEach(chats) { chat in
+                row(selected: place == .chat(chat.id), action: { place = .chat(chat.id) }) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(chat.title).lineLimit(1)
+                        Text((chat.mission != nil ? "Mission · " : "") + chat.ended.formatted(.relative(presentation: .named)))
+                            .font(Violet.text(11.5)).foregroundStyle(Violet.inkFaint)
+                    }
+                    Spacer(minLength: 0)
+                    if chat.mission != nil { Image(systemName: "flag").font(.system(size: 10.5)).foregroundStyle(Violet.inkSoft) }
+                }
+                .contextMenu {
+                    Button("Rename…") { newTitle = chat.title; renaming = .saved(chat) }
+                    Button("Delete chat", role: .destructive) { delete(chat.id) }
+                }
+            }
+        }
+    }
+
+    /// Only the active destination carries the selection tint.
     private func row<Label: View>(selected: Bool, destination: ShellTab = .agent, action: @escaping () -> Void, @ViewBuilder label: () -> Label) -> some View {
         Button {
             // the place changes at once: the fill turns on where you clicked, nothing slides
@@ -893,6 +909,7 @@ struct Sidebar: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(SidebarRow())
+        .accessibilityAddTraits(selected && tab == destination ? .isSelected : [])
     }
 }
 

@@ -309,8 +309,7 @@ struct OnboardingView: View {
 
 // MARK: the sidebar's item
 
-/// The local models, quietly, above Settings: how far the download is, that it stopped, that local chat is ready.
-/// A click opens Settings → Models; the download itself is followed, retried and resumed there.
+/// A permanent shortcut to Settings → Models. Show install status on the same button.
 struct SidebarModelsItem: View {
     @ObservedObject var host: HostModel
     @ObservedObject var onboarding: Onboarding
@@ -324,41 +323,48 @@ struct SidebarModelsItem: View {
 
     var body: some View {
         let badge = badge
-        ZStack {
-            if badge != .hidden {
-                Button {
-                    onboarding.acknowledge(badge.acknowledges)
-                    open()
-                } label: {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 10) {
-                            glyph(badge).frame(width: 16)
-                            Text(badge.title).lineLimit(1)
-                            Spacer(minLength: 4)
+        Button {
+            if badge != .hidden { onboarding.acknowledge(badge.acknowledges) }
+            open()
+        } label: {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Image(systemName: "link").font(.system(size: 13)).frame(width: 16)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Connect your agent")
+                    if badge != .hidden {
+                        HStack(spacing: 5) {
+                            glyph(badge)
+                            Text(badge.title)
                             if let trailing = badge.trailing {
-                                Text(trailing).font(Violet.text(11.5).monospacedDigit())
+                                Spacer(minLength: 0)
+                                Text(trailing)
+                                    .monospacedDigit()
                                     .foregroundStyle(badge == .failed ? Violet.problemInk : Violet.inkSoft)
-                                    .lineLimit(1)
                                     .contentTransition(.numericText())
                             }
                         }
+                        .font(Violet.text(11.5))
+                        .foregroundStyle(Violet.inkSoft)
+                        .lineLimit(1)
                         if case .working(let percent?, _) = badge {
-                            bar(Double(percent) / 100).padding(.leading, 26)
+                            bar(Double(percent) / 100)
                         }
                     }
-                    .font(Violet.text(13.5))
-                    .foregroundStyle(Violet.ink)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(SidebarRow())
-                .help(badge.help)
-                .accessibilityLabel([badge.title, badge.trailing].compactMap { $0 }.joined(separator: ", "))
-                .transition(.opacity)
             }
+            .font(Violet.text(13.5))
+            .foregroundStyle(Violet.ink)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(SidebarRow())
+        .help(badge == .hidden ? "Connect ChatGPT or set up local models" : badge.help)
+        .accessibilityIdentifier("sidebar.nav.connect_agent")
+        .accessibilityLabel("Connect your agent")
+        .accessibilityValue(badge == .hidden ? "" : [badge.title, badge.trailing].compactMap { $0 }.joined(separator: ", "))
+        .accessibilityHint("Opens Settings, Models")
         .animation(.easeOut(duration: 0.18), value: badge == .hidden)
         .onChange(of: badge) { _, now in
             guard let words = now.announcement else { return }

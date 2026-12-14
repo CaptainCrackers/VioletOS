@@ -17,6 +17,7 @@ Currently only 3 identifiers exist in the entire Mac app (`Shield/ShieldView.swi
 | `Sidebar.swift` | Sidebar toggle (in top bar when hidden) | `"sidebar.toggle.show"` | `AgentShell.topKeys` |
 | `Sidebar.swift` | Top-bar New Chat button | `"topbar.new_chat"` | Visible when sidebar hidden |
 | `Sidebar.swift` | Top-bar Phone panel toggle | `"topbar.phone_panel_toggle"` | Already has `.accessibilityLabel("Phone")` |
+| `Sidebar.swift` | Chat | `"sidebar.nav.chat"` | Resume the current conversation and draft |
 | `Sidebar.swift` | Nav row: Missions | `"sidebar.nav.missions"` | `place = .missions` |
 | `Sidebar.swift` | Nav row: Your apps | `"sidebar.nav.apps"` | `place = .apps` |
 | `Sidebar.swift` | Nav row: active builder | `"sidebar.builder.\(b.id)"` | Dynamic per build |
@@ -26,6 +27,7 @@ Currently only 3 identifiers exist in the entire Mac app (`Shield/ShieldView.swi
 | `Sidebar.swift` | Non-default live device chat row | `"sidebar.live_device.\(group.key)"` | Physical phone live turn |
 | `Sidebar.swift` | Saved chat row | `"sidebar.chat.\(chat.id.uuidString)"` | Per saved chat |
 | `Sidebar.swift` | Nav row: Buy Violet | `"sidebar.nav.buy_violet"` | Conditional |
+| `OnboardingView.swift` | Connect your agent | `"sidebar.nav.connect_agent"` | Open Settings → Models |
 | `Sidebar.swift` | Nav row: Violet (Phone tab) | `"sidebar.nav.violet_tab"` | `tab = .phone` |
 | `Sidebar.swift` | Nav row: Settings | `"sidebar.nav.settings"` | `place = .settings` |
 | `Sidebar.swift` | Settings section rows | `"settings.section.\(item.rawValue.lowercased())"` | `look`, `models`, `updates` |
