@@ -341,6 +341,15 @@ impl Offer {
     /// its first sentence does, and the sheet says more of it.
     fn line(&self, fits: impl Fn(&str) -> bool) -> String {
         let all = self.subtitle();
+        if self.state == OfferState::Ready && !self.summary.is_empty() {
+            // What the Mac says of it must not hide that the card wants a tap.
+            let tap = match self.kind {
+                OfferKind::App => "Tap to add",
+                OfferKind::Os if self.can_try => "Tap to try or install",
+                OfferKind::Os => "Tap to install",
+            };
+            return Some(format!("{all} \u{00B7} {tap}")).filter(|s| fits(s)).unwrap_or_else(|| format!("Ready \u{00B7} {tap}"));
+        }
         if self.state != OfferState::Failed || self.summary.is_empty() || fits(&all) {
             return all;
         }
@@ -886,6 +895,30 @@ mod tests {
         let mut tried = offer("os|verifying|99|My~system", true, true);
         tried.summary = "Making sure it runs well".into();
         assert_eq!((tried.subtitle().as_str(), tried.dismissible()), ("Making sure it runs well", false));
+    }
+
+    #[test]
+    fn a_card_that_waits_says_to_tap_it() {
+        let f = Typography::load();
+        let fits = |s: &str| f.width(sub_style(), s) <= words_w(rest(0.0));
+        let system = || offer("os|ready|0|My~system", true, false);
+        for (mut o, tap) in [
+            (Offer { can_try: true, ..system() }, "Tap to try or install"),
+            (system(), "Tap to install"),
+            (offer("os|ready|0|My~system", false, false), "Tap to install"),
+            (offer("app|ready|0|Timer", false, false), "Tap to add"),
+        ] {
+            for (said, line) in [
+                ("", None),
+                ("Blue", Some(format!("Blue \u{00B7} {tap}"))),
+                ("Settings with another search text and a longer story", Some(format!("Ready \u{00B7} {tap}"))),
+            ] {
+                o.summary = said.into();
+                let shown = o.line(fits);
+                assert!(fits(&shown) && shown.contains("Tap to "), "{shown}");
+                assert!(line.is_none_or(|l| l == shown), "{shown}");
+            }
+        }
     }
 
     #[test]
