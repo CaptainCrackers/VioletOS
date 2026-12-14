@@ -105,7 +105,7 @@ class Fixture(unittest.TestCase):
         self.log.append(name)
         data = self.fault(name, Path(path).read_bytes())
         self.media[name] = data + self.media[name][len(data):]
-        if self.opens:
+        if self.opens and self.flag_b != recover.NEVER:  # an unused 0x00 stayed 0x00 on a real phone
             self.flag_b = recover.OPEN
 
     def activate_slot_b(self, serial, record):
@@ -169,7 +169,7 @@ class RebuildTests(Fixture):
                     if len(self.flashed()) == stop + 1:
                         if half:
                             self.media[name] = data[:4096] + self.media[name][4096:]
-                            self.flag_b = flag if half == 'unmarked' else recover.OPEN
+                            self.flag_b = flag if half == 'unmarked' or flag == recover.NEVER else recover.OPEN
                         raise OSError('detached')
                     return data
                 self.fault = fault
@@ -185,25 +185,35 @@ class RebuildTests(Fixture):
                 self.assertTrue(self.step('write', 'x' + tag, f'q{tag}/plan.json')['readback_verified'])
                 self.assertEqual({n for n in self.flashed() if n.endswith('_a')}, set())
 
-    def test_never_opened_b_is_accepted_only_while_blank(self):
+    def test_unused_b_accepts_only_our_own_writes(self):
         self.flag_b, self.media['boot_b'] = recover.NEVER, bytes(SIZE)
         blank = dict(self.media)
         for name, data in (('boot_b', violet(b'ancient').ljust(SIZE, b'\0')), ('modem_b', self.media['modem_a']),
                            ('tz_b', self.media['tz_a'][:4096] + bytes(SIZE - 4096))):
             self.media[name] = data
             with self.subTest(name):
-                self.assertIn('B holds data although it was never opened', self.step('plan', name)['blockers'])
+                self.assertIn('B holds data without the approved image', self.step('plan', name)['blockers'])
             self.media = dict(blank)
-        # The answers of Fastboot are the same before and after. Only the flag shows the open mark.
+        # The flag never changes. The approved image alone lets a stopped fill continue without it.
+        self.media['boot_b'] = self.new.ljust(SIZE, b'\0')
+        self.media['tz_b'] = self.media['tz_a'][:4096] + bytes(SIZE - 4096)
+        names = [w['partition'] for w in self.step('plan', 'resumed')['writes']]
+        self.assertNotIn('boot_b', names)
+        self.assertEqual((names[-1], len(names)), ('abl_b', 23))
+        self.media['tz_b'] = b'?' * SIZE
+        self.assertIn('tz_b has unknown nonblank contents', self.step('plan', 'foreign')['blockers'])
+        self.media = dict(blank)
+        self.step('plan', 'plan')
+        self.assertTrue(self.step('write', 'write', 'plan/plan.json')['readback_verified'])
+        self.assertEqual(self.flag_b, recover.NEVER)
+        self.assertEqual(self.step('activate', 'go', 'write/after.json', accept_first_boot_risk=True)['current-slot'], 'b')
+
+    def test_unbootable_b_must_still_be_opened_by_its_first_write(self):
         self.opens = False
         self.step('plan', 'plan')
-        with self.assertRaisesRegex(RepairError, 'did not open B'):
+        with self.assertRaisesRegex(RepairError, 'did not open B|not reopened'):
             self.step('write', 'write', 'plan/plan.json')
         self.assertEqual(self.flashed(), ['boot_b'])
-        self.opens = True
-        self.assertEqual(self.step('plan', 'again')['writes'][0]['partition'], 'boot_b')
-        self.assertTrue(self.step('write', 'second', 'again/plan.json')['readback_verified'])
-        self.assertEqual(self.flag_b, recover.OPEN)
 
     def test_healthy_finished_b_has_nothing_to_write(self):
         self.full_write()

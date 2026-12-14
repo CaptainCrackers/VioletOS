@@ -368,7 +368,7 @@ class OwnFirmware(Fixture):
 
     def flash(self, serial, name, path):
         super().flash(serial, name, path)
-        if name.endswith('_b'):
+        if name.endswith('_b') and self.flag_b != recover.NEVER:
             self.set_b(recover.OPEN)
         self.close_b(name)
 

@@ -308,7 +308,7 @@ PY
 The [three-part repair](#existing-phones) compares with the pinned ZIP, so it refuses these
 phones. B's first fill has been proven on one phone with this firmware whose `boot_b` held an
 older Violet. This route has been replayed offline on the saved partitions of one real unused
-phone. The replay simulated Fastboot and every restart, so opening a `0x00` B is not yet proven.
+phone. On that phone the first `boot_b` write left the flag at `0x00`.
 If `fill-b` says that Motorola did not open B, keep A active and stop for review.
 
 ## Update and boot acceptance

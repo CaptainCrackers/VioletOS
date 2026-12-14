@@ -84,8 +84,8 @@ AVBTOOL_SHA256 = '78a50c8620985709f2e131cf948dcd66ecc43f09ed735e09d75751a7e21e4e
 ALL = NAMES + tuple(f'{part}_{slot}' for slot in 'ab' for part in EXTRAS)
 # Violet's update check and Motorola's switch both refuse a B without abl, so abl goes last.
 COPIED = EXTRAS + tuple(part for part in FIRMWARE if part != 'abl') + ('abl',)
-# boot_b flags. Stock B that was never opened has 0x00. Motorola or Violet can turn that
-# into 0x80 once A is replaced. Any accepted B write sets 0x3b.
+# boot_b flags. An unused stock B has 0x00, and writes leave it there until set_active.
+# A B marked unbootable has 0x80, and any accepted B write turns that into 0x3b.
 NEVER, CLOSED, OPEN = 0x00, 0x80, 0x3b
 
 
@@ -108,7 +108,7 @@ def condition(data, wanted):
 
 
 def check_peer_state(report):
-    """A must be the proven fallback. Returns whether B was already opened by a write."""
+    """A must be the proven fallback. Returns boot_b's flag."""
     repair.check_slot_state(report)
     state = report['fastboot']
     attr = {p['name']: p['attr'] for p in report['parts']}
@@ -119,7 +119,7 @@ def check_peer_state(report):
         raise RepairError('B has booted successfully before. Use diagnosis, not a rebuild.')
     if attr['boot_b'] not in (NEVER, CLOSED, OPEN):
         raise RepairError('Unexpected boot_b flags. Stop for recovery review.')
-    return attr['boot_b'] == OPEN
+    return attr['boot_b']
 
 
 def signatures(directory, report, firmware, avbtool, stock=False):
@@ -174,7 +174,7 @@ def inspect(directory, report, serial, boot_image, authenticate, stock=False):
     if report['serial'] != serial or not stock and (
             report['storage'] != 'dedicated' or report.get('ownership') != 'violet'):
         raise RepairError('Requires the identified dedicated phone with Violet storage.')
-    opened = check_peer_state(report)
+    flag = check_peer_state(report)
     entries = {p['name']: p for p in report['parts'] + report['extras']}
     missing = sorted(set(ALL) - set(entries))
     if missing:
@@ -189,7 +189,7 @@ def inspect(directory, report, serial, boot_image, authenticate, stock=False):
                 issues.append(f'{part}_{slot} has unexpected attributes')
     if stock:
         issues += [f'{name} is not blank' for name in ALL if name.endswith('_b') and data[name].strip(b'\0')]
-        if opened:
+        if flag == OPEN:
             issues.append('B was written before')
     elif not violet_boot(data['boot_a']):
         issues.append('boot_a lacks an intact Violet image')
@@ -198,10 +198,11 @@ def inspect(directory, report, serial, boot_image, authenticate, stock=False):
         require_june(evidence)
     images, conditions, absent = {}, {}, []
     wanted = boot_image.ljust(len(data['boot_b']), b'\0')
-    if not stock and entries['boot_b']['attr'] == NEVER and (
+    # With 0x00 no flag shows our writes. The approved image, always complete first, does.
+    opened = flag == OPEN or flag == NEVER and data['boot_b'] == wanted
+    if not stock and flag == NEVER and not opened and (
             condition(data['boot_b'], wanted) == 'unknown' or any(data[f'{part}_b'].strip(b'\0') for part in COPIED)):
-        # Only a first boot_b write that was cut can be there without the open mark.
-        issues.append('B holds data although it was never opened')
+        issues.append('B holds data without the approved image')
     if data['boot_b'] != wanted:
         conditions['boot_b'] = 'replace'
         images['boot_b'] = wanted
@@ -308,9 +309,8 @@ def write(args, boot_image):
             seen = repair.probe(phone.api, args.serial, args.out / 'boot-check', ranges={'boot_b': images['boot_b']})
             if seen['verified_ranges'] != ['boot_b'] or seen['fastboot'] != journal['state']:
                 raise RepairError('The new B image was not verified. Keep A active.')
-            # From 0x00 Fastboot's answers do not change, so read the flag itself.
-            # Without the open mark a cut firmware copy could not be resumed.
-            if not check_peer_state(seen):
+            flag = check_peer_state(seen)
+            if flag != OPEN and (flag, current['attributes']['boot_b']) != (NEVER, NEVER):
                 raise RepairError('Motorola did not open B after its first write. Keep A active and stop.')
         for name, image in images.items():
             if name != 'boot_b':
