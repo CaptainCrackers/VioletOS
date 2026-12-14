@@ -87,6 +87,9 @@ def _make_minimal_app(root: Path, *, name: str = "Violet Agent.app", extra_info:
     macos.mkdir(parents=True, exist_ok=True)
     res.mkdir(parents=True, exist_ok=True)
     _make_thin_arm64_exe(macos / "VioletAgent")
+    helpers = app / "Contents" / "Helpers"
+    helpers.mkdir(parents=True, exist_ok=True)
+    _make_thin_arm64_exe(helpers / "node")  # the scan requires the bundled Node
     info = {
         "CFBundleIdentifier": "com.immortal.violet.agent",
         "CFBundleExecutable": "VioletAgent",
@@ -236,7 +239,7 @@ class ReproducibilityAndLeakTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             app = _make_minimal_app(Path(td))
             helpers = app / "Contents" / "Helpers"
-            helpers.mkdir(parents=True)
+            helpers.mkdir(parents=True, exist_ok=True)
             _make_thin_arm64_exe(
                 helpers / "codex-aarch64",
                 c_src=b'const char *p = "/Users/randomdev/workspace/codex"; int main(void){return p[0]==0;}\n',
