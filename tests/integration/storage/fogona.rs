@@ -249,3 +249,49 @@ fn stock_requires_all_logical_metadata_copies_to_agree_on_absence() {
     }, CAPACITY).unwrap_err();
     assert_eq!(error, b"UFS READ");
 }
+
+/// `violet-moto reset` erases only while nothing waits in misc. A phone that
+/// came from userspace Fastboot still says "bootonce-bootloader" there.
+#[test]
+fn a_reset_waits_for_android_but_not_for_a_restart_to_the_bootloader() {
+    use crate::fogona_layout::reset_layout;
+    const END: u64 = 15_000_000;
+    const USERDATA: u64 = 220_000;
+    const MISC: u64 = 210_000;
+    let mut disk = Lun::new();
+    let entries = disk.0.get_mut(&16).unwrap();
+    for (entry, id, first, last, name) in [
+        (1, 2, USERDATA, END - 6, &b"u\0s\0e\0r\0d\0a\0t\0a\0"[..]),
+        (2, 3, MISC, MISC + 255, &b"m\0i\0s\0c\0"[..]),
+    ] {
+        let part = &mut entries[entry * 128..(entry + 1) * 128];
+        part[0] = id;
+        le64(part, 32, first);
+        le64(part, 40, last);
+        part[56..56 + name.len()].copy_from_slice(name);
+    }
+    let sum = crc32(entries);
+    let header = disk.0.get_mut(&8).unwrap();
+    le64(header, 32, END - 1);
+    le64(header, 48, END - 6);
+    le32(header, 88, sum);
+    le32(header, 16, 0);
+    let sum = crc32(&header[..92]);
+    le32(header, 16, sum);
+    let bytes = (END - 5 - USERDATA) * 4096;
+    let reset = |command: &[u8]| {
+        let mut misc = [0; 512];
+        misc[..command.len()].copy_from_slice(command);
+        reset_layout(
+            |s| Ok(if s == MISC * 8 { misc } else { disk.0.get(&s).copied().unwrap_or([0; 512]) }),
+            END as u32,
+            bytes,
+        )
+        .map(|layout| layout.format_blocks().count())
+    };
+    let blocks = reset(b"").unwrap();
+    assert_eq!(reset(b"bootonce-bootloader"), Ok(blocks));
+    for waiting in [&b"boot-recovery"[..], b"boot-fastboot", b"update-radio", b"bootonce-bootloader2", b"bootonce", b"bootonce-bootloader\0x", b"\0x"] {
+        assert_eq!(reset(waiting), Err(&b"pending bootloader command"[..]), "{waiting:?}");
+    }
+}
