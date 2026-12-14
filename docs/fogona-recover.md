@@ -31,8 +31,9 @@ blank on both slots stays blank.
 - Any accepted write to a B partition makes Motorola clear B's unbootable mark and give
   it new tries. The tool therefore writes the approved Violet image to `boot_b` first
   and verifies it before B gains any firmware. An old image can never start from B.
-  A B that was never opened has flag `0x00`. It is accepted only while its firmware is
-  blank and `boot_b` holds nothing but a first write of the approved image that was cut.
+  An unused B has flag `0x00`, and a real phone kept it at `0x00` through that write. There
+  the complete approved image in `boot_b`, not the flag, shows that later copies are ours.
+  Any other data in an unused B is refused.
 - The first boot of B is the only real test of its firmware. If B fails before its own
   bootloader runs, no automatic return to A is known and the phone may need a factory
   service tool. Get the owner's decision before `activate`.

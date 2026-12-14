@@ -82,7 +82,7 @@ def require_unused_storage(report):
 
 
 def geometry(report, *, reopened=False):
-    """Motorola reopens boot_b on any B write. Accept only that flag change."""
+    """Motorola reopens an unbootable boot_b on any B write. Accept only that flag change."""
     found = {p['name']: (p['blocks'], p['attr']) for p in report['parts']}
     if reopened:
         blocks, attr = found['boot_b']
@@ -95,7 +95,7 @@ def geometry(report, *, reopened=False):
 def torn_copies(directory, report, wanted):
     """Copies of B that hold only blank or intended blocks after a cut. {name: bytes}."""
     entries = {p['name']: p for p in report['parts'] + report['extras']}
-    if report_flags(report) != recover.OPEN:
+    if report_flags(report) not in (recover.NEVER, recover.OPEN):
         return {}
     found = {}
     for name, image in wanted.items():
@@ -114,7 +114,7 @@ def peer_images(directory, report):
     for part in repair.EXTRAS:
         source, target = (recover.verified_backup(directory, report, entries[f'{part}_{slot}']) for slot in 'ab')
         state = recover.condition(target, source)
-        if state == 'unknown' or state == 'torn' and report_flags(report) != recover.OPEN:
+        if state == 'unknown' or state == 'torn' and report_flags(report) not in (recover.NEVER, recover.OPEN):
             raise repair.RepairError(f'{part}_b contains unknown contents. Quarantine the handset.')
         if any(source):
             found[part + '_b'] = source
@@ -164,7 +164,7 @@ def populate(serial, out, firmware, *, apply=False, approved=None, release_size=
                        for name, data in peers.items()})
         source = {name: images[name[:-2]] for name in pending}
         source.update({name: recover.trim(peers[name]) for name in blank})
-        # A small image first, so B is marked open before any long write can be cut.
+        # A small image first, so an unbootable B is marked open before any long write can be cut.
         # abl goes last. Without it neither Motorola nor Violet can select B.
         pending = sorted(blank + pending, key=lambda name: (name == 'abl_b', len(source[name])))
         if release_size is not None:
