@@ -65,6 +65,8 @@ def _make_minimal_app(root: Path, *, binary_src: Path | None = None) -> Path:
         "LSMinimumSystemVersion": "15.0",
     }
     (app / "Contents" / "Info.plist").write_bytes(plistlib.dumps(info))
+    (app / "Contents" / "Helpers").mkdir()
+    _make_thin_arm64_binary(app / "Contents" / "Helpers" / "node")  # the scan requires the bundled Node
     return app
 
 
@@ -260,7 +262,6 @@ class ScanMacosBundleTests(unittest.TestCase):
             tmp = Path(td)
             app = _make_minimal_app(tmp)
             helpers = app / "Contents" / "Helpers"
-            helpers.mkdir(parents=True)
             cli = helpers / "codex-aarch64"
             _make_thin_arm64_binary(cli)
             # Append a non-runner developer path (/Users/someoneelse/) into CLI binary
@@ -327,7 +328,6 @@ class ScanMacosBundleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             app = _make_minimal_app(Path(td))
             fat64_bin = app / "Contents" / "Helpers" / "universal64-tool"
-            fat64_bin.parent.mkdir(parents=True)
             fat64_bin.write_bytes(fat_hdr + e1 + e2 + s_arm64 + s_x64)
             info = mbu.inspect_macho(fat64_bin)
             self.assertIsNotNone(info)
@@ -531,6 +531,7 @@ class SignInsideOutAndPipelineTests(unittest.TestCase):
             updater_macos.mkdir(parents=True)
 
             _make_thin_arm64_binary(helpers / "codex-aarch64")
+            _make_thin_arm64_binary(helpers / "node")
             _make_thin_arm64_binary(emu / "qemu-system-aarch64")
             _make_thin_arm64_binary(fw_ver / "Autoupdate")
             _make_thin_arm64_binary(fw_ver / "Sparkle")
@@ -584,6 +585,75 @@ class SignInsideOutAndPipelineTests(unittest.TestCase):
             self.assertIn(str(codex_ent), codex_cmds[0])
             self.assertEqual(len(qemu_cmds), 1)
             self.assertIn(str(be.QEMU_ENTITLEMENTS_PATH), qemu_cmds[0])
+            # The bundled Node is signed once, with hardened runtime, a timestamp and the JIT entitlements
+            node_cmds = [c for n, c in recorded if n == "sign-machos" and str(helpers / "node") in c]
+            self.assertEqual(len(node_cmds), 1)
+            for part in ("--options", "runtime", "--timestamp", str(codex_ent)):
+                self.assertIn(part, node_cmds[0])
+            # ...and those are the two Codex gets, nothing wider
+            self.assertEqual(snm.CODEX_ENTITLEMENTS_PLIST.count("com.apple.security.cs."), 2)
+            smoked = [s["binary"] for s in snm.smoke_test_helpers(FakeRunner(), app)]
+            self.assertIn("Contents/Helpers/node", smoked)
+            # ...by running a loop, so a Node that cannot JIT under the hardened runtime fails the release
+            self.assertIn(("smoke-node", [str(helpers / "node"), "-e", snm.NODE_SMOKE_SCRIPT]), recorded)
+
+    def test_bundled_node_needs_jit_entitlements_and_only_its_own_build_path(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app = _make_minimal_app(Path(td))
+            node = app / "Contents" / "Helpers" / "node"
+            with node.open("ab") as fh:
+                fh.write(b"\x00/Users/admin/build/ws/out/Release\x00")
+            app_res, node_res = app.resolve(), node.resolve()
+            jit = {"com.apple.security.cs.allow-jit": True, "com.apple.security.cs.allow-unsigned-executable-memory": True}
+            node_ents: dict = {}
+
+            def fake_inspect(path: Path):
+                pres = path.resolve()
+                ents = {}
+                if pres == app_res:
+                    ents = {"com.apple.security.device.audio-input": True, "com.apple.security.device.camera": True}
+                elif pres == node_res:
+                    ents = node_ents
+                return True, "", {
+                    "identifier": "x", "format": "Mach-O", "flags": "(runtime)",
+                    "runtime": True, "adhoc": False, "authorities": ["Developer ID Application: Test (3UGCLFLDJ6)"],
+                    "team_id": "3UGCLFLDJ6", "timestamp": "Dec 9, 2026",
+                }, ents
+
+            def scan() -> list[str]:
+                ok_sub = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+                with mock.patch.object(smb, "inspect_codesign_and_entitlements", side_effect=fake_inspect), \
+                     mock.patch.object(smb, "run_cmd", return_value=ok_sub):
+                    return smb.scan_bundle(
+                        app,
+                        expected_bundle_id="com.immortal.violet.agent",
+                        expected_arch="arm64",
+                        team_id="3UGCLFLDJ6",
+                        verify_signed=True,
+                        allow_resource_macho=False,
+                        extra_forbidden_terms=[],
+                    )["problems"]
+
+            for ent in jit:
+                self.assertIn(f"Missing required entitlement {ent} on Contents/Helpers/node", scan())
+            # A bundle with no Node, or with something else under its name, does not pass the scan
+            absent = "Bundled Node missing or not a Mach-O binary: Contents/Helpers/node"
+            real = node.read_bytes()
+            for stand_in in (None, b"#!/bin/sh\n"):
+                node.unlink()
+                if stand_in:
+                    node.write_bytes(stand_in)
+                self.assertIn(absent, scan())
+                node.unlink(missing_ok=True)
+                node.write_bytes(real)
+                node.chmod(0o755)
+            self.assertNotIn(absent, scan())
+            node_ents.update(jit)
+            self.assertEqual([p for p in scan() if "Helpers/node" in p], [])
+            with node.open("ab") as fh:
+                fh.write(b"\x00/Users/someoneelse/node-src\x00")
+            self.assertEqual([p for p in scan() if "Helpers/node" in p],
+                             ["Developer path '/Users/someoneelse' found in Contents/Helpers/node"])
 
     def test_release_pipeline_separates_external_waits_and_guards_live_actions(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -688,6 +758,7 @@ class SignInsideOutAndPipelineTests(unittest.TestCase):
             self.assertEqual(
                 sorted(smoke_bins),
                 [
+                    "Contents/Helpers/node",
                     "Contents/Helpers/toolchain/bin/cargo",
                     "Contents/Helpers/toolchain/bin/clang",
                     "Contents/Helpers/toolchain/bin/rustc",
@@ -739,9 +810,9 @@ class SplitToolchainScannerTests(unittest.TestCase):
                 extra_forbidden_terms=[],
             )
             self.assertTrue(rep["passed"], rep["problems"])
-            # Real files: Info.plist, VioletAgent, rustc, zlib.so, libstd.rlib, ntpath.py = 6 (symlinks & symlinked dirs ignored)
-            self.assertEqual(rep["file_count"], 6)
-            self.assertEqual(rep["macho_count"], 3)
+            # Real files: Info.plist, VioletAgent, node, rustc, zlib.so, libstd.rlib, ntpath.py = 7 (symlinks & symlinked dirs ignored)
+            self.assertEqual(rep["file_count"], 7)
+            self.assertEqual(rep["macho_count"], 4)
 
             # /Users/Barney in any file other than ntpath.py must fail
             other_py = app / "Contents" / "Resources" / "toolchain" / "lib" / "python3.12" / "other.py"
@@ -799,6 +870,8 @@ class SplitToolchainScannerTests(unittest.TestCase):
                         ents = {"com.apple.security.device.audio-input": True, "com.apple.security.device.camera": True}
                     elif pres == rustc_res:
                         ents = rustc_ents
+                    elif pres.name == "node":
+                        ents = {"com.apple.security.cs.allow-jit": True, "com.apple.security.cs.allow-unsigned-executable-memory": True}
                     else:
                         ents = {}
                     return True, "", base_cs, ents

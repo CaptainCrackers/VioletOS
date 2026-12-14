@@ -110,6 +110,18 @@ def recent_conversation(directory: Path, conversation: str | None = None) -> lis
         return []
 
 
+def startup_failure(exc: Exception, *, local_only: bool, assistant: str) -> str:
+    """What the owner reads when the voice server cannot start."""
+    from violet_voice.codex_client import NodeMissing
+
+    if isinstance(exc, NodeMissing):  # name the missing program, and leave the ChatGPT login out of it
+        return "Violet Agent could not find Node.js on this Mac. Install the latest Violet Agent, then try again."
+    if local_only or isinstance(exc, FileNotFoundError):  # some other missing file is not the login's fault either
+        return f"Local Inkling voice startup failed: {type(exc).__name__}. See voice.log."
+    msg = f"startup failed: {type(exc).__name__}; check Codex ChatGPT login"
+    return msg + (" and Terra Fast availability" if assistant != "codex" else "")
+
+
 def journal_dir(profile: Path) -> Path:
     """Use profile/journal (migrating legacy profile/rosie-life if present)."""
     target = profile / "journal"
@@ -348,17 +360,16 @@ class VoiceServer:
             self.bus.emit("inkling_unavailable")
         except Exception as exc:
             traceback.print_exc()
-            if self.local_only:
-                msg = f"Local Inkling voice startup failed: {type(exc).__name__}. See voice.log."
-            else:
-                msg = f"startup failed: {type(exc).__name__}; check Codex ChatGPT login"
-                if self.assistant != "codex":
-                    msg += " and Terra Fast availability"
+            msg = startup_failure(exc, local_only=self.local_only, assistant=self.assistant)
             from violet_voice.codex_conductor import TURN_FAILURES
 
             if str(exc) not in TURN_FAILURES:  # the conductor already gave the reason by its code: do not hide it
                 self.bus.emit("error", message=msg)
-            self.bus.emit("status", state="loading", detail=f"Startup failed ({type(exc).__name__}); see voice.log")
+            from violet_voice.codex_client import NodeMissing
+
+            missing = isinstance(exc, NodeMissing)
+            self.bus.emit("status", state="loading",
+                          detail=msg if missing else f"Startup failed ({type(exc).__name__}); see voice.log")
 
     def _start_conductor(self) -> None:
         if self._stopping.is_set():

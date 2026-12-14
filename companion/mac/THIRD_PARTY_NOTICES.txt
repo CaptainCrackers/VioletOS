@@ -83,6 +83,12 @@ this file in Contents/Resources/ of the application bundle.
       upstream homepage and will be provided upon written request to Immortal
       Company for at least three years following distribution.
 
+15. Node.js (v24.24.0)
+    - Source: https://nodejs.org/ (https://github.com/nodejs/node)
+    - License: MIT License; bundled components (V8, libuv, OpenSSL, ICU, zlib,
+      and others) under their own licenses
+    - Full texts bundled as: Contents/Resources/Node-LICENSE
+
 --------------------------------------------------------------------------------
 Apache License 2.0 (summary notice)
 Licensed under the Apache License, Version 2.0 (the "License"); you may not use

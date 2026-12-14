@@ -1,4 +1,4 @@
-"""Bundle and manage the companion's Chariot CLI. Stdout carries only UI fields."""
+"""Bundle and manage the companion's Chariot CLI; bundle the pinned GitHub CLI, Codex CLI and Node. Stdout carries only UI fields."""
 import concurrent.futures
 import contextlib
 import ctypes
@@ -39,6 +39,9 @@ CODEX_NOTICES = {
     "LICENSE": "d17f227e4df5da1600391338865ce0f3055211760a36688f816941d58232d8dc",
     "NOTICE": "9d71575ecfd9a843fc1677b0efb08053c6ba9fd686a0de1a6f5382fd3c220915",
 }
+# The voice server's ChatGPT bridge (voice/codex-bridge) runs on this Node. Pin from https://nodejs.org/dist/v<version>/SHASUMS256.txt.
+NODE_VERSION = "24.24.0"
+NODE_PIN = {"arm64": "a729e07b7a04780eaf657544ab0a6d6c25a64a06f835cbc4caf50d9fe4126e14"}
 UPSTREAM = "https://github.com/chariots-sh/Chariot-CLI"
 RELEASE = "https://api.github.com/repos/chariots-sh/Chariot-CLI/releases/latest"
 LIMIT = 64 << 20
@@ -78,6 +81,8 @@ def bundle(resources, archs, helpers=None, cache_dir=None):
         codex_arch = {"arm64": "aarch64", "x86_64": "x86_64"}[architecture]
         tasks.append((bundle_github, (resources, arch, helpers, cache_dir)))
         tasks.append((bundle_codex, (resources, codex_arch, helpers, cache_dir)))
+        if arch in NODE_PIN:
+            tasks.append((bundle_node, (resources, arch, helpers, cache_dir)))
     if len(tasks) > 1:
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(tasks)) as pool:
             futs = [pool.submit(fn, *a) for fn, a in tasks]
@@ -202,6 +207,78 @@ def bundle_codex(resources, arch, helpers=None, cache_dir=None):
         dst_notice = resources / ("Codex-" + filename)
         if not dst_notice.is_file() or _digest_file(dst_notice) != expected:
             atomic(dst_notice, cached.read_bytes(), mode=0o644)
+
+
+def bundle_node(resources, arch, helpers=None, cache_dir=None):
+    helpers = helpers or resources
+    stem = f"node-v{NODE_VERSION}-darwin-{arch}"
+    name = stem + ".tar.gz"
+    cache_dir = _archive_cache_dir(cache_dir)
+    if cache_dir is None:
+        raise KeyError("VIOLET_CLI_ARCHIVES")
+    cache = cache_dir / name
+    pin = NODE_PIN[arch]
+    unpacked_dir = cache_dir / "unpacked"
+    unpacked_bin = unpacked_dir / f"node-{arch}-{pin}"
+    unpacked_lic = unpacked_dir / f"node-{arch}-{pin}.LICENSE"
+    unpacked_meta = unpacked_dir / f"node-{arch}-{pin}.json"
+    dst_bin = helpers / "node"
+    dst_lic = resources / "Node-LICENSE"
+
+    # Fast path: verified unpacked binary and license + verified archive digest -> instant APFS clone
+    bin_sha = lic_sha = None
+    if unpacked_meta.is_file() and unpacked_bin.is_file() and unpacked_lic.is_file() and cache.is_file():
+        try:
+            meta = json.loads(unpacked_meta.read_text(encoding="utf-8"))
+            if meta.get("archive_sha256") == pin and _digest_file(cache) == pin:
+                exp_bin = meta.get("binary_sha256")
+                exp_lic = meta.get("license_sha256")
+                if exp_bin and exp_lic and _digest_file(unpacked_bin) == exp_bin and _digest_file(unpacked_lic) == exp_lic:
+                    bin_sha, lic_sha = exp_bin, exp_lic
+        except (ValueError, OSError):
+            bin_sha = lic_sha = None
+
+    if bin_sha is None:
+        if not cache.is_file() or _digest_file(cache) != pin:
+            url = f"https://nodejs.org/dist/v{NODE_VERSION}/{name}"
+            atomic(cache, checked(download(url, 128 << 20), pin))
+        unpacked_dir.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(cache) as archive:
+            member = archive.getmember(f"{stem}/bin/node")
+            if not member.isfile() or member.size > 512 << 20:
+                raise ValueError("Invalid Node binary")
+            with archive.extractfile(member) as source, tempfile.TemporaryDirectory(dir=unpacked_dir) as temporary:
+                staged = Path(temporary) / "node"
+                h = hashlib.sha256()
+                with staged.open("wb") as output:
+                    while True:
+                        chunk = source.read(1 << 20)
+                        if not chunk:
+                            break
+                        output.write(chunk)
+                        h.update(chunk)
+                staged.chmod(0o755)
+                bin_sha = h.hexdigest()
+                os.replace(staged, unpacked_bin)
+            license = archive.getmember(f"{stem}/LICENSE")
+            if not license.isfile() or license.size > 1 << 20:
+                raise ValueError("Invalid Node license")
+            with archive.extractfile(license) as source:
+                lic_bytes = source.read()
+        lic_sha = hashlib.sha256(lic_bytes).hexdigest()
+        atomic(unpacked_lic, lic_bytes, mode=0o644)
+        if sys.platform == "darwin":
+            subprocess.run(["/usr/bin/xattr", "-cr", str(unpacked_bin)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        atomic(
+            unpacked_meta,
+            (json.dumps({"archive_sha256": pin, "binary_sha256": bin_sha, "license_sha256": lic_sha}) + "\n").encode("utf-8"),
+            mode=0o644,
+        )
+
+    if not dst_bin.is_file() or _digest_file(dst_bin) != bin_sha:
+        _clone_atomic(unpacked_bin, dst_bin, 0o755)
+    if not dst_lic.is_file() or _digest_file(dst_lic) != lic_sha:
+        _clone_atomic(unpacked_lic, dst_lic, 0o644)
 
 
 def bundle_github(resources, arch, helpers=None, cache_dir=None):

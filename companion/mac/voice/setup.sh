@@ -2,7 +2,8 @@
 # Violet voice server Python environment (VAD, ASR, Smart-Turn, Phonon TTS):
 #   companion/mac/voice/setup.sh     creates build/voice-env and downloads voice models
 # Models go to the Hugging Face cache (~/.cache/huggingface).
-# Optional ChatGPT mode uses Codex CLI (`codex login`) and Node (`brew install node`).
+# Optional ChatGPT mode uses Codex CLI (`codex login`) and Node; Violet Agent bundles both.
+# Run from a checkout without the app, it uses `node` on PATH or VIOLET_NODE_BIN.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../../.." && pwd)"

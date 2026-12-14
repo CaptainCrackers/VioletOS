@@ -15,6 +15,22 @@ import companion_accounts as accounts
 from publishing_account import publishing_account
 
 
+NODE_NAME = f"node-v{accounts.NODE_VERSION}-darwin-arm64.tar.gz"
+NODE_BINARY = b"#!/bin/sh\necho node\n"
+
+
+def node_archive(binary=NODE_BINARY):
+    """The official Node archive's layout, with a stand-in program."""
+    stem = NODE_NAME.removesuffix(".tar.gz")
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+        for name, data in ((f"{stem}/bin/node", binary), (f"{stem}/LICENSE", b"Node.js license\n")):
+            member = tarfile.TarInfo(name)
+            member.size = len(data)
+            tar.addfile(member, io.BytesIO(data))
+    return buffer.getvalue()
+
+
 class AccountTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -134,7 +150,9 @@ class AccountTest(unittest.TestCase):
         codex_digest = hashlib.sha256(codex_tgz).hexdigest()
         lic_bytes = b"Apache License 2.0\n"
         notice_bytes = b"Codex Notice\n"
+        node_tgz = node_archive()
         cache.mkdir(parents=True)
+        (cache / NODE_NAME).write_bytes(node_tgz)
         (cache / f"{codex_stem}.tar.gz").write_bytes(codex_tgz)
         (cache / f"codex-rust-v{accounts.CODEX_VERSION}-LICENSE").write_bytes(lic_bytes)
         (cache / f"codex-rust-v{accounts.CODEX_VERSION}-NOTICE").write_bytes(notice_bytes)
@@ -142,6 +160,7 @@ class AccountTest(unittest.TestCase):
         with patch.dict(os.environ, {"VIOLET_CLI_ARCHIVES": str(cache)}), \
              patch.dict(accounts.GH_PIN, arm64=gh_digest), \
              patch.dict(accounts.CODEX_PIN, aarch64=codex_digest), \
+             patch.dict(accounts.NODE_PIN, arm64=hashlib.sha256(node_tgz).hexdigest()), \
              patch.dict(accounts.CODEX_NOTICES, LICENSE=hashlib.sha256(lic_bytes).hexdigest(),
                         NOTICE=hashlib.sha256(notice_bytes).hexdigest()), \
              patch.object(accounts, "download", return_value=gh_zip):
@@ -156,6 +175,42 @@ class AccountTest(unittest.TestCase):
         self.assertEqual((resources / "GitHub-CLI-LICENSE").stat().st_mode & 0o777, 0o644)
         self.assertEqual((resources / "Codex-LICENSE").stat().st_mode & 0o777, 0o644)
         self.assertEqual((resources / "Codex-NOTICE").stat().st_mode & 0o777, 0o644)
+        self.assertEqual((helpers / "node").read_bytes(), NODE_BINARY)
+        self.assertEqual((helpers / "node").stat().st_mode & 0o777, 0o755)
+        self.assertFalse((resources / "node").exists())
+        self.assertFalse((resources / NODE_NAME).exists())
+        self.assertEqual((resources / "Node-LICENSE").read_bytes(), b"Node.js license\n")
+        self.assertEqual((resources / "Node-LICENSE").stat().st_mode & 0o777, 0o644)
+
+    def test_bundle_node_refuses_an_archive_that_does_not_match_its_pin(self):
+        cache, resources, helpers = self.root / "cache", self.root / "Resources", self.root / "Helpers"
+        resources.mkdir()
+        helpers.mkdir()
+        with patch.dict(accounts.NODE_PIN, arm64=hashlib.sha256(node_archive()).hexdigest()), \
+             patch.object(accounts, "download", return_value=node_archive(b"another program\n")) as download:
+            with self.assertRaises(ValueError):
+                accounts.bundle_node(resources, "arm64", helpers, cache)
+        self.assertEqual(download.call_args.args[0], f"https://nodejs.org/dist/v{accounts.NODE_VERSION}/{NODE_NAME}")
+        self.assertFalse((helpers / "node").exists())
+        self.assertFalse((cache / NODE_NAME).exists())
+
+    def test_bundle_node_fetches_once_then_clones_from_its_verified_cache(self):
+        cache, resources, helpers = self.root / "cache", self.root / "Resources", self.root / "Helpers"
+        resources.mkdir()
+        helpers.mkdir()
+        with patch.dict(accounts.NODE_PIN, arm64=hashlib.sha256(node_archive()).hexdigest()):
+            with patch.object(accounts, "download", return_value=node_archive()):
+                accounts.bundle_node(resources, "arm64", helpers, cache)
+            (helpers / "node").write_bytes(b"changed since\n")
+            (resources / "Node-LICENSE").unlink()
+            with patch.object(accounts, "download", side_effect=AssertionError("no second fetch")):
+                accounts.bundle_node(resources, "arm64", helpers, cache)
+                # a cached archive someone changed is fetched again, never used
+                (cache / NODE_NAME).write_bytes(b"not the pinned archive")
+                with self.assertRaises(AssertionError):
+                    accounts.bundle_node(resources, "arm64", helpers, cache)
+        self.assertEqual((helpers / "node").read_bytes(), NODE_BINARY)
+        self.assertEqual((resources / "Node-LICENSE").read_bytes(), b"Node.js license\n")
 
 
 if __name__ == "__main__":

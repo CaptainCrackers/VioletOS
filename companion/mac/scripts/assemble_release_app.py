@@ -305,7 +305,7 @@ def assemble_app(
                 def _sign_adhoc_macho(p: Path) -> None:
                     cmd = ["codesign", "--force", "--sign", "-"]
                     rel = p.relative_to(out_app).as_posix()
-                    if p.name.startswith("codex"):
+                    if p.name.startswith("codex") or rel == "Contents/Helpers/node":
                         cmd += ["--entitlements", str(codex_ent)]
                     elif rel in ("Contents/Helpers/toolchain/bin/rustc", "Contents/Helpers/toolchain/bin/python-speech"):
                         cmd += ["--entitlements", str(rustc_ent)]

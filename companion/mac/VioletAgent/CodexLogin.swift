@@ -20,6 +20,16 @@ struct CodexLogin {
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
     }
+
+    /// Node for the voice server's ChatGPT bridge: VIOLET_NODE_BIN, then the app's own, then a developer's install.
+    static func node(environment: [String: String] = ProcessInfo.processInfo.environment,
+                     bundle: URL = Bundle.main.bundleURL,
+                     installed: [String] = ["/opt/homebrew/bin/node", "/usr/local/bin/node",
+                                            NSHomeDirectory() + "/.local/bin/node"]) -> String? {
+        let own = bundle.appendingPathComponent("Contents/Helpers/node").path
+        return ([environment["VIOLET_NODE_BIN"]].compactMap { $0 } + [own] + installed)
+            .first { $0.hasPrefix("/") && FileManager.default.isExecutableFile(atPath: $0) }
+    }
 }
 
 /// ChatGPT sign-in in the user's browser, with no Terminal: the Codex app server's own account API

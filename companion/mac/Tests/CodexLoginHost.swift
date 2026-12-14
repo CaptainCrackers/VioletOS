@@ -39,6 +39,28 @@ enum CodexLoginHostTest {
         precondition(login.environment["CODEX_HOME"] == home.path)
         precondition(login.environment["CODEX_SQLITE_HOME"] == nil)
 
+        // Node for the ChatGPT bridge: VIOLET_NODE_BIN, then the app's own, then an installed one, in order
+        let app = root.appendingPathComponent("Violet Agent.app")
+        let own = app.appendingPathComponent("Contents/Helpers/node").path
+        let brew = root.appendingPathComponent("brew/node").path, local = root.appendingPathComponent("local/node").path
+        let plain = root.appendingPathComponent("not a program").path
+        func program(_ path: String, mode: Int = 0o755) throws {
+            try fm.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+            precondition(fm.createFile(atPath: path, contents: Data("#!/bin/sh\n".utf8), attributes: [.posixPermissions: mode]))
+        }
+        precondition(CodexLogin.node(environment: [:], bundle: app, installed: []) == nil)
+        try program(local)
+        try program(plain, mode: 0o644)
+        precondition(CodexLogin.node(environment: [:], bundle: app, installed: [brew, local]) == local)
+        try program(brew)
+        precondition(CodexLogin.node(environment: [:], bundle: app, installed: [brew, local]) == brew)
+        try program(own)
+        precondition(CodexLogin.node(environment: [:], bundle: app, installed: [brew, local]) == own)
+        precondition(CodexLogin.node(environment: ["VIOLET_NODE_BIN": brew], bundle: app, installed: []) == brew)
+        for ignored in [plain, "node", root.appendingPathComponent("missing/node").path] {
+            precondition(CodexLogin.node(environment: ["VIOLET_NODE_BIN": ignored], bundle: app, installed: []) == own)
+        }
+
         // fresh: one click opens the browser once; finishing there signs in
         do {
             let b = Browser()

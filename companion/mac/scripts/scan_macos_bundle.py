@@ -6,13 +6,14 @@ Usage:
 
 Checks:
 - Info.plist required metadata and absence of developer-only keys (VioletRepoPath)
+- Presence of the bundled Node (Contents/Helpers/node), which the ChatGPT bridge runs on
 - Absence of forbidden files (test files, secrets/keys, .git, .DS_Store, __pycache__, nested binary archives)
-- Absence of local developer paths (/Users/<dev>/) across all files (allowing only upstream CI /Users/runner/ in third-party CLIs)
+- Absence of local developer paths (/Users/<dev>/) across all files (allowing only upstream CI /Users/runner/ in third-party CLIs and /Users/admin/ in the official Node binary)
 - Every Mach-O binary: architecture, minimum macOS version, dynamic library deps (system/@rpath only), bundle placement
 - When --verify-signed is passed:
   - Every Mach-O binary & nested bundle: valid codesign, TeamIdentifier, Developer ID authority, Hardened Runtime, secure timestamp, no ad-hoc
   - Top-level app: codesign --verify --deep --strict --verbose=4, expected entitlements, NO com.apple.security.get-task-allow
-  - Bundled codex binary: preserves com.apple.security.cs.allow-jit & com.apple.security.cs.allow-unsigned-executable-memory
+  - Bundled codex binary and node: preserve com.apple.security.cs.allow-jit & com.apple.security.cs.allow-unsigned-executable-memory
   - Bundled rustc binary: preserves com.apple.security.cs.disable-library-validation and NO get-task-allow
   - Absence of quarantine/Finder/resource-fork xattrs
 """
@@ -229,6 +230,11 @@ def scan_bundle(
     if not executable_name or not main_exec.is_file():
         problems.append(f"Main executable missing: {main_exec}")
 
+    # The ChatGPT bridge runs on the bundled Node; without it the voice service cannot start (1.3.8).
+    node = app / "Contents" / "Helpers" / "node"
+    if node.is_symlink() or not node.is_file() or inspect_macho(node) is None:
+        problems.append("Bundled Node missing or not a Mach-O binary: Contents/Helpers/node")
+
     # 2. Walk all files and nested bundles
     current_user = getpass.getuser()
     forbidden_terms_bytes = [t.encode("utf-8").lower() for t in extra_forbidden_terms if t]
@@ -301,6 +307,9 @@ def scan_bundle(
             is_guest_image = rel.startswith("Contents/Resources/Emulator/image/")
             found_users = scan_user_paths(p, USER_PATH_RE)
             for uname in found_users:
+                # The official Node binary carries its build machine's '/Users/admin/build/ws'.
+                if macho and rel == "Contents/Helpers/node" and uname == "admin":
+                    continue
                 if is_third_party_cli and uname == "runner":
                     continue
                 if is_toolchain and uname == "runner":
@@ -386,7 +395,7 @@ def scan_bundle(
                 local_probs.append(f"Missing secure Timestamp on {rel}")
             if ents.get("com.apple.security.get-task-allow"):
                 local_probs.append(f"get-task-allow present on {rel}")
-            if base.startswith("codex"):
+            if base.startswith("codex") or rel == "Contents/Helpers/node":
                 for req_ent in (
                     "com.apple.security.cs.allow-jit",
                     "com.apple.security.cs.allow-unsigned-executable-memory",

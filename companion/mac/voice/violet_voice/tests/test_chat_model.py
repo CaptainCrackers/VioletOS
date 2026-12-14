@@ -23,7 +23,7 @@ from violet_voice import frames
 from violet_voice.bus import Bus
 from violet_voice.codex_conductor import TURN_FAILURES
 from violet_voice.conductor import VioletConductor
-from violet_voice.host import VoiceServer, intake
+from violet_voice.host import VoiceServer, intake, startup_failure
 from violet_voice.life_world import WorldLife, WorldStore
 from violet_voice.listener import ListenEvent
 from violet_voice.transcripts import Transcripts
@@ -696,6 +696,44 @@ class HostCommandTests(unittest.TestCase):
             server.set_chat_model(**bad, seq=2)
             self.assertIsNone(server.chat_route())
             self.assertEqual(self.acks[-1], {"seq": 2, "model": None, "effort": None})
+
+
+
+class StartupFailureTests(unittest.TestCase):
+    """A Mac with no Node: the owner reads which program is missing, and the ChatGPT login is not blamed."""
+
+    def missing_node(self, environment):
+        from violet_voice.codex_client import CodexClient, NodeMissing
+
+        with patch.dict(os.environ, environment), self.assertRaises(NodeMissing) as raised:
+            os.environ.pop("ROSE_NODE_BIN", None)
+            if "VIOLET_NODE_BIN" not in environment:
+                os.environ.pop("VIOLET_NODE_BIN", None)
+            CodexClient(lambda event: None)
+        return startup_failure(raised.exception, local_only=False, assistant="codex")
+
+    def test_a_missing_node_is_named_and_the_login_is_not_blamed(self):
+        with tempfile.TemporaryDirectory() as empty:
+            for environment in ({"VIOLET_NODE_BIN": "/nonexistent/violet/node"}, {"PATH": empty}):
+                message = self.missing_node(environment)
+                self.assertEqual(message, "Violet Agent could not find Node.js on this Mac. "
+                                          "Install the latest Violet Agent, then try again.")
+                for blame in ("login", "ChatGPT", "Codex", "FileNotFoundError"):
+                    self.assertNotIn(blame, message)
+
+    def test_another_missing_file_is_not_called_node_and_other_failures_read_as_before(self):
+        # A missing model or config file, even one named node, is not the bundled Node: no advice to reinstall.
+        for missing in ("/models/inkling/config.json", "/models/node"):
+            for local_only in (True, False):
+                self.assertEqual(
+                    startup_failure(FileNotFoundError(2, "No such file", missing), local_only=local_only, assistant="codex"),
+                    "Local Inkling voice startup failed: FileNotFoundError. See voice.log.")
+        self.assertEqual(startup_failure(RuntimeError("x"), local_only=False, assistant="codex"),
+                         "startup failed: RuntimeError; check Codex ChatGPT login")
+        self.assertEqual(startup_failure(RuntimeError("x"), local_only=False, assistant="hybrid"),
+                         "startup failed: RuntimeError; check Codex ChatGPT login and Terra Fast availability")
+        self.assertEqual(startup_failure(RuntimeError("x"), local_only=True, assistant="hybrid"),
+                         "Local Inkling voice startup failed: RuntimeError. See voice.log.")
 
 
 if __name__ == "__main__":

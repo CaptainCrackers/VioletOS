@@ -7,7 +7,7 @@ Mirrors the established Immortal Company / Lastbook macOS release sequence:
   2. Strip local debug symbols (-S) from main app binary if needed so no /Users/<dev> stabs ship
   3. Clear extended attributes (xattr -cr) and pre-scan the bundle (scan_macos_bundle.py)
   4. Sign bottom-up with Developer ID Application (pinned SHA-1), --options runtime --timestamp:
-     - All nested Mach-O binaries/dylibs (applying required JIT entitlements to codex*)
+     - All nested Mach-O binaries/dylibs (applying required JIT entitlements to codex* and node)
      - All nested .bundle / .framework / .app / .xpc / .appex containers
      - Top-level Violet Agent.app with clean release VioletAgent.entitlements (no get-task-allow)
   5. Verify post-signing bundle integrity & smoke-run re-signed helper binaries (--version)
@@ -341,7 +341,7 @@ def sign_bundle_inside_out(
             "runtime",
         ]
         rel = p.relative_to(app).as_posix()
-        if p.name.startswith("codex"):
+        if p.name.startswith("codex") or rel == "Contents/Helpers/node":
             cmd += ["--entitlements", str(codex_entitlements)]
         elif p.name == "qemu-system-aarch64":
             cmd += ["--entitlements", str(QEMU_ENTITLEMENTS_PATH)]
@@ -457,6 +457,14 @@ def sign_bundle_inside_out(
     }
 
 
+NODE_SMOKE_SCRIPT = (
+    "let s = 0; const f = (i) => i * 2 + 1; "
+    "for (let i = 0; i < 2e6; i++) s += f(i); "
+    "if (s !== 4000000000000) process.exit(1); "
+    "console.log(process.version)"
+)
+
+
 def smoke_test_helpers(runner: Runner, app: Path) -> list[dict]:
     targets: list[Path] = []
     seen_targets: set[Path] = set()
@@ -469,6 +477,7 @@ def smoke_test_helpers(runner: Runner, app: Path) -> list[dict]:
                 continue
             if (
                 name.startswith("codex")
+                or name == "node"
                 or name.startswith("gh-")
                 or name == "gh"
                 or name == "qemu-system-aarch64"
@@ -496,7 +505,10 @@ def smoke_test_helpers(runner: Runner, app: Path) -> list[dict]:
         return []
 
     def _run_smoke(p: Path) -> dict:
-        r = runner.run(f"smoke-{p.name}", [str(p), "--version"])
+        args = ["--version"]
+        if p.name == "node":  # run a hot loop too: --version alone never reaches the JIT
+            args = ["-e", NODE_SMOKE_SCRIPT]
+        r = runner.run(f"smoke-{p.name}", [str(p), *args])
         return {
             "binary": p.relative_to(app).as_posix(),
             "version_output": (r.stdout or r.stderr).strip().splitlines()[0]
