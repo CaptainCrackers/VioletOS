@@ -6099,6 +6099,16 @@ extension EnvironmentValues {
 }
 
 extension Emulator: PhoneTwinPreviewApplier {
+    func waitUntilPreviewReady() async -> Bool {
+        if ramInspector.isAttached && ramInspector.shmRing.isGuestReady { return true }
+        // Wait briefly for QEMU to finish booting VSHM rather than silently dropping the delta.
+        for _ in 0..<48 {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            if ramInspector.isAttached && ramInspector.shmRing.isGuestReady { return true }
+        }
+        return false
+    }
+
     func applyTwinDelta(
         addedOrUpdatedApps: [TwinAppApplyItem],
         removedAppNames: [String],
@@ -6106,18 +6116,7 @@ extension Emulator: PhoneTwinPreviewApplier {
         prefsFileURL: URL?,
         clearPrefs: Bool
     ) async throws {
-        var shmReady = ramInspector.isAttached && ramInspector.shmRing.isGuestReady
-        if !shmReady {
-            // Wait briefly for QEMU to finish booting VSHM rather than silently dropping the delta.
-            for _ in 0..<48 {
-                try? await Task.sleep(nanoseconds: 250_000_000)
-                if ramInspector.isAttached && ramInspector.shmRing.isGuestReady {
-                    shmReady = true
-                    break
-                }
-            }
-        }
-        guard shmReady else {
+        guard await waitUntilPreviewReady() else {
             throw PhoneTwinError.applyFailed("Preview emulator VSHM is not ready yet.")
         }
         // The installed catalog may already have lost a draft title after a manual replace.
