@@ -325,6 +325,8 @@ impl World {
                 if m.op == EXECUTE {
                     let wake_tap = index == 0 && m.value == 0 && is_app(who) && who == self.focus;
                     let sleep_wake_off = (who == LAUNCHER || who == OPEN_APPS) && m.value <= 2;
+                    // OTA warm reboot is reserved to the Open Runtime.
+                    let warm_reboot = who == OPEN_APPS && m.value == 3;
                     let open_ctrl = who == OPEN_APPS
                         && matches!(
                             m.value & !0xff,
@@ -336,7 +338,7 @@ impl World {
                                 | POWER_SUSPEND_AUTO
                         );
                     assert!(
-                        wake_tap || sleep_wake_off || open_ctrl,
+                        wake_tap || sleep_wake_off || warm_reboot || open_ctrl,
                         "power changed by unauthorized client"
                     );
                 }
