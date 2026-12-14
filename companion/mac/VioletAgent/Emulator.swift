@@ -73,6 +73,7 @@ final class EmulatorDiagnostics: ObservableObject {
     @Published var powerState: EmulatorPowerState?
     @Published var shmTelemetry: ShmTelemetry?
     @Published var vhspReady = false
+    @Published var audioTelemetry: EmulatorAudioTelemetry = .empty
 
     private var observerCount = 0
     private var refreshTimer: Timer?
@@ -103,6 +104,7 @@ final class EmulatorDiagnostics: ObservableObject {
         compositorTelemetry = nil
         powerState = nil
         shmTelemetry = nil
+        audioTelemetry = .empty
         if vhspReady { vhspReady = false }
     }
 }
@@ -152,6 +154,12 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
         get { diagnostics.shmTelemetry }
         set { diagnostics.shmTelemetry = newValue }
     }
+    private(set) var audioTelemetry: EmulatorAudioTelemetry {
+        get { diagnostics.audioTelemetry }
+        set { diagnostics.audioTelemetry = newValue }
+    }
+    @Published private(set) var audioMuted: Bool = false
+    @Published private(set) var audioVolume: Float = 1.0
     @Published private(set) var lastActionError: String?
     @Published private(set) var activeAccelerator: EmulatorAccelerator = .tcg
     @Published private(set) var configuredAccelPolicy: EmulatorAccelPolicy = .auto
@@ -180,7 +188,11 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
     let osStore: EmulatorOSStore
     let hvfStore: EmulatorHVFStore
     let ramInspector = EmulatorRAMInspector()
+    let audioEngine = EmulatorAudioEngine()
     lazy var coordinator = CapabilityCoordinator(backend: self)
+
+    private static let audioMutedDefaultsKey = "violet.emulator.audio.muted"
+    private static let audioVolumeDefaultsKey = "violet.emulator.audio.volume"
 
     var socketPath: String? {
         EmulatorControlServer.shared.socketPath ?? controlSocketURL.path
@@ -317,6 +329,20 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
         } else {
             self.activeAccelerator = EmulatorHVFPreflight.isHostHypervisorSupported ? .hvf : .tcg
         }
+        let defaults = AgentIsolation.defaults
+        let savedMuted = defaults.bool(forKey: Self.audioMutedDefaultsKey)
+        let savedVolume: Float
+        if let rawVol = defaults.object(forKey: Self.audioVolumeDefaultsKey) as? NSNumber {
+            savedVolume = max(0.0, min(1.0, rawVol.floatValue))
+        } else {
+            savedVolume = 1.0
+        }
+        self.audioMuted = savedMuted
+        self.audioVolume = savedVolume
+        self.audioEngine.setMuted(savedMuted)
+        self.audioEngine.setVolume(savedVolume)
+        self.audioTelemetry = self.audioEngine.telemetrySnapshotSync()
+
         _ = self.coordinator
 
         if !Self.isNonDaemonInvocation {
@@ -409,6 +435,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
         diagnostics.powerState = ramInspector.readPowerState()
         let shm = ramInspector.shmRing.readTelemetry()
         diagnostics.shmTelemetry = shm
+        diagnostics.audioTelemetry = audioEngine.telemetrySnapshot()
         updateDisplayStatus(from: shm)
         pollVHSPStateAndHandleRollback()
     }
@@ -990,6 +1017,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
         }
         let targetRamURL = ramPath.map { URL(fileURLWithPath: $0) }
         ramInspector.shmRing.rotateSessionBeforeReset(ramURL: targetRamURL)
+        audioEngine.rotateSessionBeforeReset(ramURL: targetRamURL)
         shmTelemetry = nil
         pollVHSPStateAndHandleRollback()
         await drainInitfsSyncQueue(cancelPending: false)
@@ -1429,6 +1457,11 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
                 Darwin.close(ramFD)
                 guard truncRes == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
                 _ = EmulatorShmRing.prepareGuestRAMBeforeLaunch(ramURL: ramURL)
+                _ = EmulatorAudioEngine.prepareGuestRAMBeforeLaunch(
+                    ramURL: ramURL,
+                    muted: audioMuted,
+                    volume: audioVolume
+                )
             }
 
             let relay = EmulatorNetRelay(ramURL: ramURL, localCompanionDirectory: AppDelegate.shared.localCompanionDirectory)
@@ -1575,6 +1608,10 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
 
             framebufferPipeline.prepareForGeneration(gen, ramPath: ramURL.path, folder: sessionDir)
 
+            if isSnapshotRestore {
+                audioEngine.pauseForVMStop()
+            }
+
             if let bellListener {
                 let expectedPID: pid_t? = usingSupervisor ? nil : p.processIdentifier
                 doorbellQueue.async { [weak self] in
@@ -1593,6 +1630,9 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
                                 }
                             }
                         }
+                    }
+                    self.doorbellSession.onAudioWakeCheck = { [weak self] in
+                        self?.audioEngine.wakeFromDoorbell()
                     }
                     self.doorbellSession.start(listener: bellListener, expectedPeerPID: expectedPID)
                 }
@@ -1613,6 +1653,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
                         _ = EmulatorSnapshot.writeResumeInfo(ramURL: ramURLSnap)
                         try qmp.cont(timeout: 1.5)
                         relay.resume()
+                        self.audioEngine.resumeAfterVMCont(fastForward: true)
                         DispatchQueue.main.async {
                             guard self.currentLaunchGeneration() == gen, !self.stopping else { return }
                             let nowUp = DispatchTime.now()
@@ -1656,6 +1697,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
             }
 
             _ = ramInspector.attach(ramURL: ramURL)
+            audioEngine.attach(ramURL: ramURL, resetStaleToWrite: isSnapshotRestore)
             osStore.recordBootLaunch(layer: resolved.layer)
             let bootStatus = osStore.status(bundled: bundled, resolved: resolved)
             launchBootPendingVerify = bootStatus.bootState.pendingVerify
@@ -2550,6 +2592,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
                 if vmPaused {
                     try? qmp.cont(timeout: 1.5)
                     relayRef?.resume()
+                    self.audioEngine.resumeAfterVMCont(fastForward: false)
                 }
                 qmp.close()
                 try? fm.removeItem(at: stagingDir)
@@ -2561,6 +2604,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
                 try qmp.stop(timeout: 1.5)
                 vmPaused = true
                 relayRef?.pause()
+                self.audioEngine.pauseForVMStop()
 
                 let stagingVMState = stagingDir.appendingPathComponent("state.vmstate")
                 let stagingRAM = stagingDir.appendingPathComponent("ram.bin")
@@ -2575,6 +2619,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
 
                 try qmp.cont(timeout: 1.5)
                 relayRef?.resume()
+                self.audioEngine.resumeAfterVMCont(fastForward: false)
                 vmPaused = false
 
                 let diskBytes = ((try? fm.attributesOfItem(atPath: storage.diskURL.path)[.size]) as? NSNumber)?.uint64Value ?? 0
@@ -2618,7 +2663,9 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
             path = nil
         }
         guard let path else { return }
-        _ = ramInspector.attach(ramURL: URL(fileURLWithPath: path))
+        let pathURL = URL(fileURLWithPath: path)
+        _ = ramInspector.attach(ramURL: pathURL)
+        audioEngine.attach(ramURL: pathURL, resetStaleToWrite: snapshotRestoredThisBoot)
         framebufferPipeline.updateRamPath(path, generation: currentLaunchGeneration())
     }
 
@@ -3069,6 +3116,8 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
             ramInspector.drainRuntimeLog(to: runtimeLogURL, maxLogBytes: Self.maxLogFileBytes)
         }
         ramInspector.detach()
+        audioEngine.detachSync()
+        audioTelemetry = .empty
         lastObservedRollbackSeq = 0
         vhspReady = false
         netRelay?.stop()
@@ -3658,6 +3707,7 @@ extension Emulator {
         }
         let bootMetricsJSON = mainSnap.bootMetrics.flatMap { try? Self.encodeCapabilityJSON($0) }
         let shmJSON = try? Self.encodeCapabilityJSONObject(ramInspector.shmRing.statsSnapshot())
+        let audioJSON = audioEngine.statsJSONData()
         let vhspState = ramInspector.readHotSwapState()
         var hsDict: [String: Any] = ["ready": mainSnap.vhspReady]
         if let vhspState {
@@ -3710,14 +3760,41 @@ extension Emulator {
             compositorMsJSON: cmpsMsJSON,
             shmJSON: shmJSON,
             vhspReady: mainSnap.vhspReady,
-            hotswapJSON: hotswapJSON
+            hotswapJSON: hotswapJSON,
+            audioJSON: audioJSON
         )
     }
 
     func shmStatsJSON() async throws -> Data {
         var stats = ramInspector.shmRing.statsSnapshot()
+        if let audioData = audioEngine.statsJSONData(),
+           let audioObj = try? JSONSerialization.jsonObject(with: audioData) {
+            stats["audio"] = audioObj
+        }
         stats["ok"] = true
         return try Self.encodeCapabilityJSONObject(stats)
+    }
+
+    @MainActor
+    func setAudioMuted(_ muted: Bool) {
+        audioMuted = muted
+        AgentIsolation.defaults.set(muted, forKey: Self.audioMutedDefaultsKey)
+        audioEngine.setMuted(muted)
+        audioTelemetry = audioEngine.telemetrySnapshotSync()
+    }
+
+    @MainActor
+    func toggleAudioMuted() {
+        setAudioMuted(!audioMuted)
+    }
+
+    @MainActor
+    func setAudioVolume(_ volume: Float) {
+        let clamped = max(0.0, min(1.0, volume))
+        audioVolume = clamped
+        AgentIsolation.defaults.set(Double(clamped), forKey: Self.audioVolumeDefaultsKey)
+        audioEngine.setVolume(clamped)
+        audioTelemetry = audioEngine.telemetrySnapshotSync()
     }
 
     /// Read live VioletOS semantic UI tree (`violet.ui_tree.v1`) via VSHM `CMD_SHELL_SYS ui-tree`
@@ -4871,6 +4948,10 @@ extension Emulator {
            let hsObj = try? JSONSerialization.jsonObject(with: hotswapJSON) {
             dict["hotswap"] = hsObj
         }
+        if let audioJSON = snap.audioJSON,
+           let audioObj = try? JSONSerialization.jsonObject(with: audioJSON) {
+            dict["audio"] = audioObj
+        }
         return .json(try Self.encodeCapabilityJSONObject(dict))
     }
 
@@ -5171,6 +5252,8 @@ struct PhonePanel: View {
                     .accessibilityIdentifier("phone_panel.keyboard")
                 Button(emulator.displayStatus.asleep ? "Wake Screen" : "Lock Screen") { powerKey() }
                     .accessibilityIdentifier("emulator.quick.power")
+                Button(emulator.audioMuted ? "Unmute Sound" : "Mute Sound") { emulator.toggleAudioMuted() }
+                    .accessibilityIdentifier("emulator.quick.audio_mute")
                 Button("Restart Preview") { perform { _ = try await emulator.runUICapability(.reboot) } }
                     .disabled(working)
                     .accessibilityIdentifier("emulator.quick.reboot")
