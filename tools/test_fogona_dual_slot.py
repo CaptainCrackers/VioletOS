@@ -119,7 +119,8 @@ class DualSlotTests(unittest.TestCase):
     def reopen(self):
         """Motorola clears B's unbootable mark after any accepted B write."""
         self.variables['slot-unbootable:b'] = 'no'
-        next(p for p in self.report['parts'] if p['name'] == 'boot_b')['attr'] = recovery.OPEN
+        boot = next(p for p in self.report['parts'] if p['name'] == 'boot_b')
+        boot['attr'] = boot['attr'] and recovery.OPEN  # an unused 0x00 stays 0x00
 
     def populate(self, evidence='plan'):
         return factory.populate(self.serial, self.out / evidence, Path('fixture.zip'), apply=True)
@@ -233,6 +234,18 @@ class DualSlotTests(unittest.TestCase):
                 self.media[name] = saved
         self.media['modem_b'] = self.media['modem_a'][:4096] + bytes(8192)
         self.assertTrue(self.populate('finish')['readback_verified'])
+
+    def test_cut_copy_on_an_unused_b_is_finished_and_foreign_data_refused(self):
+        boot = next(p for p in self.report['parts'] if p['name'] == 'boot_b')
+        boot['attr'], self.variables['slot-unbootable:b'] = recovery.NEVER, 'no'
+        for name in ('modem_b', 'xbl_b'):
+            self.media[name] = self.media[name[:-2] + '_a'][:4096] + bytes(8191) + b'!'
+            with self.subTest(name=name), self.assertRaises(repair.RepairError):
+                self.populate('foreign-' + name)
+            self.assertEqual(self.writes, [])
+            self.media[name] = self.media[name[:-2] + '_a'][:4096] + bytes(8192)
+        self.assertTrue(self.populate('finish')['readback_verified'])
+        self.assertEqual(boot['attr'], recovery.NEVER)
 
     def test_unknown_modem_or_incomplete_switch_blocks_every_flash(self):
         for name in ('modem_b', 'fsg_b', 'cmnlib_b'):
