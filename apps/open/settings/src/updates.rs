@@ -78,7 +78,7 @@ pub fn refusal(code: u32) -> &'static str {
         6 => "The update does not fit this phone",
         7 => "The downloaded system does not match its signature",
         8 => "Storage could not stage the update",
-        10 => "The update was not approved on the phone",
+        10 => "The update was not allowed on the phone",
         _ => "The phone could not switch to the update",
     }
 }

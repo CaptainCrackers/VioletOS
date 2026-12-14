@@ -340,7 +340,7 @@ struct PromotionProgress: Equatable, Sendable {
     func line(phone: String) -> String {
         switch stage {
         case "building": return "\(message.isEmpty ? "Building" : message)… \(pct)%"
-        case "approving": return message.isEmpty ? "Approve on \(phone)" : message // (or to unlock it first)
+        case "approving": return message.isEmpty ? "Allow it on \(phone)" : message // (or to unlock it first)
         case "installing": return "Sending to \(phone)… \(pct)%"
         case "verifying": return "Checking on \(phone)…"
         case "away": return "Waiting for \(phone) to reconnect…"
