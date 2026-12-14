@@ -276,6 +276,16 @@ enum MacChatProposalPolicy {
         }
     }
 
+    /// Hold incomplete control-line prefixes until they are ordinary prose or a card.
+    static func streamingText(_ text: String) -> String {
+        let last = text.lastIndex(of: "\n").map { text.index(after: $0) } ?? text.startIndex
+        let tail = text[last...].trimmingCharacters(in: .whitespaces).uppercased()
+        if !tail.isEmpty, "PLAN:".hasPrefix(tail) || "BUILD:".hasPrefix(tail) {
+            return split(String(text[..<last])).text
+        }
+        return split(text).text
+    }
+
     static func split(
         _ text: String,
         suppressProposal: Bool = false
@@ -533,6 +543,15 @@ enum AgentActivity {
         return nil
     }
 
+    static func header(detail: String?, writing: Bool, planning: Bool) -> String {
+        if writing { return "Writing" }
+        let label = summary(detail ?? "")
+        if label == "Thinking" && detail?.lowercased() == "thinking" { return "Thinking" }
+        if label == "Thinking" && planning { return "Planning" }
+        if label == "Thinking" && detail == nil { return "Loading" }
+        return label
+    }
+
     static func summary(_ text: String, fallback: String = "Thinking") -> String {
         let s = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if s.lowercased().hasPrefix("loading") { return "Loading" }
@@ -602,22 +621,88 @@ struct MissionIssue: Decodable {
     var points: Int { max(0, Int(section("Points").prefix(while: \.isNumber)) ?? 0) }
 }
 
+/// Heights include row insets. Leave the Chats heading and at least two history rows.
+struct PinnedBuildLayout {
+    let visible: Int
+    let compact: Bool
+
+    init(height: Double, count: Int, hasProblem: Bool) {
+        let room = max(0, height - 140 - (hasProblem ? 32 : 0))
+        compact = room < Double(count * 68)
+        visible = !compact || room >= Double(count * 38) ? count : max(0, Int((room - 34) / 38))
+    }
+}
+
 enum MissionQuery: String {
     case all, apps, os, security
-    static func parse(_ text: String) -> Self? {
-        let words = Set(text.lowercased().split { !$0.isLetter }.map(String.init))
-        // A brief or a numbered issue names a choice, even if its body mentions other missions.
+
+    static func parse(_ text: String, following previous: Self? = nil) -> Self? {
         let line = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !line.hasPrefix("mission:"), !line.contains("mission #"),
-              !line.contains("/issues/"), !line.contains("mission:"),
+        let words = Set(line.split { !$0.isLetter }.map(String.init))
+        let discovery = words.contains("missions") && !words.isDisjoint(with: ["what", "which", "different", "available", "other", "some", "list", "suggest", "recommend", "browse", "any"])
+        // A chosen issue, implementation brief or follow-up about its state goes to the agent.
+        guard !line.contains("mission:"), !line.contains("/issues/"),
               !(line.contains("#") && line.contains(where: \.isNumber)),
-              words.contains("missions") || words.contains("mission"),
-              words.isDisjoint(with: ["start", "implement", "finish", "continue", "debug", "fix", "run", "retry", "rebuild", "chosen", "selected"]),
-              words.count == 1 || !words.isDisjoint(with: ["show", "any", "list", "suggest", "what", "which", "recommend", "available", "give", "find", "open", "ideas", "browse", "pick", "some", "more"]) else { return nil }
-        if words.contains("build"), !words.contains("missions") || !words.isDisjoint(with: ["this", "that", "the"]) { return nil }
-        if words.contains("security") { return .security }
-        if words.contains("os") || words.contains("system") { return .os }
-        if words.contains("app") || words.contains("apps") { return .apps }
-        return .all
+              (discovery || !words.contains("start")),
+              words.isDisjoint(with: ["implement", "finish", "continue", "debug", "fix", "run",
+                                      "retry", "rebuild", "chosen", "selected", "progress", "status", "stop", "cancel"]) else { return nil }
+        let explicit = !words.isDisjoint(with: ["mission", "missions"])
+        let next = !words.isDisjoint(with: ["another", "other", "others", "different", "more", "else", "next", "alternatives"])
+        let category: Self?
+        if words.contains("security") { category = .security }
+        else if words.contains("os") || words.contains("system") { category = .os }
+        else if words.contains("app") || words.contains("apps") { category = .apps }
+        else { category = nil }
+
+        if !explicit {
+            // Short references apply only directly after a set of cards.
+            guard let previous, !words.isEmpty, next || category != nil,
+                  words.isSubset(of: ["what", "how", "about", "can", "could", "you", "i", "see", "show", "give", "me",
+                                      "please", "some", "any", "a", "few", "ones", "one", "choices", "options", "ideas",
+                                      "another", "other", "others", "different", "more", "else", "next", "alternatives",
+                                      "the", "only", "now", "and", "for", "instead", "apps", "app", "os", "system", "security"])
+            else { return nil }
+            return category ?? previous
+        }
+        if words.contains("build"), !discovery && (!words.contains("missions") || !words.isDisjoint(with: ["this", "that", "the"])) { return nil }
+        if words.contains("mission"), !words.contains("missions"), !next,
+           !words.isDisjoint(with: ["this", "that", "my", "the", "current"]) { return nil }
+        guard words.count == 1 || next || (words.count == 2 && category != nil)
+                || (words.contains("missions") && !words.isDisjoint(with: ["are", "all", "have", "there", "want", "try", "looking", "offer", "new", "cool", "please"]))
+                || !words.isDisjoint(with: ["show", "any", "list", "suggest", "what", "which", "recommend", "available",
+                                           "give", "find", "open", "ideas", "browse", "pick", "some", "explore", "see", "choose"])
+        else { return nil }
+        if words.contains("all") { return category ?? .all }
+        return category ?? (next ? previous : nil) ?? .all
     }
+}
+
+/// Page metadata travels with the chat line. Older saved cards had no page number.
+struct MissionPage: Equatable {
+    static let size = 3
+    let category: MissionQuery
+    let page: Int
+
+    init(category: MissionQuery, page: Int) {
+        self.category = category
+        self.page = max(0, page)
+    }
+
+    init?(id: String) {
+        let parts = id.split(separator: "/", omittingEmptySubsequences: false)
+        guard (3...4).contains(parts.count), parts[0] == "catalog", !parts[2].isEmpty,
+              let category = MissionQuery(rawValue: String(parts[1])) else { return nil }
+        let page = parts.count == 4 ? Int(parts[3]) : 0
+        guard let page, page >= 0, page < 100_000 else { return nil }
+        self.init(category: category, page: page)
+    }
+
+    func id(_ key: String) -> String { "catalog/\(category.rawValue)/\(key)/\(page)" }
+    static func savedID(_ id: String?) -> String? {
+        guard let id, id.hasPrefix("catalog-question/") || MissionPage(id: id) != nil else { return nil }
+        return id
+    }
+
+    static func pageCount(_ count: Int) -> Int { max(1, (count + size - 1) / size) }
+    func offset(in count: Int) -> Int { (page % Self.pageCount(count)) * Self.size }
 }

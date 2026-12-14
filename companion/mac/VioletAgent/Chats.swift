@@ -60,7 +60,7 @@ extension ChatRecord {
         s.canCompose = false
         s.online = true
         s.items = lines.enumerated().map { i, line in
-            ConversationItem(id: "\(id)-\(i)", at: started.addingTimeInterval(Double(i)),
+            ConversationItem(id: MissionPage.savedID(line.lineID) ?? "\(id)-\(i)", at: started.addingTimeInterval(Double(i)),
                              kind: .message(user: line.user, text: line.text, linkURL: nil, linkLabel: nil))
         }
         return s

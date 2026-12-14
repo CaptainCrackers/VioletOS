@@ -43,6 +43,10 @@ final class MacChat: ObservableObject {
     private var told = false
     @Published private(set) var streaming: String?
     @Published private(set) var thinking: Date?
+    var activityStarted: Date? {
+        guard thinking != nil || streaming != nil else { return nil }
+        return turn.began ?? thinking
+    }
     @Published private(set) var activity = "Thinking"
     @Published private(set) var activitySteps: [String] = []
     @Published private(set) var activePlan: [Codex.PlanItem] = []
@@ -294,7 +298,7 @@ final class MacChat: ObservableObject {
             guard let self, self.codex === c else { return }
             self.partial[item, default: ""] += delta
             // the build line is for the app, not for reading: it never shows while the answer streams
-            let shown = Self.split(self.partial[item] ?? "").text
+            let shown = MacChatProposalPolicy.streamingText(self.partial[item] ?? "")
             if let listener = self.listener { listener(shown, nil, false); return }
             guard !shown.isEmpty else { return }
             self.thinking = nil
@@ -311,8 +315,16 @@ final class MacChat: ObservableObject {
             }
             self.settledID = item
             self.streaming = nil
-            self.thinking = Date()
+            self.thinking = nil
             self.activity = "Thinking"
+            // A completed message normally precedes turn/completed by a few milliseconds.
+            // Only show another indicator if the same turn actually keeps working.
+            let began = self.turn.began
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) { [weak self] in
+                guard let self, self.turn.active, self.turn.began == began, self.settledID == item,
+                      self.thinking == nil, self.streaming == nil, self.listener == nil else { return }
+                self.thinking = Date()
+            }
             let (said, proposal) = Self.split(text, suppressProposal: suppressProposal)
             self.turnLineIDs.append(item)
             self.transcript.append(SavedLine(user: false, text: said, at: Date()))
@@ -645,7 +657,7 @@ final class MacChat: ObservableObject {
         let now = Date()
         // dated from now, in their order: the current chat shows what was said since it began
         lines = saved.enumerated().map { i, l in
-            Line(id: UUID().uuidString, user: l.user, text: l.text, at: now.addingTimeInterval(Double(i + 1) * 0.001),
+            Line(id: MissionPage.savedID(l.lineID) ?? UUID().uuidString, user: l.user, text: l.text, at: now.addingTimeInterval(Double(i + 1) * 0.001),
                  saidAt: l.said ?? .distantPast)
         }
         transcript = lines.map(\.saved)

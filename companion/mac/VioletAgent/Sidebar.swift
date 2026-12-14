@@ -105,7 +105,7 @@ struct AgentShell<PhonePage: View>: View {
     @State private var waitingForAgent: FirstTurn?
     @State private var firstTurnFailed = false
     @State private var retryProblem = false
-    @State private var missionTurns: [ConversationItem] = []
+    @State private var missionTurns: [UnifiedChatSourceLine] = []
     @State private var place = AgentPlace.current
     @State private var tab = ShellTab.agent
     @AppStorage("sidebar") private var sidebar = true
@@ -114,10 +114,16 @@ struct AgentShell<PhonePage: View>: View {
     @AppStorage("keyTone") private var keyTone: KeyTone = .black
     @AppStorage("theme") private var theme: Theme = .aluminium
     @State private var phonePanel = false
+    @State private var fitsBothPanels = false
+    @State private var previewRequested = false
     @State private var composerFocusRequest = 0
     @State private var coexistingMemo = CoexistingAppsMemo()
     /// the phone beside the conversation; the Violet phone tab already shows the phone itself, so not there
-    private var panelShown: Bool { phonePanel && tab == .agent && place != .settings && place != .buyViolet }
+    private var panelShown: Bool {
+        phonePanel && tab == .agent && place != .settings && place != .buyViolet
+            && (fitsBothPanels || !sidebar || previewRequested)
+    }
+    private var sidebarShown: Bool { sidebar && (fitsBothPanels || !panelShown) }
     @ObservedObject private var host = AppDelegate.shared
 
     private var showBuyViolet: Bool {
@@ -132,12 +138,19 @@ struct AgentShell<PhonePage: View>: View {
     private var runningBuild: BuilderSummary? { builders.first { $0.build.status == .running || $0.build.status == .queued } }
 
     private func showPhone() {
+        previewRequested = true
+        preparePreview()
+    }
+
+    // Keep Preview running for a build without covering the chat on smaller screens.
+    private func preparePreview() {
         router.panel = true
         withAnimation(Violet.glide) { phonePanel = true }
         if !Emulator.shared.on && Snapshot.directory == nil && PreviewScreen.requested == nil { Emulator.shared.start() }
     }
 
     private func hidePhone() {
+        previewRequested = false
         router.panel = false
         withAnimation(Violet.glide) { phonePanel = false }
     }
@@ -147,7 +160,11 @@ struct AgentShell<PhonePage: View>: View {
         var s = state
         s.items = state.items.filter { $0.at >= chats.since }
         if !missionTurns.isEmpty {
-            s.items.append(contentsOf: missionTurns.filter { $0.at >= chats.since })
+            let present = Set(s.items.map(\.id))
+            for line in missionTurns where line.at >= chats.since && !present.contains(line.id) {
+                s.items.append(ConversationItem(id: line.id, at: line.at,
+                    kind: .message(user: line.user, text: line.text, linkURL: nil, linkLabel: nil)))
+            }
             s.items.sort { $0.at < $1.at }
         }
         s.mission = chats.mission.flatMap(Mission.named)
@@ -239,7 +256,10 @@ struct AgentShell<PhonePage: View>: View {
     }
 
     private var currentChatSubtitle: String {
-        DeviceCoexistence.unifiedChatRowSubtitle(
+        if let live = current.live, current.heard.isEmpty, current.streaming?.isEmpty != false {
+            return AgentActivity.header(detail: live.detail, writing: false, planning: !live.plan.isEmpty)
+        }
+        return DeviceCoexistence.unifiedChatRowSubtitle(
             heard: current.heard,
             isReplying: current.streaming != nil || current.live != nil,
             hasMission: current.mission != nil
@@ -267,17 +287,23 @@ struct AgentShell<PhonePage: View>: View {
     /// its keyboard focus while you try things there, and redraws its own preview (LookBuilder.swift).
     private var stamp: String { "\(keyTone.rawValue)-\(theme.rawValue)" }
 
+    // Sidebar (248) and Preview (340) must leave at least 420 points for chat.
+    private var layout: some View {
+        HStack(spacing: 0) { shell }
+            .background(Violet.ground)
+            .background(WindowChrome())
+            .onGeometryChange(for: Bool.self) { $0.size.width >= 1008 } action: { wide in
+                fitsBothPanels = wide
+            }
+    }
+
     var body: some View {
-        HStack(spacing: 0) {
-            shell
-        }
-        .background(Violet.ground)
-        .background(WindowChrome())
+        layout
         .preferredColorScheme(appearance.scheme)
         .environment(\.ringPlace, ringPlace)
         .environment(\.showPhone, showPhone)
         // when your agent starts building, the phone opens on the right to watch it arrive
-        .onChange(of: runningBuild?.id) { _, id in if id != nil && !phonePanel { showPhone() } }
+        .onChange(of: runningBuild?.id) { _, id in if id != nil && !phonePanel { preparePreview() } }
         .onAppear {
             let carried = router.carry
             router.carry = false
@@ -300,7 +326,7 @@ struct AgentShell<PhonePage: View>: View {
                 if start == .current, startTab == .agent, router.pending == nil,
                    PreviewScreen.requested == nil, Snapshot.directory == nil,
                    !onboarding.fixture.fresh {
-                    showPhone()
+                    preparePreview()
                 }
             }
             if CommandLine.arguments.contains("--emulator") { phonePanel = true }
@@ -338,7 +364,7 @@ struct AgentShell<PhonePage: View>: View {
     }
 
     @ViewBuilder private var shell: some View {
-            if sidebar {
+            if sidebarShown {
                 Sidebar(chats: chats.chats, hasCurrent: hasCurrentChat,
                         currentTitle: currentChatTitle,
                         currentSubtitle: currentChatSubtitle,
@@ -402,12 +428,12 @@ struct AgentShell<PhonePage: View>: View {
             .frame(height: 62)
             .allowsHitTesting(false)
         }
-        .animation(Violet.spring, value: sidebar)
+        .animation(Violet.glide, value: sidebarShown)
     }
 
     private var topKeys: some View {
         HStack(spacing: 8) {
-            if !sidebar {
+            if !sidebarShown {
                 HStack(spacing: 6) {
                     Button(action: toggle) { Image(systemName: "sidebar.left") }.help("Show the sidebar  ⌃⌘S")
                         .keyboardShortcut("s", modifiers: [.command, .control])
@@ -422,12 +448,12 @@ struct AgentShell<PhonePage: View>: View {
             Spacer(minLength: 8)
             // the phone beside the chat, opened and closed from here; the panel's own key closes it too
             if tab == .agent && place != .settings && place != .buyViolet {
-                Button { if phonePanel { hidePhone() } else { showPhone() } } label: { Image(systemName: "iphone") }
-                    .buttonStyle(PanelKey(on: phonePanel))
-                    .help(phonePanel ? "Hide Preview" : "Show Preview")
+                Button { if panelShown { hidePhone() } else { showPhone() } } label: { Image(systemName: "iphone") }
+                    .buttonStyle(PanelKey(on: panelShown))
+                    .help(panelShown ? "Hide Preview" : "Show Preview")
                     .accessibilityLabel("Preview")
                     .accessibilityIdentifier("topbar.phone_panel_toggle")
-                    .accessibilityAddTraits(phonePanel ? .isSelected : [])
+                    .accessibilityAddTraits(panelShown ? .isSelected : [])
             }
         }
     }
@@ -466,9 +492,14 @@ struct AgentShell<PhonePage: View>: View {
             if let record = chats.chats.first(where: { $0.id == id }) {
                 if actions.resume != nil {
                     // an earlier chat you can write in: your message takes it up again, where it left off
-                    AgentScreen(state: writable(record), actions: takingUp(record), draft: $draft, newChat: newChat)
+                    AgentScreen(state: writable(record), actions: takingUp(record), draft: $draft, newChat: newChat,
+                                takeOn: takeOn, requestMissions: { question, category in
+                        let previous = record.lines.last?.lineID.flatMap { MissionPage(id: $0) }
+                        resumeChat(record)
+                        showMissions(question, category, after: previous)
+                    })
                 } else {
-                    AgentScreen(state: record.state, actions: ConversationActions(), draft: .constant(""), newChat: newChat)
+                    AgentScreen(state: record.state, actions: ConversationActions(), draft: .constant(""), newChat: newChat, takeOn: takeOn)
                 }
             }
         case .missions:
@@ -620,7 +651,13 @@ struct AgentShell<PhonePage: View>: View {
         .padding(.top, 30)
     }
 
-    private func toggle() { withAnimation(Violet.glide) { sidebar.toggle() } }
+    private func toggle() {
+        let show = !sidebarShown
+        withAnimation(Violet.glide) {
+            if !fitsBothPanels { previewRequested = false }
+            sidebar = show
+        }
+    }
 
     /// Goes where something outside the shell asked (setup ending, the sidebar's models item, a fix under the chat).
     private func go(_ request: ShellRequest?) {
@@ -663,17 +700,23 @@ struct AgentShell<PhonePage: View>: View {
         }
     }
 
-    /// A mission taken on: a chat of its own starts with it, and the agent is told what it is.
     private func showMissions(_ question: String, _ category: MissionQuery) {
+        showMissions(question, category, after: current.items.last.flatMap { MissionPage(id: $0.id) })
+    }
+
+    private func showMissions(_ question: String, _ category: MissionQuery, after previous: MissionPage?) {
         waitingForAgent = nil
-        let now = Date()
+        let now = max(Date(), (current.items.last?.at ?? chats.since).addingTimeInterval(0.001))
         let key = UUID().uuidString
+        let choices = MissionCatalog.shared.choices(category)
+        let page = previous.flatMap { $0.category == category ? $0.page + 1 : nil } ?? 0
+        let result = MissionPage(category: category, page: page % MissionPage.pageCount(choices.count))
+        let names = choices.dropFirst(result.offset(in: choices.count)).prefix(MissionPage.size).map { "\($0.name) · \($0.points) pt" }
         missionTurns.removeAll { $0.at < chats.since }
-        missionTurns.append(ConversationItem(id: key, at: now,
-            kind: .message(user: true, text: question, linkURL: nil, linkLabel: nil)))
-        let names = MissionCatalog.shared.choices(category).prefix(3).map { "\($0.name) · \($0.points) pt" }
-        missionTurns.append(ConversationItem(id: "catalog/\(category.rawValue)/\(key)", at: now.addingTimeInterval(0.0001),
-            kind: .message(user: false, text: (["Open missions"] + names).joined(separator: "\n"), linkURL: nil, linkLabel: nil)))
+        missionTurns.append(UnifiedChatSourceLine(id: "catalog-question/" + key, user: true, text: question, at: now, sourceKey: "catalog"))
+        missionTurns.append(UnifiedChatSourceLine(id: result.id(key), user: false,
+            text: (["Open missions"] + names).joined(separator: "\n"), at: now.addingTimeInterval(0.0001), sourceKey: "catalog"))
+        chats.syncSource(key: "catalog", lines: missionTurns) { Mission.named($0)?.name }
     }
 
     private var currentActions: ConversationActions {
@@ -717,7 +760,7 @@ struct AgentShell<PhonePage: View>: View {
         case .mission(let m):
             if m.kind == .apps, !m.openEnded, let launch = actions.startAppMission {
                 started = launch(m)
-                if started { showPhone() }
+                if started { preparePreview() }
             } else {
                 started = actions.send(m.brief)
             }
@@ -734,17 +777,19 @@ struct AgentShell<PhonePage: View>: View {
         return s
     }
 
-    /// The actions of an earlier chat: whatever you send first makes it the current chat again, then is sent.
+    private func resumeChat(_ record: ChatRecord) {
+        if !current.items.isEmpty || chats.live != nil { chats.newChat(from: current.items); actions.newChat() }
+        waitingForAgent = nil
+        missionTurns.removeAll()
+        if let r = chats.reopen(record.id, missionTitle: record.mission.flatMap(Mission.named)?.name) {
+            actions.resume?(r.lines)
+        }
+        place = .current
+    }
+
     private func takingUp(_ record: ChatRecord) -> ConversationActions {
         var a = actions
-        let resume = { [actions] in
-            if !current.items.isEmpty || chats.live != nil { chats.newChat(from: current.items); actions.newChat() }
-            waitingForAgent = nil
-            if let r = chats.reopen(record.id, missionTitle: record.mission.flatMap(Mission.named)?.name) {
-                actions.resume?(r.lines)
-            }
-            place = .current
-        }
+        let resume = { resumeChat(record) }
         a.send = { text in resume(); return actions.send(text) }
         a.queue = { text in resume(); actions.queue(text) }
         if let sendImages = actions.sendImages {
@@ -846,13 +891,29 @@ struct Sidebar: View {
                 }
             }
             .accessibilityIdentifier("sidebar.nav.apps")
-            ScrollView {
+            // Reserve space for history even on a short window with a long build queue.
+            GeometryReader { space in
                 VStack(alignment: .leading, spacing: 0) {
-                    activeBuilds
-                    chatHistory.padding(.top, 16)
+                    activeBuilds(height: space.size.height)
+                    chatHeading.padding(.top, 12)
+                    ScrollView {
+                        chatHistory
+                    }
+                    .scrollIndicators(.never)
+                    .contentMargins(.vertical, 6, for: .scrollContent)
+                    .mask {
+                        VStack(spacing: 0) {
+                            LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom).frame(height: 8)
+                            Color.black
+                            LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom).frame(height: 8)
+                        }
+                    }
+                    .padding(.bottom, 6)
+                    .accessibilityIdentifier("sidebar.chat_history")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
+                .frame(width: space.size.width, height: space.size.height, alignment: .top)
             }
-            .scrollIndicators(.never)
             SidebarUpdateItem(updater: updater)
             if showBuyViolet {
                 row(selected: place == .buyViolet, action: { place = .buyViolet }) {
@@ -897,10 +958,13 @@ struct Sidebar: View {
         }
     }
 
-    // Builds and history share the scroll area so long build lists never displace the footer.
-    @ViewBuilder private var activeBuilds: some View {
-        // what is being made now, or needs you, stands under it; the rest is on its page
-        ForEach(builders.filter { $0.build.status != .done && $0.build.status != .stopped }) { b in
+    // Pinned jobs stay outside the chat scroller. In a short window use the compact
+    // row before falling back to a link to all the jobs in Your apps.
+    @ViewBuilder private func activeBuilds(height: CGFloat) -> some View {
+        let active = builders.filter { $0.build.status == .running || $0.build.status == .queued }
+        let jobs = active + builders.filter { $0.build.status == .failed }
+        let limit = PinnedBuildLayout(height: Double(height), count: jobs.count, hasProblem: buildsProblem != nil)
+        ForEach(jobs.prefix(limit.visible)) { b in
             row(selected: place == .builder(b.id), action: { place = .builder(b.id) }) {
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(spacing: 6) {
@@ -908,44 +972,57 @@ struct Sidebar: View {
                         Spacer(minLength: 6)
                         BuilderGlyph(status: b.build.status)
                     }
-                    if b.build.status == .running || b.build.status == .queued {
+                    if !limit.compact && (b.build.status == .running || b.build.status == .queued) {
                         BuildProgress(position: b.build.position)
                         Text(b.stage).font(Violet.text(11.5)).lineLimit(1).foregroundStyle(Violet.inkFaint)
                     }
                 }
                 .padding(.leading, 26)
             }
-            .help("Open it to follow it, stop it or try again.")
-            .transition(.opacity)
+            .accessibilityIdentifier("sidebar.builder.\(b.id)")
+            .accessibilityValue(b.stage)
+            .help("\(b.build.title) · \(b.stage)")
+        }
+        if limit.visible < jobs.count {
+            row(selected: false, action: { place = .apps }) {
+                Text("View all builds (\(jobs.count))").font(Violet.text(12.5))
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.right").font(.system(size: 10))
+            }
+            .padding(.leading, 26)
+            .accessibilityIdentifier("sidebar.all_builds")
         }
         if let buildsProblem {
             Text(buildsProblem).font(Violet.text(11.5)).foregroundStyle(Violet.inkSoft)
-                .fixedSize(horizontal: false, vertical: true)
+                .lineLimit(2).help(buildsProblem)
                 .padding(.leading, 38).padding(.trailing, 12).padding(.vertical, 4)
                 .accessibilityIdentifier("sidebar.builds_problem")
         }
     }
 
-    private var chatHistory: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack {
-                Text("Chats").font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft)
-                Spacer()
-                Button(action: newChat) {
-                    Image(systemName: "square.and.pencil")
-                        .font(.system(size: 13))
-                        .foregroundStyle(Violet.inkSoft)
-                        .frame(width: 28, height: 28)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("New chat")
-                .accessibilityIdentifier("sidebar.new_chat")
-                .help("New chat  ⌘N")
-                .keyboardShortcut("n", modifiers: .command)
+    private var chatHeading: some View {
+        HStack {
+            Text("Chats").font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft)
+            Spacer()
+            Button(action: newChat) {
+                Image(systemName: "square.and.pencil")
+                    .font(.system(size: 13))
+                    .foregroundStyle(Violet.inkSoft)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
             }
-            .padding(.leading, 12)
-            .padding(.trailing, 4)
+            .buttonStyle(.plain)
+            .accessibilityLabel("New chat")
+            .accessibilityIdentifier("sidebar.new_chat")
+            .help("New chat  ⌘N")
+            .keyboardShortcut("n", modifiers: .command)
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 4)
+    }
+
+    private var chatHistory: some View {
+        LazyVStack(alignment: .leading, spacing: 2) {
             if hasCurrent {
                 row(selected: place == .current, action: { place = .current }) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -955,6 +1032,7 @@ struct Sidebar: View {
                     Spacer(minLength: 0)
                     if currentMission != nil { Image(systemName: "flag").font(.system(size: 10.5)).foregroundStyle(Violet.inkSoft) }
                 }
+                .accessibilityIdentifier("sidebar.chat.current")
                 .contextMenu {
                     Button("Rename…") { newTitle = currentTitle; renaming = .current }
                     Button("Delete chat", role: .destructive) { deleteCurrent() }
@@ -970,6 +1048,7 @@ struct Sidebar: View {
                     Spacer(minLength: 0)
                     if chat.mission != nil { Image(systemName: "flag").font(.system(size: 10.5)).foregroundStyle(Violet.inkSoft) }
                 }
+                .accessibilityIdentifier("sidebar.chat.\(chat.id.uuidString)")
                 .contextMenu {
                     Button("Rename…") { newTitle = chat.title; renaming = .saved(chat) }
                     Button("Delete chat", role: .destructive) { delete(chat.id) }

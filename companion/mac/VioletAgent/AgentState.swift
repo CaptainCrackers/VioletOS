@@ -77,8 +77,7 @@ extension ModelDecision {
 
 extension MacChat {
     var liveRun: LiveRun? {
-        let started = thinking ?? (streaming != nil && !activePlan.isEmpty ? lines.last?.at : nil)
-        return started.map { LiveRun(detail: activity, started: $0, steps: activitySteps, plan: activePlan) }
+        activityStarted.map { LiveRun(detail: activity, started: $0, steps: activitySteps, plan: activePlan) }
     }
 }
 
@@ -743,7 +742,7 @@ struct LiveConversation: View {
             let rawAt = line.at ?? baseStart
             let safeAt = max(rawAt, since).addingTimeInterval(Double(i) * 0.0001)
             items.append(ConversationItem(
-                id: "persisted-\(chats.live?.id.uuidString ?? "live")-\(i)",
+                id: MissionPage.savedID(line.lineID) ?? "persisted-\(chats.live?.id.uuidString ?? "live")-\(i)",
                 at: safeAt,
                 kind: .message(user: line.user, text: line.text, linkURL: nil, linkLabel: nil),
                 saidAt: line.said ?? .distantPast
@@ -801,7 +800,7 @@ struct LiveConversation: View {
         for i in 0..<prefixCount {
             let line = mergedLines[i]
             items.append(ConversationItem(
-                id: "persisted-\(chats.live?.id.uuidString ?? "live")-\(i)",
+                id: MissionPage.savedID(line.lineID) ?? "persisted-\(chats.live?.id.uuidString ?? "live")-\(i)",
                 at: max(line.at ?? baseStart, chats.since).addingTimeInterval(Double(i) * 0.0001),
                 kind: .message(user: line.user, text: line.text, linkURL: nil, linkLabel: nil),
                 saidAt: line.said ?? .distantPast
@@ -1021,7 +1020,7 @@ struct MacConversation: View {
             }
             let safeAt = max(line.at ?? baseStart, since).addingTimeInterval(Double(i) * 0.0001)
             out.append(ConversationItem(
-                id: "persisted-\(chats.live?.id.uuidString ?? "live")-\(i)",
+                id: MissionPage.savedID(line.lineID) ?? "persisted-\(chats.live?.id.uuidString ?? "live")-\(i)",
                 at: safeAt,
                 kind: .message(user: line.user, text: line.text, linkURL: nil, linkLabel: nil),
                 saidAt: line.said ?? .distantPast

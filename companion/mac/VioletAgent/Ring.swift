@@ -181,7 +181,7 @@ struct ReplyMark: View {
                     .frame(width: 28, height: 28)
             } else {
                 Image(systemName: "circle.dotted").font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(Violet.inkSoft).frame(width: 28, height: 20)
+                    .foregroundStyle(Violet.inkSoft).frame(width: 28, height: 28)
             }
             if let name { Text(name).font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft) }
         }
@@ -235,7 +235,8 @@ struct AgentRing: View {
         }
         // a typed or spoken word is a small pulse; a real voice level comes in through `level`
         .onChange(of: pulse) { _, _ in
-            e.resetClock()
+            // A fast stream can deliver more pulses than frames. Keep the clock moving.
+            if idlePaused { e.resetClock() }
             idlePaused = false
             e.push(0.18 + Double.random(in: 0...0.12))
         }

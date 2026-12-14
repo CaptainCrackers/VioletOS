@@ -24,9 +24,13 @@ struct BuilderView: View {
             VStack(alignment: .leading, spacing: 0) {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 8) {
-                        Text(originLabel).foregroundStyle(Violet.inkSoft)
-                        Text("·").foregroundStyle(Violet.inkFaint)
+                        if build.status == .queued || build.status == .running {
+                            AgentRing(mode: build.status == .queued ? .load : .build)
+                                .frame(width: 28, height: 28)
+                        }
                         Text(builder.stage).foregroundStyle(build.status == .failed ? Violet.problemInk : Violet.ink)
+                        Text("·").foregroundStyle(Violet.inkFaint)
+                        Text(originLabel).foregroundStyle(Violet.inkSoft)
                         Spacer(minLength: 0)
                         time
                     }.font(Violet.text(13).weight(.medium))

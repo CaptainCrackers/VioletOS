@@ -15,6 +15,7 @@ struct AgentScreen: View {
     var composerFocusRequest = 0
     var requestMissions: ((String, MissionQuery) -> Void)? = nil
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var space
     @FocusState private var focused: Bool
     @State private var pending: Date?
@@ -34,6 +35,7 @@ struct AgentScreen: View {
     @Environment(\.ringPlace) private var ringPlace
     /// whether the end of the conversation is in view; when it is not, a key brings it back
     @State private var atEnd = true
+    @State private var scrollingHistory = false
 
     private var home: Bool { state.items.isEmpty && !speaking }
 
@@ -46,7 +48,7 @@ struct AgentScreen: View {
                     threadView(width: geo.size.width).transition(.opacity)
                 }
             }
-            .animation(Violet.glide, value: home)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: home)
         }
         .background(Violet.ground)
         .overlayPreferenceValue(AttachmentTarget.self) { target in
@@ -206,6 +208,10 @@ struct AgentScreen: View {
         }
     }
 
+    private static func atBottom(_ geometry: ScrollGeometry) -> Bool {
+        geometry.contentOffset.y + geometry.containerSize.height >= geometry.contentSize.height - 36
+    }
+
     private func threadView(width: CGFloat) -> some View {
         ScrollViewReader { proxy in
             VStack(spacing: 0) {
@@ -240,11 +246,15 @@ struct AgentScreen: View {
                         }
                         if speaking {
                             VStack(alignment: .leading, spacing: 4) {
-                                if !voice.on { replyMark(current: true) }
+                                HStack(alignment: .center, spacing: 7) {
+                                    if !voice.on { replyMark(current: true) }
+                                    ThinkingLine(run: live, writing: state.streaming?.isEmpty == false)
+                                }
+                                .frame(height: 28)
+                                .accessibilityIdentifier("chat.presence")
                                 PresenceRow(live: live, streaming: state.streaming)
-                                    .accessibilityIdentifier("chat.presence")
                             }
-                            .transition(.asymmetric(insertion: .resolve, removal: .identity))
+                            .transition(.identity)
                         }
                         if !state.heard.isEmpty && !state.discreet {
                             HeardRow(text: state.heard).transition(.resolve)
@@ -256,8 +266,6 @@ struct AgentScreen: View {
                         }
                         Color.clear.frame(height: 4).id("end")
                     }
-                    .animation(Violet.lift, value: state.items.count)
-                    .animation(Violet.spring, value: state.live)
                     .padding(.top, state.mission == nil ? 60 : 22)
                     .padding(.bottom, 24)
                     .frame(maxWidth: Violet.column)
@@ -268,18 +276,24 @@ struct AgentScreen: View {
                 .scrollIndicators(.never)
                 .accessibilityIdentifier("chat.history")
                 // new words keep the end in view without a jump
-                .defaultScrollAnchor(.bottom, for: .sizeChanges)
+                .defaultScrollAnchor(atEnd ? .bottom : .top, for: .sizeChanges)
                 .modifier(SoftEdges())
-                .onScrollGeometryChange(for: Bool.self) { g in
-                    g.contentOffset.y + g.containerSize.height >= g.contentSize.height - 60
-                } action: { _, end in
-                    withAnimation(Violet.spring) { atEnd = end }
+                // Resizing Preview and incoming output change the geometry too. Only a
+                // reader scrolling away should disengage following the current turn.
+                .onScrollPhaseChange { _, phase, context in
+                    if scrollingHistory && phase == .idle { atEnd = Self.atBottom(context.geometry) }
+                    scrollingHistory = phase == .interacting || phase == .decelerating || phase == .tracking
+                }
+                .onScrollGeometryChange(for: Bool.self) { Self.atBottom($0) } action: { _, end in
+                    if scrollingHistory || end { atEnd = end }
+                    else if atEnd { proxy.scrollTo("end", anchor: .bottom) }
                 }
                 // scrolled up: one key over the bar that brings you back to the latest. While the agent is at work it
                 // carries the ring at work; when it is done the ring gives way to an arrow.
                 .overlay(alignment: .bottom) {
                     if !atEnd {
                         BackToLatestKey(working: agentWorking) {
+                            atEnd = true
                             withAnimation(Violet.glide) { proxy.scrollTo("end", anchor: .bottom) }
                         }
                             .padding(.bottom, 12)
@@ -288,12 +302,16 @@ struct AgentScreen: View {
                 }
                 // the chat follows new words only while you are at the end: scrolled up to read, it stays where you
                 // are (the key above says there is more); your own message always brings you down to it
-                .onChange(of: state.items.count) { _, _ in
-                    if atEnd || Self.isUserMessage(state.items.last) { withAnimation(Violet.spring) { proxy.scrollTo("end", anchor: .bottom) } }
+                // A single unanimated follow. A stream changing words within an existing
+                // line never needs to invalidate the scroll position.
+                .onChange(of: state.items.last?.id) { _, _ in
+                    if Self.isUserMessage(state.items.last) { atEnd = true }
+                    if atEnd { proxy.scrollTo("end", anchor: .bottom) }
                 }
-                .onChange(of: state.streaming) { _, _ in if atEnd { proxy.scrollTo("end", anchor: .bottom) } }
                 .onChange(of: saying) { _, _ in if atEnd { proxy.scrollTo("end", anchor: .bottom) } }
-                .onChange(of: state.live) { _, _ in if atEnd { withAnimation(Violet.spring) { proxy.scrollTo("end", anchor: .bottom) } } }
+                .onChange(of: speaking) { _, active in
+                    if active && atEnd { proxy.scrollTo("end", anchor: .bottom) }
+                }
                 .onAppear { proxy.scrollTo("end", anchor: .bottom) }
                 VStack(spacing: 10) {
                     // in voice chat the ring comes down from the reply and sits over the composer, the face of the talk
@@ -339,6 +357,7 @@ struct AgentScreen: View {
             // the chapters of the chat: a line for each thing you asked; hover to read them, click to go there
             .overlay(alignment: .trailing) {
                 ChapterRail(chapters: chapters) { id in
+                    atEnd = false
                     withAnimation(Violet.glide) { proxy.scrollTo(id, anchor: .top) }
                 }
                 .padding(.trailing, 14)
@@ -404,19 +423,18 @@ struct AgentScreen: View {
                 HiddenRow(user: user) { withAnimation(Violet.spring) { revealed = item.id } }
             } else if user {
                 YourMessage(text: text).transition(.lift)
-            } else if item.id.hasPrefix("catalog/"), let category = MissionQuery(rawValue: String(item.id.split(separator: "/")[1])) {
-                MissionChoices(category: category, send: { mission in
-                    takeOn(mission)
-                    return true
-                }, focusDraft: { focused = true })
-                .padding(.horizontal, textInset)
+            } else if let result = MissionPage(id: item.id) {
+                turn(anchor: ringAt == item.id && !state.readOnly) {
+                    MissionChoices(result: result, send: takeOn, focusDraft: { focused = true })
+                        .padding(.horizontal, textInset)
+                }
             } else {
                 turn(anchor: ringAt == item.id && !state.readOnly) {
                     AgentMessage(text: text, linkURL: url, linkLabel: label, id: item.id,
                                  retry: state.readOnly || item.id != state.items.last?.id ? nil : { tryAgain() })
                 }
                 // the streamed words become this message in place
-                .transition(item.id == state.settledID ? .identity : .resolve)
+                .transition(.identity)
             }
         case .run(let seconds, let steps, let stopped):
             WorkedRow(seconds: seconds, steps: steps, stopped: stopped).padding(.leading, textInset).transition(.resolve)
@@ -427,11 +445,11 @@ struct AgentScreen: View {
                      share: { draft = "Share \(build.displayTitle) to the store"; focused = true },
                      open: build.appName.map { name in { actions.openApp(name, build.deviceID) } })
                 .padding(.leading, textInset)
-                .transition(.resolve)
+                .transition(.opacity)
         case .plan(let steps):
             PlanCard(steps: progress(steps, for: item), title: "Plan")
-                .padding(.leading, textInset)
-                .transition(.resolve)
+                .padding(.horizontal, textInset)
+                .transition(.opacity)
         case .proposal(let title, let brief):
             ProposalCard(title: title, brief: brief, build: actions.build, pair: actions.pair, ask: { if !actions.send($0) { draft = $0 } })
                 .padding(.leading, textInset)
@@ -509,8 +527,9 @@ struct AgentScreen: View {
     }
 
     private func send() {
-        if let requestMissions, state.mission == nil, files.isEmpty, !state.readOnly,
-           let category = MissionQuery.parse(draft) {
+        let previous = state.items.last.flatMap { MissionPage(id: $0.id)?.category }
+        if let requestMissions, files.isEmpty, !state.readOnly,
+           let category = MissionQuery.parse(draft, following: previous) {
             requestMissions(draft.trimmingCharacters(in: .whitespacesAndNewlines), category)
             draft = ""
             sendFeedback = nil
@@ -565,7 +584,7 @@ struct AgentScreen: View {
 private struct PresenceRow: View {
     let live: LiveRun?
     let streaming: String?
-    @State private var waitingSince = Date()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private func events(_ run: LiveRun) -> [PlanStep] {
         run.plan.enumerated().map { i, item in
@@ -576,20 +595,23 @@ private struct PresenceRow: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if let live, !live.plan.isEmpty {
-                PlanCard(steps: events(live), title: "Plan")
+        if live?.plan.isEmpty == false || streaming?.isEmpty == false {
+            VStack(alignment: .leading, spacing: 10) {
+                if let live, !live.plan.isEmpty {
+                    PlanCard(steps: events(live), title: "Plan")
+                        .transition(.opacity)
+                }
+                if let streaming, !streaming.isEmpty {
+                    ReplyText(text: streaming)
+                    // Reserve the same space as the finished message's action strip.
+                    Color.clear.frame(height: 26)
+                }
             }
-            if let streaming, !streaming.isEmpty {
-                StreamingWords(text: streaming)
-                Color.clear.frame(height: 26)
-            } else if live?.plan.contains(where: { $0.status == .inProgress }) != true {
-                ThinkingLine(run: live ?? LiveRun(detail: "Loading", started: waitingSince, steps: []))
-            }
+            .padding(.leading, textInset)
+            .padding(.trailing, 24)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: live?.plan.isEmpty == false)
         }
-        .padding(.leading, textInset)
-        .padding(.trailing, 24)
-        .frame(maxWidth: .infinity, minHeight: 22, alignment: .topLeading)
     }
 }
 
@@ -624,12 +646,7 @@ private struct AgentMessage: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(text)
-                .font(Violet.text(15.5))
-                .foregroundStyle(Violet.ink)
-                .lineSpacing(5)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
+            ReplyText(text: text)
             if let linkURL, let url = URL(string: linkURL) {
                 Link(destination: url) {
                     HStack(spacing: 6) {
@@ -731,57 +748,16 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     func speechSynthesizer(_ s: AVSpeechSynthesizer, didCancel u: AVSpeechUtterance) { DispatchQueue.main.async { self.speaking = nil } }
 }
 
-/// A reply as it is written: each new word resolves out of a blur (neo's text swap), nothing moves.
-/// The reply being written: one text, set exactly as the finished reply is (same face, size, spacing and width), so
-/// it lines up word for word and nothing re-flows when it is done. The newest words fade in out of a light blur,
-/// drawn by a text renderer, so the text never moves while it appears.
-private struct StreamingWords: View {
+/// Keep glyphs, wrapping and text selection identical when a stream settles.
+private struct ReplyText: View {
     let text: String
-    @State private var settled = ""
-    @State private var fade: Double = 1
-
     var body: some View {
-        let fresh = text.hasPrefix(settled) ? String(text.dropFirst(settled.count)) : text
-        let old = text.hasPrefix(settled) ? settled : ""
-        (Text(old) + Text(fresh).customAttribute(FreshWords()))
-            .font(Violet.text(15.5))
-            .foregroundStyle(Violet.ink)
-            .lineSpacing(5)
+        Text(verbatim: text)
+            .font(Violet.text(15.5)).foregroundStyle(Violet.ink).lineSpacing(5)
+            .textSelection(.enabled)
             .fixedSize(horizontal: false, vertical: true)
-            .textRenderer(FreshWordsRenderer(progress: fade))
             .frame(maxWidth: .infinity, alignment: .leading)
-            .onChange(of: text) { previous, _ in
-                // what was there before is settled; what came now fades in
-                settled = previous.count <= text.count && text.hasPrefix(previous) ? previous : ""
-                fade = 0
-                withAnimation(.easeOut(duration: 0.32)) { fade = 1 }
-            }
-            .accessibilityLabel(text)
-    }
-}
-
-private struct FreshWords: TextAttribute {}
-
-private struct FreshWordsRenderer: TextRenderer {
-    var progress: Double
-    var animatableData: Double {
-        get { progress }
-        set { progress = newValue }
-    }
-
-    func draw(layout: Text.Layout, in ctx: inout GraphicsContext) {
-        for line in layout {
-            for run in line {
-                if run[FreshWords.self] != nil && progress < 1 {
-                    var c = ctx
-                    c.opacity = progress
-                    c.addFilter(.blur(radius: (1 - progress) * 2.5))
-                    c.draw(run)
-                } else {
-                    ctx.draw(run)
-                }
-            }
-        }
+            .transaction { $0.animation = nil }
     }
 }
 
@@ -827,19 +803,30 @@ private struct HeardRow: View {
 
 // MARK: work
 
-/// While it thinks: what it is doing, with a light band passing across the words (ChatGPT's 2 s shimmer), and the time.
+/// The ring and label share one baseline from the first event until the answer settles.
 struct ThinkingLine: View {
-    let run: LiveRun
+    let run: LiveRun?
+    let writing: Bool
+
     var body: some View {
-        HStack(spacing: 10) {
-            Shimmer(text: AgentActivity.summary(run.detail))
-            TimelineView(.periodic(from: .now, by: 1)) { t in
-                Text(Self.time(t.date.timeIntervalSince(run.started)))
-                    .font(Violet.text(12.5).monospacedDigit())
-                    .foregroundStyle(Violet.inkFaint)
+        let title = AgentActivity.header(detail: run?.detail, writing: writing,
+                                         planning: run?.plan.isEmpty == false)
+        HStack(spacing: 8) {
+            Text(title).font(Violet.text(14).weight(.medium)).foregroundStyle(Violet.inkSoft)
+                .lineLimit(1).layoutPriority(1)
+                .accessibilityIdentifier("chat.activity")
+            if let run {
+                TimelineView(.periodic(from: run.started, by: 1)) { t in
+                    let interval = t.date.timeIntervalSince(run.started)
+                    if interval >= 2 {
+                        Text(Self.time(interval)).font(Violet.text(12).monospacedDigit())
+                            .foregroundStyle(Violet.inkFaint).lineLimit(1)
+                            .accessibilityHidden(true)
+                    }
+                }
             }
         }
-        .padding(.top, 2)
+        .transaction { $0.animation = nil }
     }
 
     static func time(_ s: Double) -> String {
@@ -859,25 +846,6 @@ struct LiveDot: View {
                 guard !still else { return }
                 withAnimation(.easeInOut(duration: 0.625).repeatForever(autoreverses: true)) { big = true }
             }
-    }
-}
-
-private struct Shimmer: View {
-    let text: String
-    @Environment(\.accessibilityReduceMotion) private var still
-    var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: still)) { t in
-            let phase = still ? 0.5 : (t.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 2.0)) / 2.0
-            let x = phase * 2.2 - 0.6
-            Text(text)
-                .font(Violet.text(14))
-                .foregroundStyle(LinearGradient(stops: [
-                    .init(color: Violet.inkFaint, location: 0),
-                    .init(color: Violet.ink, location: 0.5),
-                    .init(color: Violet.inkFaint, location: 1)],
-                    startPoint: UnitPoint(x: x - 0.35, y: 0.5), endPoint: UnitPoint(x: x + 0.35, y: 0.5)))
-                .lineLimit(1)
-        }
     }
 }
 
@@ -1005,7 +973,7 @@ struct PlanCard: View {
         case .done:
             Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Violet.inkSoft)
         case .now:
-            AgentRing(mode: .build)
+            Circle().fill(Violet.ink).frame(width: 8, height: 8)
         case .next:
             Circle().strokeBorder(Violet.inkFaint, lineWidth: 1).padding(3)
         case .failed:
@@ -1230,6 +1198,16 @@ private struct BuildRow: View {
 
     private var steps: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if running {
+                HStack(spacing: 7) {
+                    AgentRing(mode: build.status == .queued ? .load : .build)
+                        .frame(width: 28, height: 28)
+                    Text(build.activity).font(Violet.text(14).weight(.medium))
+                        .foregroundStyle(Violet.inkSoft).lineLimit(1)
+                }
+                .padding(.leading, -5)
+                .accessibilityIdentifier("chat.build.activity")
+            }
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Text(build.displayTitle).font(Violet.text(16).weight(.medium)).foregroundStyle(Violet.ink)
                 Spacer(minLength: 0)
@@ -1298,7 +1276,7 @@ private struct BuildRow: View {
             }
         }
         // the card moves when a step comes or goes, never for each letter of code that arrives
-        .animation(Violet.spring, value: motion)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: motion)
         .sheet(isPresented: $showingStudio) {
             AppStudioSheet(
                 initialWorkspace: host.emulatorTenant?.studioWorkspaceURL,
@@ -1326,6 +1304,7 @@ private struct BuildRow: View {
 
     private var running: Bool { build.status == .running || build.status == .queued }
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var motion: String { "\(build.status)|\(build.steps.count)|\(build.installed)|\(build.code == nil)" }
     private var label: String {
         switch build.status {
@@ -1456,7 +1435,7 @@ private struct MissionBanner: View {
             .padding(.horizontal, 12)
             .frame(height: 30)
             .background(Violet.pill.fill(Violet.fill))
-            .animation(Violet.spring, value: stage)
+            .transaction { $0.animation = nil }
         }
         .padding(.leading, 18)
         .padding(.trailing, 12)

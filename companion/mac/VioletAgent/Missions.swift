@@ -576,6 +576,22 @@ final class MissionCatalog: ObservableObject {
         return map(try pages.flatMap { try decoder.decode([MissionIssue].self, from: $0) })
     }
 
+    // The issue feed has categories but no icon field. Use the same glyphs in
+    // discovery and Missions, with a category symbol for newly published work.
+    private static let symbols = [
+        "Sample Chopper": "waveform", "Sun Compass": "safari", "Weather Log": "cloud.sun",
+        "Metronome": "metronome", "Tone Telegraph": "dot.radiowaves.left.and.right",
+        "Spirograph": "scribble.variable", "Color Swatches": "paintpalette", "Flipbook": "book",
+        "Pixel Studio": "square.grid.3x3", "Text Art": "textformat", "Focus Timer": "timer",
+        "Battery Monitor": "battery.75percent", "Converter": "arrow.left.arrow.right",
+        "File Safety": "lock.doc", "Trusted Prompts": "checkmark.shield", "Screen Privacy": "eye.slash",
+        "Adaptive Night Light": "moon", "Sensor Frames": "viewfinder", "Store Metadata": "tag",
+        "App Sandbox": "shippingbox", "Home Search": "magnifyingglass", "Keyboard": "keyboard",
+        "Spacebar Cursor": "cursorarrow", "Quick Controls": "slider.horizontal.3", "Live Appearance": "circle.lefthalf.filled",
+        "Haptic Tuning": "waveform.path", "Crash History": "clock.arrow.circlepath",
+        "Seamless Voice Network Handoff": "antenna.radiowaves.left.and.right",
+    ]
+
     private static func map(_ issues: [MissionIssue]) -> [Mission] {
         var seen = Set<Int>()
         return issues.compactMap { item -> Mission? in
@@ -584,7 +600,7 @@ final class MissionCatalog: ObservableObject {
             let goal = item.section("Goal")
             let kind: Mission.Kind = category == .apps ? .apps : category == .security ? .security : .os
             return Mission(name: String(item.title.prefix(110)), kind: kind, points: item.points,
-                           text: String((summary.isEmpty ? goal : summary).prefix(340)), icon: category.icon,
+                           text: String((summary.isEmpty ? goal : summary).prefix(340)), icon: symbols[item.title] ?? Mission.all.first(where: { $0.name == item.title })?.icon ?? category.icon,
                            issue: item.number, goal: goal.isEmpty ? nil : String(goal.prefix(650)))
         }.sorted { $0.points > $1.points }
     }
@@ -639,54 +655,114 @@ extension MissionCatalog {
 }
 
 struct MissionChoices: View {
-    let category: MissionQuery
-    let send: (Mission) -> Bool
+    let result: MissionPage
+    let send: (Mission) -> Void
     let focusDraft: () -> Void
     @ObservedObject private var catalog = MissionCatalog.shared
-    @State private var page = 0
-    @State private var selected: String?
+    @State private var browsing: Int?
+
+    private var heading: String {
+        switch result.category {
+        case .all: return "Open missions"
+        case .apps: return "App missions"
+        case .os: return "OS missions"
+        case .security: return "Security missions"
+        }
+    }
 
     var body: some View {
-        let choices = catalog.choices(category)
-        let start = page * 3 < choices.count ? page * 3 : 0
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("Open missions").font(Violet.text(15).weight(.medium))
-                Spacer()
-                catalog.source
-            }
-            if let selected {
-                Label(selected, systemImage: "checkmark").font(Violet.text(14))
-            } else {
-                if choices.isEmpty { Text("No missions to show here.").foregroundStyle(Violet.inkSoft) }
-                ForEach(choices.dropFirst(start).prefix(3)) { mission in
-                    HStack(alignment: .top, spacing: 12) {
-                        Button {
-                            if selected == nil, send(mission) { selected = mission.name }
-                        } label: {
-                            VStack(alignment: .leading, spacing: 5) {
-                                Text(mission.name).font(Violet.text(14.5).weight(.medium)).foregroundStyle(Violet.ink)
-                                Text(mission.text).font(Violet.text(13)).foregroundStyle(Violet.inkSoft)
-                                    .lineLimit(3).fixedSize(horizontal: false, vertical: true)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                        }.buttonStyle(.plain).accessibilityHint("Send this mission to your agent")
-                        VStack(alignment: .trailing, spacing: 6) {
-                            Text("\(mission.points) pt").font(Violet.text(13).monospacedDigit())
-                            Link("Issue ↗", destination: mission.link).font(Violet.text(12))
-                        }.foregroundStyle(Violet.inkSoft)
-                    }
-                    .padding(16).background(Violet.fill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        let choices = catalog.choices(result.category)
+        let pageCount = MissionPage.pageCount(choices.count)
+        let page = (browsing ?? result.page) % pageCount
+        let offset = page * MissionPage.size
+        VStack(alignment: .leading, spacing: 10) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    Text(heading).fixedSize()
+                    Spacer(minLength: 0)
+                    catalog.source.fixedSize()
                 }
-                HStack(spacing: 8) {
-                    if choices.count > 3 {
-                        Button(start + 3 < choices.count ? "More choices" : "First choices") {
-                            page = start + 3 < choices.count ? page + 1 : 0
-                        }.buttonStyle(Pill(height: 34))
-                    }
-                    Button("My own idea", action: focusDraft).buttonStyle(Pill(height: 34))
-                }
+                VStack(alignment: .leading, spacing: 4) { Text(heading); catalog.source }
+            }.font(Violet.text(15.5).weight(.medium))
+            if choices.isEmpty {
+                Text("No open missions here. Try refreshing or choose another category.")
+                    .font(Violet.text(13)).foregroundStyle(Violet.inkSoft)
             }
-        }.onAppear { catalog.refresh() }
+            ForEach(choices.dropFirst(offset).prefix(MissionPage.size)) { mission in
+                MissionChoice(mission: mission) { send(mission) }
+            }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) { controls(page: page, count: pageCount) }
+                VStack(alignment: .leading, spacing: 8) { controls(page: page, count: pageCount) }
+            }
+        }
+        .accessibilityIdentifier("chat.missions")
+        .onAppear { catalog.refresh() }
+    }
+
+    @ViewBuilder private func controls(page: Int, count: Int) -> some View {
+        if count > 1 {
+            HStack(spacing: 8) {
+                Button { browsing = page - 1 } label: { Image(systemName: "chevron.left") }
+                    .buttonStyle(RoundKey(dark: false, size: 30)).disabled(page == 0)
+                    .accessibilityLabel("Previous missions")
+                Text("\(page + 1) of \(count)").font(Violet.text(12).monospacedDigit()).foregroundStyle(Violet.inkSoft)
+                Button(page + 1 < count ? "More missions" : "Back to first") { browsing = (page + 1) % count }
+                    .buttonStyle(Pill(height: 32))
+            }.fixedSize()
+        }
+        Button("My own idea", action: focusDraft).buttonStyle(Pill(height: 32)).fixedSize()
+    }
+}
+
+private struct MissionChoice: View {
+    let mission: Mission
+    let select: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Button(action: select) {
+                HStack(alignment: .top, spacing: 12) {
+                    Image(systemName: mission.icon)
+                        .font(.system(size: 15, weight: .regular)).foregroundStyle(Violet.ink)
+                        .frame(width: 34, height: 34).background(Violet.round.fill(Violet.fill))
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 7) {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Text(mission.name).font(Violet.text(15).weight(.medium)).foregroundStyle(Violet.ink)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 0)
+                            Text("\(mission.points) pt").font(Violet.text(13).monospacedDigit()).fixedSize()
+                                .foregroundStyle(Violet.inkSoft)
+                        }
+                        if !mission.text.isEmpty {
+                            Text(mission.text).font(Violet.text(13)).lineSpacing(2).foregroundStyle(Violet.inkSoft)
+                                .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Start this mission in a new chat")
+            HStack(spacing: 10) {
+                Link(destination: mission.link) {
+                    HStack(spacing: 4) {
+                        Text(mission.kind.rawValue + (mission.issue.map { " #\($0)" } ?? ""))
+                        Image(systemName: "arrow.up.right").font(.system(size: 10))
+                    }
+                }.buttonStyle(.plain).font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
+                    .accessibilityHint("View on GitHub")
+                Spacer(minLength: 0)
+                Button(mission.kind == .apps && !mission.openEnded ? "Build" : "Plan", action: select)
+                    .buttonStyle(Pill(kind: .dark, height: 29)).fixedSize()
+                    .accessibilityIdentifier("chat.mission.\(mission.id)")
+                    .accessibilityHint("Start \(mission.name) in a new chat")
+            }
+            .padding(.leading, 46)
+        }
+        .padding(14)
+        .background(Violet.raised, in: RoundedRectangle(cornerRadius: Violet.tile, style: .continuous))
+        .accessibilityElement(children: .contain)
     }
 }
