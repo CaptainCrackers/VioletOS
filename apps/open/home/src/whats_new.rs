@@ -1,5 +1,6 @@
-//! One-time "What's new" screen shown in Home on first start after an OTA update
-//! (and reopenable anytime from Settings › Updates).
+//! One-time "What's new" screen shown in Home on first start after an OTA update.
+//! (Home also opens it when the setting `ui.whatsnew` is "open", see `consume_reopen_request`;
+//! nothing on the phone sets that yet, so today it is seen once.)
 //!
 //! Layout (Studio, 360 × 800 logical points):
 //! - Plain white page (`GROUND`), black ink (`INK`), second lines at 56% (`SOFT`).
@@ -8,7 +9,8 @@
 //!   (reuses `update_card::draw_squiggly_icon`).
 //! - "VioletOS {version} · {date}": left 32, top 106, `SOFT`.
 //! - Up to 6 features starting at top 168, 32 in from both sides:
-//!   title 17/22 in ink, 4 under it one sentence 14/20 in `SOFT`,
+//!   title 17/22 in ink, 4 under it one sentence 14/20 in `SOFT` (Studio's sizes whatever look
+//!   is worn, `TITLE_STYLE` and `TEXT_STYLE`: the rows are set for them),
 //!   48 × 48 Studio marker picture on the right (`pixels-96.bin`), 20 from text.
 //!   Up to 4 features: 34 apart, the sentence in up to 3 lines (as when 3 was the most), so
 //!   a row is 86 high at most (22 + 4 + 3 × 20) and four end at 168 + 4 × 86 + 3 × 34 = 614.
@@ -23,7 +25,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
-use violet::faceplate::{self as fp, marks, parts, studio as st, Style, Typography};
+use violet::faceplate::{self as fp, look::STUDIO_TYPE, marks, parts, studio as st, Style, Typography};
 use violet::{Canvas, Rect};
 
 pub const NOTES_PATH: &str = "/etc/whats-new.json";
@@ -52,7 +54,11 @@ const ITEM_TEXT_W: f32 = ITEM_MARK_X - ITEM_MARK_GAP - PAD_X;
 const MAX_ITEMS: usize = 6;
 /// Up to this many features have room for a sentence in three lines; more have two.
 const ROOMY_ITEMS: usize = 4;
-
+/// A feature's title (17/22) and its sentence (14/20). These are Studio's sizes and not the worn
+/// look's: the rows below are measured for them, so with another look's larger type (20/24 and
+/// 15/20, or 24/28 and 17/24) two lines would hold less and a title would stand on its sentence.
+const TITLE_STYLE: Style = STUDIO_TYPE.title;
+const TEXT_STYLE: Style = STUDIO_TYPE.body;
 
 const ARRIVE_MS: f64 = 380.0;
 const DISMISS_MS: f64 = 320.0;
@@ -82,21 +88,21 @@ impl ReleaseNotes {
     /// or `"qemu"` treated as matching `"both"` / `"play"`), capped at 6 items: the first six
     /// that are for this phone, in the file's order.
     pub fn for_board(&self, board: &str) -> Vec<Feature> {
+        self.all_for_board(board).take(MAX_ITEMS).cloned().collect()
+    }
+
+    /// Every feature for `board`, however many.
+    fn all_for_board<'a>(&'a self, board: &str) -> impl Iterator<Item = &'a Feature> {
         let want = match board.trim().to_ascii_lowercase().as_str() {
             "moto" | "pure" | "moto-g-pure" => "pure",
             _ => "play",
         };
-        self.features
-            .iter()
-            .filter(|f| match f.phones.as_deref().map(str::trim) {
-                None | Some("") | Some("both") | Some("all") => true,
-                Some("play") | Some("fogona") => want == "play",
-                Some("pure") | Some("moto") => want == "pure",
-                Some(_) => false,
-            })
-            .take(MAX_ITEMS)
-            .cloned()
-            .collect()
+        self.features.iter().filter(move |f| match f.phones.as_deref().map(str::trim) {
+            None | Some("") | Some("both") | Some("all") => true,
+            Some("play") | Some("fogona") => want == "play",
+            Some("pure") | Some("moto") => want == "pure",
+            Some(_) => false,
+        })
     }
 }
 
@@ -111,14 +117,21 @@ pub fn load_notes_from(path: &Path, board: &str) -> Option<ReleaseNotes> {
     Some(notes)
 }
 
-pub fn detect_board() -> &'static str {
-    let dev = violet::sys("device");
-    let lower = dev.to_ascii_lowercase();
-    if lower.contains("pure") || lower.contains("moto-g-pure") {
+/// The board to filter the notes for, from the system's answer to `device`. The runtime says
+/// "Violet phone" on both handsets (and "QEMU"), so on a phone this is always "play": a handset's
+/// image carries the notes already filtered for its board and without `phones`
+/// (tools/whats_new_shared.py `pack_for_board`, from the board's build), and every feature in
+/// them is shown. Only a file packed whole (QEMU) is filtered here.
+pub fn board_of(device: &str) -> &'static str {
+    if device.to_ascii_lowercase().contains("pure") {
         "pure"
     } else {
         "play"
     }
+}
+
+pub fn detect_board() -> &'static str {
+    board_of(&violet::sys("device"))
 }
 
 pub fn load_notes() -> Option<ReleaseNotes> {
@@ -206,7 +219,7 @@ struct ItemRow {
 
 /// Where each feature stands (at most `MAX_ITEMS` of them), from `LIST_TOP` down.
 fn item_rows(f: &Typography, features: &[Feature]) -> Vec<ItemRow> {
-    let body_style = st::text_style();
+    let body_style = TEXT_STYLE;
     let shown = &features[..features.len().min(MAX_ITEMS)];
     let (max_lines, gap) = list_metrics(shown.len());
     let mut y = LIST_TOP;
@@ -315,7 +328,7 @@ impl Screen {
             size: 34.0,
             line: 40.0,
             tracking_em: -0.02,
-            ..fp::t().readout_xl
+            ..STUDIO_TYPE.readout_xl
         };
         f.label(cv, hero_style, "What\u{2019}s new", PAD_X, TITLE_Y + dy, st::INK);
 
@@ -325,11 +338,11 @@ impl Screen {
 
         // "VioletOS {version} · {date}"
         let sub = format!("VioletOS {} \u{00B7} {}", self.notes.version, self.notes.date);
-        f.label(cv, st::text_style(), &sub, PAD_X, SUB_Y + dy, st::SOFT);
+        f.label(cv, TEXT_STYLE, &sub, PAD_X, SUB_Y + dy, st::SOFT);
 
         // The features (`item_rows` has where each stands and its sentence in lines).
-        let title_style = fp::t().title;
-        let body_style = st::text_style();
+        let title_style = TITLE_STYLE;
+        let body_style = TEXT_STYLE;
         for (item, row) in self.notes.features.iter().zip(item_rows(f, &self.notes.features)) {
             let y = row.top + dy;
             parts::one_line(cv, f, title_style, &item.title, PAD_X, y, ITEM_TEXT_W, st::INK);
@@ -358,7 +371,8 @@ impl Screen {
     }
 }
 
-/// Check if Settings › Updates asked Home to reopen the What's new screen.
+/// Whether Home was asked to open the What's new screen again (the setting `ui.whatsnew` is
+/// "open"). Nothing on the phone sets it yet: Settings › Updates has no row for it.
 pub fn consume_reopen_request() -> bool {
     let asked = violet::sys("get ui.whatsnew");
     if asked.trim() == "open" {
@@ -372,6 +386,24 @@ pub fn consume_reopen_request() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use violet::faceplate::look;
+
+    /// The look the phones ship with (Studio), held for the test: on the Mac nothing reads it
+    /// from the system, and without this a test would run in the library's default look.
+    fn studio() -> std::sync::MutexGuard<'static, ()> {
+        let held = look::hold_worn();
+        look::wear(look::settings_from(look::PHONE_BASE));
+        assert!(st::on());
+        held
+    }
+
+    /// Studio, the look before it (QEMU's), and that one with large type.
+    fn looks() -> [(&'static str, look::Settings); 3] {
+        let large: Vec<(&str, &str)> = look::CLASSIC_PHONE_BASE.iter().copied().chain([("typeScale", "large")]).collect();
+        let large = look::settings_from(&large);
+        assert!(large.is("typeScale", "large"));
+        [("Studio", look::settings_from(look::PHONE_BASE)), ("classic", look::settings_from(look::CLASSIC_PHONE_BASE)), ("classic, large type", large)]
+    }
 
     fn sample_json() -> &'static str {
         r#"{
@@ -419,33 +451,82 @@ mod tests {
         all
     }
 
-    /// Version 20: six on the Moto G Play 2024, and the three of them the Moto G Pure has.
+    /// No shipped notes have more for one phone than the page shows, so the cap hides nothing,
+    /// and version 20 fills the page on the Moto G Play 2024. Only counts: the wording and the
+    /// order are the notes' own (image/whats-new), free to change without this test.
     #[test]
-    fn version_20_has_six_for_the_play_and_three_for_the_pure() {
-        let (_, notes) = shipped().into_iter().find(|(n, _)| *n == 20).expect("image/whats-new/v20.json");
-        let titles = |board: &str| notes.for_board(board).into_iter().map(|f| f.title).collect::<Vec<_>>();
-        let play = ["Your own system", "Try it first", "A way back", "USB access", "Official VioletOS", "Build progress"];
-        assert_eq!(titles("fogona"), play);
-        assert_eq!(titles("play"), play);
-        assert_eq!(titles("qemu"), play);
-        let pure = ["USB access", "Build progress", "Back to your mission"];
-        assert_eq!(titles("moto"), pure);
-        assert_eq!(titles("pure"), pure);
+    fn shipped_notes_have_no_more_than_the_page_shows() {
+        for (n, notes) in shipped() {
+            for board in ["play", "pure"] {
+                let uncapped = notes.all_for_board(board).count();
+                assert!(uncapped <= MAX_ITEMS, "v{n} has {uncapped} for {board}, the page shows {MAX_ITEMS}");
+                if n == 20 && board == "play" {
+                    assert_eq!(uncapped, 6, "version 20 on the Moto G Play 2024");
+                }
+            }
+        }
+    }
+
+    /// What the runtime answers to `device` (runtime/open/device.rs `device_label`): "Violet
+    /// phone" on both handsets. So Home cannot tell a Moto G Pure, and its image carries the
+    /// notes as the board's build packed them: its own features only, without `phones`.
+    #[test]
+    fn a_phone_shows_the_notes_its_image_was_packed_with() {
+        assert_eq!(board_of("Violet phone"), "play");
+        assert_eq!(board_of("Violet phone\n"), "play");
+        assert_eq!(board_of("QEMU"), "play");
+        assert_eq!(board_of(""), "play");
+        // As packed for a Moto G Pure: no `phones`, and all of it is shown.
+        let packed: ReleaseNotes = serde_json::from_str(
+            r#"{"version": "20", "date": "13 December", "features": [
+                {"title": "USB access", "line": "One.", "mark": "settings"},
+                {"title": "Back to your mission", "line": "Two.", "mark": "messages"}]}"#,
+        )
+        .unwrap();
+        let titles: Vec<String> = packed.for_board(board_of("Violet phone")).into_iter().map(|f| f.title).collect();
+        assert_eq!(titles, ["USB access", "Back to your mission"]);
+        // Packed whole (QEMU), a feature for the Moto G Pure only is not shown.
+        let mut whole: ReleaseNotes = serde_json::from_str(sample_json()).unwrap();
+        whole.features[0].phones = Some("pure".into());
+        assert!(!whole.for_board(board_of("QEMU")).iter().any(|f| f.title == "A new look"));
     }
 
     /// No shipped sentence is cut on either phone, and no title: with more than four features
     /// a sentence has two lines only.
     #[test]
     fn shipped_notes_are_shown_whole() {
+        let _held = look::hold_worn();
         let f = Typography::load();
-        for (n, notes) in shipped() {
-            for board in ["play", "pure"] {
-                let features = notes.for_board(board);
-                for (item, row) in features.iter().zip(item_rows(&f, &features)) {
-                    assert_eq!(row.lines.join(" "), item.line, "v{n} on {board}: \"{}\" is cut", item.title);
-                    assert_eq!(parts::one_line_text(&f, fp::t().title, &item.title, ITEM_TEXT_W), item.title, "v{n} on {board}: title cut");
+        // In every look: the page has Studio's sizes whatever is worn.
+        for (name, settings) in looks() {
+            look::wear(settings);
+            for (n, notes) in shipped() {
+                for board in ["play", "pure"] {
+                    let features = notes.for_board(board);
+                    for (item, row) in features.iter().zip(item_rows(&f, &features)) {
+                        assert_eq!(row.lines.join(" "), item.line, "v{n} on {board} in {name}: \"{}\" is cut", item.title);
+                        assert_eq!(parts::one_line_text(&f, TITLE_STYLE, &item.title, ITEM_TEXT_W), item.title, "v{n} on {board} in {name}: title cut");
+                    }
                 }
             }
+        }
+    }
+
+    /// The type is Studio's 17/22 and 14/20, the sizes the rows are measured for, and the same
+    /// rows in every look (the library's own default too, which no phone wears).
+    #[test]
+    fn the_rows_have_studio_s_type_in_every_look() {
+        let _held = studio();
+        let f = Typography::load();
+        assert_eq!((TITLE_STYLE.size, TITLE_STYLE.line), (17.0, ITEM_TITLE_H));
+        assert_eq!((TEXT_STYLE.size, TEXT_STYLE.line), (14.0, ITEM_LINE_H));
+        assert_eq!((fp::t().title, st::text_style()), (TITLE_STYLE, TEXT_STYLE), "Studio's own, as worn on the phone");
+        let six: Vec<Feature> = (0..6).map(|i| feature("Feature", if i % 2 == 0 { LONG } else { TWO }, "both")).collect();
+        let set = |f: &Typography| item_rows(f, &six).into_iter().map(|r| (r.top, r.height, r.lines)).collect::<Vec<_>>();
+        let in_studio = set(&f);
+        for (name, settings) in looks().into_iter().chain([("the default", look::Settings::default())]) {
+            look::wear(settings);
+            assert_eq!(set(&f), in_studio, "{name}");
         }
     }
 
@@ -456,6 +537,7 @@ mod tests {
     /// the next, and the last ends over the foot key with room to spare.
     #[test]
     fn up_to_six_features_fit_over_the_foot_key() {
+        let _held = studio();
         let f = Typography::load();
         let key_top = H - st::FOOT_BOTTOM - st::KEY_H;
         assert_eq!(key_top, 725.0);
@@ -469,7 +551,7 @@ mod tests {
             for (i, row) in rows.iter().enumerate() {
                 assert_eq!(row.lines.len(), lines, "{count} features");
                 assert!(row.lines[lines - 1].ends_with('\u{2026}'));
-                assert!(row.lines.iter().all(|l| f.width(st::text_style(), l) <= ITEM_TEXT_W));
+                assert!(row.lines.iter().all(|l| f.width(TEXT_STYLE, l) <= ITEM_TEXT_W));
                 assert!(row.height >= ITEM_MARK_SIDE, "the picture is inside its row");
                 if let Some(next) = rows.get(i + 1) {
                     assert!(row.top + row.height + 24.0 <= next.top, "{count} features: {i} and the next are too close");
@@ -489,6 +571,7 @@ mod tests {
     /// in up to three lines. Four are set the same.
     #[test]
     fn up_to_three_features_stand_where_they_did() {
+        let _held = studio();
         let f = Typography::load();
         let tops = |lines: &[&str]| {
             let features: Vec<Feature> = lines.iter().map(|l| feature("Feature", l, "both")).collect();
@@ -504,36 +587,40 @@ mod tests {
         assert_eq!(tops(&[LONG, LONG, LONG, LONG, LONG]), [(168.0, 66.0, 2), (268.0, 66.0, 2), (368.0, 66.0, 2), (468.0, 66.0, 2), (568.0, 66.0, 2)]);
     }
 
-    /// The page with six features, as a picture to look at:
-    /// `WHATS_NEW_PPM_DIR=/abs/path` writes `whats-new-v<N>-<board>.ppm` for every shipped
-    /// version there. Without it, this only draws them.
+    /// Every shipped page, drawn in each look, and as a picture to look at:
+    /// `WHATS_NEW_PPM_DIR=/abs/path` writes `whats-new-v<N>-<board>.ppm` there for every shipped
+    /// version as the phones show it (Studio). Without it, this only draws them.
     #[test]
     fn shipped_notes_draw() {
+        let _held = look::hold_worn();
         let f = Typography::load();
         let dir = std::env::var("WHATS_NEW_PPM_DIR").ok();
-        for (n, notes) in shipped() {
-            for board in ["play", "pure"] {
-                let mut notes = notes.clone();
-                notes.features = notes.for_board(board);
-                if notes.features.is_empty() {
-                    continue;
-                }
-                let t0 = Instant::now();
-                let scr = Screen::open(notes, None, t0);
-                let mut cv = Canvas::new(violet::W, violet::H);
-                scr.draw(&mut cv, &f, t0 + std::time::Duration::from_millis(400));
-                // Nothing of the list is under the key: the row over it is the page's white.
-                let kr = key_rect();
-                assert!((0..violet::W as i32).all(|x| cv.get(x, kr.y0 - 2) & 0xFFFFFF == 0xFFFFFF), "v{n} on {board}");
-                if let Some(dir) = &dir {
-                    let mut out = format!("P6\n{} {}\n255\n", violet::W, violet::H).into_bytes();
-                    for y in 0..violet::H as i32 {
-                        for x in 0..violet::W as i32 {
-                            let p = cv.get(x, y);
-                            out.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
-                        }
+        for (name, settings) in looks() {
+            look::wear(settings);
+            for (n, notes) in shipped() {
+                for board in ["play", "pure"] {
+                    let mut notes = notes.clone();
+                    notes.features = notes.for_board(board);
+                    if notes.features.is_empty() {
+                        continue;
                     }
-                    std::fs::write(format!("{dir}/whats-new-v{n}-{board}.ppm"), out).unwrap();
+                    let t0 = Instant::now();
+                    let scr = Screen::open(notes, None, t0);
+                    let mut cv = Canvas::new(violet::W, violet::H);
+                    scr.draw(&mut cv, &f, t0 + std::time::Duration::from_millis(400));
+                    // Nothing of the list is under the key: the row over it is the page's white.
+                    let kr = key_rect();
+                    assert!((0..violet::W as i32).all(|x| cv.get(x, kr.y0 - 2) & 0xFFFFFF == 0xFFFFFF), "v{n} on {board} in {name}");
+                    if let (Some(dir), "Studio") = (&dir, name) {
+                        let mut out = format!("P6\n{} {}\n255\n", violet::W, violet::H).into_bytes();
+                        for y in 0..violet::H as i32 {
+                            for x in 0..violet::W as i32 {
+                                let p = cv.get(x, y);
+                                out.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
+                            }
+                        }
+                        std::fs::write(format!("{dir}/whats-new-v{n}-{board}.ppm"), out).unwrap();
+                    }
                 }
             }
         }
@@ -555,6 +642,7 @@ mod tests {
 
     #[test]
     fn screen_renders_and_dismisses_cleanly() {
+        let _held = studio();
         let mut notes: ReleaseNotes = serde_json::from_str(sample_json()).unwrap();
         notes.features = notes.for_board("fogona");
         let t0 = Instant::now();

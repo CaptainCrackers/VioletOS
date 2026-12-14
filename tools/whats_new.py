@@ -9,7 +9,7 @@ Workflow (two LLM passes, never template-only):
   1. Range:     collect commits since the previous `os-v*` git tag (or `--since`).
   2. Draft:     ask an LLM (`codex` or `claude` CLI) for up to 6 owner-facing
                 changes per board, in plain sentence case (<= 75 chars each;
-                about 60 where one phone gets 5 or 6, which have two lines each).
+                about 66 where one phone gets 5 or 6, which have two lines each).
   3. Fact-check: run a second LLM pass with repo access to refute any claim that
                 does not exist, is unreachable on that phone, or misspells a label.
   4. Approve:   validate schema + Studio marks and save `image/whats-new/v<N>.json`.
@@ -38,23 +38,19 @@ import sys
 REPO = pathlib.Path(__file__).resolve().parent.parent
 OUT_DIR = REPO / "image" / "whats-new"
 
-from whats_new_shared import VALID_MARKS, MAX_LINE_CHARS, extract_json, run_llm_cli
+from whats_new_shared import VALID_MARKS, MAX_LINE_CHARS, BOARDS, for_board, extract_json, run_llm_cli
 
 VALID_PHONES = {"both", "play", "pure", "fogona", "moto"}
 # The phone's screen (apps/open/home/src/whats_new.rs): at most MAX_ITEMS features on one
 # phone. Up to ROOMY_ITEMS of them have a sentence in three lines; 5 and 6 have two lines of
-# about 30 characters, and a longer sentence is cut with an ellipsis. Home's own test
-# (`shipped_notes_are_shown_whole`, in `make test-unit`) measures the real text; the count
-# below only warns.
+# about 33 characters (14 pt in 228 points), and a longer sentence is cut with an ellipsis.
+# Home's own test (`shipped_notes_are_shown_whole`, in `make test-unit`) measures the real
+# text; the count below only warns. tools/test_whats_new.py holds MAX_ITEMS and ROOMY_ITEMS to
+# the screen's.
 MAX_ITEMS = 6
 ROOMY_ITEMS = 4
-TWO_LINE_CHARS = 60
-BOARDS = {"play": {"both", "play", "fogona"}, "pure": {"both", "pure", "moto"}}
-
-
-def for_board(features: list, board: str) -> list[dict]:
-    """The features one phone shows, as `ReleaseNotes::for_board` filters them (uncapped)."""
-    return [f for f in features if isinstance(f, dict) and str(f.get("phones", "both")).strip() in BOARDS[board]]
+# Two lines of about 33: of version 20's sentences one of 69 characters fits and another is cut.
+TWO_LINE_CHARS = 66
 
 
 def latest_os_tag() -> str | None:

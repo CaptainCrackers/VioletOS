@@ -1648,6 +1648,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
         ("test_collect", ["tools/shield-trainer/test_collect.py"], 12),
         ("pairing_selftest", ["tools/shield-trainer/pairing.py", "selftest"], 12),
         ("test_mac_whats_new", ["companion/mac/scripts/test_mac_whats_new.py"], 12),
+        ("test_whats_new", ["tools/test_whats_new.py"], 12),
         ("test_share", ["companion/mac/scripts/test_share.py"], 12),
         ("test_companion_accounts", ["companion/mac/scripts/test_companion_accounts.py"], 12),
         ("test_shield_models", ["companion/mac/scripts/test_shield_models.py"], 12),

@@ -827,10 +827,12 @@ def refresh_python_api(files):
             del files[name]
 
 
-def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=False):
+def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=False, board=None):
     """compress=True writes "VGZ1", the gzip length, then the gzip of the
     archive (the handset carries it compressed in its boot image's ramdisk).
-    `arch` is the programs' architecture: VIOLET_ARCH (aarch64) unless given."""
+    `arch` is the programs' architecture: VIOLET_ARCH (aarch64) unless given.
+    `board` ("play" or "pure", else VIOLET_WHATS_NEW_BOARD) is the handset whose features of
+    "What's new" are packed; without one the notes are packed whole (QEMU)."""
     arch = arch_of(arch)
     sys.path.insert(0, str(ROOT / "tools"))
     import build_python
@@ -1010,12 +1012,15 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
             base_commit = ""
     if base_commit:
         files["etc/violet-commit"] = (f"{base_commit}\n".encode(), 0o100444)
-    # Optional "What's new" release notes for Home (never fails a build if absent).
+    # Optional "What's new" release notes for Home (never fails a build if absent). A handset's
+    # image has only its board's features: the phone itself cannot tell which handset it is.
     wn_override = os.environ.get("VIOLET_WHATS_NEW_FILE", "").strip()
     sys_ver = os.environ.get("VIOLET_SYSTEM_VERSION", "").strip()
     wn_path = Path(wn_override) if wn_override else (ROOT / "image/whats-new" / f"v{sys_ver}.json" if sys_ver else None)
     if wn_path is not None and wn_path.is_file():
-        files["etc/whats-new.json"] = (wn_path.read_bytes(), 0o100444)
+        import whats_new_shared
+        wn_board = board or os.environ.get("VIOLET_WHATS_NEW_BOARD", "").strip() or None
+        files["etc/whats-new.json"] = (whats_new_shared.pack_for_board(wn_path.read_bytes(), wn_board), 0o100444)
     built = lambda name: f"apps/{name}" in files or any(k.startswith(f"apps/{name}/") for k in files)
     titles = [f"{a.name}\t{(a / 'app.txt').read_text().strip()}" for a in apps
               if (a / "app.txt").exists() and built(a.name)]
