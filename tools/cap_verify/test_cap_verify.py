@@ -13,8 +13,11 @@ import multiprocessing
 import os
 from pathlib import Path
 import re
+import sys
 import tempfile
 import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # run as a file: the imports below start at the repository
 
 from tools.cap_verify.capdl import export_capdl
 from tools.cap_verify.extract import ExprError, FogonaConfig, eval_c_expr, extract_fogona_graph, preprocess_c

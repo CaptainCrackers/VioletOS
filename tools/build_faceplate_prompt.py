@@ -48,7 +48,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SCALE = 2
 FONTS = ROOT / "apps/lib/violet/fonts/faceplate"
 TEXT = [chr(c) for c in range(0x20, 0x7f)] + ["’", "·"]
-KEYS = sorted(set("Allow" "Don’t allow" "Pair" "Cancel" "Share"))
+KEYS = sorted(set("Allow" "Don’t allow" "Pair" "Cancel" "Share" "Keep" "Not now"))
 CODE = {"’": 0x92, "·": 0xb7}
 PICTURES = ("compass", "maps", "bluetooth")
 # the card's picture (os/looks.css `.sy-ask fp-dots`, size lg: 64), device px

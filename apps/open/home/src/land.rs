@@ -160,7 +160,9 @@ pub fn ui_tree(home: &Home, s: &State) -> violet::faceplate::semantics::UiTreeSn
     if let Some(r) = home.mac_offer_rect() {
         let label = s.mac_offer.as_ref().map_or_else(|| "From your Mac".to_string(), |o| o.title.clone());
         elements.push(UiElement::from_rect("home.mac_offer_card", "card", label, r));
-        elements.push(UiElement::from_rect("home.mac_offer_dismiss", "button", "Dismiss", crate::mac_offer::dismiss_rect(r)));
+        if s.mac_offer.as_ref().is_none_or(|o| o.dismissible()) {
+            elements.push(UiElement::from_rect("home.mac_offer_dismiss", "button", "Dismiss", crate::mac_offer::dismiss_rect(r)));
+        }
     }
     if let Some(r) = home.build_rect() {
         elements.push(UiElement::from_rect("home.build_card", "card", "Build", r));

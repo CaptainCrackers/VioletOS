@@ -1,6 +1,6 @@
 """Rebuild B against an in-memory phone with Motorola's real slot-flag behaviour.
 
-Every successful write to a B partition opens boot_b (0x80 to 0x3b). Nothing
+Every successful write to a B partition opens boot_b (0x80, or 0x00 when new, to 0x3b). Nothing
 here invokes Fastboot or USB.
 """
 from contextlib import ExitStack, nullcontext
@@ -8,8 +8,9 @@ import hashlib
 import json
 from pathlib import Path
 import struct
+import sys
 import tempfile
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -50,7 +51,7 @@ class Fixture(unittest.TestCase):
         self.media['boot_b'] = violet(b'ancient').ljust(SIZE, b'\0')
         self.active, self.good_a, self.good_b, self.flag_b = 'a', 'yes', 'no', recover.CLOSED
         self.issues, self.ownership, self.storage, self.log = [], 'violet', 'dedicated', []
-        self.partial, self.running = [], ('_b/_b', '2')
+        self.partial, self.running, self.opens = [], ('_b/_b', '2'), True
         self.fault = lambda name, data: data
         self.authentic = lambda *args: {'fixture': True}
         stack.enter_context(patch.object(recover.os, 'fsync'))  # hundreds of fixture journals
@@ -104,7 +105,8 @@ class Fixture(unittest.TestCase):
         self.log.append(name)
         data = self.fault(name, Path(path).read_bytes())
         self.media[name] = data + self.media[name][len(data):]
-        self.flag_b = recover.OPEN
+        if self.opens and self.flag_b != recover.NEVER:  # an unused 0x00 stayed 0x00 on a real phone
+            self.flag_b = recover.OPEN
 
     def activate_slot_b(self, serial, record):
         record()
@@ -151,31 +153,67 @@ class RebuildTests(Fixture):
 
     def test_lost_connection_at_every_write_resumes_without_touching_a(self):
         total = len(self.step('plan', 'count')['writes'])
-        pristine, flag = dict(self.media), self.flag_b
-        for stop in range(total):
-            for half in (False, True) if stop in (0, 1, total - 1) else (stop % 2 == 0,):
-                with self.subTest(stop=stop, half=half):
-                    self.media, self.flag_b, self.log = dict(pristine), flag, []
+        old = dict(self.media)
+        new = dict(old, boot_b=bytes(SIZE))
+        # A cut can come before the write, inside it, or inside it before B is marked open.
+        cuts = [(old, recover.CLOSED, stop, half) for stop in range(total)
+                for half in ((False, True) if stop in (0, 1, total - 1) else (stop % 2 == 0,))]
+        cuts += [(media, flag, 0, 'unmarked') for media, flag in (
+            (old, recover.CLOSED), (new, recover.CLOSED), (new, recover.NEVER))]
+        cuts += [(new, recover.NEVER, stop, half) for stop in (0, 1, total - 1) for half in (False, True)]
+        for case, (pristine, flag, stop, half) in enumerate(cuts):
+            with self.subTest(flag=flag, stop=stop, half=half):
+                self.media, self.flag_b, self.log = dict(pristine), flag, []
 
-                    def fault(name, data):
-                        if len(self.flashed()) == stop + 1:
-                            if half:
-                                self.media[name] = data[:4096] + self.media[name][4096:]
-                                self.flag_b = recover.OPEN
-                            raise OSError('detached')
-                        return data
-                    self.fault = fault
-                    tag = f'{stop}-{half}'
-                    self.step('plan', 'p' + tag)
-                    with self.assertRaises(OSError):
-                        self.step('write', 'w' + tag, f'p{tag}/plan.json')
-                    journal = json.loads((self.root / f'w{tag}/writes.json').read_text())
-                    self.assertEqual(journal['in_progress'], self.flashed()[-1])
-                    self.assertFalse(journal['readback_verified'])
-                    self.fault = lambda name, data: data
-                    self.step('plan', 'q' + tag)
-                    self.assertTrue(self.step('write', 'x' + tag, f'q{tag}/plan.json')['readback_verified'])
-                    self.assertEqual({n for n in self.flashed() if n.endswith('_a')}, set())
+                def fault(name, data):
+                    if len(self.flashed()) == stop + 1:
+                        if half:
+                            self.media[name] = data[:4096] + self.media[name][4096:]
+                            self.flag_b = flag if half == 'unmarked' or flag == recover.NEVER else recover.OPEN
+                        raise OSError('detached')
+                    return data
+                self.fault = fault
+                tag = str(case)
+                self.step('plan', 'p' + tag)
+                with self.assertRaises(OSError):
+                    self.step('write', 'w' + tag, f'p{tag}/plan.json')
+                journal = json.loads((self.root / f'w{tag}/writes.json').read_text())
+                self.assertEqual(journal['in_progress'], self.flashed()[-1])
+                self.assertFalse(journal['readback_verified'])
+                self.fault = lambda name, data: data
+                self.step('plan', 'q' + tag)
+                self.assertTrue(self.step('write', 'x' + tag, f'q{tag}/plan.json')['readback_verified'])
+                self.assertEqual({n for n in self.flashed() if n.endswith('_a')}, set())
+
+    def test_unused_b_accepts_only_our_own_writes(self):
+        self.flag_b, self.media['boot_b'] = recover.NEVER, bytes(SIZE)
+        blank = dict(self.media)
+        for name, data in (('boot_b', violet(b'ancient').ljust(SIZE, b'\0')), ('modem_b', self.media['modem_a']),
+                           ('tz_b', self.media['tz_a'][:4096] + bytes(SIZE - 4096))):
+            self.media[name] = data
+            with self.subTest(name):
+                self.assertIn('B holds data without the approved image', self.step('plan', name)['blockers'])
+            self.media = dict(blank)
+        # The flag never changes. The approved image alone lets a stopped fill continue without it.
+        self.media['boot_b'] = self.new.ljust(SIZE, b'\0')
+        self.media['tz_b'] = self.media['tz_a'][:4096] + bytes(SIZE - 4096)
+        names = [w['partition'] for w in self.step('plan', 'resumed')['writes']]
+        self.assertNotIn('boot_b', names)
+        self.assertEqual((names[-1], len(names)), ('abl_b', 23))
+        self.media['tz_b'] = b'?' * SIZE
+        self.assertIn('tz_b has unknown nonblank contents', self.step('plan', 'foreign')['blockers'])
+        self.media = dict(blank)
+        self.step('plan', 'plan')
+        self.assertTrue(self.step('write', 'write', 'plan/plan.json')['readback_verified'])
+        self.assertEqual(self.flag_b, recover.NEVER)
+        self.assertEqual(self.step('activate', 'go', 'write/after.json', accept_first_boot_risk=True)['current-slot'], 'b')
+
+    def test_unbootable_b_must_still_be_opened_by_its_first_write(self):
+        self.opens = False
+        self.step('plan', 'plan')
+        with self.assertRaisesRegex(RepairError, 'did not open B|not reopened'):
+            self.step('write', 'write', 'plan/plan.json')
+        self.assertEqual(self.flashed(), ['boot_b'])
 
     def test_healthy_finished_b_has_nothing_to_write(self):
         self.full_write()
@@ -289,9 +327,12 @@ class RebuildTests(Fixture):
         with patch.object(self, 'activate_slot_b', lost), self.assertRaises(OSError):
             self.step('activate', 'one', 'write/after.json', accept_first_boot_risk=True)
         # A later verified write must not reset the once-only rule.
-        self.step('plan', 'later')
-        with self.assertRaisesRegex(RepairError, 'already attempted'):
-            self.step('write', 'later-write', 'later/plan.json')
+        audits = self.log.count('audit')
+        for step, reviewed in (('plan', None), ('write', 'plan/plan.json')):
+            with self.assertRaisesRegex(RepairError, 'already attempted'):
+                self.step(step, 'later-' + step, reviewed)
+        # Not even a RAM boot is safe while a switch may be half done.
+        self.assertEqual(self.log.count('audit'), audits)
         (self.root / 'copy/writes.json').write_bytes((self.root / 'write/writes.json').read_bytes())
         with self.assertRaisesRegex(RepairError, 'already attempted'):
             self.step('activate', 'again', 'copy/after.json', accept_first_boot_risk=True)
@@ -361,7 +402,7 @@ class RebuildTests(Fixture):
 
 
 class SourceAuthentication(unittest.TestCase):
-    def run_signatures(self, tail=b'', avbtool=None):
+    def run_signatures(self, tail=b'', avbtool=None, stock=False):
         with tempfile.TemporaryDirectory() as folder, patch.dict(recover.BLOCKS, dict.fromkeys(recover.BLOCKS, 3)):
             folder = Path(folder)
             images = {part: bytes([i + 1]) * 5000 for i, part in enumerate(recover.FIRMWARE)}
@@ -373,7 +414,7 @@ class SourceAuthentication(unittest.TestCase):
                 report['parts'].append(dict(name=part + '_a', blocks=3, head=data[:4096].hex()))
                 report['backups'][part + '_a'] = dict(path=str(path.resolve()), bytes=SIZE, sha256=recover.sha(data))
             with patch.object(recover.repair, 'factory_images', lambda _: images):
-                return recover.signatures(folder, report, 'fixture.zip', avbtool)
+                return recover.signatures(folder, report, 'fixture.zip', avbtool, stock)
 
     def test_exact_pinned_release_needs_no_other_evidence(self):
         self.assertEqual(self.run_signatures(), {'pinned_release': recover.repair.FACTORY_SHA256})
@@ -384,12 +425,142 @@ class SourceAuthentication(unittest.TestCase):
         with self.assertRaisesRegex(RepairError, 'Unexpected avbtool'):
             self.run_signatures(b'x', __file__)
 
+    def test_stock_boot_check_reaches_the_avb_reader(self):
+        asked = []
+
+        def analyze(directory, serial, firmware, stock):
+            asked.append(stock)
+            if stock:
+                raise ValueError('boot differs from signed hash')
+            return dict(slot_a=dict(rollback_indices=[1, 1], payloads={}), build=recover.repair.JUNE_BUILD)
+        readers = dict(fogona_mbn_evidence=SimpleNamespace(verify=lambda *a: dict(verified_signatures=['oem'])),
+                       fogona_avb_evidence=SimpleNamespace(analyze=analyze))
+        with tempfile.TemporaryDirectory() as folder, patch.dict(sys.modules), patch.object(
+                recover, 'importlib', SimpleNamespace(import_module=readers.__getitem__, reload=lambda m: m)):
+            tool = Path(folder) / 'avbtool.py'
+            tool.write_bytes(b'pass')
+            with patch.object(recover, 'AVBTOOL_SHA256', recover.sha(b'pass')):
+                self.assertEqual(self.run_signatures(b'x', tool)['build'], recover.repair.JUNE_BUILD)
+                with self.assertRaisesRegex(RepairError, 'boot differs'):
+                    self.run_signatures(b'x', tool, True)
+        self.assertEqual(asked, [False, True])
+
     def test_low_disk_space_stops_before_the_phone_is_used(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(
                 recover.shutil, 'disk_usage', lambda _: SimpleNamespace(free=2 << 30)):
             recover.require_space(folder)
             with self.assertRaisesRegex(RepairError, 'GiB free'):
                 recover.require_space(folder, writing=True)
+
+
+class SignedBuild(unittest.TestCase):
+    """The real AVB rules over a small model of avbtool's records, with real hashes."""
+
+    def setUp(self):
+        class Record:
+            def __init__(self, **fields):
+                vars(self).update(fields)
+
+            def encode(self):
+                return repr((type(self).__name__, sorted(vars(self).items()))).encode() + b'\n'
+
+        class Words(Record):
+            def __init__(self, raw=None, **fields):
+                names = type(self).names
+                super().__init__(**(fields or dict(zip(names, struct.unpack_from(f'<{len(names)}Q', raw)))))
+
+            def encode(self):
+                values = [getattr(self, name) for name in type(self).names]
+                return struct.pack(f'<{len(values)}Q', *values).ljust(type(self).size, b'\0')
+        self.avb = ModuleType('avbtool')
+        for name in ('Hash', 'Hashtree', 'Property', 'ChainPartition'):
+            setattr(self.avb, f'Avb{name}Descriptor', type(name, (Record,), {}))
+        self.avb.AvbFooter = type('Footer', (Words,), dict(
+            names=('original_image_size', 'vbmeta_offset', 'vbmeta_size'), size=64))
+        self.avb.AvbVBMetaHeader = type('Header', (Words,), dict(
+            names=('flags', 'algorithm_type', 'authentication_data_block_size', 'descriptors_offset',
+                   'descriptors_size', 'auxiliary_data_block_size'), size=256))
+        self.records = {}
+        self.avb.parse_descriptors = lambda raw: [self.records[line] for line in raw.split(b'\n') if line]
+        modules = patch.dict(sys.modules, avbtool=self.avb)
+        modules.start()
+        self.addCleanup(modules.stop)
+        sys.modules.pop('fogona_avb_evidence', None)
+        import fogona_avb_evidence
+        self.evidence = fogona_avb_evidence
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.repeated = []
+        self.names = dict(fogona_avb_evidence.JUNE)
+        self.names['vbmeta', 'com.android.build.product.fingerprint'] = b'another name, also in the real build'
+
+    def phone(self, change=lambda images: None):
+        images, top = {}, []
+        for part in sorted(self.evidence.PAYLOADS | {'boot'}):
+            payload = part.encode() * 1000
+            record = self.avb.AvbHashDescriptor(
+                partition_name=part, image_size=len(payload), salt=b'salt', hash_algorithm='sha256',
+                digest=hashlib.sha256(b'salt' + payload).digest())
+            line = record.encode()
+            self.records[line.strip()] = record
+            top.append(record)
+            header = self.avb.AvbVBMetaHeader(
+                flags=0, algorithm_type=0, authentication_data_block_size=0, descriptors_offset=0,
+                descriptors_size=len(line), auxiliary_data_block_size=len(line)).encode()
+            blob = header + line
+            footer = self.avb.AvbFooter(original_image_size=len(payload), vbmeta_offset=16384, vbmeta_size=len(blob))
+            images[part] = bytearray((payload.ljust(16384, b'\0') + blob).ljust(24512, b'\0') + footer.encode())
+        tables = dict(vbmeta=top + [self.avb.AvbChainPartitionDescriptor(
+            partition_name='vbmeta_system', public_key=b'child', rollback_index_location=2)], vbmeta_system=[])
+        for (table, key), value in [*self.names.items(), *self.repeated]:
+            tables[table].append(self.avb.AvbPropertyDescriptor(key=key, value=value))
+        images.update({name: bytearray(name.encode()) for name in tables})
+        change(images)
+        report = dict(serial='TESTONLY', backups={})
+        for part, data in images.items():
+            (self.root / (part + '_a.before.bin')).write_bytes(data)
+            report['backups'][part + '_a'] = dict(bytes=len(data), sha256=recover.sha(data))
+        (self.root / 'report.json').write_text(json.dumps(report))
+        keys = dict(vbmeta=b'root', vbmeta_system=b'child')
+        return images, lambda raw: (keys[raw.decode()], SimpleNamespace(rollback_index=1), tables[raw.decode()])
+
+    def analyze(self, change=lambda images: None, stock=True):
+        images, metadata = self.phone(change)
+        with patch.object(self.evidence, 'signed_metadata', metadata), patch.object(
+                self.evidence.repair, 'factory_images', lambda _: images):
+            return self.evidence.analyze(self.root, 'TESTONLY', 'fixture.zip', stock)
+
+    def test_stock_boot_is_authenticated_like_the_other_signed_images(self):
+        result = self.analyze()
+        self.assertEqual(result['build'], recover.repair.JUNE_BUILD)
+        self.assertIn('boot', result['slot_a']['payloads'])
+        self.assertNotIn('boot', self.analyze(stock=False)['slot_a']['payloads'])
+
+        def flip(part, at):
+            def change(images):
+                images[part][at] ^= 1
+            return change
+        # Payload, blank gap, unsigned footer metadata and footer.
+        for at in (10, 16000, 16384, 16700, 24000, 24513):
+            with self.subTest(at=at), self.assertRaises((ValueError, KeyError)):
+                self.analyze(flip('boot', at))
+        self.analyze(flip('boot', 10), stock=False)  # Violet's own image is there during recover
+        with self.assertRaisesRegex(ValueError, 'init_boot'):
+            self.analyze(flip('init_boot', 10), stock=False)
+
+    def test_only_the_reviewed_june_names_are_accepted(self):
+        good = dict(self.names)
+        for name in self.evidence.JUNE:
+            for value in (None, good[name].replace(b'-14/', b'-15/')):
+                self.names = {k: v for k, v in good.items() if k != name}
+                if value:
+                    self.names[name] = value
+                with self.subTest(name=name, value=value), self.assertRaisesRegex(ValueError, 'reviewed'):
+                    self.analyze(stock=False)
+        self.names, self.repeated = good, [(name, b'a second, conflicting value')]
+        with self.assertRaisesRegex(ValueError, 'reviewed'):
+            self.analyze(stock=False)
 
 
 if __name__ == '__main__':

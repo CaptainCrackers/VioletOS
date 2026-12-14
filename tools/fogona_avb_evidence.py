@@ -16,6 +16,12 @@ import fogona_repair as repair
 
 METADATA = ('vbmeta', 'vbmeta_system')
 PAYLOADS = set(repair.AUXILIARY) - set(METADATA)
+# The keys sign every release. These signed names admit only the June 2025 build.
+JUNE = {('vbmeta', f'com.android.build.{part}.fingerprint'):
+        b'motorola/fogona/fogona:13/U1TF34.100-35-14/98d43:user/release-keys'
+        for part in ('boot', 'init_boot', 'vendor_boot', 'recovery', 'dtbo')}
+JUNE['vbmeta_system', 'com.android.build.system.fingerprint'] = (
+    b'motorola/fogona_g/msi:14/U1TF34M.100-35-14/1082f4:user/release-keys')
 
 
 def require(condition, message):
@@ -49,7 +55,12 @@ def chain(images):
     require(len(links) == 1 and links[0].partition_name == 'vbmeta_system'
             and links[0].public_key == child_key and links[0].rollback_index_location == 2,
             'Unrecognized vbmeta_system chain')
-    return key, child_key, descriptors, dict(
+    names = {}
+    for table, entries in (('vbmeta', descriptors), ('vbmeta_system', child_descriptors)):
+        for d in entries:
+            if isinstance(d, avb.AvbPropertyDescriptor):
+                names.setdefault((table, d.key), []).append(d.value)
+    return key, child_key, descriptors, names, dict(
         root_key_sha256=sha(key), system_key_sha256=sha(child_key),
         rollback_indices=[top.rollback_index, system.rollback_index],
         system_chain_rollback_location=links[0].rollback_index_location,
@@ -90,7 +101,13 @@ def verify_payload(data, desc, signed):
                 full_partition_sha256=sha(data), unsigned_footer_descriptors_match=True)
 
 
-def analyze(directory, serial, firmware):
+def require_june(names):
+    for name, value in JUNE.items():
+        require(names.get(name) == [value], f'{name[1]} is not the reviewed {repair.JUNE_BUILD} release')
+
+
+def analyze(directory, serial, firmware, stock=False):
+    """stock also requires Android's own signed boot image on A."""
     report = json.loads((directory / 'report.json').read_text())
     require(report['serial'] == serial, 'Wrong backup serial')
     images = {}
@@ -101,18 +118,19 @@ def analyze(directory, serial, firmware):
         require(len(data) == backup['bytes'] and sha(data) == backup['sha256'],
                 f'{part} backup changed')
         images[name] = data
-    ref_key, ref_child, _, reference = chain(repair.factory_images(firmware))
-    key, child, descriptors, source = chain(images)
+    ref_key, ref_child, _, _, reference = chain(repair.factory_images(firmware))
+    key, child, descriptors, names, source = chain(images)
     require((key, child) == (ref_key, ref_child), 'AVB keys differ from the pinned factory ZIP')
+    require_june(names)
     hashes = [d for d in descriptors if isinstance(d, avb.AvbHashDescriptor)]
     lookup = {d.partition_name: d for d in hashes}
     require(len(hashes) == len(lookup) and set(lookup) == PAYLOADS | {'boot'},
             'Unexpected signed hash descriptor set')
     signed = {d.encode() for d in descriptors}
-    source['payloads'] = {p: verify_payload(images[p], lookup[p], signed) for p in sorted(PAYLOADS)}
+    source['payloads'] = {p: verify_payload(images[p], lookup[p], signed) for p in sorted(PAYLOADS | ({'boot'} if stock else set()))}
     source['boot_matches_stock_hash'] = hash_matches(images['boot'], lookup['boot'])
     return dict(serial=serial, factory_zip_sha256=repair.FACTORY_SHA256, reference=reference,
-                slot_a=source, keys_match=True, scope='AVB auxiliaries only. No bootability verdict.')
+                build=repair.JUNE_BUILD, slot_a=source, keys_match=True, scope='AVB auxiliaries only. No bootability verdict.')
 
 
 def main():

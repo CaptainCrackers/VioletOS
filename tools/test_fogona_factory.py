@@ -164,7 +164,7 @@ class FactoryHandoff(unittest.TestCase):
         with self.assertRaisesRegex(factory.repair.RepairError, 'Quarantine'):
             factory.handoff_ranges(report, images, {'a': b'A'*8192, 'b': b'B'*8192})
 
-    def bundle_fixture(self, directory, *, key_id=1, version=18, note_version=18):
+    def bundle_fixture(self, directory, *, key_id=1, version=18, note_version=18, mark=b''):
         import ota_bundle
         sign = ota_bundle.sign
         key = sign.developer_key(Path(directory))
@@ -175,13 +175,15 @@ class FactoryHandoff(unittest.TestCase):
         kernel[64:72] = b'FGIMAGE1'
         kernel[160:172] = ota_bundle.VERSION_NOTE
         struct.pack_into('<2I', kernel, 172, note_version, note_version ^ 0xffffffff)
+        kernel[512:512 + len(mark)] = mark
         kernel[72:104] = hashlib.sha256(kernel[:72]+bytes(32)+kernel[104:]).digest()
         header = bytearray(4096)
         header[:8] = b'ANDROID!'
         struct.pack_into('<4I', header, 8, len(kernel), 0, 0, 1584)
         struct.pack_into('<I', header, 40, 4)
         image = bytes(header + kernel)
-        data = ota_bundle.bundle(signer, version, ota_bundle.LAYOUT_ANDROID_V4, image, check_version=False)
+        with patch.object(ota_bundle, 'TEST_MARK', b'signed by something older'):
+            data = ota_bundle.bundle(signer, version, ota_bundle.LAYOUT_ANDROID_V4, image, check_version=False)
         path = Path(directory) / 'test.vota'
         path.write_bytes(data)
         return path, image, public
@@ -206,6 +208,14 @@ class FactoryHandoff(unittest.TestCase):
             path, image, public = self.bundle_fixture(directory)
             with self.assertRaisesRegex(ValueError, 'signature'):
                 factory.release_image(path)
+
+    def test_a_test_image_is_no_release_whoever_signed_it(self):
+        import ota_bundle
+        with tempfile.TemporaryDirectory() as directory:
+            path, image, test_root = self.bundle_fixture(directory, mark=ota_bundle.TEST_MARK)
+            with patch.object(ota_bundle.sign, 'public_point', return_value=test_root):
+                with self.assertRaisesRegex(factory.repair.RepairError, 'test image'):
+                    factory.release_image(path)
 
     def test_signed_version_mismatch_is_rejected(self):
         import ota_bundle

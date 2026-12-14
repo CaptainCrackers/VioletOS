@@ -2,7 +2,7 @@
 """Self-check & perturbation proof for the Non-Fragile Human-UI Eval Harness.
 
 Safe & read-only with respect to all running apps and devices:
-1. Compiles `violet_ax_driver.swift` with `swiftc -O` and verifies AX trust + daemon latency.
+1. With `--live-ax` only: compiles `violet_ax_driver.swift` with `swiftc -O` and verifies AX trust + daemon latency.
 2. Tests pure-Python PNG decode + HSV tile color classification under tile reordering,
    scroll offset, rounded corners, dark label text, icon artwork, and 2x PhoneLink downsampling.
 3. Tests state-driven `wait_until` (zero `sleep(N)`) and timeout diagnostics.
@@ -15,7 +15,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import socket
+import sys
 import tempfile
 import threading
 import time
@@ -272,12 +274,18 @@ def test_panel_actions_without_live_ui() -> None:
 
 
 def test_ax_driver_compile_and_daemon() -> None:
+    if sys.platform != "darwin" or not shutil.which("swiftc"):
+        print("[SKIP] Swift AX driver: needs macOS and swiftc")
+        return
     with MacAXClient(app_name="Finder") as ax:
         t0 = time.monotonic()
         trust = ax.check_trust()
         t1 = time.monotonic()
         trust2 = ax.check_trust()
         t2 = time.monotonic()
+        if trust.get("ok") is True and trust.get("trusted") is False:
+            print("[SKIP] Swift AX driver: this process has no Accessibility access")
+            return
         assert trust.get("ok") is True and trust.get("trusted") is True, f"AX not trusted: {trust}"
         wins = ax.windows()
         assert isinstance(wins, list)
@@ -291,12 +299,17 @@ def test_ax_driver_compile_and_daemon() -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--no-live-ax", action="store_true", help="Run isolated tests without querying any running application")
+    # make test-unit runs this file with no arguments: the default must not compile and run
+    # a driver from /tmp or query the applications on the developer's screen.
+    parser.add_argument("--live-ax", action="store_true", help="Also compile the Swift AX driver and query Finder through Accessibility")
+    parser.add_argument("--no-live-ax", action="store_true", help="The default; kept for old command lines")
     args = parser.parse_args()
     test_color_and_layout_perturbation()
     test_wait_until()
     test_mock_uds_control_client()
     test_panel_actions_without_live_ui()
-    if not args.no_live_ax:
+    if args.live_ax and not args.no_live_ax:
         test_ax_driver_compile_and_daemon()
+    else:
+        print("[SKIP] Swift AX driver: live step, run with --live-ax")
     print("ALL UI EVAL HARNESS TESTS PASSED")

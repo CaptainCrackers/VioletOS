@@ -268,21 +268,28 @@ struct ModelPill: View {
     @State private var folded = false
 
     private var provider: ModelChoice? { models.first(where: \.selected) }
-    private var model: ModelChoice? { choices?.models.first(where: \.selected) }
 
     var body: some View {
-        Button { folded = false; open.toggle() } label: {
+        Button { folded = false; open.toggle(); if open { choices?.opened() } } label: {
             HStack(spacing: 5) {
-                Text(provider?.name ?? "Violet").lineLimit(1).fixedSize()
-                if let model {
-                    Text(model.name).foregroundStyle(Violet.inkSoft).lineLimit(1).truncationMode(.tail)
+                let name = provider?.name ?? "Violet"
+                if let model = choices?.keyLabel {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 5) {
+                            Text(name)
+                            Text(model).foregroundStyle(Violet.inkSoft)
+                        }.fixedSize()
+                        Text(ModelDecision.shortKey(name, model)).lineLimit(1).truncationMode(.tail)
+                    }
+                } else {
+                    Text(name).lineLimit(1).fixedSize()
                 }
                 Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Violet.inkSoft)
             }
         }
         .buttonStyle(ComposerQuietKey())
         .disabled(models.isEmpty)
-        .help("Who answers")
+        .help(([provider?.name, choices?.keyLabel].compactMap { $0 } + ["answers"]).joined(separator: " "))
         .popover(isPresented: $open, arrowEdge: .top) {
             ModelMenu(models: models, choices: choices, inChat: inChat, pick: pick, add: add, folded: $folded) { open = false }
         }
@@ -315,15 +322,13 @@ struct ModelMenu: View {
                 Text("Answered by").font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft)
                     .padding(.horizontal, 12).padding(.bottom, 6)
                 ForEach(models) { m in
-                    let hasModels = m.selected && !(choices?.models.isEmpty ?? true)
+                    let hasModels = m.selected && choices != nil
                     Button {
-                        if m.selected, hasModels {
-                            withAnimation(Violet.spring) { folded.toggle() }
-                        } else if m.selected {
-                            // A paired handset may still have its previous assistant.
-                            // Reapply the selection without leaving the current chat.
-                            if m.id == "bro" || m.id == "local" { pick(m.id) }
-                            close()
+                        if m.selected {
+                            // A paired handset may still have its previous assistant: the choice is sent to it again,
+                            // without leaving the current chat and without ever being refused.
+                            pick(m.id)
+                            if hasModels { withAnimation(Violet.spring) { folded.toggle() } } else { close() }
                         } else if inChat {
                             withAnimation(Violet.spring) { confirming = confirming == m.id ? nil : m.id }
                         } else {
@@ -331,7 +336,7 @@ struct ModelMenu: View {
                             close()
                         }
                     } label: {
-                        MenuLine(name: m.name, line: m.line, on: m.selected, trail: Self.place(of: m.id))
+                        MenuLine(name: m.name, line: m.line, on: m.selected, trail: m.unavailable ? "Unavailable" : Self.place(of: m.id))
                     }
                     .buttonStyle(MenuRow())
                     if confirming == m.id {
@@ -356,18 +361,7 @@ struct ModelMenu: View {
                     }
                     // the chosen provider's models, one step in, opened under it
                     if hasModels, !folded, let choices {
-                        VStack(alignment: .leading, spacing: 0) {
-                            ForEach(choices.models) { c in
-                                Button {
-                                    choices.pick(c.id)
-                                    close()
-                                } label: {
-                                    MenuLine(name: c.name, line: "", on: c.selected, small: true)
-                                }
-                                .buttonStyle(MenuRow())
-                                .help(c.line)
-                            }
-                        }
+                        ModelRows(choices: choices, close: close)
                         .padding(.leading, 14)
                         .transition(.opacity.combined(with: .move(edge: .top)))
                     }
@@ -395,18 +389,73 @@ struct ModelMenu: View {
     }
 }
 
+/// The chosen provider's models, what there is to know about them, and when the list was checked.
+private struct ModelRows: View {
+    let choices: ModelOptions
+    let close: () -> Void
+    /// more than this many scroll
+    private static let most = 6
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if let heading = choices.heading { note(heading) }
+            if choices.models.count > Self.most {
+                ScrollView { rows }.frame(height: 290)
+            } else { rows }
+            ForEach(choices.notes, id: \.self) { note($0) }
+            if choices.status != nil || choices.refresh != nil {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    if let status = choices.status {
+                        Text(status).foregroundStyle(Violet.inkFaint).fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 0)
+                    if let refresh = choices.refresh {
+                        Button("Refresh models", action: refresh).buttonStyle(.plain).foregroundStyle(Violet.ink).fixedSize()
+                            .accessibilityIdentifier("composer.refresh_models")
+                    }
+                }
+                .font(Violet.text(11.5))
+                .padding(.horizontal, 12).padding(.vertical, 6)
+            }
+        }
+    }
+
+    private var rows: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(choices.models) { c in
+                Button {
+                    choices.pick(c.id)
+                    close()
+                } label: {
+                    MenuLine(name: c.name, line: c.line, on: c.selected, small: true, trail: c.unavailable ? "Unavailable" : "")
+                        .opacity(c.unavailable ? 0.6 : 1)
+                }
+                .buttonStyle(MenuRow())
+            }
+        }
+    }
+
+    private func note(_ text: String) -> some View {
+        Text(text).font(Violet.text(11.5)).foregroundStyle(Violet.inkSoft)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 12).padding(.vertical, 4)
+    }
+}
+
 /// How hard it thinks, as its own key in the composer's row: a gauge whose needle shows the level, and a menu of
 /// the levels, each with what it means.
 struct ThinkingKey: View {
     let thinking: ThinkingChoice
     @State private var open = false
 
-    /// the needle rises with the level
+    /// the needle rises with the level; a level the model does not offer has no place on the gauge
     private var symbol: String {
-        let i = thinking.levels.firstIndex { $0.id == thinking.selected } ?? 0
-        let steps = ["0percent", "33percent", "50percent", "67percent", "100percent"]
-        let step = thinking.levels.count <= 1 ? 2 : Int((Double(i) / Double(thinking.levels.count - 1) * 4).rounded())
-        return "gauge.with.dots.needle." + steps[min(4, max(0, step))]
+        guard let step = thinking.needle else { return "exclamationmark.circle" }
+        return "gauge.with.dots.needle." + ["0percent", "33percent", "50percent", "67percent", "100percent"][step]
+    }
+    private var name: String {
+        guard let level = thinking.current else { return "Not set" }
+        return level.unavailable ? "\(level.name), unavailable" : level.name
     }
 
     var body: some View {
@@ -414,8 +463,8 @@ struct ThinkingKey: View {
             Image(systemName: symbol).contentTransition(.symbolEffect(.replace))
         }
         .buttonStyle(RoundKey(dark: false))
-        .help("Thinking: \(thinking.current?.name ?? "")")
-        .accessibilityLabel("Thinking, \(thinking.current?.name ?? "")")
+        .help("Thinking: \(name)")
+        .accessibilityLabel("Thinking, \(name)")
         .popover(isPresented: $open, arrowEdge: .top) {
             ThinkingMenu(thinking: thinking) { open = false }
         }
@@ -436,7 +485,9 @@ struct ThinkingMenu: View {
                         thinking.pick(level.id)
                         close()
                     } label: {
-                        MenuLine(name: level.name, line: level.line, on: level.id == thinking.selected)
+                        MenuLine(name: level.name, line: level.line, on: level.id == thinking.selected,
+                                 trail: level.unavailable ? "Unavailable" : "")
+                            .opacity(level.unavailable ? 0.6 : 1)
                     }
                     .buttonStyle(MenuRow())
                 }
@@ -472,7 +523,8 @@ private struct MenuLine: View {
                 }
                 if !line.isEmpty {
                     Text(line).font(Violet.text(small ? 11.5 : 12)).foregroundStyle(Violet.inkSoft)
-                        .lineLimit(1)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)

@@ -403,6 +403,65 @@ fn the_passcodes_requests_are_judged_on_the_request_served() {
     }
 }
 
+#[test]
+fn usb_access_is_displays_to_change_and_only_over_an_open_volume() {
+    let dev = TestDisk::new(QEMU);
+    let (mut b, _) = Boot::new(&dev, None);
+    let ask = |b: &mut Boot, data: &[u8], who: mount::Caller| -> Option<KeyInfo> {
+        let r = Req { op: USB_ACCESS, ..Req::default() };
+        let n = encode(&mut b.win, &r, b"", b"", b"", data).unwrap();
+        b.m.serve(&mut b.d, &mut b.win, n, 0, who).then(|| {
+            let a = answer(&b.win);
+            KeyInfo::decode(a.value, &b.win[REPLY..REPLY + a.len])
+        })
+    };
+    let open = crate::vfsproto::OPEN;
+    assert!(!b.unlock(None).usb, "a new phone is off");
+    // The Open Runtime (and the file bridge, which speaks through it) and Fingerprint: never.
+    let image = dev.image();
+    for who in [mount::Caller::Runtime, mount::Caller::Fingerprint] {
+        assert_eq!(ask(&mut b, &[1], who), None, "{who:?}");
+        assert_eq!(ask(&mut b, &[1u8; ENTROPY], who), None, "{who:?}");
+    }
+    // Display, but nothing other than one byte of 0 or 1.
+    for bad in [&[][..], &[2], &[1, 0], &[1; 4]] {
+        assert_eq!(ask(&mut b, bad, mount::Caller::Display).unwrap().state, CLOSED);
+    }
+    assert_eq!(dev.image(), image, "nothing was written");
+    let k = ask(&mut b, &[1], mount::Caller::Display).unwrap();
+    assert!(k.state == open && k.usb);
+    // The next start says it again, once the volume is open.
+    let (mut c, _) = Boot::new(&dev, None);
+    assert!(c.unlock(None).usb);
+    // With a passcode: not before the right one, and not in its answer to a wrong one.
+    let mut data = vec![7u8; ENTROPY];
+    data.extend_from_slice(&KEY_NEW.to_le_bytes());
+    data.extend_from_slice(&1000u32.to_le_bytes());
+    data.extend_from_slice(&[3; 16]);
+    data.extend_from_slice(&[0; 32]);
+    data.extend_from_slice(&[5; 32]);
+    let n = encode(&mut c.win, &Req { op: SETPIN, ..Req::default() }, b"", b"", b"", &data).unwrap();
+    assert!(c.m.serve(&mut c.d, &mut c.win, n, 0, mount::Caller::Display));
+    let (mut e, _) = Boot::new(&dev, None);
+    let k = e.unlock(None);
+    assert!(k.state == LOCKED && !k.usb);
+    let image = dev.image();
+    let k = ask(&mut e, &[1], mount::Caller::Display).unwrap();
+    assert!(k.state == CLOSED && !k.usb, "the volume is not open");
+    assert_eq!(dev.image(), image);
+    let k = e.unlock(Some(&[6; 32]));
+    assert!(k.state == WRONG && !k.usb);
+    assert!(e.unlock(Some(&[5; 32])).usb);
+    // Off: kept, and it does not count as a passcode attempt.
+    let k = ask(&mut e, &[0], mount::Caller::Display).unwrap();
+    assert!(k.state == open && !k.usb && k.failures == 0);
+    let (mut f, _) = Boot::new(&dev, None);
+    assert!(!f.unlock(Some(&[5; 32])).usb);
+    // A disk that fails: not OPEN, so nobody is told it was kept.
+    dev.clone().fail_at(Some(0));
+    assert_eq!(ask(&mut f, &[1], mount::Caller::Display).unwrap().state, UNSURE);
+}
+
 /// An earlier build's unencrypted volume at `p` (cipher 1, a filesystem in
 /// the clear after the header), with `marker` in its first megabyte, the
 /// record saying it is done, and the old slots' files still there.

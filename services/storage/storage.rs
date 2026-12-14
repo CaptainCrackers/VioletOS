@@ -43,7 +43,7 @@ extern "C" {
 mod slotwrite;
 #[cfg(all(fogona_slot_health, any(slot_ota, not(package_catalog))))]
 mod ota {
-    use super::slotwrite::{Error, FogonaAbUpdater, FogonaSlotMedium, Sector, HASH_STEP};
+    use super::slotwrite::{Approvals, Error, FogonaAbUpdater, FogonaSlotMedium, Sector, HASH_STEP};
     use super::{APP_WINDOW, APP_WINDOW_SECTORS};
     use crate::block::Disk;
     use crate::protocol::*;
@@ -51,16 +51,21 @@ mod ota {
     pub const SLOT: u32 = 1 << 31;
     /// With SLOT on EXECUTE: hash `arg` sectors (at most HASH_STEP) from `value`.
     pub const HASH: u32 = 1 << 30;
-    /// The supervisor's requests (badge 0). `OTAK` is handled by `mark_healthy_b`.
+    /// The supervisor's requests (badge 0). `OTAK` is handled by `mark_or_hold`.
     pub const INFO: u32 = 0x4f54_4149; // "OTAI"
     pub const MANIFEST: u32 = 0x4f54_414d; // "OTAM"
     pub const DIGEST: u32 = 0x4f54_4144; // "OTAD"
     pub const SWITCH: u32 = 0x4f54_4153; // "OTAS"
+    pub const APPROVED: u32 = 0x4f54_4150; // "OTAP"
+    pub const BACK: u32 = 0x4f54_4142; // "OTAB"
     pub struct Raw<'a>(pub &'a mut Disk);
     impl FogonaSlotMedium for Raw<'_> {
         fn running_proven(&mut self) -> Result<bool, ()> { self.0.ab_running_proven() }
+        fn target_proven(&mut self) -> Result<bool, ()> { self.0.ab_target_proven() }
         fn guard_target_unbootable(&mut self) -> Result<(), ()> { self.0.ab_guard_target_unbootable() }
-        fn switch_to_target(&mut self) -> Result<(), ()> { self.0.ab_switch_to_target() }
+        fn switch_to_target(&mut self, as_try: bool) -> Result<(), ()> { self.0.ab_switch_to_target(as_try) }
+        fn running_try(&mut self) -> Result<bool, ()> { self.0.ab_running_try() }
+        fn keep_running(&mut self) -> Result<(), ()> { self.0.ab_keep_running() }
         fn write_target_run(&mut self, first: u32, buf: &[u8]) -> Result<(), ()> { self.0.ab_write_target_run(first, buf) }
         fn read_target_run(&mut self, first: u32, buf: &mut [u8]) -> Result<(), ()> { self.0.ab_read_target_run(first, buf) }
         fn flush_target(&mut self) -> Result<(), ()> { self.0.ab_flush_target() }
@@ -72,8 +77,8 @@ mod ota {
     fn answer(r: Result<u32, Error>) -> Message {
         match r {
             Ok(v) => Message::result(v),
-            Err(Error::Bounds | Error::Order | Error::Trial) => Message::error(DENIED),
-            Err(Error::Digest | Error::Metadata(_)) => Message::error(INVALID),
+            Err(Error::Bounds | Error::Order | Error::Trial | Error::Approval | Error::NoPrevious | Error::NothingToKeep) => Message::error(DENIED),
+            Err(Error::Digest | Error::Metadata(_) | Error::NoTry) => Message::error(INVALID),
             Err(Error::Unavailable | Error::Io) => Message::error(OFFLINE),
         }
     }
@@ -81,9 +86,7 @@ mod ota {
     pub fn serve(d: &mut Disk, u: &mut FogonaAbUpdater, write: bool, value: u32, count: u32) -> Message {
         let mut m = Raw(d);
         if !write && value == 0 && count == 0 {
-            let cap = u.capacity();
-            let trial = matches!(u.proven(&mut m), Ok(false)) as u32;
-            return Message::result(if cap == 0 { 0 } else { cap | ((u.running().unwrap_or(0) as u32) << 31) | (trial << 30) });
+            return Message::result(u.info(&mut m));
         }
         if write && value & HASH != 0 {
             if count == 0 || count > HASH_STEP {
@@ -121,7 +124,30 @@ mod ota {
         }
         Message::result(count)
     }
-    /// The supervisor's requests (badge 0): info, manifest, read-back digest, switch.
+    /// Display's requests about the person's approvals (protocol.rs STORAGE_OWNER_OS).
+    pub fn display(d: &mut Disk, u: &mut FogonaAbUpdater, m: &Message) -> Message {
+        let mut raw = Raw(d);
+        match m.op - STORAGE_OWNER_OS {
+            0 => {
+                let at = m.value as usize;
+                match Approvals::<Raw>::staged(u).owner().and_then(|b| b.get(at..at.checked_add(40)?)) {
+                    Some(b) => {
+                        let mut r = Message::result(0);
+                        r.data.copy_from_slice(&b[..32]);
+                        r.tail.copy_from_slice(&b[32..]);
+                        r
+                    }
+                    None => Message::error(DENIED),
+                }
+            }
+            1 => answer(Approvals::<Raw>::approve(u, &m.data, m.value & 1 != 0).map(|_| 0)),
+            2 => answer(u.can_go_back(&mut raw).map(u32::from)),
+            3 => answer(u.approve_back(&mut raw).map(|_| 0)),
+            4 => answer(u.can_keep(&mut raw).map(u32::from)),
+            _ => answer(u.keep(&mut raw).map(|_| 0)),
+        }
+    }
+    /// The supervisor's requests (badge 0): info, manifest, read-back digest, switch, approval, going back.
     pub fn supervisor(d: &mut Disk, u: &mut FogonaAbUpdater, m: &Message) -> Option<Message> {
         let mut raw = Raw(d);
         let mut r = match m.op {
@@ -146,6 +172,17 @@ mod ota {
                 Err(e) => answer(Err(e)),
             },
             SWITCH => answer(u.switch(&mut raw, m.value, &m.data).map(|_| 0)),
+            // What the person approved on Display, for the supervisor to
+            // compare with the manifest it read; and the switch back.
+            APPROVED => match Approvals::<Raw>::staged(u).approved() {
+                Some(digest) => {
+                    let mut r = Message::result(0);
+                    r.data = digest;
+                    r
+                }
+                None => answer(Err(Error::Approval)),
+            },
+            BACK => answer(u.go_back(&mut raw).map(|_| 0)),
             _ => return None,
         };
         if r.op == OK {
@@ -156,7 +193,7 @@ mod ota {
 }
 #[cfg(all(not(fogona_slot_health), any(slot_ota, not(package_catalog))))]
 mod ota {
-    use super::slotwrite::{Error, Geometry, Medium, Sector, Updater, HASH_STEP};
+    use super::slotwrite::{Approvals, Error, Geometry, Medium, Sector, Updater, HASH_STEP};
     use super::{APP_WINDOW, APP_WINDOW_SECTORS};
     use crate::block::Disk;
     use crate::protocol::*;
@@ -169,6 +206,8 @@ mod ota {
     pub const MANIFEST: u32 = 0x4f54_414d; // "OTAM"
     pub const DIGEST: u32 = 0x4f54_4144; // "OTAD"
     pub const SWITCH: u32 = 0x4f54_4153; // "OTAS"
+    pub const APPROVED: u32 = 0x4f54_4150; // "OTAP"
+    pub const BACK: u32 = 0x4f54_4142; // "OTAB"
     pub const MARK: u32 = 0x4f54_414b; // "OTAK"
     pub struct Raw<'a>(pub &'a mut Disk);
     impl Medium for Raw<'_> {
@@ -196,8 +235,8 @@ mod ota {
     fn answer(r: Result<u32, Error>) -> Message {
         match r {
             Ok(v) => Message::result(v),
-            Err(Error::Bounds | Error::Order | Error::Trial) => Message::error(DENIED),
-            Err(Error::Digest | Error::Metadata(_)) => Message::error(INVALID),
+            Err(Error::Bounds | Error::Order | Error::Trial | Error::Approval | Error::NoPrevious | Error::NothingToKeep) => Message::error(DENIED),
+            Err(Error::Digest | Error::Metadata(_) | Error::NoTry) => Message::error(INVALID),
             Err(Error::Unavailable | Error::Io) => Message::error(OFFLINE),
         }
     }
@@ -205,11 +244,7 @@ mod ota {
     pub fn serve(d: &mut Disk, u: &mut Updater, write: bool, value: u32, count: u32) -> Message {
         let mut m = Raw(d);
         if !write && value == 0 && count == 0 {
-            // Inactive slot size, the running slot in the top bit and, in
-            // bit 30, that the running slot is still a trial (no update then).
-            let cap = u.capacity();
-            let trial = matches!(u.proven(&mut m), Ok(false)) as u32;
-            return Message::result(if cap == 0 { 0 } else { cap | ((u.running().unwrap_or(0) as u32) << 31) | trial << 30 });
+            return Message::result(u.info(&mut m));
         }
         if write && value & HASH != 0 {
             if count == 0 || count > HASH_STEP {
@@ -248,8 +283,31 @@ mod ota {
         }
         Message::result(count)
     }
+    /// Display's requests about the person's approvals (protocol.rs STORAGE_OWNER_OS).
+    pub fn display(d: &mut Disk, u: &mut Updater, m: &Message) -> Message {
+        let mut raw = Raw(d);
+        match m.op - STORAGE_OWNER_OS {
+            0 => {
+                let at = m.value as usize;
+                match Approvals::<Raw>::staged(u).owner().and_then(|b| b.get(at..at.checked_add(40)?)) {
+                    Some(b) => {
+                        let mut r = Message::result(0);
+                        r.data.copy_from_slice(&b[..32]);
+                        r.tail.copy_from_slice(&b[32..]);
+                        r
+                    }
+                    None => Message::error(DENIED),
+                }
+            }
+            1 => answer(Approvals::<Raw>::approve(u, &m.data, m.value & 1 != 0).map(|_| 0)),
+            2 => answer(u.can_go_back(&mut raw).map(u32::from)),
+            3 => answer(u.approve_back(&mut raw).map(|_| 0)),
+            4 => answer(u.can_keep(&mut raw).map(u32::from)),
+            _ => answer(u.keep(&mut raw).map(|_| 0)),
+        }
+    }
     /// The supervisor's requests (badge 0): read the manifest, the read-back
-    /// digest, switch, and mark the running slot.
+    /// digest, switch, mark the running slot, what was approved and go back.
     pub fn supervisor(d: &mut Disk, u: &mut Updater, m: &Message) -> Option<Message> {
         let mut raw = Raw(d);
         let mut r = match m.op {
@@ -274,6 +332,17 @@ mod ota {
                 Err(e) => answer(Err(e)),
             },
             SWITCH => answer(u.switch(&mut raw, m.value, &m.data).map(|_| 0)),
+            // What the person approved on Display, for the supervisor to
+            // compare with the manifest it read; and the switch back.
+            APPROVED => match Approvals::<Raw>::staged(u).approved() {
+                Some(digest) => {
+                    let mut r = Message::result(0);
+                    r.data = digest;
+                    r
+                }
+                None => answer(Err(Error::Approval)),
+            },
+            BACK => answer(u.go_back(&mut raw).map(|_| 0)),
             MARK => answer(u.mark_successful(&mut raw).map(u32::from)),
             _ => return None,
         };
@@ -309,6 +378,10 @@ const APP_WINDOW_SECTORS: usize = 128;
 const READY_PAGE: *mut u32 = 0x0d34_0000 as *mut u32;
 /// "SERV" (supervisor.c STORAGE_SERVING).
 const SERVING: u32 = 0x5652_4553;
+/// Word 7, "TRIA": the running slot is on trial
+/// (targets/moto-g-play-2024/trial_watchdog.h).
+#[cfg(fogona_slot_health)]
+const ON_TRIAL: u32 = 0x4149_5254;
 
 /// AArch64: the page Storage shares with the Bluetooth service alone
 /// (supervisor.c STORAGE_BT_KEY; the service maps it read-only), for that
@@ -396,6 +469,13 @@ pub extern "C" fn storage_task() {
     // XTS on the AES instructions once the CPU is known to have them.
     #[cfg(disk_reports_aes)]
     crypt::use_aes_instructions(disk.as_ref().is_some_and(|d| d.cpu_has_aes()));
+    // Before anything that can take long or fail: the supervisor limits the
+    // time a trial has to become healthy. The loader says so as well, unless
+    // the image has no modem firmware to read from UFS.
+    #[cfg(fogona_slot_health)]
+    if disk.as_mut().is_some_and(|d| d.on_trial()) {
+        unsafe { READY_PAGE.add(7).write_volatile(ON_TRIAL) };
+    }
     // The installed apps move to Android's userdata partition once VioletOS has claimed it.
     // Only a failed move is reported (the Open Runtime logs the room the apps have).
     if let Some(device) = disk.as_mut() {
@@ -466,11 +546,23 @@ pub extern "C" fn storage_task() {
             }
         }
         let (badge, m) = Message::receive(2);
-        // Fogona uses the Motorola GPT attributes for this request.
+        // Fogona uses the Motorola GPT attributes for this request. 0: marked
+        // before, 1: marked now, 2: a try, held and not marked.
         #[cfg(fogona_slot_health)]
         if badge == 0 && m.op == 0x4f54_414b {
-            let result = disk.as_mut().and_then(|d| d.mark_healthy_b().ok());
-            result.map_or_else(|| Message::error(INVALID), |changed| Message::result(changed as u32)).reply();
+            use crate::block::slot_health::Marked;
+            let result = disk.as_mut().and_then(|d| d.mark_or_hold().ok());
+            match result {
+                None => Message::error(INVALID),
+                Some(Marked::Already) => Message::result(0),
+                Some(Marked::Now) => Message::result(1),
+                Some(Marked::Held) => {
+                    #[cfg(any(slot_ota, not(package_catalog)))]
+                    updater.hold();
+                    Message::result(2)
+                }
+            }
+            .reply();
             continue;
         }
         #[cfg(any(slot_ota, not(package_catalog)))]
@@ -530,6 +622,17 @@ pub extern "C" fn storage_task() {
         if m.op == 0x56434d54 && badge == 0 {
             let bank = catalog::commit(m.value, m.arg);
             (if bank != 0 { Message::result(bank) } else { Message::error(OFFLINE) }).reply();
+            continue;
+        }
+        // What the person approved in a prompt of Display's: its own badge alone.
+        if (STORAGE_OWNER_OS..STORAGE_OWNER_OS + 6).contains(&m.op) {
+            let response = match disk.as_mut() {
+                _ if badge != DISPLAY_COMPONENT => Message::error(DENIED),
+                #[cfg(any(slot_ota, not(package_catalog)))]
+                Some(d) => ota::display(d, &mut updater, &m),
+                _ => Message::error(OFFLINE),
+            };
+            response.reply();
             continue;
         }
         // The passcode's requests to the key block, from the trusted UI in

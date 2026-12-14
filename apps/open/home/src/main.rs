@@ -10,6 +10,7 @@ mod edit;
 mod foot;
 mod games;
 mod glide;
+mod hand;
 mod hold;
 mod key;
 mod land;
@@ -761,9 +762,9 @@ fn bin_before_pick(home: &mut bento::Home, s: &mut ui::State, installed: &[ui::A
     held.and_then(|n| s.apps.iter().position(|a| a.name == n))
 }
 
-fn send_agent_cmd(seq: &mut u32, cmd: &str) {
+fn send_agent_cmd(seq: &mut u32, cmd: &str) -> String {
     *seq = seq.wrapping_add(1);
-    let _ = violet::sys(&format!("set agent.cmd {}-{}:{cmd}", std::process::id(), *seq));
+    violet::sys(&format!("set agent.cmd {}-{}:{cmd}", std::process::id(), *seq))
 }
 
 /// Snapshot of the layout geometry that the Home surface `c` was last full-drawn for.
@@ -941,6 +942,15 @@ fn layout_matches_except_scroll(home: &bento::Home, s: &ui::State) -> bool {
     })
 }
 
+/// The offer whose system the owner kept since the phone started.
+static KEPT_NOW: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The Agent looks every few seconds only: until then it says that a system just kept is still
+/// being tried, and its card would offer Keep again, and a restart that no longer goes back.
+fn still_trying(offer: &mac_offer::Offer, kept: Option<&str>) -> bool {
+    matches!(offer.state, mac_offer::OfferState::Trying(_)) && !offer.offer_id.is_empty() && kept == Some(offer.offer_id.as_str())
+}
+
 /// Suppresses an already-in-flight poll from resurrecting a `mac_offer` that the user
 /// just dismissed on Home before Agent's 100 ms `agent.cmd` poll processes `offer_dismiss`.
 fn filter_dismissed_offer(
@@ -948,7 +958,7 @@ fn filter_dismissed_offer(
     dismissed: &mut Option<(String, String, Instant)>,
 ) -> Option<mac_offer::Offer> {
     const GRACE: Duration = Duration::from_millis(1500);
-    let Some(o) = offer else {
+    let Some(o) = offer.filter(|o| !still_trying(o, KEPT_NOW.lock().unwrap().as_deref())) else {
         *dismissed = None;
         return None;
     };
@@ -1001,8 +1011,56 @@ fn take_update(home: &mut bento::Home, s: &mut ui::State, banner: Option<update_
     moved
 }
 
+/// How long after a card came, went or grew by itself a touch presses nothing that it moved: the
+/// finger was on its way to what stood there before.
+const SLID_FOR: Duration = Duration::from_millis(700);
+
+/// Whether what is under a finger that came down at `at` has only just slid there, or come out from
+/// under an offer's sheet that closed by itself (`unsheeted`; its keys lie over the agent's).
+fn slid_under(hit: usize, slid: Option<Instant>, unsheeted: Option<Instant>, at: Instant) -> bool {
+    let just = |t: Option<Instant>| t.is_some_and(|t| at.saturating_duration_since(t) < SLID_FOR);
+    let moves = hit < ui::FIXED || matches!(hit, ui::UPDATE | ui::MAC_OFFER | ui::MAC_OFFER_DISMISS | ui::BUILD);
+    moves && just(slid) || just(unsheeted)
+}
+
+/// Where what was hit as `i` among the tiles `was` stands among those `now`: none if it is gone.
+fn still_the_tile(i: usize, was: &[ui::App], now: &[ui::App]) -> Option<usize> {
+    match was.get(i) {
+        Some(app) => now.iter().position(|a| a.name == app.name),
+        None => Some(i),
+    }
+}
+
+/// Display asks over this screen about the system in the other slot or the one being tried, and the
+/// answer takes its time: on a thread of its own.
+fn ask_display(act: mac_offer::Act, offer: Option<&mac_offer::Offer>) {
+    let id = offer.map(|o| o.offer_id.clone());
+    let keep = act == mac_offer::Act::Keep;
+    println!("home: {}", if keep { "keeping the system being tried" } else { "going back to the system from before" });
+    std::thread::spawn(move || {
+        let answer = if keep { violet::previous::keep() } else { violet::previous::go_back() };
+        if keep && answer == Ok(true) {
+            // (the next look at the offers takes the card away, within half a second)
+            *KEPT_NOW.lock().unwrap() = id;
+        }
+        match answer {
+            Ok(yes) => println!("home: {}: {}", if keep { "keep" } else { "go back" }, if yes { "allowed" } else { "not approved" }),
+            Err(why) => {
+                println!("home: {why}");
+                let _ = violet::sys(&format!("notify {why}"));
+            }
+        }
+    });
+}
+
+fn restart() {
+    if violet::sys("power reboot") != "ok" {
+        let _ = violet::sys("power off");
+    }
+}
+
 fn take_mac_offer(home: &mut bento::Home, s: &mut ui::State, offer: Option<mac_offer::Offer>) -> bool {
-    if offer.is_none() {
+    if s.offer_sheet.as_ref().is_some_and(|sheet| !sheet.stands(offer.as_ref())) {
         s.offer_sheet = None;
     }
     s.mac_offer = offer;
@@ -1046,6 +1104,9 @@ fn main() {
         offer_sheet: None,
     };
     let mut drag: Option<Drag> = None;
+    // when the cards over the tiles last moved what stands under them (`slid_under`)
+    let mut slid: Option<Instant> = None;
+    let mut unsheeted: Option<Instant> = None;
     let mut home = bento::Home::new();
     let mut pull: Option<pull::Pull> = None;
     // the pull's frames for the log (how many, the first's time and the longest, ms)
@@ -1517,6 +1578,10 @@ fn main() {
                 let next_offer = filter_dismissed_offer(mac_offer::Offer::read(), &mut dismissed_offer);
                 let mac_offer_moved = take_mac_offer(&mut home, &mut s, next_offer);
                 let build_moved = take_build(&mut home, &mut s, violet::faceplate::building::read(), boot_at);
+                // (not for the tiles alone: their order can differ at each return)
+                if update_moved || mac_offer_moved || build_moved {
+                    slid = Some(Instant::now());
+                }
                 // the games their owner put on Home in the Arcade (or took off) since
                 home.layout.games=games::read();
                 if !layout_externally_updated {
@@ -1721,6 +1786,14 @@ fn main() {
                     grid.set(0.0);
                 }
                 s.apps = home.layout.visible(&installed, visit);
+                if moved || prev_snap.apps != s.apps {
+                    slid = Some(Instant::now());
+                }
+                // a finger already down holds the app it came down on, not the place it had
+                s.pressed = s.pressed.and_then(|i| still_the_tile(i, &prev_snap.apps, &s.apps));
+                if let Some(d) = drag.as_mut() {
+                    d.tile = d.tile.and_then(|i| still_the_tile(i, &prev_snap.apps, &s.apps));
+                }
                 home.layout.read_names(s.apps.iter().map(|a| a.name.as_str()));
                 let visual_differs = prev_snap.differs_from(&home, &s, look_changed)
                     || moved
@@ -2082,28 +2155,60 @@ fn main() {
                     TOUCH_UP => {
                         let action = s.offer_sheet.as_mut().and_then(|sh| {
                             let p = sh.pressed.take();
-                            if p.is_some() && sh.hit(e.x, e.y) == p {
-                                p
-                            } else {
-                                None
-                            }
+                            p.filter(|_| sh.hit(e.x, e.y) == p).map(|p| sh.act(p))
                         });
                         match action {
-                            Some(mac_offer::SheetHit::Install) => {
+                            Some(act @ (mac_offer::Act::GoBack | mac_offer::Act::Keep)) => {
                                 violet::haptic("commit");
-                                println!("home: personal OS offer confirmed -> offer_accept");
-                                send_agent_cmd(&mut cmd_seq, "offer_accept");
                                 s.offer_sheet = None;
-                                if let Some(mut o) = s.mac_offer.clone() {
-                                    o.state = mac_offer::OfferState::Installing(0);
-                                    if take_mac_offer(&mut home, &mut s, Some(o)) {
+                                if hand::here(hand::Card::Mac) {
+                                    ask_display(act, s.mac_offer.as_ref());
+                                }
+                            }
+                            Some(mac_offer::Act::Settings) => {
+                                violet::haptic("commit");
+                                s.offer_sheet = None;
+                                let _ = violet::sys("set ui.settings updates");
+                                let _ = violet::sys("open /apps/settings");
+                            }
+                            Some(mac_offer::Act::Restart) => {
+                                violet::haptic("commit");
+                                s.offer_sheet = None;
+                                // (the keys of one sheet say the same; a computer may restart the phone anyway)
+                                if hand::here(hand::Card::Mac) {
+                                    println!("home: the system being tried is left -> power reboot");
+                                    restart();
+                                }
+                            }
+                            Some(act @ (mac_offer::Act::Install | mac_offer::Act::Try)) => {
+                                violet::haptic("commit");
+                                let as_try = act == mac_offer::Act::Try;
+                                let cmd = if as_try { "offer_try" } else { "offer_accept" };
+                                println!("home: personal OS offer confirmed -> {cmd}");
+                                let by_hand = !hand::wanted(hand::Card::Mac, &send_agent_cmd(&mut cmd_seq, cmd));
+                                s.offer_sheet = None;
+                                if let Some(o) = s.mac_offer.clone().filter(|_| by_hand) {
+                                    if take_mac_offer(&mut home, &mut s, Some(o.accept(as_try))) {
                                         drop_still(&mut flat, &mut stage);
                                         drop_landing(&mut landing, &mut stage);
                                         land::publish(&home, &s);
                                     }
                                 }
                             }
-                            Some(mac_offer::SheetHit::Dismiss) => {
+                            Some(mac_offer::Act::Stay) => {
+                                violet::haptic("tick");
+                                println!("home: the Mac's system is kept");
+                                if let Some(o) = &s.mac_offer {
+                                    dismissed_offer = Some((o.offer_id.clone(), o.title.clone(), Instant::now()));
+                                }
+                                send_agent_cmd(&mut cmd_seq, "offer_dismiss");
+                                if take_mac_offer(&mut home, &mut s, None) {
+                                    drop_still(&mut flat, &mut stage);
+                                    drop_landing(&mut landing, &mut stage);
+                                    land::publish(&home, &s);
+                                }
+                            }
+                            Some(mac_offer::Act::Close) => {
                                 violet::haptic("tick");
                                 s.offer_sheet = None;
                             }
@@ -2262,7 +2367,7 @@ fn main() {
                 // catches a coasting list; drawing the tile pressed at rest over the moving frame
                 // was a flash)
                 if home.editing || caught || pull.is_some() { s.pressed = None; break 'down_arm; }
-                s.pressed = home.hit_with(&s, e.x, e.y);
+                s.pressed = home.hit_with(&s, e.x, e.y).filter(|&i| home.searching || !slid_under(i, slid, unsheeted, Instant::now()));
                 // (9 Dec) the agent's key (or the bar's microphone) pressed: it grows as the
                 // island does under a finger and settles back when it is let go (key.rs `pulse_at`)
                 if let Some(l) = home.key_layout(&s).filter(|_| matches!(s.pressed, Some(ui::AGENT_KEY) | Some(ui::AGENT_MIC))) {
@@ -2802,7 +2907,19 @@ fn main() {
                                     let _ = violet::sys("open /apps/settings");
                                 }
                             }
+                            Some(update_card::Banner::Available(_) | update_card::Banner::Failed(_)) if s.mac_offer.as_ref().is_some_and(|o| o.holds_the_slot()) => {
+                                // both would write the same boot slot; the card says what it waits for
+                                println!("home: update waits for the Mac's system");
+                                s.pressed = None;
+                                draw(&mut c, &mut s, &home, &glance, &mut screen);
+                            }
                             Some(update_card::Banner::Available(v)) | Some(update_card::Banner::Failed(v)) => {
+                                // (asked now: the feed is fetched first, and that takes its time)
+                                if !hand::here(hand::Card::Update) {
+                                    s.pressed = None;
+                                    draw(&mut c, &mut s, &home, &glance, &mut screen);
+                                    break 'up_arm;
+                                }
                                 println!("home: update available -> starting in-place OTA v{v}");
                                 update_card::start_in_place_update(v);
                                 if take_update(&mut home, &mut s, Some(update_card::Banner::Starting(v))) {
@@ -2820,7 +2937,17 @@ fn main() {
                         break 'up_arm;
                     }
                     // Personal "From your Mac" staged offer card (`mac_offer.rs`)
-                    if i == ui::MAC_OFFER_DISMISS {
+                    if i == ui::MAC_OFFER_DISMISS && s.mac_offer.as_ref().is_some_and(|o| o.keeps()) {
+                        violet::haptic("commit");
+                        if hand::here(hand::Card::Mac) {
+                            ask_display(mac_offer::Act::Keep, s.mac_offer.as_ref());
+                        }
+                        s.pressed = None;
+                        draw(&mut c, &mut s, &home, &glance, &mut screen);
+                        break 'up_arm;
+                    }
+                    // (a card without its × is all card)
+                    if i == ui::MAC_OFFER_DISMISS && s.mac_offer.as_ref().is_none_or(|o| o.dismissible()) {
                         violet::haptic("tick");
                         println!("home: mac_offer dismissed");
                         if let Some(o) = &s.mac_offer {
@@ -2836,26 +2963,32 @@ fn main() {
                         draw(&mut c, &mut s, &home, &glance, &mut screen);
                         break 'up_arm;
                     }
-                    if i == ui::MAC_OFFER {
+                    if matches!(i, ui::MAC_OFFER | ui::MAC_OFFER_DISMISS) {
                         violet::haptic("tick");
                         if let Some(offer) = s.mac_offer.clone() {
-                            if !offer.is_installing() {
-                                println!("home: mac_offer {:?} accepted inline -> offer_accept", offer.kind);
-                                send_agent_cmd(&mut cmd_seq, "offer_accept");
-                                let mut next = offer;
-                                if next.is_building() {
-                                    next.summary = "Installing when ready\u{2026}".into();
-                                } else {
-                                    next.state = mac_offer::OfferState::Installing(0);
+                            match offer.tap() {
+                                mac_offer::Tap::Accept => {
+                                    println!("home: mac_offer {:?} accepted inline -> offer_accept", offer.kind);
+                                    if !hand::wanted(hand::Card::Mac, &send_agent_cmd(&mut cmd_seq, "offer_accept"))
+                                        && take_mac_offer(&mut home, &mut s, Some(offer.accept(false)))
+                                    {
+                                        drop_still(&mut flat, &mut stage);
+                                        drop_landing(&mut landing, &mut stage);
+                                        land::publish(&home, &s);
+                                    }
                                 }
-                                if take_mac_offer(&mut home, &mut s, Some(next)) {
-                                    drop_still(&mut flat, &mut stage);
-                                    drop_landing(&mut landing, &mut stage);
-                                    land::publish(&home, &s);
+                                mac_offer::Tap::Sheet => {
+                                    let can_back = offer.state == mac_offer::OfferState::Unreachable && violet::previous::can_back();
+                                    s.offer_sheet = Some(mac_offer::ConfirmSheet::new(offer, can_back));
                                 }
-                                s.pressed = None;
-                                draw(&mut c, &mut s, &home, &glance, &mut screen);
+                                mac_offer::Tap::Restart => {
+                                    println!("home: the Mac's system is ready -> power reboot");
+                                    restart();
+                                }
+                                mac_offer::Tap::Nothing => {}
                             }
+                            s.pressed = None;
+                            draw(&mut c, &mut s, &home, &glance, &mut screen);
                         }
                         break 'up_arm;
                     }
@@ -3852,7 +3985,11 @@ fn main() {
             let prev_update = s.update.clone();
             let prev_mac_offer = s.mac_offer.clone();
             let next_offer = filter_dismissed_offer(update.mac_offer, &mut dismissed_offer);
+            let had_sheet = s.offer_sheet.is_some();
             let mut moved = take_mac_offer(&mut home, &mut s, next_offer);
+            if had_sheet && s.offer_sheet.is_none() {
+                unsheeted = Some(Instant::now());
+            }
             if full {
                 moved |= take_update(&mut home, &mut s, update.update);
                 moved |= take_polled_build(&mut home, &mut s, update.build, (snap_epoch, apps_epoch), boot_at);
@@ -3877,6 +4014,7 @@ fn main() {
             }
             if apps != s.apps || moved {
                 home.arrange_for(&s.apps, &s);
+                slid = Some(Instant::now());
                 // the tiles moved: a landing's box is not its tile's any more, and the runtime
                 // and UI tree are told where they stand now (land.rs)
                 drop_landing(&mut landing, &mut stage);
@@ -3897,6 +4035,7 @@ fn main() {
                 || build != s.build
                 || prev_update != s.update
                 || prev_mac_offer != s.mac_offer
+                || hand::over(Instant::now())
                 || (cfg!(target_os = "macos") && (tick != shown_tick || wifi != s.wifi || battery != s.battery));
             let running_changed = running != s.running;
             let _ = (&shield, charging, listening, &notice, can_lock);
@@ -3918,6 +4057,8 @@ fn main() {
                     home.draw(&mut c, &fonts, &s, band);
                     home.still = false;
                     show(&mut c, &mut screen, band, &home, &s);
+                    // (what a card says may have changed: Home is drawn whole once at Done)
+                    owe_draw = true;
                 } else {
                     // (behind an application, or under one closing over it)
                     draw_settled(&mut c, &mut s, &home, &glance, &mut screen, &mut stage);
@@ -5041,6 +5182,39 @@ mod preview {
         let kept = super::filter_dismissed_offer(Some(newer), &mut dismissed);
         assert_eq!(kept.as_ref().map(|o| o.offer_id.as_str()), Some("off-2"));
         assert!(dismissed.is_none());
+    }
+
+    #[test]
+    fn a_pressed_tile_stays_the_same_app_as_others_come_and_go() {
+        let apps = |names: &[&str]| names.iter().map(|n| ui::App { name: n.to_string(), title: n.to_string() }).collect::<Vec<_>>();
+        let (was, now) = (apps(&["missions", "a", "b"]), apps(&["missions", "new", "a"]));
+        assert_eq!([0, 1, 2, ui::AGENT_KEY].map(|i| super::still_the_tile(i, &was, &now)), [Some(0), Some(2), None, Some(ui::AGENT_KEY)]);
+    }
+
+    #[test]
+    fn a_card_that_just_slid_under_the_finger_is_not_pressed() {
+        let t = std::time::Instant::now();
+        let late = t + super::SLID_FOR;
+        for i in [0, 7, ui::UPDATE, ui::MAC_OFFER, ui::MAC_OFFER_DISMISS, ui::BUILD] {
+            assert!(super::slid_under(i, Some(t), None, t) && super::slid_under(i, Some(t), None, late - std::time::Duration::from_millis(1)));
+            assert!(!super::slid_under(i, Some(t), None, late) && !super::slid_under(i, None, None, t));
+        }
+        // what stands over the tiles did not move
+        for i in [ui::AGENT_KEY, ui::AGENT_MIC, ui::LOCK, ui::SETUP, super::bento::SEARCH, super::bento::ASK, super::bento::CLEAR] {
+            assert!(!super::slid_under(i, Some(t), None, t));
+            // but a sheet that closed by itself had its keys over it
+            assert!(super::slid_under(i, None, Some(t), t) && !super::slid_under(i, None, Some(t), late));
+        }
+    }
+
+    #[test]
+    fn a_system_just_kept_is_not_shown_as_being_tried() {
+        let offer = |setting: &str, id: &str| super::mac_offer::Offer { offer_id: id.into(), ..super::mac_offer::Offer::parse_setting(setting).unwrap() };
+        assert!(super::still_trying(&offer("os|trying|100|Mine", "o1"), Some("o1")));
+        assert!(!super::still_trying(&offer("os|trying|100|Mine", "o1"), None));
+        assert!(!super::still_trying(&offer("os|trying|100|Mine", "o2"), Some("o1")));
+        assert!(!super::still_trying(&offer("os|trying|100|Mine", ""), Some("")));
+        assert!(!super::still_trying(&offer("os|ready|0|Mine", "o1"), Some("o1")), "offered anew");
     }
 
     #[test]

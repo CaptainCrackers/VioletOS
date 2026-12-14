@@ -1856,7 +1856,8 @@ mod tests {
         assert!(rest.key_row + size::CONTROL_MD <= H - keyboard::HEIGHT, "{}", H - keyboard::HEIGHT);
         assert!(rest.use_y >= H - keyboard::HEIGHT);
         let (sx, sy, sw, sh) = icons.system_key();
-        assert!((sx - 280.77).abs() < 0.5 && sy == 44.0 && (sw - 67.23).abs() < 0.5 && sh == 32.0, "{sx} {sw}");
+        // the key ends at 348; its word sets its width (66.7 in Inter, 67.2 in Space Grotesk)
+        assert!((sx - 281.31).abs() < 0.5 && sy == 44.0 && (sw - 66.69).abs() < 0.5 && sh == 32.0, "{sx} {sw}");
     }
 
     #[test]

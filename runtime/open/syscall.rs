@@ -864,21 +864,34 @@ impl Runtime {
                     super::iov::Outcome::Done(r) => return Done(r),
                     super::iov::Outcome::Wait { base, len } => (base, len),
                 };
-                // Nothing moved on a blocking socket or pipe: wait, as write and
-                // read do, with this buffer (a short count is fine for writev).
+                // Nothing moved on a blocking socket, pipe, or audio stream: wait,
+                // as write and read do, with this buffer (a short count is fine for writev).
                 // rustls writes TLS records with writev, and a full send ring
                 // used to come back as EAGAIN on a blocking socket.
-                let blocking = self.file(i, fd).map_or(false, |f| {
+                enum VectoredWait {
+                    None,
+                    Audio,
+                    Send,
+                    Read,
+                }
+                let wait_kind = self.file(i, fd).map_or(VectoredWait::None, |f| {
                     let f = f.borrow();
-                    let tcp = matches!(f.kind, Kind::Tcp { .. });
-                    (tcp || matches!(f.kind, Kind::Pipe { .. })) && f.flags & O_NONBLOCK == 0
+                    if f.flags & O_NONBLOCK != 0 {
+                        return VectoredWait::None;
+                    }
+                    if n == 146 && matches!(f.kind, Kind::Audio { .. }) {
+                        VectoredWait::Audio
+                    } else if matches!(f.kind, Kind::Tcp { .. } | Kind::Pipe { .. }) {
+                        if n == 146 { VectoredWait::Send } else { VectoredWait::Read }
+                    } else {
+                        VectoredWait::None
+                    }
                 });
-                if !blocking {
-                    Done(EAGAIN)
-                } else if n == 146 {
-                    Block(Wait::Send { fd, buf: base, len }, None)
-                } else {
-                    Block(Wait::Read { fd, buf: base, len }, self.recv_deadline(i, fd))
+                match wait_kind {
+                    VectoredWait::None => Done(EAGAIN),
+                    VectoredWait::Audio => Block(Wait::Audio { fd, buf: base, len }, None),
+                    VectoredWait::Send => Block(Wait::Send { fd, buf: base, len }, None),
+                    VectoredWait::Read => Block(Wait::Read { fd, buf: base, len }, self.recv_deadline(i, fd)),
                 }
             }
             180 | 181 => {

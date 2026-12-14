@@ -23,7 +23,39 @@ enum BroGatingHost {
         try testBackendKindGating()
         try testLiveModelChoicesAndPickAction()
         testVoiceSessionHandoff()
+        testTalkingBeforeTheModelCanBeUsed()
+        testPhoneTasksEndWithTheirWorker()
         print("BroGatingHost: ok")
+    }
+
+    /// The phone's microphone was turned on while the model chosen could not be used: nothing is opened then, and
+    /// once it can be used the talk goes on without another tap.
+    private static func testTalkingBeforeTheModelCanBeUsed() {
+        let bro = ListeningBackend(), session = VoiceSession(), pcm = Data([1, 0, 2, 0])
+        session.setListening(true, explicitToggle: true, endSession: false, allowed: false, on: bro)
+        session.restore(on: bro, online: true)
+        session.setListening(true, explicitToggle: false, endSession: false, on: bro)
+        assertTrue(bro.controls.isEmpty, "a refused model opens no session")
+        session.feed(pcm, to: bro)
+        session.feed(pcm, to: bro)
+        assertEqual(bro.controls, [[true, true, false]], "the first words that may go open it, once")
+        assertEqual(bro.input, pcm + pcm, "and all of them are heard")
+        // turned off meanwhile, nothing opens
+        let off = ListeningBackend(), other = VoiceSession()
+        other.setListening(true, explicitToggle: true, endSession: false, allowed: false, on: off)
+        other.setListening(false, explicitToggle: true, endSession: true, on: off)
+        other.feed(pcm, to: off)
+        assertEqual(off.controls, [[false, true, true]], "the microphone was turned off again")
+        assertTrue(off.input.isEmpty, "so nothing is heard")
+    }
+
+    private static func testPhoneTasksEndWithTheirWorker() {
+        let tasks: [Int: [String: Any]] = [1: ["status": "running", "kind": "phone"], 2: ["status": "running", "kind": "build"],
+                                           3: ["status": "done", "kind": "phone"]]
+        assertTrue(PhoneTasks.running(tasks), "a phone task runs")
+        let after = PhoneTasks.ended(tasks)
+        assertTrue(!PhoneTasks.running(after), "its worker is gone, so nothing refuses another assistant")
+        assertEqual((1...3).map { after[$0]?["status"] as? String }, ["cancelled", "running", "done"], "a build goes on, and what ended stays")
     }
 
     private static func testVoiceSessionHandoff() {
@@ -204,27 +236,19 @@ enum BroGatingHost {
         assertEqual(AgentBackendKind.availableCases(hasBroPairToken: true), [.local, .codex, .bro],
                     "availableCases with token must include .local and .bro")
 
-        assertEqual(AgentBackendKind.resolved(.local, hasBroPairToken: false), .local,
-                    "resolved(.local) without token stays .local")
-        assertEqual(AgentBackendKind.resolved(.bro, hasBroPairToken: false), .local,
-                    "resolved(.bro) without token falls back to .local")
-        assertEqual(AgentBackendKind.resolved(.local, hasBroPairToken: true), .local,
-                    "resolved(.local) with token stays .local")
-        assertEqual(AgentBackendKind.resolved(.bro, hasBroPairToken: true), .bro,
-                    "resolved(.bro) with token stays .bro")
+        assertEqual(AgentBackendKind.availableCases(hasBroPairToken: false, chosen: .bro), [.local, .codex, .bro],
+                    "a chosen Bro stays listed without its token")
+        assertTrue(!AgentBackendKind.bro.canUse(hasBroPairToken: false), "Bro needs its token")
+        assertTrue(AgentBackendKind.bro.canUse(hasBroPairToken: true), "and nothing else")
+        assertTrue(AgentBackendKind.codex.canUse(hasBroPairToken: false) && AgentBackendKind.local.canUse(hasBroPairToken: false),
+                   "the others need no token")
 
-        for stored in [nil, "", "local", "rose", "bro", "unknown"] {
-            assertEqual(AgentBackendKind.resolved(fromStored: stored, hasBroPairToken: false), .local,
-                        "stored backend '\(stored ?? "<nil>")' without token must resolve to .local")
+        // The saved choice is read as it is: a missing pairing never turns Bro into another assistant.
+        assertEqual(AgentBackendKind.resolved(fromStored: "bro"), .bro, "stored 'bro' stays .bro")
+        assertEqual(AgentBackendKind.resolved(fromStored: "codex"), .codex, "stored 'codex' stays .codex")
+        for stored in [nil, "", "local", "rose", "unknown"] {
+            assertEqual(AgentBackendKind.resolved(fromStored: stored), .local, "stored '\(stored ?? "<nil>")' is .local")
         }
-        assertEqual(AgentBackendKind.resolved(fromStored: "bro", hasBroPairToken: true), .bro,
-                    "stored 'bro' with token resolves to .bro")
-        assertEqual(AgentBackendKind.resolved(fromStored: "local", hasBroPairToken: true), .local,
-                    "stored 'local' with token resolves to .local")
-        assertEqual(AgentBackendKind.resolved(fromStored: "rose", hasBroPairToken: true), .local,
-                    "stored legacy 'rose' with token resolves to .local")
-        assertEqual(AgentBackendKind.resolved(fromStored: nil, hasBroPairToken: true), .local,
-                    "stored nil with token defaults to .local")
     }
 
     private static func testLiveModelChoicesAndPickAction() throws {
@@ -232,24 +256,21 @@ enum BroGatingHost {
         // The same explicit selection survives signed-out, signed-in and token changes.
         for signedIn in [false, true] {
             for token in [false, true] {
-                let expectedIDs = token ? ["local", "codex", "bro"] : ["local", "codex"]
                 for backend in [AgentBackendKind.local, .codex, .bro] {
                     let choices = AgentModelChoices.liveChoices(backendKind: backend, signedIn: signedIn,
                                                                hasBroPairToken: token)
-                    assertEqual(choices.map(\.id), expectedIDs, "Only Bro requires a pair token")
-                    let expected = backend == .bro && !token ? "local" : backend.rawValue
-                    assertEqual(choices.filter(\.selected).map(\.id), [expected],
+                    assertEqual(choices.map(\.id), token || backend == .bro ? ["local", "codex", "bro"] : ["local", "codex"],
+                                "Only Bro requires a pair token, unless it is the choice")
+                    assertEqual(choices.filter(\.unavailable).map(\.id), backend == .bro && !token ? ["bro"] : [],
+                                "A chosen Bro without its token is shown unavailable")
+                    assertEqual(choices.filter(\.selected).map(\.id), [backend.rawValue],
                                 "Selection must depend on intent, never account sign-in")
                 }
-                assertEqual(AgentModelChoices.pickActionBackend(for: "codex", hasBroPairToken: token), .codex,
-                            "Explicit ChatGPT selection must persist as its own backend")
-                assertEqual(AgentModelChoices.pickActionBackend(for: "local", hasBroPairToken: token), .local,
-                            "Explicit Violet must remain local")
-                assertEqual(AgentModelChoices.pickActionBackend(for: "bro", hasBroPairToken: token),
-                            token ? .bro : .local, "Bro availability follows its token")
-                assertEqual(AgentBackendKind.resolved(fromStored: "codex", hasBroPairToken: token), .codex,
-                            "Restart must restore ChatGPT independently of Bro availability")
             }
+        }
+
+        for kind in [AgentBackendKind.local, .codex, .bro] {
+            assertEqual(AgentModelChoices.pickActionBackend(for: kind.rawValue), kind, "A row names its own backend")
         }
 
         // Verify default-parameter behavior with process environment.
@@ -269,10 +290,8 @@ enum BroGatingHost {
 
         setenv("BRO_PAIR_TOKEN_PATH", "", 1)
         assertEqual(AgentBackendKind.availableCases(), [.local, .codex], "default availableCases hides Bro when env empty")
-        assertEqual(AgentModelChoices.liveChoices(backendKind: .bro, signedIn: false).map(\.id), ["local", "codex"],
+        assertEqual(AgentModelChoices.liveChoices(backendKind: .local, signedIn: false).map(\.id), ["local", "codex"],
                     "default liveChoices hides Bro when env empty")
-        assertEqual(AgentModelChoices.pickActionBackend(for: "bro"), .local,
-                    "default pickActionBackend rejects bro when env empty")
 
         let tokenFile = root.appendingPathComponent("pair-token")
         try Data("token-xyz\n".utf8).write(to: tokenFile)
@@ -280,8 +299,6 @@ enum BroGatingHost {
         assertEqual(AgentBackendKind.availableCases(), [.local, .codex, .bro], "default availableCases shows Bro when token valid")
         assertEqual(AgentModelChoices.liveChoices(backendKind: .bro, signedIn: false).map(\.id), ["local", "codex", "bro"],
                     "default liveChoices shows Bro when token valid")
-        assertEqual(AgentModelChoices.pickActionBackend(for: "bro"), .bro,
-                    "default pickActionBackend allows bro when token valid")
     }
 }
 

@@ -36,6 +36,8 @@ struct ConversationState {
     var readOnly = false
     /// the mission this chat took on
     var mission: Mission?
+    /// one more for each message sent here that ended without an answer
+    var failures = 0
     /// signed in to ChatGPT (nil: not known yet)
     var chatGPT: Bool?
     /// the phone's screen as it is now (its mirror), when the Mac has it: a build shows it beside its steps
@@ -48,17 +50,29 @@ struct ConversationState {
 
 /// A provider's own models, for the menu under it, and what picking one does.
 struct ModelOptions {
+    var heading: String?
     let models: [ModelChoice]
+    /// the model's part of the composer's key
+    var keyLabel: String?
+    var notes: [String] = []
+    /// when the list was checked, or why it could not be
+    var status: String?
+    var refresh: (() -> Void)?
+    /// the menu was opened
+    var opened: () -> Void = {}
     let pick: (String) -> Void
 }
 
-/// How hard the model thinks, for the thinking key in the composer: the levels it offers, lightest first, and the one chosen.
-struct ThinkingChoice {
-    struct Level: Identifiable { let id: String; let name: String; let line: String }
-    let levels: [Level]
-    let selected: String
-    let pick: (String) -> Void
-    var current: Level? { levels.first { $0.id == selected } }
+extension ModelDecision {
+    /// This decision as the composer's menu (nil: the provider has no models to choose from).
+    func options(_ backend: ModelProvider, _ choices: ModelChoices, path: ChatPath) -> ModelOptions? {
+        guard canRefresh || !notes.isEmpty else { return nil }
+        let refresh: (ListGate.Why) -> Void = { backend == .bro ? choices.refreshBro($0) : choices.refreshModels($0) }
+        return ModelOptions(heading: heading,
+                            models: rows.map { ModelChoice(id: $0.id, name: $0.name, line: $0.line, selected: $0.selected, unavailable: $0.unavailable) },
+                            keyLabel: keyLabel, notes: notes, status: status, refresh: canRefresh ? { refresh(.person) } : nil,
+                            opened: { refresh(.stale) }, pick: { choices.choose(backend, model: $0, path: path) })
+    }
 }
 
 struct LiveRun: Equatable {
@@ -67,10 +81,6 @@ struct LiveRun: Equatable {
     var steps: [String]
 }
 
-struct QueuedMessage: Identifiable, Equatable {
-    let id = UUID()
-    let text: String
-}
 
 struct ConversationItem: Identifiable {
     enum Kind {
@@ -86,6 +96,8 @@ struct ConversationItem: Identifiable {
     let id: String
     let at: Date
     let kind: Kind
+    /// when it was first said, when a chat taken up again dates it anew
+    var saidAt: Date? = nil
 }
 
 struct BuildCardState: Equatable {
@@ -129,7 +141,8 @@ struct ApprovalState: Equatable {
 }
 
 struct ConversationActions {
-    var send: (String) -> Void = { _ in }
+    /// False when it may not go now: the caller keeps the words.
+    var send: (String) -> Bool = { _ in false }
     /// Cmd-Return: wait for the agent to finish, then send
     var queue: (String) -> Void = { _ in }
     var sendNow: (UUID) -> Void = { _ in }
@@ -170,7 +183,8 @@ final class ConversationLedger: ObservableObject {
 
     @Published private(set) var runs: [Run] = []
     @Published private(set) var live: LiveRun?
-    @Published var queued: [QueuedMessage] = []
+    @Published private var followUps = FollowUps()
+    var queued: [QueuedMessage] { followUps.messages }
     /// the agent line that ended a stream
     @Published private(set) var settledID: String?
     private var streamedAt: Date?
@@ -230,7 +244,7 @@ final class ConversationLedger: ObservableObject {
     }
 
     func resetForNewChat() {
-        queued.removeAll()
+        followUps = FollowUps()
         live = nil
         settledID = nil
         streamedAt = nil
@@ -254,31 +268,49 @@ final class ConversationLedger: ObservableObject {
                 }
             }
             live = nil
-            sendNext()
+            continueQueue()
         }
     }
 
     var busy: Bool { live != nil }
 
-    /// Return: send now, even while it works.
-    func send(_ text: String) { model?.userTurn(text) }
+    func hold() { followUps.hold() }
+    func releaseHold() { followUps.release() }
+    func release() { followUps.release(); continueQueue() }
+    func putBack(_ texts: [String]) { if !texts.isEmpty { followUps.putBack(texts) } }
+
+    /// Return: send now, even while it works. False when it may not go.
+    @discardableResult
+    func send(_ text: String) -> Bool {
+        guard model?.userTurn(text) == true else { return false }
+        followUps.release()
+        return true
+    }
 
     /// Cmd-Return: wait in line while it works; sent when it is done.
     func queue(_ text: String) {
-        if busy { queued.append(QueuedMessage(text: text)) } else { model?.userTurn(text) }
+        if busy || !send(text) { followUps.messages.append(QueuedMessage(text: text)) }
     }
 
     func sendNow(_ id: UUID) {
-        guard let i = queued.firstIndex(where: { $0.id == id }) else { return }
-        let message = queued.remove(at: i)
-        model?.userTurn(message.text)
+        guard let i = queued.firstIndex(where: { $0.id == id }), send(queued[i].text) else { return }
+        remove(id)
     }
 
-    func remove(_ id: UUID) { queued.removeAll { $0.id == id } }
+    func remove(_ id: UUID) { followUps.messages.removeAll { $0.id == id } }
 
-    private func sendNext() {
-        guard !queued.isEmpty, let model, model.canCompose else { return }
-        model.userTurn(queued.removeFirst().text)
+    /// What waits here, for the typed chat when it takes over; and the other way.
+    func takeQueued() -> [QueuedMessage] { followUps.takeAll() }
+    var queueHeld: Bool { followUps.held }
+    func take(_ messages: [QueuedMessage], held: Bool) {
+        followUps.take(messages, held: held)
+        continueQueue()
+    }
+
+    func continueQueue() {
+        guard let next = followUps.next(busy: busy), let model, model.takesFollowUp, model.composer.canCompose,
+              !model.usesTypedChat, model.userTurn(next.text) else { return }
+        remove(next.id)
     }
 }
 
@@ -328,7 +360,7 @@ final class UnifiedConversationObserver: ObservableObject {
     private func syncMacLines(_ lines: [MacChat.Line]) {
         guard PreviewScreen.requested == nil, Snapshot.directory == nil else { return }
         let mapped = lines.map {
-            UnifiedChatSourceLine(id: $0.id, user: $0.user, text: $0.text, at: $0.at, sourceKey: "mac")
+            $0.source("mac")
         }
         ChatStore.forSupport(host.support).syncSource(key: "mac", lines: mapped) {
             Mission.named($0)?.name
@@ -452,7 +484,7 @@ struct LiveConversation: View {
                 || tenant.streamingReply != nil
                 || ConversationLedger.of(tenant).live != nil
         } ?? model
-        switch AgentBackendKind.resolved(activeSpeakerTenant.backendKind, hasBroPairToken: BroAgent.hasPairToken()) {
+        switch activeSpeakerTenant.backendKind {
         case .bro: s.agentName = "Bro"
         case .codex: s.agentName = "ChatGPT"
         case .local: s.agentName = activeSpeakerTenant.agentName
@@ -460,11 +492,11 @@ struct LiveConversation: View {
         s.phoneName = model.phone?.displayName ?? "your phone"
         s.online = model.online || tenants.contains(where: \.online)
         s.discreet = discreet
-        s.canCompose = model.canCompose
-        s.chatReady = model.canCompose || (useMac && mac.status == .ready)
-        s.composeHint = model.backendKind == .codex && model.codexSignIn != .signedIn
-            ? "Sign in to ChatGPT to send messages here."
-            : (model.speechEnabled ? "Available when the models are running" : "The agent is off on this Mac")
+        // one yes or no for the composer, the queue and the sendMacChat hook
+        let composer = model.composer
+        s.canCompose = composer.canCompose
+        s.chatReady = composer.canCompose
+        s.composeHint = composer.hint
         // local models alone were chosen at setup: while they arrive, say so (nothing asks for ChatGPT)
         if localOnly, !model.canCompose {
             s.composeHint = model.localSetupHint ?? (host.modelInstallSnapshot.localVoiceGroup.phase.isTerminalReady
@@ -482,30 +514,20 @@ struct LiveConversation: View {
         s.screen = model.activeMirrorFrame
         s.phoneApps = model.phoneAppsInventory
         s.appsWorkspace = model.workspace
+        let provider = ModelProvider(rawValue: model.backendKind.rawValue) ?? .local
+        let path: ChatPath = useMac ? .typedChat : .voiceWorker
+        let decision = model.modelDecision
+        s.modelOptions = decision.options(provider, host.modelChoices, path: path)
+        s.thinking = decision.thinking(provider, host.modelChoices, path: path)
+        s.notice = model.modelNotice
         if useMac {
-            if case .failed(let why) = mac.status {
-                s.canCompose = false
-                s.composeHint = why
-            } else if mac.status == .signIn || model.codexSignIn == .required {
-                s.canCompose = false
-                s.composeHint = mac.signInPhase == .idle ? "Sign in to ChatGPT to send messages here." : (mac.notice ?? "")
-            } else if mac.status == .ready {
-                s.canCompose = true
-            } else {
-                s.canCompose = false
-                s.composeHint = "Connecting to ChatGPT…"
-            }
+            if mac.status == .signIn, mac.signInPhase != .idle { s.composeHint = mac.notice ?? "" }
             s.streaming = mac.streaming ?? anyTenantStreaming
             s.live = mac.thinking.map { LiveRun(detail: "Thinking", started: $0, steps: []) } ?? anyTenantLive
             s.queued = mac.queued
             s.settledID = mac.settledID
-            s.notice = mac.notice
-            // ChatGPT on this Mac is the one talking: it is the provider chosen, its models under it, and how hard it thinks
-            s.models = s.models.map { ModelChoice(id: $0.id, name: $0.id == "codex" ? "ChatGPT" : $0.name,
-                                                  line: $0.id == "codex" ? "Answers on your ChatGPT plan." : $0.line,
-                                                  selected: $0.id == "codex") }
-            s.modelOptions = ModelOptions(models: mac.pickerModels, pick: { mac.choose(model: $0) })
-            s.thinking = mac.thinkingChoice
+            s.notice = mac.notice ?? s.notice
+            s.failures = mac.failures
         } else {
             if s.streaming == nil, let macStreaming = mac.streaming {
                 s.streaming = macStreaming
@@ -514,7 +536,8 @@ struct LiveConversation: View {
                 s.live = LiveRun(detail: "Thinking", started: macThinking, steps: [])
             }
         }
-        s.chatGPT = model.codexSignIn == .signedIn ? true : (model.codexSignIn == .required ? false : nil)
+        s.notice = s.notice ?? host.modelChoices.notice ?? decision.refusal
+        s.chatGPT = model.codexSignIn.signedIn
         // when ChatGPT on this Mac is the one talking, its own sign-in is the one that counts
         if useMac { s.chatGPT = mac.status == .signIn ? false : (mac.account != nil || mac.status == .ready ? true : s.chatGPT) }
         if !s.canCompose, let hint = model.localSetupHint {
@@ -525,7 +548,7 @@ struct LiveConversation: View {
             s.notice = s.composeHint
         }
         if tenants.contains(where: { $0.textTurnStatus == .interrupted }) {
-            s.notice = "The chat disconnected before the reply arrived."
+            s.notice = model.modelNotice ?? "The chat disconnected before the reply arrived."
         }
 
         s.items = Self.unifiedLiveItems(
@@ -566,7 +589,7 @@ struct LiveConversation: View {
             a.sendNow = { ledger.sendNow($0) }
             a.removeQueued = { ledger.remove($0) }
         }
-        a.newChat = { MainActor.assumeIsolated { model.host.resetActiveConversationsForNewChat() } }
+        a.newChat = { MainActor.assumeIsolated { model.host.resetActiveConversationsForNewChat(from: model) } }
         // ChatGPT writes the app on this Mac and the Mac checks it; then it goes onto the paired phone (or the
         // emulator, which pairs as one). The phone's own builder needs Codex's tools, which this build can't run.
         let install: MacChat.Installer? = model.phone == nil ? nil : installer
@@ -595,6 +618,8 @@ struct LiveConversation: View {
             if mac.status == .signIn {
                 a.fix = ChatGPTBrowser.fix(for: mac)
             }
+        } else if model.backendKind == .codex, model.codexSignIn == .required {
+            a.fix = ("Sign in to ChatGPT", { model.signInToCodex() })
         }
         a.stopBuild = { id in
             if mac.builds.contains(where: { $0.id == id }) { mac.stopBuild(id) }
@@ -602,13 +627,9 @@ struct LiveConversation: View {
         }
         a.addModel = { addingModel = true }
         a.pickModel = { id in
-            switch id {
-            case "bro": model.setBackend(AgentModelChoices.pickActionBackend(for: "bro"))
-            case "codex":
-                model.setBackend(.codex)
-                if model.codexSignIn != .signedIn { model.signInToCodex() }
-            default: model.setBackend(.local)
-            }
+            let kind = AgentModelChoices.pickActionBackend(for: id)
+            model.setBackend(kind)
+            if kind == .codex, model.codexSignIn.asksOnPick { model.signInToCodex() }
         }
         a.retryBuild = { id in
             if let b = mac.builds.first(where: { $0.id == id }) {
@@ -702,7 +723,8 @@ struct LiveConversation: View {
             items.append(ConversationItem(
                 id: "persisted-\(chats.live?.id.uuidString ?? "live")-\(i)",
                 at: safeAt,
-                kind: .message(user: line.user, text: line.text, linkURL: nil, linkLabel: nil)
+                kind: .message(user: line.user, text: line.text, linkURL: nil, linkLabel: nil),
+                saidAt: line.said ?? .distantPast
             ))
         }
 
@@ -759,7 +781,8 @@ struct LiveConversation: View {
             items.append(ConversationItem(
                 id: "persisted-\(chats.live?.id.uuidString ?? "live")-\(i)",
                 at: max(line.at ?? baseStart, chats.since).addingTimeInterval(Double(i) * 0.0001),
-                kind: .message(user: line.user, text: line.text, linkURL: nil, linkLabel: nil)
+                kind: .message(user: line.user, text: line.text, linkURL: nil, linkLabel: nil),
+                saidAt: line.said ?? .distantPast
             ))
         }
         for line in liveModelLines {
@@ -865,6 +888,156 @@ struct LiveConversation: View {
     }
 }
 
+/// The window with no phone's agent: the same unified conversation, with ChatGPT answering from this Mac.
+struct MacConversation: View {
+    @ObservedObject var chat: MacChat
+    @ObservedObject private var chats = ChatStore.forSupport(AppDelegate.shared.support)
+    @ObservedObject private var onboarding = AppDelegate.shared.onboarding
+    @ObservedObject private var host = AppDelegate.shared
+    @State private var draft = ""
+    let pair: () -> Void
+
+    /// Local models alone were chosen at setup: ChatGPT does not answer here, and nothing asks for it. What stands
+    /// in the chat's place is the wait: the download, then a phone (or the emulator) for the local chat to run through.
+    private var localWait: (hint: String, fix: (label: String, run: () -> Void))? {
+        guard onboarding.record.path == .local else { return nil }
+        if host.modelInstallSnapshot.localVoiceGroup.phase.isTerminalReady {
+            return (LocalWait.needsPhone, (LocalWait.startEmulator, { ShellRouter.shared.pending = .emulator }))
+        }
+        let wait = LocalWait.waiting(host.modelInstallSnapshot)
+        return (wait.hint, (wait.label, { ShellRouter.shared.pending = .models }))
+    }
+
+    var body: some View {
+        AgentShell(state: state, actions: actions, chats: chats, draft: $draft, phone: nil, pair: pair) {
+            Text("No phone paired yet. Until it is, ChatGPT answers from this Mac, on your plan.")
+                .font(Violet.text(13.5)).foregroundStyle(Violet.inkSoft)
+        }
+            .onAppear {
+                syncUnifiedStore()
+                chat.start()
+            }
+            .onChange(of: chat.lines) { _, _ in
+                syncUnifiedStore()
+            }
+            .onChange(of: chat.status) { _, now in
+                if now == .off && localWait == nil {
+                    chat.start()
+                }
+            }
+    }
+
+    private func syncUnifiedStore() {
+        guard PreviewScreen.requested == nil, Snapshot.directory == nil else { return }
+        let mapped = chat.lines.map {
+            $0.source("mac")
+        }
+        chats.syncSource(key: "mac", lines: mapped) { Mission.named($0)?.name }
+    }
+
+    private var state: ConversationState {
+        var s = ConversationState()
+        s.phoneName = "this Mac"
+        s.online = true
+        let composer = HostModel.macComposer(chat)
+        s.canCompose = composer.canCompose
+        s.composeHint = composer.hint
+        if chat.status == .signIn, chat.signInPhase != .idle { s.composeHint = chat.notice ?? "" }
+        s.chatReady = composer.canCompose
+        if let localWait {
+            s.canCompose = false
+            s.chatReady = false
+            s.composeHint = localWait.hint
+        }
+        s.items = mergedMacItems
+        s.streaming = chat.streaming
+        s.live = chat.thinking.map { LiveRun(detail: "Thinking", started: $0, steps: []) }
+        s.queued = chat.queued
+        s.settledID = chat.settledID
+        s.notice = chat.notice
+        s.failures = chat.failures
+        s.chatGPT = chat.status == .signIn ? false : (chat.status == .ready ? true : nil)
+        // no phone: ChatGPT is the one provider here; its models under it, and how hard it thinks
+        s.models = [ModelChoice(id: "chatgpt", name: "ChatGPT", line: "Answers on your ChatGPT plan.", selected: true)]
+        let decision = chat.decision
+        s.modelOptions = decision.options(.codex, host.modelChoices, path: .typedChat)
+        s.thinking = decision.thinking(.codex, host.modelChoices, path: .typedChat)
+        s.notice = s.notice ?? host.modelChoices.notice ?? decision.refusal
+        if localWait != nil {
+            // local models alone were chosen: the picker names them, not ChatGPT
+            s.models = [ModelChoice(id: "local", name: "Local", line: "Runs on this Mac.", selected: true)]
+            s.modelOptions = nil
+            s.thinking = nil
+        }
+        return s
+    }
+
+    private var mergedMacItems: [ConversationItem] {
+        let since = chats.since
+        let liveItems = chat.unifiedItems
+        let liveMessageIDs = Set(liveItems.compactMap { item -> String? in
+            guard item.at >= since else { return nil }
+            if case .message = item.kind { return item.id }
+            return nil
+        })
+        var liveMacCounts: [String: Int] = [:]
+        for item in liveItems where item.at >= since {
+            if case .message(let user, let text, _, _) = item.kind {
+                liveMacCounts["\(user ? "U" : "A"):\(text)", default: 0] += 1
+            }
+        }
+        var out: [ConversationItem] = []
+        let baseStart = max(chats.live?.started ?? since, since)
+        for (i, line) in (chats.live?.lines ?? []).enumerated() {
+            if let lid = line.lineID, liveMessageIDs.contains(lid) { continue }
+            if line.sourceKey == "mac" || line.lineID == nil {
+                let sig = "\(line.user ? "U" : "A"):\(line.text)"
+                if let count = liveMacCounts[sig], count > 0 {
+                    liveMacCounts[sig] = count - 1
+                    continue
+                }
+            }
+            let safeAt = max(line.at ?? baseStart, since).addingTimeInterval(Double(i) * 0.0001)
+            out.append(ConversationItem(
+                id: "persisted-\(chats.live?.id.uuidString ?? "live")-\(i)",
+                at: safeAt,
+                kind: .message(user: line.user, text: line.text, linkURL: nil, linkLabel: nil),
+                saidAt: line.said ?? .distantPast
+            ))
+        }
+        out.append(contentsOf: liveItems)
+        return out.sorted { $0.at < $1.at }
+    }
+
+    private var actions: ConversationActions {
+        var a = ConversationActions()
+        a.send = { chat.send($0) }
+        a.queue = { chat.queue($0) }
+        a.sendNow = { chat.sendNow($0) }
+        a.removeQueued = { chat.remove($0) }
+        a.newChat = { MainActor.assumeIsolated { host.resetActiveConversationsForNewChat() } }
+        a.pair = pair
+        // no phone: the app is written on this Mac, with the emulator started for when it connects
+        a.build = { title, brief in
+            chat.build(title: title, brief: brief)
+            if !Emulator.shared.on { Emulator.shared.start() }
+        }
+        a.stopBuild = { chat.stopBuild($0) }
+        a.resume = { chat.resume($0) }
+        a.signIn = { chat.signIn() }
+        a.signOut = { chat.signOut() }
+        a.accountName = chat.account
+        a.retryBuild = { id in
+            if let b = chat.builds.first(where: { $0.id == id }) { chat.build(title: b.title, brief: b.brief) }
+            return true
+        }
+        a.addModel = { if chat.status == .signIn { chat.signIn() } else { pair() } }
+        if chat.status == .signIn { a.fix = ChatGPTBrowser.fix(for: chat) }
+        if let localWait { a.fix = localWait.fix }
+        return a
+    }
+}
+
 /// Add a model: download or import one to run on this Mac, or sign in to ChatGPT for the bigger ones.
 struct AddModelSheet: View {
     @ObservedObject var model: AgentModel
@@ -873,7 +1046,7 @@ struct AddModelSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Add a model").font(Violet.display(28)).foregroundStyle(Violet.ink)
-            Text("Models on this Mac stay private and work without an account. ChatGPT adds GPT 6.1 Terra Fast for the harder turns and builds.")
+            Text("Models on this Mac stay private and work without an account. ChatGPT answers with the model you choose, and writes apps faster.")
                 .font(Violet.text(13.5)).foregroundStyle(Violet.inkSoft).fixedSize(horizontal: false, vertical: true)
             HostLocalModelsView(host: AppDelegate.shared)
                 .frame(minHeight: 260)

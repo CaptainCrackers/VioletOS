@@ -1,9 +1,29 @@
 // Minimal Codex app-server stdio adapter for Violet voice & journal sessions.
 import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { EventEmitter } from 'node:events';
 import { researchConfig, verifyResearchMcp } from './life-research.mjs';
 import { supportsSessionPermissionsVersion, voiceSessionPermissions } from './session-permissions.mjs';
+
+const refuse = (code, message) => Object.assign(Error(message), { code });
+
+/** The levels Violet offers. `ultra` starts other agents, which voice sessions disable. */
+const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+const TURN_ERRORS = {
+  modelNotFound: 'model_unavailable',
+  unauthorized: 'chatgpt_login_required',
+  usageLimitExceeded: 'usage_limit',
+  rateLimitExceeded: 'rate_limit',
+  serverOverloaded: 'overloaded',
+  contextWindowExceeded: 'chat_too_long',
+};
+/** Codex's reason for a failed turn as one allowlisted code; nothing else about the failure leaves the bridge. */
+export const turnErrorCode = info => (typeof info === 'string' && Object.hasOwn(TURN_ERRORS, info) ? TURN_ERRORS[info] : 'turn_failed');
+
+/** Fast mode where the model has it, else standard speed. Stated on every turn, so no turn inherits another's. */
+const turnTier = m => ['priority', 'fast'].find(id => (m.serviceTiers || []).some(t => t.id === id)) ?? 'default';
 
 export class Codex extends EventEmitter {
   constructor(root, runtime = {}) {
@@ -17,6 +37,7 @@ export class Codex extends EventEmitter {
     this.thread = null;
     this.switchingTurns = new Set();
     this.endedTurns = new Set();
+    this.turnRoutes = new Map();
   }
 
   async init() {
@@ -25,6 +46,7 @@ export class Codex extends EventEmitter {
     if (version.status !== 0 || !supportsSessionPermissionsVersion(version.stdout || '')) {
       throw this.isolationError();
     }
+    this.clientVersion = version.stdout.trim().split(' ')[1];
     const providerArgs = [
       '-c', 'features.hooks=false',
       '-c', 'features.memories=false',
@@ -44,12 +66,17 @@ export class Codex extends EventEmitter {
     );
     this.child.stderr.on('data', () => {});
     this.child.on('error', () => this.emit('failure', 'Codex process failed to start'));
+    this.child.stdin.on('error', () => {});  // a write that races its exit
     this.child.on('exit', () => {
+      this.ended = true;
       for (const p of this.pending.values()) {
         clearTimeout(p.timer);
         p.reject(new Error('Codex process stopped'));
       }
       this.pending.clear();
+      const turn = this.active;
+      this.active = null;
+      if (turn) this.emit('turnEnded', { id: turn });  // whoever waits for it to stop need not
       this.emit('failure', 'Codex process stopped');
     });
     createInterface({ input: this.child.stdout }).on('line', line => {
@@ -63,7 +90,9 @@ export class Codex extends EventEmitter {
         const p = this.pending.get(e.id);
         this.pending.delete(e.id);
         clearTimeout(p.timer);
-        e.error ? p.reject(new Error(e.error.message)) : p.resolve(e.result);
+        e.error
+          ? p.reject(Object.assign(new Error(e.error.message), { codexErrorInfo: e.error.data?.codexErrorInfo }))
+          : p.resolve(e.result);
         return;
       }
       if (e.id !== undefined && e.method === 'item/tool/call' && this.runtime.handleToolCall) {
@@ -99,6 +128,8 @@ export class Codex extends EventEmitter {
         this.active = p.turn.id;
         this.bindCreatedTurn(p.turn.id);
       }
+      if (e.method === 'thread/settings/updated') this.settingsUpdated(p.threadSettings);
+      if (e.method === 'model/rerouted') this.emit('rerouted', { turnId: p.turnId, from: p.fromModel, to: p.toModel });
       if (e.method === 'item/completed') this.emit('toolEvidence', p.item);
       if (e.method === 'item/completed' && p.item?.type === 'agentMessage') {
         this.emit('message', p.item.text, p.item.phase, p.turnId);
@@ -119,19 +150,7 @@ export class Codex extends EventEmitter {
     this.child.stdin.write(JSON.stringify({ method: 'initialized', params: {} }) + '\n');
     await this.verifyVoiceAccount();
 
-    const model = 'gpt-6.1-terra';
-    if (this.runtime.model !== model) throw Object.assign(Error('GPT 6.1 Terra is required'), { code: 'model_unavailable' });
-    let cursor;
-    let selected;
-    do {
-      const catalog = await this.rpc('model/list', { includeHidden: true, ...(cursor ? { cursor } : {}) });
-      selected = (catalog.data || []).find(m => m.id === model || m.model === model);
-      cursor = catalog.nextCursor;
-    } while (!selected && cursor);
-    if (!selected) throw Object.assign(Error('GPT 6.1 Terra is unavailable to this account'), { code: 'model_unavailable' });
-    const tier = (selected.serviceTiers || []).find(t => ['fast', 'priority'].includes(t.id));
-    if (!tier) throw Object.assign(Error('Terra Fast mode is unavailable to this account'), { code: 'fast_unavailable' });
-    this.serviceTier = tier.id;
+    const model = this.runtime.modelPerTurn ? await this.openingModel() : await this.pinnedModel();
 
     const cwd = this.root;
     let isolated;
@@ -163,7 +182,7 @@ export class Codex extends EventEmitter {
     } catch {
       throw this.isolationError();
     }
-    if (r.model !== model || !['fast', 'priority'].includes(r.serviceTier)) {
+    if (r.model !== model || (!this.runtime.modelPerTurn && !['fast', 'priority'].includes(r.serviceTier))) {
       throw Object.assign(Error('Requested Terra Fast mode was not selected'), { code: 'model_mode_mismatch' });
     }
     this.thread = r.thread.id;
@@ -171,6 +190,72 @@ export class Codex extends EventEmitter {
     this.actualServiceTier = r.serviceTier;
     this.voiceIsolation = { cwd, config: JSON.stringify(isolated) };
     return this.thread;
+  }
+
+  /** Delegation, life and research sessions: Terra in Fast mode, or nothing. */
+  async pinnedModel() {
+    const model = 'gpt-6.1-terra';
+    if (this.runtime.model !== model) throw Object.assign(Error('GPT 6.1 Terra is required'), { code: 'model_unavailable' });
+    let cursor;
+    let selected;
+    do {
+      const catalog = await this.rpc('model/list', { includeHidden: true, ...(cursor ? { cursor } : {}) });
+      selected = (catalog.data || []).find(m => m.id === model || m.model === model);
+      cursor = catalog.nextCursor;
+    } while (!selected && cursor);
+    if (!selected) throw Object.assign(Error('GPT 6.1 Terra is unavailable to this account'), { code: 'model_unavailable' });
+    const tier = (selected.serviceTiers || []).find(t => ['fast', 'priority'].includes(t.id));
+    if (!tier) throw Object.assign(Error('Terra Fast mode is unavailable to this account'), { code: 'fast_unavailable' });
+    this.serviceTier = tier.id;
+    return model;
+  }
+
+  /** A model to open a per-turn thread on. Opening runs no turn and every turn names its own model, so any
+   * offered model will do: a removed choice must not take speech down at startup. */
+  async openingModel() {
+    this.catalog = await this.listModels();
+    const m = this.catalog.find(x => x.id === this.runtime.model) ?? this.catalog.find(x => x.isDefault) ?? this.catalog[0];
+    if (!m) throw refuse('model_unavailable', 'This account lists no models');
+    const tier = turnTier(m);
+    this.serviceTier = tier === 'default' ? null : tier;
+    return m.model || m.id;
+  }
+
+  async listModels() {
+    const models = [];
+    const seen = new Set();
+    let cursor;
+    do {
+      const page = await this.rpc('model/list', { includeHidden: false, ...(cursor ? { cursor } : {}) });
+      models.push(...(page.data || []).filter(m => !m.hidden));
+      cursor = page.nextCursor;
+      if (seen.has(cursor)) throw Error('Model list repeats a page');
+      seen.add(cursor);
+    } while (cursor);
+    return models;
+  }
+
+  /** What one turn/start may carry for the model and level the owner chose, or a refusal. Never a substitute. */
+  async resolveRoute(route) {
+    if (typeof route?.model !== 'string' || !route.model) throw refuse('model_required', 'This turn names no model');
+    const check = () => {
+      const m = this.catalog?.find(x => x.id === route.model || x.model === route.model);
+      if (!m) return refuse('model_unavailable', 'This account does not list the model');
+      const offered = (m.supportedReasoningEfforts || []).map(x => x.reasoningEffort);
+      // A level left out would silently keep the last turn's, so only a model without levels may omit it.
+      if (route.effort == null ? offered.length : !offered.includes(route.effort) || !EFFORTS.includes(route.effort)) {
+        return refuse('effort_unavailable', 'The model does not offer this level');
+      }
+      if (!(m.inputModalities ?? ['text', 'image']).includes('image')) return refuse('model_unsupported', 'The model cannot read images');
+      return { model: m.model || m.id, effort: route.effort ?? m.defaultReasoningEffort ?? null, serviceTier: turnTier(m) };
+    };
+    let found = check();
+    if (found instanceof Error) {  // the account's list may have changed since this one was read: look once more
+      this.catalog = await this.listModels();
+      found = check();
+    }
+    if (found instanceof Error) throw found;
+    return found;
   }
 
   async verifyVoiceAccount() {
@@ -183,6 +268,24 @@ export class Codex extends EventEmitter {
       throw Object.assign(Error('Sign in with ChatGPT is required'), { code: 'chatgpt_login_required' });
     }
     this.authMode = 'chatgpt';
+    this.verifySameAccount(account);
+  }
+
+  /** This thread holds one account's words: another account never continues it. Kept in memory, never reported. */
+  verifySameAccount({ account, userId, workspaceRouting }) {
+    const now = [account.email?.toLowerCase(), userId, workspaceRouting?.chatgptAccountId].map(x => x || null);
+    const was = (this.identity ??= now);
+    const both = was.map((x, i) => x && now[i]);
+    if (both.some((x, i) => x && x !== was[i]) || (was.some(Boolean) && !both.some(Boolean))) {
+      throw refuse('account_changed', 'A different ChatGPT account is signed in');
+    }
+    this.identity = was.map((x, i) => x || now[i]);
+  }
+
+  /** Tells one account from another without naming it: lets the journal see that the account changed. One hash for
+   * each part, or null for one Codex did not name, so the journal can compare them as verifySameAccount does. */
+  accountHashes() {
+    return this.identity.map((x, i) => x && createHash('sha256').update(`violet account\0${i}\0${x}`).digest('hex').slice(0, 16));
   }
 
   isolationError() {
@@ -257,6 +360,7 @@ export class Codex extends EventEmitter {
   }
 
   rpc(method, params) {
+    if (this.ended) return Promise.reject(new Error('Codex process stopped'));
     return new Promise((resolve, reject) => {
       const id = ++this.seq;
       const timer = setTimeout(() => {
@@ -296,6 +400,7 @@ export class Codex extends EventEmitter {
       this.off('turnEnded', ended);
       this.switchingTurns.delete(id);
       completed.catch(() => {});
+      if (this.ended) return;  // nothing is left to stop
       throw error;
     }
   }
@@ -304,12 +409,32 @@ export class Codex extends EventEmitter {
     const origin = this.creatingTurnFor;
     if (origin === undefined || !turnId) return;
     this.creatingTurnFor = undefined;
+    this.turnRoutes.set(turnId, this.creatingRoute);
+    if (this.turnRoutes.size > 100) this.turnRoutes.delete(this.turnRoutes.keys().next().value);
     this.emit('turnCreated', { turnId, origin });
+    this.emit('route', { turnId, ...this.creatingRoute, configured: this.creatingConfigured });
+  }
+
+  /** Codex's settings can change before or after it announces the turn that changed them. */
+  settingsUpdated(settings) {
+    const configured = settings?.model;
+    if (typeof configured !== 'string') return;
+    if (this.creatingTurnFor !== undefined) this.creatingConfigured = configured;
+    else if (this.active) this.emit('configured', { turnId: this.active, configured });
+  }
+
+  turnFailed(error) {
+    const code = turnErrorCode(error?.codexErrorInfo);
+    if (code === 'model_unavailable') this.catalog = null;  // the list still offers it: read it again before the next turn
+    return code;
   }
 
   async submit(text, route = { model: 'gpt-6.1-terra', effort: 'medium', serviceTier: 'priority' }, attachments = [], origin = null) {
     await this.verifyVoiceAccount();
-    if (route.model !== this.selectedModel || route.serviceTier !== this.serviceTier) {
+    const asked = { model: route?.model, effort: route?.effort ?? null };
+    if (this.runtime.modelPerTurn) {
+      route = await this.resolveRoute(route);
+    } else if (route.model !== this.selectedModel || route.serviceTier !== this.serviceTier) {
       throw Error('Voice model and mode are fixed');
     }
     try {
@@ -321,6 +446,10 @@ export class Codex extends EventEmitter {
     const execution = { permissions: voiceSessionPermissions.id, environments: [], runtimeWorkspaceRoots: [] };
     const input = [{ type: 'text', text }, ...attachments];
     if (this.active) {
+      const running = this.turnRoutes.get(this.active);
+      if (this.runtime.modelPerTurn && (running?.model !== asked.model || running?.effort !== asked.effort)) {
+        throw refuse('turn_in_progress', 'The running turn uses another model or level');
+      }
       try {
         return await this.rpc('turn/steer', { threadId: this.thread, expectedTurnId: this.active, input });
       } catch (e) {
@@ -328,6 +457,8 @@ export class Codex extends EventEmitter {
       }
     }
     this.creatingTurnFor = origin;
+    this.creatingRoute = { ...asked, tier: route.serviceTier };
+    this.creatingConfigured = null;
     let r;
     try {
       r = await this.rpc('turn/start', {
@@ -340,6 +471,7 @@ export class Codex extends EventEmitter {
       });
     } catch (error) {
       this.creatingTurnFor = undefined;
+      if (error.codexErrorInfo) throw refuse(this.turnFailed(error), error.message);
       throw error;
     }
     this.bindCreatedTurn(r.turn.id);

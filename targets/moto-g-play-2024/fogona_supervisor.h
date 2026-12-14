@@ -2,6 +2,7 @@
 #include "reset_trace.h"
 #include "gpu_handoff.h"
 #include "usb_schedule.h"
+#include "usb_access.h"
 #ifdef FOGONA_WLAN_LOADER
 #include "wlan/memory.h"
 #ifdef FOGONA_WLAN_LOADER
@@ -317,8 +318,11 @@ static volatile unsigned fg_wire_stage, fg_tk_ticks, fg_started_mask;
 #ifdef FOGONA_WLAN_LOADER
 static volatile struct FgWlanHandoff *fg_wlan_status;
 #endif
+/* The AP watchdog, armed by the loader: RESET at word 1, ENABLE at 2. */
+#include "trial_watchdog.h"
+static volatile unsigned *fg_wdt;
+static struct trial_watchdog fg_trial;
 #if VIOLET_FOGONA_TIMEOUT_SEC > 0
-static volatile unsigned *fg_trial_watchdog;
 static unsigned long long fg_trial_pet;
 #endif
 static seL4_CPtr fg_usb_thread, fg_usb_notify;
@@ -331,8 +335,7 @@ static unsigned long fg_pa_evt, fg_pa_ep0;
 static volatile unsigned *fg_evt_buf;
 static volatile struct fg_dwc3_trb *fg_ep0_trbs;
 static volatile unsigned char *fg_setup_buf, *fg_ep0_data_buf;
-static unsigned fg_evt_pos, fg_ep0_state, fg_ep0_tx_len;
-static unsigned fg_ep0_rsc[2], fg_ep0_active[2];
+static unsigned fg_evt_pos, fg_ep0_state, fg_ep0_tx_len, fg_ep0_asked;
 static unsigned long long fg_ep0_busy_since;
 static volatile unsigned fg_usb_ep0_err, fg_usb_erratic, fg_usb_reinit_count;
 enum fg_usb_phase {
@@ -340,7 +343,7 @@ enum fg_usb_phase {
   FG_USB_RUNNING, FG_USB_POWER, FG_USB_CLOCKS, FG_USB_PHY,
 };
 static unsigned fg_reset_error;
-static volatile unsigned fg_mark_attempts, fg_mark_result;
+static volatile unsigned fg_mark_attempts, fg_mark_result, fg_wdt_on;
 static volatile unsigned *fg_power_sample;
 static volatile const unsigned *fg_accel_sample;
 static volatile const unsigned *fg_fp_status;
@@ -415,15 +418,7 @@ static void fg_ep0_cfg(unsigned mps, unsigned action) {
   fg_depcmd(0, 1, p0, (0u << 25) | (1u << 8) | (1u << 10), 0);
   fg_depcmd(1, 1, p0, (1u << 25) | (1u << 8) | (1u << 10), 0);
 }
-static void fg_ep0_end(unsigned ep) {
-  if (!fg_ep0_active[ep]) return;
-  if (fg_ep0_rsc[ep]) {
-    fg_depcmd(ep, 8 | (1u << 11) | (fg_ep0_rsc[ep] << 16), 0, 0, 0);
-    fg_usb_delay_us(100);
-  }
-  fg_ep0_active[ep] = 0;
-  fg_ep0_rsc[ep] = 0;
-}
+#include "usb_ep0.h"
 static void fg_ep0_trb(unsigned ep, unsigned long buf_pa, unsigned len, unsigned type) {
   volatile struct fg_dwc3_trb *t = &fg_ep0_trbs[ep];
   t->bpl = (unsigned)buf_pa;
@@ -432,9 +427,7 @@ static void fg_ep0_trb(unsigned ep, unsigned long buf_pa, unsigned len, unsigned
   t->ctrl = (type << 4) | (1u << 11) | (1u << 10) | (1u << 1) | 1u;
   __asm__ volatile("dsb sy" ::: "memory");
   unsigned long trb_pa = fg_pa_ep0 + (unsigned long)ep * sizeof(struct fg_dwc3_trb);
-  unsigned r = fg_depcmd(ep, 6, (unsigned)(trb_pa >> 32), (unsigned)trb_pa, 0);
-  fg_ep0_rsc[ep] = (r >> 16) & 0x7fu;
-  fg_ep0_active[ep] = !(r & FG_DEPCMD_FAILED);
+  fg_ep0_start(ep, (unsigned)(trb_pa >> 32), (unsigned)trb_pa);
 }
 static void fg_ep0_arm_setup(void) {
   fg_ep0_state = 0;
@@ -453,6 +446,32 @@ static void fg_ep0_stall_and_restart(void) {
  * are not contiguous) at the end of the EP0 DMA page. A short packet ends it. */
 enum { FG_BULK_EP = 2, FG_BULK_TRBS = 0xf00 };
 static unsigned fg_bulk_ready, fg_bulk_active, fg_bulk_rsc, fg_commit_waiting;
+/* Set by the supervisor: its health check passed for this whole generation's
+ * first period (supervisor.c `settled`); it is stopping (fogona_on_stop). */
+static volatile unsigned fg_healthy, fg_stopping;
+/* What Display says a computer may do now (usb_access.h), read for each
+ * request and again after what was copied for it. */
+static unsigned fg_usb_word(void) {
+  __asm__ volatile("dsb sy" ::: "memory");
+  if (fg_stopping || !fg_disp_status_mapped || !fg_disp_status) return 0;
+  unsigned word = __atomic_load_n((const unsigned *)&fg_disp_status[FG_USB_WORD], __ATOMIC_ACQUIRE);
+  __asm__ volatile("dsb sy" ::: "memory");
+  return word;
+}
+static bool fg_usb_allows(unsigned bmReq, unsigned bReq, unsigned wVal, unsigned word) {
+  return fg_usb_may(bmReq, bReq, wVal, word, FG_USB_TEST_IMAGE) == FG_USB_YES;
+}
+/* The one writer of the Touch mailbox. A touch, and the end of one, is counted
+ * before it is there to act on (trusted_ui.rs `cable_touched`). */
+static void fg_usb_finger(unsigned sample) {
+  if (!fg_touch_mbox_mapped) return;
+  unsigned *mailbox = (unsigned *)FG_VA_TOUCH_MBOX;
+  if (fg_install_mapped && fg_usb_touched(__atomic_load_n(mailbox, __ATOMIC_ACQUIRE), sample, FG_USB_TEST_IMAGE))
+    __atomic_add_fetch((unsigned *)FG_VA_INSTALL + FG_USB_TOUCHES, 1u, __ATOMIC_SEQ_CST);
+  __atomic_store_n(mailbox, sample, __ATOMIC_RELEASE);
+  seL4_CPtr note = fg_touch_inject_note;
+  if (note) seL4_Signal(note);
+}
 static void fg_bulk_end(void) {
   if (fg_bulk_active && fg_bulk_rsc)
     fg_depcmd(FG_BULK_EP, 8 | (1u << 11) | (fg_bulk_rsc << 16), 0, 0, 0);
@@ -494,10 +513,6 @@ static bool fg_bulk_arm(void) {
   return true;
 }
 
-static unsigned fg_append_str(unsigned char *dst, unsigned pos, unsigned cap, const char *s) {
-  while (*s && pos < cap) dst[pos++] = (unsigned char)*s++;
-  return pos;
-}
 static unsigned fg_append_ascii(unsigned char *dst, unsigned pos, unsigned cap,
                                 const char *k, const volatile void *raw, unsigned max_len,
                                 int dash_if_empty) {
@@ -513,22 +528,6 @@ static unsigned fg_append_ascii(unsigned char *dst, unsigned pos, unsigned cap,
       dst[pos++] = (c >= 0x20u && c < 0x7fu) ? c : '.';
     }
   }
-  if (pos < cap) dst[pos++] = '\n';
-  return pos;
-}
-static unsigned fg_append_hex(unsigned char *dst, unsigned pos, unsigned cap, unsigned long v) {
-  static const char d[] = "0123456789abcdef";
-  pos = fg_append_str(dst, pos, cap, "0x");
-  int started = 0;
-  for (int sh = 60; sh >= 0 && pos < cap; sh -= 4) {
-    unsigned x = (unsigned)((v >> sh) & 15u);
-    if (x || started || sh == 0) { dst[pos++] = (unsigned char)d[x]; started = 1; }
-  }
-  return pos;
-}
-static unsigned fg_append_kv(unsigned char *dst, unsigned pos, unsigned cap, const char *k, unsigned long v) {
-  pos = fg_append_str(dst, pos, cap, k);
-  pos = fg_append_hex(dst, pos, cap, v);
   if (pos < cap) dst[pos++] = '\n';
   return pos;
 }
@@ -782,8 +781,56 @@ static unsigned fg_wifi_health(unsigned char *dst, unsigned cap) {
 }
 #endif
 
-static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
+static unsigned fg_build_health(unsigned char *dst, unsigned cap, unsigned word) {
+  struct fg_usb_health h = {
+      .word = word, .healthy = fg_healthy,
+      .mark_attempts = fg_mark_attempts, .mark_result = fg_mark_result,
+      .watchdog_on = fg_wdt_on, .slot_trial = fg_trial.trial,
+      .reboot_error = fg_reset_error, .wire_stage = fg_wire_stage, .tk_ready = tk_ready,
+      .usb_phase = fg_trace->usb_phase, .usb_reset = fg_trace->usb_reset,
+      .usb_connect = fg_trace->usb_connect, .usb_setup = fg_trace->usb_setup,
+      .usb_cmd_error = fg_trace->usb_cmd_error,
+      .usb_reinit = ((unsigned long)fg_usb_reinit_count << 16) | (fg_usb_erratic & 0xffffu),
+      .started_mask = fg_started_mask, .generation = generation,
+      .check_line = check_failed[0], .check_err = check_failed[1], .stop_caller = stop_caller,
+      .last_fault0 = last_fault[0], .open_fault0 = open_fault[0],
+      .last_fault = FG_USB_TEST_IMAGE ? last_fault : 0, .open_fault = FG_USB_TEST_IMAGE ? open_fault : 0,
+  };
+  if (fg_previous.magic == FG_TRACE_MAGIC) {
+    h.has_previous = 1;
+    h.prev_epoch = fg_previous.epoch;
+    h.prev_usb = fg_previous.usb;
+    h.prev_stage = fg_previous.stage;
+    if (fg_previous.version == FG_TRACE_VERSION) {
+      h.has_previous_usb = 1;
+      h.prev_wire = fg_previous.wire_stage;
+      h.prev_usb_phase = fg_previous.usb_phase;
+      h.prev_usb_reset = fg_previous.usb_reset;
+      h.prev_usb_connect = fg_previous.usb_connect;
+      h.prev_usb_setup = fg_previous.usb_setup;
+      h.prev_usb_cmd_error = fg_previous.usb_cmd_error;
+    }
+  }
+  if (fg_power_sample) {
+    h.has_battery = 1;
+    h.battery_sample = fg_power_sample[0];
+    h.battery_temp = fg_power_sample[2];
+    h.battery_ma = fg_power_sample[3];
+  }
+  int big = 0, little = 0;
+  if (fg_tsens_mapped && fg_tsens_big_max_mc(&big) && fg_tsens_read_mc(12u, &little)) {
+    h.has_heat = 1;
+    h.tsens_big_mc = (unsigned)big;
+    h.tsens_little_mc = (unsigned)little;
+  }
+  return fg_usb_health_text(dst, cap, &h);
+}
+
+static unsigned fg_build_status(unsigned char *dst, unsigned cap, unsigned word) {
   unsigned p = 0;
+  /* Not while the passcode pad or a question is up: taps on the glass can be
+   * counted (each one draws a frame), or their places guessed, from these. */
+  bool glass = fg_usb_allows(0xc0, 0x55, 0, word);
   p = fg_append_str(dst, p, cap, "=== VioletOS AArch64 (fogona) ===\n");
   if (fg_previous.magic == FG_TRACE_MAGIC) {
     p = fg_append_kv(dst, p, cap, "prev_epoch   ", fg_previous.epoch);
@@ -803,8 +850,11 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
       p = fg_append_kv(dst, p, cap, "prev_usb_cmd_error ", fg_previous.usb_cmd_error);
     }
   }
+  p = fg_usb_lines(dst, p, cap, word, fg_healthy);
   p = fg_append_kv(dst, p, cap, "mark_attempts ", fg_mark_attempts);
   p = fg_append_kv(dst, p, cap, "mark_result ", fg_mark_result);
+  p = fg_append_kv(dst, p, cap, "watchdog_on ", fg_wdt_on);
+  p = fg_append_kv(dst, p, cap, "slot_trial ", fg_trial.trial);
   if (fg_power_sample) {
     p = fg_append_kv(dst, p, cap, "battery_sample ", fg_power_sample[0]);
     p = fg_append_kv(dst, p, cap, "battery_temp ", fg_power_sample[2]);
@@ -822,7 +872,7 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
     p = fg_append_kv(dst, p, cap, "typec_ma     ", fg_power_sample[14]);
     p = fg_append_kv(dst, p, cap, "usb_host_cfg ", fg_power_sample[16]);
   }
-  if (fg_accel_sample) {
+  if (glass && fg_accel_sample) {
     p = fg_append_kv(dst, p, cap, "accel_state  ", fg_accel_sample[1]);
     p = fg_append_kv(dst, p, cap, "accel_id     ", fg_accel_sample[2]);
     p = fg_append_kv(dst, p, cap, "accel_seq    ", fg_accel_sample[3]);
@@ -898,6 +948,8 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
     p = fg_append_kv(dst, p, cap, "usb_dctl     ", fg_rd32(FG_R_DCTL));
     p = fg_append_kv(dst, p, cap, "usb_gusb2    ", fg_rd32(FG_R_GUSB2PHYCFG));
     p = fg_append_kv(dst, p, cap, "usb_ep0      ",
+                     ((unsigned long)fg_ep0_rsc[1] << 28) |
+                     ((unsigned long)fg_ep0_rsc[0] << 20) |
                      ((unsigned long)fg_ep0_state << 16) |
                      ((unsigned long)fg_ep0_active[1] << 9) |
                      ((unsigned long)fg_ep0_active[0] << 8) |
@@ -936,6 +988,7 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
     p = fg_append_kv(dst, p, cap, "wifi_ready   ", fg_wlan_status->ready);
 #ifdef FOGONA_DAILY_AUDIO
     p = fg_append_kv(dst, p, cap, "hp_wcd_irq ", fg_wlan_status->hp_wcd_irq);
+    if (glass) {
     p = fg_append_kv(dst, p, cap, "mic_frames ", fg_wlan_status->mic_frames);
     p = fg_append_kv(dst, p, cap, "mic_lane ", fg_wlan_status->mic_lane);
     p = fg_append_kv(dst, p, cap, "mic_hz330 ", fg_wlan_status->mic_band[0]);
@@ -947,6 +1000,7 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
     p = fg_append_kv(dst, p, cap, "mic_peak ", fg_wlan_status->mic_peak);
     p = fg_append_kv(dst, p, cap, "mic_mode ", fg_wlan_status->mic_mode);
     p = fg_append_kv(dst, p, cap, "mic_error ", fg_wlan_status->mic_error);
+    }
     p = fg_append_kv(dst, p, cap, "hp_lane ", fg_wlan_status->hp_lane);
     p = fg_append_kv(dst, p, cap, "headphone_on ", fg_wlan_status->headphone_on);
     p = fg_append_kv(dst, p, cap, "jack_sample ", fg_wlan_status->jack_sample);
@@ -1238,7 +1292,7 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
     }
   }
 #endif
-  if (fg_touch_mbox_mapped) {
+  if (glass && fg_touch_mbox_mapped) {
     volatile unsigned *tm = (volatile unsigned *)(FG_VA_TOUCH_MBOX + 0x40ul);
     p = fg_append_kv(dst, p, cap, "touch_fwid   ", tm[0]);
     p = fg_append_kv(dst, p, cap, "touch_fwver  ", tm[1]);
@@ -1248,7 +1302,7 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
     p = fg_append_kv(dst, p, cap, "touch_xy     ", ((unsigned long)tm[5] << 16) | (tm[6] & 0xffffu));
     p = fg_append_kv(dst, p, cap, "touch_down   ", tm[7]);
   }
-  if (fg_touch_ring_mapped) {
+  if (glass && fg_touch_ring_mapped) {
     volatile const unsigned *tr = (volatile const unsigned *)FG_VA_TOUCH_RING;
     p = fg_append_kv(dst, p, cap, "touch_ring   ", ((unsigned long)tr[3] << 32) | (unsigned long)tr[2]);
     p = fg_append_kv(dst, p, cap, "touch_ring_st ",
@@ -1286,11 +1340,11 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
     p = fg_append_kv(dst, p, cap, "ufs_link     ", storage_ready[5]);
     p = fg_append_kv(dst, p, cap, "ufs_mode_lat ", storage_ready[6]);
   }
-  if (fg_mdss_root_mapped) {
+  if (glass && fg_mdss_root_mapped) {
     unsigned vig0 = *(volatile unsigned *)(FG_VA_MDSS_VIG0 + 0x014u);
     p = fg_append_kv(dst, p, cap, "mdss_vig0    ", vig0);
   }
-  if (fg_mdss_ro_mapped) {
+  if (glass && fg_mdss_ro_mapped) {
     unsigned hw_st = *(volatile unsigned *)(FG_VA_MDSS_HW_RO + 0x010u);
     if (fg_mdss_root_mapped) {
       unsigned pipes = *(volatile unsigned *)(FG_VA_MDSS_CTL0 + 0xfcu);
@@ -1306,7 +1360,7 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
     unsigned fsr = *(volatile unsigned *)(FG_VA_MDSS_SMMU_CB3_RO + 0x58u);
     p = fg_append_kv(dst, p, cap, "mdss_cb3     ", ((unsigned long)sctlr << 32) | fsr);
   }
-  if (fg_disp_status_mapped && fg_disp_status) {
+  if (glass && fg_disp_status_mapped && fg_disp_status) {
     p = fg_append_kv(dst, p, cap, "disp_flips   ", fg_disp_status[13]);
     p = fg_append_kv(dst, p, cap, "disp_irqs    ", fg_disp_status[14]);
     p = fg_append_kv(dst, p, cap, "disp_bl      ",
@@ -1344,6 +1398,16 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
   return p;
 }
 
+/* Request 0x51: the whole status, or the short one anyone may read. */
+static unsigned fg_status_text(unsigned char *dst, unsigned cap, unsigned word) {
+  if (!fg_usb_allows(0xc0, 0x51, 0, word)) return fg_build_health(dst, cap, word);
+  unsigned total = fg_build_status(dst, cap, word);
+  unsigned now = fg_usb_word();
+  if (now == word) return total;
+  if (!fg_usb_allows(0xc0, 0x51, 0, now)) return fg_build_health(dst, cap, now);
+  return fg_build_status(dst, cap, now & ~(unsigned)FG_USB_CLEAR);
+}
+
 static const unsigned char fg_dev_desc[18] = {
     18, 1, 0x00, 0x02, 0xff, 0, 0, 64,
     0x09, 0x12, 0x01, 0x00, 0x00, 0x02, 1, 2, 3, 1
@@ -1371,6 +1435,8 @@ static void fg_handle_setup(void) {
   unsigned short wVal = (unsigned short)(fg_setup_buf[2] | (fg_setup_buf[3] << 8));
   unsigned short wIdx = (unsigned short)(fg_setup_buf[4] | (fg_setup_buf[5] << 8));
   unsigned short wLen = (unsigned short)(fg_setup_buf[6] | (fg_setup_buf[7] << 8));
+  fg_ep0_tx_len = 0;
+  fg_ep0_asked = wLen;
 
   if ((bmReq & 0x60) == 0) {
     if (bReq == 5) {
@@ -1419,6 +1485,12 @@ static void fg_handle_setup(void) {
       return;
     }
   } else if ((bmReq & 0x60) == 0x40) {
+    /* The one check of what the cable may ask (usb_access.h). */
+    unsigned word = fg_usb_word();
+    if (fg_usb_may(bmReq, bReq, wVal, word, FG_USB_TEST_IMAGE) == FG_USB_REFUSE) {
+      fg_ep0_stall_and_restart();
+      return;
+    }
 #ifdef FOGONA_WLAN_LOADER
     if (bmReq == 0xc0 && bReq == 0x57) {
       static unsigned char health[3072];
@@ -1430,9 +1502,10 @@ static void fg_handle_setup(void) {
     }
 #endif
     if (bReq == 0x51) {
-      /* Status + Open Runtime log summary (chunked by wVal * 256). */
+      /* Status + Open Runtime log summary (chunked by wVal * 256), or the
+       * short health text while USB access is off. */
       static unsigned char status_buf[8192];
-      unsigned total = fg_build_status(status_buf, sizeof(status_buf));
+      unsigned total = fg_status_text(status_buf, sizeof(status_buf), word);
       unsigned off = (unsigned)wVal * 256u;
       unsigned len = off < total ? total - off : 0;
       if (len > wLen) len = wLen;
@@ -1474,13 +1547,7 @@ static void fg_handle_setup(void) {
 #endif
     if (bReq == 0x54) {
       /* Synthetic touch inject: wVal = x | (down<<15), wIdx = y. */
-      if (fg_touch_mbox_mapped) {
-        unsigned sample = (1u << 31) | ((wVal >> 15) << 30) |
-                          ((wIdx & 0x7fffu) << 15) | (wVal & 0x7fffu);
-        __atomic_store_n((unsigned *)FG_VA_TOUCH_MBOX, sample, __ATOMIC_RELEASE);
-        seL4_CPtr note = fg_touch_inject_note;
-        if (note) seL4_Signal(note);
-      }
+      fg_usb_finger((1u << 31) | ((wVal >> 15) << 30) | ((wIdx & 0x7fffu) << 15) | (wVal & 0x7fffu));
       fg_ep0_state = 2; return;
     }
     if (bReq == 0x55) {
@@ -1547,6 +1614,14 @@ static void fg_handle_setup(void) {
           fg_ep0_data_buf[i * 3u + 0u] = (unsigned char)((px >> 16) & 0xffu);
           fg_ep0_data_buf[i * 3u + 1u] = (unsigned char)((px >> 8) & 0xffu);
           fg_ep0_data_buf[i * 3u + 2u] = (unsigned char)(px & 0xffu);
+        }
+        /* Display changes the word before it draws the pad or a question: the
+         * same word after the copy means none of it is in this row. */
+        unsigned now = fg_usb_word();
+        if (now != word && !(FG_USB_TEST_IMAGE && fg_usb_allows(0xc0, 0x55, 0, now))) {
+          for (unsigned i = 0; i < len; i++) fg_ep0_data_buf[i] = 0;
+          fg_ep0_stall_and_restart();
+          return;
         }
       }
       fg_ep0_tx_len = len; fg_ep0_state = 1;
@@ -1751,6 +1826,13 @@ static void fg_dwc3_init(void) {
   fg_usb_ready = 1;
 }
 
+/* Hand an install to the Open Runtime, if it is still allowed: the switch may
+ * have gone off since its data came. */
+static void fg_install_commit(void) {
+  if (fg_usb_allows(0x40, 0x49, 0, fg_usb_word()))
+    __atomic_add_fetch((unsigned *)FG_VA_INSTALL, 1u, __ATOMIC_RELEASE);
+}
+
 /* A control write's data has landed: window data stays where the DMA put it;
  * a commit is copied to the control page, and its serial bumped for the Open
  * Runtime (runtime/open/mod.rs `usb_installs`). */
@@ -1766,7 +1848,7 @@ static void fg_install_out_done(void) {
   /* A bulk block the controller has not yet reported landed holds the
    * commit back until it has (fg_dwc3_poll). */
   if (fg_bulk_active) fg_commit_waiting = 1;
-  else __atomic_add_fetch((unsigned *)FG_VA_INSTALL, 1u, __ATOMIC_RELEASE);
+  else fg_install_commit();
 }
 
 static void fg_dwc3_poll(void) {
@@ -1780,12 +1862,8 @@ static void fg_dwc3_poll(void) {
     cnt -= 4u;
     if (ev & 1u) {
       unsigned type = (ev >> 8) & 0xfu;
-      if ((type == 0u || type == 1u) && fg_touch_mbox_mapped) {
-        __atomic_store_n((unsigned *)FG_VA_TOUCH_MBOX, 0, __ATOMIC_RELEASE);
-        seL4_CPtr note = fg_touch_inject_note;
-        if (note) seL4_Signal(note);
-      }
       if (type == 0u || type == 1u) {
+        fg_usb_finger(0);
         /* Disconnect or bus reset: the bulk endpoint waits for the next
          * SET_CONFIGURATION, and a held commit is dropped with its block. */
         fg_bulk_end();
@@ -1842,7 +1920,7 @@ static void fg_dwc3_poll(void) {
           fg_dcache_flush(FG_VA_INSTALL + PAGE, FG_VA_INSTALL + 17u * PAGE);
           if (fg_commit_waiting) {
             fg_commit_waiting = 0;
-            __atomic_add_fetch((unsigned *)FG_VA_INSTALL, 1u, __ATOMIC_RELEASE);
+            fg_install_commit();
           }
         }
         continue;
@@ -1850,13 +1928,17 @@ static void fg_dwc3_poll(void) {
       if (type == 1u) {
         if (ep < 2u) {
           fg_ep0_active[ep] = 0;
-          fg_ep0_rsc[ep] = 0;
         }
         if (ep == 0u && fg_ep0_state == 0u) {
           fg_trace->usb_setup++;
           fg_handle_setup();
         } else if (ep == 1u && fg_ep0_state == 1u) {
-          fg_ep0_state = 3u;
+          if (fg_ep0_needs_empty(fg_ep0_tx_len, fg_ep0_asked)) {
+            fg_ep0_tx_len = 0;
+            fg_ep0_trb(1, fg_pa_ep0 + 256, 0, 5);
+          } else {
+            fg_ep0_state = 3u;
+          }
         } else if (ep == 0u && fg_ep0_state == 5u) {
           fg_install_out_done();
           fg_ep0_state = 6u;
@@ -1916,7 +1998,7 @@ void fogona_usb_tick(void) {
     if (!hz) hz = 19200000ull;
     unsigned long long now = vm_counter();
     if (fg_trial_pet && now - fg_trial_pet >= hz) {
-      fg_trial_watchdog[1] = 1;
+      fg_wdt[1] = 1;
       fg_trial_pet = now;
     }
     if (now - fg_boot_start > (unsigned long long)VIOLET_FOGONA_TIMEOUT_SEC * hz) {
@@ -1924,6 +2006,37 @@ void fogona_usb_tick(void) {
     }
   }
 #endif
+}
+
+/* From the supervisor's health check alone: a loop that stops, or is stuck
+ * in a call, stops serving the watchdog. Timed builds serve it from the
+ * timekeeper instead and never switch it off. */
+static void fogona_watchdog_tick(void) {
+#if VIOLET_FOGONA_TIMEOUT_SEC == 0
+  unsigned long long hz = vm_counter_frequency();
+  bool on_trial = storage_ready && storage_ready[TRIAL_WORD] == TRIAL_MARK;
+  switch (trial_watchdog_step(&fg_trial, vm_counter(), hz ? hz : 19200000ull, on_trial, fg_mark_result)) {
+  case TRIAL_WATCHDOG_PET:
+    fg_wdt[1] = 1;
+    break;
+  case TRIAL_WATCHDOG_OFF:
+    /* Again on the next check should it still be on. */
+    if (fg_wdt[2] & 1) fg_wdt[1] = 1, fg_wdt[2] = 0;
+    break;
+  case TRIAL_WATCHDOG_BITE:
+    break;
+  }
+#endif
+  fg_wdt_on = fg_wdt[2] & 1;
+}
+
+/* A finger held from the cable goes up when the passcode pad or a question
+ * comes, so the person's own finger is the one that counts. */
+static void fg_usb_lift_finger(void) {
+  if (!fg_touch_mbox_mapped) return;
+  unsigned sample = __atomic_load_n((unsigned *)FG_VA_TOUCH_MBOX, __ATOMIC_ACQUIRE);
+  unsigned lifted = fg_usb_lift(sample, fg_usb_word(), FG_USB_TEST_IMAGE);
+  if (lifted) fg_usb_finger(lifted);
 }
 
 static void fg_usb_main(void) {
@@ -1938,7 +2051,6 @@ static void fg_usb_main(void) {
     if (!fg_usb_ready && (!last_attempt || now - last_attempt > 2 * hz)) {
       fg_trace->usb_cmd_error = 0;
       fg_ep0_active[0] = fg_ep0_active[1] = 0;
-      fg_ep0_rsc[0] = fg_ep0_rsc[1] = 0;
       fg_ep0_state = 0;
       fg_ep0_busy_since = 0;
       fg_bulk_active = fg_bulk_rsc = fg_bulk_ready = fg_commit_waiting = 0;
@@ -1948,6 +2060,7 @@ static void fg_usb_main(void) {
       last_health = last_attempt;
     }
     fg_dwc3_poll();
+    fg_usb_lift_finger();
     if (fg_usb_ready) {
       now = vm_counter();
       if (fg_ep0_state != 0 && fg_ep0_busy_since && now > fg_ep0_busy_since &&
@@ -1963,8 +2076,13 @@ static void fg_usb_main(void) {
           fg_usb_reinit_count++;
           fg_usb_ready = 0;
           last_attempt = 0;
-        } else if (fg_ep0_state == 0 && !fg_ep0_active[0]) {
-          fg_ep0_arm_setup();
+        } else {
+          if (fg_ep0_state == 0 && !fg_ep0_active[0]) fg_ep0_arm_setup();
+          if (fg_ep0_stuck(fg_ep0_state == 0)) {
+            fg_usb_reinit_count++;
+            fg_usb_ready = 0;
+            last_attempt = 0;
+          }
         }
       }
     }
@@ -2004,6 +2122,7 @@ static void fg_stop_record(void) {
   fg_stop_word(pixels, 532, stop_caller, 8);
 }
 void fogona_on_stop(void) {
+  fg_stopping = 1; /* from here the cable has the health text and a restart */
   fg_stop_record();
   fg_bar(9, 0xffff3030u); /* bright red = stop() hit */
   unsigned long long start = vm_counter();
@@ -2091,6 +2210,7 @@ static void fogona_fp_attach(seL4_CPtr state_frame, seL4_CPtr cmd_frame) {
 }
 
 static void fogona_wire_devices(void) {
+  fg_healthy = 0;
   fg_usb_ready = 0;
   fg_usb_polls = 0;
   fg_log_mapped = 0;
@@ -2233,9 +2353,8 @@ static void fogona_wire_devices(void) {
 #ifdef FOGONA_WLAN_LOADER
   fg_radio_window(FG_WLAN_CE, 0xd000u, seL4_AllRights);
 #endif
-#if VIOLET_FOGONA_TIMEOUT_SEC > 0
-  fg_trial_watchdog = device(0, 0x0f017000u, 0x0e060000u, 12);
-#endif
+  fg_wdt = device(0, 0x0f017000u, 0x0e060000u, 12);
+  if (!fg_trial.late) fg_wdt[1] = 1; /* the rest of wire() has its whole time */
 #ifdef FOGONA_WLAN_LOADER
   fg_radio_window(FG_WLAN_DOORBELL, PAGE, seL4_AllRights);
 #endif
@@ -2305,6 +2424,10 @@ static void fogona_wire_devices(void) {
 #endif
   fg_radio_window(FG_IPA_DMA_PA, FG_IPA_DMA_BYTES, seL4_AllRights);
   fg_wlan_status = (void *)0x0e050000u;
+  /* Before any component runs: a Storage that cannot read the disk does not
+   * say that this is a trial. */
+  if (((volatile struct FgFwInfoHandoff *)((uintptr_t)fg_wlan_status + FG_FW_INFO_HANDOFF_OFFSET))->slot_trial)
+    fg_trial.trial = 1;
   fg_radio_window(FG_WLAN_EFS, FG_WLAN_EFS_BYTES, seL4_AllRights);
   fg_radio_window(FG_WLAN_RFS_PRESEED_PA, FG_WLAN_RFS_PRESEED_BYTES, seL4_CanRead);
   fg_radio_window(FG_WLAN_FIRMWARE, FG_WLAN_FW_BYTES, seL4_CanRead);
@@ -2794,14 +2917,14 @@ static void fogona_usb_start(void) {
                            .sp = (seL4_Word)(fg_usb_stack + sizeof(fg_usb_stack))};
   fg_boot_start = vm_counter();
 #if VIOLET_FOGONA_TIMEOUT_SEC > 0
-  /* Keep timed boots recoverable if a bus stall stops the CPU timer. */
-  if (!fg_trial_watchdog[2]) {
-    fg_trial_watchdog[1] = 1;
-    fg_trial_watchdog[4] = 8 * 32765;
-    fg_trial_watchdog[5] = 12 * 32765;
-    fg_trial_watchdog[2] = 1;
-    if (fg_trial_watchdog[2] & 1) fg_trial_pet = fg_boot_start;
-  }
+  /* Keep timed boots recoverable if a bus stall stops the CPU timer. The
+   * timekeeper serves it from here, with a shorter bite than the loader's. */
+  fg_wdt[2] = 0;
+  fg_wdt[1] = 1;
+  fg_wdt[4] = 8 * 32765;
+  fg_wdt[5] = 12 * 32765;
+  fg_wdt[2] = 1;
+  if (fg_wdt[2] & 1) fg_trial_pet = fg_boot_start;
 #endif
 
   fg_wire_stage = 10;

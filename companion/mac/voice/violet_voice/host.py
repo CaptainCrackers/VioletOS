@@ -19,6 +19,7 @@ import contextlib
 import itertools
 import json
 import os
+import queue
 import signal
 import sqlite3
 import sys
@@ -136,6 +137,7 @@ class VoiceServer:
         emulator_tools: bool = False,
         assistant: str | None = None,
         require_conversation: bool = False,
+        account_since: float | None = None,
     ):
         from violet_voice.bus import Bus
         from violet_voice.phone import VioletPhone
@@ -180,6 +182,24 @@ class VoiceServer:
         self._conversation_lines = []
         self._conductor_started = False
         self.require_conversation = require_conversation
+        self.account_since = account_since
+        self._chat_lock = threading.Lock()
+        self._chat_route = None
+
+    def set_chat_model(self, model, effort=None, seq=None) -> None:
+        """The owner's ChatGPT model and level. Each turn takes the choice in force when it is accepted.
+        An unusable choice clears it: turns are then refused, never sent on an earlier one."""
+        if self.assistant != "codex":
+            return
+        valid = isinstance(model, str) and 0 < len(model) <= 200 and (effort is None or isinstance(effort, str))
+        route = {"model": model, "effort": effort} if valid else None
+        with self._chat_lock:
+            self._chat_route = route
+        self.bus.emit("chat_model", seq=seq, **(route or {"model": None, "effort": None}))
+
+    def chat_route(self) -> dict | None:
+        with self._chat_lock:
+            return dict(self._chat_route) if self._chat_route else None
 
     def set_conversation(self, lines) -> None:
         if not isinstance(lines, list) or any(
@@ -187,7 +207,9 @@ class VoiceServer:
             or not isinstance(row.get("text"), str) for row in lines
         ):
             raise ValueError("Invalid conversation context")
-        history = [{"user": row["user"], "text": row["text"]} for row in lines if row["text"].strip()]
+        # "private": for the model on this Mac only; ChatGPT never gets it (it was said under another account)
+        history = [{"user": row["user"], "text": row["text"], **({"private": True} if row.get("private") is True else {})}
+                   for row in lines if row["text"].strip()]
         with self._conversation_lock:
             if self.conductor is not None and self._conductor_started:
                 was_ready = self.ready
@@ -197,10 +219,10 @@ class VoiceServer:
             self._conversation_lines = history
             self._conversation_ready.set()
 
-    def submit_text(self, text: str, *, origin: str = "phone") -> None:
+    def submit_text(self, text: str, *, origin: str = "phone", route: dict | None = None) -> None:
         with self._conversation_lock:
             if self.ready and self.conductor is not None:
-                self.conductor.inject_text_turn(text, origin=origin)
+                self.conductor.inject_text_turn(text, origin=origin, route=route)
 
     def _step(self, name: str, detail: str, fn):
         self.bus.emit("status", state="loading", detail=detail)
@@ -256,7 +278,7 @@ class VoiceServer:
                 from violet_voice.life_world import WorldLife, WorldStore
 
                 try:
-                    life = WorldLife(WorldStore(journal_dir(self.profile)))
+                    life = WorldLife(WorldStore(journal_dir(self.profile), account_since=self.account_since))
                 except Exception:
                     life = None
                     self.bus.emit("warning", message="Journal storage is unavailable; background journal is disabled.")
@@ -329,8 +351,13 @@ class VoiceServer:
             if self.local_only:
                 msg = f"Local Inkling voice startup failed: {type(exc).__name__}. See voice.log."
             else:
-                msg = f"startup failed: {type(exc).__name__}; check Codex ChatGPT login and Terra Fast availability"
-            self.bus.emit("error", message=msg)
+                msg = f"startup failed: {type(exc).__name__}; check Codex ChatGPT login"
+                if self.assistant != "codex":
+                    msg += " and Terra Fast availability"
+            from violet_voice.codex_conductor import TURN_FAILURES
+
+            if str(exc) not in TURN_FAILURES:  # the conductor already gave the reason by its code: do not hide it
+                self.bus.emit("error", message=msg)
             self.bus.emit("status", state="loading", detail=f"Startup failed ({type(exc).__name__}); see voice.log")
 
     def _start_conductor(self) -> None:
@@ -381,9 +408,10 @@ class VoiceServer:
                     self.conductor.on_listen(ListenEvent("noise"))
 
     def _on_listen(self, ev) -> None:
+        route = self.chat_route()  # at the end of speech, not after a chat switch this may wait for
         with self._conversation_lock:
             if self.ready and self.conductor is not None:
-                self.conductor.on_listen(ev)
+                self.conductor.on_listen(ev, route=route)
 
     def _on_phone(self, what: str, info: dict | None = None) -> None:
         if self.conductor is not None:
@@ -395,6 +423,27 @@ class VoiceServer:
         hook = getattr(self.conductor, "on_client", None)
         if hook is not None:
             hook(msg)
+
+
+def intake(server: VoiceServer, source, pending: queue.Queue) -> None:
+    """Read frames as they arrive. A model choice applies at once and stamps each typed turn after it; everything
+    else waits its turn in ``pending``, where a chat switch can take seconds. Ends with None."""
+    for kind, body in source:
+        c = None
+        if kind != frames.MIC:
+            try:
+                c = json.loads(body)
+            except ValueError:
+                continue
+            if not isinstance(c, dict):
+                continue
+            if c.get("cmd") == "chat_model":
+                server.set_chat_model(c.get("model"), c.get("effort"), c.get("seq"))
+                continue
+            if c.get("cmd") == "text":
+                c["route"] = server.chat_route()
+        pending.put((kind, body, c))
+    pending.put(None)
 
 
 def main() -> int:
@@ -409,6 +458,8 @@ def main() -> int:
     ap.add_argument("--local-only", action="store_true", help="Use local Inkling 2 Mini for every turn (no Codex CLI)")
     ap.add_argument("--assistant", choices=("local", "hybrid", "codex"), help="Explicit provider for every typed and voice turn")
     ap.add_argument("--conversation-context-required", action="store_true", help="Wait for the host's active chat context before accepting turns")
+    ap.add_argument("--account-since", type=float, help="When the signed-in ChatGPT account took over from another one, "
+                    "for a journal that has not recorded an account yet")
     ap.add_argument(
         "--nano-port",
         type=int,
@@ -447,6 +498,7 @@ def main() -> int:
         emulator_tools=emulator_tools,
         assistant=a.assistant,
         require_conversation=a.conversation_context_required,
+        account_since=a.account_since,
     )
     server.bus.subscribe(lambda msg: msg.get("kind") in QUIET or frames.event(ev="bus", msg=msg))
 
@@ -457,14 +509,10 @@ def main() -> int:
     signal.signal(signal.SIGINT, handle_signal)
 
     def commands():
-        for kind, body in frames.frames():
+        for kind, body, c in iter(pending.get, None):
             if kind == frames.MIC:
                 if server.transport.online:
                     server.transport.mic(body)
-                continue
-            try:
-                c = json.loads(body)
-            except ValueError:
                 continue
             cmd = c.get("cmd")
             conductor = server.conductor
@@ -484,7 +532,7 @@ def main() -> int:
                     server.bus.emit("status", state="loading", detail="Active chat setup failed")
             elif cmd == "text" and conductor is not None:
                 origin = str(c.get("origin") or "phone")
-                server.submit_text(str(c.get("text", "")), origin=origin)
+                server.submit_text(str(c.get("text", "")), origin=origin, route=c["route"])
             elif cmd == "interrupt" and conductor is not None:
                 conductor._background(conductor._interrupt_reply, "phone tap")
             elif cmd == "rename" and conductor is not None and conductor.identity is not None:
@@ -506,7 +554,9 @@ def main() -> int:
                 conductor.build_done(c.get("task"), c.get("status", "failed"), c.get("result", ""))
         stop_event.set()
 
-    threading.Thread(target=commands, name="violet-frames", daemon=True).start()
+    pending = queue.Queue()
+    threading.Thread(target=intake, args=(server, frames.frames(), pending), name="violet-frames", daemon=True).start()
+    threading.Thread(target=commands, name="violet-commands", daemon=True).start()
     print(f"[violet] voice server; profile {profile}; mode={server.assistant}", flush=True)
     server.start()
     while not stop_event.wait(0.5):

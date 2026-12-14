@@ -207,6 +207,14 @@ private final class MockPreviewApplier: PhoneTwinPreviewApplier, @unchecked Send
     var diskState: TwinDiskState? = nil
 
     var beforeDiskRead: (() -> Void)?
+    /// Runs while the guest is being written, when its Home shows a half-installed phone.
+    var duringApply: (() -> Void)?
+    var ready = true
+    var whileWaitingForGuest: (() -> Void)?
+    func waitUntilPreviewReady() async -> Bool {
+        whileWaitingForGuest?()
+        return ready
+    }
     func readPersistedTwinDiskState() async -> TwinDiskState? {
         beforeDiskRead?()
         return lock.withLock { diskState }
@@ -223,6 +231,7 @@ private final class MockPreviewApplier: PhoneTwinPreviewApplier, @unchecked Send
         prefsFileURL: URL?,
         clearPrefs: Bool
     ) async throws {
+        duringApply?()
         let shouldFail: Bool = lock.withLock {
             let f = failNextApply
             failNextApply = false
@@ -545,6 +554,56 @@ struct PhoneTwinSyncHost {
                     throw TestFailure("unpaired handset sync succeeded")
                 } catch is CancellationError {}
                 try expect(mirror.statusSnapshot().phoneKey == nil && guest.applyCount == before + 1, "no replay after unpair")
+            }
+
+            // First pairing: the running Preview gets the phone's apps one at a time under their raw names, then its
+            // Home, then its layout and theme. None of that may be seen: the panel waits until the guest has redrawn.
+            do {
+                let phone = SimulatedPhone(key: "first")
+                let mirror = PhoneTwinSyncEngine(supportDirectory: tmpRoot.appendingPathComponent("first-pairing"))
+                let guest = MockPreviewApplier()
+                mirror.applier = guest
+                mirror.transport = phone
+                mirror.requestTimeoutSeconds = 1
+                phone.engine = mirror
+                phone.generation = 1
+                phone.apps = ["/apps/ascii": Data("app".utf8), "/apps/.home": Data("ascii\tText Art\n".utf8)]
+                phone.prefs = Data("fp.theme=studio\n".utf8)
+                mirror.selectHandset(phone.phoneKey)
+                try expect(!mirror.awaitingHandsetMirror, "Preview stays usable until the phone's apps are written into it")
+
+                var hidden: [Bool] = []
+                guest.duringApply = { hidden.append(mirror.awaitingHandsetMirror) }
+                guest.failNextApply = true
+                _ = try? await mirror.syncNow(phoneKey: phone.phoneKey)
+                try expect(hidden == [true], "first mirror hidden while it is applied")
+                try expect(!mirror.awaitingHandsetMirror, "a failed first mirror does not leave Preview hidden")
+
+                hidden = []
+                let first = Task { try await mirror.syncNow(phoneKey: phone.phoneKey) }
+                try await expectEventually("first mirror committed") { guest.diskState != nil }
+                try expect(mirror.awaitingHandsetMirror && mirror.statusSnapshot().syncing,
+                           "hidden until Home has redrawn, not only until the last write")
+                _ = try await first.value
+                try expect(hidden == [true] && !mirror.awaitingHandsetMirror, "the finished mirror is shown")
+
+                hidden = []
+                phone.generation = 2
+                phone.apps["/apps/dots"] = Data("another".utf8)
+                _ = try await mirror.syncNow(phoneKey: phone.phoneKey)
+                try expect(hidden == [false], "later changes do not take Preview away")
+
+                // Preview is off: its own screen (Start Preview) stays, and nothing is written.
+                let off = PhoneTwinSyncEngine(supportDirectory: tmpRoot.appendingPathComponent("first-pairing-off"))
+                off.applier = guest
+                off.transport = phone
+                phone.engine = off
+                off.selectHandset(phone.phoneKey)
+                hidden = []
+                guest.whileWaitingForGuest = { hidden.append(off.awaitingHandsetMirror) }
+                guest.ready = false
+                _ = try? await off.syncNow(phoneKey: phone.phoneKey)
+                try expect(hidden == [false] && !off.awaitingHandsetMirror, "an emulator that is off is not hidden")
             }
 
             let supportDir = tmpRoot.appendingPathComponent("support", isDirectory: true)

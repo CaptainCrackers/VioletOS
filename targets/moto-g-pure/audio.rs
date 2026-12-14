@@ -1374,3 +1374,7 @@ pub fn debug(command: u32, param: u32) {
         }
     }
 }
+
+pub fn full_range() -> bool {
+    false
+}

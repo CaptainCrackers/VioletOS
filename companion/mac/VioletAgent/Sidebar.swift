@@ -635,7 +635,7 @@ struct AgentShell<PhonePage: View>: View {
         }
         // nothing can answer yet (local models still arriving): the mission waits in the composer, unsent
         guard state.canCompose else { draft = m.brief; return }
-        actions.send(m.brief)
+        if !actions.send(m.brief) { draft = m.brief }
         // an app mission is built at once where a phone can build it (your phone, or the emulator paired)
         if m.kind == .apps, !m.openEnded, let build = actions.build {
             build(m.appTitle, m.text + " " + m.more)
@@ -661,8 +661,10 @@ struct AgentShell<PhonePage: View>: View {
             }
             place = .current
         }
-        a.send = { text in resume(); actions.send(text) }
-        a.queue = { text in resume(); actions.send(text) }
+        // the place changes with it, so words that cannot go wait in the composer there
+        let send: (String) -> Void = { [actions] text in resume(); if !actions.send(text) { draft = text } }
+        a.send = { send($0); return true }
+        a.queue = send
         return a
     }
 

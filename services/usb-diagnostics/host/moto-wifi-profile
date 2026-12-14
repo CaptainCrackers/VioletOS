@@ -28,7 +28,9 @@ def provision(ssid, pmk):
     nonce = (secrets.randbelow(0xffffffff) + 1).to_bytes(4, "little")
     record = nonce + bytes([len(ssid)]) + ssid.ljust(32, b"\0") + pmk + int(time.time()).to_bytes(4, "little")
     tool = Path(__file__).resolve().parents[3] / "build/moto-package"
-    subprocess.run([tool, "provision-wpa2"], input=record, check=True)
+    code = subprocess.run([tool, "provision-wpa2"], input=record).returncode
+    if code:
+        raise SystemExit(code)  # moto-package has said why
 
 
 def main():

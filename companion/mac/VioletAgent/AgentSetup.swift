@@ -124,8 +124,8 @@ struct AdvancedAgentOptions: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Picker("Voice Backend", selection: Binding(get: { AgentBackendKind.resolved(model.backendKind) }, set: model.setBackend)) {
-                ForEach(AgentBackendKind.availableCases()) { backend in
+            Picker("Voice Backend", selection: Binding(get: { model.backendKind }, set: model.setBackend)) {
+                ForEach(AgentBackendKind.availableCases(chosen: model.backendKind)) { backend in
                     Text(backend.label).tag(backend)
                 }
             }

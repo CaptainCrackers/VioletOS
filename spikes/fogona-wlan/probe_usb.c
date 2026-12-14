@@ -65,7 +65,7 @@ static u8 ep0_data_buf[4096] __attribute__((aligned(64)));
 
 static u32 evt_pos = 0;
 static int ep0_state = 0; /* 0=SETUP, 1=DATA_IN, 2=STATUS2, 3=STATUS3_OUT */
-static u32 ep0_tx_len = 0;
+static u32 ep0_tx_len = 0, ep0_asked = 0;
 static int reset_requested = 0;
 
 static u32 depcmd(int ep, u32 cmd, u32 p0, u32 p1, u32 p2) {
@@ -164,6 +164,8 @@ static void handle_setup(void) {
     u16 wVal = (u16)(setup_buf[2] | (setup_buf[3] << 8));
     u16 wIdx = (u16)(setup_buf[4] | (setup_buf[5] << 8));
     u16 wLen = (u16)(setup_buf[6] | (setup_buf[7] << 8));
+    ep0_tx_len = 0;
+    ep0_asked = wLen;
     (void)wIdx;
 
     if ((bmReq & 0x60) == 0x00) {
@@ -352,7 +354,14 @@ void live_usb_poll(void) {
                 if (ep == 0 && ep0_state == 0) {
                     handle_setup();
                 } else if (ep == 1 && ep0_state == 1) {
-                    ep0_state = 3; /* wait for STATUS3 on EP0 OUT */
+                    if (ep0_tx_len && ep0_tx_len < ep0_asked && !(ep0_tx_len & 63u)) {
+                        /* Shorter than asked and it fills its last packet: an
+                         * empty one ends it, or the Mac waits for the rest. */
+                        ep0_tx_len = 0;
+                        ep0_start_trb(1, (u64)ep0_data_buf, 0, 5);
+                    } else {
+                        ep0_state = 3; /* wait for STATUS3 on EP0 OUT */
+                    }
                 } else if ((ep == 1 && ep0_state == 2) || (ep == 0 && ep0_state == 3)) {
                     if (reset_requested) {
                         wr32(DCTL, rd32(DCTL) & ~(1u << 31));

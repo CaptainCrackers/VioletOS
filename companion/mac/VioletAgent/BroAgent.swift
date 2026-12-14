@@ -19,7 +19,21 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
     var onBuildCancel: (Int) -> Void = { _ in }
     var onFailed: (String) -> Void = { _ in }
     var onStateChange: () -> Void = {}
+    /// Each session says which list of task models its server has; nil: this server takes no model for its tasks.
+    var onTaskModels: (String?) -> Void = { _ in }
+    /// Bro refused the model chosen for its tasks, and why.
+    var onRouteRejected: (ModelRoute, String) -> Void = { _, _ in }
     private(set) var ready = false
+
+    /// the model chosen for the tasks (nil: Bro's own setting); every session is told before anything is asked of it
+    private var taskRoute: ModelRoute?
+    private var takesTaskRoute = false
+    /// Bro holds the route it was told as refused, for the rest of the session: only telling it again has it looked at anew
+    private var routeRefused = false
+    /// what each request was sent with, and what each running task runs on
+    private var askedRoutes: [String: ModelRoute] = [:], runningTasks: [String: ModelRoute] = [:]
+    /// requests that did not run: their result says so, and they can be sent again
+    private var notRun = Set<String>()
 
     private var session: URLSession?
     private var task: URLSessionWebSocketTask?
@@ -34,8 +48,13 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
     private var silenceTimer: Timer?
     private var lastAudioSentAt = Date.distantPast
     private var lastFeedAt = Date.distantPast
-    private var pendingTexts: [String] = []
+    private var pendingTexts: [(id: String, text: String, origin: TurnOrigin)] = []
     private var textRepliesPending = 0
+    /// typed messages Bro has not yet given a request id, in the order sent: it answers each with one, in that order
+    private var sentTexts: [String] = []
+    /// whose answer a request is, by its request id; kept when it is answered, so late news takes no other's place
+    private var textRequests: [String: String] = [:]
+    private var textSeq = 0
     private var lastUplinkSendUptime: TimeInterval = 0
     private var uplinkBackoffUntilUptime: TimeInterval = 0
     private var inFlightUplinkSends = 0
@@ -129,6 +148,32 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
 
     static func hasPairToken(environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
         readPairToken(at: resolvedTokenPath(environment: environment)) != nil
+    }
+
+    /// GET /violet/task-models on the server the voice socket is on.
+    static func taskModelsURL(endpoint: String = defaultEndpointString(), refresh: Bool) -> URL? {
+        guard var parts = URLComponents(string: endpoint) else { return nil }
+        parts.scheme = parts.scheme == "ws" || parts.scheme == "http" ? "http" : "https"
+        parts.path = "/violet/task-models"
+        parts.query = refresh ? "refresh=1" : nil
+        return parts.url
+    }
+
+    /// The models Bro offers for its tasks. Starts no session; answers on the main thread.
+    static func fetchTaskModels(refresh: Bool, endpoint: String = defaultEndpointString(), tokenPath: URL? = resolvedTokenPath(),
+                                _ done: @escaping (Result<BroTaskModels, BroListProblem>) -> Void) {
+        guard let token = readPairToken(at: tokenPath), let url = taskModelsURL(endpoint: endpoint, refresh: refresh) else {
+            return DispatchQueue.main.async { done(.failure(.refused)) }
+        }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 15
+        let session = URLSession(configuration: cfg, delegate: LoopbackTrust(), delegateQueue: .main)
+        var request = URLRequest(url: url)
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        session.dataTask(with: request) { body, response, _ in
+            done(BroListProblem.read(status: (response as? HTTPURLResponse)?.statusCode, body: body))
+        }.resume()
+        session.finishTasksAndInvalidate()
     }
 
     private let endpointURL: URL = {
@@ -227,6 +272,13 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
         session?.invalidateAndCancel()
         session = nil
         wsReady = false
+        takesTaskRoute = false
+        routeRefused = false
+        askedRoutes.removeAll()
+        runningTasks.removeAll()
+        notRun.removeAll()
+        sentTexts.removeAll()
+        textRequests.removeAll()
         connecting = false
         isMuted = false
         speaking = false
@@ -319,6 +371,17 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
         silenceTimer = pacer
     }
 
+    private func sendText(_ id: String, _ text: String) {
+        sentTexts.append(id)
+        sendJSON(["type": "violet.text", "text": text])
+    }
+
+    /// The typed message a request is for.
+    private func textID(_ request: String) -> String {
+        if textRequests[request] == nil, !sentTexts.isEmpty { textRequests[request] = sentTexts.removeFirst() }
+        return textRequests[request] ?? request
+    }
+
     private func textStatus(_ state: String, detail: String = "") {
         onBus(["kind": "text_status", "state": state, "detail": detail])
     }
@@ -328,6 +391,53 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
         pendingTexts.removeAll()
         textRepliesPending = 0
         textStatus("interrupted")
+    }
+
+    // MARK: the model for the tasks
+
+    func setTaskRoute(_ route: ModelRoute?) {
+        guard route != taskRoute || routeRefused else { return }
+        taskRoute = route
+        guard wsReady, sendTaskRoute() else { return }
+        if let running = runningTasks.values.first(where: { $0.model != route?.model }) {
+            taskNotice("Bro is finishing a task with \(CatalogModel.displayName(running.model)). "
+                       + "\(route.map { CatalogModel.displayName($0.model) } ?? "Bro’s own setting") takes the next one.")
+        }
+    }
+
+    /// Tells Bro a route it refused once more, now that it may be able to take it.
+    func retryTaskRoute() {
+        if wsReady, routeRefused { _ = sendTaskRoute() }
+    }
+
+    /// False when the server cannot take the model that was chosen: the session ends there, with nothing asked of it.
+    private func sendTaskRoute() -> Bool {
+        routeRefused = false
+        if takesTaskRoute {
+            sendJSON(["type": "violet.task_route", "v": 1, "route": taskRoute?.json ?? NSNull()])
+        } else if taskRoute != nil {
+            // what was typed on the Mac goes back in line there; a phone is told, and keeps its own
+            let unsent = pendingTexts.filter { $0.origin == .macText }.map(\.text)
+            pendingTexts.removeAll()
+            textRepliesPending = 0
+            onBus(["kind": "refused", "unsent": unsent,
+                   "text": "This Bro server can’t use the model you chose. Choose Bro’s own setting or update the server."])
+            handleEnd("model not available", cooldown: 0)
+            return false
+        }
+        return true
+    }
+
+    private func taskNotice(_ text: String?) { onBus(["kind": "model_notice", "text": text ?? ""]) }
+
+    private static func routeProblem(_ reason: String?, _ route: ModelRoute?) -> String {
+        if reason == "busy_timeout" { return "Bro was busy with another task, so this didn’t run. Send it again when Bro is free." }
+        if reason == "unchecked" { return "Couldn’t check Bro’s models. Refresh to try again." }
+        if reason == "start_failed" { return "Bro couldn’t start this task. Send it again." }
+        let name = route.map { CatalogModel.displayName($0.model) } ?? "the model you chose"
+        return reason == "provider_conflict"
+            ? "Bro is set to a model that isn’t from OpenAI, so it can’t use \(name). Choose Bro’s own setting."
+            : "Bro can’t use \(name) right now. Choose another model."
     }
 
     /// Cleanly ends the active Bro session and returns to Standby (never auto-restarts).
@@ -368,15 +478,17 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
               let text = String(data: data, encoding: .utf8) else { return }
         ws.send(.string(text)) { [weak self] error in
             if let error {
-                DispatchQueue.main.async { self?.handleEnd(error.localizedDescription, cooldown: 2.5) }
+                // a session that already ended says nothing about the one open now
+                DispatchQueue.main.async { if let self, self.task === ws { self.handleEnd(error.localizedDescription, cooldown: 2.5) } }
             }
         }
     }
 
     private func receiveNext() {
-        task?.receive { [weak self] result in
+        guard let ws = task else { return }
+        ws.receive { [weak self] result in
             DispatchQueue.main.async {
-                guard let self, !self.stopped else { return }
+                guard let self, !self.stopped, self.task === ws else { return }
                 switch result {
                 case .success(let message):
                     switch message {
@@ -683,6 +795,10 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
             let elapsed = String(format: "%.1f", Date().timeIntervalSince(startedAt))
             let modelLabel = e["model"] as? String ?? "Bro"
             lastModelLabel = modelLabel
+            let offered = e["taskModels"] as? [String: Any]
+            takesTaskRoute = offered?["v"] as? Int == 1
+            onTaskModels(takesTaskRoute ? offered?["revision"] as? String ?? "" : nil)
+            guard sendTaskRoute() else { return }
             onBus(["kind": "ready", "seconds": elapsed, "backend": "bro", "model": modelLabel])
             onBus(["kind": "status", "state": "listening"])
             onStateChange()
@@ -695,9 +811,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
                 textStatus("sending")
                 let queued = pendingTexts
                 pendingTexts.removeAll()
-                for text in queued {
-                    sendJSON(["type": "violet.text", "text": text])
-                }
+                for text in queued { sendText(text.id, text.text) }
             }
 
         case "session.output_audio.delta":
@@ -767,6 +881,9 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
             }
 
         case "watch.progress":
+            // Bro answers every request with this at once, so the route it goes with is still the one in force
+            if let id = e["requestId"] as? String, askedRoutes[id] == nil { askedRoutes[id] = taskRoute }
+            if e["delivery"] as? String == "text", let id = e["requestId"] as? String { _ = textID(id) }
             flushUserTurnIfNeeded()
             onBus(["kind": "status", "state": "thinking"])
             if e["delivery"] as? String == "text", textRepliesPending > 0 {
@@ -777,9 +894,15 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
             silentTranscriptFlushWork?.cancel()
             silentTranscriptFlushWork = nil
             let state = e["state"] as? String ?? "completed"
+            let unrun = (e["requestId"] as? String).map { id in
+                runningTasks[id] = nil
+                askedRoutes[id] = nil
+                return notRun.remove(id) != nil
+            } ?? false
             if let text = e["text"] as? String, !text.isEmpty {
-                if e["delivery"] as? String == "text", let id = e["requestId"] as? String {
-                    onBus(["kind": "assistant_turn", "id": id, "text": text])
+                if e["delivery"] as? String == "text", let request = e["requestId"] as? String {
+                    let id = textID(request)
+                    onBus(["kind": "assistant_turn", "id": id, "text": text].merging(unrun ? ["retryable": true] : [:]) { a, _ in a })
                     textRepliesPending = max(0, textRepliesPending - 1)
                     if textRepliesPending == 0 {
                         textStatus("idle")
@@ -791,6 +914,33 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
                     onBus(["kind": "warning", "text": text])
                 }
             }
+
+        case "violet.task_route":
+            let refused = ModelRoute(json: e["route"]) ?? taskRoute
+            guard e["status"] as? String == "rejected", let refused, refused == taskRoute else { return }
+            routeRefused = true
+            let reason = e["reason"] as? String ?? ""
+            onRouteRejected(refused, reason)
+            taskNotice(Self.routeProblem(reason, refused))
+
+        case "violet.task_waiting":
+            taskNotice("Bro is busy with another task. Yours starts when it ends.")
+
+        case "violet.task_started":
+            let route = ModelRoute(json: e["route"])
+            if let id = e["requestId"] as? String, let route { runningTasks[id] = route }
+            let added = e["source"] as? String == "running-task"
+            taskNotice(added ? route.map { "This was added to the task already running on \(CatalogModel.displayName($0.model))." } : nil)
+
+        case "violet.task_rerouted":
+            guard let from = e["from"] as? String, let to = e["to"] as? String else { return }
+            taskNotice("Bro’s task ran on \(CatalogModel.displayName(to)) instead of \(CatalogModel.displayName(from)).")
+
+        case "violet.task_failed":
+            // its `watch.result` follows and ends the request: only that says whether it was typed or spoken
+            let id = e["requestId"] as? String ?? ""
+            notRun.insert(id)
+            taskNotice(Self.routeProblem(e["reason"] as? String, askedRoutes[id] ?? taskRoute))
 
         case "violet.call":
             let id = e["id"] as? Int ?? 0
@@ -972,16 +1122,19 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
         suppressDownlinkForMacText = (origin == .macText && !speakMacReplies)
         suppressDownlinkUntilNextTurn = false
         suppressedSilentChunks = 0
-        onBus(["kind": "user_turn", "text": trimmed, "origin": origin.rawValue])
+        textSeq += 1
+        let id = "text-\(textSeq)"
+        onBus(["kind": "user_turn", "id": id, "text": trimmed, "origin": origin.rawValue])
         onBus(["kind": "status", "state": "thinking"])
         onStateChange()
         textRepliesPending += 1
         if wsReady {
             textStatus("sending")
-            sendJSON(["type": "violet.text", "text": trimmed])
+            retryTaskRoute()
+            sendText(id, trimmed)
         } else {
             textStatus("connecting")
-            pendingTexts.append(trimmed)
+            pendingTexts.append((id, trimmed, origin))
             connect()
         }
     }
@@ -1039,21 +1192,30 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
 
     func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
                     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
-        let host = challenge.protectionSpace.host
-        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
-           (host == "127.0.0.1" || host == "localhost"),
-           let trust = challenge.protectionSpace.serverTrust {
-            completionHandler(.useCredential, URLCredential(trust: trust))
-            return
-        }
-        completionHandler(.performDefaultHandling, nil)
+        LoopbackTrust.answer(challenge, completionHandler)
     }
 
     func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask,
                     didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.task != nil else { return }
+            guard let self, self.task === webSocketTask else { return }
             self.handleEnd("ended", cooldown: 3.0)
         }
+    }
+}
+
+/// Bro's own certificate is accepted on this Mac (127.0.0.1, localhost) and nowhere else.
+private final class LoopbackTrust: NSObject, URLSessionDelegate {
+    static func answer(_ challenge: URLAuthenticationChallenge, _ done: (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        let space = challenge.protectionSpace
+        if space.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+           space.host == "127.0.0.1" || space.host == "localhost", let trust = space.serverTrust {
+            done(.useCredential, URLCredential(trust: trust))
+        } else { done(.performDefaultHandling, nil) }
+    }
+
+    func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        Self.answer(challenge, completionHandler)
     }
 }

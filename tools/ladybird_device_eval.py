@@ -28,6 +28,8 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
+import usb_access
+
 # ---------------------------------------------------------------------------
 # UI geometry (device coords 720x1600; screenshots are 360x800, 2x logical)
 # Calibrated from apps/open/ladybird/src/chrome.rs and device screenshots.
@@ -632,6 +634,11 @@ class FogonaDevice:
             )
         except subprocess.TimeoutExpired:
             return None
+
+    def needed(self) -> Optional[str]:
+        """What to do on the phone before it can be read and touched, or None."""
+        p = self._run("status", timeout=10.0)
+        return usb_access.needed(p.stdout, glass=True) if p is not None else None
 
     def poll_logs(self) -> list[str]:
         """Poll `status` and return newly written complete log lines since last poll."""
@@ -1566,6 +1573,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
 
     dev = FogonaDevice(fh_bin, location, out_dir)
+    needed = dev.needed()
+    if needed:
+        print(f"ERROR: {needed}", file=sys.stderr)
+        return usb_access.REFUSED
     dev.poll_logs()  # Establish initial open_log_wr anchor
     init_metrics = dev.ensure_ready()
     print(f"Initial screen state: pill={init_metrics.pill_state} blank={init_metrics.viewport_is_blank}", flush=True)

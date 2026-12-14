@@ -8,7 +8,7 @@ Uses the handset's existing USB `/data/<rel>` bulk file-transfer channel
 (`runtime/open/mod.rs::usb_installs`, `services/usb-diagnostics/process.rs`, and
 `targets/moto-g-play-2024/fogona_supervisor.h`), so it works on already-flashed
 VioletOS handsets (both Moto G Pure "VioletOS Diagnostics" and Moto G Play 2024
-"VioletOS Fogona") with no reflash required.
+"VioletOS Fogona"). The phone takes nothing while Settings, USB access is off.
 
 Examples:
     tools/locomo_usb_sync.py --favorites --dry-run
@@ -38,6 +38,8 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Protocol, Sequence, Set, Tuple
+
+import usb_access
 
 # Canonical 18 Locomo stations, matching apps/open/music/src/library.rs::STATIONS
 # and companion/mac/VioletAgent/LocomoPlugin.swift.
@@ -82,8 +84,11 @@ VIOLET_USB_VID = 0x1209
 VIOLET_USB_PID = 0x0001
 VIOLET_USB_PRODUCTS = ("VioletOS Diagnostics", "VioletOS Fogona")
 
+LIBUSB_ERROR_PIPE = -9
 USB_DIR_OUT = 0x40
 USB_DIR_IN = 0xC0
+USB_REQ_DISPLAY_STATUS = 0x46
+USB_REQ_STATUS = 0x51
 USB_REQ_INSTALL_STATE = 0x48
 USB_REQ_INSTALL_COMMIT = 0x49
 USB_REQ_INSTALL_DATA = 0x4A
@@ -93,6 +98,10 @@ USB_BLOCK_SIZE = 65536
 USB_CONTROL_CHUNK = 4096
 USB_MAX_COMMIT_BYTES = 200
 USB_MAX_PATH_BYTES = USB_MAX_COMMIT_BYTES - 8  # 192 bytes
+
+
+class UsbStall(Exception):
+    """The phone refused a request; the transport finds out why (tools/usb_access.py)."""
 
 
 class SyncError(RuntimeError):
@@ -560,6 +569,8 @@ def stream_data_push(
             if len(reply) == 12:
                 _, done, result = struct.unpack("<III", reply)
                 if done == want_serial:
+                    if result == 2:
+                        raise UsbStall("the Open Runtime does not allow it")
                     if result != 0:
                         raise SyncError(
                             f"Handset Open Runtime refused /data/{relpath} at offset {offset} (result={result})"
@@ -933,6 +944,8 @@ class _LibUsbRawOps:
         rc = self._lib.libusb_control_transfer(
             self._h, USB_DIR_OUT, request, value, index, buf, len(data), timeout_ms
         )
+        if rc == LIBUSB_ERROR_PIPE:
+            raise UsbStall(f"USB control OUT 0x{request:02x}")
         if rc != len(data):
             detail = self._err(rc) if rc < 0 else f"short write ({rc}/{len(data)})"
             raise SyncError(f"USB control OUT 0x{request:02x} failed: {detail}")
@@ -942,6 +955,8 @@ class _LibUsbRawOps:
         rc = self._lib.libusb_control_transfer(
             self._h, USB_DIR_IN, request, value, index, buf, length, timeout_ms
         )
+        if rc == LIBUSB_ERROR_PIPE:
+            raise UsbStall(f"USB control IN 0x{request:02x}")
         if rc < 0:
             raise SyncError(f"USB control IN 0x{request:02x} failed: {self._err(rc)}")
         return buf.raw[:rc]
@@ -955,6 +970,18 @@ class _LibUsbRawOps:
         if rc != 0 or transferred.value != len(data):
             detail = self._err(rc) if rc != 0 else f"short bulk ({transferred.value}/{len(data)})"
             raise SyncError(f"USB bulk OUT EP 0x{endpoint:02x} failed: {detail}")
+
+
+def why_refused(ops: RawUsbOps, product: str) -> Optional[str]:
+    """What to do on the phone after it refused, or None when it is not USB access."""
+    try:
+        if product == "VioletOS Fogona":
+            return usb_access.needed(ops.control_in(USB_REQ_STATUS, 0, 0, 3584, 1000))
+        # Moto G Pure: Display's status page, 16 words for each index; its word is number 451.
+        page = ops.control_in(USB_REQ_DISPLAY_STATUS, 0, 451 // 16, 64, 1000)
+        return usb_access.needed_by_word(struct.unpack_from("<I", page, 451 % 16 * 4)[0]) if len(page) == 64 else None
+    except (UsbStall, SyncError):
+        return None
 
 
 class LibUsbTransport:
@@ -1106,7 +1133,11 @@ class LibUsbTransport:
         payload: bytes,
         on_progress: Optional[Callable[[int, int], None]] = None,
     ) -> None:
-        stream_data_push(self._ops, relpath, payload, on_progress=on_progress)
+        try:
+            stream_data_push(self._ops, relpath, payload, on_progress=on_progress)
+        except UsbStall as stall:
+            raise SyncError(why_refused(self._ops, self.device_info.product)
+                            or f"The phone refused /data/{relpath} ({stall}).") from None
 
     def remote_track_ids(self) -> Optional[Set[str]]:
         return None
@@ -1286,6 +1317,9 @@ class MotoPackageTransport:
         )
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout or b"").decode("utf-8", errors="replace").strip()
+            refused = usb_access.refusal(proc.returncode, proc.stderr)
+            if refused:
+                raise SyncError(refused)
             raise SyncError(
                 f"moto-package data-push={relpath} failed (exit {proc.returncode}): {err}"
             )
@@ -1350,6 +1384,9 @@ class FogonaHostTransport:
         proc = subprocess.run(cmd, input=payload, capture_output=True, timeout=180)
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout or b"").decode("utf-8", errors="replace").strip()
+            refused = usb_access.refusal(proc.returncode, proc.stderr)
+            if refused:
+                raise SyncError(refused)
             raise SyncError(
                 f"fogona-host data-push={relpath} failed (exit {proc.returncode}): {err}"
             )

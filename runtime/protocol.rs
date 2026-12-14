@@ -255,6 +255,15 @@ pub const STORAGE_FILE: u32 = 0x200;
 /// `arg` 0 flushes. GET with `arg` 0 answers the extent's size in sectors.
 pub const APPSTORE: u32 = 33;
 pub const STORAGE_APPS: u32 = 0x210;
+/// Display alone asks Storage, for the prompts in which the person approves a
+/// system of their own, keeps one they tried or goes back to the previous one
+/// (services/storage/slotwrite.rs `Approvals`). +0: 40 bytes (data, tail) from `value` of what
+/// an approval covers of the owner's manifest that waits for one; +1: approve
+/// the manifest whose SHA-256 is in data, for good (`value` 0) or only as a try
+/// (1; INVALID on a board that cannot); +2: whether going back is possible
+/// (value 1) or not (0); +3: approve going back; +4: whether a try runs that has
+/// run well and can be kept (value 1) or not (0); +5: keep it.
+pub const STORAGE_OWNER_OS: u32 = 0x220;
 pub fn region(who: u32) -> u32 {
     match who {
         WATCH => 0,
@@ -640,6 +649,35 @@ pub const SCREEN_SNAPSHOT: u32 = 0x5c0c;
 /// Enable or disable fingerprint lock-screen unlock (value 1 on, 0 off).
 /// Refused (`DENIED`) while locked or in passcode entry. Reply arg is 1 if on.
 pub const SCREEN_FP: u32 = 0x5c0e;
+/// Whether the system before this one can be gone back to, for an app that
+/// would offer it: the reply's arg is 1 or 0. SCREEN_PROMPT then asks the
+/// person (trusted.rs CAP_OS_BACK; CAP_OWNER_OS for a system of their own,
+/// CAP_OWNER_TRY to try one, CAP_OS_KEEP to keep the one they try).
+/// Those take only `arg`: Display words them from what Storage holds
+/// (STORAGE_OWNER_OS). They are INVALID when that is nothing to ask about,
+/// and DENIED when the prompt cannot come up now.
+pub const SCREEN_OS_BACK: u32 = 0x5c0f;
+/// USB access off, now and from now on (value 0, the only one): asked by
+/// Settings, and never a question. Reply INVALID: off, but Storage could not
+/// keep it, so a restart may find it on. Turning it on is SCREEN_PROMPT with
+/// trusted.rs CAP_USB: the person's answer, and the passcode, on Display
+/// (INVALID: there is no disk to keep it on).
+pub const SCREEN_USB: u32 = 0x5c10;
+/// What Display says a computer on the cable may do, in one word of its
+/// status page: USB_TAG and the USB_* bits. Each bit is a permission, so a
+/// blank page, a word from something else or a Display that has not got there
+/// yet all mean no. Display alone writes it; the USB worker reads it for
+/// every request (targets/moto-g-play-2024/usb_access.h has the same numbers).
+pub const USB_WORD: usize = 451;
+pub const USB_TAG: u32 = 0x5553_4200;
+/// USB access is on, and /data is open (before that nobody knows).
+pub const USB_ON: u32 = 1;
+/// The phone is not locked behind a passcode.
+pub const USB_UNLOCKED: u32 = 2;
+/// No passcode pad and no question of Display's is, or just was, on the glass.
+pub const USB_CLEAR: u32 = 4;
+/// /data is open and no passcode is set: a phone being set up may look like this.
+pub const USB_SETUP: u32 = 8;
 pub const SNAPSHOT_BEGIN: u32 = 0;
 pub const SNAPSHOT_STATUS: u32 = 1;
 pub const SNAPSHOT_READ: u32 = 2;
@@ -709,6 +747,8 @@ pub const ST_MULTI: u32 = 1 << 17;
 pub const ST_SCREEN_SHARE: u32 = 1 << 18;
 /// Lock-screen fingerprint attempts exhausted until unlocked by passcode.
 pub const ST_FP_LOCKOUT: u32 = 1 << 19;
+/// USB access is on, /data is open and the phone is not locked.
+pub const ST_USB: u32 = 1 << 24;
 /// The passcode was set, changed or removed (ST_PIN_SET says which).
 pub const EV_CHANGED: u32 = 1;
 /// The passcode opened the volume just now: load /data.

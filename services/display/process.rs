@@ -1810,6 +1810,20 @@ impl server::Board for Board {
     fn scan_line(&mut self) -> Option<(u32, u32)> {
         self.beam_line()
     }
+    fn usb_access(&mut self, word: u32) {
+        // At once, not with `publish`: the next pixels may be a passcode pad's, and the USB
+        // worker, which reads this after the pixels it copied, must not see them before it.
+        if cfg!(any(moto_board, fogona_board)) {
+            use core::sync::atomic::{fence, Ordering::SeqCst};
+            fence(SeqCst);
+            unsafe { (STATUS as *mut u32).add(USB_WORD).write_volatile(word) };
+            fence(SeqCst);
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                core::arch::asm!("dsb sy");
+            }
+        }
+    }
     fn fp_state(&mut self) -> Option<server::FpState> {
         if !cfg!(fp_service) {
             return None;
@@ -1930,6 +1944,9 @@ impl server::Board for Board {
     fn key_send(&mut self, len: usize) -> u32 {
         Message::new(STORAGE_APPS + 1, 0, server::vfsproto::VFS).with_arg(len as u32).call(SLOT_STORAGE).op
     }
+    fn owner_os(&mut self, m: Message) -> Message {
+        m.call(SLOT_STORAGE)
+    }
     fn kdf_iterations(&mut self) -> u32 {
         let t = self.now_ns();
         let _ = trusted::kdf::pbkdf2(b"calibrate", &[0x5a; 16], trusted::kdf::PROBE);
@@ -1985,6 +2002,8 @@ pub fn run() -> ! {
     #[cfg(frame_doorbell)]
     board.bell_probe();
     board.probe();
+    // Nothing over the cable until Display has said so itself.
+    board.usb_access(0);
     let boot_now = board.now_ns();
     board.shm.publish(&d, boot_now);
     // The beam's registers and its burst (4 ms), once, before anything is

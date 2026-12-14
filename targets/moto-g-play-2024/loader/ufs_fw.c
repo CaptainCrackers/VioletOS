@@ -1153,6 +1153,20 @@ static int fg_try_slot(const struct FgUfsFwIo *io, const struct FgUfsFwRequest *
     return FG_UFS_FW_OK;
 }
 
+/* As slot_health.rs detect_running_slot_luns: one active slot, holding the
+ * running image, not marked successful. 0 whenever in doubt. */
+static int fg_running_on_trial(const struct FgUfsFwIo *io, const struct FgUfsFwSlots *slots,
+                               const uint8_t *stamp)
+{
+    int a = slots->boot_a.found && (slots->boot_a.slot_attr & 0x84u) == 0x04u;
+    int b = slots->boot_b.found && (slots->boot_b.slot_attr & 0x84u) == 0x04u;
+    const struct FgUfsFwPart *run = a ? &slots->boot_a : &slots->boot_b;
+    if (!stamp || a == b || (run->slot_attr & 0x40u) != 0u || run->bytes < 2u * FG_UFS_BLOCK_SIZE) return 0;
+    /* The boot image's header is one block; the stamp is 64 bytes into the kernel. */
+    return io->read_blocks(io->ctx, run->lun, run->first_lba + 1u, 1u, io->gpt_buf) == 0 &&
+           fg_memeq(io->gpt_buf + 64u, stamp, 40u);
+}
+
 int fg_ufs_load_firmware(const struct FgUfsFwIo *io,
                          const struct FgUfsFwRequest *req,
                          struct FgUfsFwResult *res)
@@ -1171,7 +1185,10 @@ int fg_ufs_load_firmware(const struct FgUfsFwIo *io,
     }
 
     struct FgUfsFwSlots slots;
-    if (fg_ufs_scan_slots(io, &slots) != 0) {
+    int scanned = fg_ufs_scan_slots(io, &slots);
+    res->slot_trial = (uint8_t)fg_running_on_trial(io, &slots, req->image_stamp);
+    fg_log(req, "ufs_fw: slot on trial ", res->slot_trial);
+    if (scanned != 0) {
         res->status = FG_UFS_FW_ERR_NO_MODEM_PART;
         return res->status;
     }
@@ -1534,10 +1551,11 @@ struct HwUfsCtx {
     int wdt_armed;
 };
 
+/* Whoever armed it: the loader does first (loader.c wdt_arm). */
 static void hw_wdt_pet(void *vctx)
 {
-    struct HwUfsCtx *c = (struct HwUfsCtx *)vctx;
-    if (c && c->wdt_armed) hw_w32(HW_AP_WDT + 4u, 1u);
+    (void)vctx;
+    hw_w32(HW_AP_WDT + 4u, 1u);
 }
 
 static int hw_ufs_read_blocks(void *vctx, uint32_t lun, uint32_t lba,

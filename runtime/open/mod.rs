@@ -1742,6 +1742,7 @@ impl Runtime {
     /// started the thread again and `run` found the runtime as the fault left
     /// it (contain.rs). The app being served is closed; the others go on.
     fn recover(&mut self, served: Option<usize>) {
+        trusted_ui::forget_usb();
         // What the lost stack would have undone: a lowered priority
         // (sys::Lowered), and with MCS a Reply object taken for a saved call:
         // made from the untyped kept for Replies (pool.rs `Kernel::replies`;
@@ -1776,7 +1777,16 @@ impl Runtime {
             *b = unsafe { (0x0900_1008 as *const u8).add(i).read_volatile() };
         }
         let path = String::from_utf8_lossy(&bytes[..len]).into_owned();
+        if !trusted_ui::usb_access() {
+            log!("usb: off, see Settings");
+            return;
+        }
         if let Some(args) = path.strip_prefix("@shot") {
+            // Never the passcode pad or a question (USB Diagnostics asks Display's page too).
+            if trusted_ui::covers() || trusted_ui::shown_over() {
+                log!("usb: the phone is showing its own question");
+                return;
+            }
             self.usb_shot(args);
             return;
         }
@@ -1808,6 +1818,9 @@ impl Runtime {
             if line.starts_with("frames") || line.starts_with("bench ") || line.starts_with("set ") || line.starts_with("get ") || line.starts_with("bt ") || line == "installed" || line == "memory"
                 || line.starts_with("power") || line == "wakelocks" {
                 // The trusted UI knows it is the cable, not the app in front.
+                if line.starts_with("bench ") {
+                    trusted_ui::cable_touch(sys::now_ns());
+                }
                 trusted_ui::set_usb(true);
                 // "memory" over the cable is every app's, whatever app is in front.
                 let answer = if line == "memory" { self.lifecycle_report(None) + "\n" } else { self.system(self.foreground.unwrap_or(0), line) };
@@ -2219,6 +2232,17 @@ impl Runtime {
         let end = name.iter().position(|&b| b == 0).unwrap_or(192);
         let name = String::from_utf8_lossy(&name[..end]).into_owned();
         let data = unsafe { core::slice::from_raw_parts(0x0950_1000 as *const u8, len.min(65536)) };
+        // The USB worker has asked Display's page too: an install has to pass both. (The
+        // emulator's window is written by the program that runs it.)
+        #[cfg(any(moto_board, fogona_board))]
+        if !self.usb_may_install(&name, offset, data) {
+            unsafe {
+                control.add(2).write_volatile(2); // not allowed
+                core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+                control.add(1).write_volatile(commit);
+            }
+            return;
+        }
         // Developer USB push of a VBDL1 RO app bundle: streams 64 KiB blocks directly
         // into the app store extent on userdata, seals, commits and mounts at /apps/<name>/...
         if let Some(rest) = name.strip_prefix("bundle/") {

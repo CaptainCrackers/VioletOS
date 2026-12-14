@@ -198,8 +198,11 @@ enum MissionBuildsHost {
         check(!w.ask(at: t), "nobody is connected")
         w.connected(at: t)
         check(!w.ask(at: t + 4) && w.ask(at: t + 5) && !w.ask(at: t + 14) && w.ask(at: t + 15), "it is asked for again until it comes")
-        w.heard()
+        check(w.heard(), "the first of this connection")
+        check(!w.heard(), "not a slow one's second")
         check(!w.ask(at: t + 999), "then no more")
+        w.connected(at: t + 1000)
+        check(w.heard(), "a new connection has a first of its own")
         w.connected(at: t + 1000)
         check(w.ask(at: t + 1005), "every connection needs its own")
     }

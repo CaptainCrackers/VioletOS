@@ -236,6 +236,17 @@ class FactoryPreflight(unittest.TestCase):
         for stuck in (dict(after=("_a/_a", "1")), dict(after=("_a/_b", "1")), dict(early=True)):
             self.assertIn("did not restart", str(self.activation(leaves=False, **stuck)[1]))
 
+    def test_a_slot_b_that_is_being_tried_is_named_as_such(self):
+        state = {"current-slot": "b", "slot-successful:b": "no", "slot-unbootable:b": "no",
+                 "slot-successful:a": "yes", "slot-unbootable:a": "no"}
+        with patch.object(moto, "getvar", lambda serial, name: state[name]):
+            with self.assertRaisesRegex(moto.CliError, "only being tried"):
+                moto.check_boot_slot("fixture", "b")
+            state["slot-successful:b"] = "yes"
+            self.assertTrue(moto.check_boot_slot("fixture", "b"))
+            state["current-slot"] = "a"
+            self.assertFalse(moto.check_boot_slot("fixture", "b"))
+
     def test_single_flash_cannot_start_an_unproven_b(self):
         import fogona_factory
         import fogona_repair
@@ -261,9 +272,22 @@ class FactoryPreflight(unittest.TestCase):
             with self.assertRaisesRegex(fogona_repair.RepairError, "already attempted"):
                 moto.require_complete_b("fixture", report(modem_b=b"x", boot_a=stock))
             moto.require_complete_b("fixture", report(modem_b=b"x", boot_a=violet, proven="yes"))
+            # After a try on B the phone is back on A with B unmarked: that is no case for recovery.
+            with self.assertRaisesRegex(fogona_repair.RepairError, "only tried.*flash --slot a"):
+                moto.require_complete_b("fixture", report(modem_b=b"x", boot_a=violet))
             # A cut rewrite of a working B clears its mark. The retry must still be possible.
             moto.proven_b_note("fixture").write_text("digest")
             moto.require_complete_b("fixture", report(modem_b=b"x", boot_a=violet))
+
+    def test_factory_check_passes_the_verifier_through(self):
+        import fogona_factory
+        for extra, expected in ([], None), (["--avbtool", "avb.py"], Path("avb.py")):
+            argv = ["violet-moto", "factory-check", "--serial", "S", "--firmware", "z", "--bundle-a", "a",
+                    "--bundle-b", "b", "--out", "o", *extra]
+            with patch.object(fogona_factory, "verify_handoff") as verify, patch.object(
+                    sys, "argv", argv), patch("builtins.print"):
+                self.assertEqual(moto.main(), 0)
+            self.assertEqual(verify.call_args.kwargs, {"avbtool": expected})
 
     def test_factory_requires_dedicated_storage(self):
         report = self.report()

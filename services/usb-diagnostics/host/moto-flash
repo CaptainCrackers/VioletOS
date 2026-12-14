@@ -326,7 +326,8 @@ def main():
                 if (Path.home() / ".config/violetos/wifi-profile.json").exists():
                     result = ok(profile, "--saved", timeout=30)
                     log("Saved Wi-Fi profile provisioned" if result and result.returncode == 0
-                        else "Could not provision the saved Wi-Fi profile")
+                        else "Could not provision the saved Wi-Fi profile"
+                        + (": " + result.stderr.strip() if result and result.returncode == 4 else ""))
                 return
             if in_android():
                 break

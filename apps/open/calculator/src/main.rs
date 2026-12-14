@@ -785,10 +785,11 @@ mod tests {
         let fonts = Typography::load();
         let _look = dressed(&[]);
         assert_eq!(fit(&fonts, "945"), 1.0);
-        // handoff/screens/calculator-long.json: nine digits are 512 wide and stand in 312
+        // nine digits and two commas are 552.5 wide in Inter (512 in Space Grotesk, which
+        // handoff/screens/calculator-long.json measured) and stand in 312
         let long = "123,456,789";
         let scale = fit(&fonts, long);
-        assert!((scale - 312.0 / 512.0).abs() < 0.004, "{scale}");
+        assert!((scale - 312.0 / 552.5).abs() < 0.004, "{scale}");
         let (style, x, top) = figure(&fonts, long, scale);
         assert!((x - layout::INSET).abs() < 0.01 && (x + tabular(&fonts, style, long).1 - RIGHT).abs() < 0.01);
         // at full size the line box rests on the foot of the display zone, on a whole pixel
@@ -798,7 +799,7 @@ mod tests {
         let drop = |s: Style, t: f32| foot() - (t + baseline(&fonts, s));
         assert!((drop(style, top) - scale * drop(full, rest)).abs() < 0.01);
         // on its way the type takes whole device pixels only
-        assert_eq!(stepped(scale + 0.001) * fp::t().display.size * fp::SCALE, 117.0);
+        assert_eq!(stepped(scale + 0.001) * fp::t().display.size * fp::SCALE, 109.0);
     }
 
     #[test]
@@ -807,8 +808,12 @@ mod tests {
         let _look = dressed(&[]);
         let style = fp::t().display;
         let cell = fonts.width(style, FIGURE_SPACE);
-        // handoff/screens/calculator.json: “945” is 159.84 wide, three figures of 0.62 em less their tracking
-        assert!((tabular(&fonts, style, "945").1 - 159.84).abs() < 0.05);
+        // “945” is three rooms wide. The room was Space Grotesk's figure space, 0.62 em
+        // (handoff/screens/calculator.json: 159.84). Inter as shipped has no figure space, so
+        // the room is its missing glyph's advance, 0.656 em less the tracking: 170.28
+        assert!((tabular(&fonts, style, "945").1 - 170.28).abs() < 0.05);
+        // and no digit is wider than its room
+        assert!(('0'..='9').all(|d| fonts.width(style, d.encode_utf8(&mut [0; 4])) <= cell));
         assert_eq!(tabular(&fonts, style, "111").1, tabular(&fonts, style, "808").1);
         // a digit stands in the middle of its room; a comma keeps its own width
         let (places, width) = tabular(&fonts, style, "1,0");
@@ -825,11 +830,12 @@ mod tests {
         let _look = dressed(&[]);
         let sum = sum_style();
         // handoff/screens/calculator.json at 483196f: "126 × 7.5 =" 34 px on a line of 38, its
-        // box (43 high) at 202.5, so its line at 205; 172 wide, ending at the inset
+        // box (43 high) at 202.5, so its line at 205; 185 wide in Inter (172 in Space Grotesk),
+        // ending at the inset
         assert_eq!((sum.size, sum.line, sum.mono), (34.0, 38.0, false));
         assert!((sum_top(1.0) - 205.0).abs() <= 0.5, "{}", sum_top(1.0));
         let width = tabular(&fonts, sum, "126 × 7.5 =").1;
-        assert!((width - 172.5).abs() < 4.0, "{width}");
+        assert!((width - 185.0).abs() < 4.0, "{width}");
         // the figure set at 0.6 has lost 0.4 of its line (88): the sum comes down 0.74 of that
         assert!((sum_top(0.6) - (sum_top(1.0) + 0.4 * 88.0 * 0.74)).abs() < 1e-3);
         // and so it stays near the figure: the room between the sum and the figure's line grows

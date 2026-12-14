@@ -172,6 +172,8 @@ pub fn resolve(setting: &str, discovered: Option<u32>, current: Option<u32>) -> 
         // Ignore stale ready/avail/failed banners if the running system already caught up.
         if let Some(cur) = current {
             match b {
+                // (the official system over the Mac's, of the same version: Settings says so)
+                Banner::Ready(_) if setting.trim().ends_with("|again") => {}
                 Banner::Available(v) | Banner::Ready(v) | Banner::Failed(v) if v <= cur => return None,
                 _ => {}
             }
@@ -364,10 +366,10 @@ pub fn start_in_place_update(version_hint: u32) {
     }
     let _ = violet::sys(&format!("set ui.update start|{version_hint}"));
     std::thread::spawn(move || {
-        let _ = violet::sys("wakelock on");
+        let _ = violet::sys("wakelock 1");
         let res = run_in_place_ota(url);
         let _ = std::fs::remove_file(STAGING);
-        let _ = violet::sys("wakelock off");
+        let _ = violet::sys("wakelock 0");
         IN_FLIGHT.store(false, Ordering::SeqCst);
         match res {
             Ok(v) => {
@@ -455,6 +457,13 @@ fn draw_chevron(cv: &mut Canvas, cx: f32, cy: f32, ink: Color) {
     cv.line((cx + 2.0) * s, cy * s, (cx - 2.5) * s, (cy + 4.5) * s, w, ink);
 }
 
+#[cfg(test)]
+pub fn waiting_fits(f: &Typography, waits: &str) -> bool {
+    let w = (rest(0.0).width() as f32 / fp::SCALE - WORDS_X - WORDS_RIGHT).max(40.0);
+    f.width(st::text_style(), waits) <= w
+}
+
+/// `waits`: what has to be done before it can be installed (mac_offer.rs `update_waits`).
 pub fn draw(
     cv: &mut Canvas,
     f: &Typography,
@@ -463,6 +472,7 @@ pub fn draw(
     visible: Rect,
     pressed: bool,
     ms: f64,
+    waits: Option<&str>,
 ) {
     let s = fp::SCALE;
     let clip = cv.clip();
@@ -475,7 +485,14 @@ pub fn draw(
     let y0 = r.y0 as f32 / s;
     let w = (r.x1 - r.x0) as f32 / s;
 
+    let hand = crate::hand::words(crate::hand::Card::Update);
+    let waits = waits.filter(|_| matches!(banner, Banner::Available(_) | Banner::Failed(_)));
     let (title, sub, pct): (&str, String, Option<u8>) = match *banner {
+        Banner::Available(_) | Banner::Failed(_) if waits.is_some() => ("Update available", waits.unwrap_or_default().into(), None),
+        Banner::Available(_) | Banner::Failed(_) if hand.is_some() => {
+            let (title, line) = hand.unwrap_or_default();
+            (title, line.into(), None)
+        }
         Banner::Available(v) => ("Update available", format!("VioletOS {v} \u{00B7} Tap to install"), None),
         Banner::Starting(_) => ("Updating VioletOS", "Starting\u{2026}".to_string(), Some(0)),
         Banner::Downloading { pct, .. } => ("Updating VioletOS", format!("Downloading\u{2026} {pct}%"), Some(pct)),
@@ -501,7 +518,7 @@ pub fn draw(
         let fill_w = (bar_w * (pct as f32 / 100.0)).max(LINE_H);
         let done = fp::bounds(bar_x, bar_y, fill_w.min(bar_w), LINE_H);
         cv.round_rect(done, (LINE_H * 0.5) * s, st::INK);
-    } else {
+    } else if waits.is_none() {
         draw_chevron(cv, x0 + w - CHEVRON_RIGHT, y0 + HEIGHT * 0.5, st::FAINT);
     }
 
@@ -542,6 +559,7 @@ mod tests {
         assert_eq!(resolve("err|5", Some(5), Some(4)), Some(Banner::Failed(5)));
         // Once running version catches up to 5, stale ready|5 and err|5 hide automatically.
         assert_eq!(resolve("ready|5", Some(5), Some(5)), None);
+        assert_eq!(resolve("ready|5|again", None, Some(5)), Some(Banner::Ready(5)));
         assert_eq!(resolve("err|5", Some(5), Some(5)), None);
     }
 }

@@ -19,6 +19,16 @@ include!(env!("VIOLET_PACKAGE_KEYS_RS"));
 #[path = "ota.rs"]
 pub mod ota;
 
+/// Key ID 3 is a full-system update that carries its own key and needs the
+/// person's approval (ota.rs): it is never pinned and never signs a package.
+const _: () = {
+    let mut i = 0;
+    while i < KEYS.len() {
+        assert!(KEYS[i].0 != ota::OWNER_KEY_ID, "key ID 3 cannot be pinned");
+        i += 1;
+    }
+};
+
 pub const HEADER: usize = 24;
 /// Trailer bytes under the signature: magic, key ID, version, target.
 pub const SIGNED_TRAILER: usize = 16;
@@ -102,7 +112,7 @@ pub fn check(
     if word(bytes, trailer + 12) != target {
         return Err(Refusal::Target);
     }
-    let Some((_, key)) = keys.iter().find(|k| k.0 == key_id) else {
+    let Some((_, key)) = keys.iter().find(|k| k.0 == key_id && k.0 != ota::OWNER_KEY_ID) else {
         return Err(Refusal::Key);
     };
     let signed = trailer + SIGNED_TRAILER;
@@ -420,15 +430,45 @@ mod root {
     /// image's length in sectors. When `digest` is not null it must also be
     /// the manifest's digest (what Storage read back). Otherwise returns 0
     /// and `*why` is the refusal (1 format, 2 target, 3 key, 4 signature,
-    /// 5 version, 6 size, 7 digest).
+    /// 5 version, 6 size, 7 digest; `ota_verify_owner` adds 10).
     #[no_mangle]
     unsafe extern "C" fn ota_verify(manifest: *const u8, slot_sectors: u32, digest: *const u8, sectors: *mut u32, why: *mut u32) -> u32 {
-        use super::ota::{check, matches, Refusal, MANIFEST};
+        use super::ota::{check, MANIFEST};
         if manifest.is_null() || sectors.is_null() || why.is_null() {
             return 0;
         }
-        let result = check(bytes(manifest, MANIFEST as u32), TARGET, KEYS, SYSTEM_VERSION, slot_sectors, sha256, p256)
-            .and_then(|m| if digest.is_null() { Ok(m) } else { matches(&m, &*(digest as *const [u8; 32])).map(|_| m) });
+        let checked = check(bytes(manifest, MANIFEST as u32), TARGET, KEYS, SYSTEM_VERSION, slot_sectors, sha256, p256);
+        ota_answer(checked, digest, &mut *sectors, &mut *why)
+    }
+    /// As `ota_verify`, for a manifest with key ID 3: the 512 bytes at
+    /// `manifest`, checked with the key they carry. `approved` is the digest
+    /// Storage holds of what the person approved, or null; anything else than
+    /// this manifest's is refusal 10, given only when nothing else is wrong.
+    #[no_mangle]
+    unsafe extern "C" fn ota_verify_owner(manifest: *const u8, slot_sectors: u32, digest: *const u8, approved: *const u8,
+                                          sectors: *mut u32, why: *mut u32) -> u32 {
+        use super::ota::{self, check_owner};
+        if manifest.is_null() || sectors.is_null() || why.is_null() {
+            return 0;
+        }
+        let m = bytes(manifest, 512);
+        let version = ota_answer(check_owner(m, TARGET, SYSTEM_VERSION, slot_sectors, sha256, p256), digest, &mut *sectors, &mut *why);
+        if version == 0 {
+            return 0;
+        }
+        match ota::approved(m, (approved as *const [u8; 32]).as_ref(), sha256) {
+            Ok(()) => version,
+            Err(_) => {
+                *why = 10;
+                0
+            }
+        }
+    }
+    /// The version of a manifest that passed its checks and, unless `digest`
+    /// is null, matches what Storage read back; else 0 and `*why`.
+    unsafe fn ota_answer(checked: Result<super::ota::Manifest, super::ota::Refusal>, digest: *const u8, sectors: &mut u32, why: &mut u32) -> u32 {
+        use super::ota::{matches, Refusal};
+        let result = checked.and_then(|m| if digest.is_null() { Ok(m) } else { matches(&m, &*(digest as *const [u8; 32])).map(|_| m) });
         match result {
             Ok(m) => {
                 *sectors = m.sectors();
@@ -445,6 +485,7 @@ mod root {
                     Refusal::Version => 5,
                     Refusal::Size => 6,
                     Refusal::Digest => 7,
+                    Refusal::Approval => 10,
                 };
                 0
             }
@@ -473,6 +514,11 @@ mod root {
     #[no_mangle]
     unsafe extern "C" fn ota_mark_result(ok: bool, now: u32, second: u32) {
         (*core::ptr::addr_of_mut!(MARK)).result(ok, now, second)
+    }
+    /// The answer was that this start is a try (ota.rs `Mark::hold`).
+    #[no_mangle]
+    unsafe extern "C" fn ota_mark_hold() {
+        (*core::ptr::addr_of_mut!(MARK)).hold()
     }
 }
 
@@ -604,6 +650,10 @@ mod tests {
         // and under a pinned ID.
         assert_eq!(verdict(&fixture("unknown-key.vpk")), Err(Refusal::Key));
         assert_eq!(verdict(&fixture("wrong-key.vpk")), Err(Refusal::Signature));
+        // Key ID 3 is for the owner's own system builds alone, even if a list had it.
+        assert_eq!(verdict(&fixture("owner-key.vpk")), Err(Refusal::Key));
+        let listed = [KEYS[0], (ota::OWNER_KEY_ID, KEYS[0].1)];
+        assert_eq!(check(&fixture("owner-key.vpk"), TARGET, &listed, sha256, p256, &mut Cache::new()), Err(Refusal::Key));
     }
 
     #[test]
