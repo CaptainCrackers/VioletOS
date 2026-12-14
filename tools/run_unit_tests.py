@@ -20,6 +20,7 @@ import heapq
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -44,6 +45,21 @@ COMPILER_ENV_KEYS = (
     "C_INCLUDE_PATH",
     "CPLUS_INCLUDE_PATH",
     "LIBRARY_PATH",
+)
+# Every test_*.py in the repository runs in `make test-unit`: name a file
+# test_<something>.py and it is picked up (discover_python_tests). A test that
+# needs a phone, macOS or an optional tool skips itself. Only these are left
+# out, because they are not host unit tests:
+NOT_HOST_TESTS = (
+    "targets/qemu/",  # boot QEMU; their own make targets run them (test-system, test-open, ...)
+    "targets/moto-g-pure/test_boot.py",  # boots the handset image in QEMU (make test-moto-ui, test-moto-diagnostics)
+    "targets/moto-g-pure/test_ui.py",  # the same
+    "targets/moto-g-pure/test_ip_live.py",  # the handset's IP stack in QEMU (make test-moto-ip-live)
+    "targets/moto-g-pure/test_supplicant.py",  # needs hostap's sources, a download (make test-wpa)
+    "system/package-manager/test_signed_boot.py",  # boots QEMU (make test-packages)
+    "services/radio/test_tls.py",  # needs BearSSL's source from an image build (make test-radio-tls)
+    "companion/mac/scripts/test_staging_update.py",  # installs a Developer-ID-signed Violet Agent and updates it
+    "benchmarks/",  # apps that models wrote in benchmark runs, kept as results
 )
 SYSTEM_INCLUDE_PREFIXES = (
     "/Applications/",
@@ -1136,6 +1152,98 @@ def add_swift_test(
     dag.add(f"run:swift:{name}", do_run, deps=[comp_name], priority=priority)
 
 
+def discover_python_tests() -> list[tuple[str, str]]:
+    """(task name, path) of every test_*.py git tracks or would add, less NOT_HOST_TESTS."""
+    # git's list leaves out build/ and the other ignored trees without a second list of them here.
+    listed = subprocess.run(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.py"],
+        cwd=REPO, capture_output=True, text=True,
+    )
+    if listed.returncode != 0:
+        raise SystemExit(f"git ls-files failed, so the Python tests cannot be found: {listed.stderr.strip()}")
+    paths = sorted(
+        path for path in set(listed.stdout.split("\0"))
+        if Path(path).name.startswith("test_") and not path.startswith(NOT_HOST_TESTS) and (REPO / path).is_file()
+    )
+    stems = [Path(path).stem for path in paths]
+    # py:<file name>; two files of one name are told apart by their paths.
+    return [(stem if stems.count(stem) == 1 else path[:-3], path) for stem, path in zip(stems, paths)]
+
+
+RAN_TESTS = re.compile(r"^Ran (\d+) tests? in ", re.M)
+ALL_SKIPPED: list[str] = []  # discovered files whose every test skipped itself; the summary line names them
+# Each task's last run time, kept beside the compile cache: the Python tests that took longest start first.
+DURATIONS = REPO / "build/tests/durations.json"
+
+
+# unittest's own summary of all-skipped: "OK (skipped=N)" and nothing else in the brackets.
+ONLY_SKIPS = re.compile(r"^OK \(skipped=(\d+)\)\s*$", re.M)
+# A file written for unittest: a class on TestCase (the bases may span lines) or a test method.
+UNITTEST_SOURCE = re.compile(r"^\s*class\s+\w+\s*\([^)]*TestCase\b|^\s+def test_\w+\(\s*self\b", re.M)
+
+
+def python_test_guard(source: str, out: str) -> str | None:
+    """Why a test file that exited 0 still ran no test, or None. Judged by what it printed."""
+    ran = [int(n) for n in RAN_TESTS.findall(out)]
+    if ran:  # unittest ran, however the file is written: it must have run a test, or skipped (setUpClass, setUpModule)
+        if not any(ran) and not ONLY_SKIPS.search(out):
+            return "ran unittest, which found no test to run"
+    elif UNITTEST_SOURCE.search(source):
+        return 'defines unittest tests but ran none: end it with `if __name__ == "__main__": unittest.main()`'
+    elif not out.strip():
+        return "printed nothing, so nothing shows that it ran a test: run the tests when the file runs as a script and print the result"
+    return None
+
+
+def all_skipped(out: str) -> bool:
+    """Whether unittest reports that every test it ran was skipped (none ran, when a class or the module skipped)."""
+    ran, skipped = RAN_TESTS.findall(out), ONLY_SKIPS.findall(out)
+    return bool(ran and skipped) and int(ran[-1]) in (0, int(skipped[-1]))
+
+
+def run_python_test(py: str, path: str) -> tuple[bool, str]:
+    """Run one discovered test as `python3 <file>`; a pass that ran no test is a failure."""
+    ok, out = run_cmd([py, path])
+    why = python_test_guard((REPO / path).read_text(encoding="utf-8", errors="replace"), out) if ok else None
+    if why:
+        return False, f"{path} {why}\n{out}"
+    if ok and all_skipped(out):
+        ALL_SKIPPED.append(path)
+    return ok, out
+
+
+def last_durations() -> dict[str, float]:
+    """The saved run times; a file that is missing, half-written or holds anything but seconds counts for nothing."""
+    try:
+        return {n: d for n, d in json.loads(DURATIONS.read_text()).items() if type(d) in (int, float) and 0 <= d < 1e6}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}
+
+
+def save_durations(results: dict[str, tuple[bool, float, str]]) -> None:
+    """Merge this run's times over the saved ones. Written whole and renamed, so two runs cannot interleave; a failure to save fails no test."""
+    tmp = DURATIONS.with_name(f"{DURATIONS.name}.{os.getpid()}.tmp")
+    try:
+        DURATIONS.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps({**last_durations(), **{n: round(d, 2) for n, (_, d, _) in results.items()}}, indent=0, sort_keys=True))
+        os.replace(tmp, DURATIONS)
+    except OSError as exc:
+        tmp.unlink(missing_ok=True)
+        print(f"test-unit: run times not saved ({exc})", file=sys.stderr)
+
+
+def python_test_priority(name: str, path: str, took: dict[str, float]) -> int:
+    """Longest first, by the last run (a file not yet timed: about a second per 10 KB), so a slow
+    test starts at once and does not end the run: 1 for 9 s and over, the default 10 for under 1 s."""
+    seconds = took.get(f"py:{name}", (REPO / path).stat().st_size / 10_000)
+    return 10 - min(9, int(seconds))
+
+
+def all_skipped_clause() -> str:
+    """The summary line's count of the files that ran no test because every test skipped itself."""
+    return f", {len(ALL_SKIPPED)} ran no test (all skipped: {', '.join(sorted(ALL_SKIPPED))})" if ALL_SKIPPED else ""
+
+
 def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: CompileCAS) -> DAGRunner:
     """Assemble every unit/host test node from Makefile test-unit + companion Swift tests."""
     dag = DAGRunner(jobs)
@@ -1431,7 +1539,6 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
 
     # Capability formal verifier & live mutation tests.
     dag.add("py:cap_verify_full", lambda: run_cmd([py, "-m", "tools.cap_verify", "--profile", "full"]), priority=3)
-    dag.add("py:cap_verify_tests", lambda: run_cmd([py, "-m", "unittest", "discover", "-s", "tools/cap_verify", "-p", "test_*.py"]), priority=2)
 
     # Open Runtime dual-target rmeta typecheck from runtime/arch/test_host.sh (if targets installed).
     def open_typecheck_prep() -> tuple[bool, str]:
@@ -1612,66 +1719,18 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
         deps=["prep:bearssl"], priority=12,
     )
 
-    # --- All Python test scripts ---
-    python_scripts: list[tuple[str, list[str], int]] = [
-        ("test_install_inkling", ["companion/mac/voice/violet_voice/tests/test_install_inkling.py"], 1),
-        ("test_chariot_host", ["tools/chariot-host/test_host.py"], 5),
-        ("test_boot_manifest", ["tools/test_boot_manifest.py"], 5),
-        ("test_ota_bundle", ["tools/test_ota_bundle.py"], 5),
-        ("test_violet_moto", ["tools/test_violet_moto.py"], 5),
-        ("test_fogona_factory", ["tools/test_fogona_factory.py"], 5),
-        ("test_fogona_setup", ["tools/test_fogona_setup.py"], 5),
-        ("test_fogona_recover", ["tools/test_fogona_recover.py"], 5),
-        ("test_fogona_dual_slot", ["tools/test_fogona_dual_slot.py"], 5),
-        ("test_fogona_accept", ["tools/test_fogona_accept.py"], 5),
-        ("test_fogona_slots", ["tools/test_fogona_slots.py"], 5),
-        ("test_fogona_repair", ["tools/test_fogona_repair.py"], 5),
-        ("test_fogona_dev_guards", ["tools/test_fogona_dev_guards.py"], 5),
-        ("test_fogona_repair_redteam", ["tools/test_fogona_repair_redteam.py"], 5),
-        ("test_package_format", ["image/packages/test_package_format.py"], 5),
-        ("test_local_inkling", ["companion/mac/voice/violet_voice/tests/test_local_inkling.py"], 8),
-        ("test_mac_typed_audio", ["companion/mac/voice/violet_voice/tests/test_mac_typed_audio.py"], 8),
-        ("test_chat_model", ["companion/mac/voice/violet_voice/tests/test_chat_model.py"], 8),
-        ("test_codex_bridge", ["companion/mac/voice/violet_voice/tests/test_codex_bridge.py"], 2),
-        ("test_model_daemon", ["companion/mac/voice/violet_voice/tests/test_model_daemon.py"], 8),
-        ("test_wifi_soak", ["targets/moto-g-play-2024/test_wifi_soak.py"], 12),
-        ("test_speaker_graph", ["targets/moto-g-play-2024/test_speaker_graph.py"], 12),
-        ("test_fw_manifest", ["targets/moto-g-play-2024/test_fw_manifest.py"], 12),
-        ("test_net_layout", ["tools/test_net_layout.py"], 15),
-        ("test_net_relay", ["tools/test_net_relay.py"], 12),
-        ("test_power_tables", ["tools/test_power_tables.py"], 15),
-        ("test_cpu_dvfs_tables", ["tools/test_cpu_dvfs_tables.py"], 15),
-        ("test_page_rights", ["runtime/open/tests/test_page_rights.py"], 15),
-        ("test_open_contain", ["tools/test_open_contain.py"], 15),
-        ("test_plain_path", ["tools/test_plain_path.py"], 15),
-        ("test_elf_check", ["tools/test_elf_check.py"], 15),
-        ("test_violet", ["apps/lib/python/test_violet.py"], 15),
-        ("test_tiny", ["tools/shield-trainer/test_tiny.py"], 12),
-        ("test_collect", ["tools/shield-trainer/test_collect.py"], 12),
-        ("pairing_selftest", ["tools/shield-trainer/pairing.py", "selftest"], 12),
-        ("test_mac_whats_new", ["companion/mac/scripts/test_mac_whats_new.py"], 12),
-        ("test_share", ["companion/mac/scripts/test_share.py"], 12),
-        ("test_companion_accounts", ["companion/mac/scripts/test_companion_accounts.py"], 12),
-        ("test_shield_models", ["companion/mac/scripts/test_shield_models.py"], 12),
-        ("test_bundle_emulator", ["companion/mac/scripts/test_bundle_emulator.py"], 10),
-        ("test_violet_emu", ["tools/test_violet_emu.py"], 10),
-        ("test_chariot_app", ["tools/test_chariot_app.py"], 10),
-        ("test_delta", ["kernel/sel4/test_delta.py"], 12),
-        ("test_phone_image", ["tools/test_phone_image.py"], 12),
-        ("test_root_key", ["tools/test_root_key.py"], 12),
-        ("test_manifests", ["tools/test_manifests.py"], 12),
-        ("gen_linux_check", ["runtime/arch/gen_linux.py", "--check"], 15),
-        ("test_board", ["targets/board/test_board.py"], 15),
-        ("board_check", ["targets/board/board.py", "check"], 15),
-        ("test_delta64", ["kernel/sel4/aarch64/test_delta64.py"], 15),
-        ("test_image", ["targets/qemu64/test_image.py"], 15),
-        ("test_arch", ["image/packages/test_arch.py"], 15),
-        ("test_hermetic_toolchain", ["tools/test_hermetic_toolchain.py"], 10),
+    # --- Python tests: every test_*.py, found by name ---
+    took = last_durations()
+    for name, path in discover_python_tests():
+        dag.add(f"py:{name}", lambda path=path: run_python_test(py, path), priority=python_test_priority(name, path, took))
+    # Checks that are a mode of a tool, not a test file.
+    python_checks: list[tuple[str, list[str]]] = [
+        ("pairing_selftest", ["tools/shield-trainer/pairing.py", "selftest"]),
+        ("gen_linux_check", ["runtime/arch/gen_linux.py", "--check"]),
+        ("board_check", ["targets/board/board.py", "check"]),
     ]
-    if (REPO / "companion/mac/scripts/test_bundle_toolchain.py").is_file():
-        python_scripts.append(("test_bundle_toolchain", ["companion/mac/scripts/test_bundle_toolchain.py"], 10))
-    for name, argv, prio in python_scripts:
-        dag.add(f"py:{name}", lambda av=argv: run_cmd([py, *av]), priority=prio)
+    for name, argv in python_checks:
+        dag.add(f"py:{name}", lambda av=argv: run_cmd([py, *av]))
     return dag
 
 
@@ -1803,12 +1862,13 @@ def main() -> None:
             ok = False
             print(f"\nFAIL [{node_name}] ({a_dur:.2f}s):\n{a_out}", flush=True)
     wall = time.monotonic() - t0
+    save_durations(dag.results)
     passed = sum(1 for _, (node_ok, _, _) in dag.results.items() if node_ok)
     failed = len(dag.results) - passed
     top = sorted(timings, key=lambda x: x[1], reverse=True)[:6]
     top_str = ", ".join(f"{n}={d:.2f}s" for n, d, _ in top)
     print(
-        f"test-unit: {passed} passed, {failed} failed in {wall:.2f}s "
+        f"test-unit: {passed} passed, {failed} failed{all_skipped_clause()} in {wall:.2f}s "
         f"(jobs={options.jobs}, cas hits={cas.hits}, misses={cas.misses}; slowest: {top_str})"
     )
     if not ok:

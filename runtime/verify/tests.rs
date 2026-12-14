@@ -245,3 +245,34 @@ fn open_apps_voice_mic_survives_sleep_and_stops_cleanly_while_asleep() {
     assert!(invariant(&rt2, &w2));
     assert!(!rt2.mic_keep_asleep);
 }
+
+#[test]
+fn warm_reboot_is_forwarded_only_from_the_open_runtime() {
+    for who in [LAUNCHER, WATCH, OPEN_APPS, FILES_BRIDGE].iter().copied().chain(WIFI..=APP_LAST) {
+        let (mut rt, mut w) = start();
+        send(&mut rt, &mut w, who, EXECUTE, POWER, 3);
+        let cell = w.cell(POWER_LANE, who);
+        if who == OPEN_APPS {
+            assert_eq!(cell.state, 1);
+            assert_eq!(cell.owner, OPEN_APPS);
+            assert_eq!(cell.op, EXECUTE);
+            assert_eq!(cell.key, POWER);
+            assert_eq!(cell.value, 3);
+        } else {
+            assert_eq!(cell.state, 0);
+            if who == FILES_BRIDGE {
+                assert_eq!(w.reply_op, DENIED);
+            } else {
+                assert_eq!(rt.clients[who as usize].jobs[job_slot(POWER)].result.m.op, DENIED);
+            }
+        }
+    }
+}
+
+#[test]
+fn open_runtime_cannot_forward_unknown_basic_power_commands() {
+    let (mut rt, mut w) = start();
+    send(&mut rt, &mut w, OPEN_APPS, EXECUTE, POWER, 4);
+    assert_eq!(w.cell(POWER_LANE, OPEN_APPS).state, 0);
+    assert_eq!(rt.clients[OPEN_APPS as usize].jobs[job_slot(POWER)].result.m.op, DENIED);
+}

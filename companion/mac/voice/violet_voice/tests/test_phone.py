@@ -8,7 +8,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from PIL import Image  # noqa: E402
+try:  # Pillow comes with the voice server's packages, not with a bare Python (CI)
+    from PIL import Image  # noqa: E402
+except ImportError:
+    Image = None
 from violet_voice.phone import VioletPhone  # noqa: E402
 
 
@@ -46,6 +49,7 @@ class FakeDevice:
         return {"status": "unsupported"}
 
 
+@unittest.skipUnless(Image, "needs Pillow")
 class VioletPhoneTest(unittest.TestCase):
     def setUp(self):
         self.device = FakeDevice()
