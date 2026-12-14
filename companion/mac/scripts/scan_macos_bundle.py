@@ -6,6 +6,7 @@ Usage:
 
 Checks:
 - Info.plist required metadata and absence of developer-only keys (VioletRepoPath)
+- Presence of the bundled Node (Contents/Helpers/node), which the ChatGPT bridge runs on
 - Absence of forbidden files (test files, secrets/keys, .git, .DS_Store, __pycache__, nested binary archives)
 - Absence of local developer paths (/Users/<dev>/) across all files (allowing only upstream CI /Users/runner/ in third-party CLIs and /Users/admin/ in the official Node binary)
 - Every Mach-O binary: architecture, minimum macOS version, dynamic library deps (system/@rpath only), bundle placement
@@ -228,6 +229,11 @@ def scan_bundle(
     main_exec = app / "Contents" / "MacOS" / executable_name
     if not executable_name or not main_exec.is_file():
         problems.append(f"Main executable missing: {main_exec}")
+
+    # The ChatGPT bridge runs on the bundled Node; without it the voice service cannot start (1.3.8).
+    node = app / "Contents" / "Helpers" / "node"
+    if node.is_symlink() or not node.is_file() or inspect_macho(node) is None:
+        problems.append("Bundled Node missing or not a Mach-O binary: Contents/Helpers/node")
 
     # 2. Walk all files and nested bundles
     current_user = getpass.getuser()

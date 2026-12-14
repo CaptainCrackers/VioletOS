@@ -10,6 +10,10 @@ import threading
 from pathlib import Path
 
 
+class NodeMissing(FileNotFoundError):
+    """The Node that runs the bridge is not on this Mac."""
+
+
 class CodexClient:
     def __init__(self, on_event, command=None):
         bridge_dir = Path(__file__).resolve().parents[1] / "codex-bridge"
@@ -21,16 +25,21 @@ class CodexClient:
         self.closed = False
         # Violet Agent sets VIOLET_NODE_BIN to the Node it bundles.
         node_bin = os.environ.get("VIOLET_NODE_BIN") or os.environ.get("ROSE_NODE_BIN") or "node"
-        self.process = subprocess.Popen(
-            command or [node_bin, str(bridge_dir / "bridge.mjs")],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            encoding="utf-8",
-            errors="strict",
-            bufsize=1,
-        )
+        try:
+            self.process = subprocess.Popen(
+                command or [node_bin, str(bridge_dir / "bridge.mjs")],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+                errors="strict",
+                bufsize=1,
+            )
+        except FileNotFoundError as exc:
+            if command:
+                raise
+            raise NodeMissing(exc.errno, exc.strerror, node_bin) from exc
         self.reader = threading.Thread(target=self._read, name="codex-events", daemon=True)
         self.reader.start()
 

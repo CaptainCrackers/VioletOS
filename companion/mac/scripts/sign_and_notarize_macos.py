@@ -457,6 +457,14 @@ def sign_bundle_inside_out(
     }
 
 
+NODE_SMOKE_SCRIPT = (
+    "let s = 0; const f = (i) => i * 2 + 1; "
+    "for (let i = 0; i < 2e6; i++) s += f(i); "
+    "if (s !== 4000000000000) process.exit(1); "
+    "console.log(process.version)"
+)
+
+
 def smoke_test_helpers(runner: Runner, app: Path) -> list[dict]:
     targets: list[Path] = []
     seen_targets: set[Path] = set()
@@ -497,7 +505,10 @@ def smoke_test_helpers(runner: Runner, app: Path) -> list[dict]:
         return []
 
     def _run_smoke(p: Path) -> dict:
-        r = runner.run(f"smoke-{p.name}", [str(p), "--version"])
+        args = ["--version"]
+        if p.name == "node":  # run a hot loop too: --version alone never reaches the JIT
+            args = ["-e", NODE_SMOKE_SCRIPT]
+        r = runner.run(f"smoke-{p.name}", [str(p), *args])
         return {
             "binary": p.relative_to(app).as_posix(),
             "version_output": (r.stdout or r.stderr).strip().splitlines()[0]

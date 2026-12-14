@@ -703,9 +703,9 @@ class StartupFailureTests(unittest.TestCase):
     """A Mac with no Node: the owner reads which program is missing, and the ChatGPT login is not blamed."""
 
     def missing_node(self, environment):
-        from violet_voice.codex_client import CodexClient
+        from violet_voice.codex_client import CodexClient, NodeMissing
 
-        with patch.dict(os.environ, environment), self.assertRaises(FileNotFoundError) as raised:
+        with patch.dict(os.environ, environment), self.assertRaises(NodeMissing) as raised:
             os.environ.pop("ROSE_NODE_BIN", None)
             if "VIOLET_NODE_BIN" not in environment:
                 os.environ.pop("VIOLET_NODE_BIN", None)
@@ -721,10 +721,13 @@ class StartupFailureTests(unittest.TestCase):
                 for blame in ("login", "ChatGPT", "Codex", "FileNotFoundError"):
                     self.assertNotIn(blame, message)
 
-    def test_another_missing_program_is_named_and_other_failures_read_as_before(self):
-        self.assertIn("could not find codex on this Mac",
-                      startup_failure(FileNotFoundError(2, "No such file", "/opt/x/codex"), local_only=False, assistant="codex"))
-        self.assertIn("could not find a program it needs", startup_failure(FileNotFoundError(), local_only=True, assistant="codex"))
+    def test_another_missing_file_is_not_called_node_and_other_failures_read_as_before(self):
+        # A missing model or config file, even one named node, is not the bundled Node: no advice to reinstall.
+        for missing in ("/models/inkling/config.json", "/models/node"):
+            for local_only in (True, False):
+                self.assertEqual(
+                    startup_failure(FileNotFoundError(2, "No such file", missing), local_only=local_only, assistant="codex"),
+                    "Local Inkling voice startup failed: FileNotFoundError. See voice.log.")
         self.assertEqual(startup_failure(RuntimeError("x"), local_only=False, assistant="codex"),
                          "startup failed: RuntimeError; check Codex ChatGPT login")
         self.assertEqual(startup_failure(RuntimeError("x"), local_only=False, assistant="hybrid"),

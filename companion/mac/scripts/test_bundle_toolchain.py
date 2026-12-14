@@ -61,6 +61,8 @@ def _make_minimal_app(root: Path) -> Path:
         "LSMinimumSystemVersion": "15.0",
     }
     (app / "Contents" / "Info.plist").write_bytes(plistlib.dumps(info))
+    (app / "Contents" / "Helpers").mkdir()
+    _compile_macho(app / "Contents" / "Helpers" / "node")  # the scan requires the bundled Node
     return app
 
 

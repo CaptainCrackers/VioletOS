@@ -112,11 +112,11 @@ def recent_conversation(directory: Path, conversation: str | None = None) -> lis
 
 def startup_failure(exc: Exception, *, local_only: bool, assistant: str) -> str:
     """What the owner reads when the voice server cannot start."""
-    if isinstance(exc, FileNotFoundError):  # a program is missing: name it, and leave the ChatGPT login out of it
-        program = Path(str(exc.filename or "")).name
-        what = "Node.js" if program == "node" else (program or "a program it needs")
-        return f"Violet Agent could not find {what} on this Mac. Install the latest Violet Agent, then try again."
-    if local_only:
+    from violet_voice.codex_client import NodeMissing
+
+    if isinstance(exc, NodeMissing):  # name the missing program, and leave the ChatGPT login out of it
+        return "Violet Agent could not find Node.js on this Mac. Install the latest Violet Agent, then try again."
+    if local_only or isinstance(exc, FileNotFoundError):  # some other missing file is not the login's fault either
         return f"Local Inkling voice startup failed: {type(exc).__name__}. See voice.log."
     msg = f"startup failed: {type(exc).__name__}; check Codex ChatGPT login"
     return msg + (" and Terra Fast availability" if assistant != "codex" else "")
@@ -365,7 +365,9 @@ class VoiceServer:
 
             if str(exc) not in TURN_FAILURES:  # the conductor already gave the reason by its code: do not hide it
                 self.bus.emit("error", message=msg)
-            missing = isinstance(exc, FileNotFoundError)
+            from violet_voice.codex_client import NodeMissing
+
+            missing = isinstance(exc, NodeMissing)
             self.bus.emit("status", state="loading",
                           detail=msg if missing else f"Startup failed ({type(exc).__name__}); see voice.log")
 
