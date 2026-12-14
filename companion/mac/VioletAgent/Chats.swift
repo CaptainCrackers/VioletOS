@@ -70,7 +70,7 @@ extension ChatRecord {
 /// A builder in the sidebar: a build or task, its title and where it is.
 struct BuilderSummary: Identifiable, Equatable {
     let id: String
-    let build: BuildCardState
+    var build: BuildCardState
     /// True when this entry is backed by the paired phone's last cached inventory while the phone is offline.
     var isOfflineCached: Bool = false
     /// Which device this app/build belongs to (Emulator vs Physical Violet).
@@ -80,10 +80,17 @@ struct BuilderSummary: Identifiable, Equatable {
     /// Original un-scoped build/entry ID (for stop/retry on the owning device).
     var rawID: String? = nil
 
+    /// The sidebar displays a compact copy. Details and retry keep the original request.
+    var sidebarSummary: BuilderSummary {
+        var summary = self
+        summary.build.title = build.displayTitle
+        return summary
+    }
+
     var stage: String {
         switch build.status {
         case .queued: return "Waiting"
-        case .running: return build.detail.isEmpty ? "Building" : build.detail
+        case .running: return build.activity
         case .done: return build.installed ? "Installed" : "Built"
         case .failed: return "Needs you"
         case .stopped: return "Stopped"

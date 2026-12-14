@@ -11,6 +11,20 @@ final class Codex {
     var onLog: (String) -> Void = { _ in }
     /// What the thread is doing: a command it runs or a file it changes.
     var onProgress: (String) -> Void = { _ in }
+    struct PlanItem: Equatable {
+        enum Status: String { case pending, inProgress, completed }
+        let step: String
+        let status: Status
+
+        static func decode(_ plan: [[String: Any]]) -> [Self] {
+            plan.compactMap { item in
+                guard let step = item["step"] as? String, !step.isEmpty,
+                      let raw = item["status"] as? String, let status = Status(rawValue: raw) else { return nil }
+                return PlanItem(step: step, status: status)
+            }
+        }
+    }
+    var onPlan: ([PlanItem]) -> Void = { _ in }
     /// A turn ended (true when it completed rather than failed or was interrupted).
     var onTurnEnd: (Bool) -> Void = { _ in }
     /// OpenAI answered with another model than the one asked: from, to.
@@ -362,9 +376,12 @@ final class Codex {
 
     /// A user turn, or more input for the turn in progress. `refused`: that turn took no more, so the caller, who
     /// keeps account of its turns, sends the words again; without it they start a turn of their own here.
-    func say(_ text: String, refused: (() -> Void)? = nil) {
+    func say(_ text: String, images: [String] = [], refused: (() -> Void)? = nil) {
         guard let thread else { return }
-        let input: [[String: Any]] = [["type": "text", "text": text]]
+        // Only URLs explicitly selected or dropped in this turn are sent as image inputs.
+        // Never parse paths from a prompt or an earlier transcript.
+        var input: [[String: Any]] = [["type": "text", "text": text]]
+        input += images.map { ["type": "localImage", "path": $0] }
         if let turn = activeTurn {
             call("turn/steer", ["threadId": thread, "expectedTurnId": turn, "input": input]) { [weak self] _, err in
                 guard err != nil, let self else { return }
@@ -456,6 +473,10 @@ final class Codex {
             guard asking != nil, let thread, p["threadId"] as? String == thread else { return }
         } else if let t = p["threadId"] as? String, t != thread { return }
         switch method {
+        case "turn/plan/updated":
+            guard let plan = p["plan"] as? [[String: Any]],
+                  activeTurn == nil || activeTurn == p["turnId"] as? String else { return }
+            onPlan(PlanItem.decode(plan))
         case "item/agentMessage/delta":
             if let item = p["itemId"] as? String, let delta = p["delta"] as? String { onDelta(item, delta) }
         case "item/started":

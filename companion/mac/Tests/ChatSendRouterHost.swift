@@ -5,6 +5,27 @@ import Foundation
 @main
 enum ChatSendRouterHost {
     static func main() throws {
+        precondition(AgentActivity.title("Build Podcasts for the owner's VioletOS phone. Follow RSS feeds.") == "Podcasts")
+        precondition(AgentActivity.summary("running /bin/zsh -lc 'cargo build'") == "Building the app")
+        precondition(AgentActivity.summary("calling emulator_apps_build") == "Building the app")
+        precondition(AgentActivity.summary("running /bin/zsh -lc pwd") == "Thinking")
+        precondition(AgentActivity.summary("Loading model weights") == "Loading")
+        precondition(MissionQuery.parse("What missions are available?") == .all)
+        precondition(MissionQuery.parse("Give me some app missions") == .apps)
+        precondition(MissionQuery.parse("Start the OS mission") == nil)
+        precondition(MissionQuery.parse("What is a good app name?") == nil)
+        let json = #"""
+        [
+          {"number":1,"state":"open","title":"Timer","body":"## Summary\r\nMeasure time.\r\n\r\n## Points\r\n250","labels":[{"name":"mission"},{"name":"mission:app"}]},
+          {"number":2,"state":"closed","title":"Old","labels":["mission","mission:os"]},
+          {"number":3,"state":"open","title":"PR","pull_request":{},"labels":["mission","mission:app"]},
+          {"number":4,"state":"open","title":"Check","labels":["mission","mission:security"]}
+        ]
+        """#
+        let issues = try JSONDecoder().decode([MissionIssue].self, from: Data(json.utf8))
+        precondition(issues.compactMap(\.category) == [.apps, .security])
+        precondition(issues[0].section("Summary") == "Measure time." && issues[0].points == 250)
+
         try testSendReadinessAndDraftPreservation()
         testFollowUps()
         testWhoAnswersTyping()

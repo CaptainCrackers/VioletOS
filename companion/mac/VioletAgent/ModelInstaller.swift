@@ -1720,13 +1720,13 @@ final class ModelInstallCoordinator {
             scopeSubtitle = "All \(requiredIDs.count) required Local Voice and Chat models are installed."
         } else if includesInkling && includesSpeech {
             buttonTitle = canResume ? "Resume All (\(missingIDs.count))" : "Install All (\(missingIDs.count))"
-            scopeSubtitle = "Installs Inkling 2 Mini and \(speechMissingCount) speech models (~\(ModelInstallCatalog.downloadSize)). Optional plugins like Locomo Music stay separate."
+            scopeSubtitle = "Installs Inkling 2 Mini and \(speechMissingCount) speech models (~\(ModelInstallCatalog.downloadSize))."
         } else if includesSpeech {
             buttonTitle = canResume ? "Resume Voice Models (\(speechMissingCount))" : "Install All (\(speechMissingCount))"
             scopeSubtitle = "Installs \(speechMissingCount) speech models (VAD, ASR, Smart-Turn, TTS). Inkling 2 Mini is installed; optional plugins stay separate."
         } else {
             buttonTitle = canResume ? "Resume Inkling" : "Install Inkling"
-            scopeSubtitle = "Installs Inkling 2 Mini (~17.3 GB). Speech models are installed; optional plugins like Locomo Music stay separate."
+            scopeSubtitle = "Installs Inkling 2 Mini (~17.3 GB). Speech models are installed."
         }
 
         return InstallAllScope(

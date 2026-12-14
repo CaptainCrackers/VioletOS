@@ -3,11 +3,34 @@
 //! only under its own name), so a paused watch survives a restart.
 use std::time::{Duration, Instant};
 
-use violet::{colors::*, Canvas, Fonts, Rect, Screen, W};
+use violet::faceplate::{self as fp, studio as st, Typography};
+use violet::{Canvas, Rect, Screen, W};
 
-const START: Rect = Rect::new(60, 1000, 660, 1130);
-const RESET: Rect = Rect::new(60, 1170, 660, 1300);
-const DIGITS: Rect = Rect::new(0, 560, W as i32, 760);
+const TITLE: &str = "Stopwatch";
+const DIGITS: Rect = Rect::new(0, 520, W as i32, 820);
+const START: Rect = Rect::new(32, 1120, 688, 1246);
+const RESET: Rect = Rect::new(32, 1262, 688, 1388);
+// Same 44 pt navigation control, icon and touch inset as Settings.
+const BACK: Rect = Rect::new(16, 60, 144, 180);
+
+#[derive(Clone, Copy, PartialEq)]
+enum Action { Toggle, Reset, Back }
+
+fn hit(x: i32, y: i32, confirming: bool) -> Option<Action> {
+    if confirming && BACK.contains(x, y) { Some(Action::Back) }
+    else if !confirming && START.contains(x, y) { Some(Action::Toggle) }
+    else if RESET.contains(x, y) { Some(Action::Reset) }
+    else { None }
+}
+
+fn header(c: &mut Canvas, fonts: &Typography, title: &str, detail: bool, pressed: bool) {
+    st::name(c, fonts, &fonts.fit(fp::t().title, title, 240.0), st::NAME_TOP);
+    if detail {
+        let bg = if pressed { st::PRESSED } else { st::TILE };
+        c.round_rect(st::rect(12.0, 38.0, 44.0, 44.0), st::KEY_RADIUS * fp::SCALE, bg);
+        fp::icon(c, "chevron-left", 26.0, 52.0, 16.0, st::INK);
+    }
+}
 
 #[derive(Default)]
 struct Watch {
@@ -47,24 +70,33 @@ fn format(d: Duration) -> String {
 fn main() {
     let mut screen = Screen::open().expect("no screen");
     let events = violet::events().expect("no events");
-    let fonts = Fonts::load();
-    let (big, huge) = (fonts.bold(38.0), fonts.bold(120.0));
+    let fonts = Typography::load();
     let mut c = screen.canvas();
     let mut w = Watch { base: load(), since: None };
     println!("stopwatch: starting at {}", format(w.base));
 
     let draw_digits = |c: &mut Canvas, w: &Watch| {
-        c.fill(DIGITS, BACKGROUND);
-        huge.centered(c, &format(w.elapsed()), 0, W as i32, 700, ACCENT);
+        c.fill(DIGITS, st::GROUND);
+        st::figure(c, &fonts, &format(w.elapsed()), "", 300.0);
     };
-    let draw = |c: &mut Canvas, w: &Watch| {
-        c.fill(c.bounds(), BACKGROUND);
-        violet::header(c, &fonts, "Stopwatch");
-        draw_digits(c, w);
-        violet::button(c, &big, START, if w.since.is_some() { "Pause" } else { "Start" }, ACCENT, BACKGROUND);
-        violet::button(c, &big, RESET, "Reset", PANEL, INK);
+    let draw = |c: &mut Canvas, w: &Watch, confirming: bool, held: Option<Action>| {
+        st::page(c);
+        header(c, &fonts, if confirming { "Reset timer" } else { TITLE }, confirming, held == Some(Action::Back));
+        let pressed = |action| if held == Some(action) { 1.0_f32 } else { 0.0 };
+        if confirming {
+            st::words_centred(c, &fonts, "Clear the elapsed time?", 180.0, 310.0, st::INK);
+        } else {
+            draw_digits(c, w);
+            st::key(c, &fonts, 16.0, 560.0, 328.0, st::KEY_H, if w.since.is_some() { "Pause" } else { "Start" },
+                    true, pressed(Action::Toggle), 0.0, |_, _, _, _, _| {});
+        }
+        st::key(c, &fonts, 16.0, 631.0, 328.0, st::KEY_H, "Reset", confirming,
+                pressed(Action::Reset), 0.0, |_, _, _, _, _| {});
+        fp::home_indicator(c);
     };
-    draw(&mut c, &w);
+    let mut confirming = false;
+    let mut held = None;
+    draw(&mut c, &w, confirming, held);
     screen.show_all(&c);
     let mut shown = String::new();
     loop {
@@ -72,38 +104,44 @@ fn main() {
         let timeout = if w.since.is_some() { Duration::from_millis(50) } else { Duration::from_secs(3600) };
         match events.recv_timeout(timeout) {
             Ok(e) if e.focus_gained() => {
-                draw(&mut c, &w);
+                held = None;
+                draw(&mut c, &w, confirming, held);
                 screen.show_all(&c);
             }
             Ok(e) if e.kind == violet::device::TOUCH_DOWN => {
-                if violet::HOME_BOX.contains(e.x, e.y) {
-                    violet::home();
-                } else if START.contains(e.x, e.y) {
-                    if w.since.is_some() {
-                        w.base = w.elapsed();
-                        w.since = None;
-                        save(w.base);
-                        println!("stopwatch: paused at {}", format(w.base));
-                    } else {
-                        w.since = Some(Instant::now());
-                        println!("stopwatch: started at {}", format(w.base));
+                held = hit(e.x, e.y, confirming);
+                draw(&mut c, &w, confirming, held);
+                screen.show_all(&c);
+            }
+            Ok(e) if e.kind == violet::device::TOUCH_UP => {
+                if hit(e.x, e.y, confirming) == held {
+                    match held {
+                        Some(Action::Back) => confirming = false,
+                        Some(Action::Reset) if !confirming => confirming = true,
+                        Some(Action::Reset) => {
+                            w = Watch::default();
+                            save(Duration::ZERO);
+                            confirming = false;
+                        }
+                        Some(Action::Toggle) if w.since.is_some() => {
+                            w.base = w.elapsed();
+                            w.since = None;
+                            save(w.base);
+                        }
+                        Some(Action::Toggle) => w.since = Some(Instant::now()),
+                        None => {}
                     }
-                    draw(&mut c, &w);
-                    screen.show_all(&c);
-                } else if RESET.contains(e.x, e.y) {
-                    w = Watch::default();
-                    save(Duration::ZERO);
-                    println!("stopwatch: reset");
-                    draw(&mut c, &w);
-                    screen.show_all(&c);
                 }
+                held = None;
+                draw(&mut c, &w, confirming, held);
+                screen.show_all(&c);
             }
             Ok(_) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(_) => return,
         }
         let s = format(w.elapsed());
-        if s != shown {
+        if !confirming && s != shown {
             shown = s;
             draw_digits(&mut c, &w);
             screen.show(&c, DIGITS);

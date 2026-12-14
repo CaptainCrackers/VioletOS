@@ -75,10 +75,17 @@ extension ModelDecision {
     }
 }
 
+extension MacChat {
+    var liveRun: LiveRun? {
+        thinking.map { LiveRun(detail: activity, started: $0, steps: activitySteps, plan: activePlan) }
+    }
+}
+
 struct LiveRun: Equatable {
     var detail: String
     var started: Date
     var steps: [String]
+    var plan: [Codex.PlanItem] = []
 }
 
 
@@ -143,6 +150,8 @@ struct ApprovalState: Equatable {
 struct ConversationActions {
     /// False when it may not go now: the caller keeps the words.
     var send: (String) -> Bool = { _ in false }
+    var sendImages: ((String, [String]) -> Bool)?
+    var queueImages: ((String, [String]) -> Void)?
     /// Cmd-Return: wait for the agent to finish, then send
     var queue: (String) -> Void = { _ in }
     var sendNow: (UUID) -> Void = { _ in }
@@ -151,7 +160,6 @@ struct ConversationActions {
     var resume: (([SavedLine]) -> Void)? = nil
     /// signs in to ChatGPT, or out of it
     var signIn: (() -> Void)? = nil
-    var connectCloud: (() -> Void)? = nil
     var signOut: (() -> Void)? = nil
     /// the ChatGPT account signed in
     var accountName: String? = nil
@@ -343,6 +351,8 @@ final class UnifiedConversationObserver: ObservableObject {
             },
             mac.$streaming.sink { [weak self] _ in self?.objectWillChange.send() },
             mac.$thinking.sink { [weak self] _ in self?.objectWillChange.send() },
+            mac.$activePlan.sink { [weak self] _ in self?.objectWillChange.send() },
+            mac.$activity.sink { [weak self] _ in self?.objectWillChange.send() },
             mac.$queued.sink { [weak self] _ in self?.objectWillChange.send() },
             mac.$builds.sink { [weak self] _ in self?.objectWillChange.send() },
             mac.$status.sink { [weak self] _ in self?.objectWillChange.send() },
@@ -523,7 +533,7 @@ struct LiveConversation: View {
         if useMac {
             if mac.status == .signIn, mac.signInPhase != .idle { s.composeHint = mac.notice ?? "" }
             s.streaming = mac.streaming ?? anyTenantStreaming
-            s.live = mac.thinking.map { LiveRun(detail: "Thinking", started: $0, steps: []) } ?? anyTenantLive
+            s.live = mac.liveRun ?? anyTenantLive
             s.queued = mac.queued
             s.settledID = mac.settledID
             s.notice = mac.notice ?? s.notice
@@ -532,8 +542,8 @@ struct LiveConversation: View {
             if s.streaming == nil, let macStreaming = mac.streaming {
                 s.streaming = macStreaming
             }
-            if s.live == nil, let macThinking = mac.thinking {
-                s.live = LiveRun(detail: "Thinking", started: macThinking, steps: [])
+            if s.live == nil {
+                s.live = mac.liveRun
             }
         }
         s.notice = s.notice ?? host.modelChoices.notice ?? decision.refusal
@@ -580,6 +590,8 @@ struct LiveConversation: View {
         var a = ConversationActions()
         if useMac {
             a.send = { mac.send($0) }
+            a.sendImages = { mac.send($0, images: $1) }
+            a.queueImages = { mac.queue($0, images: $1) }
             a.queue = { mac.queue($0) }
             a.sendNow = { mac.sendNow($0) }
             a.removeQueued = { mac.remove($0) }
@@ -603,7 +615,6 @@ struct LiveConversation: View {
         a.openApp = { name, phone in
             (phone == nil ? model : model.host.tenants[phone!])?.openOnPhone(name)
         }
-        a.connectCloud = { model.signInToCodex() }
         a.resume = { [weak model] savedLines in
             if useMac {
                 mac.resume(savedLines)
@@ -951,7 +962,7 @@ struct MacConversation: View {
         }
         s.items = mergedMacItems
         s.streaming = chat.streaming
-        s.live = chat.thinking.map { LiveRun(detail: "Thinking", started: $0, steps: []) }
+        s.live = chat.liveRun
         s.queued = chat.queued
         s.settledID = chat.settledID
         s.notice = chat.notice
@@ -1012,6 +1023,8 @@ struct MacConversation: View {
     private var actions: ConversationActions {
         var a = ConversationActions()
         a.send = { chat.send($0) }
+        a.sendImages = { chat.send($0, images: $1) }
+        a.queueImages = { chat.queue($0, images: $1) }
         a.queue = { chat.queue($0) }
         a.sendNow = { chat.sendNow($0) }
         a.removeQueued = { chat.remove($0) }
@@ -1050,15 +1063,8 @@ struct AddModelSheet: View {
                 .font(Violet.text(13.5)).foregroundStyle(Violet.inkSoft).fixedSize(horizontal: false, vertical: true)
             HostLocalModelsView(host: AppDelegate.shared)
                 .frame(minHeight: 260)
-            if model.codexSignIn != .signedIn, let message = model.codexConnectionMessage {
-                Text(message).font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
-            }
+            ModelsAccountRow()
             HStack(spacing: 8) {
-                if model.codexSignIn == .inBrowser {
-                    Button("Cancel sign-in", action: model.cancelCodexSignIn).buttonStyle(Pill())
-                } else if model.codexSignIn != .signedIn {
-                    Button("Sign in to ChatGPT", action: model.signInToCodex).buttonStyle(Pill())
-                }
                 Spacer()
                 Button("Done", action: close).buttonStyle(Pill(kind: .dark)).keyboardShortcut(.cancelAction)
             }

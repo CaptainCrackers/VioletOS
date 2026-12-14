@@ -98,10 +98,14 @@ enum CodexLoginHostTest {
             var signIn: ChatGPTSignIn?
             let outcome = run(second, b) { s in
                 signIn = s
-                s.onBrowserOpened = { DispatchQueue.main.async { signIn?.cancel() } }
+                s.onBrowserOpened = {
+                    precondition(signIn?.reopenBrowser() == true)
+                    DispatchQueue.main.async { signIn?.cancel() }
+                }
             }
             precondition(outcome == .canceled, "cancel: \(outcome)")
-            precondition(b.opened.count == 1)
+            precondition(b.opened.count == 2 && b.opened.first == b.opened.last)
+            precondition(signIn?.reopenBrowser() == false)
             wait { calls(fresh).contains("account/login/cancel") }
             precondition(calls(fresh).contains("account/login/cancel"))
             // the page the browser had now leads nowhere, and nothing was saved

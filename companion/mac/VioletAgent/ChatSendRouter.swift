@@ -80,6 +80,7 @@ struct QueuedMessage: Identifiable, Equatable {
     let text: String
     /// it was sent, and the agent never got it
     var takenBack = false
+    var images: [String] = []
 }
 
 extension Array where Element == QueuedMessage {
@@ -485,5 +486,114 @@ enum HandsetModelPickerPolicy {
         guard option.available else { return option.reason.isEmpty ? "Set up this model on your Mac first." : option.reason }
         guard !busy else { return "Try again when the reply or task ends." }
         return nil
+    }
+}
+
+/// Short summaries for the transcript. Keep the source events for Details.
+enum AgentActivity {
+    static func title(_ request: String) -> String {
+        var name = String(request.split(whereSeparator: \.isNewline).first ?? "").trimmingCharacters(in: .whitespaces)
+        for prefix in ["Mission: ", "Build ", "Create ", "Make "] where name.lowercased().hasPrefix(prefix.lowercased()) {
+            name.removeFirst(prefix.count)
+        }
+        for separator in [" for ", ". ", " that ", " with ", " so ", " — ", ": ", ", "] {
+            if let end = name.range(of: separator, options: .caseInsensitive) { name = String(name[..<end.lowerBound]) }
+        }
+        name = name.trimmingCharacters(in: CharacterSet(charactersIn: " .\"“”"))
+        guard !name.isEmpty, !technical(name) else { return "New app" }
+        return name.count > 44 ? String(name.prefix(43)) + "…" : name
+    }
+
+    static func technical(_ text: String) -> Bool {
+        let word = text.lowercased()
+        return ["running ", "calling ", "/bin/", "/users/", "emulator_", "tool:", "&&", "shell_command", "ok(("].contains { word.contains($0) }
+    }
+
+    enum Phase: Int, CaseIterable {
+        case prepare, write, build, check, install
+        var title: String {
+            switch self {
+            case .prepare: return "Reviewing the request"
+            case .write: return "Writing the app"
+            case .build: return "Building the app"
+            case .check: return "Checking the app"
+            case .install: return "Installing the app"
+            }
+        }
+    }
+
+    static func phase(_ text: String) -> Phase? {
+        let s = text.lowercased()
+        func has(_ words: String...) -> Bool { words.contains { s.contains($0) } }
+        if has("install the", "apps_install", "installing", "installed in", "installed on") { return .install }
+        if s == "building" || has("building it", "build the app", "build app", "apps_build", "cargo build", "building the app", "compiling", "agent_build.py") { return .build }
+        if has("verify", "test the", "validate", "cargo test", "cargo check", "screenshot", "emulator_tap", "apps_open", "testing", "checking the app") { return .check }
+        if has("write the", "implement", "apply_patch", "writing", "wrote ", "cat >", "patching", "editing") { return .write }
+        if has("looked in the store", "plan the", "review the", "emulator_status", "reading", "reviewing", "planning", "inspecting", "pwd;", "skill.md") { return .prepare }
+        return nil
+    }
+
+    static func summary(_ text: String, fallback: String = "Thinking") -> String {
+        let s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.lowercased().hasPrefix("loading") { return "Loading" }
+        if s.lowercased().hasPrefix("building it") { return Phase.build.title }
+        if technical(s) || s.count > 75 || s.contains("\n") { return phase(s)?.title ?? fallback }
+        if ["", "working", "thinking", "running"].contains(s.lowercased()) { return fallback }
+        return s.prefix(1).uppercased() + s.dropFirst()
+    }
+}
+
+/// GitHub's REST API supplies label objects, while the bundled export uses strings.
+struct MissionIssue: Decodable {
+    struct Label: Decodable {
+        let name: String
+        init(from decoder: Decoder) throws {
+            let value = try decoder.singleValueContainer()
+            if let text = try? value.decode(String.self) { name = text }
+            else { name = try value.decode(Named.self).name }
+        }
+        private struct Named: Decodable { let name: String }
+    }
+    let number: Int
+    let title: String
+    let state: String
+    let body: String?
+    let labels: [Label]
+    let pull_request: PullRequest?
+    struct PullRequest: Decodable {}
+    var category: MissionStarterKind? {
+        guard number > 0, state == "open", pull_request == nil, !title.isEmpty,
+              labels.contains(where: { $0.name == "mission" }) else { return nil }
+        for label in labels {
+            switch label.name {
+            case "mission:app": return .apps
+            case "mission:os": return .os
+            case "mission:security": return .security
+            default: break
+            }
+        }
+        return nil
+    }
+
+    func section(_ name: String) -> String {
+        let lines = (body ?? "").split(whereSeparator: \.isNewline)
+        guard let header = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces) == "## " + name }) else { return "" }
+        return lines.dropFirst(header + 1).prefix { !$0.hasPrefix("## ") }.joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    var points: Int { max(0, Int(section("Points").prefix(while: \.isNumber)) ?? 0) }
+}
+
+enum MissionQuery: String {
+    case all, apps, os, security
+    static func parse(_ text: String) -> Self? {
+        let words = Set(text.lowercased().split { !$0.isLetter }.map(String.init))
+        guard words.contains("missions") || words.contains("mission"),
+              words.isDisjoint(with: ["start", "implement", "finish", "continue", "debug", "fix", "run"]),
+              words.count == 1 || !words.isDisjoint(with: ["show", "any", "list", "suggest", "what", "which", "recommend", "available", "give", "find", "open", "ideas", "browse", "pick", "some", "more"]) else { return nil }
+        if words.contains("security") { return .security }
+        if words.contains("os") || words.contains("system") { return .os }
+        if words.contains("app") || words.contains("apps") { return .apps }
+        return .all
     }
 }

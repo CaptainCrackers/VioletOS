@@ -4,6 +4,9 @@
 // stop; the microphone key is the only control. In voice chat the composer is the voice: what you say appears in it
 // as you say it, and its row holds mute, what the agent is doing, and end.
 import AppKit
+import PhotosUI
+import UniformTypeIdentifiers
+import ImageIO
 import SwiftUI
 
 /// How far text sits in from the composer's edge; the conversation's text sits the same distance in from the column.
@@ -18,6 +21,12 @@ struct Composer: View {
     @ObservedObject var voice: VoiceChat
     @Binding var files: [URL]
     @State private var dropping = false
+    @State private var choosing = false
+    @State private var photoPicker = false
+    @State private var photos: [PhotosPickerItem] = []
+    @State private var attachmentError: String?
+    @State private var importing = 0
+    private var allowsFiles: Bool { !state.readOnly && !voice.on && (state.canCompose || acceptsDraftWhileStarting) }
     let send: () -> Void
     let queue: () -> Void
     let pickModel: (String) -> Void
@@ -28,6 +37,15 @@ struct Composer: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
+            if importing > 0 {
+                Label("Adding files…", systemImage: "paperclip").font(Violet.text(12))
+            }
+            if let attachmentError {
+                HStack {
+                    Text(attachmentError).foregroundStyle(Violet.problemInk)
+                    Button("Dismiss") { self.attachmentError = nil }.buttonStyle(.plain)
+                }.font(Violet.text(12))
+            }
             if !files.isEmpty {
                 ScrollView(.horizontal) {
                     HStack(spacing: 6) {
@@ -61,11 +79,13 @@ struct Composer: View {
                     .foregroundStyle(dictation.listening ? Violet.inkSoft : Violet.ink)
                     .lineLimit(1...10)
                     .focused(focused)
+                    .onDrop(of: [.fileURL, .image], isTargeted: $dropping, perform: receiveDrop)
                     .disabled((!state.canCompose && !acceptsDraftWhileStarting) || voice.on)
                     .opacity(voice.on ? 0 : 1)
                     // Return sends (or visibly explains why sending is blocked while preserving the draft);
                     // Cmd-Return queues it for when the agent is done; Shift-Return starts a new line.
                     .onKeyPress(.return, phases: .down) { press in
+                        if importing > 0 { return .handled }
                         if press.modifiers.contains(.shift) || press.modifiers.contains(.option) {
                             draft.append("\n")
                         } else if press.modifiers.contains(.command) {
@@ -91,13 +111,24 @@ struct Composer: View {
         }
         // 12 all round: the round keys sit concentric in the composer's corners (16 + 12 = 28)
         .padding(12)
-        // files dropped on the composer are added, as + does
-        .dropDestination(for: URL.self) { urls, _ in
-            let new = urls.filter { $0.isFileURL && !files.contains($0) }
-            guard !new.isEmpty, state.canCompose else { return false }
-            withAnimation(Violet.spring) { files.append(contentsOf: new) }
-            return true
-        } isTargeted: { over in withAnimation(Violet.hover) { dropping = over } }
+        .contentShape(Rectangle())
+        .onDrop(of: [.fileURL, .image], isTargeted: $dropping, perform: receiveDrop)
+        .photosPicker(isPresented: $photoPicker, selection: $photos, matching: .images)
+        .onChange(of: photos) { _, selection in
+            guard !selection.isEmpty else { return }
+            photos = []
+            attachmentError = nil
+            importing += 1
+            Task { @MainActor in
+                defer { importing -= 1 }
+                for photo in selection {
+                    do {
+                        guard let data = try await photo.loadTransferable(type: Data.self) else { throw CocoaError(.fileReadUnknown) }
+                        add([try await ComposerImport.saveImage(data)])
+                    } catch { attachmentError = "A photo could not be added. Try exporting it to Files." }
+                }
+            }
+        }
         .overlay(RoundedRectangle(cornerRadius: Violet.composer, style: .continuous)
             .strokeBorder(Violet.ink.opacity(dropping ? 0.5 : 0), style: StrokeStyle(lineWidth: 1.5, dash: [5, 4])))
         // Esc stops dictation or voice chat
@@ -118,16 +149,26 @@ struct Composer: View {
 
     private var keys: some View {
         HStack(spacing: 8) {
-            Menu {
-                Button("Photos and files…", systemImage: "paperclip") { pickFiles() }
-            } label: {
+            Button { choosing.toggle() } label: {
                 Image(systemName: "plus").font(.system(size: 14, weight: .medium)).frame(width: 32, height: 32)
             }
-            .menuStyle(.button)
             .buttonStyle(RoundKey(dark: false))
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .disabled(!state.canCompose || voice.on)
+            .disabled(!allowsFiles)
+            .popover(isPresented: $choosing, arrowEdge: .bottom) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Button {
+                        choosing = false
+                        DispatchQueue.main.async { photoPicker = true }
+                    } label: { Label("Photos", systemImage: "photo.on.rectangle").padding(8).frame(maxWidth: .infinity, alignment: .leading) }
+                    Button {
+                        choosing = false
+                        DispatchQueue.main.async { pickFiles() }
+                    } label: { Label("Files", systemImage: "folder").padding(8).frame(maxWidth: .infinity, alignment: .leading) }
+                }
+                .buttonStyle(SidebarRow()).font(Violet.text(14))
+                .labelStyle(.titleAndIcon).padding(10).frame(width: 180)
+            }
+            .onChange(of: choosing) { _, shown in if !shown { focused.wrappedValue = true } }
             .help("Add photos and files")
             .accessibilityIdentifier("composer.attach")
             Spacer(minLength: 8)
@@ -155,7 +196,7 @@ struct Composer: View {
                 if empty { VoiceBars().transition(.opacity) } else { Image(systemName: "arrow.up").transition(.opacity) }
             }
             .buttonStyle(ActionKey(tone: empty ? .live : .ink))
-            .disabled(empty && (!state.canCompose || dictation.listening))
+            .disabled(importing > 0 || (empty && (!state.canCompose || dictation.listening)))
             .help(empty ? "Voice chat" : "Send (Return) · queue it for after (⌘Return)")
             .accessibilityLabel(empty ? "Voice chat" : "Send")
             .accessibilityIdentifier("composer.send")
@@ -193,13 +234,41 @@ struct Composer: View {
         }
     }
 
+    private func receiveDrop(_ providers: [NSItemProvider]) -> Bool {
+        guard allowsFiles else { return false }
+        attachmentError = nil
+        importing += 1
+        Task { @MainActor in
+            defer { importing -= 1 }
+            for provider in providers {
+                do { add([try await ComposerImport.receive(provider)]) }
+                catch { attachmentError = "Couldn’t read this item. Try adding it from Files." }
+            }
+        }
+        return !providers.isEmpty
+    }
+
     private func pickFiles() {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
         panel.prompt = "Add"
         guard panel.runModal() == .OK else { return }
-        withAnimation(Violet.spring) { files.append(contentsOf: panel.urls.filter { !files.contains($0) }) }
+        attachmentError = nil
+        add(panel.urls)
+    }
+
+    private func add(_ urls: [URL]) {
+        for url in urls {
+            let file = url.standardizedFileURL
+            guard file.isFileURL, (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+                  FileManager.default.isReadableFile(atPath: file.path) else {
+                attachmentError = "Choose a readable file or photo."
+                continue
+            }
+            if !files.contains(file) { files.append(file) }
+        }
+        focused.wrappedValue = true
     }
 }
 
@@ -607,5 +676,49 @@ struct VoiceBars: View {
             .frame(height: 15)
             .animation(.easeOut(duration: 0.08), value: level)
         }
+    }
+}
+
+// Finder usually vends file URLs. Photos and screenshot drags may supply only image bytes.
+private enum ComposerImport {
+    static func receive(_ provider: NSItemProvider) async throws -> URL {
+        if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
+           let data = try? await bytes(provider, UTType.fileURL.identifier),
+           let url = URL(dataRepresentation: data, relativeTo: nil), url.isFileURL,
+           FileManager.default.isReadableFile(atPath: url.path) { return url }
+        guard let type = provider.registeredTypeIdentifiers.first(where: { UTType($0)?.conforms(to: .image) == true })
+        else { throw CocoaError(.fileReadUnsupportedScheme) }
+        if let data = try? await bytes(provider, type) { return try await saveImage(data) }
+        // Providers such as Photos can vend a short-lived file in place of data.
+        let image: Data = try await withCheckedThrowingContinuation { continuation in
+            provider.loadFileRepresentation(forTypeIdentifier: type) { file, error in
+                guard let file else {
+                    continuation.resume(throwing: error ?? CocoaError(.fileReadUnknown))
+                    return
+                }
+                continuation.resume(with: Result { try Data(contentsOf: file) })
+            }
+        }
+        return try await saveImage(image)
+    }
+
+    private static func bytes(_ provider: NSItemProvider, _ type: String) async throws -> Data {
+        try await withCheckedThrowingContinuation { continuation in
+            provider.loadDataRepresentation(forTypeIdentifier: type) { data, error in
+                if let data { continuation.resume(returning: data) }
+                else { continuation.resume(throwing: error ?? CocoaError(.fileReadUnknown)) }
+            }
+        }
+    }
+
+    static func saveImage(_ data: Data) async throws -> URL {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let type = CGImageSourceGetType(source), let ext = UTType(type as String)?.preferredFilenameExtension
+        else { throw CocoaError(.fileReadCorruptFile) }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Violet-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let url = folder.appendingPathComponent("Photo").appendingPathExtension(ext)
+        try data.write(to: url, options: .atomic)
+        return url
     }
 }

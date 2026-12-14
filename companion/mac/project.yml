@@ -18,6 +18,8 @@ targets:
     sources:
       - VioletAgent
       - ../ios/App/Socks5Server.swift
+      - path: ../../docs/missions.json
+        buildPhase: resources
       - path: scripts/publishing_account.py
         buildPhase: resources
       - path: ../../build/sparkle/LICENSE-Sparkle.txt

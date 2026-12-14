@@ -106,7 +106,7 @@ final class RingEngine {
         // thinking: three soft comets chase each other round, a third of the circle apart, each a bright head with a
         // long tail fading behind it (the head's front edge is sharp, its tail long, as a thing in motion leaves it)
         let heads = (0..<3).map { k in t * 2.6 + Double(k) * tau / 3 }
-        let every = size < 48 ? 2 : 1
+        let every = size < 48 && thinkMix < 0.01 && loadMix < 0.01 ? 2 : 1
         // Resolve the dynamic colour once per frame and batch grain ellipses into 16 opacity buckets
         // so RenderBox issues at most 16 fill ops instead of 306–522 individual colour-resolved ops.
         let resolved = g.resolve(.color(colour))
@@ -181,7 +181,7 @@ struct AgentRing: View {
 
     var body: some View {
         let e = engine ?? own
-        let isPaused = still ? (mode == .idle) : (mode == .idle && idlePaused)
+        let isPaused = still || (mode == .idle && idlePaused)
         // Active modes cap at 60 fps; `.idle` settles smoothly at 30 fps and pauses cleanly at rest (0 fps).
         TimelineView(.animation(minimumInterval: mode == .idle ? 1.0 / 30 : 1.0 / 60, paused: isPaused)) { timeline in
             Canvas { g, size in
@@ -196,7 +196,7 @@ struct AgentRing: View {
                 // a small ring (beside a line of text) draws its dots a fifth finer, so it reads as light as the text
                 let side = min(size.width, size.height)
                 e.draw(&g, centre: CGPoint(x: size.width / 2, y: size.height / 2), size: side, colour: colour,
-                       fine: side <= 44 ? 0.8 : min(1, 0.8 + 0.2 * (side - 44) / 46))
+                       fine: side <= 44 ? (mode == .idle ? 0.8 : 0.72) : min(1, 0.8 + 0.2 * (side - 44) / 46))
             }
         }
         .onChange(of: mode) { _, next in

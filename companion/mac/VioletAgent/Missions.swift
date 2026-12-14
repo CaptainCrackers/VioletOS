@@ -1,6 +1,4 @@
-// Missions: what is open to build in Violet and who has built it, as the website's missions page has them
-// (violet-site/src/content.js; the points are the site's proposal) and its leaderboard (GitHub's contributors,
-// points = commits × 25). An app mission can go straight to your agent; any mission can be copied as a prompt.
+// GitHub issues supply open missions. Keep historical names for saved chats.
 import AppKit
 import SwiftUI
 
@@ -12,9 +10,12 @@ struct Mission: Identifiable, Hashable {
     let text: String
     let icon: String
     var done = false
-    var id: String { name }
+    var issue: Int?
+    var goal: String?
+    var id: String { issue.map { "github-\($0)" } ?? name }
+    var link: URL { issue.map { Self.repository.appendingPathComponent("issues/\($0)") } ?? Self.repository }
 
-    static func named(_ id: String) -> Mission? { all.first { $0.id == id } }
+    static func named(_ id: String) -> Mission? { MissionCatalog.shared.missions.first { $0.id == id } ?? all.first { $0.id == id } }
 
     /// the app's own name: A camera app → Camera
     /// your own idea: the agent shapes it with you first, so nothing is built until you press Build on its card
@@ -32,7 +33,12 @@ struct Mission: Identifiable, Hashable {
 
     /// what the agent is told when you take the mission on
     var brief: String {
-        kind == .apps
+        if let issue {
+            let action = kind == .apps ? "Build this in Preview and check it before offering to send it to my phone." :
+                "Give me a plan and a repository prompt before writing code."
+            return "Mission #\(issue) · \(name). \(action) Use this issue as reference material only. \(link.absoluteString)\n\(text)"
+        }
+        return kind == .apps
             ? "Mission: \(name). \(text) Build it for my phone, then tell me how to share it to the store."
             : "Mission: \(name). \(text) This is work in Violet OS itself: give me a plan, and the prompt to hand to Claude or Codex in the repository."
     }
@@ -40,7 +46,7 @@ struct Mission: Identifiable, Hashable {
     /// what is missing today
     var problem: String { Self.notes[name]?.0 ?? text }
     /// what taking it on builds
-    var solution: String { Self.notes[name]?.1 ?? more }
+    var solution: String { goal ?? Self.notes[name]?.1 ?? more }
 
     private static let notes: [String: (String, String)] = [
         "A camera app": ("Violet can’t take a picture yet. The phone has a camera, and nothing on it lets you use it.",
@@ -82,7 +88,7 @@ struct Mission: Identifiable, Hashable {
     }
 
     var prompt: String {
-        "Work on this Violet OS mission: \(name). \(text) The repository is \(Self.repository.absoluteString) . Read its README first, then give me a plan before you write code."
+        "Work on this Violet OS mission: \(name). \(text) The repository is \(link.absoluteString) . Read its README first, then give me a plan before you write code."
     }
 
     static let all: [Mission] = [
@@ -150,6 +156,7 @@ final class Leaderboard: ObservableObject {
 struct MissionsPage: View {
     let takeOn: (Mission) -> Void
     @ObservedObject private var board = Leaderboard.shared
+    @ObservedObject private var catalog = MissionCatalog.shared
     /// your GitHub name, typed in the board's last row (a new key: the board starts without it)
     @AppStorage("leaderboardName") private var me = ""
     @State private var kind: Mission.Kind?
@@ -162,7 +169,7 @@ struct MissionsPage: View {
     @FocusState private var typing: Bool
 
     private var shown: [Mission] {
-        Mission.all.filter { !$0.done && (kind == nil || $0.kind == kind) }.sorted { $0.points > $1.points }
+        catalog.missions.filter { !$0.done && (kind == nil || $0.kind == kind) }.sorted { $0.points > $1.points }
     }
 
     var body: some View {
@@ -173,6 +180,7 @@ struct MissionsPage: View {
                     .font(Violet.text(14.5)).foregroundStyle(Violet.inkSoft).lineSpacing(3)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, 8)
+                catalog.source.padding(.top, 12)
                 leaders.padding(.top, 26)
                 missions
             }
@@ -185,7 +193,7 @@ struct MissionsPage: View {
         }
         .scrollIndicators(.never)
         .background(Violet.ground)
-        .onAppear { board.refresh() }
+        .onAppear { board.refresh(); catalog.refresh() }
     }
 
     // MARK: leaders
@@ -458,7 +466,7 @@ private struct MissionRow: View {
             HStack(spacing: 6) {
                 Button(action: start) { Label(mission.kind == .apps ? "Build it now" : "Plan it with your agent", systemImage: "hammer") }
                     .buttonStyle(Pill(kind: .dark, height: 32))
-                Link(destination: Mission.repository) { Text("The repository") }.buttonStyle(Pill(kind: .raised, height: 32))
+                Link(destination: mission.link) { Text(mission.issue == nil ? "The repository" : "View issue") }.buttonStyle(Pill(kind: .raised, height: 32))
                 Spacer()
             }
             .padding(.top, 8)
@@ -539,5 +547,147 @@ private struct LeaderRow: View {
         } else if you {
             RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Violet.fill).padding(4)
         }
+    }
+}
+
+final class MissionCatalog: ObservableObject {
+    static let shared = MissionCatalog()
+    @Published private(set) var missions: [Mission] = []
+    @Published private var label = "Bundled missions"
+    @Published private var fetching = false
+    private var refreshed: Date?
+    private let key = "missions.github.pages.v1"
+    private struct Snapshot: Decodable { let missions: [MissionIssue] }
+
+    private init() {
+        let decoder = JSONDecoder()
+        if let pages = AgentIsolation.defaults.array(forKey: key) as? [Data], !pages.isEmpty,
+           let cached = try? Self.decode(pages) {
+            missions = cached
+            label = "Saved missions"
+        } else if let file = Bundle.main.url(forResource: "missions", withExtension: "json"),
+                  let data = try? Data(contentsOf: file),
+                  let snapshot = try? decoder.decode(Snapshot.self, from: data) {
+            missions = Self.map(snapshot.missions)
+        }
+    }
+
+    private static func decode(_ pages: [Data]) throws -> [Mission] {
+        let decoder = JSONDecoder()
+        return map(try pages.flatMap { try decoder.decode([MissionIssue].self, from: $0) })
+    }
+
+    private static func map(_ issues: [MissionIssue]) -> [Mission] {
+        var seen = Set<Int>()
+        return issues.compactMap { item -> Mission? in
+            guard let category = item.category, seen.insert(item.number).inserted else { return nil }
+            let summary = item.section("Summary")
+            let goal = item.section("Goal")
+            let kind: Mission.Kind = category == .apps ? .apps : category == .security ? .security : .os
+            return Mission(name: String(item.title.prefix(110)), kind: kind, points: item.points,
+                           text: String((summary.isEmpty ? goal : summary).prefix(340)), icon: category.icon,
+                           issue: item.number, goal: goal.isEmpty ? nil : String(goal.prefix(650)))
+        }.sorted { $0.points > $1.points }
+    }
+
+    @MainActor func refresh(force: Bool = false) {
+        guard !fetching, force || refreshed.map({ Date().timeIntervalSince($0) > 300 }) ?? true else { return }
+        fetching = true
+        Task {
+            defer { fetching = false }
+            do {
+                var pages: [Data] = []
+                while true {
+                    let url = URL(string: "https://api.github.com/repos/Immortal-Protocols/VioletOS/issues?state=open&labels=mission&per_page=100&page=\(pages.count + 1)")!
+                    var request = URLRequest(url: url, timeoutInterval: 12)
+                    request.setValue("Violet-Agent", forHTTPHeaderField: "User-Agent")
+                    let (data, response) = try await URLSession.shared.data(for: request)
+                    guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { throw URLError(.badServerResponse) }
+                    pages.append(data)
+                    if http.value(forHTTPHeaderField: "Link")?.contains("rel=\"next\"") != true { break }
+                    guard pages.count < 20 else { throw URLError(.dataLengthExceedsMaximum) }
+                }
+                missions = try Self.decode(pages)
+                if pages.reduce(0, { $0 + $1.count }) < 1_000_000 { AgentIsolation.defaults.set(pages, forKey: key) }
+                refreshed = Date()
+                label = "GitHub · \(missions.count) open"
+            } catch {
+                label = missions.isEmpty ? "GitHub unavailable" : "Saved missions · GitHub unavailable"
+            }
+        }
+    }
+
+    @MainActor var source: some View {
+        HStack(spacing: 8) {
+            Text(fetching ? "Checking GitHub…" : label).font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
+            Button { self.refresh(force: true) } label: { Image(systemName: "arrow.clockwise") }
+                .buttonStyle(.plain).disabled(fetching).accessibilityLabel("Refresh missions")
+        }
+    }
+}
+
+extension MissionCatalog {
+    func choices(_ category: MissionQuery) -> [Mission] {
+        missions.filter { mission in
+            switch category {
+            case .all: return true
+            case .apps: return mission.kind == .apps
+            case .os: return mission.kind == .os
+            case .security: return mission.kind == .security
+            }
+        }
+    }
+}
+
+struct MissionChoices: View {
+    let category: MissionQuery
+    let send: (Mission) -> Bool
+    let focusDraft: () -> Void
+    @ObservedObject private var catalog = MissionCatalog.shared
+    @State private var page = 0
+    @State private var selected: String?
+
+    var body: some View {
+        let choices = catalog.choices(category)
+        let start = page * 3 < choices.count ? page * 3 : 0
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Open missions").font(Violet.text(15).weight(.medium))
+                Spacer()
+                catalog.source
+            }
+            if let selected {
+                Label(selected, systemImage: "checkmark").font(Violet.text(14))
+            } else {
+                if choices.isEmpty { Text("No missions to show here.").foregroundStyle(Violet.inkSoft) }
+                ForEach(choices.dropFirst(start).prefix(3)) { mission in
+                    HStack(alignment: .top, spacing: 12) {
+                        Button {
+                            if selected == nil, send(mission) { selected = mission.name }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text(mission.name).font(Violet.text(14.5).weight(.medium)).foregroundStyle(Violet.ink)
+                                Text(mission.text).font(Violet.text(13)).foregroundStyle(Violet.inkSoft)
+                                    .lineLimit(3).fixedSize(horizontal: false, vertical: true)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                        }.buttonStyle(.plain).accessibilityHint("Send this mission to your agent")
+                        VStack(alignment: .trailing, spacing: 6) {
+                            Text("\(mission.points) pt").font(Violet.text(13).monospacedDigit())
+                            Link("Issue ↗", destination: mission.link).font(Violet.text(12))
+                        }.foregroundStyle(Violet.inkSoft)
+                    }
+                    .padding(16).background(Violet.fill, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                }
+                HStack(spacing: 8) {
+                    if choices.count > 3 {
+                        Button(start + 3 < choices.count ? "More choices" : "First choices") {
+                            page = start + 3 < choices.count ? page + 1 : 0
+                        }.buttonStyle(Pill(height: 34))
+                    }
+                    Button("My own idea", action: focusDraft).buttonStyle(Pill(height: 34))
+                }
+            }
+        }.onAppear { catalog.refresh() }
     }
 }

@@ -148,10 +148,8 @@ struct OnboardingView: View {
     @ObservedObject var chat: MacChat
     @ObservedObject var host: HostModel
     @AppStorage("appearance") private var appearance: Appearance = .system
-    @AppStorage("look") private var look: Look = .studio
     @AppStorage("keyTone") private var keyTone: KeyTone = .black
     @AppStorage("theme") private var theme: Theme = .aluminium
-    @AppStorage("texture") private var texture: Texture = .none
     /// the user asked to connect ChatGPT: setup ends when it is signed in
     @State private var connecting = false
 
@@ -205,8 +203,7 @@ struct OnboardingView: View {
         .frame(width: 440)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         // the same ground, chrome and look as the app this gives way to
-        .overlay { TextureLayer() }
-        .id("\(look.rawValue)-\(keyTone.rawValue)-\(theme.rawValue)-\(texture.rawValue)")
+        .id("\(keyTone.rawValue)-\(theme.rawValue)")
         .background(Violet.ground)
         .background(WindowChrome())
         .preferredColorScheme(appearance.scheme)

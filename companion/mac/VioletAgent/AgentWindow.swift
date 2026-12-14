@@ -132,19 +132,8 @@ struct PhoneDetails: View {
             row("Connection", model.online ? (model.directPath == nil ? "Through the relay" : "Direct") : "Offline")
             if let arch = model.phoneArch { row("System", arch) }
             row("On this Mac", model.localModelsSummary.shortLabel)
-            row("ChatGPT", model.codexSignIn == .signedIn ? "Signed in" : model.codexSignIn == .inBrowser ? "Signing in…" : "Not signed in")
-            if model.codexSignIn != .signedIn, let message = model.codexConnectionMessage {
-                Text(message).font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
-            }
-            HStack(spacing: 6) {
-                if model.codexSignIn == .inBrowser {
-                    Button("Cancel sign-in", action: model.cancelCodexSignIn).buttonStyle(Pill())
-                } else if model.codexSignIn != .signedIn {
-                    Button("Sign in to ChatGPT", action: model.signInToCodex).buttonStyle(Pill())
-                        .accessibilityIdentifier("phone_details.signin_chatgpt")
-                }
-            }
-            .padding(.top, 4)
+            Divider()
+            ModelsAccountRow(inPhone: true)
             if !phone.isEmulator {
                 Divider().overlay(Violet.inkFaint.opacity(0.15))
                 Text("One Violet is paired with this app.")

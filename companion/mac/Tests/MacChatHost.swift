@@ -54,6 +54,7 @@ enum MacChatHost {
         }
         setenv("PIXEL_CODEX_BIN", URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path, 1)
         account("ada")
+        imageAndPlan()
         steerRefused()
         steersRefusedInOrder()
         signInLost()
@@ -68,6 +69,16 @@ enum MacChatHost {
     }
 
     /// Words added to a reply that had just ended are a message of their own, on the model shown.
+    private static func imageAndPlan() {
+        let c = started("image-plan")
+        check(c.send("PHOTO", images: ["/tmp/explicit photo.png"]), "accepts an image")
+        wait("structured plan") { c.activePlan.count == 3 }
+        same(c.activePlan.map(\.status), [.completed, .inProgress, .pending], "step statuses stay ordered")
+        check(c.thinking != nil, "feedback before first reply")
+        c.newChat()
+        check(c.activePlan.isEmpty, "clears the active plan on reset")
+    }
+
     private static func steerRefused() {
         let c = started("steer")
         c.send("SLOW first")
@@ -415,6 +426,16 @@ enum MacChatHost {
                 record("\(p["model"] ?? "") \(whole)")
                 reply(["turn": ["id": "u\(n)"]])
                 note("turn/started", ["turn": ["id": "u\(n)"]])
+                if text == "PHOTO" {
+                    let images = (p["input"] as? [[String: Any]])?.filter { $0["type"] as? String == "localImage" }
+                    guard images?.count == 1, images?.first?["path"] as? String == "/tmp/explicit photo.png" else { exit(2) }
+                    note("turn/plan/updated", ["turnId": "u\(n)", "plan": [
+                        ["step": "Review the request", "status": "completed"],
+                        ["step": "Write the app", "status": "inProgress"],
+                        ["step": "Test the app", "status": "pending"]
+                    ]])
+                    continue
+                }
                 if text.hasPrefix("DIE") { exit(1) }
                 if text.hasPrefix("AUTH") { end("failed", "unauthorized"); continue }
                 note("item/agentMessage/delta", ["itemId": "i\(getpid())-\(n)", "delta": "writing"])

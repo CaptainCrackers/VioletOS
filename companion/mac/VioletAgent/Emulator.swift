@@ -116,6 +116,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
     static let width = 720, height = 1600
     static let ramSize: off_t = EmulatorRAMInspector.ramSize
 
+    @Published private(set) var previewBuilds = 0
     @Published private(set) var state: State = .off {
         didSet { syncInputChannelAccepting() }
     }
@@ -4596,6 +4597,10 @@ extension Emulator {
         let hermeticPython = env["VIOLET_HOST_PYTHON"].flatMap { FileManager.default.isExecutableFile(atPath: $0) ? $0 : nil }
         let pythonPath = hermeticPython ?? Self.python(in: localRepo) ?? "/usr/bin/python3"
 
+        // Compilation runs out of process. Keep the last app's transient probe screens
+        // out of the Preview panel while building, without altering the emulator or logs.
+        await MainActor.run { self.previewBuilds += 1 }
+        defer { Task { @MainActor in self.previewBuilds -= 1 } }
         let res = try await Self.runSubprocess(
             executableURL: URL(fileURLWithPath: pythonPath),
             arguments: [agentBuildScript.path, "build", cleanName, validatedWS.path],
@@ -5385,7 +5390,7 @@ struct PreviewChanges: View {
                 .accessibilityValue(items.count == 1 ? "1 change" : "\(items.count) changes")
                 .accessibilityIdentifier("promotion.review")
                 .help("Choose what to send to your phone")
-                .popover(isPresented: $showingReview, arrowEdge: .leading) {
+                .popover(isPresented: $showingReview, arrowEdge: .bottom) {
                     PromotionStagingPopover(promotions: promotions, host: host,
                         close: { showingReview = false }, pair: {
                             showingReview = false
@@ -5470,7 +5475,7 @@ private struct PromotionStagingPopover: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(20).frame(width: 368, alignment: .leading)
+        .padding(16).frame(width: 316, alignment: .leading)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("promotion.review_panel")
         .alert(item: $removing) { item in
@@ -5939,6 +5944,13 @@ struct EmulatorScreen: View {
                     Color(white: 0.09)
                     if phoneTwin.awaitingHandsetMirror || host.requiresPhysicalPhoneSelection {
                         HandsetMirrorPending(scope: accessibilityScope)
+                    } else if emulator.previewBuilds > 0 && accessibilityScope == "phone_panel.preview" {
+                        VStack(spacing: 12) {
+                            AgentRing(mode: .build).frame(width: 56, height: 56)
+                            Text("Building the app").font(Violet.text(14)).foregroundStyle(Violet.ink)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Violet.ground)
                     } else if emulator.state == .running || emulator.frame != nil {
                         EmulatorSurfaceView(emulator: emulator)
                             .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .local)

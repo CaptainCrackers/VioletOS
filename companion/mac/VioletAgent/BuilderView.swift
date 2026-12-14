@@ -1,5 +1,3 @@
-// A builder: one build or task your agent runs, on a page of its own. Its ring (the comet while it runs), its name
-// and time, every step it has taken as a pill, the one it is on, and the one thing to do next.
 import SwiftUI
 
 struct BuilderView: View {
@@ -26,7 +24,7 @@ struct BuilderView: View {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(alignment: .center, spacing: 18) {
                     AgentRing(mode: running ? .build : .idle)
-                        .frame(width: 84, height: 84)
+                        .frame(width: 56, height: 56)
                         .opacity(running ? 1 : 0.55)
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 8) {
@@ -35,31 +33,16 @@ struct BuilderView: View {
                                 .font(Violet.text(12).weight(.medium))
                                 .foregroundStyle(Violet.inkSoft)
                         }
-                        Text(build.title).font(Violet.display(36)).foregroundStyle(Violet.ink)
+                        Text(build.displayTitle).font(Violet.display(30)).lineLimit(2).foregroundStyle(Violet.ink)
                         time
                     }
                 }
                 .padding(.bottom, 26)
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(Array(build.steps.enumerated()), id: \.offset) { _, step in
-                        StepPill(text: step, done: true).transition(.resolve)
-                    }
-                    if running {
-                        StepPill(text: build.detail.isEmpty ? "Working" : build.detail, done: false).transition(.resolve)
-                    }
-                    if build.status == .done && build.installed {
-                        StepPill(text: builder.isOfflineCached
-                                 ? "Installed on \(originLabel) (currently offline)"
-                                 : (builder.origin.isEmulator ? "Installed in Preview" : "Installed on \(originLabel)"),
-                                 done: true)
-                    }
+                if build.status != .done {
+                    PlanCard(steps: build.plan("Installed on \(originLabel)"), title: "Plan")
                 }
-                .animation(Violet.spring, value: build)
-                if (build.status == .failed || build.status == .stopped), !build.detail.isEmpty {
-                    Text(build.detail).font(Violet.text(14)).foregroundStyle(Violet.inkSoft).padding(.top, 14)
-                }
-                // the keys at the full 40 of the chat's keys: test it, share it to the store, send it to a friend
-                HStack(spacing: 8) {
+                if builder.isOfflineCached { Text("Currently offline").foregroundStyle(Violet.inkSoft) }
+                StudioActions {
                     switch build.status {
                     case .done:
                         if build.installed, let openOnPhone {
@@ -74,7 +57,7 @@ struct BuilderView: View {
                             Button(action: showPhone) { Label("Show Preview", systemImage: "play.rectangle") }.buttonStyle(Pill(kind: .dark, height: 40))
                         }
                         if canSendToViolet, builder.origin.isEmulator, let appName = build.appName {
-                            PromoteToPhoneButton(appName: appName, title: build.title, fileURL: build.file,
+                            PromoteToPhoneButton(appName: appName, title: build.displayTitle, fileURL: build.file,
                                 accessibilityID: "builder.send_to_violet", onNotice: { sendNotice = $0 })
                         }
                         Menu {
@@ -85,8 +68,7 @@ struct BuilderView: View {
                             Button("Share to the Store", action: share)
                             ShareWithFriend(build: build)
                         } label: { Label("More", systemImage: "ellipsis") }
-                        .menuStyle(.borderlessButton)
-                        .fixedSize()
+                        .menuStyle(.button).menuIndicator(.hidden).buttonStyle(Pill(height: 40))
                         .accessibilityIdentifier("builder.more")
                     case .failed, .stopped:
                         if let label = build.retryLabel { Button(label.prefix(1).uppercased() + label.dropFirst(), action: retry).buttonStyle(Pill(kind: .dark, height: 40)) }
@@ -104,6 +86,7 @@ struct BuilderView: View {
                     }
                 }
                 .padding(.top, 18)
+                BuildDetails(build: build).padding(.top, 16)
                 if let sendNotice {
                     Text(sendNotice)
                         .font(Violet.text(13))
@@ -239,7 +222,7 @@ struct AppsPage: View {
                                         }
                                         if b.origin.isEmulator, physicalVioletName != nil {
                                             Button("Send to phone…") {
-                                                reviewedSend = ReviewedAppSend(appName: pkg, title: b.build.title, fileURL: b.build.file)
+                                                reviewedSend = ReviewedAppSend(appName: pkg, title: b.build.displayTitle, fileURL: b.build.file)
                                                 showingSendReview = reviewedSend != nil
                                             }
                                         }
@@ -311,7 +294,7 @@ private struct AppCard: View {
                     if running {
                         AgentRing(mode: .build).frame(width: 30, height: 30)
                     } else {
-                        Text(String(build.title.prefix(1))).font(Violet.display(24)).foregroundStyle(Violet.onChosenTile)
+                        Text(String(build.displayTitle.prefix(1))).font(Violet.display(24)).foregroundStyle(Violet.onChosenTile)
                     }
                 }
                 .frame(width: 48, height: 48)
@@ -319,7 +302,7 @@ private struct AppCard: View {
                 BuilderGlyph(status: build.status)
             }
             VStack(alignment: .leading, spacing: 3) {
-                Text(build.title).font(Violet.text(15)).foregroundStyle(Violet.ink).lineLimit(1)
+                Text(build.displayTitle).font(Violet.text(15)).foregroundStyle(Violet.ink).lineLimit(1)
                 HStack(spacing: 4) {
                     Text(builder.origin.isEmulator ? "Preview" : builder.origin.displayLabel)
                         .font(Violet.text(11.5).weight(.medium))
@@ -443,164 +426,138 @@ struct AppStudioSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .center, spacing: 10) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("App Studio")
-                        .font(Violet.display(22))
-                        .foregroundStyle(Violet.ink)
-                    Text(HermeticToolchain.shared.statusLine)
-                        .font(Violet.text(11.5))
-                        .foregroundStyle(Violet.inkSoft)
-                }
-                Spacer()
-                if busy || preparingWorkspace {
-                    ProgressView().controlSize(.small)
-                }
-                Button("Done", action: close)
-                    .buttonStyle(Pill(kind: .dark, height: 30))
-                    .keyboardShortcut(.cancelAction)
-                    .accessibilityIdentifier("appStudioDoneButton")
-            }
-
-            if preparingWorkspace {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text("Preparing Rust app workspace…")
-                        .font(Violet.text(13))
-                        .foregroundStyle(Violet.inkSoft)
-                }
-                .padding(.vertical, 12)
+            if creatingNewApp {
+                createForm
             } else {
-                HStack(spacing: 10) {
-                    if !apps.isEmpty {
-                        Picker("App", selection: $selectedAppName) {
-                            ForEach(apps) { app in
-                                Text("\(app.title) (\(app.name))").tag(app.name)
-                            }
-                        }
-                        .frame(maxWidth: 320)
-                        .accessibilityLabel("Workspace App")
-                        .accessibilityIdentifier("appStudioAppPicker")
-                    } else {
-                        Text("No Rust apps in workspace yet.")
-                            .font(Violet.text(12.5))
+                HStack(alignment: .center, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("App Studio")
+                            .font(Violet.display(22))
+                            .foregroundStyle(Violet.ink)
+                        Text(HermeticToolchain.shared.statusLine)
+                            .font(Violet.text(11.5))
                             .foregroundStyle(Violet.inkSoft)
                     }
-
                     Spacer()
-
-                    Button(creatingNewApp ? "Cancel" : "New App…") {
-                        creatingNewApp.toggle()
+                    if busy || preparingWorkspace {
+                        ProgressView().controlSize(.small)
                     }
-                    .buttonStyle(Pill(kind: .raised, height: 28))
-                    .disabled(busy)
-                    .accessibilityLabel(creatingNewApp ? "Cancel New App" : "New App")
-                    .accessibilityIdentifier("appStudioToggleNewAppButton")
+                    Button("Done", action: close)
+                        .buttonStyle(Pill(kind: .dark, height: 30))
+                        .keyboardShortcut(.cancelAction)
+                        .accessibilityIdentifier("appStudioDoneButton")
                 }
 
-                if creatingNewApp {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Caps("NEW RUST APP")
-                        HStack(spacing: 8) {
-                            TextField("Folder name (e.g. counter)", text: $newAppName)
-                                .textFieldStyle(.roundedBorder)
-                                .frame(maxWidth: 210)
-                                .accessibilityLabel("App Folder Name")
-                                .accessibilityIdentifier("appStudioNewNameField")
-
-                            TextField("Title (e.g. Counter)", text: $newAppTitle)
-                                .textFieldStyle(.roundedBorder)
-                                .frame(maxWidth: 220)
-                                .accessibilityLabel("App Title")
-                                .accessibilityIdentifier("appStudioNewTitleField")
-
-                            Button("Create") { createNewApp() }
-                                .buttonStyle(Pill(kind: .dark, height: 28))
-                                .disabled(busy || newAppName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                                .accessibilityLabel("Create Rust App")
-                                .accessibilityIdentifier("appStudioCreateButton")
-                        }
-                        Text("Lowercase a–z, 0–9, _ or - (up to 12 chars). Uses the Violet Stopwatch Rust template.")
-                            .font(Violet.text(11))
+                if preparingWorkspace {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Preparing Rust app workspace…")
+                            .font(Violet.text(13))
                             .foregroundStyle(Violet.inkSoft)
                     }
-                    .padding(12)
-                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Violet.fill))
-                }
+                    .padding(.vertical, 12)
+                } else {
+                    HStack(spacing: 10) {
+                        if !apps.isEmpty {
+                            Picker("App", selection: $selectedAppName) {
+                                ForEach(apps) { app in
+                                    Text("\(app.title) (\(app.name))").tag(app.name)
+                                }
+                            }
+                            .frame(maxWidth: 320)
+                            .accessibilityLabel("Workspace App")
+                            .accessibilityIdentifier("appStudioAppPicker")
+                        } else {
+                            Text("No Rust apps in workspace yet.")
+                                .font(Violet.text(12.5))
+                                .foregroundStyle(Violet.inkSoft)
+                        }
 
-                if let app = selectedApp {
-                    HStack(spacing: 6) {
-                        Text("\(app.name)/src/main.rs")
+                        Spacer()
+
+                        Button("New app…") {
+                            creatingNewApp.toggle()
+                        }
+                        .buttonStyle(Pill(kind: .raised, height: 28))
+                        .disabled(busy)
+                        .accessibilityLabel("New app")
+                        .accessibilityIdentifier("appStudioToggleNewAppButton")
+                    }
+
+                    if let app = selectedApp {
+                        HStack(spacing: 6) {
+                            Text("\(app.name)/src/main.rs")
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(Violet.inkSoft)
+                            if isDirty {
+                                Text("· Edited")
+                                    .font(Violet.text(11).weight(.medium))
+                                    .foregroundStyle(Violet.live)
+                            }
+                            Spacer()
+                        }
+
+                        TextEditor(text: $sourceText)
                             .font(.system(size: 11.5, design: .monospaced))
-                            .foregroundStyle(Violet.inkSoft)
-                        if isDirty {
-                            Text("· Edited")
-                                .font(Violet.text(11).weight(.medium))
-                                .foregroundStyle(Violet.live)
-                        }
+                            .foregroundStyle(Violet.ink)
+                            .scrollContentBackground(.hidden)
+                            .padding(8)
+                            .frame(height: 240)
+                            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Violet.fill))
+                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Violet.edge, lineWidth: 1))
+                            .accessibilityLabel("App Source Editor")
+                            .accessibilityIdentifier("appStudioSourceEditor")
+                    }
+                }
+
+                if let statusMessage {
+                    HStack(spacing: 8) {
+                        Image(systemName: statusIsError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+                            .foregroundStyle(statusIsError ? Violet.problemInk : Violet.live)
+                        Text(statusMessage)
+                            .font(Violet.text(12.5))
+                            .foregroundStyle(statusIsError ? Violet.problemInk : Violet.ink)
+                            .lineLimit(3)
                         Spacer()
                     }
-
-                    TextEditor(text: $sourceText)
-                        .font(.system(size: 11.5, design: .monospaced))
-                        .foregroundStyle(Violet.ink)
-                        .scrollContentBackground(.hidden)
-                        .padding(8)
-                        .frame(height: 240)
-                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Violet.fill))
-                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Violet.edge, lineWidth: 1))
-                        .accessibilityLabel("App Source Editor")
-                        .accessibilityIdentifier("appStudioSourceEditor")
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(statusIsError ? Violet.problemTile : Violet.fill)
+                    )
+                    .accessibilityIdentifier("appStudioStatusBanner")
                 }
-            }
 
-            if let statusMessage {
                 HStack(spacing: 8) {
-                    Image(systemName: statusIsError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
-                        .foregroundStyle(statusIsError ? Violet.problemInk : Violet.live)
-                    Text(statusMessage)
-                        .font(Violet.text(12.5))
-                        .foregroundStyle(statusIsError ? Violet.problemInk : Violet.ink)
-                        .lineLimit(3)
+                    Button { buildAndInstall() } label: {
+                        Label(busy ? "Building…" : "Build in Preview", systemImage: "hammer.fill")
+                    }
+                    .buttonStyle(Pill(kind: .dark, height: 34))
+                    .disabled(busy || preparingWorkspace || selectedApp == nil)
+                    .accessibilityLabel("Build in Preview")
+                    .accessibilityIdentifier("appStudioBuildInstallButton")
+
+                    Button("Save") { saveCurrentSource() }
+                        .buttonStyle(Pill(kind: .plain, height: 34))
+                        .disabled(busy || selectedApp == nil || !isDirty)
+                        .accessibilityLabel("Save App Source")
+                        .accessibilityIdentifier("appStudioSaveButton")
+
                     Spacer()
+
+                    Button { openOnEmulator() } label: {
+                        Label("Open in Preview", systemImage: "iphone")
+                    }
+                    .buttonStyle(Pill(kind: .raised, height: 34))
+                    .disabled(busy || selectedApp == nil || !emulator.on)
+                    .accessibilityLabel("Open in Preview")
+                    .accessibilityIdentifier("appStudioOpenButton")
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(statusIsError ? Violet.problemTile : Violet.fill)
-                )
-                .accessibilityIdentifier("appStudioStatusBanner")
-            }
-
-            HStack(spacing: 8) {
-                Button { buildAndInstall() } label: {
-                    Label(busy ? "Building…" : "Build & Install on Emulator", systemImage: "hammer.fill")
-                }
-                .buttonStyle(Pill(kind: .dark, height: 34))
-                .disabled(busy || preparingWorkspace || selectedApp == nil)
-                .accessibilityLabel("Build & Install on Emulator")
-                .accessibilityIdentifier("appStudioBuildInstallButton")
-
-                Button("Save") { saveCurrentSource() }
-                    .buttonStyle(Pill(kind: .plain, height: 34))
-                    .disabled(busy || selectedApp == nil || !isDirty)
-                    .accessibilityLabel("Save App Source")
-                    .accessibilityIdentifier("appStudioSaveButton")
-
-                Spacer()
-
-                Button { openOnEmulator() } label: {
-                    Label("Open on Emulator", systemImage: "iphone")
-                }
-                .buttonStyle(Pill(kind: .raised, height: 34))
-                .disabled(busy || selectedApp == nil || !emulator.on)
-                .accessibilityLabel("Open on Emulator")
-                .accessibilityIdentifier("appStudioOpenButton")
             }
         }
         .padding(22)
-        .frame(width: 660)
+        .frame(width: creatingNewApp ? 440 : 660)
         .background(Violet.ground)
         .onAppear {
             creatingNewApp = startInNewAppMode
@@ -677,9 +634,49 @@ struct AppStudioSheet: View {
         }
     }
 
+    private var folderName: String {
+        let custom = newAppName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !custom.isEmpty { return custom.lowercased() }
+        return String(newAppTitle.lowercased().filter { $0.isASCII && ($0.isLetter || $0.isNumber) }.prefix(12))
+    }
+
+    private var createForm: some View {
+        let valid = UserAppWorkspaceHelper.isValidName(folderName)
+        let duplicate = apps.contains { $0.name == folderName }
+        return VStack(alignment: .leading, spacing: 16) {
+            Text("New app").font(Violet.display(26))
+            Text("Start with a working stopwatch. You can edit and run it in Preview next.")
+                .font(Violet.text(14)).foregroundStyle(Violet.inkSoft).fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 6) {
+                Text("App name")
+                TextField("Counter", text: $newAppTitle)
+                    .accessibilityIdentifier("appStudioNewTitleField")
+                Text("Project folder").padding(.top, 6)
+                TextField(folderName.isEmpty ? "counter" : folderName, text: $newAppName)
+                    .accessibilityIdentifier("appStudioNewNameField")
+                Text(duplicate ? "That project already exists. Choose another folder." :
+                        "Up to 12 characters using a–z, 0–9, _ or -.")
+                    .font(Violet.text(12)).foregroundStyle(duplicate || (!valid && !newAppTitle.isEmpty) ? Violet.problemInk : Violet.inkSoft)
+            }.font(Violet.text(13.5)).textFieldStyle(.roundedBorder).controlSize(.large)
+            if preparingWorkspace { ProgressView("Preparing workspace…").controlSize(.small) }
+            if statusIsError, let statusMessage { Text(statusMessage).foregroundStyle(Violet.problemInk) }
+            HStack(spacing: 8) {
+                Spacer()
+                Button("Cancel") {
+                    if startInNewAppMode { close() } else { creatingNewApp = false }
+                }.buttonStyle(Pill(height: 38)).keyboardShortcut(.cancelAction)
+                Button("Create app") { createNewApp() }
+                    .buttonStyle(Pill(kind: .dark, height: 38)).keyboardShortcut(.defaultAction)
+                    .disabled(!valid || duplicate || busy || preparingWorkspace || workspaceURL == nil ||
+                              newAppTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .accessibilityIdentifier("appStudioCreateButton")
+            }
+        }
+    }
+
     private func createNewApp() {
         guard let ws = workspaceURL else { return }
-        let rawName = newAppName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let rawName = folderName
         let rawTitle = newAppTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
             let created = try helper.createApp(name: rawName, title: rawTitle, in: ws)

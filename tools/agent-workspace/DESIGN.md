@@ -4,6 +4,12 @@ Every app made here follows this. It is Violet's own look ("studio", the same as
 a white page of soft grey tiles, one black ink, and one round black key for the main action. Calm,
 large and plain. Read it before you write the app; `python/tally` follows it line by line.
 
+## Studio for native Rust apps
+
+Use the example’s header and touch handling for every page. Load Inter through violet::faceplate::Typography. Use studio::page, name, words, row, key and figure. Studio coordinates are points on a 360 × 800 canvas. Multiply by two only for pixel rectangles and touch input. The page name is centered at NAME_TOP. On a detail page add the 44 pt rounded chevron at (12, 38) from the example. Back belongs in the header and is icon only. Use studio::EDGE, ROW_H and gap() for rows. A primary key uses black and white, a secondary key uses TILE. Draw the home indicator last. Keep diagnostics in logs.
+
+## Python drawing
+
 The screen is 720 x 1600 px (2 px to a point). Sizes below are in px.
 
 ## The values
@@ -28,11 +34,7 @@ KEY = rgb(0, 0, 0)               # the one round key; its label is GROUND
 - **Type.** Words in the regular face (`bold=False`); bold only for a title and a number that is the point of
   the screen. Body 32, secondary 24 (SOFT), row titles 40, the one big figure 120 (regular, INK). Text on a
   tile passes `bg=TILE` (or `bg=TILE_DOWN` while pressed).
-- **No Home button.** On Violet a swipe up from the bottom edge goes home from every app, so an app never draws
-  "‹ Home" (do not call `s.header`). The top is the title alone: 64 regular INK, 40 from the left, at y 176.
-- **The home bar.** Every full draw ends with the small bar at the foot that says where the swipe starts: 96 x 4,
-  centred, 12 from the bottom, rgb(179, 179, 179), radius 2 (`home_bar` below). Keep the bottom 112 px free of
-  anything to tap or drag: a swipe up from there goes home.
+- **Navigation.** Center the title at y 96 with size 32. Inner screens use the icon-only chevron in the Tally example. Reserve the bottom 112 px for the home gesture. Draw the home bar last.
 - **One main action** is the round black key: a KEY circle, diameter 200, centred near the bottom (centre y
   about 1340), its label or symbol in GROUND at 64. Everything else is a grey tile button, 126 tall.
 - **Rows** (lists, settings, results) are tiles 140 to 172 tall, text inset 40 from the tile's edge, the
@@ -65,7 +67,7 @@ INK, SOFT, FAINT, KEY = rgb(0, 0, 0), rgb(112, 112, 112), rgb(143, 143, 143), rg
 def studio_header(s, title):
     """The top in Violet's look: the page and the title. No Home button: a swipe up from the bottom goes home."""
     s.fill(GROUND)
-    s.text(40, 176, title, size=64, color=INK, bg=GROUND)
+    s.text_center(120, 96, 480, title, size=32, color=INK, bg=GROUND)
 
 
 def home_bar(s):

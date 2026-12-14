@@ -92,15 +92,14 @@ struct AgentShell<PhonePage: View>: View {
     var showBuyVioletOverride: Bool? = nil
     @ViewBuilder var phonePage: PhonePage
 
+    @State private var missionTurns: [ConversationItem] = []
     @State private var place = AgentPlace.current
     @State private var tab = ShellTab.agent
     @AppStorage("sidebar") private var sidebar = true
     @AppStorage("appearance") private var appearance: Appearance = .system
     @AppStorage("ringPlace") private var ringPlace: RingPlace = .beside
-    @AppStorage("look") private var look: Look = .studio
     @AppStorage("keyTone") private var keyTone: KeyTone = .black
     @AppStorage("theme") private var theme: Theme = .aluminium
-    @AppStorage("texture") private var texture: Texture = .none
     @State private var phonePanel = false
     @State private var composerFocusRequest = 0
     @State private var coexistingMemo = CoexistingAppsMemo()
@@ -134,6 +133,10 @@ struct AgentShell<PhonePage: View>: View {
     private var current: ConversationState {
         var s = state
         s.items = state.items.filter { $0.at >= chats.since }
+        if !missionTurns.isEmpty {
+            s.items.append(contentsOf: missionTurns.filter { $0.at >= chats.since })
+            s.items.sort { $0.at < $1.at }
+        }
         s.mission = chats.mission.flatMap(Mission.named)
         return s
     }
@@ -246,17 +249,15 @@ struct AgentShell<PhonePage: View>: View {
         }
     }
 
-    /// The look, the key colour, the ground and the texture as one value. They are read as the views draw, so each
+    /// The look, the key colour and the ground as one value. They are read as the views draw, so each
     /// part of the window is drawn again when it changes: all but Settings, which keeps its place, its scroll and
     /// its keyboard focus while you try things there, and redraws its own preview (LookBuilder.swift).
-    private var stamp: String { "\(look.rawValue)-\(keyTone.rawValue)-\(theme.rawValue)-\(texture.rawValue)" }
+    private var stamp: String { "\(keyTone.rawValue)-\(theme.rawValue)" }
 
     var body: some View {
         HStack(spacing: 0) {
             shell
         }
-        // the texture lies over the window at a few percent, so the grounds read as surfaces
-        .overlay { TextureLayer().id(stamp) }
         .background(Violet.ground)
         .background(WindowChrome())
         .preferredColorScheme(appearance.scheme)
@@ -322,7 +323,7 @@ struct AgentShell<PhonePage: View>: View {
                 Sidebar(chats: chats.chats, hasCurrent: hasCurrentChat,
                         currentTitle: currentChatTitle,
                         currentSubtitle: currentChatSubtitle,
-                        currentMission: current.mission, builders: builders,
+                        currentMission: current.mission, builders: builders.map(\.sidebarSummary),
                         buildsProblem: host.tenants.values.compactMap(\.missionBuildError).first, place: $place,
                         newChat: newChat, hide: toggle,
                         rename: { chats.rename($0, to: $1) },
@@ -418,7 +419,7 @@ struct AgentShell<PhonePage: View>: View {
         switch place {
         case .current:
             AgentScreen(state: current, actions: actions, draft: $draft, newChat: newChat, takeOn: takeOn,
-                        composerFocusRequest: composerFocusRequest)
+                        composerFocusRequest: composerFocusRequest, requestMissions: showMissions)
                 // a new chat is a new page: it appears, nothing slides across
                 .id(chats.since)
                 .transition(.opacity)
@@ -449,10 +450,8 @@ struct AgentShell<PhonePage: View>: View {
         case .buyViolet:
             BuyVioletPage(openVioletTab: { tab = .phone })
         case .settings:
-            SettingsPage(look: $look, keyTone: $keyTone, appearance: $appearance, ringPlace: $ringPlace,
-                         theme: $theme, texture: $texture, stamp: stamp, updater: updater,
-                         cloudConnected: state.chatGPT == true, connectCloud: actions.connectCloud ?? actions.signIn,
-                         signOutCloud: actions.signOut,
+            SettingsPage(keyTone: $keyTone, appearance: $appearance, ringPlace: $ringPlace,
+                         theme: $theme, stamp: stamp, updater: updater,
                          openUpdate: updater.beginInstallFromSidebar)
         case .builder(let id):
             let catalog = coexistingApps
@@ -468,7 +467,7 @@ struct AgentShell<PhonePage: View>: View {
                             retry: {
                                 if !actions.retryBuild(rawID) { place = .current }
                             },
-                            share: { draft = "Share \(b.build.title) to the store"; place = .current })
+                            share: { draft = "Share \(b.build.displayTitle) to the store"; place = .current })
             }
         }
     }
@@ -532,10 +531,10 @@ struct AgentShell<PhonePage: View>: View {
                                 ForEach(made) { b in
                                     Button { place = .builder(b.id); tab = .agent } label: {
                                         VStack(spacing: 6) {
-                                            Text(String(b.build.title.prefix(1))).font(Violet.display(24)).foregroundStyle(Violet.onChosenTile)
+                                            Text(String(b.build.displayTitle.prefix(1))).font(Violet.display(24)).foregroundStyle(Violet.onChosenTile)
                                                 .frame(width: 52, height: 52)
                                                 .background(RoundedRectangle(cornerRadius: 13, style: .continuous).fill(Violet.chosenTile))
-                                            Text(b.build.title).font(Violet.text(11.5)).foregroundStyle(Violet.inkSoft).lineLimit(1)
+                                            Text(b.build.displayTitle).font(Violet.text(11.5)).foregroundStyle(Violet.inkSoft).lineLimit(1)
                                         }
                                         .frame(width: 64)
                                     }
@@ -625,6 +624,17 @@ struct AgentShell<PhonePage: View>: View {
     }
 
     /// A mission taken on: a chat of its own starts with it, and the agent is told what it is.
+    private func showMissions(_ question: String, _ category: MissionQuery) {
+        let now = Date()
+        let key = UUID().uuidString
+        missionTurns.removeAll { $0.at < chats.since }
+        missionTurns.append(ConversationItem(id: key, at: now,
+            kind: .message(user: true, text: question, linkURL: nil, linkLabel: nil)))
+        let names = MissionCatalog.shared.choices(category).prefix(3).map { "\($0.name) · \($0.points) pt" }
+        missionTurns.append(ConversationItem(id: "catalog/\(category.rawValue)/\(key)", at: now.addingTimeInterval(0.0001),
+            kind: .message(user: false, text: (["Open missions"] + names).joined(separator: "\n"), linkURL: nil, linkLabel: nil)))
+    }
+
     private func takeOn(_ m: Mission) {
         withAnimation(.easeOut(duration: 0.18)) {
             if !current.items.isEmpty || chats.live != nil { chats.newChat(from: current.items); actions.newChat() }
@@ -635,12 +645,12 @@ struct AgentShell<PhonePage: View>: View {
         }
         // nothing can answer yet (local models still arriving): the mission waits in the composer, unsent
         guard state.canCompose else { draft = m.brief; return }
-        if !actions.send(m.brief) { draft = m.brief }
-        // an app mission is built at once where a phone can build it (your phone, or the emulator paired)
         if m.kind == .apps, !m.openEnded, let build = actions.build {
-            build(m.appTitle, m.text + " " + m.more)
+            let request = "Mission: \(m.name). \(m.text) The app is already building in Preview. Walk me through the plan."
+            guard actions.send(request) else { draft = m.brief; return }
+            build(m.appTitle, m.text + " " + (m.goal ?? m.more))
             showPhone()
-        }
+        } else if !actions.send(m.brief) { draft = m.brief }
     }
 
     private func writable(_ record: ChatRecord) -> ConversationState {
@@ -665,6 +675,16 @@ struct AgentShell<PhonePage: View>: View {
         let send: (String) -> Void = { [actions] text in resume(); if !actions.send(text) { draft = text } }
         a.send = { send($0); return true }
         a.queue = send
+        if let sendImages = actions.sendImages {
+            a.sendImages = { text, images in
+                resume()
+                return sendImages(text, images)
+            }
+            a.queueImages = { text, images in
+                resume()
+                actions.queueImages?(text, images)
+            }
+        }
         return a
     }
 
@@ -987,19 +1007,13 @@ extension EnvironmentValues {
 
 /// Violet's settings: the look, the talk key's colour, light or dark, and where the ring stands.
 private struct SettingsPage: View {
-    @Binding var look: Look
     @Binding var keyTone: KeyTone
     @Binding var appearance: Appearance
     @Binding var ringPlace: RingPlace
     @Binding var theme: Theme
-    @Binding var texture: Texture
-    /// changes with the look, the key colour, the ground and the texture (AgentShell.stamp)
+    /// changes with the look, the key colour and the ground (AgentShell.stamp)
     let stamp: String
     @ObservedObject var updater: AppUpdater = .shared
-    let cloudConnected: Bool
-    let connectCloud: (() -> Void)?
-    /// signs this Mac out of ChatGPT, when it can be done from here
-    var signOutCloud: (() -> Void)? = nil
     let openUpdate: () -> Void
 
     private enum Section: String, CaseIterable {
@@ -1049,7 +1063,7 @@ private struct SettingsPage: View {
 
             if section == .look {
                 // the look is a builder with a page of its own: a live preview and the choices (LookBuilder.swift)
-                LookBuilder(theme: $theme, texture: $texture, look: $look, keyTone: $keyTone,
+                LookBuilder(theme: $theme, keyTone: $keyTone,
                             appearance: $appearance, ringPlace: $ringPlace, stamp: stamp)
             } else {
                 ScrollView {
@@ -1084,7 +1098,7 @@ private struct SettingsPage: View {
         VStack(alignment: .leading, spacing: 8) {
             ModelsSectionHeading("ChatGPT account")
                 .frame(minHeight: 22)
-            ModelsAccountRow(connected: cloudConnected, connect: connectCloud, signOut: signOutCloud)
+            ModelsAccountRow()
         }
     }
 
