@@ -132,7 +132,7 @@ sys.path.insert(0,str(repo/"tools"))
 from build_initfs import main as build_initfs
 # The handset carries it gzip-compressed as its boot image's ramdisk.
 from build_initfs import HANDSET_SKIP
-build_initfs(out/"initfs.cpio", compress=variant=="moto", **(dict(python=False, skip=HANDSET_SKIP) if variant=="moto" else {}))
+build_initfs(out/"initfs.cpio", compress=variant=="moto", **(dict(python=False, skip=HANDSET_SKIP, board="pure") if variant=="moto" else {}))
 if variant == "moto":
     sys.path.insert(0, str(repo/"targets/moto-g-pure"))
     from wifi_firmware import prepare_wifi

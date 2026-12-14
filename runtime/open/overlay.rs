@@ -214,6 +214,23 @@ pub fn staging_path(caller_path: &str) -> String {
     format!("/data/{}.overlay-staging", caller_path.trim_start_matches("/apps/"))
 }
 
+/// What `overlay apply APP ARCH BASE_HEX SEQ SHA256_HEX SIG_HEX` says of the
+/// staged program. Where it is staged is not the caller's to say: it is always
+/// the caller's own `staging_path`, and any word after the signature is ignored.
+pub fn parse_apply<'a>(mut words: impl Iterator<Item = &'a str>) -> Result<OverlayMeta, &'static str> {
+    let (Some(app_name), Some(arch), Some(base), Some(seq), Some(sha), Some(sig)) =
+        (words.next(), words.next(), words.next(), words.next(), words.next(), words.next())
+    else {
+        return Err("usage: overlay apply APP ARCH BASE_HEX SEQ SHA256_HEX SIG_HEX");
+    };
+    let (Some(arch), Some(base_os_digest), Ok(local_seq), Some(sha256), Some(p256_sig)) =
+        (Arch::parse(arch), decode_hex_32(base), seq.parse::<u64>(), decode_hex_32(sha), decode_hex(sig))
+    else {
+        return Err("invalid overlay metadata fields");
+    };
+    Ok(OverlayMeta { app_name: String::from(app_name), arch, base_os_digest, local_seq, sha256, p256_sig })
+}
+
 /// Validate an app name for `/apps/<name>` overlay.
 /// Explicitly blocks `agent` unless `allow_agent_recovery` is true.
 pub fn validate_app_name(name: &str, allow_agent_recovery: bool) -> Result<(), OverlayError> {
@@ -432,6 +449,16 @@ pub fn clean_mac_name(name: &str) -> String {
     }
 }
 
+/// `name` as Display's prompt shows it: at most `max` bytes, cut between
+/// characters (a Mac's name may hold any).
+pub fn prompt_name(name: &str, max: usize) -> &str {
+    let mut n = name.len().min(max);
+    while !name.is_char_boundary(n) {
+        n -= 1;
+    }
+    &name[..n]
+}
+
 /// Overlay runtime state (pure, host-testable).
 #[derive(Default)]
 pub struct State {
@@ -449,6 +476,8 @@ pub struct State {
     pub rollback_count: u32,
     pub last_rollback_reason: String,
     pub allow_agent_recovery: bool,
+    /// What is kept in /data is another system's and is not touched (`leave_alone`).
+    pub left_alone: bool,
 }
 
 impl State {
@@ -771,6 +800,21 @@ impl State {
         plan
     }
 
+    /// While a system is only being tried (`trying`), or while that cannot be
+    /// told (None): what is kept was made for the one that a restart goes back
+    /// to, so nothing of it is mounted, dropped or saved. False, and nothing
+    /// changed, when all of it is for this very system.
+    pub fn leave_alone(&mut self, trying: Option<bool>) -> bool {
+        if trying == Some(false) || self.active.values().all(|ov| ov.meta.base_os_digest == self.base_os_digest) {
+            return false;
+        }
+        self.active.clear();
+        self.probation_active = false;
+        self.probation_app = None;
+        self.left_alone = true;
+        true
+    }
+
     /// Revert a single app overlay back to stock `initfs`. Preserves `last_seq` floor.
     pub fn revert_app(&mut self, app_name: &str) -> bool {
         let path = app_path(app_name);
@@ -906,7 +950,7 @@ impl State {
 #[cfg(target_os = "none")]
 mod runtime_impl {
     use super::*;
-    use super::super::{sentinel, sys, trusted_ui, MAX_APPS};
+    use super::super::{sentinel, sys, trusted_ui, update, MAX_APPS};
     use crate::log;
 
     extern "C" {
@@ -920,6 +964,9 @@ mod runtime_impl {
     impl super::super::Runtime {
         /// Persist `/data/.overlays/state` (creating `/data/.overlays` if needed).
         fn overlay_save_state(&mut self) {
+            if self.overlay.left_alone {
+                return;
+            }
             if !self.fs.is_dir(OVERLAY_DIR) {
                 let _ = self.fs.mkdir(OVERLAY_DIR);
             }
@@ -933,6 +980,10 @@ mod runtime_impl {
             let raw = self.fs.with(STATE_FILE, |d| core::str::from_utf8(d).ok().map(String::from)).flatten();
             let Some(text) = raw else { return };
             self.overlay = State::parse_state(&text, base);
+            if self.overlay.leave_alone(update::trying()) {
+                log!("overlay: the apps of the system before are left alone");
+                return;
+            }
             let plan = self.overlay.reconcile_on_boot(Arch::current());
             let mut dirty = false;
 
@@ -1055,7 +1106,20 @@ mod runtime_impl {
         }
 
         fn overlay_execute_rollback(&mut self, app_name: &str, path: &str, relaunch_home: bool, reason: &str) {
+            // Programs the replaced app started of itself end with it: once the image's own
+            // file is back, they would pass for the image's app.
+            let left: Vec<usize> = (0..MAX_APPS).filter(|&i| self.started_from(i, path)).collect();
             self.fs.local_mut().unshadow(path);
+            let mut was_front = false;
+            self.overlay.suppress_reap = true;
+            for slot in left {
+                if self.foreground == Some(slot) {
+                    was_front = true;
+                    self.foreground = None;
+                }
+                self.reap(slot);
+            }
+            self.overlay.suppress_reap = false;
             let _ = self.fs.unlink(&binary_store_path(app_name), false);
             self.overlay_save_state();
             self.warm_failed.retain(|p| p != path);
@@ -1070,6 +1134,8 @@ mod runtime_impl {
                     self.set_foreground(Some(slot));
                     self.set_tiers();
                 }
+            } else if was_front {
+                self.show_home();
             }
         }
 
@@ -1084,7 +1150,18 @@ mod runtime_impl {
         /// `/dev/violet/sys` command handler for `overlay ...`.
         pub fn overlay_command<'a>(&mut self, caller_slot: usize, mut words: impl Iterator<Item = &'a str>) -> String {
             let caller_path = self.apps[caller_slot].as_ref().map_or(String::new(), |a| a.path.clone());
-            match words.next() {
+            let verb = words.next();
+            if matches!(verb, Some("enroll" | "revoke" | "revert" | "revert-all" | "apply")) {
+                match update::trying() {
+                    // What is kept in /data belongs to the system a restart goes back to.
+                    Some(true) => return String::from(update::TRYING),
+                    None => return String::from(update::NOT_READ),
+                    // (left alone only because that could not be told at the start)
+                    Some(false) if self.overlay.left_alone => self.overlay_load(),
+                    Some(false) => {}
+                }
+            }
+            match verb {
                 Some("status") => {
                     let enrolled = self.overlay.enrolled.as_ref();
                     let mac = enrolled.map_or("none", |k| k.mac_name.as_str());
@@ -1160,36 +1237,20 @@ mod runtime_impl {
                     String::from("ok\n")
                 }
                 Some("apply") => {
-                    let (Some(app_name), Some(arch_s), Some(base_s), Some(seq_s), Some(sha_s), Some(sig_s)) =
-                        (words.next(), words.next(), words.next(), words.next(), words.next(), words.next())
-                    else {
-                        return String::from("error usage: overlay apply APP ARCH BASE_HEX SEQ SHA256_HEX SIG_HEX [STAGED]\n");
+                    let meta = match parse_apply(words) {
+                        Ok(meta) => meta,
+                        Err(reason) => return format!("error {}\n", reason),
                     };
+                    let (name, local_seq, sha256) = (meta.app_name.clone(), meta.local_seq, meta.sha256);
+                    let app_name = name.as_str();
                     if self.overlay.pending.is_some() || self.overlay.probation.is_some() {
                         return format!("error {}\n", OverlayError::Busy.as_str());
                     }
-                    let (Some(arch), Some(base_os_digest), Ok(local_seq), Some(sha256), Some(p256_sig)) = (
-                        Arch::parse(arch_s),
-                        decode_hex_32(base_s),
-                        seq_s.parse::<u64>(),
-                        decode_hex_32(sha_s),
-                        decode_hex(sig_s),
-                    ) else {
-                        return String::from("error invalid overlay metadata fields\n");
-                    };
-                    let staged = words.next().map(String::from).unwrap_or_else(|| staging_path(&caller_path));
+                    let staged = staging_path(&caller_path);
                     let Some(bytes) = self.fs.with(&staged, |d| d.to_vec()) else {
                         return String::from("error staged overlay binary not found\n");
                     };
                     let _ = self.fs.unlink(&staged, false);
-                    let meta = OverlayMeta {
-                        app_name: String::from(app_name),
-                        arch,
-                        base_os_digest,
-                        local_seq,
-                        sha256,
-                        p256_sig,
-                    };
                     let is_builtin = self.fs.local().has_image_app(app_name);
                     if let Err(e) = self.overlay.verify_candidate(
                         &meta,

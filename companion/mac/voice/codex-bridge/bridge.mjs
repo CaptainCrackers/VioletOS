@@ -32,7 +32,8 @@ async function handle(m) {
     return;
   }
   if (m.op === 'open') {
-    if (sessions.has(m.session)) throw Error('Session already exists');
+    const ended = sessions.get(m.session);  // one whose Codex stopped may be opened again, for the same account only
+    if (ended && !(m.reopen && ended.ended)) throw Error('Session already exists');
     const research = m.purpose === 'public_research';
     const character = m.purpose === 'character_life';
     if (research && (!Array.isArray(m.tools) || m.tools.length)) throw Error('Research cannot have phone tools');
@@ -45,6 +46,7 @@ async function handle(m) {
       publicResearch: research,
       characterLife: character,
       model: m.model,
+      modelPerTurn: m.modelPerTurn === true && !research && !character,
       developerInstructions: research ? lifeResearchPolicy : m.instructions,
       dynamicTools: (m.tools || []).map(tool => ({ type: 'function', ...tool })),
       handleToolCall: params => {
@@ -62,7 +64,9 @@ async function handle(m) {
             cancelled(m.session, callId);
           }, toolTimeoutMs);
           calls.set(callId, { resolve, timer, session: m.session });
-          publish({ event: 'tool', callId, params });
+          // The turn that asked, not the one running by the time the call is handled, decides what its work runs on.
+          const route = c.runtime.modelPerTurn ? c.turnRoutes.get(params.turnId) : undefined;
+          publish({ event: 'tool', callId, params, ...(route ? { route: { model: route.model, effort: route.effort } } : {}) });
         }).then(async result => {
           try {
             const images = (result.contentItems || []).filter(x => x.type === 'inputImage').length;
@@ -77,17 +81,31 @@ async function handle(m) {
         });
       },
     });
+    if (m.sameAccountAs !== undefined) {  // work asked for in another thread stays with that thread's account
+      const asker = [...sessions.values()].find(x => x.threads.includes(m.sameAccountAs));
+      if (!asker) throw Error('The thread that asked is closed');
+      c.identity = asker.identity;
+    }
+    if (ended) c.identity = ended.identity;
+    c.threads = ended ? [...ended.threads] : [];  // every thread this chat has had, all of one account
     sessions.set(m.session, c);
     c.on('turnCreated', p => publish({ event: 'started', turnId: p.turnId }));
+    c.on('route', p => publish({ event: 'route', ...p }));
+    c.on('configured', p => publish({ event: 'configured', ...p }));
+    c.on('rerouted', p => publish({ event: 'rerouted', ...p }));
     c.on('textDelta', p => publish({ event: 'delta', ...p }));
     c.on('message', (text, phase, turnId) => publish({ event: 'message', text, phase, turnId }));
     c.on('done', turn =>
       publish({
         event: 'done',
-        turn: { id: turn.id, status: turn.status, error: turn.error ? { message: 'Codex turn failed' } : null },
+        turn: { id: turn.id, status: turn.status, error: turn.error ? { message: 'Codex turn failed', code: c.turnFailed(turn.error) } : null },
       })
     );
-    c.on('failure', () => publish({ event: 'failure', message: 'Codex process stopped' }));
+    c.on('failure', () => {
+      // a call still running finishes for nobody: as after an interrupt, the chat hears later what it changed
+      if (sessions.get(m.session) === c) cancelCalls(m.session);
+      if (c.thread) publish({ event: 'failure', stopped: true, message: 'Codex process stopped' });
+    });
     if (research) {
       c.on('toolEvidence', item => {
         const source = publicPageReceipt(item);
@@ -115,18 +133,22 @@ async function handle(m) {
     }
     try {
       await c.init();
-      return { threadId: c.thread, model: c.selectedModel, serviceTier: c.actualServiceTier, authMode: c.authMode };
+      c.threads.push(c.thread);
+      return { threadId: c.thread, model: c.selectedModel, serviceTier: c.actualServiceTier, authMode: c.authMode, client: c.clientVersion,
+        account: c.accountHashes() };
     } catch (error) {
       if ((research || character) && !(await c.closeConfirmed())) {
         throw Object.assign(Error('Research process stop unconfirmed'), { code: 'research_stop_unconfirmed' });
       }
       if (!research && !character) c.close();
-      sessions.delete(m.session);
+      if (ended) sessions.set(m.session, ended);
+      else sessions.delete(m.session);
       throw error;
     }
   }
   const c = sessions.get(m.session);
   if (!c) throw Error('Unknown session');
+  if (m.op === 'submit' && c.runtime.modelPerTurn) return c.submit(m.text, m.route ?? null);
   if (m.op === 'submit') return c.submit(m.text, { model: c.selectedModel, effort: 'medium', serviceTier: c.serviceTier });
   if (m.op === 'interrupt') {
     cancelCalls(m.session);
@@ -150,7 +172,17 @@ async function handle(m) {
 
 const KNOWN_CODES = [
   'chatgpt_login_required',
+  'account_changed',
+  'model_required',
   'model_unavailable',
+  'model_unsupported',
+  'effort_unavailable',
+  'turn_in_progress',
+  'usage_limit',
+  'rate_limit',
+  'overloaded',
+  'chat_too_long',
+  'turn_failed',
   'fast_unavailable',
   'model_mode_mismatch',
   'voice_isolation_unavailable',

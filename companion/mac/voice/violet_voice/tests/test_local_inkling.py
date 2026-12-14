@@ -411,7 +411,7 @@ class TestExplicitConversationContext(unittest.TestCase):
             inject.assert_not_called()
             conductor.on_listen(ListenEvent("speech_start"))
             conductor.on_listen(ListenEvent("turn_end", text="new speech transcript"))
-            inject.assert_called_once_with("new speech transcript", origin="phone")
+            inject.assert_called_once_with("new speech transcript", origin="phone", route=None)
 
     def test_two_phone_workers_keep_context_separate(self):
         first, _ = self.make_conductor()

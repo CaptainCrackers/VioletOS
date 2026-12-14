@@ -113,6 +113,8 @@ struct ModelChoice: Identifiable, Equatable {
     let name: String
     let line: String
     var selected = false
+    /// kept as the choice, but it cannot answer now
+    var unavailable = false
 }
 
 enum AgentBackendKind: String, Codable, CaseIterable, Identifiable {
@@ -138,65 +140,57 @@ enum AgentBackendKind: String, Codable, CaseIterable, Identifiable {
         }
     }
 
-    /// Returns the backends exposed in UI pickers given Bro pair-token availability.
-    static func availableCases(hasBroPairToken: Bool = BroAgent.hasPairToken()) -> [AgentBackendKind] {
-        hasBroPairToken ? [.local, .codex, .bro] : [.local, .codex]
+    /// Returns the backends exposed in UI pickers given Bro pair-token availability. Bro stays listed while it is
+    /// the choice, so a pairing that went missing never looks like another choice.
+    static func availableCases(hasBroPairToken: Bool = BroAgent.hasPairToken(), chosen: AgentBackendKind? = nil) -> [AgentBackendKind] {
+        hasBroPairToken || chosen == .bro ? [.local, .codex, .bro] : [.local, .codex]
     }
 
-    /// Resolves a requested backend, falling back to `.local` when `.bro` has no pair token.
-    static func resolved(_ kind: AgentBackendKind, hasBroPairToken: Bool = BroAgent.hasPairToken()) -> AgentBackendKind {
-        (kind == .bro && !hasBroPairToken) ? .local : kind
-    }
+    /// Whether it can be switched to now: Bro needs this Mac's pair token.
+    func canUse(hasBroPairToken: Bool = BroAgent.hasPairToken()) -> Bool { self != .bro || hasBroPairToken }
 
-    /// Parses a persisted backend identifier and falls back to `.local` when `.bro` is unavailable.
-    static func resolved(fromStored raw: String?, hasBroPairToken: Bool = BroAgent.hasPairToken()) -> AgentBackendKind {
-        resolved(parse(raw) ?? .local, hasBroPairToken: hasBroPairToken)
-    }
+    /// The saved choice as it is. Bro without its pairing stays Bro, shown as unavailable.
+    static func resolved(fromStored raw: String?) -> AgentBackendKind { parse(raw) ?? .local }
 }
 
 /// Pure model-picker choices and selection mapping for live paired conversations.
 enum AgentModelChoices {
-    /// Builds the composer model choices, omitting `"bro"` and falling back selection when no pair token exists.
+    /// Builds the composer model choices, omitting `"bro"` when no pair token exists and it is not the choice.
     static func liveChoices(
         backendKind: AgentBackendKind,
         signedIn: Bool,
         hasBroPairToken: Bool = BroAgent.hasPairToken()
     ) -> [ModelChoice] {
-        let effective = AgentBackendKind.resolved(backendKind, hasBroPairToken: hasBroPairToken)
         var choices = [
             ModelChoice(
                 id: "local",
                 name: "Violet",
-                line: signedIn ? "Starts on this Mac. Uses ChatGPT when needed." : "On this Mac. Private, no account.",
-                selected: effective == .local
+                line: signedIn ? "Starts on this Mac. Asks GPT-6.1 Terra when needed." : "On this Mac. Private, no account.",
+                selected: backendKind == .local
             ),
             ModelChoice(
                 id: "codex",
                 name: "ChatGPT",
-                line: signedIn ? "ChatGPT answers every message. Violet provides the voice." : "Sign in to use ChatGPT.",
-                selected: effective == .codex
+                line: signedIn ? "Answers on your ChatGPT plan." : "Sign in to use ChatGPT.",
+                selected: backendKind == .codex
             ),
         ]
-        if hasBroPairToken {
+        if hasBroPairToken || backendKind == .bro {
             choices.append(
                 ModelChoice(
                     id: "bro",
                     name: "Bro",
-                    line: "The Pixel Voice server on this Mac.",
-                    selected: effective == .bro
+                    line: hasBroPairToken ? "The Pixel Voice server on this Mac." : "Set up Bro again.",
+                    selected: backendKind == .bro,
+                    unavailable: !hasBroPairToken
                 )
             )
         }
         return choices
     }
 
-    /// Maps a composer choice ID to `.bro` only when a Bro pair token is present.
-    static func pickActionBackend(
-        for choiceID: String,
-        hasBroPairToken: Bool = BroAgent.hasPairToken()
-    ) -> AgentBackendKind {
-        AgentBackendKind.resolved(AgentBackendKind.parse(choiceID) ?? .local, hasBroPairToken: hasBroPairToken)
-    }
+    /// The backend a composer choice names. HostModel says no to one that cannot be used; nothing stands in for it.
+    static func pickActionBackend(for choiceID: String) -> AgentBackendKind { AgentBackendKind.parse(choiceID) ?? .local }
 }
 
 enum TurnOrigin: String {
@@ -213,29 +207,53 @@ enum TurnOrigin: String {
 final class VoiceSession {
     private enum State { case off, listening, muted }
     private var state: State = .off
+    /// The phone talks, but its backend was not asked to listen: the model chosen could not be used then.
+    private var unheard = false
 
-    func setListening(_ listening: Bool, explicitToggle: Bool, endSession: Bool, on backend: VoiceBackend) {
-        if explicitToggle { state = listening ? .listening : (endSession ? .off : .muted) }
-        backend.setListening(listening, explicitToggle: explicitToggle, endSession: endSession)
+    /// `allowed`: the model chosen can be used. When not, the phone's wish is kept for when it can.
+    func setListening(_ listening: Bool, explicitToggle: Bool, endSession: Bool, allowed: Bool = true, on backend: VoiceBackend) {
+        if explicitToggle {
+            state = listening ? .listening : (endSession ? .off : .muted)
+            unheard = listening && !allowed
+        }
+        if !unheard { backend.setListening(listening, explicitToggle: explicitToggle, endSession: endSession) }
     }
 
     func end() { state = .off }
 
     /// Local speech consumes every PCM frame it receives, so mute/end must gate
-    /// input here as well as stopping the handset's microphone.
+    /// input here as well as stopping the handset's microphone. Called only while the model chosen can be used.
     func feed(_ pcm: Data, to backend: VoiceBackend) {
-        if state == .listening { backend.feed(pcm) }
+        guard state == .listening else { return }
+        if unheard {
+            unheard = false
+            backend.setListening(true, explicitToggle: true, endSession: false)
+        }
+        backend.feed(pcm)
     }
 
     /// Called once after a replacement backend starts, never from its ready event:
     /// Bro emits further ready events when it connects, mutes or unmutes.
     func restore(on backend: VoiceBackend, online: Bool) {
-        guard online else { return }
+        // one whose model could not be used listens from the first words that may go to it
+        guard online, !unheard else { return }
         switch state {
         case .off: break
         case .listening: backend.setListening(true, explicitToggle: true, endSession: false)
         case .muted: backend.setListening(false, explicitToggle: true, endSession: false)
         }
+    }
+}
+
+/// The tasks a worker runs on the phone, as it reports them. Builds are the Mac's own and outlive it.
+enum PhoneTasks {
+    static func running(_ tasks: [Int: [String: Any]]) -> Bool { tasks.values.contains(where: isRunning) }
+    /// They end with the worker that ran them: its word that they did never comes.
+    static func ended(_ tasks: [Int: [String: Any]]) -> [Int: [String: Any]] {
+        tasks.mapValues { isRunning($0) ? $0.merging(["status": "cancelled"]) { $1 } : $0 }
+    }
+    private static func isRunning(_ task: [String: Any]) -> Bool {
+        task["status"] as? String == "running" && task["kind"] as? String != "build"
     }
 }
 

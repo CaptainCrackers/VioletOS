@@ -82,7 +82,7 @@ def require_unused_storage(report):
 
 
 def geometry(report, *, reopened=False):
-    """Motorola reopens boot_b on any B write. Accept only that flag change."""
+    """Motorola reopens an unbootable boot_b on any B write. Accept only that flag change."""
     found = {p['name']: (p['blocks'], p['attr']) for p in report['parts']}
     if reopened:
         blocks, attr = found['boot_b']
@@ -95,7 +95,7 @@ def geometry(report, *, reopened=False):
 def torn_copies(directory, report, wanted):
     """Copies of B that hold only blank or intended blocks after a cut. {name: bytes}."""
     entries = {p['name']: p for p in report['parts'] + report['extras']}
-    if report_flags(report) != recover.OPEN:
+    if report_flags(report) not in (recover.NEVER, recover.OPEN):
         return {}
     found = {}
     for name, image in wanted.items():
@@ -114,7 +114,7 @@ def peer_images(directory, report):
     for part in repair.EXTRAS:
         source, target = (recover.verified_backup(directory, report, entries[f'{part}_{slot}']) for slot in 'ab')
         state = recover.condition(target, source)
-        if state == 'unknown' or state == 'torn' and report_flags(report) != recover.OPEN:
+        if state == 'unknown' or state == 'torn' and report_flags(report) not in (recover.NEVER, recover.OPEN):
             raise repair.RepairError(f'{part}_b contains unknown contents. Quarantine the handset.')
         if any(source):
             found[part + '_b'] = source
@@ -164,7 +164,7 @@ def populate(serial, out, firmware, *, apply=False, approved=None, release_size=
                        for name, data in peers.items()})
         source = {name: images[name[:-2]] for name in pending}
         source.update({name: recover.trim(peers[name]) for name in blank})
-        # A small image first, so B is marked open before any long write can be cut.
+        # A small image first, so an unbootable B is marked open before any long write can be cut.
         # abl goes last. Without it neither Motorola nor Violet can select B.
         pending = sorted(blank + pending, key=lambda name: (name == 'abl_b', len(source[name])))
         if release_size is not None:
@@ -234,6 +234,8 @@ def release_image(path):
     trusted = {sign.RELEASE_KEY_ID: sign.public_point(repair.ROOT / "image/keys/release-root.pub.pem")}
     ota_bundle.verify(data, trusted, "fogona")
     image = data[512:512 + length]
+    if ota_bundle.TEST_MARK in image:
+        raise repair.RepairError("This is a test image (VIOLET_TEST_USB_PROMPTS), not a release.")
     if ota_bundle.image_version(image) != version or phone_image.v4_payload_length(image) != len(image):
         raise repair.RepairError("Signed image version or Android v4 size differs from its bundle.")
     with tempfile.TemporaryDirectory(prefix="fogona-release-check-") as directory:
@@ -289,7 +291,33 @@ def require_handoff_state(report):
             raise repair.RepairError(f'Slot {slot.upper()} lacks a VioletOS Image build stamp.')
 
 
-def verify_handoff(serial, out, firmware, bundle_a, bundle_b, *, expected_active=None):
+def firmware_digest(backups):
+    """One digest for all 25 A firmware partitions. backups is {name: sha256}."""
+    return recover.sha(''.join(f'{part}_a {backups[part + "_a"]}\n' for part in recover.COPIED).encode())
+
+
+def require_june_copies(backups):
+    """Signatures prove origin. Only this covers the unsigned modem, DSP and other copies."""
+    if firmware_digest(backups) != repair.JUNE_FIRMWARE_SHA256:
+        raise repair.RepairError(f'A differs from the reviewed {repair.JUNE_BUILD} firmware. The modem, DSP and '
+                                 'other unsigned partitions count too. Hold for recovery review.')
+
+
+def june_firmware(directory, report, firmware, avbtool):
+    """Authenticate the live A, require an identical B and return A's images."""
+    recover.require_june(recover.signatures(directory, report, firmware, avbtool))
+    digests = {name: report['backups'][name]['sha256'] for name in recover.ALL}
+    require_june_copies(digests)
+    differ = [part + '_b' for part in recover.COPIED if digests[part + '_b'] != digests[part + '_a']]
+    if differ:
+        raise repair.RepairError("B differs from this phone's own A in " + ', '.join(differ) + '.')
+    report['firmware_verified'] = ['a', 'b']
+    entries = {p['name']: p for p in report['parts']}
+    return ({part: recover.verified_backup(directory, report, entries[part + '_a']) for part in recover.FIRMWARE},
+            {'stock_build': repair.JUNE_BUILD, 'firmware_sha256': firmware_digest(digests)})
+
+
+def verify_handoff(serial, out, firmware, bundle_a, bundle_b, *, expected_active=None, avbtool=None):
     boot_images = {}
     bundles = {}
     for slot, path in (('a', bundle_a), ('b', bundle_b)):
@@ -299,7 +327,13 @@ def verify_handoff(serial, out, firmware, bundle_a, bundle_b, *, expected_active
     out = Path(out)
     out.mkdir(parents=True, exist_ok=False, mode=0o700)
     with repair.device_lock(serial):
-        before = repair.probe(api, serial, out / 'before', images, verify_slots=('a', 'b'), backup_names=PEERS)
+        if avbtool is None:
+            before = repair.probe(api, serial, out / 'before', images, verify_slots=('a', 'b'), backup_names=PEERS)
+            source = {'factory_zip_sha256': repair.FACTORY_SHA256}
+        else:
+            recover.require_space(out)
+            before = repair.probe(api, serial, out / 'before', backup_names=recover.ALL)
+            images, source = june_firmware(out / 'before', before, firmware, avbtool)
         require_handoff_state(before)
         require_peers(out / 'before', before)
         if expected_active is not None and before['fastboot']['current-slot'] != expected_active:
@@ -315,7 +349,7 @@ def verify_handoff(serial, out, firmware, bundle_a, bundle_b, *, expected_active
             raise repair.RepairError('Handset state changed or storage ownership unverified during handoff.')
         receipt = {'serial': serial, 'release_bundles': bundles,
                    'report_sha256': repair.digest_file(out / 'verified' / 'report.json'),
-                   'factory_zip_sha256': repair.FACTORY_SHA256,
+                   **source,
                    'full_readback_verified': sorted(ranges),
                    'acceptance_pending': ['signed Settings OTA A to B and B to A receipts',
                                           'saved data', 'physical touch', 'Wi-Fi', 'LTE']}

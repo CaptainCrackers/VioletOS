@@ -129,6 +129,187 @@ impl Consent {
     }
 }
 
+/// What a prompt about a whole system asks for (update.rs): installing the
+/// owner's that waits, only trying it, keeping the one being tried, or going
+/// back to the one before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum System {
+    Install,
+    Try,
+    Keep,
+    Back,
+}
+impl System {
+    pub fn cap(self) -> u32 {
+        match self {
+            System::Install => CAP_OWNER_OS,
+            System::Try => CAP_OWNER_TRY,
+            System::Keep => CAP_OS_KEEP,
+            System::Back => CAP_OS_BACK,
+        }
+    }
+    /// It is about the manifest that waits in Storage.
+    fn waits(self) -> bool {
+        matches!(self, System::Install | System::Try)
+    }
+}
+
+/// The prompt about a whole system (update.rs `update ask`, `keep` and `back`):
+/// which app raised it and what came of it, for that app alone to hear. It
+/// decides nothing: Display records the person's yes in Storage itself.
+#[derive(Default)]
+pub struct SystemAsk {
+    by: String,
+    /// What was asked, and what came of it. None: never asked, or what was
+    /// asked about is no longer there.
+    what: Option<System>,
+    answer: Option<Decision>,
+    /// The last yes that Storage holds for the manifest waiting there, and to
+    /// which of the two it was: an install is not asked about twice, but a yes
+    /// to a try is none to an install.
+    yes: Option<System>,
+}
+impl SystemAsk {
+    /// The pid Display shows the prompt for: no app's.
+    pub const PID: u32 = 0x7fff_fffd;
+    pub fn raised(&mut self, by: &str, what: System) {
+        // (asked anew, only the answer to come counts)
+        let yes = self.yes.filter(|_| !what.waits());
+        *self = SystemAsk { by: String::from(by), what: Some(what), answer: Some(Decision::Prompt), yes };
+    }
+    pub fn up(&self) -> bool {
+        self.answer == Some(Decision::Prompt)
+    }
+    /// `by`'s own prompt is up already.
+    pub fn asking(&self, by: &str, what: System) -> bool {
+        self.up() && self.by == by && self.what == Some(what)
+    }
+    /// The prompt is gone, with the person's yes or without it.
+    pub fn closed(&mut self, allow: bool) {
+        if self.up() {
+            self.answer = Some(if allow { Decision::Allow } else { Decision::Deny });
+            if allow && self.what.is_some_and(System::waits) {
+                self.yes = self.what;
+            }
+        }
+    }
+    /// The person said yes to installing the system that waits, and it still waits.
+    pub fn may_install(&self) -> bool {
+        self.yes == Some(System::Install)
+    }
+    /// The prompt just answered was a yes to keeping the system being tried.
+    pub fn kept(&self) -> bool {
+        self.what == Some(System::Keep) && self.answer == Some(Decision::Allow)
+    }
+    /// Another manifest took the place of the one asked about. True: its
+    /// prompt is still up and has to go.
+    pub fn replaced(&mut self) -> bool {
+        let waited = self.what.is_some_and(System::waits);
+        let up = self.up() && waited;
+        if up {
+            self.closed(false);
+        } else if waited {
+            self.answer = None;
+        }
+        self.yes = None;
+        up
+    }
+    /// The yes was used: the next system is asked about again.
+    pub fn used(&mut self) {
+        self.answer = None;
+        self.yes = None;
+    }
+    /// `by` asked to go back, and the person said yes.
+    pub fn may_go_back(&self, by: &str) -> bool {
+        self.what == Some(System::Back) && self.by == by && self.answer == Some(Decision::Allow)
+    }
+    pub fn answer(&self, by: &str) -> &'static str {
+        match self.answer.filter(|_| self.by == by) {
+            None => "none",
+            Some(Decision::Prompt) => "pending",
+            Some(Decision::Allow) => "allowed",
+            Some(Decision::Deny) => "denied",
+        }
+    }
+}
+
+// ---- USB access ----
+
+/// The pid Display shows the question about USB access for: no app's. Its
+/// answer is only noted; Display has Storage keep it (`SCREEN_USB`).
+pub const USB_PROMPT_PID: u32 = 0x7fff_fffc;
+
+/// What `usb_install` goes by: USB access as Display says it is now, and
+/// whether this phone has been set up.
+#[derive(Clone, Copy, Default)]
+pub struct UsbState {
+    pub on: bool,
+    pub pin_set: bool,
+    /// /data is open.
+    pub opened: bool,
+    /// A Mac is paired with the agent.
+    pub paired: bool,
+    /// The file named is there already, and holds what is sent now.
+    pub key_there: bool,
+    pub same_key: bool,
+}
+
+/// Whether the cable may write `name` (mod.rs `usb_installs`). With USB
+/// access off only a phone nobody has set up takes anything: each of its two
+/// publishing keys, once, whole (the same one again, if the cable went before
+/// the phone's answer); and the empty block that ends it, which writes
+/// nothing.
+pub fn usb_install(name: &str, offset: usize, len: usize, s: UsbState) -> bool {
+    if s.on {
+        return true;
+    }
+    if !matches!(name, "data/.publish-key" | "data/.publish-code") || !s.opened || s.pin_set || s.paired {
+        return false;
+    }
+    (offset, len) == (65, 0) || (offset, len) == (0, 65) && (!s.key_there || s.same_key)
+}
+
+/// Touches a computer sent over the cable: what an app's own page agrees to
+/// (`needs_a_hand`) is not agreed to with one of those.
+#[derive(Default)]
+pub struct CableTouches {
+    count: u32,
+    at: Option<u64>,
+}
+/// How long after the last one a person's own touch is asked for.
+pub const CABLE_TOUCH_NS: u64 = 60_000_000_000;
+impl CableTouches {
+    /// The worker's count of them, as it stands now.
+    pub fn seen(&mut self, count: u32, now: u64) {
+        if count != self.count {
+            self.count = count;
+            self.at = Some(now);
+        }
+    }
+    pub fn recent(&self, now: u64) -> bool {
+        self.wait(now) != 0
+    }
+    /// Seconds until a touch counts as a hand's again, begun ones too.
+    pub fn wait(&self, now: u64) -> u64 {
+        self.at.map_or(0, |t| CABLE_TOUCH_NS.saturating_sub(now.saturating_sub(t)).div_ceil(1_000_000_000))
+    }
+}
+
+/// The commands a tap on an app's page gives about the system: the official
+/// update in Settings and on Home, an offer on Home, to install or only to
+/// try, and Display's questions as those two raise them (keeping the system
+/// being tried, going back to the one before). Not the Agent's update: its
+/// systems were agreed to on Home, and wait for Display's question (update.rs).
+/// Both apps ask "update hand" as the key is tapped, before anything is fetched.
+pub fn needs_a_hand(line: &str, agent: bool) -> bool {
+    let mut w = line.split_whitespace();
+    match (w.next(), w.next(), w.next()) {
+        (Some("update"), Some("hand" | "manifest" | "ask" | "keep" | "back"), _) => !agent,
+        (Some("set"), Some("agent.cmd"), Some(value)) => value.split_once(':').is_some_and(|(_, verb)| matches!(verb, "offer_accept" | "offer_try")),
+        _ => false,
+    }
+}
+
 // ---- notifications ----
 
 #[derive(Default)]
@@ -290,6 +471,9 @@ pub fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str
         ("screen-share", _) => SYSTEM | USB,
         // The governor, the raw power hardware and suspend to RAM (powerctl.rs): the cable or a system app.
         ("power", Some("dvfs" | "hw" | "spm" | "watch" | "suspend" | "spm-firmware" | "spm-start" | "spm-park" | "spm-mcdi")) => SYSTEM | USB,
+        // USB access: turned on by Display's question alone, which Settings may ask for.
+        ("usb", None) => return Ok(()),
+        ("usb", _) => return if c.settings && c.front && !c.usb { Ok(()) } else { Err("error not allowed\n") },
         // Anyone may ask whether a passcode is set; only Settings in front changes it.
         ("passcode", None) => return Ok(()),
         ("passcode", _) => return if c.settings && c.front { Ok(()) } else { Err("error not allowed\n") },

@@ -29,7 +29,8 @@ extension ChatStore {
                     text: text,
                     at: item.at == .distantPast ? nil : item.at,
                     sourceKey: nil,
-                    lineID: item.id
+                    lineID: item.id,
+                    saidAt: item.saidAt
                 )
             }
             return nil

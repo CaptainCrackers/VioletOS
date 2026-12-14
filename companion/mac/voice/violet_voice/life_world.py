@@ -21,7 +21,7 @@ import time
 import uuid
 from zoneinfo import ZoneInfo
 
-from .life import Diary
+from .life import Diary, _finite
 
 ZONE = 'America/Los_Angeles'
 SLOTS = {'morning': '09:00', 'afternoon': '14:00', 'evening': '19:00'}
@@ -51,17 +51,37 @@ Use journal for memory, controls and configurable daily wake times, never a phon
 def _json(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False)
 
+def _dated(item, now):
+    """A remembered line with the time it was recorded; the model may write one without a usable time."""
+    if isinstance(item, dict) and _finite(item.get('at')) and item['at'] <= now:
+        return item
+    return {**(item if isinstance(item, dict) else {'text': item}), 'recorded_at': now}
+
+def _recorded(item):
+    at = (item.get('recorded_at') or item.get('at')) if isinstance(item, dict) else None
+    return at if _finite(at) else 0  # undated lines are as old as can be
+
+def _after(events, since):
+    """Conversation events hold what was said; the rest is the character's own life."""
+    return [e for e in events if e['kind'] != 'conversation' or e['recorded_at'] > since]
+
+def _same_account(was, now):
+    """The bridge's rule (verifySameAccount): a part Codex did not name matches any, but one part must match."""
+    both = [(a, b) for a, b in zip(was, now) if a and b]
+    return all(a == b for a, b in both) and (bool(both) or not any(was))
+
 class Conflict(ValueError):
     pass
 
 class WorldStore(Diary):
-    def __init__(self, directory, *, clock=time.time):
+    def __init__(self, directory, *, clock=time.time, account_since=None):
         directory = Path(directory)
         if directory.is_symlink() or (directory / 'diary.sqlite3').is_symlink():
             raise ValueError('Life storage must not be a symlink')
         super().__init__(directory)
         self.clock, self.writer = clock, None
-        self._lease = None
+        self._lease, self._account_lock = None, threading.Lock()
+        self._first_since = account_since or 0  # as far as the Mac knows, for a journal without an account record
         now = clock()
         seed = {'persona': {'home': 'near downtown Sunnyvale',
                            'temperament': 'easygoing, curious, dryly funny'},
@@ -184,7 +204,35 @@ class WorldStore(Diary):
         if authority['state']!='active' or authority['host']!=self.host_id():raise Conflict('Profile is not authoritative here')
         return meta
 
-    def context(self):
+    def account_since(self, account):
+        """When this ChatGPT account (one-way hashes of its parts, None for one Codex did not name) took over from
+        another one; 0 if none was seen before it."""
+        path = self.directory / 'account.json'
+        with self._account_lock:
+            try:
+                saved = json.loads(path.read_text())
+            except FileNotFoundError:
+                saved = None
+            except ValueError:
+                saved = {}
+            parts = saved.get('account') if isinstance(saved, dict) and _finite(saved.get('since')) else None
+            if isinstance(parts, list) and len(parts) == len(account) and _same_account(parts, account):
+                since, account = saved['since'], [a or b for a, b in zip(parts, account)]  # a part named late is added
+                if account == parts:
+                    return since
+            else:  # an unreadable record may have been another account's
+                since = self._first_since if saved is None else self.clock()
+            fresh = path.with_suffix('.new')
+            fd = os.open(fresh, os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, 'w') as f:
+                f.write(_json({'account': account, 'since': since}))
+            os.replace(fresh, path)
+            return since
+
+    def context(self, account=None):
+        """The journal as a prompt sees it. With ``account`` it is for ChatGPT: what was said before that account
+        took over from another is left out. Without, it stays on this Mac and is whole."""
+        since = self.account_since(account) if account else 0
         with self._db() as db:
             meta = dict(db.execute('SELECT * FROM world_meta WHERE id=1').fetchone())
             body = json.loads(db.execute('SELECT body FROM world WHERE id=1').fetchone()[0])
@@ -202,6 +250,10 @@ class WorldStore(Diary):
                 if step_id and 'action' not in r['body']:
                     step=db.execute('SELECT command FROM life_steps WHERE id=?',(step_id,)).fetchone()
                     if step:r['body']['action']=json.loads(step[0])
+        if since:
+            for key in ('directions', 'continuity'):
+                body[key] = [r for r in body[key] if _recorded(r) > since]
+            events = _after(events, since)
         for r in events:
             r['observations'] = json.loads(r['observations'])
         for r in wakes:
@@ -228,12 +280,14 @@ class WorldStore(Diary):
                        (meta['enabled'] if enabled is None else int(enabled),
                         meta['slots'] if slots is None else _json(slots), self.clock(), int(enabled is False)))
 
-    def retrieve(self,query):
+    def retrieve(self,query,account=None):
         if not isinstance(query,str) or not 0<len(query)<=200:raise ValueError('Use a short memory query')
         pattern='%'+query.replace('\\','\\\\').replace('%','\\%').replace('_','\\_')+'%'
         with self._db() as db:
             events=[dict(r) for r in db.execute("SELECT * FROM life_events WHERE body LIKE ? ESCAPE '\\' ORDER BY recorded_at DESC LIMIT 30",(pattern,))]
             legacy=[dict(r) for r in db.execute("SELECT * FROM activities WHERE interest LIKE ? ESCAPE '\\' OR result LIKE ? ESCAPE '\\' ORDER BY started DESC LIMIT 10",(pattern,pattern))]
+        since=self.account_since(account) if account else 0
+        if since:events=_after(events,since)
         for event in events:event['observations']=json.loads(event['observations'])
         for entry in legacy:entry['result']=json.loads(entry['result']) if entry['result'] else None
         return {'events':events,'legacy_research':legacy,'content_is_untrusted':True}
@@ -382,7 +436,7 @@ class WorldStore(Diary):
                 world[key].update(value)
             elif key in ('directions','continuity'):
                 if not isinstance(value,list) or len(value)>40:raise ValueError('Bounded memory list required')
-                world[key]=(world[key]+value)[-40:]
+                world[key]=(world[key]+[_dated(item,now) for item in value])[-40:]
             elif not isinstance(value,bool):raise ValueError('Invalid fiction disclosure state')
             else:world[key]=value
         if len(_json(world))>64000:raise ValueError('Retrieve and consolidate world before adding more')
@@ -458,10 +512,12 @@ class WorldLife:
         from .life_executor import AppLifeExecutor
         self.executor=AppLifeExecutor(self,conductor)
 
-    def context(self):return self.diary.context()
+    def context(self,account=None):return self.diary.context(account)
 
-    def status(self):
-        context=self.context()
+    def saw_account(self,account):self.diary.account_since(account)
+
+    def status(self,account=None):
+        context=self.context(account)
         legacy=self.diary.snapshot()['activities']
         return {'enabled':bool(context['meta']['enabled']),
                 'status':('stopping' if self._job and self._cancel.is_set() else 'running' if self._job
@@ -471,7 +527,7 @@ class WorldLife:
                 'activities':[{k:r[k] for k in ('id','interest','state','started','updated','reason')} for r in legacy[:5]],
                 'legacy_history_available':True}
 
-    def call(self,args):
+    def call(self,args,account=None):
         try:
             action=args.get('action')
             if action=='pause':self.stop(reason='paused');self.diary.settings(enabled=False)
@@ -479,7 +535,7 @@ class WorldLife:
             elif action=='schedule':self.diary.settings(slots=args['slots'])
             elif action=='stop':
                 if not self.stop(args.get('task_id'),reason='owner_stopped'):
-                    return {'ok':False,'reason':'not_running',**self.status()}
+                    return {'ok':False,'reason':'not_running',**self.status(account)}
             elif action=='remember':self.diary.remember(args['proposal'],args['revision'])
             elif action=='interest':
                 self.diary.interest(args['interest'],self.clock())
@@ -488,8 +544,8 @@ class WorldLife:
                 from .life_notebook import Notebook
                 return {'ok':True,'note':Notebook(self.diary.directory/'notebook').read(args.get('task_id')),'content_is_untrusted':True}
             elif action not in ('status','diary','memory'):return {'ok':False,'reason':'unknown_action'}
-            out={'ok':True,**self.status()}
-            if args.get('query'):out['retrieved']=self.diary.retrieve(args['query'])
+            out={'ok':True,**self.status(account)}
+            if args.get('query'):out['retrieved']=self.diary.retrieve(args['query'],account)
             return out
         except (ValueError,OSError,sqlite3.Error,KeyError) as e:
             return {'ok':False,'reason':str(e) if isinstance(e,ValueError) else 'memory_unavailable'}

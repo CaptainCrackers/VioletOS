@@ -87,7 +87,7 @@ enum DeviceCoexistence {
             guard !line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
             let text = String(line.text.suffix(remaining))
             result.append(SavedLine(user: line.user, text: text, at: line.at,
-                                    sourceKey: line.sourceKey, lineID: line.lineID))
+                                    sourceKey: line.sourceKey, lineID: line.lineID, saidAt: line.saidAt))
             remaining -= text.count
         }
         return result.reversed()

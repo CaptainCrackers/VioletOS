@@ -27,12 +27,12 @@ On `fogona-full`, this extracts **28 components**, **435 kernel/physical objects
 
 | Theorem | Formal Property Verified | Status (`fogona-full`) |
 | :--- | :--- | :--- |
-| **A** | **Exclusive hardware MMIO ownership:** Every MMIO page in `fg_low_devices[]` (53), `fg_gpu_low_devices[]` (7), and Radio/Supervisor MMIO has at most one non-supervisor owner (with audited RO-only sharing of MDSS `INTF_1` `0x05e6b000`) and zero cross-owner PA overlaps. | **PASS** (91 MMIO regions) |
+| **A** | **Exclusive hardware MMIO ownership:** Every MMIO page in `fg_low_devices[]` (55), `fg_gpu_low_devices[]` (7), and Radio/Supervisor MMIO has at most one non-supervisor owner (with audited RO-only sharing of MDSS `INTF_1` `0x05e6b000`) and zero cross-owner PA overlaps. | **PASS** (96 MMIO regions) |
 | **B** | **Scanout integrity (`FG_PA_FB` & `FG_PA_FB1`):** Only `DISPLAY` and `SUPERVISOR` have `Write` authority to both double-buffered scanout framebuffers (`0x5c000000..0x5c47ffff` and `0x5c600000..0x5ca7ffff`); `OPEN_RT` and `OPEN_APP` have zero direct or transitive `Read`/`Write` authority; `DISPLAY` maps both 8 MiB `open_surface` buffers read-only. | **PASS** (3 FB objects, 2 surfaces) |
 | **C** | **Passcode, root-key & biometric confidentiality:** `OPEN_RT`, `OPEN_APP`, and `PROCMGR` have zero direct or transitive `Read`/`Write`/`Control` authority to `FG_PA_ROOT_KEY` (`0xc5013000`, strictly RO in `STORAGE` + `SENTINEL`), Touch SPI (`FG_PA_QUP_SPI0`) & GPIO80 (`FG_PA_TLMM_GPIO80`), Touch mailbox (`FG_PA_TOUCH_MBOX`), Display↔Storage passcode page (`0x0d320000`/`0x09810000`), UFSHCI (`0x04804000`) & UFS DMA, Sentinel private heap/image, BT sealing key (`STORAGE_BT_KEY`), SMC capabilities (`seL4_CapSMC`), and Fingerprint GPIOs / `FG_PA_FP_TA` / `FG_PA_FP_SHM` / template DB window. | **PASS** (24 sensitive objects across 14 categories) |
 | **D1** | **No `Grant` on trusted-service IPC endpoints:** Zero `grant()`-minted service endpoints held by `OPEN_RT` (`RUNTIME`, `DISPLAY`, `SENTINEL`, `PROCMGR`, `NET`, `BT`, `FILES`, `GPU`, `life`) carry `seL4_CapRights_Grant`. | **PASS** |
 | **D** | **No capability smuggling across untrusted boundary (strict, all endpoints):** Zero IPC endpoints shared between `OPEN_RT`/`OPEN_APP` and any trusted service carry `seL4_CapRights_Grant` in either direction. | **PASS** (56 cross-boundary edges; fixed in `supervisor.c`) |
-| **E** | **Physical region disjointness:** All 218 extracted physical regions (MMIO, DRAM, FB/FB1, pstore log, WLAN/ADSP, Camera, GPU DRAM, FP TA/SHM, `/apps`, surfaces, and 6 `fg_pool[]` pieces totaling 2.0 GiB) are pairwise disjoint. | **PASS** |
+| **E** | **Physical region disjointness:** All 219 extracted physical regions (MMIO, DRAM, FB/FB1, pstore log, WLAN/ADSP, Camera, GPU DRAM, FP TA/SHM, `/apps`, surfaces, and 6 `fg_pool[]` pieces totaling 2.0 GiB) are pairwise disjoint. | **PASS** |
 
 ### CapDL Bridge (`tools/cap_verify/fogona.cdl`)
 

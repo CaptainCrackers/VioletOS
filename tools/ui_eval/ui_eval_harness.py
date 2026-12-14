@@ -14,12 +14,18 @@ import signal
 import socket
 import struct
 import subprocess
+import sys
 import time
 import urllib.parse
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
+
+_TOOLS = str(Path(__file__).resolve().parents[1])
+if _TOOLS not in sys.path:
+    sys.path.append(_TOOLS)
+import usb_access  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -613,7 +619,17 @@ class FogonaDeviceClient:
         if not self.fogona_host_bin or not self.fogona_host_bin.exists():
             raise FileNotFoundError("fogona-host binary not found; pass --fogona-host")
         cmd = [str(self.fogona_host_bin), "--location", self.location_hex, *args]
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
+        refused = usb_access.refusal(proc.returncode, proc.stderr)
+        if refused:
+            raise usb_access.Refused(refused)
+        return proc
+
+    def require_access(self) -> None:
+        """Stop before the first step when the phone will not be read or touched."""
+        needed = usb_access.needed(self.run_cmd("status").stdout, glass=True)
+        if needed:
+            raise usb_access.Refused(needed)
 
     def status(self) -> Dict[str, Any]:
         proc = self.run_cmd("status")

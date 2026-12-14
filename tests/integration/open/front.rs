@@ -776,7 +776,7 @@ impl Runtime {
                 }
                 alloc::format!("ok 360 800 720 1600 {}\n", fg_name)
             }
-            "passcode" | "lock" | "consent" | "notify" | "notifications" => self.ui_sys(i, verb, line),
+            "passcode" | "usb" | "lock" | "consent" | "notify" | "notifications" => self.ui_sys(i, verb, line),
             // device.rs: "shield-agent" is off unless the Mac link is on;
             // guard.rs `shield_link_sys` (the Sentinel's link is not here).
             "shield-agent" if !self.shield.link => String::from("error off"),
@@ -797,6 +797,11 @@ impl Runtime {
             "wakelock" | "wakelocks" | "power" if crate::kernel::ipc::served(sys::SLOT_RUNTIME) => {
                 let (pid, name) = self.apps[i].as_ref().map(|a| (a.pid, a.name.clone())).unwrap();
                 super::powerctl::command(pid, &name, line)
+            }
+            "update" => {
+                let path = self.apps[i].as_ref().map_or(String::new(), |a| a.path.clone());
+                let replaced = self.fs.from_layer(&path);
+                super::update::command(&path, replaced, &mut self.fs, words)
             }
             // A command the policy and the trusted UI let through and that
             // this stand-in does not carry out.

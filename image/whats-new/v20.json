@@ -1,0 +1,48 @@
+{
+  "version": "20",
+  "date": "13 December",
+  "features": [
+    {
+      "title": "Your own system",
+      "line": "Build your own VioletOS on your Mac and install it without a cable.",
+      "phones": "play",
+      "mark": "myviolet"
+    },
+    {
+      "title": "Try it first",
+      "line": "Try a system from your Mac, then keep it or go back.",
+      "phones": "play",
+      "mark": "plant"
+    },
+    {
+      "title": "A way back",
+      "line": "If your system will not start, the phone goes back by itself.",
+      "phones": "play",
+      "mark": "compass"
+    },
+    {
+      "title": "USB access",
+      "line": "A computer on the cable is kept out until you allow it in Settings.",
+      "phones": "both",
+      "mark": "settings"
+    },
+    {
+      "title": "Return to official VioletOS",
+      "line": "In Settings, Updates installs official VioletOS over your own system.",
+      "phones": "play",
+      "mark": "store"
+    },
+    {
+      "title": "Build progress",
+      "line": "Home shows an app your Mac is building until it is installed.",
+      "phones": "both",
+      "mark": "build"
+    },
+    {
+      "title": "Back to your mission",
+      "line": "In Missions, Open Violet takes you to the chat for a mission you took on.",
+      "phones": "pure",
+      "mark": "messages"
+    }
+  ]
+}

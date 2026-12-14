@@ -465,6 +465,7 @@ impl Audio {
             return;
         }
         let (written, read) = (stream::reg(2), stream::reg(3));
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
         let queued = written.wrapping_sub(read).min(stream::FRAMES);
         if queued == 0 {
             if self.output_on && self.sound == SOUND_STREAM && board::drained() {
@@ -489,6 +490,7 @@ impl Audio {
         if !self.output_on {
             if self.caps & self.wanted_output() == 0 || !board::start(self.to_headphones()) {
                 // Nowhere to play: drop it rather than stall the writer.
+                core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
                 stream::set(3, written);
                 return;
             }
@@ -498,7 +500,7 @@ impl Audio {
             board::set_volume(self.level, self.to_headphones());
         }
         let gain = board::GAIN[self.level as usize];
-        let speaker = !self.to_headphones() && !cfg!(fogona_dsp_protect);
+        let speaker = !self.to_headphones() && !cfg!(fogona_dsp_protect) && !board::full_range();
         let mut due = board::writable().min(queued as usize);
         let mut at = read;
         let mut block = [[0i16; 2]; CHUNK];
@@ -515,12 +517,13 @@ impl Audio {
             board::write(&block[..n]);
             due -= n;
         }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
         stream::set(3, at);
     }
     fn pump(&mut self) {
         self.pump_stream();
         let gain = board::GAIN[self.level as usize];
-        let speaker = !self.to_headphones() && !cfg!(fogona_dsp_protect);
+        let speaker = !self.to_headphones() && !cfg!(fogona_dsp_protect) && !board::full_range();
         let Some(voice) = self.voice.as_mut() else {
             return;
         };

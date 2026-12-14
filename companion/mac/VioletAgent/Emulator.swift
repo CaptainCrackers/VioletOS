@@ -73,6 +73,7 @@ final class EmulatorDiagnostics: ObservableObject {
     @Published var powerState: EmulatorPowerState?
     @Published var shmTelemetry: ShmTelemetry?
     @Published var vhspReady = false
+    @Published var audioTelemetry: EmulatorAudioTelemetry = .empty
 
     private var observerCount = 0
     private var refreshTimer: Timer?
@@ -103,6 +104,7 @@ final class EmulatorDiagnostics: ObservableObject {
         compositorTelemetry = nil
         powerState = nil
         shmTelemetry = nil
+        audioTelemetry = .empty
         if vhspReady { vhspReady = false }
     }
 }
@@ -152,6 +154,12 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
         get { diagnostics.shmTelemetry }
         set { diagnostics.shmTelemetry = newValue }
     }
+    private(set) var audioTelemetry: EmulatorAudioTelemetry {
+        get { diagnostics.audioTelemetry }
+        set { diagnostics.audioTelemetry = newValue }
+    }
+    @Published private(set) var audioMuted: Bool = false
+    @Published private(set) var audioVolume: Float = 1.0
     @Published private(set) var lastActionError: String?
     @Published private(set) var activeAccelerator: EmulatorAccelerator = .tcg
     @Published private(set) var configuredAccelPolicy: EmulatorAccelPolicy = .auto
@@ -180,7 +188,11 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
     let osStore: EmulatorOSStore
     let hvfStore: EmulatorHVFStore
     let ramInspector = EmulatorRAMInspector()
+    let audioEngine = EmulatorAudioEngine()
     lazy var coordinator = CapabilityCoordinator(backend: self)
+
+    private static let audioMutedDefaultsKey = "violet.emulator.audio.muted"
+    private static let audioVolumeDefaultsKey = "violet.emulator.audio.volume"
 
     var socketPath: String? {
         EmulatorControlServer.shared.socketPath ?? controlSocketURL.path
@@ -317,6 +329,20 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
         } else {
             self.activeAccelerator = EmulatorHVFPreflight.isHostHypervisorSupported ? .hvf : .tcg
         }
+        let defaults = AgentIsolation.defaults
+        let savedMuted = defaults.bool(forKey: Self.audioMutedDefaultsKey)
+        let savedVolume: Float
+        if let rawVol = defaults.object(forKey: Self.audioVolumeDefaultsKey) as? NSNumber {
+            savedVolume = max(0.0, min(1.0, rawVol.floatValue))
+        } else {
+            savedVolume = 1.0
+        }
+        self.audioMuted = savedMuted
+        self.audioVolume = savedVolume
+        self.audioEngine.setMuted(savedMuted)
+        self.audioEngine.setVolume(savedVolume)
+        self.audioTelemetry = self.audioEngine.telemetrySnapshotSync()
+
         _ = self.coordinator
 
         if !Self.isNonDaemonInvocation {
@@ -409,6 +435,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
         diagnostics.powerState = ramInspector.readPowerState()
         let shm = ramInspector.shmRing.readTelemetry()
         diagnostics.shmTelemetry = shm
+        diagnostics.audioTelemetry = audioEngine.telemetrySnapshot()
         updateDisplayStatus(from: shm)
         pollVHSPStateAndHandleRollback()
     }
@@ -990,6 +1017,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
         }
         let targetRamURL = ramPath.map { URL(fileURLWithPath: $0) }
         ramInspector.shmRing.rotateSessionBeforeReset(ramURL: targetRamURL)
+        audioEngine.rotateSessionBeforeReset(ramURL: targetRamURL)
         shmTelemetry = nil
         pollVHSPStateAndHandleRollback()
         await drainInitfsSyncQueue(cancelPending: false)
@@ -1429,6 +1457,11 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
                 Darwin.close(ramFD)
                 guard truncRes == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
                 _ = EmulatorShmRing.prepareGuestRAMBeforeLaunch(ramURL: ramURL)
+                _ = EmulatorAudioEngine.prepareGuestRAMBeforeLaunch(
+                    ramURL: ramURL,
+                    muted: audioMuted,
+                    volume: audioVolume
+                )
             }
 
             let relay = EmulatorNetRelay(ramURL: ramURL, localCompanionDirectory: AppDelegate.shared.localCompanionDirectory)
@@ -1575,6 +1608,10 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
 
             framebufferPipeline.prepareForGeneration(gen, ramPath: ramURL.path, folder: sessionDir)
 
+            if isSnapshotRestore {
+                audioEngine.pauseForVMStop()
+            }
+
             if let bellListener {
                 let expectedPID: pid_t? = usingSupervisor ? nil : p.processIdentifier
                 doorbellQueue.async { [weak self] in
@@ -1593,6 +1630,9 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
                                 }
                             }
                         }
+                    }
+                    self.doorbellSession.onAudioWakeCheck = { [weak self] in
+                        self?.audioEngine.wakeFromDoorbell()
                     }
                     self.doorbellSession.start(listener: bellListener, expectedPeerPID: expectedPID)
                 }
@@ -1613,6 +1653,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
                         _ = EmulatorSnapshot.writeResumeInfo(ramURL: ramURLSnap)
                         try qmp.cont(timeout: 1.5)
                         relay.resume()
+                        self.audioEngine.resumeAfterVMCont(fastForward: true)
                         DispatchQueue.main.async {
                             guard self.currentLaunchGeneration() == gen, !self.stopping else { return }
                             let nowUp = DispatchTime.now()
@@ -1656,6 +1697,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
             }
 
             _ = ramInspector.attach(ramURL: ramURL)
+            audioEngine.attach(ramURL: ramURL, resetStaleToWrite: isSnapshotRestore)
             osStore.recordBootLaunch(layer: resolved.layer)
             let bootStatus = osStore.status(bundled: bundled, resolved: resolved)
             launchBootPendingVerify = bootStatus.bootState.pendingVerify
@@ -2550,6 +2592,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
                 if vmPaused {
                     try? qmp.cont(timeout: 1.5)
                     relayRef?.resume()
+                    self.audioEngine.resumeAfterVMCont(fastForward: false)
                 }
                 qmp.close()
                 try? fm.removeItem(at: stagingDir)
@@ -2561,6 +2604,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
                 try qmp.stop(timeout: 1.5)
                 vmPaused = true
                 relayRef?.pause()
+                self.audioEngine.pauseForVMStop()
 
                 let stagingVMState = stagingDir.appendingPathComponent("state.vmstate")
                 let stagingRAM = stagingDir.appendingPathComponent("ram.bin")
@@ -2575,6 +2619,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
 
                 try qmp.cont(timeout: 1.5)
                 relayRef?.resume()
+                self.audioEngine.resumeAfterVMCont(fastForward: false)
                 vmPaused = false
 
                 let diskBytes = ((try? fm.attributesOfItem(atPath: storage.diskURL.path)[.size]) as? NSNumber)?.uint64Value ?? 0
@@ -2618,7 +2663,9 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
             path = nil
         }
         guard let path else { return }
-        _ = ramInspector.attach(ramURL: URL(fileURLWithPath: path))
+        let pathURL = URL(fileURLWithPath: path)
+        _ = ramInspector.attach(ramURL: pathURL)
+        audioEngine.attach(ramURL: pathURL, resetStaleToWrite: snapshotRestoredThisBoot)
         framebufferPipeline.updateRamPath(path, generation: currentLaunchGeneration())
     }
 
@@ -3069,6 +3116,8 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
             ramInspector.drainRuntimeLog(to: runtimeLogURL, maxLogBytes: Self.maxLogFileBytes)
         }
         ramInspector.detach()
+        audioEngine.detachSync()
+        audioTelemetry = .empty
         lastObservedRollbackSeq = 0
         vhspReady = false
         netRelay?.stop()
@@ -3658,6 +3707,7 @@ extension Emulator {
         }
         let bootMetricsJSON = mainSnap.bootMetrics.flatMap { try? Self.encodeCapabilityJSON($0) }
         let shmJSON = try? Self.encodeCapabilityJSONObject(ramInspector.shmRing.statsSnapshot())
+        let audioJSON = audioEngine.statsJSONData()
         let vhspState = ramInspector.readHotSwapState()
         var hsDict: [String: Any] = ["ready": mainSnap.vhspReady]
         if let vhspState {
@@ -3710,14 +3760,41 @@ extension Emulator {
             compositorMsJSON: cmpsMsJSON,
             shmJSON: shmJSON,
             vhspReady: mainSnap.vhspReady,
-            hotswapJSON: hotswapJSON
+            hotswapJSON: hotswapJSON,
+            audioJSON: audioJSON
         )
     }
 
     func shmStatsJSON() async throws -> Data {
         var stats = ramInspector.shmRing.statsSnapshot()
+        if let audioData = audioEngine.statsJSONData(),
+           let audioObj = try? JSONSerialization.jsonObject(with: audioData) {
+            stats["audio"] = audioObj
+        }
         stats["ok"] = true
         return try Self.encodeCapabilityJSONObject(stats)
+    }
+
+    @MainActor
+    func setAudioMuted(_ muted: Bool) {
+        audioMuted = muted
+        AgentIsolation.defaults.set(muted, forKey: Self.audioMutedDefaultsKey)
+        audioEngine.setMuted(muted)
+        audioTelemetry = audioEngine.telemetrySnapshotSync()
+    }
+
+    @MainActor
+    func toggleAudioMuted() {
+        setAudioMuted(!audioMuted)
+    }
+
+    @MainActor
+    func setAudioVolume(_ volume: Float) {
+        let clamped = max(0.0, min(1.0, volume))
+        audioVolume = clamped
+        AgentIsolation.defaults.set(Double(clamped), forKey: Self.audioVolumeDefaultsKey)
+        audioEngine.setVolume(clamped)
+        audioTelemetry = audioEngine.telemetrySnapshotSync()
     }
 
     /// Read live VioletOS semantic UI tree (`violet.ui_tree.v1`) via VSHM `CMD_SHELL_SYS ui-tree`
@@ -4238,11 +4315,12 @@ extension Emulator {
                 rebootIfRunning: input.reboot
             )
             let statusObj = try JSONSerialization.jsonObject(with: try Self.encodeCapabilityJSON(res.status))
-            return .json(try Self.encodeCapabilityJSONObject([
-                "ok": true,
-                "rebooted": res.rebooted,
-                "status": statusObj,
-            ]))
+            var applied: [String: Any] = ["ok": true, "rebooted": res.rebooted, "status": statusObj]
+            let (staged, note) = await stageForPhone(files: [initfsURL, imageURL].compactMap { $0 },
+                                                     localRepo: context.localRepo, description: input.description)
+            applied["phoneStaged"] = staged
+            applied["phoneNote"] = note
+            return .json(try Self.encodeCapabilityJSONObject(applied))
 
         case .osReset:
             let input = try Self.decodeCapabilityInput(OSResetInput.self, from: argumentsData)
@@ -4871,6 +4949,10 @@ extension Emulator {
            let hsObj = try? JSONSerialization.jsonObject(with: hotswapJSON) {
             dict["hotswap"] = hsObj
         }
+        if let audioJSON = snap.audioJSON,
+           let audioObj = try? JSONSerialization.jsonObject(with: audioJSON) {
+            dict["audio"] = audioObj
+        }
         return .json(try Self.encodeCapabilityJSONObject(dict))
     }
 
@@ -4921,7 +5003,36 @@ extension Emulator {
         try JSONSerialization.data(withJSONObject: dict, options: [.sortedKeys])
     }
 
-    private static func runSubprocess(
+    /// A whole system applied here can go to the phone too, rebuilt for it from the same source:
+    /// the checkout this app works in, pinned as it is now. Files built anywhere else stay in Preview:
+    /// the phone would get something other than what was tried, and building runs that folder's tools.
+    /// Returns what to tell whoever applied it.
+    private func stageForPhone(files: [URL], localRepo: URL?, description: String?) async -> (Bool, String) {
+        guard !files.isEmpty else { return (false, "Nothing in it runs on a phone.") }
+        let host = AppDelegate.shared
+        guard let root = [localRepo, host.effectiveLocalRepo].compactMap({ $0 }).first(where: OwnerOSBuild.isPhoneCheckout) else {
+            return (false, OwnerOSBuild.checkoutOnly)
+        }
+        guard files.allSatisfy({ OwnerOSBuild.checkout(containing: $0)?.resolvingSymlinksInPath().path == root.resolvingSymlinksInPath().path }) else {
+            return (false, "Not ready to send to a phone: these files were not built in \(root.path).")
+        }
+        do {
+            let source = try await host.ownerOS.source(of: root)
+            return await MainActor.run {
+                let summary = description?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                host.promotionService.stage(
+                    kind: .osFull, targetName: "os", title: "Your VioletOS",
+                    summary: summary.isEmpty ? "Applied in Preview" : summary,
+                    workspacePath: root.path, sourceID: source.id, canTry: source.tries)
+                return (true, "Ready to send to a Moto G Play 2024 from Review & Send. Violet Agent builds it for the phone then.")
+            }
+        } catch {
+            return (false, "Not ready to send to a phone: \(error.localizedDescription)")
+        }
+    }
+
+    /// Reads both outputs while it runs: a child that fills one unread pipe never ends.
+    static func runSubprocess(
         executableURL: URL,
         arguments: [String],
         currentDirectoryURL: URL?,
@@ -5171,6 +5282,8 @@ struct PhonePanel: View {
                     .accessibilityIdentifier("phone_panel.keyboard")
                 Button(emulator.displayStatus.asleep ? "Wake Screen" : "Lock Screen") { powerKey() }
                     .accessibilityIdentifier("emulator.quick.power")
+                Button(emulator.audioMuted ? "Unmute Sound" : "Mute Sound") { emulator.toggleAudioMuted() }
+                    .accessibilityIdentifier("emulator.quick.audio_mute")
                 Button("Restart Preview") { perform { _ = try await emulator.runUICapability(.reboot) } }
                     .disabled(working)
                     .accessibilityIdentifier("emulator.quick.reboot")
@@ -5249,7 +5362,7 @@ struct PreviewChanges: View {
 
     var body: some View {
         let items = promotions.activePromotions
-        let ready = items.contains { $0.state == .staged || $0.state == .failed }
+        let ready = items.contains { [.staged, .failed, .rolledBack, .wentBack].contains($0.state) }
         let label = ready ? "Review & Send" : "View Progress"
         VStack(spacing: 6) {
             if !items.isEmpty || showingReview {
@@ -5280,12 +5393,13 @@ struct PreviewChanges: View {
                         }, notice: $notice)
                 }
             }
-            if let notice = notice?.message(in: promotions.items), !showingReview {
+            let remark = notice?.message(in: promotions.items)
+            if let says = remark ?? promotions.installedNotice, !showingReview {
                 HStack {
-                    Text(notice).font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
-                        .lineLimit(3).help(notice)
+                    Text(says).font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
+                        .lineLimit(4).help(says)
                     Spacer(minLength: 0)
-                    Button { self.notice = nil } label: { Image(systemName: "xmark") }
+                    Button { if remark == nil { promotions.installedID = nil } else { notice = nil } } label: { Image(systemName: "xmark") }
                         .buttonStyle(.plain).help("Dismiss message")
                 }
             }
@@ -5313,6 +5427,7 @@ private struct PromotionStagingPopover: View {
     }
 
     var body: some View {
+        let says = notice?.message(in: promotions.items) ?? promotions.installedNotice
         VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 6) {
@@ -5336,7 +5451,7 @@ private struct PromotionStagingPopover: View {
                     .accessibilityIdentifier("promotion.review.close")
             }
             if promotions.activePromotions.isEmpty {
-                if notice?.message(in: promotions.items) == nil { Text("No pending changes.").foregroundStyle(.secondary) }
+                if says == nil { Text("No pending changes.").foregroundStyle(.secondary) }
             } else {
                 ViewThatFits(in: .vertical) {
                     candidates.fixedSize(horizontal: false, vertical: true)
@@ -5344,11 +5459,12 @@ private struct PromotionStagingPopover: View {
                 }
                 .frame(maxHeight: 310, alignment: .top).fixedSize(horizontal: false, vertical: true)
             }
-            if let notice = notice?.message(in: promotions.items) {
-                Text(notice).font(Violet.text(12)).foregroundStyle(.secondary)
-                    .lineLimit(4).help(notice).accessibilityIdentifier("promotion.review.notice")
+            if let says {
+                Text(says).font(Violet.text(12)).foregroundStyle(.secondary)
+                    .lineLimit(4).help(says).accessibilityIdentifier("promotion.review.notice")
             } else if host.physicalPhone != nil && !promotions.activePromotions.isEmpty {
-                Text(online ? "Send one change at a time. Finish installing on your phone."
+                Text(promotions.isTrying(phoneKey: host.physicalPhone?.key) ? "Keep the system on your phone, or restart it, before you send anything else."
+                        : online ? "Send one change at a time. Finish installing on your phone."
                             : "Queued changes send automatically when your phone reconnects.")
                     .font(Violet.text(12)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -5390,8 +5506,12 @@ private struct PromotionStagingPopover: View {
 
     private func candidate(_ item: StagedPromotion) -> some View {
         let bound = item.targetPhoneKey == nil || item.targetPhoneKey == host.physicalPhone?.key
-        let ready = item.state == .staged || item.state == .failed
+        let failed = item.state == .failed || item.state == .rolledBack
+        let ready = item.state == .staged || item.state == .wentBack || failed
         let active = item.state == .promoting || busyID == item.id
+        let progress = promotions.progress[item.id]
+        let sendingOS = item.kind == .osFull && item.state == .promoting
+        let trying = promotions.isTrying(phoneKey: host.physicalPhone?.key)
         let pending = promotions.activePromotions.contains { $0.state == .offered || $0.state == .promoting || $0.state == .queued }
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
@@ -5402,7 +5522,7 @@ private struct PromotionStagingPopover: View {
                     Text(item.title).font(Violet.text(14).weight(.semibold))
                         .fixedSize(horizontal: false, vertical: true)
                     Text(bound ? status(item) : "For \(destination(item))")
-                        .font(Violet.text(12)).foregroundStyle(item.state == .failed ? Violet.problemInk : Violet.inkSoft)
+                        .font(Violet.text(12)).foregroundStyle(failed ? Violet.problemInk : Violet.inkSoft)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 0)
@@ -5418,17 +5538,31 @@ private struct PromotionStagingPopover: View {
                         notice = nil
                         host.promoteDraftToPhysicalPhone(id: item.id) { ok, message in
                             busyID = nil
-                            notice = PromotionNotice(text: message, offerID: ok && item.kind == .app ? item.id : nil)
+                            notice = PromotionNotice(text: message, offerID: ok ? item.id : nil)
                         }
                     } label: {
-                        Text(online ? (item.state == .failed ? "Retry" : "Send") : "Queue")
+                        Text(online ? (failed ? "Retry" : "Send") : "Queue")
                             .fixedSize().frame(height: 30)
                     }
                     .buttonStyle(PreviewActionStyle())
-                    .disabled(busyID != nil || pending)
+                    .disabled(busyID != nil || pending || trying)
                     .accessibilityIdentifier("promotion.send.\(item.id)")
                 }
-                if !active && item.state != .offered {
+                if sendingOS {
+                    Button("Stop") { host.ownerOS.cancel(id: item.id) }
+                        .buttonStyle(.link)
+                        .accessibilityIdentifier("promotion.stop.\(item.id)")
+                } else if [.awaitingRestart, .rolledBack, .trying, .wentBack].contains(item.state) {
+                    Button { promotions.stopWaiting(id: item.id) } label: {
+                        Image(systemName: "minus.circle").font(.system(size: 15)).frame(width: 24, height: 28)
+                    }
+                    .buttonStyle(.plain).foregroundStyle(.secondary)
+                    .help(item.state == .awaitingRestart
+                        ? "Remove from List. Your phone still starts this system at its next restart."
+                        : item.state == .trying ? "Remove from List. Your phone stays as it is." : "Remove from List")
+                    .accessibilityLabel("Remove from List")
+                    .accessibilityIdentifier("promotion.remove.\(item.id)")
+                } else if !active && item.state != .offered {
                     Button { removing = item } label: {
                         Image(systemName: "minus.circle").font(.system(size: 15)).frame(width: 24, height: 28)
                     }
@@ -5438,6 +5572,26 @@ private struct PromotionStagingPopover: View {
                     .disabled(busyID != nil)
                     .accessibilityIdentifier("promotion.remove.\(item.id)")
                 }
+            }
+            if sendingOS, let code = progress?.keyCode {
+                if progress?.stage == "approving" {
+                    HStack(spacing: 8) {
+                        Text(code).font(.system(size: 17, weight: .semibold, design: .monospaced)).textSelection(.enabled)
+                        Text("Allow it only if your phone shows this code.")
+                            .font(Violet.text(12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("promotion.code.\(item.id)")
+                }
+                ForEach(progress?.warnings ?? [], id: \.self) { warning in
+                    Text(warning).font(Violet.text(12)).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            if item.kind == .osFull, item.canTry == false, item.state == .staged || item.state == .offered,
+               host.physicalTenant?.ownerOSPhone?.tries == true {
+                Text("This version has no “Try it first”, so your phone can only install it.")
+                    .font(Violet.text(12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             if let error = item.lastError, !error.isEmpty {
                 Text(error).font(Violet.text(12)).foregroundStyle(.secondary)
@@ -5459,10 +5613,20 @@ private struct PromotionStagingPopover: View {
     private func status(_ item: StagedPromotion) -> String {
         switch item.state {
         case .staged: return item.kind == .app ? "App" : "System update"
-        case .queued: return "Waiting for \(destination(item)) to connect"
-        case .offered: return "Continue on \(destination(item))"
-        case .promoting: return "Sending to \(destination(item))…"
-        case .failed: return "Couldn’t send to \(destination(item))"
+        case .queued:
+            return promotions.isTrying(phoneKey: item.targetPhoneKey ?? host.physicalPhone?.key)
+                ? "Waiting until you keep the system you are trying, or restart your phone"
+                : "Waiting for \(destination(item)) to connect"
+        case .offered:
+            return host.physicalTenant?.ownerOSPhone?.tries == true && item.canTry == true
+                ? "Choose Install or Try it first on \(destination(item))" : "Continue on \(destination(item))"
+        case .promoting: return promotions.progress[item.id]?.line(phone: destination(item)) ?? "Sending to \(destination(item))…"
+        case .awaitingRestart: return "Waiting for your phone to restart. Unlock it to \(item.asTry == true ? "try the system" : "finish")."
+        case .trying: return "Trying it on \(destination(item)). A restart goes back."
+        case .wentBack: return "Your phone went back to the system from before."
+        case .failed: return item.kind == .osFull ? "Not installed on \(destination(item))" : "Couldn’t send to \(destination(item))"
+        case .rolledBack:
+            return item.asTry == true ? "Stopped early on \(destination(item)) and went back" : "Didn’t start on \(destination(item))"
         case .promoted: return "Installed on \(destination(item))"
         case .dismissed: return "Removed from list"
         case .superseded: return "Replaced by a newer change"
@@ -5935,6 +6099,16 @@ extension EnvironmentValues {
 }
 
 extension Emulator: PhoneTwinPreviewApplier {
+    func waitUntilPreviewReady() async -> Bool {
+        if ramInspector.isAttached && ramInspector.shmRing.isGuestReady { return true }
+        // Wait briefly for QEMU to finish booting VSHM rather than silently dropping the delta.
+        for _ in 0..<48 {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            if ramInspector.isAttached && ramInspector.shmRing.isGuestReady { return true }
+        }
+        return false
+    }
+
     func applyTwinDelta(
         addedOrUpdatedApps: [TwinAppApplyItem],
         removedAppNames: [String],
@@ -5942,18 +6116,7 @@ extension Emulator: PhoneTwinPreviewApplier {
         prefsFileURL: URL?,
         clearPrefs: Bool
     ) async throws {
-        var shmReady = ramInspector.isAttached && ramInspector.shmRing.isGuestReady
-        if !shmReady {
-            // Wait briefly for QEMU to finish booting VSHM rather than silently dropping the delta.
-            for _ in 0..<48 {
-                try? await Task.sleep(nanoseconds: 250_000_000)
-                if ramInspector.isAttached && ramInspector.shmRing.isGuestReady {
-                    shmReady = true
-                    break
-                }
-            }
-        }
-        guard shmReady else {
+        guard await waitUntilPreviewReady() else {
             throw PhoneTwinError.applyFailed("Preview emulator VSHM is not ready yet.")
         }
         // The installed catalog may already have lost a draft title after a manual replace.

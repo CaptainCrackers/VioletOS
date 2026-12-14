@@ -119,7 +119,8 @@ class DualSlotTests(unittest.TestCase):
     def reopen(self):
         """Motorola clears B's unbootable mark after any accepted B write."""
         self.variables['slot-unbootable:b'] = 'no'
-        next(p for p in self.report['parts'] if p['name'] == 'boot_b')['attr'] = recovery.OPEN
+        boot = next(p for p in self.report['parts'] if p['name'] == 'boot_b')
+        boot['attr'] = boot['attr'] and recovery.OPEN  # an unused 0x00 stays 0x00
 
     def populate(self, evidence='plan'):
         return factory.populate(self.serial, self.out / evidence, Path('fixture.zip'), apply=True)
@@ -234,6 +235,18 @@ class DualSlotTests(unittest.TestCase):
         self.media['modem_b'] = self.media['modem_a'][:4096] + bytes(8192)
         self.assertTrue(self.populate('finish')['readback_verified'])
 
+    def test_cut_copy_on_an_unused_b_is_finished_and_foreign_data_refused(self):
+        boot = next(p for p in self.report['parts'] if p['name'] == 'boot_b')
+        boot['attr'], self.variables['slot-unbootable:b'] = recovery.NEVER, 'no'
+        for name in ('modem_b', 'xbl_b'):
+            self.media[name] = self.media[name[:-2] + '_a'][:4096] + bytes(8191) + b'!'
+            with self.subTest(name=name), self.assertRaises(repair.RepairError):
+                self.populate('foreign-' + name)
+            self.assertEqual(self.writes, [])
+            self.media[name] = self.media[name[:-2] + '_a'][:4096] + bytes(8192)
+        self.assertTrue(self.populate('finish')['readback_verified'])
+        self.assertEqual(boot['attr'], recovery.NEVER)
+
     def test_unknown_modem_or_incomplete_switch_blocks_every_flash(self):
         for name in ('modem_b', 'fsg_b', 'cmnlib_b'):
             original = self.media[name]
@@ -267,7 +280,8 @@ class DualSlotTests(unittest.TestCase):
         self.media['boot_b'] = bytes(12288)
         args = SimpleNamespace(serial=self.serial, firmware=Path('fixture.zip'), out=self.out,
                                release_bundle=Path('release.vota'), step='install-b',
-                               apply=True, boot_passed=True)
+                               apply=True, boot_passed=True, avbtool=None,
+                               accept_first_boot_risk=False)
         receipt = dict(version=20, image_sha256=hashlib.sha256(image).hexdigest())
         state = dict(serial=self.serial, schema=setup.SCHEMA, firmware=repair.FACTORY_SHA256, release=receipt,
                      next='install-b', history=[])
@@ -296,6 +310,95 @@ class DualSlotTests(unittest.TestCase):
                 setup.run(args)
             self.assertEqual(self.sessions, sessions)
             self.assertEqual(self.writes, ['boot_b', 'set_active'])
+
+    def test_handoff_on_the_phones_own_firmware(self):
+        self.existing_phone()
+        for part in recovery.COPIED:
+            self.media[part + '_b'] = self.media[part + '_a']
+        for p in self.report['parts']:
+            if p['name'][:-2] == 'boot':
+                p['attr'] = 0x77 if p['name'] == 'boot_a' else 0x73
+        self.variables.update({'slot-successful:b': 'yes', 'slot-unbootable:b': 'no'})
+        boots = {Path(s): (self.media['boot_' + s][:8192], dict(version=20)) for s in 'ab'}
+        evidence = dict(build=repair.JUNE_BUILD)
+        # Nothing on this phone equals the ZIP.
+        self.images = {k: b'\x7fELFzip'.ljust(8192, b'z') for k in self.images}
+
+        def check(name, avbtool=Path('avbtool.py')):
+            return factory.verify_handoff(self.serial, self.out / name, Path('fixture.zip'), Path('a'), Path('b'),
+                                          avbtool=avbtool)
+        with patch.object(factory, 'release_image', boots.__getitem__), patch.object(
+                recovery, 'signatures', lambda *a: evidence), patch.object(recovery, 'require_space'):
+            with self.assertRaisesRegex(repair.RepairError, 'unsigned partitions'):
+                check('unreviewed')
+            digests = {part + '_a': recovery.sha(self.media[part + '_a']) for part in recovery.COPIED}
+            swap = patch.object(repair, 'JUNE_FIRMWARE_SHA256', factory.firmware_digest(digests))
+            swap.start()
+            self.addCleanup(swap.stop)
+            receipt = check('good')
+            self.assertEqual((receipt['stock_build'], receipt['firmware_sha256']),
+                             (repair.JUNE_BUILD, factory.firmware_digest(digests)))
+            self.assertNotIn('factory_zip_sha256', receipt)
+            with self.assertRaises(repair.RepairError):
+                check('zip', None)
+            for name in ('tz_b', 'modem_b', 'cmnlib_b', 'init_boot_a', 'boot_a'):
+                good = self.media[name]
+                self.media[name] = good[:5000] + b'!' + good[5001:]
+                with self.subTest(name), self.assertRaisesRegex(repair.RepairError, 'differs'):
+                    check('changed-' + name)
+                self.media[name] = good
+            evidence.update(build='another')
+            with self.assertRaisesRegex(repair.RepairError, 'not entirely'):
+                check('build')
+        self.assertEqual(self.writes, [])
+
+    def test_unopened_b_may_be_closed_by_any_restart_of_the_setup_audit(self):
+        self.report['storage'] = 'legacy'
+        boot_b = next(p for p in self.report['parts'] if p['name'] == 'boot_b')
+        images = {name[:-2]: data for name, data in self.media.items() if name.endswith('_a')}
+        real = self.run_host
+
+        def flag(value):
+            boot_b['attr'] = value
+            self.variables['slot-unbootable:b'] = 'yes' if value == recovery.CLOSED else 'no'
+
+        def audit(name):
+            return setup.audit(self.api, self.serial, self.out / name, images, images['boot'],
+                               release_size=12288, volume=True, own=True, blank=True)[0]
+
+        def restart(args, **kwargs):
+            if 'reboot-bootloader' in args:
+                flag(after)
+            return real(args, **kwargs)
+        for name, start, during, after in (
+                ('never', 0, 0, 0), ('closed', 0x80, 0x80, 0x80), ('on-boot', 0, 0x80, 0x80), ('on-return', 0, 0, 0x80)):
+            flag(start)
+            self.on_boot = lambda: flag(during)
+            with self.subTest(name), patch.object(repair.subprocess, 'run', restart):
+                state = audit(name)
+                self.assertEqual(state, repair.snapshot(self.api, self.serial))
+                self.assertEqual(json.loads((self.out / name / 'report.json').read_text())['fastboot'], state)
+        self.on_boot = lambda: None
+        flag(0)
+        after = 0x80
+        # Every other reader session still requires an unchanged state.
+        with patch.object(repair.subprocess, 'run', restart), self.assertRaisesRegex(repair.RepairError, 'state changed'):
+            repair.probe(self.api, self.serial, self.out / 'strict')
+        flag(0)
+        self.on_boot = lambda: flag(0x80)
+        with self.assertRaisesRegex(repair.RepairError, 'disagree'):
+            repair.probe(self.api, self.serial, self.out / 'strict-on-boot')
+        self.on_boot = lambda: None
+        flag(recovery.OPEN)
+        with self.assertRaisesRegex(repair.RepairError, 'B was written'):
+            audit('open')
+        self.assertEqual(self.writes, [])
+
+    def test_blank_ranges_are_never_reported_as_firmware(self):
+        ranges = {part + '_b': bytes(12288) for part in recovery.COPIED}
+        report = repair.probe(self.api, self.serial, self.out / 'blank', self.images, ranges=ranges, verify_slots=('a',))
+        self.assertEqual(report['firmware_verified'], ['a'])
+        self.assertLessEqual(set(ranges), set(report['verified_ranges']))
 
     def test_wrong_identifiers_stop_before_ram_boot(self):
         for key, wrong in [('sku', 'XT2413-1'), ('ro.carrier', 'vzw'), ('serialno', 'another'),

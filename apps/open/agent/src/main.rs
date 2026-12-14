@@ -20,6 +20,7 @@ mod link;
 mod llm;
 mod locomo;
 mod motion;
+mod os_install;
 mod scan;
 mod publisher;
 mod secure;
@@ -285,6 +286,18 @@ struct Agent {
     staged_offer: Option<StagedOffer>,
     /// Compact `agent.offer` value (`KIND|STATE|PCT|TITLE` or `-`) to publish to Home.
     offer_pub: Option<String>,
+    /// The offer Home showed before a card about a system of the Mac's took its place: back after it.
+    next_offer: Option<StagedOffer>,
+    /// A system of the Mac's on its way into the other boot slot, and what was last said of it.
+    os_install: Option<os_install::OsInstall>,
+    os_said: Option<os_install::Stand>,
+    /// The Mac's systems in the boot slots, from before their restart on, and which system runs.
+    os_records: Vec<os_install::Record>,
+    os_now: Option<os_install::Now>,
+    os_looked: Option<Instant>,
+    os_files: os_install::Files,
+    /// When this process started: the phone was just unlocked (runtime/open/device.rs `start_home`).
+    started: Instant,
     /// The agent's words so far this turn, shown as they arrive.
     partial: Option<String>,
     install: Option<Install>,
@@ -294,8 +307,8 @@ struct Agent {
     overlay_enroll_poll: Option<(Instant, Instant)>,
     /// Staging path for incoming signed overlay ELF (matches `runtime/open/overlay.rs:staging_path("/apps/agent")`).
     overlay_stage_path: String,
-    /// Injectable hook for `overlay ...` runtime sys commands (defaults to `violet::sys`).
-    overlay_sys_hook: Box<dyn FnMut(&str) -> String>,
+    /// Injectable hook for the `overlay ...` and `update ...` runtime sys commands (defaults to `violet::sys`).
+    sys_hook: Box<dyn FnMut(&str) -> String>,
     python_requested: Option<Instant>,
     locomo: locomo::Locomo,
     llm: llm::Broker,
@@ -387,6 +400,14 @@ pub(crate) fn test_agent() -> Agent {
         builds: Default::default(),
         staged_offer: None,
         offer_pub: None,
+        next_offer: None,
+        os_install: None,
+        os_said: None,
+        os_records: vec![],
+        os_now: None,
+        os_looked: None,
+        os_files: os_install::Files::test(),
+        started: Instant::now(),
         partial: None,
         install: None,
         overlay_install: None,
@@ -396,7 +417,7 @@ pub(crate) fn test_agent() -> Agent {
             .join(format!("agent-overlay-test-{}.stage", std::process::id()))
             .display()
             .to_string(),
-        overlay_sys_hook: Box::new(|_| String::from("enrolled=0 mac=none arch=aarch64 base=0000000000000000000000000000000000000000000000000000000000000000 probation=0 active=none rollbacks=0\n")),
+        sys_hook: Box::new(|_| String::from("enrolled=0 mac=none arch=aarch64 base=0000000000000000000000000000000000000000000000000000000000000000 probation=0 active=none rollbacks=0\n")),
         python_requested: None,
         locomo: locomo::Locomo::default(),
         llm: llm::Broker::default(),
@@ -786,6 +807,7 @@ impl Agent {
         self.shield_checked = Some(Instant::now());
         self.status = self.connected();
         self.say_hello();
+        self.os_session();
         if !self.muted && (self.pending_mic_wake || self.home_session) {
             println!("agent: waking Mac voice session after handshake");
             self.send_json(json!({"t": "mic", "listening": true}));
@@ -807,7 +829,9 @@ impl Agent {
         let device = handshake_device_name(self.emulator);
         let (overlay_enrolled, overlay_base) = self.overlay_status();
         let (twin_gen, twin_commit) = self.twin.on_connected(&twin::SysTwinBackend);
-        self.send_json(json!({
+        let update = (self.sys_hook)("update info");
+        let slot_sectors = violet::fields(&update).get("slot").and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+        let mut hello = json!({
             "t": "hello",
             "typed_status": true,
             "conversation_id": self.chat.conversation,
@@ -824,7 +848,7 @@ impl Agent {
             "board": board_name(self.emulator),
             "staged_offers": true,
             "build_snapshot": 1,
-            "custom_os_ota": custom_os_ota_supported(),
+            "custom_os_ota": slot_sectors >= 2,
             "overlay_enrolled": overlay_enrolled,
             "overlay_base": overlay_base,
             "twin": true,
@@ -833,7 +857,9 @@ impl Agent {
             "speech_mulaw": true,
             "shield": self.shield_on,
             "speak_mac_replies": self.speak_mac_replies
-        }));
+        });
+        self.owner_os_hello(&mut hello, slot_sectors);
+        self.send_json(hello);
     }
 
     fn ensure_python(&mut self) {
@@ -876,6 +902,12 @@ impl Agent {
             0x33 => self.locomo.part(body),
             0x32 if self.shield_requested && self.shield_on && body.len() <= 512 => {
                 violet::sys(&format!("shield-agent push {}", secure::hex(body)));
+            }
+            // a piece of a whole system (os_install.rs), only what the phone asked for
+            0x34 => {
+                if let Some(i) = self.os_install.as_mut() {
+                    i.data(body, Instant::now());
+                }
             }
             0x30 if body.len() >= 4 => {
                 let offset = u32::from_le_bytes(body[..4].try_into().unwrap()) as u64;
@@ -1049,7 +1081,11 @@ impl Agent {
                 }
             }
             "dictation" => self.dictation_reply(&v),
-            "hello_again" => self.say_hello(),
+            // (what goes with each hello was lost with it)
+            "hello_again" => {
+                self.say_hello();
+                self.os_session();
+            }
             "builds" => {
                 if let Some(sequence) = self.builds.take(&v) {
                     self.tell_failed_builds();
@@ -1064,7 +1100,15 @@ impl Agent {
             }
             "staged_offer" => self.receive_staged_offer(&v),
             "offer_status" => self.receive_offer_status(&v),
-            "clear_offer" | "staged_offer_clear" => self.clear_staged_offer(),
+            "clear_offer" | "staged_offer_clear" => {
+                if !self.os_restart_waits() {
+                    self.cancel_os_install(false);
+                    self.clear_staged_offer();
+                }
+            }
+            "os_install" => self.receive_os_install(&v),
+            "os_cancel" => self.receive_os_cancel(&v),
+            "os_ack" => self.receive_os_ack(&v),
             "transcript" => {
                 if !self.chat_packet_current(&v) { return }
                 let user = v["who"] == "user";
@@ -1349,7 +1393,7 @@ impl Agent {
         violet::sys("screen-access forget");
         self.invitation = None;
         self.composer = faceplate::Composer::new();
-        self.clear_staged_offer();
+        self.forget_mac_offers();
         self.builds = Default::default();
         self.lines.clear();
         let path = self.chat.path.clone();
@@ -1390,7 +1434,8 @@ impl Agent {
     }
 
     pub(crate) fn sync_wakelock_at(&mut self, now: Instant) {
-        if self.voice_session_active() {
+        // (a system on its way needs the network and the slot with the screen off too)
+        if self.voice_session_active() || self.os_install.is_some() {
             let need = if self.wakelock_held {
                 self.wakelock_at.is_none_or(|t| now.saturating_duration_since(t) >= WAKELOCK_RENEW)
             } else {
@@ -1527,7 +1572,11 @@ impl Agent {
                 true
             }
             "offer_accept" => {
-                self.accept_staged_offer();
+                self.accept_staged_offer(false);
+                false
+            }
+            "offer_try" => {
+                self.accept_staged_offer(true);
                 false
             }
             "offer_dismiss" => {
@@ -1544,9 +1593,25 @@ impl Agent {
 
     /// Receive a Mac → Phone `staged_offer` (single-slot latest-draft-wins; supports `supersedes`).
     pub(crate) fn receive_staged_offer(&mut self, v: &Value) {
-        let Some(offer) = StagedOffer::from_json(v, &self.mac_name()) else {
+        let Some(mut offer) = StagedOffer::from_json(v, &self.mac_name()) else {
             return;
         };
+        offer.accepted = false;
+        offer.as_try = false;
+        if offer.raw_kind == "os_full" && offer.state != "building" {
+            offer.state = "ready".into();
+        }
+        offer.can_try = offer.can_try && self.can_try();
+        if self.os_install.is_some() || self.os_restart_waits() {
+            // the card stays with the system on its way; the same offer again is told where it is
+            // (another one would be lost with the restart, so the Mac keeps it to send again)
+            if self.staged_offer.as_ref().is_some_and(|o| o.offer_id == offer.offer_id) {
+                self.say_os_install();
+            } else {
+                self.refuse_offer(&offer.offer_id);
+            }
+            return;
+        }
         if let Some(prev) = &self.staged_offer {
             let supersedes = v["supersedes"].as_str().unwrap_or("");
             if !supersedes.is_empty() && supersedes == prev.offer_id {
@@ -1576,20 +1641,31 @@ impl Agent {
     pub(crate) fn receive_offer_status(&mut self, v: &Value) {
         let state = v["state"].as_str().unwrap_or("").trim();
         let incoming_id = v["offer_id"].as_str().unwrap_or("");
+        let said = said(v);
         let Some(cur) = self.staged_offer.as_mut() else {
             return;
         };
         if !incoming_id.is_empty() && incoming_id != cur.offer_id {
             return;
         }
+        // Of a whole system the phone itself says where it is once it has the manifest, and
+        // whether it was installed: the Mac can only call it off.
+        if cur.raw_kind == "os_full" {
+            let off = matches!(state, "failed" | "cleared" | "superseded" | "reverted");
+            if matches!(state, "installed" | "applied") || self.os_restart_waits() || (self.os_install.is_some() && !off) {
+                return;
+            }
+            self.cancel_os_install(false);
+        }
+        let Some(cur) = self.staged_offer.as_mut() else { return };
         match state {
             "building" | "compiling" => {
                 cur.state = "building".into();
                 if let Some(p) = v["pct"].as_u64() {
                     cur.pct = (p.min(100)) as u8;
                 }
-                if let Some(msg) = v["message"].as_str().filter(|s| !s.trim().is_empty()) {
-                    cur.summary = msg.trim().to_string();
+                if let Some(msg) = said {
+                    cur.summary = msg;
                 }
                 cur.persist();
                 self.offer_pub = Some(cur.compact_setting());
@@ -1599,8 +1675,8 @@ impl Agent {
                 if let Some(p) = v["pct"].as_u64() {
                     cur.pct = (p.min(100)) as u8;
                 }
-                if let Some(msg) = v["message"].as_str().filter(|s| !s.trim().is_empty()) {
-                    cur.summary = msg.trim().to_string();
+                if let Some(msg) = said {
+                    cur.summary = msg;
                 }
                 cur.persist();
                 self.offer_pub = Some(cur.compact_setting());
@@ -1616,6 +1692,7 @@ impl Agent {
                 let local_seq = cur.local_seq;
                 if was_os {
                     persist_custom_os(&mac_name, &title, &summary, &raw_kind, &target_name, base_version, local_seq);
+                    self.tell_custom_os();
                 }
                 violet::faceplate::feel::haptic("success");
                 self.clear_staged_offer();
@@ -1626,8 +1703,8 @@ impl Agent {
             "failed" => {
                 cur.state = "failed".into();
                 cur.pct = 0;
-                if let Some(msg) = v["message"].as_str().filter(|s| !s.trim().is_empty()) {
-                    cur.summary = msg.trim().to_string();
+                if let Some(msg) = said {
+                    cur.summary = msg;
                 }
                 cur.persist();
                 self.offer_pub = Some(cur.compact_setting());
@@ -1647,15 +1724,41 @@ impl Agent {
         self.staged_offer = None;
         StagedOffer::clear_files();
         self.offer_pub = Some("-".into());
+        if let Some(next) = self.next_offer.take() {
+            next.persist();
+            self.offer_pub = Some(next.compact_setting());
+            self.staged_offer = Some(next);
+        }
     }
 
     /// Home → Agent `offer_accept`: transition in-place to installing (or stay building with queued install) and notify Mac.
-    pub(crate) fn accept_staged_offer(&mut self) {
-        let Some(offer) = self.staged_offer.as_mut() else {
+    /// `as_try` (`offer_try`): only for one start of it.
+    pub(crate) fn accept_staged_offer(&mut self, as_try: bool) {
+        if self.os_install.is_some() || self.os_restart_waits() {
+            return;
+        }
+        let Some(offer) = self.staged_offer.as_mut().filter(|o| !matches!(o.state.as_str(), "restart_ready" | "rolled_back" | "unreachable" | "trying" | "went_back")) else {
             return;
         };
+        // The owner chose already, and the Mac builds it: that choice stands. (Any app in front can
+        // write `agent.cmd`, and would turn a try into an install.)
+        if offer.raw_kind == "os_full" && offer.accepted && offer.state == "building" {
+            return;
+        }
+        if as_try && !offer.can_try {
+            // (not installed for good instead)
+            let offer_id = offer.offer_id.clone();
+            return self.os_failed(&offer_id, os_install::NO_TRY.into());
+        }
+        offer.accepted = true;
+        offer.as_try = as_try;
         let still_building = offer.state == "building";
-        if still_building {
+        if offer.raw_kind == "os_full" {
+            // the Mac builds it now, and sends it once it is whole
+            offer.state = "building".into();
+            offer.pct = 0;
+            offer.summary = "Your Mac is building it".into();
+        } else if still_building {
             offer.summary = "Installing when ready…".into();
         } else {
             offer.state = "installing".into();
@@ -1669,13 +1772,14 @@ impl Agent {
         let status_state = offer.state.clone();
         let status_pct = offer.pct;
         self.offer_pub = Some(compact);
-        println!("agent: accept_offer {offer_id} ({kind})");
-        self.send_json(json!({
+        println!("agent: accept_offer {offer_id} ({kind}{})", if as_try { ", to try it" } else { "" });
+        let accept = offer.saying_try(json!({
             "t": "accept_offer",
             "offer_id": offer_id,
             "kind": kind,
             "target_name": target_name
         }));
+        self.send_json(accept);
         self.send_json(json!({
             "t": "offer_status",
             "offer_id": offer_id,
@@ -1686,15 +1790,19 @@ impl Agent {
 
     /// Home → Agent `offer_dismiss`: clear offer locally (even while installing/failed) and notify Mac.
     pub(crate) fn dismiss_staged_offer(&mut self) {
+        // (a system that waits for the restart is the next start already)
+        if self.dismiss_os_card() || self.os_restart_waits() {
+            return;
+        }
         let Some(offer) = self.staged_offer.take() else {
             self.clear_staged_offer();
             return;
         };
         if offer.kind == "os" {
             self.abort_overlay_install();
+            self.cancel_os_install(true);
         }
-        StagedOffer::clear_files();
-        self.offer_pub = Some("-".into());
+        self.clear_staged_offer();
         println!("agent: dismiss_offer {}", offer.offer_id);
         self.send_json(json!({
             "t": "dismiss_offer",
@@ -1706,10 +1814,13 @@ impl Agent {
 
     /// Settings → Agent `revert_custom_os`: unshadow any active overlay, clear custom OS metadata, and notify Mac.
     pub(crate) fn revert_custom_os(&mut self) {
-        let r = (self.overlay_sys_hook)("overlay revert-all");
+        let r = (self.sys_hook)("overlay revert-all");
         println!("agent: revert_custom_os overlay revert-all -> {}", r.trim());
-        clear_custom_os();
-        if self.staged_offer.as_ref().is_some_and(|o| o.kind == "os") {
+        let _ = std::fs::remove_file(CUSTOM_OS_DATA_PATH);
+        self.tell_custom_os();
+        // (one that waits for the restart is the next start already: its card stays)
+        if self.staged_offer.as_ref().is_some_and(|o| o.kind == "os") && !self.os_restart_waits() {
+            self.cancel_os_install(true);
             self.clear_staged_offer();
         }
         self.send_json(json!({
@@ -1718,9 +1829,27 @@ impl Agent {
         }));
     }
 
+    /// Tell Settings whose build runs (the setting lives in RAM): the whole system the Mac built,
+    /// else its apps over the image's, unless they are gone. The runtime drops those when the
+    /// system under them changes.
+    fn tell_custom_os(&mut self) {
+        let value = self.os_label().or_else(|| {
+            let kept = std::fs::read_to_string(CUSTOM_OS_DATA_PATH).ok()?;
+            let value = custom_os_value(&kept, "").filter(|_| overlay_active(&(self.sys_hook)("overlay status")));
+            // (while a system is tried the apps over the one before are only left out: they come back with it)
+            // (nor when the slots could not be read: then nobody knows)
+            let info = (self.sys_hook)("update info");
+            if value.is_none() && !info.starts_with("error the slots") && violet::previous::trying(&info).is_none() {
+                let _ = std::fs::remove_file(CUSTOM_OS_DATA_PATH);
+            }
+            value
+        });
+        let _ = (self.sys_hook)(&format!("set {CUSTOM_OS_KEY} {}", value.as_deref().unwrap_or("-")));
+    }
+
     /// Query runtime `overlay status` and parse `(enrolled, base_os_digest_hex)`.
     pub(crate) fn overlay_status(&mut self) -> (bool, String) {
-        let raw = (self.overlay_sys_hook)("overlay status");
+        let raw = (self.sys_hook)("overlay status");
         parse_overlay_status(&raw)
     }
 
@@ -1743,9 +1872,7 @@ impl Agent {
         let resp = if pubkey.len() != 130 || !pubkey.bytes().all(|b| b.is_ascii_hexdigit()) {
             String::from("error invalid public key")
         } else {
-            (self.overlay_sys_hook)(&format!("overlay enroll {} {}", pubkey, mac_name))
-                .trim()
-                .to_string()
+            in_words((self.sys_hook)(&format!("overlay enroll {} {}", pubkey, mac_name)).trim())
         };
         let (enrolled, base) = self.overlay_status();
         println!("agent: overlay_enroll ({mac_name}) -> {resp} (enrolled={enrolled})");
@@ -1983,7 +2110,7 @@ impl Agent {
                 "overlay apply {} {} {} {} {} {}",
                 ov.name, ov.arch, ov.base, ov.local_seq, ov.sha256, ov.sig
             );
-            (self.overlay_sys_hook)(&cmd).trim().to_string()
+            in_words((self.sys_hook)(&cmd).trim())
         };
 
         let ms = ov.started.elapsed().as_millis() as u64;
@@ -2016,6 +2143,7 @@ impl Agent {
                     )
                 };
             persist_custom_os(&mac_name, &title, &summary, &raw_kind, &target_name, base_version, local_seq);
+            self.tell_custom_os();
             self.clear_staged_offer();
             self.status = format!("{} is installed", ov.title);
             self.send_json(json!({
@@ -2492,13 +2620,21 @@ fn main() {
         builds: Default::default(),
         staged_offer: None,
         offer_pub: None,
+        next_offer: None,
+        os_install: None,
+        os_said: None,
+        os_records: vec![],
+        os_now: None,
+        os_looked: None,
+        os_files: os_install::Files::phone(),
+        started: Instant::now(),
         partial: None,
         install: None,
         overlay_install: None,
         twin: twin::TwinEngine::new(),
         overlay_enroll_poll: None,
         overlay_stage_path: OVERLAY_STAGE_PATH.into(),
-        overlay_sys_hook: Box::new(|cmd| violet::sys(cmd)),
+        sys_hook: Box::new(|cmd| violet::sys(cmd)),
         python_requested: None,
         locomo: locomo::Locomo::default(),
         llm: llm::Broker::default(),
@@ -2545,7 +2681,8 @@ fn main() {
         let _ = std::fs::remove_file(OFFER_TMP_PATH);
         a.offer_pub = Some("-".into());
     }
-    hydrate_custom_os_setting();
+    a.os_start();
+    a.tell_custom_os();
     if a.paired() {
         a.builds = builds::Builds::resume(&violet::sys(&format!("get {}", violet::faceplate::building::KEY)));
     }
@@ -2760,6 +2897,7 @@ fn main() {
         a.sync_wakelock();
         a.poll_shield();
         a.poll_overlay_enroll();
+        a.poll_os(Instant::now());
         a.poll_twin(false);
         if a.session.is_none() {
             if a.llm.busy() {
@@ -3584,7 +3722,7 @@ pub(crate) mod tests {
         );
         let (mut a, rx, _, mac, room, _) = connected_agent();
         a.session = None;
-        a.overlay_sys_hook = Box::new(move |cmd| {
+        a.sys_hook = Box::new(move |cmd| {
             if cmd == "overlay status" {
                 status_line.clone()
             } else {
@@ -3618,7 +3756,7 @@ pub(crate) mod tests {
             let enrolled_flag = enrolled_flag.clone();
             let cmds = cmds.clone();
             let base_hex = base_hex.clone();
-            a.overlay_sys_hook = Box::new(move |cmd| {
+            a.sys_hook = Box::new(move |cmd| {
                 cmds.lock().unwrap().push(cmd.to_string());
                 if cmd.starts_with("overlay enroll ") {
                     String::from("ok consent_required\n")
@@ -3679,7 +3817,7 @@ pub(crate) mod tests {
             let captured_cmd = captured_cmd.clone();
             let captured_bytes = captured_bytes.clone();
             let stage_path_check = stage_path_check.clone();
-            a.overlay_sys_hook = Box::new(move |cmd| {
+            a.sys_hook = Box::new(move |cmd| {
                 if cmd.starts_with("overlay apply ") {
                     *captured_cmd.lock().unwrap() = cmd.to_string();
                     *captured_bytes.lock().unwrap() = std::fs::read(&stage_path_check).unwrap_or_default();
@@ -3741,7 +3879,7 @@ pub(crate) mod tests {
         // Failure path
         let (mut b, rx2, mut mac_s2, _, _, _) = connected_agent();
         b.overlay_stage_path = stage_path.clone();
-        b.overlay_sys_hook = Box::new(|cmd| {
+        b.sys_hook = Box::new(|cmd| {
             if cmd.starts_with("overlay apply ") {
                 String::from("error overlay P-256 signature verification failed\n")
             } else {
@@ -3784,6 +3922,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_kept_build_is_in_the_agents_own_files_and_is_told_only_while_its_apps_run() {
+        for path in [super::OFFER_DATA_PATH, super::CUSTOM_OS_DATA_PATH, super::SAVED] {
+            let name = path.strip_prefix("/data/").unwrap();
+            assert!(name == "agent" || name.starts_with("agent."), "{path}: another owner's name");
+        }
+        let tmp = include_str!("../manifest.txt").lines().find_map(|l| l.strip_prefix("tmp:")).unwrap();
+        assert!(tmp.split_whitespace().any(|n| super::OFFER_TMP_PATH == format!("/tmp/{n}")), "the manifest does not name the offer's file");
+        assert_eq!(super::custom_os_value(r#"{"mac_name":"Studio Mac","title":"Blue Home"}"#, "").as_deref(), Some("Studio~Mac|Blue~Home"));
+        assert_eq!(super::custom_os_value(r#"{"mac_name":"Studio Mac","title":"Blue Home"}"#, "|b").as_deref(), Some("Studio~Mac|Blue~Home|b"));
+        assert_eq!(super::custom_os_value("not json", ""), None);
+        // a value over 64 bytes is refused whole: long names are cut instead
+        let long = super::custom_os_value(&serde_json::json!({"mac_name": "é".repeat(40), "title": "ü".repeat(60)}).to_string(), "").unwrap();
+        assert_eq!((long.len(), long.split('|').map(|w| w.chars().count()).collect::<Vec<_>>()), (63, vec![16, 15]));
+        let offer = super::StagedOffer::from_json(&serde_json::json!({"offer_id": "o", "kind": "os", "state": "installing", "pct": 100, "title": "A title of more than forty-eight characters, spelled out"}), "").unwrap();
+        assert_eq!(offer.compact_setting(), "os|installing|100|A~title~of~more~than~forty-eight~characters,~s");
+        assert!(super::overlay_active("enrolled=1 mac=StudioMac arch=aarch64 base=00 probation=0 active=home:7 rollbacks=0"));
+        assert!(!super::overlay_active("enrolled=1 mac=StudioMac arch=aarch64 base=00 probation=0 active=none rollbacks=0"));
+        assert!(!super::overlay_active("error"));
+    }
+
+    #[test]
     fn staged_app_offer_matches_install_and_dismiss_clears_installing_state() {
         use serde_json::json;
         let (mut a, rx, mut mac_s, _, _, _) = connected_agent();
@@ -3803,7 +3962,7 @@ pub(crate) mod tests {
         assert!(!offer.matches_app_install("other_slug", "Other", Some("other-id")));
 
         // Transition to installing (20%) and verify offer_dismiss clears it immediately.
-        a.accept_staged_offer();
+        a.accept_staged_offer(false);
         assert_eq!(a.staged_offer.as_ref().unwrap().state, "installing");
         assert!(!a.staged_offer.as_ref().unwrap().matches_app_install("focustimer", "Focus Timer", None),
             "a build installed meanwhile is not this offer");
@@ -3814,6 +3973,14 @@ pub(crate) mod tests {
         assert_eq!(a.offer_pub.as_deref(), Some("-"));
         let msgs = drain_json(&rx, &mut mac_s);
         assert!(msgs.iter().any(|m| m["t"] == "dismiss_offer" && m["offer_id"] == "app-pomo-1"));
+
+        // The Mac's reason for a failure is shown whichever field it came in.
+        for (field, why) in [("error", "No phone image to send"), ("message", "The build stopped")] {
+            a.on_json(json!({"t": "staged_offer", "offer_id": "app-pomo-3", "kind": "app", "title": "Pomodoro"}));
+            a.on_json(json!({"t": "offer_status", "offer_id": "app-pomo-3", "state": "failed", field: why}));
+            let offer = a.staged_offer.as_ref().unwrap();
+            assert_eq!((offer.state.as_str(), offer.summary.as_str()), ("failed", why));
+        }
 
         // Dismissing a failed offer also clears it immediately.
         a.on_json(json!({
@@ -3888,7 +4055,8 @@ fn handshake_device_name(emulator: bool) -> &'static str {
 
 const OFFER_DATA_PATH: &str = "/data/agent.offer.json";
 const OFFER_TMP_PATH: &str = "/tmp/.agent-offer.json";
-const CUSTOM_OS_DATA_PATH: &str = "/data/custom_os.json";
+/// (/data/agent.*: the only names in /data the Agent may write, system/sentinel `owns_data`)
+const CUSTOM_OS_DATA_PATH: &str = "/data/agent.custom_os.json";
 const OFFER_KEY: &str = "agent.offer";
 const CUSTOM_OS_KEY: &str = "agent.custom_os";
 /// Matches `runtime/open/overlay.rs:staging_path("/apps/agent")`.
@@ -3909,14 +4077,6 @@ fn parse_overlay_status(raw: &str) -> (bool, String) {
     (enrolled, base)
 }
 
-/// Whether this handset has an inactive A/B boot slot suitable for custom OS OTA (`slot >= 2`).
-fn custom_os_ota_supported() -> bool {
-    violet::fields(&violet::sys("update info"))
-        .get("slot")
-        .and_then(|v| v.parse::<u64>().ok())
-        .is_some_and(|sectors| sectors >= 2)
-}
-
 /// Target hardware board advertised in PhoneLink `hello` (`fogona`, `pure`, or `qemu`).
 fn board_name(emulator: bool) -> &'static str {
     if let Some(b) = option_env!("VIOLET_BOARD") {
@@ -3931,6 +4091,14 @@ fn board_name(emulator: bool) -> &'static str {
     } else {
         "pure"
     }
+}
+
+/// A shared setting's value is one word of at most 64 bytes (runtime/open/device.rs `sys_set`):
+/// `head`, `title` and `tail`, the title cut to what fits.
+fn setting_value(head: &str, title: &str, tail: &str) -> String {
+    let mut title = encode_setting_token(title, 48);
+    while head.len() + title.len() + tail.len() > 64 && title.pop().is_some() {}
+    format!("{head}{title}{tail}")
 }
 
 fn encode_setting_token(s: &str, max_chars: usize) -> String {
@@ -3959,12 +4127,20 @@ pub(crate) struct StagedOffer {
     pub title: String,
     pub summary: String,
     pub mac_name: String,
-    /// `"ready"`, `"installing"`, or `"failed"`.
+    /// `"building"`, `"ready"`, `"installing"` or `"failed"`; of a whole system also `"approving"`,
+    /// `"verifying"`, `"restart_ready"`, `"trying"`, `"rolled_back"`, `"went_back"` and
+    /// `"unreachable"` (os_install.rs).
     pub state: String,
     pub pct: u8,
     pub base_version: Option<u32>,
     pub local_seq: Option<u64>,
     pub requires_restart: bool,
+    /// The owner asked for it on this phone.
+    pub accepted: bool,
+    /// Home may offer to try a whole system first: the Mac says the build knows how, and this phone does.
+    pub can_try: bool,
+    /// The owner asked for that.
+    pub as_try: bool,
 }
 
 impl StagedOffer {
@@ -3973,7 +4149,8 @@ impl StagedOffer {
         if offer_id.is_empty() {
             return None;
         }
-        let raw_kind = v["kind"].as_str().unwrap_or("app").trim().to_string();
+        // (`raw_kind`: our own file's, see `to_json`; the Mac has only "kind")
+        let raw_kind = v["raw_kind"].as_str().or(v["kind"].as_str()).unwrap_or("app").trim().to_string();
         let kind = match raw_kind.as_str() {
             "os" | "os_overlay" | "os_full" => "os".to_string(),
             _ => "app".to_string(),
@@ -3993,9 +4170,8 @@ impl StagedOffer {
             .unwrap_or(default_mac)
             .to_string();
         let state = match v["state"].as_str().unwrap_or("ready") {
-            "building" => "building".to_string(),
-            "installing" => "installing".to_string(),
-            "failed" => "failed".to_string(),
+            s @ ("building" | "installing" | "failed") => s.to_string(),
+            s @ ("approving" | "verifying" | "restart_ready" | "trying" | "rolled_back" | "went_back") if raw_kind == "os_full" => s.to_string(),
             _ => "ready".to_string(),
         };
         let pct = v["pct"].as_u64().unwrap_or(0).min(100) as u8;
@@ -4017,6 +4193,10 @@ impl StagedOffer {
             base_version,
             local_seq,
             requires_restart,
+            accepted: v["accepted"] == true,
+            // (the Mac's 1, or our own file's)
+            can_try: v["can_try"] == 1 || v["can_try"] == true,
+            as_try: v["try"] == true,
         })
     }
 
@@ -4034,7 +4214,23 @@ impl StagedOffer {
             "base_version": self.base_version,
             "local_seq": self.local_seq,
             "requires_restart": self.requires_restart,
+            "accepted": self.accepted,
+            "can_try": self.can_try,
+            "try": self.as_try,
         })
+    }
+
+    /// The phone was back in the system from before: the new one did not start, or was only tried.
+    pub(crate) fn went_back(&self) -> bool {
+        matches!(self.state.as_str(), "rolled_back" | "went_back")
+    }
+
+    /// `accept_offer`, with whether it is only to be tried.
+    fn saying_try(&self, mut accept: Value) -> Value {
+        if self.as_try {
+            accept["try"] = json!(1);
+        }
+        accept
     }
 
     /// True when an incoming app install (`install` / `install_end`) is this staged app offer's: by its `offer_id`, or
@@ -4052,13 +4248,7 @@ impl StagedOffer {
 
     /// Compact ephemeral setting value `KIND|STATE|PCT|TITLE` (whitespace-free).
     pub(crate) fn compact_setting(&self) -> String {
-        format!(
-            "{}|{}|{}|{}",
-            self.kind,
-            self.state,
-            self.pct.min(100),
-            encode_setting_token(&self.title, 48)
-        )
+        setting_value(&format!("{}|{}|{}|", self.kind, self.state, self.pct.min(100)), &self.title, "")
     }
 
     pub(crate) fn load_persisted() -> Option<Self> {
@@ -4102,34 +4292,35 @@ fn persist_custom_os(
         "local_seq": local_seq,
     });
     let _ = std::fs::write(CUSTOM_OS_DATA_PATH, payload.to_string());
-    let val = format!(
-        "{}|{}",
-        encode_setting_token(mac_name, 32),
-        encode_setting_token(title, 40)
-    );
-    let _ = violet::sys(&format!("set {CUSTOM_OS_KEY} {val}"));
 }
 
-fn clear_custom_os() {
-    let _ = std::fs::remove_file(CUSTOM_OS_DATA_PATH);
-    let _ = violet::sys(&format!("set {CUSTOM_OS_KEY} -"));
+/// What an `offer_status` says in words: the Mac puts a failure in "error", progress in "message".
+fn said(v: &Value) -> Option<String> {
+    ["message", "error"].iter().filter_map(|k| v[*k].as_str()).map(str::trim).find(|s| !s.is_empty()).map(String::from)
 }
 
-fn hydrate_custom_os_setting() {
-    if let Ok(raw) = std::fs::read_to_string(CUSTOM_OS_DATA_PATH) {
-        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-            let mac = v["mac_name"].as_str().unwrap_or("Your Mac");
-            let title = v["title"].as_str().unwrap_or("Personal build");
-            let val = format!(
-                "{}|{}",
-                encode_setting_token(mac, 32),
-                encode_setting_token(title, 40)
-            );
-            let _ = violet::sys(&format!("set {CUSTOM_OS_KEY} {val}"));
-            return;
-        }
+/// The `agent.custom_os` value, `MAC|TITLE`, for a build's record (its mac_name and title), or
+/// with `|SLOT` as its `tail` for a whole system in that boot slot (`Agent::os_label`).
+fn custom_os_value(raw: &str, tail: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(raw).ok()?;
+    let mac = v["mac_name"].as_str().unwrap_or("Your Mac");
+    let title = v["title"].as_str().unwrap_or("Personal build");
+    let mut mac = encode_setting_token(mac, 32);
+    while mac.len() > 32 {
+        mac.pop();
     }
-    let _ = violet::sys(&format!("set {CUSTOM_OS_KEY} -"));
+    Some(setting_value(&format!("{mac}|"), title, tail))
+}
+
+/// The runtime's answer about the Mac's apps; its one refusal the owner can do something about, in words.
+fn in_words(answer: &str) -> String {
+    if answer == "error trying a system" { format!("error {}", os_install::TRYING) } else { answer.into() }
+}
+
+/// Does `overlay status` name an app of the Mac's that runs in place of the image's
+/// (`active=none`, or `active=home:7,...`)?
+fn overlay_active(status: &str) -> bool {
+    violet::fields(status).get("active").is_some_and(|v| v != "none")
 }
 
 /// What Display is told of the agent's island and liquid (runtime/open/trusted_ui.rs

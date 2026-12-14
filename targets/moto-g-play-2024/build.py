@@ -348,7 +348,23 @@ def make_vrk(path):
     path.write_bytes(blob)
 
 
+def usb_test_defines(environ):
+    """VIOLET_TEST_USB_PROMPTS=1, for test images only (usb_access.h): with USB access on, a
+    computer may also see and answer the phone's own questions and its passcode pad. The image
+    carries a mark, and the release key signs none that has it (tools/ota_bundle.py)."""
+    value = environ.get("VIOLET_TEST_USB_PROMPTS", "")
+    if value in ("", "0"):
+        return []
+    if value != "1":
+        raise SystemExit(f"VIOLET_TEST_USB_PROMPTS is 1 or unset, not {value!r}.")
+    if environ.get("VIOLET_RELEASE") == "1":
+        raise SystemExit("VIOLET_TEST_USB_PROMPTS is for test images. A release never has it.")
+    print("TEST IMAGE: a computer can answer this phone's own questions. Do not carry it.")
+    return ["-DFOGONA_USB_TEST_PROMPTS"]
+
+
 def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmware=None, speaker_acdb=None, speaker_profile=None, audio_bench=False, cores=8, fp_probe=False, fp_service=False, fp_radio_raw=None, gpu_firmware=None, gpu_zap_dir=None, ipa_firmware=None, firmware_source="ufs", allow_any_signed_modem=True, initfs_layout="auto"):
+    usb_test = usb_test_defines(os.environ)
     touch_fw_path = touch_path()
     touch_bytes = require_touch(touch_fw_path)
     if firmware_source not in ("ufs", "embed"):
@@ -398,6 +414,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         "-DVIOLET_QEMU",
         "-DVIOLET_FOGONA",
         f"-DVIOLET_FOGONA_TIMEOUT_SEC={timeout_sec}",
+        *usb_test,
     ]
 
     def run(cmd, **kwargs):
@@ -566,7 +583,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
             os.environ.pop("VIOLET_UPDATE_URL", None)
         try:
             from build_initfs import main as build_initfs
-            build_initfs(initfs_path, arch=ARCH, bundle_python=True, compress=True)
+            build_initfs(initfs_path, arch=ARCH, bundle_python=True, compress=True, board="play")
         finally:
             if saved_skip is None:
                 os.environ.pop("VIOLET_OPEN_SKIP", None)
@@ -881,6 +898,8 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
 
     image_bytes = image_bytes[:72] + hashlib.sha256(image_bytes).digest() + image_bytes[104:]
     verify_touch(image_bytes, touch_bytes)
+    if (b"VIOLETUSBTESTIMAGE" in image_bytes) != bool(usb_test):
+        raise SystemExit("Only a test image has usb_access.h's FG_USB_TEST_MARK, and each has it.")
     pack_boot_v4(image_bytes, boot_img, ramdisk_bytes=ramdisk_bytes)
     pack_empty_init_boot_v4(out / "empty_init_boot.img")
     print(

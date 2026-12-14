@@ -96,6 +96,10 @@ build/sel4/fogona/fogona-host log
 build/sel4/fogona/fogona-host status
 ```
 
+`log`, and `status` in full, need [USB access](#usb-access) on the phone; so do the
+Wi-Fi counters below. When an image does not reach Home, where that is turned on,
+build it as a [test image](#usb-access) to read its log and faults.
+
 For Wi-Fi trials, use `fogona-host wifi-health`. It requests only the radio
 stage, last AP disconnect reason, modem state change count, packet counters, per-boot totals for each event type, and
 the last 16 Wi-Fi events. Totals continue accumulating after older events
@@ -127,7 +131,7 @@ python3 targets/moto-g-play-2024/wifi_soak.py --location "$FOGONA_LOCATION" --se
 
 The observer reads only `wifi-health` and prints one JSON summary of changes since the first sample. `group_reply_submissions` counts submitted replies. The optional sticky `wifi_gtk_install_seen` flag records a firmware-confirmed group install on a previously unused group index after authorization. Only a 0-to-1 transition between continuous samples of the same connected lease dates a confirmation. An initial 1 is historical. A missing or unchanged flag leaves later rotations unverified. Keepalive submissions count firmware configuration requests. RX/TX progress indicates Radio activity; application RTT and packet delivery need a separate traffic test.
 
-Exit 0 indicates sampled stability, 1 an observed failure, and 2 incomplete evidence. Stage 6 and an existing DHCP success are required. Missing reads, gaps over two intervals, counter decreases and a new lease interrupt continuity. An entirely idle trace with no advancing data or rekey counters cannot establish fresh activity. The USB page has no boot identifier; a reset that recreates every sampled counter between polls is undetectable.
+Exit 0 indicates sampled stability, 1 an observed failure, 2 incomplete evidence, and 4 that the phone refused at the start (turn on USB access). On a phone with a passcode, keep it unlocked for the whole soak: a read refused later is counted as `usb_access_refused`. Stage 6 and an existing DHCP success are required. Missing reads, gaps over two intervals, counter decreases and a new lease interrupt continuity. An entirely idle trace with no advancing data or rekey counters cannot establish fresh activity. The USB page has no boot identifier; a reset that recreates every sampled counter between polls is undetectable.
 
 The regular `status` command also reads application logs.
 
@@ -182,7 +186,9 @@ conflicting slot maps, missing backup metadata and damaged checksums.
 Start with [guided setup](../../docs/fogona-factory-and-repair.md#new-dedicated-units)
 using `./violet-moto setup` before changing storage. Run its `check-volume` step
 after logical allocation and before any userdata claim. Verify both firmware sets and handle any blank B firmware
-while Android A is still available. On an existing Violet, use the read-only audit
+while Android A is still available. Stock on the June 2025 `U1TF34.100-35-14` build uses the same
+command with `--avbtool` and [its own steps](../../docs/fogona-factory-and-repair.md#unused-stock-on-the-june-2025-build).
+On an existing Violet, use the read-only audit
 first and preserve its storage.
 
 Use this layout before the first VioletOS boot on a phone whose owner has
@@ -501,8 +507,95 @@ results, see the [storage migration record](storage-migration.md#handset-verific
 
 Use a temporary timed boot for handset testing. Capture USB status around a
 physical press and release on Settings, then confirm the Settings launch in
-the Open Runtime log. The host’s `touch` command injects input and masks the
-physical panel for the rest of that boot.
+the Open Runtime log. The host’s `touch` command needs [USB access](#usb-access);
+the panel goes on working beside it.
+
+### USB access
+
+A computer on the cable can look at the screen, touch it, read the logs and
+install apps only while **Settings › USB access** is on. It is off on every
+image. Display asks for it on its own screen, with the passcode where there is
+one; turning it off asks nothing and takes effect at the next request. Storage
+keeps it in the sealed key block ([crypt](../../services/storage/README.md)),
+so after a restart it counts once `/data` is open. While it is on the status
+band shows a USB mark.
+
+| | Off, or not known yet | On | On, with a passcode pad or a system question up |
+|---|---|---|---|
+| Finding the phone, restart, restart to bootloader (0x5e, 0x5f) | yes | yes | yes |
+| Status (0x51) | a short health text | all of it | all but touch, motion, microphone and the display's frame counters |
+| Wi-Fi counters (0x57), kernel log (0x52) | no | yes | yes |
+| Installing apps and files (0x48–0x4b) | no, see below | yes | yes |
+| Audio bench (0x4e), fingerprint service (0x56) | no | yes | yes |
+| The screen (0x55) and touches (0x54) | no | yes | no |
+| Enrolling, confirming or erasing a fingerprint (0x56 with 2, 6, 7) | no | no | no |
+
+With a passcode, a locked phone counts as off until it is unlocked; without one
+the phone never locks. The short status has `usb_access` (0 off or not known, 1
+on, 2 on and waiting for the phone to be unlocked), `usb_private` (1 while a
+system question is up), `healthy` (the supervisor's first health check passed)
+and `usb_test_image`.
+
+A phone nobody has set up (no passcode, no paired Mac, `/data` open) takes its
+two publishing keys, `/data/.publish-key` and `/data/.publish-code`, once each
+(the same key again is taken too, in case the cable went before the phone's answer),
+so a station can provision it before it is handed over. Right after a flash
+`fogona-host` waits for the phone to start, for at most a minute. A phone that is
+set up, or has a key, takes a new one only with USB access on.
+
+When the phone refuses, `fogona-host` ends with **exit code 4** and says what to do:
+
+| Standard error | When |
+|---|---|
+| `USB access is off. On the phone: Settings, USB access, then Allow. If it is on already, unlock the phone once.` | off, or on and not unlocked since the phone started |
+| `The phone is locked. Unlock it and try again.` | on, with a passcode, locked |
+| `The phone is showing its passcode pad or a question. Answer it on the phone first.` | `touch`, `screenshot` |
+| `Fingerprints are added and removed on the phone: Settings, Fingerprint.` | `fp enrol`, `fp delete`, `fp clear` |
+| `This phone is already set up or has a key. …` / `The phone is still starting. …` | a publishing key |
+| `The phone refused that just now. Try again.` | it changed while the request ran |
+
+`status` itself always works (exit code 0); while access is off it prints the short
+text and, on standard error, the first or second line above. `violet-moto`,
+`tools/moto.py`, `tools/violet_dev.py`, `tools/locomo_usb_sync.py` (and the Mac app's
+USB music sync, which runs it), the eval and soak scripts and `moto-package` pass the
+same sentences on ([usb_access.py](../../tools/usb_access.py), host tests in
+[test_usb_access.py](../../tools/test_usb_access.py)). An image from before this
+answers everything, as it did. After a restart `tools/moto.py` and
+`tools/violet_dev.py handset` take `healthy 0x1` and no faults for an answer when
+they may not read the log, and say that Home was not checked. `tools/moto.py install`
+then writes the image only with `--seen-home`: you saw Home on the phone.
+
+Home and Settings also have keys of their own about the system: **Install** and
+**Try it first** on an offer, the official update, **Keep** and **Go back**. None is
+accepted within a minute of a touch from the cable, or of the cable letting go of
+a finger it held (`error touch the phone`); the app then asks for a tap by hand a
+minute later, on the card that was tapped or, in Settings, by the key’s name. **Go back now**, for a system that is only tried, says the same,
+though it is an ordinary restart, which a computer may ask for anyway. What
+Display asks afterwards, to install, try, keep or go back, the cable neither
+sees nor answers.
+
+The USB worker makes one check for every vendor request
+([usb_access.h](usb_access.h)), against a word Display writes in its status
+page before it draws a pad or a question. A screen row is checked again after
+it is copied, and an install again as it is handed over; the Open Runtime then
+checks it on its own. A blank or unknown word, a Display that has not started
+and a supervisor that is stopping all mean off. The host tests are
+[usb_access.rs](../../tests/integration/scenarios/usb_access.rs).
+
+**Test images only.** `VIOLET_TEST_USB_PROMPTS=1` builds an image in which, with
+USB access on, a computer can also see and answer the phone's own questions and
+its passcode pad. The build says so, the status says `usb_test_image 0x1`, and
+the build refuses it with `VIOLET_RELEASE=1`. The image carries a mark: the
+release key does not sign it ([ota_bundle.py](../../tools/ota_bundle.py)), and
+`tools/publish_ota.py` puts it on no channel but `test`. `./violet-moto` builds one
+for the command at hand and does not keep it for the next. Use it on a bench phone
+that nobody carries.
+
+It is also the way to see why an image never gets as far as Home: until Display has
+started, `fogona-host log` and the whole fault record (`last_fault0`–`5`,
+`open_fault0`–`5` in `status`) answer on a test image with USB access off. Any other
+image says only `healthy 0x0` and the first word of each fault. Build the same
+sources with the option and start the image from memory.
 
 ### Installed-boot USB diagnostics
 
@@ -527,6 +620,13 @@ connection-complete events and setup packets. `usb_cmd_error` saves the first
 failed endpoint command. Bits 31–24 contain the endpoint, bits 19–16 contain
 the command, and bits 15–12 and 10 contain the DWC3 status and busy flag.
 The trace holds only numeric boot state.
+
+When the computer drops a request half way, the phone ends that transfer and
+waits for the next request ([usb_ep0.h](usb_ep0.h)). If the controller refuses
+that four times in two seconds, the phone resets its USB controller: the Mac
+sees it leave and come back, and the upper half of `usb_reinit` counts it.
+In `usb_ep0`, bits 8 and 9 are the transfers under way, bits 16–19 the stage of
+the request, and bits 20–27 and 28 up the last transfer index of EP0 OUT and IN.
 
 If the installed image shows Home while the Mac sees no USB device, note
 whether a finger tap opens Settings. After a warm return to bootloader
@@ -601,7 +701,7 @@ serving diagnostics. In `fogona-host status`, `reboot_error` is 1 when Power
 is unavailable and 2 when the preparation call fails.
 
 To verify a temporary build, boot it with Fastboot, wait for Home in
-`fogona-host status`, then run `fogona-host reboot-bootloader`. Confirm the
+`fogona-host status` (for `healthy 0x1` while USB access is off), then run `fogona-host reboot-bootloader`. Confirm the
 same handset returns in `fastboot devices` and answers `getvar product` with
 `fogona`. The USB acknowledgment alone establishes only that the command
 reached the handset.
@@ -611,7 +711,7 @@ and the [PMIC restart-reason encoding](https://github.com/MotorolaMobilityLLC/ke
 
 ### Installing apps over USB
 
-`fogona-host bundle-push=NAME[:TITLE] < FILE.vbdl` installs a VBDL1 bundle
+With [USB access](#usb-access) on, `fogona-host bundle-push=NAME[:TITLE] < FILE.vbdl` installs a VBDL1 bundle
 into `/apps/NAME`, as `moto-package bundle-push` does on the Moto G Pure:
 
 ```sh
@@ -659,12 +759,114 @@ copy second, and flushes and rereads each change. It checks both header
 and entry CRCs. An interrupted update can resume from the valid copy.
 The data volume stays on LUN 4. In USB status, `mark_attempts` counts
 requests. `mark_result` is 0 before a request finishes, 1 for an already
-healthy slot, 2 for a completed write, and 3 for a refused or failed mark.
+healthy slot, 2 for a completed write, 3 for a refused or failed mark, and 4
+for a try that ran well and was left unmarked.
 
 On November 30 the first installed mark changed both GPT copies. Bootloader
 Fastboot reported `slot-successful:b: yes` and six retries. After another
 normal boot, Storage reported result 1 and Fastboot still reported six
 retries. Slot A also remained successful.
+
+## Trying a system first
+
+A system that its owner only tries (`update ask try`) is switched to like any
+other, with two bytes written differently: its slot gets one boot try
+(byte 54 is `0x0f`, not `0x37`) and the proven slot priority 1, not 2
+([slot_health.rs](slot_health.rs) `TRY_ATTR`). Its first start spends the try.
+The bootloader finds none left at the next one, makes the slot unbootable and
+starts the other slot, with no code of VioletOS involved.
+
+Every switch moves `bBootLunEn` before it writes the records. If the records
+name another slot than the one whose bootloader runs, that bootloader ignores
+the successful bit, uses up the named slot’s tries in resets, and then gives it
+seven tries and starts it: a try would no longer go back by itself. A switch
+that fails puts the boot LUN back, unless the new slot’s record is written
+already.
+
+A start is a try while the running slot is active, not successful and has at
+most one try left, and the other slot is successful, not active and has
+priority 1. Every other switch writes priority 2, a kept slot is successful,
+and the bootloader gives a slot it goes back to seven tries and clears its
+successful bit, so it is on trial itself until its next mark.
+
+The supervisor’s mark request then writes nothing and answers “held”. If the
+other slot’s record cannot be read, it fails rather than marks, and
+`update info` answers an error, not that the system is kept. The owner’s
+yes on Display marks the slot as above, and both GPT copies are read back.
+[USB access](#usb-access) is in the key block, which belongs to no slot: both
+systems have one switch, and a change made during a try stays after going back.
+That holds between systems that have the switch. One built before it does not
+look at it and answers the cable as before, and clears the setting when it is
+unlocked with a passcode: back on this one, USB access is off until it is turned
+on again. `tools/owner_os.py source` therefore says `tries` only of a checkout
+that has both.
+
+- An older system knows no tries and marks itself, so it stays without asking.
+  The other slot is untouched, and Settings still goes back.
+- A start in the bootloader’s charger mode ignores tries: a phone that was off
+  and is started by its charger may start the tried system once more.
+- After going back, updates are refused for about 20 s, until the mark.
+
+On screen, Home’s sheet for a system from the Mac has *Try it first*, and its
+card and Settings > Updates have *Keep* while it is tried. They go by
+`update info` (`try=checking`, then `try=on` once it can be kept). What the
+owner sees is in the
+[developer guide](../../docs/developing-on-your-violet.md#try-it-first), and what
+the phone tells the Mac in the
+[protocol](../../docs/agent-protocol.md#a-system-from-the-mac).
+
+`tests/integration/storage/fogona_slot.rs` checks the records with the power
+cut at every write, and `tests/integration/scenarios/try_first.rs` the phone.
+One try and priority 1 come from reading the bootloader’s code and have not
+been tried on a handset yet.
+
+## Going back by itself
+
+The bootloader spends one try per start of a slot that is not marked, so a
+trial that hangs must reset the phone. The AP watchdog (`0x0f017000`) does
+that in every build:
+
+1. [loader.c](loader/loader.c) arms it first, with a 30 s bite, and serves it
+   with every line it logs. It reads the bite time back and leaves the
+   watchdog off if the register did not keep it (`loader: wdt bite 0x0`).
+   Steps that arm the watchdog for themselves (`ufs_fw.c`,
+   `wlan/bootstrap.c`, `fp_probe.c`) leave it armed if the loader did.
+2. The supervisor's health check serves it every 100 ms, not the timekeeper,
+   which would go on if the supervisor were stuck.
+3. The mark switches it off for good, about 20 s after the components start,
+   and so does a try that would have been marked then (`mark_result` 4).
+   So does a refused mark if the slot is not known to be on trial, as for a
+   RAM trial. On a known trial a refused mark (a disk that cannot be written)
+   leaves it on: Storage is asked again, and the limit below ends the start.
+
+The one time limit is 15 minutes from the first health check, over all
+restarts of the components, and only if the running image was found in a slot
+not yet marked. The loader looks while it reads the modem’s firmware from UFS
+(`ufs_fw: slot on trial`, `slot_trial` in the handoff page), so a Storage that
+cannot open the disk does not hide a trial. Storage looks too, before it opens
+the data volume, for builds without that firmware. A marked slot, a RAM trial
+or slot tables that neither can read have no limit.
+A system whose Open Runtime was stopped after repeated faults is never
+marked, so on a trial the limit ends it too.
+[trial_watchdog.h](trial_watchdog.h) holds the decision, and
+`tests/integration/scenarios/corewait.rs` checks it.
+
+It is not served for life, because then every long wait of the supervisor
+(the digest of an update, a flush, a sleep added later) could reset a phone
+that works. A kernel halt resets through PSCI in any case. The price is that
+a marked system that freezes later stays frozen, and so does a try; holding
+Power restarts it, and a try then goes back.
+
+`--timeout-sec` builds serve it from the timekeeper with a 12 s bite and
+never switch it off.
+
+In USB status, `watchdog_on` is the timer’s enable bit and `slot_trial`
+whether the loader or Storage found the slot on trial. The loader logs its whole time
+(`loader: ms`) and its longest time without a line (`loader: quiet ms`),
+which must stay well below 30,000.
+
+The 30 s bite, the loader’s times and the return to the other slot have not
+been tried on a handset yet; a 12 s bite has.
 
 ## Physical volume buttons
 

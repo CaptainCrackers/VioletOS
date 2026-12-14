@@ -27,11 +27,14 @@
 //!     8  generation (u64)  16 failed attempts since the last good one
 //!    20  flags (bit 0: a passcode is set; bit 1: it is not digits only,
 //!        so the lock screen opens on the keyboard)
-//!    24  PBKDF2 iterations 28 zero
+//!    24  PBKDF2 iterations
+//!    28  bit 0: USB access is on (`set_access`; the rest zero)
 //!    32  PBKDF2 salt[16]   48 kek salt[16]
 //!    64  wrapped volume key[32]
 //!    96  wrap tag[32]: HMAC under the wrap tag key of bytes 0..8, 20..28 and
 //!        32..96. It verifies only with the right root key and passcode.
+//!        Bytes 28..32 are the seal's alone, so USB access changes without
+//!        the passcode, and not without the root key.
 //!   128  seal[32]: HMAC under the seal key of bytes 0..128. It needs the
 //!        root key only, so the attempt counter is counted, sealed and
 //!        flushed before a passcode is tried.
@@ -131,6 +134,9 @@ pub struct Params {
     pub failures: u32,
     pub pin_salt: [u8; 16],
     pub pin_iterations: u32,
+    /// USB access is on (Settings > USB access). For the owner of an open
+    /// volume only: mount.rs reports it in no other state.
+    pub usb: bool,
 }
 
 /// A new passcode: its PBKDF2 value and the parameters that produced it.
@@ -181,6 +187,7 @@ impl Throttle {
 
 const FLAG_PIN: u32 = 1;
 const FLAG_ALNUM: u32 = 2;
+const ACCESS_USB: u32 = 1;
 const SEALED: usize = 128;
 
 #[derive(Clone, Copy)]
@@ -189,6 +196,8 @@ struct Block {
     failures: u32,
     flags: u32,
     pin_iterations: u32,
+    /// ACCESS_USB or 0 (an earlier build's block has 0 here).
+    access: u32,
     pin_salt: [u8; 16],
     kek_salt: [u8; 16],
     wrapped: [u8; 32],
@@ -233,6 +242,7 @@ impl Block {
         s[16..20].copy_from_slice(&self.failures.to_le_bytes());
         s[20..24].copy_from_slice(&self.flags.to_le_bytes());
         s[24..28].copy_from_slice(&self.pin_iterations.to_le_bytes());
+        s[28..32].copy_from_slice(&self.access.to_le_bytes());
         s[32..48].copy_from_slice(&self.pin_salt);
         s[48..64].copy_from_slice(&self.kek_salt);
         s[64..96].copy_from_slice(&self.wrapped);
@@ -255,6 +265,7 @@ impl Block {
             failures: word(16),
             flags: word(20),
             pin_iterations: word(24),
+            access: word(28) & ACCESS_USB,
             pin_salt: s[32..48].try_into().unwrap(),
             kek_salt: s[48..64].try_into().unwrap(),
             wrapped: s[64..96].try_into().unwrap(),
@@ -262,7 +273,7 @@ impl Block {
         })
     }
     fn params(&self) -> Params {
-        Params { pin_set: self.flags & FLAG_PIN != 0, alnum: self.flags & FLAG_ALNUM != 0, failures: self.failures, pin_salt: self.pin_salt, pin_iterations: self.pin_iterations }
+        Params { pin_set: self.flags & FLAG_PIN != 0, alnum: self.flags & FLAG_ALNUM != 0, failures: self.failures, pin_salt: self.pin_salt, pin_iterations: self.pin_iterations, usb: self.access & ACCESS_USB != 0 }
     }
     /// Wrap `key` under the root key and, if given, a passcode.
     fn wrap(&mut self, root: &RootKey, key: &VolumeKey, pin: Option<&NewPin>, kek_salt: &[u8; 16]) {
@@ -297,8 +308,8 @@ fn marked(s: &[u8; SECTOR]) -> bool {
     &s[..8] == b"VKB1\x01\0\0\0"
 }
 
-/// Whether two blocks wrap the key the same way (only the generation and
-/// the counter differ).
+/// Whether two blocks wrap the key the same way (only the generation, the
+/// counter and USB access may differ).
 fn same_wrap(a: &Block, b: &Block) -> bool {
     a.flags == b.flags && a.pin_iterations == b.pin_iterations && a.pin_salt == b.pin_salt && a.kek_salt == b.kek_salt && a.wrapped == b.wrapped && a.wrap_tag == b.wrap_tag
 }
@@ -320,7 +331,7 @@ fn blank<B: BlockDev>(dev: &mut B) -> Result<bool, Error> {
 }
 
 /// The newest copy that verifies, the sector the next one goes to, and
-/// whether that other sector already holds the same wrap. A copy that
+/// whether that other sector already holds the same wrap and USB access. A copy that
 /// cannot be read counts as no copy; `Io` only when no copy verifies and
 /// one could not be read.
 fn load<B: BlockDev>(dev: &mut B, seal: &Secret<32>) -> Result<(Block, u64, bool), Error> {
@@ -344,7 +355,7 @@ fn load<B: BlockDev>(dev: &mut B, seal: &Secret<32>) -> Result<(Block, u64, bool
         (None, None) => return Err(if blank(dev)? { Error::Blank } else { Error::Damaged }),
     };
     let best = copies[newest].unwrap();
-    let current = copies[1 - newest].as_ref().is_some_and(|o| same_wrap(o, &best));
+    let current = copies[1 - newest].as_ref().is_some_and(|o| same_wrap(o, &best) && o.access == best.access);
     Ok((best, 1 - newest as u64, current))
 }
 
@@ -385,7 +396,7 @@ pub fn format<B: BlockDev>(dev: &mut B, root: &RootKey, entropy: &mut [u8; 48]) 
         return Err(Error::Small);
     }
     let seal = seal_key(root);
-    let mut block = Block { generation: 0, failures: 0, flags: 0, pin_iterations: 0, pin_salt: [0; 16], kek_salt: salt, wrapped: [0; 32], wrap_tag: [0; 32] };
+    let mut block = Block { generation: 0, failures: 0, flags: 0, pin_iterations: 0, access: 0, pin_salt: [0; 16], kek_salt: salt, wrapped: [0; 32], wrap_tag: [0; 32] };
     block.wrap(root, &key, None, &salt);
     // The old copies (and the reserved sectors) gone and durable before the
     // new block exists. The discard is advice to the medium; its failure
@@ -482,4 +493,22 @@ pub fn set_pin<B: BlockDev>(dev: &mut B, root: &RootKey, old: Option<&PinSecret>
     // In effect from here on; see above for a second copy that fails.
     let _ = store(dev, &seal, &mut block, &mut at);
     Ok(())
+}
+
+/// Turn USB access on or off. Needs the root key and no passcode: who may ask
+/// is the caller's rule (mount.rs: Display, over an open volume).
+///
+/// `Ok` means it is in effect after a restart too. Off is `Ok` only once both
+/// copies say so, so that a newest copy lost later cannot bring "on" back; on
+/// is in effect with the first, as a passcode is. `Err(Io)` means the device
+/// failed and either may be what a restart finds.
+pub fn set_access<B: BlockDev>(dev: &mut B, root: &RootKey, usb: bool) -> Result<(), Error> {
+    let seal = seal_key(root);
+    let (mut block, mut at, _) = load(dev, &seal)?;
+    block.access = if usb { ACCESS_USB } else { 0 };
+    store(dev, &seal, &mut block, &mut at)?;
+    match store(dev, &seal, &mut block, &mut at) {
+        Err(e) if !usb => Err(e),
+        _ => Ok(()),
+    }
 }

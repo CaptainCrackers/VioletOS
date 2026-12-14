@@ -5,7 +5,7 @@
 //! them where the phone's join cannot be built for a host:
 //!
 //!   - runtime/open/mod.rs, syscall.rs, device.rs, sockets.rs, net.rs,
-//!     trusted_ui.rs, data.rs, update.rs and guard.rs reach
+//!     trusted_ui.rs, data.rs and guard.rs reach
 //!     memory at fixed 32-bit addresses (the pool at 0x2000_0000, the
 //!     framebuffer, the shared pages) or seL4 directly, so they are not
 //!     here. `Runtime` below is the stand-in for mod.rs's: it has the fields
@@ -89,6 +89,8 @@ shipped! {
     // World below keeps its own stand-in `Store` for the policy's tests.
     appstore = "../../../runtime/open/appstore.rs";
     bundle = "../../../runtime/open/bundle.rs";
+    // The `update` commands (its steps into the slot are the file bridge's, as on AArch64).
+    update = "../../../runtime/open/update.rs";
     cmsg = "../../../runtime/open/cmsg.rs";
     // runtime/open/mod.rs includes it the same way: the AArch64 call translation.
     arch = "../../../runtime/arch/mod.rs";
@@ -104,6 +106,10 @@ pub use arch::signal64;
 pub use arch::vdso64;
 use vma::{Layout, Vma};
 
+/// What update.rs names of data.rs: the file bridge's steps into the boot slot.
+pub mod data {
+    pub use crate::filebridge::{bridge::proto, data::update};
+}
 pub mod front;
 pub mod life;
 pub mod syscall;

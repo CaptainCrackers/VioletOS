@@ -29,6 +29,8 @@ struct AgentScreen: View {
     /// the agent's one ring: thinking, speaking and resting are the same ring
     @State private var presence = RingEngine()
     @State private var dictationBase = ""
+    /// said in voice chat when nothing could answer: it goes back to the composer
+    @State private var handedBack: String?
     @State private var files: [URL] = []
     @Environment(\.ringPlace) private var ringPlace
     /// whether the end of the conversation is in view; when it is not, a key brings it back
@@ -42,7 +44,7 @@ struct AgentScreen: View {
                 if home {
                     homeView(width: geo.size.width, height: geo.size.height).transition(.opacity)
                 } else {
-                    threadView.transition(.opacity)
+                    threadView(width: geo.size.width).transition(.opacity)
                 }
             }
             .animation(Violet.glide, value: home)
@@ -51,6 +53,7 @@ struct AgentScreen: View {
         .onAppear {
             focused = true
             voice.send = { actions.send($0) }
+            voice.handBack = { handedBack = $0 }
             if PreviewScreen.requested != nil {
                 let args = CommandLine.arguments
                 if args.contains("--voice") { voice.pretend() }
@@ -71,6 +74,15 @@ struct AgentScreen: View {
             guard dictation.listening || !said.isEmpty else { return }
             draft = dictationBase.isEmpty ? said : dictationBase + " " + said
         }
+        // each sentence goes to whoever answers when it is said
+        .onChange(of: voice.phase) { _, now in if now == .listening { voice.send = { actions.send($0) } } }
+        .onChange(of: handedBack) { _, said in
+            guard let said else { return }
+            handedBack = nil
+            draft = draft.isEmpty ? said : draft + " " + said
+            withAnimation(Violet.spring) { sendFeedback = refusal }
+        }
+        .onChange(of: state.failures) { _, _ in voice.unanswered() }
         // in voice chat, the agent's reply is spoken (its words, not its id)
         .onChange(of: lastReply?.id) { _, _ in
             if let reply = lastReply, voice.phase == .thinking { voice.reply(reply.text) }
@@ -86,8 +98,12 @@ struct AgentScreen: View {
 
     // MARK: home
 
+    /// A narrow column gives its margins to the composer, whose key names the model.
+    private static func composerMargin(_ width: CGFloat) -> CGFloat { width < 500 ? 20 : 60 }
+
     private func homeView(width: CGFloat, height: CGFloat) -> some View {
-        let contentWidth = max(0, min(width, Violet.column + 120) - 120)
+        let side = Self.composerMargin(width)
+        let contentWidth = max(0, min(width, Violet.column + 2 * side) - 2 * side)
         let greetingSize: CGFloat = contentWidth >= 460 ? 42 : contentWidth >= 375 ? 34 : contentWidth >= 310 ? 28 : 23
         return VStack(spacing: 0) {
             Spacer().frame(height: suggestedMissionKind == nil ? max(60, height * 0.15) : 62)
@@ -127,8 +143,9 @@ struct AgentScreen: View {
                     .multilineTextAlignment(.center)
                     .padding(.top, 14)
                     .transition(.resolve)
-            } else if !state.canCompose {
-                Text(state.composeHint).font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft).padding(.top, 18)
+            } else if let line = state.canCompose ? state.notice : state.composeHint {
+                Text(line).font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
+                    .multilineTextAlignment(.center).padding(.top, 18)
             }
             if let fix = actions.fix {
                 Button(fix.label, action: fix.run).buttonStyle(Pill(kind: .dark, height: 34)).padding(.top, 10)
@@ -138,8 +155,8 @@ struct AgentScreen: View {
             }
             Spacer()
         }
-        .padding(.horizontal, 60)
-        .frame(maxWidth: Violet.column + 120)
+        .padding(.horizontal, side)
+        .frame(maxWidth: Violet.column + 2 * side)
         .frame(maxWidth: .infinity)
     }
 
@@ -253,7 +270,7 @@ struct AgentScreen: View {
         }
     }
 
-    private var threadView: some View {
+    private func threadView(width: CGFloat) -> some View {
         VStack(spacing: 0) {
             // a mission's card stays at the top, under the bar, while the conversation scrolls under it
             if let mission = state.mission {
@@ -387,7 +404,7 @@ struct AgentScreen: View {
             .animation(Violet.glide, value: voice.on)
             .padding(.bottom, 18)
             .frame(maxWidth: Violet.column)
-            .padding(.horizontal, 60)
+            .padding(.horizontal, Self.composerMargin(width))
             .frame(maxWidth: .infinity)
         }
     }
@@ -505,7 +522,7 @@ struct AgentScreen: View {
                 .padding(.leading, textInset)
                 .transition(.resolve)
         case .proposal(let title, let brief):
-            ProposalCard(title: title, brief: brief, build: actions.build, pair: actions.pair, ask: { actions.send($0) })
+            ProposalCard(title: title, brief: brief, build: actions.build, pair: actions.pair, ask: { if !actions.send($0) { draft = $0 } })
                 .padding(.leading, textInset)
                 .transition(.resolve)
         case .approval(let approval):
@@ -542,14 +559,24 @@ struct AgentScreen: View {
     /// Asks again what you last asked.
     private func tryAgain() {
         for item in state.items.reversed() {
-            if case .message(let user, let text, _, _) = item.kind, user { actions.send(text); return }
+            if case .message(let user, let text, _, _) = item.kind, user {
+                if !actions.send(text) { withAnimation(Violet.spring) { sendFeedback = refusal } }
+                return
+            }
         }
     }
 
     private func send() { deliver(actions.send) }
-    private func queueIt() { deliver(actions.queue) }
+    private func queueIt() { deliver { actions.queue($0); return true } }
 
-    private func deliver(_ go: (String) -> Void) {
+    /// why a message did not go
+    private var refusal: String {
+        let why = state.canCompose ? state.notice ?? "" : state.composeHint
+        return why.isEmpty ? ChatSendRouter.defaultBlockedReason : why
+    }
+
+    /// `go`: false when the message could not go after all, so it stays in the composer.
+    private func deliver(_ go: (String) -> Bool) {
         switch ChatSendRouter.decide(
             draft: draft,
             filePaths: files.map(\.path),
@@ -566,9 +593,13 @@ struct AgentScreen: View {
             suggestedMissionKind = nil
             lastSuggestedDraft = nil
             if dictation.listening { dictation.stop() }
+            let kept = (draft, files)
             withAnimation(Violet.lift) { draft = ""; files = [] }
             dictationBase = ""
-            go(text)
+            if !go(text) {
+                (draft, files) = kept
+                withAnimation(Violet.spring) { sendFeedback = refusal }
+            }
         }
     }
 }

@@ -98,6 +98,78 @@ fn the_image_must_fit_the_slot_and_match_what_was_read_back() {
     assert_eq!(matches(&m, &other), Err(Refusal::Digest));
 }
 
+/// What the supervisor asks of an owner's update, with what Storage holds approved.
+fn owner_verdict(bytes: &[u8], floor: u32, held: Option<&[u8; 32]>) -> Result<ota::Manifest, Refusal> {
+    let m = ota::check_owner(bytes, TARGET, floor, SLOT, sha256, p256)?;
+    ota::approved(bytes, held, sha256).map(|_| m)
+}
+
+#[test]
+fn an_owners_manifest_needs_its_own_approval() {
+    let own = fixture("owner.manifest");
+    let owner = ota::owner_block(&own).unwrap();
+    assert_eq!(owner.name(), "Studio Mac");
+    // The code is the start of the key's SHA-256, in hex.
+    let d = sha256(&owner.key);
+    let code = format!("{:02X}{:02X}-{:02X}{:02X}", d[0], d[1], d[2], d[3]);
+    assert_eq!(std::str::from_utf8(&owner.code(sha256)).unwrap(), code);
+
+    assert_eq!(owner_verdict(&own, 4, None), Err(Refusal::Approval));
+    let held = ota::approval(&own, sha256).unwrap();
+    assert_eq!(held, sha256(&own[..224]));
+    let m = owner_verdict(&own, 4, Some(&held)).unwrap();
+    assert_eq!((m.key_id, m.version, m.image_len), (ota::OWNER_KEY_ID, 4, 5124));
+    // An approval of another manifest, of the same key or not, is none.
+    for other in ["owner-new.manifest", "owner-other-key.manifest", "good.manifest"] {
+        let held = ota::approval(&fixture(other), sha256).unwrap();
+        assert_eq!(owner_verdict(&own, 4, Some(&held)), Err(Refusal::Approval), "{other}");
+    }
+}
+
+#[test]
+fn an_owners_manifest_passes_every_other_check_first() {
+    let held = |m: &[u8]| ota::approval(m, sha256).unwrap();
+    let verdict = |m: &[u8], floor| owner_verdict(m, floor, Some(&held(m)));
+    let own = fixture("owner.manifest");
+    // The running system's version or newer.
+    assert!(verdict(&own, 3).is_ok() && verdict(&own, 4).is_ok());
+    assert_eq!(verdict(&own, 5), Err(Refusal::Version));
+    assert_eq!(verdict(&fixture("owner-old.manifest"), 4), Err(Refusal::Version));
+    assert_eq!(verdict(&fixture("owner-target.manifest"), 4), Err(Refusal::Target));
+    assert_eq!(verdict(&fixture("owner-fogona.manifest"), 4), Err(Refusal::Target));
+    assert_eq!(verdict(&fixture("owner-bare.manifest"), 4), Err(Refusal::Format));
+    // A pinned key's manifest is not an owner's, nor the other way round,
+    // even with a key listed under ID 3.
+    assert_eq!(verdict(&fixture("good.manifest"), 1), Err(Refusal::Format));
+    let listed = [KEYS[0], (ota::OWNER_KEY_ID, ota::owner_block(&own).unwrap().key)];
+    for keys in [KEYS, &listed[..]] {
+        assert_eq!(check(&own, TARGET, keys, 1, SLOT, sha256, p256), Err(Refusal::Key));
+    }
+    // Another key in the place of the one that signed it.
+    let mut swapped = own.clone();
+    swapped[128..224].copy_from_slice(&fixture("owner-other-key.manifest")[128..224]);
+    assert_eq!(verdict(&swapped, 4), Err(Refusal::Signature));
+    // No flip is worth anything: it is refused, or it is not what was approved.
+    for at in 0..512 {
+        let mut bad = own.clone();
+        bad[at] ^= 1;
+        let refused = owner_verdict(&bad, 4, Some(&held(&own)));
+        assert!(refused.is_err(), "byte {at}");
+        if !(198..208).contains(&at) {
+            assert!(!matches!(refused, Err(Refusal::Approval)), "byte {at}");
+        }
+    }
+    for cut in [0, 128, 223] {
+        assert_eq!(ota::owner_block(&own[..cut]), None);
+    }
+    assert!(ota::owner_block(&own[..224]).is_some());
+    for (at, byte) in [(197, 25), (197, 9), (198, 0x1f), (200, 0x7f), (200, 0xc3), (221, b'x')] {
+        let mut bad = own.clone();
+        bad[at] = byte;
+        assert_eq!(ota::owner_block(&bad), None, "byte {at} = {byte:#x}");
+    }
+}
+
 #[test]
 fn the_slot_is_marked_only_after_a_healthy_period_and_retried_until_it_is() {
     use ota::{Mark, MARK_TRIES};

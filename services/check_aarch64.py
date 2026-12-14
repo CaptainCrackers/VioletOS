@@ -209,6 +209,8 @@ def crates(target, out, with_open):
             flags += ["--cfg", "open_runtime"]
         if name == "files":
             flags += ["--cfg", "files_bridge"]
+        if target == "qemu" and name == "audio":
+            flags += ["--cfg", "qemu_vaud"]
         if name == "procmgr":
             # Its heap reports what is free (image/packages/build.py).
             flags += ["--cfg", "heap_free"]

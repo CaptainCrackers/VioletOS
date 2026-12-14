@@ -1,0 +1,333 @@
+diff --git a/server/newer-models.mjs b/server/newer-models.mjs
+new file mode 100644
+index 0000000..1252b52
+--- /dev/null
++++ b/server/newer-models.mjs
+@@ -0,0 +1,21 @@
++// Models released after the saved API-key catalog. As with Terra, each keeps the
++// tool harness of the model it follows and states what its official entry says.
++// The shared default and the phone's own "switch model" tool are unchanged.
++export const NEWER_MODELS={
++ 'gpt-6.2-sol':{follows:'gpt-6.1-sol',name:'GPT-6.2 Sol',description:'Fast, go-to model for coding and everyday work.',effort:'low',context:500000},
++ 'gpt-6.2-astra':{follows:'gpt-6-astra',name:'GPT-6.2 Astra',description:'Complex coding and professional work.',effort:'low',context:272000},
++ 'gpt-6.3-astra':{follows:'gpt-6-astra',name:'GPT-6.3 Astra',description:'The most capable and intuitive model.',effort:'medium',context:272000},
++};
++
++export function withNewerModels(source){
++ const added=[];
++ for(const [slug,model] of Object.entries(NEWER_MODELS)){
++  const template=source.models.find(entry=>entry.slug===model.follows);
++  if(!template||source.models.some(entry=>entry.slug===slug))continue;
++  added.push({...template,slug,display_name:model.name,description:model.description,default_reasoning_level:model.effort,
++   context_window:model.context,max_context_window:model.context,input_modalities:['text','image'],
++   additional_speed_tiers:['fast'],service_tiers:[{id:'priority',name:'Fast',description:'Fast service'}],
++   availability_nux:null,upgrade:null});
++ }
++ return added.length?{...source,models:[...source.models,...added]}:source;
++}
+diff --git a/server/newer-models.test.mjs b/server/newer-models.test.mjs
+new file mode 100644
+index 0000000..1f8867e
+--- /dev/null
++++ b/server/newer-models.test.mjs
+@@ -0,0 +1,43 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import {NEWER_MODELS,withNewerModels} from './newer-models.mjs';
++import {withTerraModel} from './terra-model.mjs';
++import {modelLabel,modelRoute} from './model-switch.mjs';
++import {modelToolDefinitions} from './model-tools.mjs';
++import {taskOptions} from './violet-task-models.mjs';
++
++const levels=['low','medium','high','xhigh','max','ultra'].map(effort=>({effort}));
++const entry=slug=>({slug,visibility:'list',model_messages:{instructions_template:slug+' harness'},tool_mode:'code_mode_only',context_window:1,supported_reasoning_levels:levels,service_tiers:[{id:'priority'}],upgrade:{model:'x'}});
++const source={version:1,models:['gpt-6-luna','gpt-6.1-sol','gpt-6-astra'].map(entry)};
++const names=Object.keys(NEWER_MODELS);
++
++test('each newer model keeps the harness of the model it follows and leaves the others alone',()=>{
++ const before=JSON.stringify(source),updated=withNewerModels(source);
++ assert.equal(JSON.stringify(source),before);
++ assert.deepEqual(updated.models.slice(0,3),source.models);
++ for(const slug of names){
++  const model=updated.models.find(m=>m.slug===slug),from=source.models.find(m=>m.slug===NEWER_MODELS[slug].follows);
++  assert.equal(model.model_messages,from.model_messages);assert.equal(model.tool_mode,from.tool_mode);
++  assert.equal(model.context_window,NEWER_MODELS[slug].context);assert.equal(model.upgrade,null);
++  assert.deepEqual(model.input_modalities,['text','image']);
++ }
++});
++test('a supplied entry is kept, and a model whose template is missing is not added',()=>{
++ const own={...entry('gpt-6.2-sol'),context_window:7},updated=withNewerModels({models:[entry('gpt-6.1-sol'),own]});
++ assert.deepEqual(updated.models.map(m=>m.slug),['gpt-6.1-sol','gpt-6.2-sol']);assert.equal(updated.models[1],own);
++});
++test('the routes are supported at Fast speed, and Ultrafast is still refused',()=>{
++ assert.deepEqual(modelRoute('gpt-6.2-sol'),{model:'gpt-6.2-sol',effort:'low',serviceTier:'priority'});
++ assert.equal(modelLabel(modelRoute('gpt-6.3-astra')),'GPT-6.3 Astra · Medium · Fast');
++ for(const slug of names)assert.throws(()=>modelRoute(slug,'low','ultrafast'));
++});
++test('Violet Agent is offered a newer model only when the key lists it',()=>{
++ const catalog=withNewerModels(withTerraModel(source)).models,all=catalog.map(m=>m.slug);
++ const option=taskOptions(catalog,all).find(o=>o.id==='gpt-6.2-astra');
++ assert.deepEqual(option,{id:'gpt-6.2-astra',name:'GPT-6.2 Astra',efforts:['low','medium','high','xhigh','max'],defaultEffort:'low',serviceTier:'priority'});
++ assert.deepEqual(taskOptions(catalog,['gpt-6-luna']).map(o=>o.id),['gpt-6-luna']);
++});
++test('the phone and watch tool offers the same models as before',()=>{
++ const offered=modelToolDefinitions.find(t=>t.name==='set_task_model').inputSchema.properties.model.enum;
++ for(const slug of names)assert.ok(!offered.includes(slug));
++});
+diff --git a/server/violet-task-models.mjs b/server/violet-task-models.mjs
+new file mode 100644
+index 0000000..7d22079
+--- /dev/null
++++ b/server/violet-task-models.mjs
+@@ -0,0 +1,190 @@
++import crypto from 'node:crypto';
++import {modelLabel,modelRoute} from './model-switch.mjs';
++import {BASETEN_MODEL} from './baseten/gateway.mjs';
++import {CEREBRAS_MODEL} from './cerebras/gateway.mjs';
++import {LOCAL_MODEL} from './local-model.mjs';
++import {DWARFSTAR_MODEL} from './dwarfstar-model.mjs';
++import {isLfmModel} from './lfm-model.mjs';
++
++// Violet Agent's own model for the tasks it sends. It is held by the Mac and
++// sent per connection: nothing here writes task-model.json or ModelSelection.
++export const TASK_MODELS_VERSION=1;
++export const changeModelOnMac='Choose the model for Bro\'s tasks in Violet Agent on your Mac, under Answered by.';
++const EFFORTS=['low','medium','high','xhigh','max'];
++const DAY_MS=24*60*60*1000,RETRY_MS=30*1000;
++
++export function isOpenAiModel(model){return !isLfmModel(model)&&![BASETEN_MODEL,CEREBRAS_MODEL,LOCAL_MODEL,DWARFSTAR_MODEL].includes(model);}
++const accepts=(...route)=>{try{return !!modelRoute(...route);}catch{return false;}};
++const modelName=route=>modelLabel(route).split(' · ')[0];
++
++// Offered = Bro's supported models, AND its live catalog, AND what its key lists.
++export function taskOptions(catalog,accountModels){
++ const listed=new Set(accountModels),options=[];
++ for(const entry of catalog||[]){
++  if(entry.visibility==='hide'||!listed.has(entry.slug)||!isOpenAiModel(entry.slug)||!accepts(entry.slug))continue;
++  const tiers=(entry.service_tiers||[]).map(tier=>tier.id);
++  const serviceTier=[entry.default_service_tier,'priority'].find(tier=>tiers.includes(tier)&&accepts(entry.slug,undefined,tier))||'default';
++  const offered=(entry.supported_reasoning_levels||[]).map(level=>level.effort);
++  const efforts=EFFORTS.filter(effort=>offered.includes(effort)&&accepts(entry.slug,effort,serviceTier));
++  if(!efforts.length)continue;
++  const defaults=modelRoute(entry.slug);
++  options.push({id:entry.slug,name:modelName(defaults),efforts,defaultEffort:[defaults.effort,entry.default_reasoning_level].find(effort=>efforts.includes(effort))||efforts[0],serviceTier});
++ }
++ return options;
++}
++
++export class VioletTaskModels {
++ constructor({shared,catalog,accountModels,now=Date.now}){Object.assign(this,{shared,catalog,accountModels,now});this.options=null;this.checkedAt=null;this.attemptedAt=null;this.checking=null;}
++ // One check at a time, at most every 30 seconds. A failed check keeps the last
++ // good list; with no good list the account is unchecked and nothing is offered.
++ check(refresh=false){
++  if(this.checking)return this.checking;
++  const now=this.now();
++  if(this.attemptedAt!==null&&now-this.attemptedAt<RETRY_MS)return Promise.resolve();
++  if(!refresh&&this.checkedAt!==null&&now-this.checkedAt<DAY_MS)return Promise.resolve();
++  this.attemptedAt=now;
++  this.checking=(async()=>{
++   try{
++    const models=await this.accountModels();
++    if(!models.length)throw Error('The account listed no models');
++    this.options=taskOptions(this.catalog(),models);this.checkedAt=this.now();
++   }catch{/* Reported as an older or missing check time, never as removed models. */}
++   finally{this.checking=null;}
++  })();
++  return this.checking;
++ }
++ state(){
++  const shared=this.shared();
++  const reason=!isOpenAiModel(shared.model)?'provider_conflict':this.options?null:'unchecked';
++  const options=reason?[]:this.options.map(({serviceTier,...option})=>option);
++  const value={shared:{model:shared.model,effort:shared.effort,label:modelLabel(shared).split(' · ').slice(0,2).join(' · ')},options,reason};
++  return {...value,revision:crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0,16)};
++ }
++ async snapshot({refresh=false}={}){
++  await this.check(refresh);
++  const {revision,shared,options,reason}=this.state();
++  return {v:TASK_MODELS_VERSION,revision,checkedAt:this.checkedAt===null?null:new Date(this.checkedAt).toISOString(),shared,options,reason};
++ }
++ capability(){return {v:TASK_MODELS_VERSION,revision:this.state().revision};}
++ problem(route){
++  const {options,reason}=this.state();
++  if(reason)return reason;
++  return options.some(option=>option.id===route.model&&option.efforts.includes(route.effort))?null:'unavailable';
++ }
++ resolve(route){return {model:route.model,effort:route.effort,serviceTier:this.options.find(option=>option.id===route.model).serviceTier};}
++ // One pick. `reason` stays undefined while the account is being checked, then
++ // is null (usable) or final: a rejected pick never turns into another model.
++ choose(route){
++  if(typeof route?.model!=='string'||typeof route.effort!=='string')return {route:null,reason:'invalid',checked:Promise.resolve()};
++  const choice={route:{model:route.model.slice(0,100),effort:route.effort.slice(0,20)},reason:undefined};
++  choice.checked=this.check().then(()=>{choice.reason=this.problem(choice.route);});
++  return choice;
++ }
++}
++
++export function receiveTaskRoute(message,state,send,models){
++ if(message.type!=='violet.task_route')return false;
++ const reply=(status,route,reason)=>send({type:'violet.task_route',v:TASK_MODELS_VERSION,status,route,...(reason?{reason}:{})});
++ const known=message.v===TASK_MODELS_VERSION;
++ if(known&&message.route===null){state.taskRoute=null;reply('set',null);return true;}
++ const choice=state.taskRoute=models.choose(known?message.route:null);
++ void choice.checked.then(()=>{if(state.taskRoute===choice)reply(choice.reason?'rejected':'set',choice.route,choice.reason);});
++ return true;
++}
++
++const sameRoute=(a,b)=>a.model===b.model&&a.effort===b.effort&&a.serviceTier===b.serviceTier;
++function refusal(reason,choice){
++ let name='the chosen model';try{name=modelName(modelRoute(choice.route.model));}catch{}
++ if(reason==='busy_timeout')return 'Bro was busy with another task, so this did not run. Send it again when Bro is free.';
++ if(reason==='start_failed')return 'Bro could not start this task, so it did not run. Send it again.';
++ if(reason==='unchecked')return 'Bro could not check which models it can use, so this did not run. Choose Refresh models in Violet Agent on your Mac, then send it again.';
++ if(reason==='provider_conflict')return 'Bro\'s own setting is not an OpenAI model, so '+name+' cannot run this. It did not run. '+changeModelOnMac;
++ return 'Bro cannot use '+name+' right now, so this did not run. '+changeModelOnMac;
++}
++
++// First-in lane for requests that carry a Violet route. Events drain it; the
++// only timer is each request's own deadline. A waiting request is not a voice
++// task yet, so another device's finished turn cannot answer it, and it belongs
++// to the server, so it outlives the connection that sent it.
++export class VioletTaskLane {
++ constructor({models,ready,idle,joinable,enqueue,log=()=>{},deadlineMs=60000}){Object.assign(this,{models,ready,idle,joinable,enqueue,log,deadlineMs});this.queue=[];this.turn=null;this.draining=false;}
++ get waiting(){return this.queue.length>0;}
++ // start(item) runs inside the submission queue. refuse(text) records the failure.
++ accept({id,choice,notify,start,refuse}){
++  return new Promise((resolve,reject)=>{
++   const item={id,choice,notify,start,refuse,resolve,reject,route:null,announced:false,started:false,reroute:null};
++   item.timer=setTimeout(()=>this.fail(item,'busy_timeout'),this.deadlineMs);
++   this.queue.push(item);
++   if(!this.ready()||choice.reason){this.fail(item,choice.reason||'start_failed');return;}
++   this.announce();this.drain();
++   if(choice.reason===undefined)void choice.checked.then(()=>{
++    if(choice.reason&&this.queue.includes(item))this.fail(item,choice.reason);
++    this.announce();this.drain();
++   });
++  });
++ }
++ // Either nothing is running, or the running turn is Violet's alone on this route.
++ canRun(item){
++  if(this.idle())return true;
++  return this.joinable()&&!!this.turn&&!this.turn.joined&&!this.models.problem(item.choice.route)&&sameRoute(this.turn.route,this.models.resolve(item.choice.route));
++ }
++ announce(){
++  this.queue.forEach((item,index)=>{
++   if(item.announced||item.choice.reason===undefined||index===0&&this.canRun(item))return;
++   item.announced=true;item.notify({type:'violet.task_waiting',requestId:item.id});this.log({stage:'violet_task',state:'waiting',taskId:item.id});
++  });
++ }
++ drain(){
++  if(!this.ready()){this.close();return;}
++  if(this.draining||!this.queue.length)return;
++  this.draining=true;
++  this.enqueue(async()=>{
++   try{
++    while(this.queue.length&&this.ready()){
++     const item=this.queue[0];
++     if(item.choice.reason===undefined||!this.canRun(item))break;
++     // The shared setting can change after the pick was accepted.
++     const problem=this.models.problem(item.choice.route);
++     if(problem){this.fail(item,problem);continue;}
++     await this.run(item);
++    }
++   }finally{this.draining=false;}
++   this.announce();
++  });
++ }
++ async run(item){
++  this.queue.shift();clearTimeout(item.timer);item.route=this.models.resolve(item.choice.route);
++  let result;try{result=await item.start(item);}catch(error){item.reject(error);return;}
++  if(result.failed)this.report(item,'start_failed');
++  else{
++   const source=result.joined?'running-task':'violet';
++   item.started=true;item.notify({type:'violet.task_started',requestId:item.id,source,route:item.route});
++   this.log({stage:'violet_task',state:'started',taskId:item.id,source,...item.route});
++   if(item.reroute)item.notify(item.reroute);
++  }
++  item.resolve();
++ }
++ report(item,reason){
++  item.notify({type:'violet.task_failed',requestId:item.id,reason});
++  this.log({stage:'violet_task',state:'failed',taskId:item.id,reason});
++ }
++ fail(item,problem){
++  // 'unavailable' is only ever about the model, so nobody is told to change a working one.
++  const reason=['busy_timeout','provider_conflict','unchecked','start_failed'].includes(problem)?problem:'unavailable';
++  clearTimeout(item.timer);this.queue=this.queue.filter(other=>other!==item);
++  // Report first: the stored failure is also spoken or shown by the usual result path.
++  this.report(item,reason);
++  Promise.resolve(item.refuse(refusal(reason,item.choice))).then(item.resolve,item.reject);
++ }
++ close(){for(const item of [...this.queue])this.fail(item,'start_failed');}
++ // dispatch reports every turn it starts or joins; item is null for other origins.
++ beginTurn(item){this.turn=item?{route:item.route,joined:false,items:[item]}:null;}
++ joinTurn(item){if(!this.turn)return;if(item)this.turn.items.push(item);else this.turn.joined=true;}
++ get exclusive(){return !!this.turn&&!this.turn.joined;}
++ rerouted(from,to){
++  for(const item of this.turn?.items||[]){
++   const event={type:'violet.task_rerouted',requestId:item.id,from,to};
++   if(item.started)item.notify(event);else item.reroute=event;
++  }
++ }
++}
+diff --git a/server/violet-task-models.test.mjs b/server/violet-task-models.test.mjs
+new file mode 100644
+index 0000000..ba5bfcd
+--- /dev/null
++++ b/server/violet-task-models.test.mjs
+@@ -0,0 +1,55 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import {BASETEN_MODEL} from './baseten/gateway.mjs';
++import {VioletTaskModels,taskOptions} from './violet-task-models.mjs';
++
++const entry=(slug,efforts,tiers,extra={})=>({slug,visibility:'list',default_reasoning_level:'low',supported_reasoning_levels:efforts.map(effort=>({effort})),service_tiers:tiers.map(id=>({id})),...extra});
++const catalog=[
++ entry('gpt-6.1-sol',['low','medium','high','xhigh','max','ultra'],['priority']),
++ entry('gpt-6.1-terra',['none','low','high'],['priority']),
++ entry('gpt-6-astra',['medium'],['priority','ultrafast'],{default_service_tier:'ultrafast'}),
++ entry('gpt-6-sol',['medium'],[]),
++ entry('gpt-6-luna',['low','medium'],['priority'],{visibility:'hide'}),
++ entry('gpt-5.5',['low'],['priority']),
++ entry(BASETEN_MODEL,['medium'],[]),
++];
++const everything=catalog.map(model=>model.slug);
++
++test('options are the supported, cataloged and account-listed OpenAI models with catalog speeds',()=>{
++ const options=taskOptions(catalog,everything);
++ assert.deepEqual(options.map(o=>[o.id,o.serviceTier]),[['gpt-6.1-sol','priority'],['gpt-6.1-terra','priority'],['gpt-6-astra','ultrafast'],['gpt-6-sol','default']]);
++ assert.deepEqual(options[0].efforts,['low','medium','high','xhigh','max'],'no ultra');
++ assert.deepEqual(options[1].efforts,['low','high']);assert.equal(options[2].defaultEffort,'medium');
++ assert.deepEqual(taskOptions(catalog,['gpt-6-sol','gpt-9']).map(o=>o.id),['gpt-6-sol']);
++ assert.deepEqual(taskOptions(catalog,[]),[]);
++});
++
++function models(overrides={}){
++ const state={now:1e6,lists:0,fail:false,ids:everything,shared:{model:'gpt-6-luna',effort:'medium',serviceTier:'priority'}};
++ state.models=new VioletTaskModels({now:()=>state.now,shared:()=>state.shared,catalog:()=>catalog,accountModels:async()=>{state.lists++;await new Promise(setImmediate);if(state.fail)throw Error('offline');return state.ids;},...overrides});
++ return state;
++}
++test('an unchecked account offers nothing and is retried at most every 30 seconds',async()=>{
++ const s=models();s.fail=true;
++ const first=await s.models.snapshot();assert.deepEqual([first.options,first.reason,first.checkedAt],[[],'unchecked',null]);
++ await s.models.snapshot({refresh:true});assert.equal(s.lists,1);
++ s.now+=30000;s.fail=false;const good=await s.models.snapshot();assert.equal(s.lists,2);assert.equal(good.reason,null);
++ assert.ok(!JSON.stringify(good).includes('serviceTier'));assert.notEqual(good.revision,first.revision);
++ s.now+=30000;await s.models.snapshot();assert.equal(s.lists,2,'the list is kept for a day');
++ for(const break_ of [()=>{s.fail=true;},()=>{s.fail=false;s.ids=[];}]){
++  break_();s.now+=30000;assert.deepEqual(await s.models.snapshot({refresh:true}),good,'a failed or empty check keeps the last list and its date');
++ }
++ s.ids=['gpt-6-sol'];s.now+=30000;const less=await s.models.snapshot({refresh:true});
++ assert.deepEqual(less.options.map(o=>o.id),['gpt-6-sol']);assert.notEqual(less.revision,good.revision);
++});
++test('one check serves simultaneous requests',async()=>{
++ const s=models(),seen=await Promise.all(Array.from({length:100},()=>s.models.snapshot({refresh:true})));
++ assert.equal(s.lists,1);assert.ok(seen.every(one=>one.reason===null));
++});
++test('the shared setting shows in the revision and can block every option',async()=>{
++ const s=models(),open=await s.models.snapshot();
++ s.shared={model:BASETEN_MODEL,effort:'medium',serviceTier:'default'};
++ const blocked=await s.models.snapshot();assert.deepEqual([blocked.options,blocked.reason,blocked.shared.model],[[],'provider_conflict',BASETEN_MODEL]);
++ assert.equal(s.models.problem({model:'gpt-6-sol',effort:'medium'}),'provider_conflict');assert.notEqual(blocked.revision,open.revision);
++ assert.equal(s.models.capability().revision,blocked.revision);
++});

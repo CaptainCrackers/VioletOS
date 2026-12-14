@@ -393,7 +393,7 @@ impl<'a, B: Hardware> Pen<'a, B> {
     }
 }
 
-/// MIC, CAM, and SCR in the band while active.
+/// MIC, CAM, and SCR in the band while active, and USB while USB access is on.
 fn lamps<B: Hardware>(p: &mut Pen<B>, indicators: u32, mic_x: u32, cam_x: u32) {
     if indicators & 1 != 0 {
         p.text(mic_x, 44, b"MIC", 3, OK_GREEN);
@@ -403,6 +403,8 @@ fn lamps<B: Hardware>(p: &mut Pen<B>, indicators: u32, mic_x: u32, cam_x: u32) {
     }
     if indicators & 4 != 0 {
         p.text(cam_x + 72, 44, b"SCR", 3, AMBER);
+    } else if indicators & 8 != 0 {
+        p.text(cam_x + 72, 44, b"USB", 3, AMBER);
     }
 }
 
@@ -429,7 +431,7 @@ pub fn band_system_on<B: Hardware>(p: &mut Pen<B>, mode: Mode, indicators: u32, 
     };
     p.text(W - 16 - what.len() as u32 * 18, 44, what, 3, BG);
     if indicators != 0 {
-        let w = if indicators & 4 != 0 { 216 } else { 144 };
+        let w = if indicators & 12 != 0 { 216 } else { 144 };
         p.rect(282, 40, w, 28, BG);
     }
     lamps(p, indicators, 290, 362);
@@ -620,6 +622,9 @@ pub fn prompt<B: Hardware>(p: &mut Pen<B>, ask: &Ask, clear: bool, studio: Optio
     if ask.cap == trusted::CAP_PAIR {
         return pair_prompt(p, ask);
     }
+    if trusted::is_system_cap(ask.cap) {
+        return system_prompt(p, ask);
+    }
     let title: &[u8] = if ask.len == 0 { b"AN APP" } else { ask.title() };
     p.centered(y + 110, title, 5, INK);
     if ask.installed || ask.len == 0 {
@@ -628,12 +633,7 @@ pub fn prompt<B: Hardware>(p: &mut Pen<B>, ask: &Ask, clear: bool, studio: Optio
     let lead: &[u8] = if trusted::is_screen_share_cap(ask.cap) { b"AGENT REQUESTS TO" } else { b"WANTS TO" };
     p.centered(y + 220, lead, 3, INK);
     p.centered(y + 260, trusted::cap_words(ask.cap).unwrap_or("").as_bytes(), 3, INK);
-    for (b, label, bg, ink) in [(trusted::DENY, &b"DENY"[..], BG, INK), (trusted::ALLOW, &b"ALLOW"[..], ACCENT, BG)] {
-        let [x, by, w, bh] = trusted::prompt_rect(b);
-        p.rect(x, by, w, bh, bg);
-        let tw = label.len() as u32 * 24 - 4;
-        p.text(x + (w - tw) / 2, by + (bh - 28) / 2, label, 4, ink);
-    }
+    prompt_keys(p, b"DENY", b"ALLOW");
 }
 
 /// Pairing a Bluetooth device: its name, the six digits to compare (or to
@@ -649,12 +649,62 @@ fn pair_prompt<B: Hardware>(p: &mut Pen<B>, ask: &Ask) {
     }
     p.centered(y + 310, one, 2, INK);
     p.centered(y + 340, two, 2, INK);
-    for (b, label, bg, ink) in [(trusted::DENY, &b"CANCEL"[..], BG, INK), (trusted::ALLOW, &b"PAIR"[..], ACCENT, BG)] {
+    prompt_keys(p, b"CANCEL", b"PAIR");
+}
+
+/// Installing or trying a system the owner built (the Mac it comes from and its key's
+/// code, as the Mac shows it), keeping the one tried, going back to the one before or turning USB
+/// access on, and what it does.
+fn system_prompt<B: Hardware>(p: &mut Pen<B>, ask: &Ask) {
+    let y = PROMPT_Y;
+    if ask.cap == trusted::CAP_OS_KEEP {
+        p.centered(y + 120, b"KEEP THIS", 4, INK);
+        p.centered(y + 170, b"SYSTEM", 4, INK);
+        p.centered(y + 310, b"IT WILL START FROM NOW ON.", 2, INK);
+        p.centered(y + 340, b"YOU CAN STILL GO BACK.", 2, INK);
+        return prompt_keys(p, b"NOT NOW", b"KEEP");
+    }
+    if trusted::is_owner_cap(ask.cap) {
+        let tried = ask.cap == trusted::CAP_OWNER_TRY;
+        let lead: &[u8] = if tried { b"TRY A SYSTEM FROM" } else { b"INSTALL A SYSTEM FROM" };
+        p.centered(y + 90, lead, 3, INK);
+        p.centered(y + 130, mac_name(ask), 4, INK);
+        p.centered(y + 195, b"CODE", 3, INK);
+        p.centered(y + 230, &ask.key, 7, ACCENT);
+        if tried {
+            p.centered(y + 310, b"IT RUNS ONCE. RESTARTING AGAIN GOES BACK.", 2, INK);
+            p.centered(y + 340, b"FILES YOU CHANGE STAY.", 2, INK);
+            return prompt_keys(p, b"DENY", b"ALLOW");
+        }
+        p.centered(y + 310, b"IT REPLACES VIOLETOS ON THIS PHONE.", 2, INK);
+    } else if ask.cap == trusted::CAP_USB {
+        p.centered(y + 120, b"TURN ON", 4, INK);
+        p.centered(y + 170, b"USB ACCESS", 4, INK);
+        p.centered(y + 260, b"A COMPUTER CAN THEN SEE AND TAP", 3, INK);
+        p.centered(y + 300, b"THE SCREEN AND INSTALL APPS.", 3, INK);
+        return prompt_keys(p, b"DENY", b"ALLOW");
+    } else {
+        p.centered(y + 120, b"GO BACK TO THE", 4, INK);
+        p.centered(y + 170, b"PREVIOUS SYSTEM", 4, INK);
+        p.centered(y + 310, b"THE PHONE RESTARTS.", 2, INK);
+    }
+    p.centered(y + 340, b"YOUR FILES STAY.", 2, INK);
+    prompt_keys(p, b"DENY", b"ALLOW");
+}
+
+/// A prompt's two buttons, as `prompt_hit` judges them.
+fn prompt_keys<B: Hardware>(p: &mut Pen<B>, deny: &[u8], allow: &[u8]) {
+    for (b, label, bg, ink) in [(trusted::DENY, deny, BG, INK), (trusted::ALLOW, allow, ACCENT, BG)] {
         let [x, by, w, bh] = trusted::prompt_rect(b);
         p.rect(x, by, w, bh, bg);
         let tw = label.len() as u32 * 24 - 4;
         p.text(x + (w - tw) / 2, by + (bh - 28) / 2, label, 4, ink);
     }
+}
+
+/// The Mac an owner's system comes from, as a prompt names it.
+fn mac_name(ask: &Ask) -> &[u8] {
+    if ask.len == 0 { b"a Mac" } else { ask.title() }
 }
 
 /// What a pairing prompt says of the code, in two lines.
@@ -678,6 +728,9 @@ const WHY_SHARE: u32 = 143;
 const SYSTEM_INK: u32 = 0xff17_1717;
 const SYSTEM_PRINT: u32 = 0xffc5_c5c5;
 const DONT_ALLOW: &[u8] = b"Don\x92t allow";
+/// What trying a system means.
+#[cfg(band_over_app)]
+const TRY_WHY: &[u8] = b"It starts at the next restart. The one after brings back the system you have now. Files you change stay.";
 
 /// The type (prompt_type.rs): the question 17/22, why 14/20, the keys 15/20, the band's 14/20,
 /// a pairing's figures 50/52 (tracked 0.02 em, 2 px). The reference's Inter Variable sets its
@@ -709,15 +762,32 @@ fn studio_prompt<B: Hardware>(p: &mut Pen<B>, ask: &Ask, scrim: bool, lift: u32)
     if scrim {
         lay_scrim(p);
     }
+    let mut line = [0u8; 96];
+    if ask.cap == trusted::CAP_OWNER_OS {
+        let n = join(&mut line, &[b"Install a system from ", mac_name(ask), b"?"]);
+        return studio_card(p, false, &line[..n], b"It replaces VioletOS on this phone. Your files stay.", None, Some(&ask.key), [b"Allow", DONT_ALLOW], lift);
+    }
+    if ask.cap == trusted::CAP_OWNER_TRY {
+        let n = join(&mut line, &[b"Try a system from ", mac_name(ask), b"?"]);
+        return studio_card(p, false, &line[..n], TRY_WHY, None, Some(&ask.key), [b"Allow", DONT_ALLOW], lift);
+    }
+    if ask.cap == trusted::CAP_OS_KEEP {
+        return studio_card(p, false, b"Keep this system?", b"It will start from now on. You can still go back in Settings.", None, None, [b"Keep", b"Not now"], lift);
+    }
+    if ask.cap == trusted::CAP_USB {
+        return studio_card(p, false, b"Turn on USB access?", b"A computer on the cable can then see the screen, tap it and install apps.", None, None, [b"Allow", DONT_ALLOW], lift);
+    }
+    if ask.cap == trusted::CAP_OS_BACK {
+        return studio_card(p, false, b"Go back to the previous system?", b"The phone restarts. Your files stay.", None, None, [b"Allow", DONT_ALLOW], lift);
+    }
     let pair = ask.cap == trusted::CAP_PAIR;
     let title: &[u8] = if ask.len == 0 { if pair { b"a device" } else { b"an app" } } else { ask.title() };
-    let mut line = [0u8; 96];
     if pair {
         // (9 Dec, the owner: "the pair screen should look like the allow screen ... not three
         // pills, but two")
         let shown = ask.kind != trusted::PAIR_JUST_WORKS && ask.code.iter().all(|c| c.is_ascii_digit());
         let n = join(&mut line, &[b"Pair with ", title, b"?"]);
-        return studio_card(p, false, &line[..n], pair_why(ask.kind), prompt_type::picture(b"bluetooth"), shown.then_some(&ask.code), [b"Pair", b"Cancel"], lift);
+        return studio_card(p, false, &line[..n], pair_why(ask.kind), prompt_type::picture(b"bluetooth"), shown.then_some(&ask.code[..]), [b"Pair", b"Cancel"], lift);
     }
     // "Allow Compass to use where you are?" (the design's sentence, trusted.rs `cap_words`); the
     // agent's screen shares are asked of the agent
@@ -779,7 +849,7 @@ const PICTURE_INK: u32 = 0xff3a_3a3a;
 /// `ask_frame`). Returns the card's top at its place.
 #[cfg(band_over_app)]
 #[allow(clippy::too_many_arguments)]
-fn studio_card<B: Hardware>(p: &mut Pen<B>, scrim: bool, ask: &[u8], why: &[u8], picture: Option<usize>, code: Option<&[u8; 6]>, keys: [&[u8]; 2], lift: u32) -> u32 {
+fn studio_card<B: Hardware>(p: &mut Pen<B>, scrim: bool, ask: &[u8], why: &[u8], picture: Option<usize>, code: Option<&[u8]>, keys: [&[u8]; 2], lift: u32) -> u32 {
     if scrim {
         lay_scrim(p);
     }
@@ -818,7 +888,12 @@ fn studio_card<B: Hardware>(p: &mut Pen<B>, scrim: bool, ask: &[u8], why: &[u8],
     for (i, &(a, b)) in said[..nw].iter().enumerate() {
         WHY.centre(p, why_y + i as u32 * WHY.line, &why[a..b], BLACK, WHY_SHARE);
     }
-    if let Some(code) = code {
+    if let Some(code) = code.filter(|c| c.len() != 6) {
+        // a key's code (letters too, which the figures have none of): a line of the question's type
+        let mut line = [0u8; 32];
+        let n = join(&mut line, &[b"Your Mac shows ", code]);
+        QUESTION.centre(p, code_y + (FIGURES.line - QUESTION.line) / 2, &line[..n], BLACK, 256);
+    } else if let Some(code) = code {
         // the two threes, 24 apart (the flex gap 12 on each side of the empty span)
         let (one, two) = (&code[..3], &code[3..]);
         let (w1, w2) = (FIGURES.width(one) as i32, FIGURES.width(two) as i32);

@@ -21,6 +21,7 @@ from ui_eval_harness import (
     FogonaDeviceClient,
     MacAXClient,
     decode_png_rgb,
+    usb_access,
 )
 
 
@@ -36,6 +37,11 @@ def main() -> int:
     dev = FogonaDeviceClient(location_hex=args.location, fogona_host_bin=args.fogona_host)
     t0 = time.monotonic()
 
+    try:
+        dev.require_access()
+    except usb_access.Refused as refused:
+        print(refused, file=sys.stderr)
+        return usb_access.REFUSED
     st = dev.status()
     report: Dict[str, Any] = {
         "ok": st["ok"],

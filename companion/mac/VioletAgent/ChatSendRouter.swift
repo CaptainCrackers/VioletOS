@@ -36,17 +36,31 @@ enum ChatSendRouter {
         return .send(text: text)
     }
 
+    /// ChatGPT answers in the private typed chat only while the phone's voice worker cannot: speech is off or its
+    /// models are not here, or a reply typed there is still being written.
+    static func usesTypedChat(chatGPT: Bool, speech: Bool, voiceModels: Bool, typedTurn: Bool) -> Bool {
+        chatGPT && (!speech || !voiceModels || typedTurn)
+    }
+
+    /// New chat on the Mac begins the phones' conversations anew. After a change of ChatGPT account it is asked for
+    /// to continue with ChatGPT: another phone, which Violet or Bro answers, then keeps its own.
+    static func newChatEnds(shown: Bool, chatGPT: Bool, accountChanged: Bool) -> Bool {
+        shown || chatGPT || !accountChanged
+    }
+
     enum MacProviderStatus: Equatable {
         case off, starting, signIn, ready, failed(String), unavailable
+        /// it ended by itself after it had worked: the next message starts it again
+        case stopped
     }
 
     /// Pure readiness rule for ChatGPT-on-Mac (`MacConversation` and `LiveConversation` fallback):
-    /// only `.ready` allows sending; `.signIn`, `.off`, `.starting`, `.failed`, and `.unavailable`
+    /// only `.ready` and `.stopped` (sending restarts it) allow sending; `.signIn`, `.off`, `.starting`, `.failed`, and `.unavailable`
     /// block sending with an actionable hint so the composer preserves the user's draft and never
     /// appends an orphaned user bubble.
     static func macReadiness(for status: MacProviderStatus) -> (canCompose: Bool, hint: String) {
         switch status {
-        case .ready:
+        case .ready, .stopped:
             return (true, "")
         case .signIn:
             return (false, "Sign in to ChatGPT to send messages here.")
@@ -57,6 +71,54 @@ enum ChatSendRouter {
         case .off, .starting:
             return (false, "Connecting to ChatGPT…")
         }
+    }
+}
+
+/// A message that waits until the agent is done.
+struct QueuedMessage: Identifiable, Equatable {
+    let id = UUID()
+    let text: String
+    /// it was sent, and the agent never got it
+    var takenBack = false
+}
+
+extension Array where Element == QueuedMessage {
+    /// Words the agent never got wait at the front, after those taken back before them.
+    mutating func takeBack(_ texts: [String]) {
+        insert(contentsOf: texts.map { QueuedMessage(text: $0, takenBack: true) }, at: prefix(while: \.takenBack).count)
+    }
+}
+
+/// The messages waiting for a phone's agent, and whether they may go by themselves.
+struct FollowUps: Equatable {
+    var messages: [QueuedMessage] = []
+    /// they wait for a new choice of model, or an explicit send
+    private(set) var held = false
+
+    /// The last message failed in a way the next one would too. Nothing in line: nothing to hold.
+    mutating func hold() { if !messages.isEmpty { held = true } }
+    mutating func release() { held = false }
+    /// The one that goes now by itself.
+    func next(busy: Bool) -> QueuedMessage? { held || busy ? nil : messages.first }
+    /// Words the agent never got wait at the front, for a choice that can take them.
+    mutating func putBack(_ texts: [String]) {
+        messages.takeBack(texts)
+        hold()
+    }
+    /// From the chat that answered until now; `held`: they waited there for a choice, and still do.
+    mutating func take(_ more: [QueuedMessage], held: Bool) {
+        messages += more
+        if held { hold() }
+    }
+    mutating func takeAll() -> [QueuedMessage] {
+        defer { self = FollowUps() }
+        return messages
+    }
+}
+
+extension RangeReplaceableCollection where Self: BidirectionalCollection {
+    mutating func removeLast(where match: (Element) -> Bool) {
+        if let i = lastIndex(where: match) { remove(at: i) }
     }
 }
 
@@ -253,6 +315,8 @@ final class HandsetTextQueue {
         var state: String = "queued"
         var reply: String? = nil
         var error: String? = nil
+        /// When it was sent: whose ChatGPT account it belongs to. Nil in queues saved before this was kept.
+        var at: Date? = nil
     }
     private struct Snapshot: Codable {
         var conversation: String?
@@ -323,7 +387,7 @@ final class HandsetTextQueue {
         }
         return true
     }
-    func submit(id: String, scope: String, text: String) -> Submission {
+    func submit(id: String, scope: String, text: String, at: Date = Date()) -> Submission {
         guard storageError == nil else { return .rejected(storageError!) }
         guard Self.validID(id), Self.validID(scope), scope == conversation else { return .rejected("This message belongs to another conversation. Start a new conversation to send it.") }
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, text.utf8.count <= 4096 else { return .rejected("The message is empty or too long.") }
@@ -331,16 +395,38 @@ final class HandsetTextQueue {
             return old.text == text ? .replay(old) : .rejected("This message ID was already used for different text.")
         }
         guard turns.filter({ $0.state == "queued" || $0.state == "working" }).count < Self.limit else { return .rejected("Too many messages are waiting. Wait for a reply before sending more.") }
-        turns.append(Turn(id: id, text: text))
+        turns.append(Turn(id: id, text: text, at: at))
         do { try save(); return .queued }
         catch { turns.removeLast(); return .rejected("The Mac could not save this message. Check its available storage and try again.") }
     }
     var next: Turn? { turns.first { $0.state == "queued" } }
-    var history: [[String: Any]] {
-        turns.filter { $0.state == "complete" }.flatMap { turn -> [[String: Any]] in
-            [["user": true, "text": turn.text], ["user": false, "text": turn.reply ?? ""]]
-        }
+    /// What to do about the messages in line.
+    enum Step: Equatable {
+        case send(Turn), wait
+        /// nothing goes until this is put right
+        case refused(String)
+        /// the agent is still starting
+        case later
+        case unavailable
     }
+    /// `held`: they wait for a reply or a new choice. `ready`: the agent takes messages. While the chat waits, for
+    /// whatever reason, an app to build does not: it needs neither the voice nor a chat model.
+    func step(held: Bool, refusal: String?, ready: Bool, starting: Bool, isMission: (String) -> Bool) -> Step {
+        if !held, refusal == nil, ready { return next.map(Step.send) ?? .wait }
+        if let mission = turns.first(where: { $0.state == "queued" && isMission($0.text) }) { return .send(mission) }
+        if held || next == nil { return .wait }
+        return refusal.map(Step.refused) ?? (starting ? .later : .unavailable)
+    }
+    /// Whether what is in line will be answered by the agent chosen now, so another may not take over yet. What only
+    /// waits for a new choice must not stand in its way.
+    func occupies(held: Bool, refusal: String?) -> Bool { next != nil && !held && refusal == nil }
+    /// The messages a chat that cannot answer fails: an app to build still goes to the builder.
+    func chats(isMission: (String) -> Bool) -> [Turn] { turns.filter { $0.state == "queued" && !isMission($0.text) } }
+    /// What was said and answered, each with when it was sent.
+    var said: [(user: Bool, text: String, at: Date?)] {
+        turns.filter { $0.state == "complete" }.flatMap { [(true, $0.text, $0.at), (false, $0.reply ?? "", $0.at)] }
+    }
+    var history: [[String: Any]] { said.map { ["user": $0.user, "text": $0.text] } }
     func update(_ id: String, state: String, reply: String? = nil, error: String? = nil) throws {
         guard let i = turns.firstIndex(where: { $0.id == id }) else { return }
         let old = turns[i]

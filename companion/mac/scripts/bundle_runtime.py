@@ -51,6 +51,7 @@ SOURCE_SKIP_DIRS = SKIP_DIRS | frozenset({
 SKIP_FILES = frozenset({
     ".DS_Store",
     "bro-chat.patch",
+    "bro-task-models.patch",
 })
 
 # Companion helper scripts (explicit allowlist: no tests, no build/signing scripts)
@@ -75,6 +76,7 @@ REQUIRED_FILES = (
     "tools/vbundle.py",
     "tools/elf_check.py",
     "tools/locomo_usb_sync.py",
+    "tools/usb_access.py",
     "tools/chariot-relay/relay.py",
     "tools/chariot-host/build_server.py",
     "tools/chariot-host/deploy.py",

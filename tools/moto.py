@@ -4,7 +4,8 @@
     tools/moto.py ship             build, try from memory, check, then install on slot A
     tools/moto.py build            the phone image (about 30 s when one application changed)
     tools/moto.py try [IMAGE]      start an image from memory (nothing written) and check it
-    tools/moto.py install [IMAGE]  write the image last tried to slot A, restart, check
+    tools/moto.py install [IMAGE]  write the image last tried to slot A, restart, check;
+                                   --seen-home when `try` could not see Home and you did
     tools/moto.py meter            how smooth the last movements were, per application
     tools/moto.py status           faults, the application in front, the last log lines
     tools/moto.py shot NAME        a picture of the screen: build/phone/NAME.png
@@ -18,6 +19,11 @@ Rules it keeps, whatever it is asked: only slot A is ever written, never slot B;
 installed only after the same bytes started and showed Home from memory; nothing is written
 while a finger is on the screen (someone is using the phone); the slot must read
 `current-slot: a` and the product `fogona` before anything is written. Nothing is pushed.
+
+Turn on USB access on the phone first (Settings, USB access): without it only a short health
+status answers, so `shot`, `tap`, `swipe`, `meter`, `smooth` and `closes` stop and say so, and
+`try` and `install` need the phone in its start-up menu. `try` then sees only that the system
+is healthy, not Home: look at the phone, and say so with `install --seen-home`.
 
 Developer builds only. For factory setup and verification use violet-moto.
 For try, install or ship set MOTO_SERIAL to the exact Fastboot serial and
@@ -34,10 +40,13 @@ import sys
 import time
 from pathlib import Path
 
+import usb_access
+
 ROOT = Path(__file__).resolve().parents[1]
 WORK = ROOT.parent
 FASTBOOT = WORK / "platform-tools/fastboot"
 HOST = ROOT / "build/fogona-tools/fogona-host"
+HOST_SOURCE = ROOT / "targets/moto-g-play-2024/fogona_host.c"
 FIRMWARE = WORK / "VioletOS/build/moto-fogona"
 STATE = ROOT / "build/moto-state.json"
 SERIAL = os.environ.get("MOTO_SERIAL", "").strip()
@@ -56,9 +65,13 @@ def run(cmd, timeout=60, check=False, quiet=False):
 
 
 def host(*args, timeout=25):
-    if not HOST.exists():
+    if not HOST.exists() or HOST.stat().st_mtime < HOST_SOURCE.stat().st_mtime:
         build_host()
-    return run([str(HOST), *map(str, args)], timeout=timeout)[1]
+    code, out = run([str(HOST), *map(str, args)], timeout=timeout)
+    refused = usb_access.refusal(code, out)
+    if refused:
+        raise SystemExit(refused)
+    return out
 
 
 def build_host():
@@ -66,7 +79,7 @@ def build_host():
     toolchain's libusb."""
     usb = WORK / "toolchain/bottles/libusb/1.0.30"
     HOST.parent.mkdir(parents=True, exist_ok=True)
-    run(["cc", "-O2", str(ROOT / "targets/moto-g-play-2024/fogona_host.c"), f"-I{usb}/include/libusb-1.0", f"-I{usb}/include",
+    run(["cc", "-O2", str(HOST_SOURCE), f"-I{usb}/include/libusb-1.0", f"-I{usb}/include",
          str(usb / "lib/libusb-1.0.a"), "-framework", "IOKit", "-framework", "CoreFoundation", "-framework", "Security", "-o", str(HOST)], check=True)
 
 
@@ -123,10 +136,15 @@ def running():
 
 
 def in_use():
-    """A finger is on the screen, or moved in the last few seconds: someone is using it."""
+    """A finger is on the screen, or moved in the last few seconds: someone is using it.
+    Without USB access the phone does not say, and then nobody may guess."""
     a = field(status(), "touch_xy")
-    time.sleep(3)
+    if a is not None:
+        time.sleep(3)
     s = status()
+    if a is None or field(s, "touch_xy") is None:
+        raise SystemExit("cannot tell whether someone is using the phone. "
+                         + (usb_access.needed(s, glass=True) or "Its status has no touches."))
     return a != field(s, "touch_xy") or field(s, "touch_down") not in (None, "0x0")
 
 
@@ -145,7 +163,12 @@ def to_bootloader():
         return True
     # An installed Violet normally has a generic USB serial. Only return
     # from a trial we started on this device, with a matching boot log.
-    if f"androidboot.serialno={SERIAL} " not in host("log"):
+    try:
+        log = host("log")
+    except SystemExit as refused:
+        raise SystemExit(f"{refused} Only its log tells which phone this is. "
+                         "Or start the phone's start-up menu by its keys.") from None
+    if f"androidboot.serialno={SERIAL} " not in log:
         raise SystemExit("cannot verify USB serial, put the selected handset in Fastboot manually")
     host("reboot-bootloader", timeout=15)
     for _ in range(30):
@@ -168,7 +191,17 @@ def wait_home(limit=120):
             continue
         if any(l.startswith("home: ") for l in log_lines(s)):
             return s
+        # the log is kept back: the supervisor's own health check has to do
+        if usb_access.needed(s) and field(s, "healthy") == "0x1":
+            return s
     return None
+
+
+def up(s):
+    """What `wait_home` saw, in words."""
+    if usb_access.needed(s):
+        return "the system is healthy; Home not checked, USB access is off or the phone is locked"
+    return "Home is up"
 
 
 def checked(s):
@@ -259,16 +292,22 @@ def cmd_try(arg=None):
     bad = checked(s)
     if bad:
         raise SystemExit(f"faults recorded: {bad}")
-    remember(tried={"serial": SERIAL, "image": str(image), "sha256": digest, "at": time.strftime("%Y-%m-%d %H:%M")})
-    say("Home is up, no faults. Try it on the phone; `tools/moto.py install` writes these same bytes to slot A.")
+    home = not usb_access.needed(s)
+    remember(tried={"serial": SERIAL, "image": str(image), "sha256": digest, "home": home, "at": time.strftime("%Y-%m-%d %H:%M")})
+    say(f"{up(s)}, no faults. Try it on the phone; `tools/moto.py install{'' if home else ' --seen-home'}` writes these same bytes to slot A.")
 
 
-def cmd_install(arg=None):
+def cmd_install(*args):
+    seen = "--seen-home" in args
+    arg = next((a for a in args if a != "--seen-home"), None)
     tried = state().get("tried")
     image = image_arg(arg, "tried")
     digest = sha256(image)
     if not tried or tried.get("serial") != SERIAL or tried["sha256"] != digest:
         raise SystemExit("this image has not been tried from memory: `tools/moto.py try` it first")
+    if not tried.get("home") and not seen:
+        raise SystemExit("not installed: this image started, but nothing has seen its Home. If it is on the phone's screen, "
+                         f"`tools/moto.py install '{image}' --seen-home`; or `try` it again with USB access on and the phone unlocked")
     if not in_fastboot() and running() and in_use():
         raise SystemExit("someone is using the phone (a finger moved in the last seconds): not restarting it")
     if not to_bootloader():
@@ -289,7 +328,7 @@ def cmd_install(arg=None):
         raise SystemExit("installed, but Home did not come up within two minutes: `tools/moto.py try` an earlier image")
     bad = checked(s)
     remember(installed={"image": str(image), "sha256": digest, "at": time.strftime("%Y-%m-%d %H:%M")})
-    say(f"installed on slot A and running ({retries}){'; FAULTS: ' + str(bad) if bad else ', no faults'}")
+    say(f"installed on slot A and running ({retries}); {up(s)}{'; FAULTS: ' + str(bad) if bad else ', no faults'}")
 
 
 # Motorola SM6225 ABL fastboot rejects both `flash init_boot_a` (ramdisk_size=0) and
@@ -306,7 +345,10 @@ def cmd_ship():
 
 
 def cmd_meter():
-    lines = [l for l in log_lines(status()) if " movement " in l or "frames: window" in l]
+    s = status()
+    if usb_access.needed(s):
+        raise SystemExit(usb_access.needed(s))
+    lines = [l for l in log_lines(s) if " movement " in l or "frames: window" in l]
     print("\n".join(lines[-20:]) or "no movement measured since the last read (the log keeps the last few)")
 
 
@@ -314,6 +356,8 @@ def cmd_status():
     s = status()
     bad = checked(s)
     print("faults:", bad or "none")
+    if usb_access.needed(s):
+        print(usb_access.needed(s))
     keep = [l for l in log_lines(s) if "relay:" not in l and "microphone" not in l]
     print("\n".join(keep[-15:]))
 

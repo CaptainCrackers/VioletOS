@@ -407,6 +407,16 @@ impl ResetLayout {
     }
 }
 
+/// Whether Android's bootloader message (the 32 bytes misc starts with) asks
+/// for something a reset could cut short: a recovery, a wipe, an update.
+/// "bootonce-bootloader" asks for nothing more than the bootloader, where the
+/// reset began. Userspace Fastboot leaves it there when it restarts to the
+/// bootloader, as the first setup of a phone does after the claim.
+pub fn command_pending(command: &[u8]) -> bool {
+    let end = command.iter().position(|b| *b == 0).unwrap_or(command.len());
+    !(command[end..].iter().all(|b| *b == 0) && matches!(&command[..end], b"" | b"bootonce-bootloader"))
+}
+
 pub fn reset_layout(
     mut io: impl FnMut(u64) -> core::result::Result<Sector, ()>,
     capacity: u32,
@@ -422,7 +432,7 @@ pub fn reset_layout(
     let (_, misc) = partitions(&mut read, capacity, b"m\0i\0s\0c\0")?;
     let misc = misc.ok_or(FORMAT)?;
     if misc.end - misc.first < 65 { return Err(FORMAT); }
-    if read(misc.first)?[..32].iter().any(|b| *b != 0) {
+    if command_pending(&read(misc.first)?[..32]) {
         return Err(b"pending bootloader command");
     }
     // AOSP misc_virtual_ab_message lives at byte 32768. Accept an unused

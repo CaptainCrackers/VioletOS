@@ -260,6 +260,17 @@ pub fn events() -> std::io::Result<Events> {
     Ok(rx)
 }
 
+/// The answer to "update hand", and to what starts an install, when the last touch came from a
+/// computer on the cable (runtime/open/sysui.rs `needs_a_hand`).
+pub const TOUCH_THE_PHONE: &str = "error touch the phone";
+/// How long that lasts yet. (A phone that does not say: the whole minute.)
+pub fn hand_wait() -> std::time::Duration {
+    std::time::Duration::from_secs(fields(&sys("usb")).get("wait").and_then(|s| s.parse().ok()).unwrap_or(60))
+}
+/// What an app says then: a title and the line under it, or both in one.
+pub const A_HAND_LINES: (&str, &str) = ("A computer tapped this", "Wait a minute, then tap again");
+pub const A_HAND: &str = "A computer tapped this. Wait a minute, then tap again";
+
 /// Send one command to /dev/violet/sys and return the answer line.
 #[cfg(not(all(target_os = "macos", violet_mac_host)))]
 pub fn sys(line: &str) -> String {

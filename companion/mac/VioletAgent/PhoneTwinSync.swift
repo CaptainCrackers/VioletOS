@@ -213,6 +213,9 @@ struct TwinPreviewDirtyScope: Equatable, Sendable {
 }
 
 protocol PhoneTwinPreviewApplier: AnyObject, Sendable {
+    /// Waits briefly for the guest to take writes; false when Preview is off or still starting.
+    func waitUntilPreviewReady() async -> Bool
+
     func applyTwinDelta(
         addedOrUpdatedApps: [TwinAppApplyItem],
         removedAppNames: [String],
@@ -228,6 +231,7 @@ protocol PhoneTwinPreviewApplier: AnyObject, Sendable {
 }
 
 extension PhoneTwinPreviewApplier {
+    func waitUntilPreviewReady() async -> Bool { true }
     func readPersistedTwinDiskState() async -> TwinDiskState? { nil }
     func writePersistedTwinDiskState(_ state: TwinDiskState?) async {}
 }
@@ -716,9 +720,13 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
 
     // Both selection and mirror commits publish status. Read ownership under the
     // same lock so even an already-queued status update cannot expose old frames.
+    // A first mirror is also hidden while it is written: the guest takes the phone's apps one at a time under their
+    // raw names, then its Home, then its layout, and redraws Home after each.
     var awaitingHandsetMirror: Bool {
         stateLock.withLock {
-            guard let selectedHandset, let old = persisted.phoneKey else { return false }
+            guard let selectedHandset else { return false }
+            if firstMirrorApplying == selectedHandset { return true }
+            guard let old = persisted.phoneKey else { return false }
             return old != selectedHandset && persisted.mode == .mirrored
         }
     }
@@ -744,12 +752,16 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
     /// Request timeout for `twin_manifest` and `twin_fetch` (seconds).
     var requestTimeoutSeconds: TimeInterval = 20.0
 
+    /// How long Home gets to redraw after the last write of a first mirror (about 0.13 s measured).
+    var firstMirrorRedrawSeconds: TimeInterval = 0.5
+
     private let stateLock = NSLock()
     private var lockedStatus: TwinSyncStatus
     private var persisted: PhoneTwinStore.PersistedState
     private var nextReqID: UInt32 = 1
     private var syncInFlight = false
     private var selectedHandset: String?
+    private var firstMirrorApplying: String?
     private var resetEpoch: UInt64 = 0
     private var syncCompletionWaiters: [CheckedContinuation<Void, Never>] = []
     private var pendingFollowUp: (phoneKey: String, generation: UInt64, baseCommit: String)? = nil
@@ -1133,7 +1145,10 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
         }
         publishStatus { $0.syncing = true; $0.lastError = nil }
 
-        defer { finishSync() }
+        defer {
+            setFirstMirrorApplying(nil)
+            finishSync()
+        }
 
         do {
             let metrics = try await performSyncAttempt(
@@ -1429,6 +1444,14 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
                 throw PhoneTwinError.dirtyPreviewBlocked(reason)
             }
             if let applier {
+                if oldMirror.mode != .mirrored || switching {
+                    // Hidden only once the guest can take the writes, so an emulator that is off keeps its own screen.
+                    guard await applier.waitUntilPreviewReady() else {
+                        throw PhoneTwinError.applyFailed("Preview emulator VSHM is not ready yet.")
+                    }
+                    try ensureNotReset(startResetEpoch)
+                    setFirstMirrorApplying(phoneKey)
+                }
                 try await applier.applyTwinDelta(
                     addedOrUpdatedApps: staging.appItems,
                     removedAppNames: delta.removedAppNames,
@@ -1442,6 +1465,9 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
                     generation: manifest.stateGeneration,
                     baseCommit: manifest.baseCommit
                 ))
+                if stateLock.withLock({ firstMirrorApplying != nil }) {
+                    try await Task.sleep(nanoseconds: UInt64(firstMirrorRedrawSeconds * 1_000_000_000))
+                }
             }
             try ensureNotReset(startResetEpoch)
             try store.commitStaging(staging)
@@ -1816,6 +1842,14 @@ final class PhoneTwinSyncEngine: ObservableObject, @unchecked Sendable {
             guard $0.phoneKey == phoneKey else { return }
             $0.pendingChange = change
         }
+    }
+
+    private func setFirstMirrorApplying(_ phoneKey: String?) {
+        let changed = stateLock.withLock {
+            defer { firstMirrorApplying = phoneKey }
+            return firstMirrorApplying != phoneKey
+        }
+        if changed { publishStatus { _ in } } // `awaitingHandsetMirror` is read again when status is published
     }
 
     private func clearPendingChange() {

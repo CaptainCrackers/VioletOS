@@ -1214,7 +1214,7 @@ enum CapabilityCatalog {
             actionDiscriminator: nil,
             lane: .lifecycle,
             audiences: [.http, .macChat, .unifiedBuilder, .ui],
-            summary: "Apply custom OS override artifacts (initfs.cpio, qemu64.bin, qemu64.json, rollback-floor) and optionally reboot.",
+            summary: "Apply custom OS override artifacts (initfs.cpio, qemu64.bin, qemu64.json, rollback-floor) and optionally reboot. From a VioletOS checkout this also readies the same source to send to the owner's Moto G Play 2024 (phoneStaged, phoneNote).",
             inputSchema: .object(properties: [
                 "initfsPath": .string(description: "Path to custom initfs.cpio"),
                 "imagePath": .string(description: "Path to custom qemu64.bin"),

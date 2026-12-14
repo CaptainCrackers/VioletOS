@@ -494,10 +494,11 @@ impl Runtime {
             (GET, CATALOG | INBOX) | (EXECUTE, INSTALL | REMOVE) if who == LAUNCHER => {
                 self.forward(who, PACKAGE_LANE, m, io)
             }
-            // A full-system update's check or switch ("OTA1"/"OTA2"), for the
-            // Open Runtime's `update` commands; the supervisor decides.
+            // A full-system update's check or switch ("OTA1"/"OTA2"), or the
+            // switch back to the previous system ("OTA4"), for the Open
+            // Runtime's `update` commands; the supervisor decides.
             (EXECUTE, INSTALL)
-                if who == OPEN_APPS && (m.value == 0x3141_544f || m.value == 0x3241_544f) =>
+                if who == OPEN_APPS && matches!(m.value, 0x3141_544f | 0x3241_544f | 0x3441_544f) =>
             {
                 self.forward(who, PACKAGE_LANE, m, io)
             }

@@ -273,6 +273,8 @@ struct CapabilityStatusSnapshot: Sendable {
     // Track 1 (VHSP Hot-Swap)
     let vhspReady: Bool?
     let hotswapJSON: Data?
+    // VAUD Host Audio
+    let audioJSON: Data?
 
     init(
         pid: Int32,
@@ -300,7 +302,8 @@ struct CapabilityStatusSnapshot: Sendable {
         compositorMsJSON: Data? = nil,
         shmJSON: Data? = nil,
         vhspReady: Bool? = nil,
-        hotswapJSON: Data? = nil
+        hotswapJSON: Data? = nil,
+        audioJSON: Data? = nil
     ) {
         self.pid = pid
         self.supportDir = supportDir
@@ -328,6 +331,7 @@ struct CapabilityStatusSnapshot: Sendable {
         self.shmJSON = shmJSON
         self.vhspReady = vhspReady
         self.hotswapJSON = hotswapJSON
+        self.audioJSON = audioJSON
     }
 }
 
@@ -595,6 +599,10 @@ final class CapabilityCoordinator: @unchecked Sendable {
             if let hotswapJSON = snap.hotswapJSON,
                let hsObj = try? JSONSerialization.jsonObject(with: hotswapJSON) {
                 dict["hotswap"] = hsObj
+            }
+            if let audioJSON = snap.audioJSON,
+               let audioObj = try? JSONSerialization.jsonObject(with: audioJSON) {
+                dict["audio"] = audioObj
             }
             return .json(try Self.encodeJSONObject(dict))
 

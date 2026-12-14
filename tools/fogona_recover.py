@@ -84,7 +84,9 @@ AVBTOOL_SHA256 = '78a50c8620985709f2e131cf948dcd66ecc43f09ed735e09d75751a7e21e4e
 ALL = NAMES + tuple(f'{part}_{slot}' for slot in 'ab' for part in EXTRAS)
 # Violet's update check and Motorola's switch both refuse a B without abl, so abl goes last.
 COPIED = EXTRAS + tuple(part for part in FIRMWARE if part != 'abl') + ('abl',)
-CLOSED, OPEN = 0x80, 0x3b  # boot_b before and after Motorola accepts a B write
+# boot_b flags. An unused stock B has 0x00, and writes leave it there until set_active.
+# A B marked unbootable has 0x80, and any accepted B write turns that into 0x3b.
+NEVER, CLOSED, OPEN = 0x00, 0x80, 0x3b
 
 
 def trim(data):
@@ -106,7 +108,7 @@ def condition(data, wanted):
 
 
 def check_peer_state(report):
-    """A must be the proven fallback. Returns whether B was already opened by a write."""
+    """A must be the proven fallback. Returns boot_b's flag."""
     repair.check_slot_state(report)
     state = report['fastboot']
     attr = {p['name']: p['attr'] for p in report['parts']}
@@ -115,13 +117,15 @@ def check_peer_state(report):
         raise RepairError('Requires a successful, bootable, selected A.')
     if state['slot-successful:b'] != 'no':
         raise RepairError('B has booted successfully before. Use diagnosis, not a rebuild.')
-    if attr['boot_b'] not in (CLOSED, OPEN):
+    if attr['boot_b'] not in (NEVER, CLOSED, OPEN):
         raise RepairError('Unexpected boot_b flags. Stop for recovery review.')
-    return attr['boot_b'] == OPEN
+    return attr['boot_b']
 
 
-def signatures(directory, report, firmware, avbtool):
-    """Authenticate every A source image against Motorola and Qualcomm keys."""
+def signatures(directory, report, firmware, avbtool, stock=False):
+    """Authenticate every A source image against Motorola and Qualcomm keys.
+
+    stock also requires Android's own signed boot image on A."""
     reference = repair.factory_images(firmware)
     entries = {p['name']: p for p in report['parts']}
     if all(verified_backup(directory, report, entries[part + '_a']) == image.ljust(BLOCKS[part] * 4096, b'\0')
@@ -146,19 +150,31 @@ def signatures(directory, report, firmware, avbtool):
                     found[part] = ['pinned release']
                     continue
                 found[part] = mbn.verify(data, reference[part], Path(tmp))['verified_signatures']
-        result = avb.analyze(directory, report['serial'], firmware)
+        result = avb.analyze(directory, report['serial'], firmware, stock)
     except Exception as exc:  # damaged input fails deep inside avbtool in many ways
         raise RepairError(f'A firmware could not be authenticated. {exc}') from exc
     found['avb_rollback_indices'] = result['slot_a']['rollback_indices']
     found['avb_payloads'] = sorted(result['slot_a']['payloads'])
+    found['build'] = result['build']
     return found
 
 
-def inspect(directory, report, serial, boot_image, authenticate):
-    """Returns the plan and, separately, the image to write per B partition."""
-    if (report['serial'] != serial or report['storage'] != 'dedicated' or report.get('ownership') != 'violet'):
+def require_june(evidence):
+    if evidence.get('build') != repair.JUNE_BUILD or ['pinned release'] in evidence.values():
+        raise RepairError(f'A is not entirely {repair.JUNE_BUILD}. Use --avbtool only for that release.')
+
+
+def inspect(directory, report, serial, boot_image, authenticate, stock=False):
+    """Returns the plan and, separately, the image to write per B partition.
+
+    stock is the first look at an unused phone with Android on A and nothing on B."""
+    if stock:
+        import fogona_factory  # it imports this module
+        fogona_factory.require_unused_storage(report)
+    if report['serial'] != serial or not stock and (
+            report['storage'] != 'dedicated' or report.get('ownership') != 'violet'):
         raise RepairError('Requires the identified dedicated phone with Violet storage.')
-    opened = check_peer_state(report)
+    flag = check_peer_state(report)
     entries = {p['name']: p for p in report['parts'] + report['extras']}
     missing = sorted(set(ALL) - set(entries))
     if missing:
@@ -171,11 +187,23 @@ def inspect(directory, report, serial, boot_image, authenticate):
         for slot, attr in (('a', 0x44), ('b', 0)):
             if part in FIRMWARE and entries[f'{part}_{slot}']['attr'] != attr:
                 issues.append(f'{part}_{slot} has unexpected attributes')
-    if not violet_boot(data['boot_a']):
+    if stock:
+        issues += [f'{name} is not blank' for name in ALL if name.endswith('_b') and data[name].strip(b'\0')]
+        if flag == OPEN:
+            issues.append('B was written before')
+    elif not violet_boot(data['boot_a']):
         issues.append('boot_a lacks an intact Violet image')
     evidence = authenticate(directory, report)
+    if stock:
+        require_june(evidence)
     images, conditions, absent = {}, {}, []
     wanted = boot_image.ljust(len(data['boot_b']), b'\0')
+    # With 0x00 no flag shows our writes. The approved image, always complete first, does.
+    ours = flag == OPEN or data['boot_b'] == wanted
+    opened = ours and flag != CLOSED
+    if not stock and flag == NEVER and not ours and (
+            condition(data['boot_b'], wanted) == 'unknown' or any(data[f'{part}_b'].strip(b'\0') for part in COPIED)):
+        issues.append('B holds data without the approved image')
     if data['boot_b'] != wanted:
         conditions['boot_b'] = 'replace'
         images['boot_b'] = wanted
@@ -191,13 +219,13 @@ def inspect(directory, report, serial, boot_image, authenticate):
         found = condition(target, source)
         if found == 'match':
             continue
-        if found == 'unknown' or found == 'torn' and not opened:
+        if found == 'unknown' or found == 'torn' and not ours:
             issues.append(f'{part}_b has unknown nonblank contents')
             continue
         conditions[part + '_b'] = found
         images[part + '_b'] = trim(source)
-    if images and not opened and 'boot_b' not in images:
-        # Confirm Motorola reopened B before any firmware write can be torn.
+    if ours and not opened:
+        # A restart can mark an unused B unbootable. Writing boot_b again opens it.
         conditions['boot_b'] = 'reopen'
         images = dict(boot_b=wanted, **images)
     plan = dict(serial=serial, source='this phone, slot A', fastboot=report['fastboot'], opened=opened,
@@ -211,15 +239,15 @@ def inspect(directory, report, serial, boot_image, authenticate):
 
 
 class Phone:
-    def __init__(self, serial, out, firmware, avbtool, boot_image):
+    def __init__(self, serial, out, firmware, avbtool, boot_image, stock=False):
         self.api, self.serial, self.out = repair.installer(), serial, Path(out)
-        self.boot_image = boot_image
-        self.authenticate = lambda directory, report: signatures(directory, report, firmware, avbtool)
+        self.boot_image, self.stock = boot_image, stock
+        self.authenticate = lambda directory, report: signatures(directory, report, firmware, avbtool, stock)
 
     def audit(self, label):
         directory = self.out / label
         report = repair.probe(self.api, self.serial, directory, backup_names=ALL, slot_map=True)
-        return inspect(directory, report, self.serial, self.boot_image, self.authenticate)
+        return inspect(directory, report, self.serial, self.boot_image, self.authenticate, self.stock)
 
     def flash(self, name, image, journal):
         path = self.out / (name + '.img')
@@ -249,11 +277,15 @@ def require_space(out, writing=False):
 def start(args, boot_image):
     args.out.mkdir(parents=True, exist_ok=False, mode=0o700)
     require_space(args.out, args.step == 'write')
-    return Phone(args.serial, args.out, args.firmware, args.avbtool, boot_image)
+    return Phone(args.serial, args.out, args.firmware, args.avbtool, boot_image,
+                 getattr(args, 'stock', False))
 
 
 def plan(args, boot_image):
+    """setup adds args.stock for an unused phone that still runs Android."""
     with repair.device_lock(args.serial):
+        # Even a RAM boot is unsafe while a switch may be half done.
+        repair.require_unattempted(args.serial)
         result, _ = start(args, boot_image).audit('before')
         save(args.out / 'plan.json', result)
         return result
@@ -278,6 +310,9 @@ def write(args, boot_image):
             seen = repair.probe(phone.api, args.serial, args.out / 'boot-check', ranges={'boot_b': images['boot_b']})
             if seen['verified_ranges'] != ['boot_b'] or seen['fastboot'] != journal['state']:
                 raise RepairError('The new B image was not verified. Keep A active.')
+            flag = check_peer_state(seen)
+            if flag != OPEN and (flag, current['attributes']['boot_b']) != (NEVER, NEVER):
+                raise RepairError('Motorola did not open B after its first write. Keep A active and stop.')
         for name, image in images.items():
             if name != 'boot_b':
                 phone.flash(name, image, journal)
@@ -317,7 +352,9 @@ def activate(args, boot_image):
             raise RepairError('The phone changed since the verified write. Stop for recovery review.')
         if repair.snapshot(phone.api, args.serial) != current['fastboot']:
             raise RepairError('Phone changed before activation.')
-        phone.api.activate_slot_b(args.serial, lambda: repair.record_activation(args.serial, args.out))
+
+        mark = getattr(args, 'mark', lambda: None)  # setup's own checkpoint
+        phone.api.activate_slot_b(args.serial, lambda: repair.record_activation(args.serial, args.out, mark))
         state = prove_switch(phone.api, args.serial, args.out / 'switched', current['slot_map'])
         save(args.out / 'activated.json', state)
         return state

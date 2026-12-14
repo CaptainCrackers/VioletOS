@@ -9,6 +9,8 @@ enum HandsetTextQueueAdversarialHost {
         defer { try? FileManager.default.removeItem(at: root) }
         try testIdentityAndIsolation(root)
         try testRestartBoundaries(root)
+        try testMissionPassesWaitingChat(root)
+        try testDates(root)
         try check(HandsetTextQueue.replyError(text: "half", interrupted: true) != nil, "partial answer cannot suppress interruption")
         try check(HandsetTextQueue.replyError(text: "", interrupted: false) != nil, "empty reply cannot silently succeed")
         try check(HandsetTextQueue.replyError(text: "done", interrupted: false) == nil, "completed reply must reach the phone")
@@ -59,6 +61,49 @@ enum HandsetTextQueueAdversarialHost {
         try check(restored.history.count == 2, "provider history must contain completed exchange only")
         let secondRestore = HandsetTextQueue(file: file)
         try check(secondRestore.turns == restored.turns, "interruption status must persist")
+    }
+
+    static func testMissionPassesWaitingChat(_ root: URL) throws {
+        let queue = HandsetTextQueue(file: root.appendingPathComponent("mission.json"))
+        _ = try queue.establish("scope")
+        for (id, text) in [("chat", "hello"), ("mission", "Mission: A timer"), ("more", "are you there")] {
+            _ = queue.submit(id: id, scope: "scope", text: text)
+        }
+        let mission: (String) -> Bool = { $0.hasPrefix("Mission:") }
+        func step(held: Bool = false, refusal: String? = nil, ready: Bool = true, starting: Bool = false) -> HandsetTextQueue.Step {
+            queue.step(held: held, refusal: refusal, ready: ready, starting: starting, isMission: mission)
+        }
+        func turn(_ id: String) -> HandsetTextQueue.Step { .send(queue.turns.first { $0.id == id }!) }
+        try check(step() == turn("chat"), "in order while the chat can answer")
+        for (waits, why) in [(step(held: true), "held"), (step(refusal: "no"), "refused"), (step(ready: false, starting: true), "the voice starts"),
+                             (step(ready: false), "there is no voice")] {
+            try check(waits == turn("mission"), "an app to build does not wait behind a message while \(why)")
+        }
+        try check(queue.chats(isMission: mission).map(\.id) == ["chat", "more"], "nor fails with the messages of a chat that cannot answer")
+        try queue.update("mission", state: "complete", reply: "submitted")
+        try check(step(held: true, refusal: "no") == .wait && step(refusal: "no") == .refused("no"), "the others wait")
+        try check(step(ready: false, starting: true) == .later && step(ready: false) == .unavailable, "or try again, or fail")
+        try check(queue.next?.id == "chat", "and keep their place")
+        try check(queue.occupies(held: false, refusal: nil), "what goes next keeps its agent")
+        try check(!queue.occupies(held: true, refusal: nil) && !queue.occupies(held: false, refusal: "no"),
+                  "what waits for a choice does not stop that choice")
+        for id in ["chat", "more"] { try queue.update(id, state: "error", error: "x") }
+        try check(step() == .wait && step(ready: false) == .wait && step(refusal: "no") == .wait, "nothing in line, nothing to say")
+        try check(!queue.occupies(held: false, refusal: nil), "nor anything to wait for")
+    }
+
+    static func testDates(_ root: URL) throws {
+        let file = root.appendingPathComponent("dates.json"), sent = Date(timeIntervalSince1970: 1000)
+        // a queue saved before dates were kept
+        let old = #"{"conversation":"scope","retired":[],"turns":[{"id":"old","text":"before","state":"complete","reply":"yes"}]}"#
+        try Data(old.utf8).write(to: file)
+        let queue = HandsetTextQueue(file: file)
+        try check(queue.storageError == nil, "still opens")
+        _ = queue.submit(id: "new", scope: "scope", text: "after", at: sent)
+        try queue.update("new", state: "complete", reply: "fine")
+        let said = HandsetTextQueue(file: file).said
+        try check(said.map(\.text) == ["before", "yes", "after", "fine"], "everything said, in order")
+        try check(said.map(\.at) == [nil, nil, sent, sent], "with when it was sent, or that nobody knows")
     }
 
     static func testUTF8AndCapacity(_ root: URL) throws {

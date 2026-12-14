@@ -48,6 +48,8 @@ pub enum Action {
     /// Violet Shield's link to the Mac, on or off.
     Shield(bool),
     ScreenAccess(bool),
+    /// USB access: on asks (the system's own question), off is at once.
+    Usb(bool),
     /// Phone internet, on or off.
     Relay(bool),
     /// Cellular data, on or off.
@@ -114,11 +116,13 @@ pub enum Page {
     NetTest,
     /// (9 Dec) Privacy: the eight things the system asks for, and who was allowed each.
     Privacy,
+    /// Whether a computer on the cable may use the phone.
+    Usb,
 }
 
 /// The pages a search looks through, in the reference's order (settings.js `PAGES`, then the
 /// pages handset.js adds: its own pages keep the place of the ones they replace).
-const PAGES: [Page; 21] = [
+const PAGES: [Page; 22] = [
     Page::Type,
     Page::Spacing,
     Page::Bluetooth,
@@ -136,6 +140,7 @@ const PAGES: [Page; 21] = [
     Page::Battery,
     Page::Privacy,
     Page::Passcode,
+    Page::Usb,
     Page::Time,
     Page::About,
     Page::Link,
@@ -163,6 +168,7 @@ enum Act {
     /// A switch: Violet Shield, Phone internet.
     Shield(bool),
     ScreenAccess(bool),
+    Usb(bool),
     Relay(bool),
     Cellular(bool),
     NewCode,
@@ -339,6 +345,7 @@ fn title(page: Page) -> &'static str {
         Page::Apn => "Access point",
         Page::NetTest => "Connection test",
         Page::Privacy => "Privacy",
+        Page::Usb => "USB access",
     }
 }
 
@@ -637,6 +644,20 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
                 Part::Note("A passcode is typed on the system\u{2019}s own keypad, so no application ever sees it. Four figures at least; after five wrong ones the phone makes you wait, longer each time."),
             ]
         }
+        // (the question, and the passcode with it, are Display's: the switch only asks for them)
+        Page::Usb => [
+            Some(rows(None, vec![(
+                Row::new("USB access")
+                    .caption(if st.usb_on { "A computer can use this phone" } else { "Computers are kept out" })
+                    .trail(Trail::Switch(if st.usb_on { 1.0 } else { 0.0 })),
+                Act::Usb(!st.usb_on),
+            )])),
+            (st.usb_unsaved && !st.usb_on).then(|| Part::Note("Off for now. It could not be saved, so it may be on again after a restart.")),
+            Some(Part::Note("When this is on, a computer on the cable can see the screen, tap it, read logs and install apps. It never sees the passcode pad or answers the phone\u{2019}s own questions. With a passcode it waits while the phone is locked. It stays on after a restart.")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
         Page::Time => {
             // (9 Dec, handset.js `time` in Studio: the time is the page's figure, centred, and what
             // the tag said is in the line under it)
@@ -791,6 +812,7 @@ fn root_rest(st: &Status) -> Vec<Part> {
                 studio::on().then(|| nav("Privacy", "eye", String::new(), Act::Open(Page::Privacy))),
                 Some(nav("Passcode", "lock", if st.passcode { "On" } else { "Off" }.into(), Act::Open(Page::Passcode))),
                 studio::on().then(|| nav("Fingerprint", "finger", pages::fp_summary(st), Act::System(Section::Fingerprint))),
+                st.usb_here.then(|| nav("USB access", "swap", if st.usb_on { "On" } else { "Off" }.into(), Act::Open(Page::Usb))),
                 Some(nav("Date and time", "clock", CITIES[st.city.min(CITIES.len() - 1)].into(), Act::Open(Page::Time))),
             ]
             .into_iter()
@@ -1225,6 +1247,9 @@ fn names(st: &Status) -> Vec<(String, Page)> {
     let studio = studio::on();
     for at in PAGES {
         if !studio && matches!(at, Page::Type | Page::Spacing | Page::Hotspot | Page::Bluetooth) {
+            continue;
+        }
+        if at == Page::Usb && !st.usb_here {
             continue;
         }
         out.push((title(at).to_string(), at));
@@ -2210,6 +2235,7 @@ impl Menu {
             Act::Shield(to) => r.clone().trail(Trail::Switch(self.seg_at("shield", !*to as usize))),
             Act::Switch { key, on, .. } => r.clone().trail(Trail::Switch(self.seg_at(key, s.is(key, on) as usize))),
             Act::ScreenAccess(to) => r.clone().trail(Trail::Switch(self.seg_at("screenAccess", !*to as usize))),
+            Act::Usb(to) => r.clone().trail(Trail::Switch(self.seg_at("usbAccess", !*to as usize))),
             Act::Relay(to) => r.clone().trail(Trail::Switch(self.seg_at("relay", !*to as usize))),
             Act::Cellular(to) => r.clone().trail(Trail::Switch(self.seg_at("cellular", !*to as usize))),
             Act::May(k, to) => r.clone().trail(Trail::Switch(self.seg_at(MAY_KEYS[*k], !*to as usize))),
@@ -2813,7 +2839,7 @@ impl Menu {
                 if self.switch_row(st, n, i) {
                     return Some(Touch::Knob(n, i));
                 }
-                let choice = matches!(act, Act::Set(..) | Act::Switch { .. } | Act::UsePreset(_) | Act::City(_) | Act::Shield(_) | Act::ScreenAccess(_) | Act::Relay(_) | Act::Cellular(_) | Act::May(..) | Act::Choose(..) | Act::Grant(..) | Act::Roaming);
+                let choice = matches!(act, Act::Set(..) | Act::Switch { .. } | Act::UsePreset(_) | Act::City(_) | Act::Shield(_) | Act::ScreenAccess(_) | Act::Usb(_) | Act::Relay(_) | Act::Cellular(_) | Act::May(..) | Act::Choose(..) | Act::Grant(..) | Act::Roaming);
                 // a strong or accent key is felt as its press shows (fp-button)
                 let felt = matches!(self.parts(st).get(n), Some(Part::Key { tone: Tone::Strong | Tone::Accent, .. }));
                 (!choice).then_some(Touch::Row(n, i, felt))
@@ -3045,6 +3071,7 @@ impl Menu {
             Act::Relay(on) => Some(Action::Relay(on)),
             Act::Cellular(on) => Some(Action::Cellular(on)),
             Act::ScreenAccess(on) => Some(Action::ScreenAccess(on)),
+            Act::Usb(on) => Some(Action::Usb(on)),
             Act::NewCode => Some(Action::NewCode),
             Act::City(i) => Some(Action::City(i)),
             Act::Passcode(kind) => Some(Action::Passcode(kind)),
@@ -3129,7 +3156,7 @@ impl Menu {
     /// handing words to the agent presses.
     fn tap_feel(&self, st: &Status, n: usize, i: usize, act: &Act) -> Option<&'static str> {
         match act {
-            Act::Shield(_) | Act::ScreenAccess(_) | Act::Relay(_) | Act::Cellular(_) | Act::May(..) | Act::Release(_) | Act::Switch { .. } => Some("commit"),
+            Act::Shield(_) | Act::ScreenAccess(_) | Act::Usb(_) | Act::Relay(_) | Act::Cellular(_) | Act::May(..) | Act::Release(_) | Act::Switch { .. } => Some("commit"),
             Act::Respace | Act::Retest => Some("tick"),
             Act::Grant(..) => Some("commit"),
             Act::NewCode => Some("tick"),
@@ -4380,6 +4407,32 @@ mod tests {
         for st in [Status { shield_on: false, ..st.clone() }, Status { shield_mode: None, ..st.clone() }] {
             assert!(!page(Page::Link, &st).iter().any(|p| matches!(p, Part::Choice { .. })));
         }
+    }
+
+    /// USB access stands after the passcode (and the fingerprint) and says On or Off; its one
+    /// switch asks for the other. A phone with no cable to keep has no such row or page.
+    #[test]
+    fn usb_access_has_a_row_a_switch_and_plain_words() {
+        let _held = look::hold_worn();
+        look::wear(Settings::default());
+        let off = Status { usb_here: true, ..Status::default() };
+        let on = Status { usb_on: true, ..off.clone() };
+        for (st, value, caption) in [(&off, "Off", "Computers are kept out"), (&on, "On", "A computer can use this phone")] {
+            let root = page(Page::Root, st);
+            let group = root.iter().find(|p| matches!(p, Part::Rows { .. }) && row_labels(p).iter().any(|l| l == "Passcode")).expect("the passcode's group");
+            let Part::Rows { rows, .. } = group else { unreachable!() };
+            let row = rows.iter().find(|(r, _)| r.label == "USB access").expect("a row");
+            assert_eq!((row.0.value.as_deref(), &row.1), (Some(value), &Act::Open(Page::Usb)));
+            let body = page(Page::Usb, st);
+            let Part::Rows { rows, .. } = &body[0] else { panic!() };
+            assert_eq!((rows[0].0.caption.as_deref(), &rows[0].1), (Some(caption), &Act::Usb(!st.usb_on)));
+            assert!(names(st).contains(&("USB access".into(), Page::Usb)));
+        }
+        let unsaved = page(Page::Usb, &Status { usb_unsaved: true, ..off.clone() });
+        assert!(matches!(&unsaved[1], Part::Note(n) if n.starts_with("Off for now. It could not be saved")));
+        let none = Status::default();
+        assert!(!names(&none).iter().any(|(n, _)| n == "USB access"));
+        assert!(!page(Page::Root, &none).iter().any(|p| matches!(p, Part::Rows { .. }) && row_labels(p).iter().any(|l| l == "USB access")));
     }
 
     /// Round 26: the first row of the passcode's keys is Lock now.
