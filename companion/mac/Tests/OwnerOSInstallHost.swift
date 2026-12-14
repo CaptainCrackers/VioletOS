@@ -219,7 +219,7 @@ private func wholeWay() throws {
     let code = OwnerOSBundle.keyCode(publicKey: try LocalMacOverlaySigner(supportDirectory: b.support).uncompressedPublicKey)
     let shown = b.promotions.progress[id]
     try check(shown?.keyCode == code && shown?.warnings == ["No cellular data: x"], "The code and what is left out")
-    try check(shown?.line(phone: "Violet") == "Approve on Violet", "What the list says")
+    try check(shown?.line(phone: "Violet") == "Allow it on Violet", "What the list says")
     let building = b.phone.told("offer_status").filter { $0["state"] as? String == "building" }
     try check(building.compactMap { $0["pct"] as? Int } == [1, 2, 94], "Only what the build reported")
     let calls = try String(contentsOf: b.checkout.appendingPathComponent("calls"), encoding: .utf8)

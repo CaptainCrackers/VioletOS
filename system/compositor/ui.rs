@@ -890,8 +890,8 @@ fn studio_card<B: Hardware>(p: &mut Pen<B>, scrim: bool, ask: &[u8], why: &[u8],
     }
     if let Some(code) = code.filter(|c| c.len() != 6) {
         // a key's code (letters too, which the figures have none of): a line of the question's type
-        let mut line = [0u8; 16];
-        let n = join(&mut line, &[b"Code ", code]);
+        let mut line = [0u8; 32];
+        let n = join(&mut line, &[b"Your Mac shows ", code]);
         QUESTION.centre(p, code_y + (FIGURES.line - QUESTION.line) / 2, &line[..n], BLACK, 256);
     } else if let Some(code) = code {
         // the two threes, 24 apart (the flex gap 12 on each side of the empty span)

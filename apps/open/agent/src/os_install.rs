@@ -144,7 +144,7 @@ fn refusal(code: Option<u32>) -> &'static str {
         Some(6) => "The build does not fit this phone",
         Some(7) => "It is not the build your Mac signed",
         Some(8) => "The phone could not store the build",
-        Some(10) => "The build was not approved",
+        Some(10) => "The build was not allowed",
         _ => "The phone could not switch to it",
     }
 }
@@ -239,8 +239,8 @@ impl OsInstall {
     pub fn stand(&self) -> Stand {
         let say = |state, pct: u64, message: &str| Stand { state, pct: pct.min(100) as u8, message: message.into() };
         match &self.step {
-            Step::Asking { .. } => say("approving", 0, "Unlock your phone to approve it"),
-            Step::Waiting { .. } => say("approving", 0, "Approve it on your phone"),
+            Step::Asking { .. } => say("approving", 0, "Unlock your phone to allow it"),
+            Step::Waiting { .. } => say("approving", 0, "Waiting for you to allow it"),
             // one bar for both: four fifths while it comes, the last fifth while it is read back
             Step::Pulling => say("installing", u64::from(self.written) * 80 / u64::from(self.sectors), if self.away.is_some() { "Waiting for your Mac" } else { "" }),
             // (no words: by them Home tells it from the check after the restart, `look_os`)
@@ -295,10 +295,10 @@ impl OsInstall {
                 } else if let Some(code) = field(&answer, "refused") {
                     return Err(refusal(Some(code)).into());
                 } else if now >= until {
-                    return Err("Nobody approved it on the phone".into());
+                    return Err("Nobody allowed it on the phone".into());
                 } else {
                     if !told {
-                        phone.sys("notify Unlock the phone to approve a system from your Mac");
+                        phone.sys("notify Unlock the phone to allow a system from your Mac");
                     }
                     self.step = Step::Asking { until, next: now + Duration::from_secs(1), told: true };
                 }
@@ -313,7 +313,7 @@ impl OsInstall {
                     "pending" if now - since < ANSWER_WAIT => self.step = Step::Waiting { since, next: now + ANSWER_EVERY },
                     "pending" => {
                         self.withdraw(phone);
-                        return Err("Nobody approved it on the phone".into());
+                        return Err("Nobody allowed it on the phone".into());
                     }
                     _ => return Err(refusal(Some(10)).into()),
                 }
@@ -1358,11 +1358,11 @@ mod tests {
             i.step(now + Duration::from_secs(s), Link::Direct, &mut p);
         }
         assert_eq!((p.count("update ask"), p.count("notify")), (5, 1));
-        assert_eq!(i.stand().message, "Unlock your phone to approve it");
+        assert_eq!(i.stand().message, "Unlock your phone to allow it");
         p.ask = "ok pending".into();
         let up = now + Duration::from_secs(5);
         i.step(up, Link::Direct, &mut p);
-        assert_eq!(i.stand().message, "Approve it on your phone");
+        assert_eq!(i.stand().message, "Waiting for you to allow it");
         // nobody answers: the question is taken back
         i.step(up + ANSWER_WAIT, Link::Direct, &mut p);
         assert!(i.failed() && p.manifest.iter().all(|&b| b == 0));

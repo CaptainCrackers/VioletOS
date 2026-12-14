@@ -276,7 +276,7 @@ impl Offer {
                 if !self.summary.is_empty() {
                     self.summary.clone()
                 } else {
-                    "Approve it on your phone".into()
+                    "Waiting for you to allow it".into()
                 }
             }
             OfferState::Verifying(_) if self.on_trial() => self.summary.clone(),
@@ -673,9 +673,9 @@ impl ConfirmSheet {
         let under = if self.offer.whole && self.offer.state == OfferState::Failed && !self.offer.summary.is_empty() {
             self.offer.summary.clone()
         } else if self.offer.can_try {
-            "Your Mac builds it, you approve it here. A try ends when you restart again. Your files stay.".into()
+            "Your Mac builds it, you allow it here. A try ends when you restart again. Your files stay.".into()
         } else if self.offer.whole {
-            "Your Mac builds it and sends it here. Then you approve it on this phone. Your files stay.".into()
+            "Your Mac builds it and sends it here. Then you allow it on this phone. Your files stay.".into()
         } else if !self.offer.summary.is_empty() {
             self.offer.summary.clone()
         } else if let Some(bv) = self.offer.base_version {
@@ -881,7 +881,7 @@ mod tests {
         assert_eq!((asked.state, asked.subtitle().as_str()), (OfferState::Building(0), "Your Mac is building it"));
         assert_eq!(offer("os|ready|0|My~system", false, false).accept(false).state, OfferState::Installing(0));
         for (setting, words, height, slot, dismissible) in [
-            ("os|approving|0|My~system", "Approve it on your phone", HEIGHT, true, true),
+            ("os|approving|0|My~system", "Waiting for you to allow it", HEIGHT, true, true),
             ("os|installing|40|My~system", "Installing\u{2026} 40%", HEIGHT_PROGRESS, true, true),
             ("os|verifying|90|My~system", "Checking\u{2026} 90%", HEIGHT_PROGRESS, true, true),
             ("os|restart_ready|100|My~system", "Installed \u{00B7} Tap to restart", HEIGHT, true, false),
@@ -933,7 +933,7 @@ mod tests {
         let agent = include_str!("../../agent/src/os_install.rs").split("mod tests").next().unwrap();
         let code = agent.lines().filter(|l| !l.trim_start().starts_with("//") && !l.contains("rolled_back"));
         let said: Vec<&str> = code.flat_map(|l| l.split('"').skip(1).step_by(2)).filter(|s| s.starts_with(char::is_uppercase) && s.contains(' ')).collect();
-        assert!(said.len() > 20 && said.contains(&"The build was not approved"));
+        assert!(said.len() > 20 && said.contains(&"The build was not allowed"));
         for s in said {
             o.summary = s.replace("{e}", "No space left on device (os error 28)");
             let line = o.line(fits);
@@ -941,7 +941,7 @@ mod tests {
             assert_eq!(set(&o).join(" "), o.summary, "the sheet has all of it");
         }
         for (why, line) in [
-            ("The build was not approved", "Failed \u{00B7} The build was not approved"),
+            ("The build was not allowed", "Failed \u{00B7} The build was not allowed"),
             ("It is not the build your Mac signed", "It is not the build your Mac signed"),
             ("Restart the phone first. Another build waits to start", "Failed \u{00B7} Restart the phone first"),
             ("The system is too big for your phone: 99.0 MB, and there is room for 95.0 MB.", "Failed \u{00B7} Tap to see why"),
@@ -1043,7 +1043,7 @@ mod tests {
     fn preview() {
         let Ok(dir) = std::env::var("HOME_OFFER_PREVIEW") else { return };
         let f = Typography::load();
-        for (i, (setting, why)) in [("ready|0", ""), ("building|45", "Compiling the kernel"), ("approving|0", "Unlock your phone to approve it"), ("installing|40", ""), ("verifying|99", "Making sure it runs well"), ("restart_ready|100", ""), ("failed|0", "The build was not approved"), ("failed|0", "The build failed. error: linking with ld.lld failed: exit status: 1, and the rest of a long report (All of it: /Volumes/Someone/Library/build.log)"), ("rolled_back|0", ""), ("unreachable|0", ""), ("ready|0", ""), ("restart_ready|100", ""), ("trying|0", ""), ("trying|100", ""), ("trying|100", ""), ("went_back|0", ""), ("rolled_back|0", "")].into_iter().enumerate() {
+        for (i, (setting, why)) in [("ready|0", ""), ("building|45", "Compiling the kernel"), ("approving|0", "Unlock your phone to allow it"), ("installing|40", ""), ("verifying|99", "Making sure it runs well"), ("restart_ready|100", ""), ("failed|0", "The build was not allowed"), ("failed|0", "The build failed. error: linking with ld.lld failed: exit status: 1, and the rest of a long report (All of it: /Volumes/Someone/Library/build.log)"), ("rolled_back|0", ""), ("unreachable|0", ""), ("ready|0", ""), ("restart_ready|100", ""), ("trying|0", ""), ("trying|100", ""), ("trying|100", ""), ("went_back|0", ""), ("rolled_back|0", "")].into_iter().enumerate() {
             let mut o = offer(&format!("os|{setting}|My~blue~VioletOS"), true, true);
             o.summary = why.into();
             (o.can_try, o.as_try) = (i >= 10, i >= 10);

@@ -91,7 +91,7 @@ final class OwnerOSInstaller {
                 try self.send(install)
                 self.building = nil
                 self.log("system \(promotion.id) built for the phone: version \(image.version), \(image.size) bytes, sha256 \(image.sha256)")
-                done(true, "Approve \(promotion.title) on your phone. It shows the code \(install.keyCode).")
+                done(true, "Allow \(promotion.title) on your phone if it shows the code \(install.keyCode).")
             } catch {
                 guard current() else { return }
                 self.building = nil
