@@ -199,8 +199,9 @@ def inspect(directory, report, serial, boot_image, authenticate, stock=False):
     images, conditions, absent = {}, {}, []
     wanted = boot_image.ljust(len(data['boot_b']), b'\0')
     # With 0x00 no flag shows our writes. The approved image, always complete first, does.
-    opened = flag == OPEN or flag == NEVER and data['boot_b'] == wanted
-    if not stock and flag == NEVER and not opened and (
+    ours = flag == OPEN or data['boot_b'] == wanted
+    opened = ours and flag != CLOSED
+    if not stock and flag == NEVER and not ours and (
             condition(data['boot_b'], wanted) == 'unknown' or any(data[f'{part}_b'].strip(b'\0') for part in COPIED)):
         issues.append('B holds data without the approved image')
     if data['boot_b'] != wanted:
@@ -218,13 +219,13 @@ def inspect(directory, report, serial, boot_image, authenticate, stock=False):
         found = condition(target, source)
         if found == 'match':
             continue
-        if found == 'unknown' or found == 'torn' and not opened:
+        if found == 'unknown' or found == 'torn' and not ours:
             issues.append(f'{part}_b has unknown nonblank contents')
             continue
         conditions[part + '_b'] = found
         images[part + '_b'] = trim(source)
-    if images and not opened and 'boot_b' not in images:
-        # Confirm Motorola reopened B before any firmware write can be torn.
+    if ours and not opened:
+        # A restart can mark an unused B unbootable. Writing boot_b again opens it.
         conditions['boot_b'] = 'reopen'
         images = dict(boot_b=wanted, **images)
     plan = dict(serial=serial, source='this phone, slot A', fastboot=report['fastboot'], opened=opened,

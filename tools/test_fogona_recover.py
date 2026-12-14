@@ -208,6 +208,21 @@ class RebuildTests(Fixture):
         self.assertEqual(self.flag_b, recover.NEVER)
         self.assertEqual(self.step('activate', 'go', 'write/after.json', accept_first_boot_risk=True)['current-slot'], 'b')
 
+    def test_unused_b_marked_unbootable_during_the_fill_can_finish(self):
+        self.flag_b, self.media['boot_b'] = recover.NEVER, bytes(SIZE)
+        self.full_write()
+        filled = dict(self.media)
+        for cut in (False, True):
+            with self.subTest(cut=cut):
+                self.active, self.media, self.flag_b, self.log = 'a', dict(filled), recover.CLOSED, []
+                if cut:
+                    self.media['tz_b'] = self.media['tz_a'][:4096] + bytes(SIZE - 4096)
+                self.step('plan', f'plan-{cut}')
+                self.assertTrue(self.step('write', f'write-{cut}', f'plan-{cut}/plan.json')['readback_verified'])
+                self.assertEqual(self.flashed(), ['boot_b', 'tz_b'] if cut else ['boot_b'])
+                self.assertEqual(self.flag_b, recover.OPEN)
+        self.step('activate', 'go', 'write-True/after.json', accept_first_boot_risk=True)
+
     def test_unbootable_b_must_still_be_opened_by_its_first_write(self):
         self.opens = False
         self.step('plan', 'plan')
