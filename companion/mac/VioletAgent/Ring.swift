@@ -166,6 +166,30 @@ final class RingEngine {
     }
 }
 
+/// Keep the same space for the live mark as a reply starts, streams and settles.
+struct ReplyMark: View {
+    let current: Bool
+    let mode: RingEngine.Mode
+    var pulse = 0
+    var engine: RingEngine?
+    var name: String?
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if current {
+                AgentRing(mode: mode, pulse: pulse, engine: engine, keepMoving: true)
+                    .frame(width: 28, height: 28)
+            } else {
+                Image(systemName: "circle.dotted").font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(Violet.inkSoft).frame(width: 28, height: 20)
+            }
+            if let name { Text(name).font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft) }
+        }
+        .accessibilityHidden(true)
+        .padding(.leading, textInset - 5)
+    }
+}
+
 /// The ring as a view. Give it an engine to share one ring between places (it then keeps its motion as it moves).
 struct AgentRing: View {
     var mode: RingEngine.Mode = .idle
@@ -175,13 +199,15 @@ struct AgentRing: View {
     var level: Double? = nil
     var colour: Color = Violet.ink
     var engine: RingEngine? = nil
+    /// Only the current reply keeps breathing. History uses static dots.
+    var keepMoving = false
     @State private var own = RingEngine()
     @State private var idlePaused = true
     @Environment(\.accessibilityReduceMotion) private var still
 
     var body: some View {
         let e = engine ?? own
-        let isPaused = still || (mode == .idle && idlePaused)
+        let isPaused = still || (!keepMoving && mode == .idle && idlePaused)
         // Active modes cap at 60 fps; `.idle` settles smoothly at 30 fps and pauses cleanly at rest (0 fps).
         TimelineView(.animation(minimumInterval: mode == .idle ? 1.0 / 30 : 1.0 / 60, paused: isPaused)) { timeline in
             Canvas { g, size in
@@ -189,7 +215,7 @@ struct AgentRing: View {
                 if let level { e.push(level) }
                 if !isPaused {
                     e.step(to: timeline.date)
-                    if mode == .idle && e.isSettledIdle && !idlePaused {
+                    if !keepMoving && mode == .idle && e.isSettledIdle && !idlePaused {
                         DispatchQueue.main.async { idlePaused = true }
                     }
                 }

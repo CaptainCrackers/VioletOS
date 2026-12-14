@@ -91,6 +91,18 @@ enum YourAppsCatalogHost {
         let artifactDir = tmpWorkspace.appendingPathComponent("target/python")
         try FileManager.default.createDirectory(at: artifactDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmpWorkspace) }
+        let sourceDir = tmpWorkspace.appendingPathComponent("python/dailyquote")
+        try FileManager.default.createDirectory(at: sourceDir, withIntermediateDirectories: true)
+        let entry = sourceDir.appendingPathComponent("main.py")
+        try Data("import violet".utf8).write(to: entry)
+        precondition(YourAppsCatalog.localSource(for: "dailyquote", in: tmpWorkspace) == "import violet")
+        precondition(YourAppsCatalog.localSource(for: "../dailyquote", in: tmpWorkspace) == nil)
+        let sibling = tmpWorkspace.appendingPathComponent("python/other")
+        try FileManager.default.createSymbolicLink(at: sibling, withDestinationURL: sourceDir)
+        precondition(YourAppsCatalog.localSource(for: "other", in: tmpWorkspace) == nil)
+        let queued = YourAppsCatalog.BuildInput(id: "preview", title: "Sample Chopper", appName: "samplechoppe",
+                                               status: .queued, installed: false)
+        precondition(YourAppsCatalog.reconcile(builds: [queued], inventory: .unpaired).entries.first?.id == "preview")
         let dqArtifact = artifactDir.appendingPathComponent("dailyquote")
         try Data("#!/bin/python3\n".utf8).write(to: dqArtifact)
 

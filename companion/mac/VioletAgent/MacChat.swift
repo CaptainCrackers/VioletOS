@@ -32,6 +32,13 @@ final class MacChat: ObservableObject {
     /// what was said in this chat, for a Codex that has not heard it: an earlier chat taken up again, or this one
     /// after its Codex ended
     private var transcript: [SavedLine] = []
+    // Only retain explicit image selections for the last send in this session.
+    // Never reconstruct file permissions from message text or archived conversations.
+    private var lastImages: (id: String, paths: [String])?
+    func retryImages(for id: String) -> [String] {
+        guard let lastImages, lastImages.id == id else { return [] }
+        return lastImages.paths
+    }
     /// the Codex that runs now has heard it
     private var told = false
     @Published private(set) var streaming: String?
@@ -117,6 +124,10 @@ final class MacChat: ObservableObject {
     You are Violet, the agent of the Violet phone (VioletOS, an open phone system on seL4). You are talking in the \
     Violet app on the user's Mac. Answer in a few plain sentences, as you would say them aloud: no headings, no \
     tables, no markdown. Think it through before you answer: a good answer matters more than a fast one.
+
+    For a new app conversation, start by asking what the user would like to make. Ask one question at a time. \
+    Work out the title together, choose a project folder automatically, and only propose a build once the idea is clear. \
+    When a selected mission is in context, stay with that specific issue. Never offer a second catalog.
 
     Building apps: the app shows a card with a Build button only for a line of exactly this form, as the last line \
     of your answer: BUILD: <short app name> | <one sentence: what it does and how it is used>. Without that line \
@@ -512,7 +523,9 @@ final class MacChat: ObservableObject {
         }
         // always after what stands (a chat taken up again is dated from the moment it was)
         let at = max(Date(), (lines.last?.at ?? .distantPast).addingTimeInterval(0.001))
-        lines.append(Line(id: UUID().uuidString, user: true, text: text, at: at))
+        let line = Line(id: UUID().uuidString, user: true, text: text, at: at)
+        lastImages = images.isEmpty ? nil : (line.id, images)
+        lines.append(line)
         thinking = Date()
         deliver(text, images: images)
         return true
@@ -571,6 +584,7 @@ final class MacChat: ObservableObject {
     }
 
     func newChat() {
+        lastImages = nil
         let shouldRestart = codex != nil || status == .ready || status == .starting
         let previous = codex
         codex = nil
@@ -614,6 +628,7 @@ final class MacChat: ObservableObject {
 
     /// A private device chat receives only that device's current conversation.
     func setConversationContext(_ saved: [SavedLine]) {
+        lastImages = nil
         pause()
         transcript = saved
     }
@@ -688,6 +703,7 @@ final class MacChat: ObservableObject {
 
     /// This Mac is signed out, here or from another phone's chat: the reply ends, the words and the queue stay.
     func signedOut() {
+        lastImages = nil
         let previous = codex
         codex = nil
         previous?.stop()
@@ -797,6 +813,9 @@ final class MacChat: ObservableObject {
         var installed = false
         /// paired phone key this build belongs to (nil when started before a phone was paired)
         var phoneKey: String? = nil
+        var previewOnly = false
+        /// Preserve the previous job for diagnostics but present its retry in its place.
+        var replaces: String? = nil
         /// pre-built binary path so handOff and installMacApp never run MacAppBuild.run twice
         var builtBinary: URL? = nil
     }
@@ -819,15 +838,24 @@ final class MacChat: ObservableObject {
         return (try? CapabilityPathValidator.validateAppName(candidate)) ?? "app"
     }
 
-    func build(title: String, brief: String, phoneKey: String? = nil, install: Installer? = nil) {
+    /// A mission goes straight to the writer. Record its visible turn for future follow-ups,
+    /// without also asking the conversational model for a second build proposal.
+    @discardableResult
+    func build(title: String, brief: String, phoneKey: String? = nil, install: Installer? = nil,
+               previewOnly: Bool = false, missionRequest: String? = nil, replacing: String? = nil) -> Bool {
         let name = Self.normalizedAppSlug(from: title)
         // Red-Team #9: dedupe active builds by normalized package slug + target workspace/phoneKey.
         guard !builds.contains(where: {
             $0.name == name && $0.phoneKey == phoneKey && ($0.status == .running || $0.status == .queued)
-        }) else { return }
+        }) else { return false }
         guard let binary = Codex.cloudBinary() else {
             status = .failed("Codex isn’t on this Mac, so nothing can be written here.")
-            return
+            return false
+        }
+        if let missionRequest {
+            let line = Line(id: UUID().uuidString, user: true, text: missionRequest, at: Date())
+            lines.append(line)
+            transcript.append(line.saved)
         }
         let id = UUID().uuidString
         let jobID = UUID()
@@ -843,7 +871,8 @@ final class MacChat: ObservableObject {
             status: .queued,
             position: 0,
             name: name,
-            phoneKey: phoneKey
+            phoneKey: phoneKey,
+            previewOnly: previewOnly, replaces: replacing
         )
         builds.append(b)
         installers[id] = install
@@ -1012,6 +1041,7 @@ final class MacChat: ObservableObject {
                 })
             }
         }
+        return true
     }
 
     private var installers: [String: Installer] = [:]
@@ -1077,7 +1107,7 @@ final class MacChat: ObservableObject {
         guard built.ok, let builtPath = built.path else {
             if b.fixes < 2, let writer = writers[id] {
                 // the error goes back to the writer once or twice: it answers with the whole file again
-                updateBuild(id) { b in b.fixes += 1; b.code = ""; b.steps.append("Fixing what the check found"); b.detail = "Fixing it" }
+                updateBuild(id) { b in b.fixes += 1; b.code = ""; b.position = 2; b.steps.append("Fixing what the check found"); b.detail = "Fixing it" }
                 writer.say("The build failed with this. Answer with the corrected main.py only.\n\n\(built.error)")
                 return
             }
@@ -1092,7 +1122,7 @@ final class MacChat: ObservableObject {
         let builtURL = URL(fileURLWithPath: builtPath)
         var installFolder = b.folder
         var installBinaryURL = builtURL
-        if let key = b.phoneKey ?? AppDelegate.shared.shownPhone?.key,
+        if let key = b.phoneKey ?? (b.previewOnly ? nil : AppDelegate.shared.shownPhone?.key),
            let targetWorkspace = AppDelegate.shared.tenants[key]?.workspace {
             do {
                 let synced = try await AppBuildDeployPipeline.syncBuiltAppToWorkspace(
@@ -1170,9 +1200,9 @@ final class MacChat: ObservableObject {
 
     /// Installs the apps checked here before a phone was paired, once each.
     /// Marks `handed` only after install succeeds (Red-Team #12).
-    func handOff(_ install: @escaping Installer, phoneKey: String? = nil) {
+    func handOff(_ install: @escaping Installer, phoneKey: String? = nil, isPreview: Bool = false, missionsOnly: Bool = false) {
         for b in builds where b.status == .done && !b.installed && !handed.contains(b.id) && !inFlightHandOff.contains(b.id)
-            && (b.phoneKey == nil || b.phoneKey == phoneKey) {
+            && (!missionsOnly || b.previewOnly) && (!b.previewOnly || isPreview) && (b.phoneKey == nil || b.phoneKey == phoneKey) {
             inFlightHandOff.insert(b.id)
             let id = b.id
             let builtBinary = b.builtBinary ?? b.folder.appendingPathComponent("target/python/\(b.name)")
@@ -1258,7 +1288,8 @@ final class MacChat: ObservableObject {
                 out.append(ConversationItem(id: l.id + "-build", at: l.at.addingTimeInterval(0.001), kind: .proposal(title: title, brief: l.brief ?? title)))
             }
         }
-        for b in scopedBuilds {
+        let superseded = Set(builds.compactMap(\.replaces))
+        for b in scopedBuilds where !superseded.contains(b.id) {
             let active = b.status == .running || b.status == .queued
             var card = BuildCardState(title: b.title, status: b.status, position: b.position, detail: b.detail, steps: b.steps,
                                       seconds: active ? nil : Date().timeIntervalSince(b.started),

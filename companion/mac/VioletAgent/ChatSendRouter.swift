@@ -543,6 +543,24 @@ enum AgentActivity {
     }
 }
 
+/// Stable build stages, in the same order on the build page and in conversation.
+enum AppBuildProgress {
+    static func stage(position: Double, detail: String, mac: Bool, hasCode: Bool) -> Int {
+        if position >= 3.5 { return 3 }
+        if detail.hasPrefix("Fixing") { return 1 }
+        if position >= 3 { return 2 }
+        if !mac {
+            switch AgentActivity.phase(detail) {
+            case .install: return 3
+            case .check, .build: return 2
+            case .write: return 1
+            case .prepare, nil: break
+            }
+        }
+        return hasCode || position >= 2 ? 1 : 0
+    }
+}
+
 /// GitHub's REST API supplies label objects, while the bundled export uses strings.
 struct MissionIssue: Decodable {
     struct Label: Decodable {
@@ -588,9 +606,15 @@ enum MissionQuery: String {
     case all, apps, os, security
     static func parse(_ text: String) -> Self? {
         let words = Set(text.lowercased().split { !$0.isLetter }.map(String.init))
-        guard words.contains("missions") || words.contains("mission"),
-              words.isDisjoint(with: ["start", "implement", "finish", "continue", "debug", "fix", "run"]),
+        // A brief or a numbered issue names a choice, even if its body mentions other missions.
+        let line = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !line.hasPrefix("mission:"), !line.contains("mission #"),
+              !line.contains("/issues/"), !line.contains("mission:"),
+              !(line.contains("#") && line.contains(where: \.isNumber)),
+              words.contains("missions") || words.contains("mission"),
+              words.isDisjoint(with: ["start", "implement", "finish", "continue", "debug", "fix", "run", "retry", "rebuild", "chosen", "selected"]),
               words.count == 1 || !words.isDisjoint(with: ["show", "any", "list", "suggest", "what", "which", "recommend", "available", "give", "find", "open", "ideas", "browse", "pick", "some", "more"]) else { return nil }
+        if words.contains("build"), !words.contains("missions") || !words.isDisjoint(with: ["this", "that", "the"]) { return nil }
         if words.contains("security") { return .security }
         if words.contains("os") || words.contains("system") { return .os }
         if words.contains("app") || words.contains("apps") { return .apps }

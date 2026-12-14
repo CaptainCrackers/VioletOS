@@ -211,31 +211,39 @@ struct ModelsAccountRow: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
-                Text("ChatGPT").font(Violet.text(15).weight(.medium)).foregroundStyle(Violet.ink)
-                Spacer()
-                ModelsStateWord(text: status, ready: connected && !chat.signingOut)
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 10) {
+                        Text("ChatGPT").font(Violet.text(15).weight(.medium)).foregroundStyle(Violet.ink)
+                        ModelsStateWord(text: status, ready: connected && !chat.signingOut)
+                    }
+                    Text(explanation).font(Violet.text(13)).foregroundStyle(Violet.inkSoft)
+                        .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                }
+                Spacer(minLength: 0)
+                if connected && !waiting {
+                    Button("Disconnect") { confirming = true }
+                        .buttonStyle(Pill(height: 34)).fixedSize()
+                        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Violet.line).allowsHitTesting(false))
+                        .disabled(chat.signingOut || preview)
+                        .accessibilityIdentifier("account.disconnect")
+                        .confirmationDialog("Disconnect ChatGPT for this Mac and its paired phones?", isPresented: $confirming, titleVisibility: .visible) {
+                            Button("Disconnect", role: .destructive, action: chat.signOut)
+                            Button("Cancel", role: .cancel) {}
+                        } message: {
+                            Text("Active ChatGPT replies will stop. Your chats and local models stay here.")
+                        }
+                }
             }
-            Text(explanation).font(Violet.text(13)).foregroundStyle(Violet.inkSoft)
-                .fixedSize(horizontal: false, vertical: true)
             if waiting {
                 StudioActions {
                     Button("Open browser", action: chat.reopenSignIn).buttonStyle(Pill(kind: .dark, height: 34))
                     Button("Cancel", action: chat.cancelSignIn).buttonStyle(Pill(height: 34))
                 }
-            } else if connected {
-                Button("Disconnect") { confirming = true }
-                    .buttonStyle(Pill(kind: .raised, height: 34)).disabled(chat.signingOut || preview)
-                    .confirmationDialog("Disconnect ChatGPT for this Mac and its paired phones?", isPresented: $confirming, titleVisibility: .visible) {
-                        Button("Disconnect", role: .destructive, action: chat.signOut)
-                        Button("Cancel", role: .cancel) {}
-                    } message: {
-                        Text("Active ChatGPT replies will stop. Your chats and local models stay here.")
-                    }
-            } else if chat.status == .starting {
+            } else if chat.status == .starting && !connected {
                 ProgressView().controlSize(.small)
-            } else {
+            } else if !connected {
                 Button(chat.signInPhase == .failed ? "Try again" : wasConnected ? "Reconnect" : "Connect ChatGPT") {
                     chat.signIn()
                 }.buttonStyle(Pill(kind: .dark, height: 34))

@@ -79,6 +79,7 @@ struct BuilderSummary: Identifiable, Equatable {
     var canOpen: Bool = true
     /// Original un-scoped build/entry ID (for stop/retry on the owning device).
     var rawID: String? = nil
+    var sourceWorkspace: URL? = nil
 
     /// The sidebar displays a compact copy. Details and retry keep the original request.
     var sidebarSummary: BuilderSummary {
@@ -157,7 +158,7 @@ struct BuilderSummary: Identifiable, Equatable {
                         card.file = YourAppsCatalog.localShareFile(for: matchedApp.name, in: workspace)
                     }
                 }
-                return BuilderSummary(id: id, build: card, isOfflineCached: snapshot.isOfflineCached && matchedApp != nil)
+                return BuilderSummary(id: id, build: card, isOfflineCached: snapshot.isOfflineCached && matchedApp != nil, sourceWorkspace: workspace)
             case .installed(let app, let file):
                 let card = BuildCardState(
                     title: PhoneAppCatalog.displayLabel(for: app),
@@ -175,7 +176,7 @@ struct BuilderSummary: Identifiable, Equatable {
                     file: file,
                     deviceID: inventory.deviceID
                 )
-                return BuilderSummary(id: entry.id, build: card, isOfflineCached: snapshot.isOfflineCached)
+                return BuilderSummary(id: entry.id, build: card, isOfflineCached: snapshot.isOfflineCached, sourceWorkspace: workspace)
             }
         }
         return (builders, snapshot)
@@ -260,7 +261,7 @@ struct BuilderSummary: Identifiable, Equatable {
                     isOfflineCached: item.isOfflineCached,
                     origin: item.origin,
                     canOpen: item.canOpen,
-                    rawID: rawID
+                    rawID: rawID, sourceWorkspace: workspace
                 ))
             case .installed(let app, let file):
                 let card = BuildCardState(
@@ -279,7 +280,7 @@ struct BuilderSummary: Identifiable, Equatable {
                     isOfflineCached: item.isOfflineCached,
                     origin: item.origin,
                     canOpen: item.canOpen,
-                    rawID: item.rawEntryID
+                    rawID: item.rawEntryID, sourceWorkspace: workspace
                 ))
             }
         }

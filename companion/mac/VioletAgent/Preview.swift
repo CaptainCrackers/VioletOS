@@ -131,7 +131,7 @@ struct PreviewRoot: View {
                 return
             }
             // a real answer from ChatGPT on this Mac when it can (not while photographing)
-            if Snapshot.directory == nil && MacChat.available {
+            if Snapshot.directory == nil && MacChat.available && !CommandLine.arguments.contains("--offline-preview") {
                 Task { @MainActor in
                     _ = await chatGPT(text)
                     if !state.queued.isEmpty { _ = actions.send(state.queued.removeFirst().text) }
@@ -155,6 +155,18 @@ struct PreviewRoot: View {
         }
         // the preview's builds are made up, step by step
         a.build = { title, _ in Task { @MainActor in await runBuild(title: title) } }
+        a.startAppMission = { mission in
+            state.items.append(ConversationItem(id: UUID().uuidString, at: Date(),
+                kind: .message(user: true, text: mission.request, linkURL: nil, linkLabel: nil)))
+            Task { @MainActor in await runBuild(title: mission.appTitle) }
+            return true
+        }
+        a.retryBuild = { id in
+            guard let card = build(id) else { return false }
+            state.items.removeAll { $0.id == id }
+            Task { @MainActor in await runBuild(title: card.title) }
+            return true
+        }
         a.stopBuild = { id in
             update(id) { $0.status = .stopped; $0.canStop = false; $0.detail = "Stopped. Try again when you like."; $0.retryLabel = "try again" }
         }
@@ -175,6 +187,7 @@ struct PreviewRoot: View {
     static func answer(to text: String) -> String {
         let said = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = said.lowercased()
+        if lower.hasPrefix("help me create a new app") { return "What would you like your app to do?" }
         let quoted = said.count > 70 ? String(said.prefix(68)) + "…" : said
         if ["make", "build", "app", "game"].contains(where: lower.contains) {
             return "I’d start with one screen for “\(quoted)”, then build it for your phone and put it on Home. This is the preview, so nothing is built; paired with your phone, I would make it now."
@@ -238,7 +251,7 @@ struct PreviewRoot: View {
     /// A mission taken on in the preview: an app is planned, built step by step and comes up on the phone; the
     /// others get a plan and the prompt.
     @MainActor private func takeOn(_ m: Mission) async {
-        let real = Snapshot.directory == nil && MacChat.available
+        let real = Snapshot.directory == nil && MacChat.available && !CommandLine.arguments.contains("--offline-preview")
         if real {
             // ChatGPT answers the mission itself; the build that follows is made up (no phone builds in the preview)
             // (the build itself starts from the shell's Build: a made-up one here)
@@ -394,7 +407,7 @@ struct PreviewRoot: View {
             ConversationItem(id: "4", at: at(10), kind: .build(BuildCardState(
                 title: "Scorekeeper", status: .running, position: 3, detail: "Building it for your phone",
                 steps: ["Looked in the store", "Wrote it: 212 lines of Rust"],
-                seconds: nil, started: Date().addingTimeInterval(-19), canStop: true))),
+                seconds: nil, started: Date().addingTimeInterval(-19), canStop: true, code: sampleSource("Scorekeeper")))),
             ConversationItem(id: "5", at: at(20), kind: .approval(ApprovalState(
                 title: "Share Scorekeeper to the store?",
                 detail: "It becomes a public repository on your GitHub, tagged for the Violet store. Anyone can install it.",

@@ -29,7 +29,7 @@ final class AppDelegate {
     var codexHome: URL { Self.home }
     var support: URL { Self.home }
     var repo: URL { Self.home }
-    var workspaceTemplate: URL { Self.home }
+    var workspaceTemplate: URL { Self.home.appendingPathComponent("template") }
     var effectiveLocalRepo: URL? { nil }
     var shownPhone: Phone? { nil }
     var emulatorTenant: Tenant? { nil }

@@ -22,25 +22,19 @@ struct BuilderView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                HStack(alignment: .center, spacing: 18) {
-                    AgentRing(mode: running ? .build : .idle)
-                        .frame(width: 56, height: 56)
-                        .opacity(running ? 1 : 0.55)
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 8) {
-                            Caps(builder.stage, color: running ? Violet.live : Violet.inkSoft)
-                            Text("· \(originLabel)")
-                                .font(Violet.text(12).weight(.medium))
-                                .foregroundStyle(Violet.inkSoft)
-                        }
-                        Text(build.displayTitle).font(Violet.display(30)).lineLimit(2).foregroundStyle(Violet.ink)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Text(originLabel).foregroundStyle(Violet.inkSoft)
+                        Text("·").foregroundStyle(Violet.inkFaint)
+                        Text(builder.stage).foregroundStyle(build.status == .failed ? Violet.problemInk : Violet.ink)
+                        Spacer(minLength: 0)
                         time
-                    }
+                    }.font(Violet.text(13).weight(.medium))
+                    Text(build.displayTitle).font(Violet.display(30)).foregroundStyle(Violet.ink)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .padding(.bottom, 26)
-                if build.status != .done {
-                    PlanCard(steps: build.plan("Installed on \(originLabel)"), title: "Plan")
-                }
+                .padding(.bottom, 20)
+                BuildPanel(build: build, workspace: builder.sourceWorkspace)
                 if builder.isOfflineCached { Text("Currently offline").foregroundStyle(Violet.inkSoft) }
                 StudioActions {
                     switch build.status {
@@ -86,7 +80,6 @@ struct BuilderView: View {
                     }
                 }
                 .padding(.top, 18)
-                BuildDetails(build: build).padding(.top, 16)
                 if let sendNotice {
                     Text(sendNotice)
                         .font(Violet.text(13))
@@ -135,6 +128,7 @@ struct AppsPage: View {
     var openApp: ((String) -> Void)? = nil
     var openBuilderApp: ((BuilderSummary) -> Void)? = nil
     var studioWorkspace: URL? = nil
+    let newApp: () -> Void
     let missions: () -> Void
     @Environment(\.showPhone) private var showPhone
     @State private var reviewedSend: ReviewedAppSend?
@@ -143,7 +137,6 @@ struct AppsPage: View {
     private struct StudioRequest: Identifiable {
         let id = UUID()
         var app: String? = nil
-        var create = false
     }
     @State private var studioRequest: StudioRequest?
 
@@ -156,17 +149,15 @@ struct AppsPage: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, 8).padding(.bottom, 16)
                 HStack(spacing: 8) {
-                    Button {
-                        studioRequest = StudioRequest(create: true)
-                    } label: {
-                        Label("New App…", systemImage: "plus")
+                    Button(action: newApp) {
+                        Label("New app", systemImage: "plus")
                     }
                     .buttonStyle(Pill(kind: .dark, height: 34))
-                    .accessibilityLabel("New App")
+                    .accessibilityLabel("New app")
                     .accessibilityIdentifier("appsPageNewAppButton")
 
                     Button {
-                        studioRequest = StudioRequest(create: false)
+                        studioRequest = StudioRequest()
                     } label: {
                         Label("App Studio…", systemImage: "hammer")
                     }
@@ -273,7 +264,7 @@ struct AppsPage: View {
             AppStudioSheet(
                 initialWorkspace: studioWorkspace,
                 initialAppName: request.app,
-                startInNewAppMode: request.create,
+                startInNewAppMode: false,
                 close: { studioRequest = nil }
             )
         }
@@ -475,12 +466,12 @@ struct AppStudioSheet: View {
 
                         Spacer()
 
-                        Button("New app…") {
+                        Button("New Rust project…") {
                             creatingNewApp.toggle()
                         }
                         .buttonStyle(Pill(kind: .raised, height: 28))
                         .disabled(busy)
-                        .accessibilityLabel("New app")
+                        .accessibilityLabel("New Rust project")
                         .accessibilityIdentifier("appStudioToggleNewAppButton")
                     }
 
@@ -644,7 +635,7 @@ struct AppStudioSheet: View {
         let valid = UserAppWorkspaceHelper.isValidName(folderName)
         let duplicate = apps.contains { $0.name == folderName }
         return VStack(alignment: .leading, spacing: 16) {
-            Text("New app").font(Violet.display(26))
+            Text("New Rust project").font(Violet.display(26))
             Text("Start with a working stopwatch. You can edit and run it in Preview next.")
                 .font(Violet.text(14)).foregroundStyle(Violet.inkSoft).fixedSize(horizontal: false, vertical: true)
             VStack(alignment: .leading, spacing: 6) {

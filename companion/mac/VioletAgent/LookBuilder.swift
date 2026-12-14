@@ -311,7 +311,7 @@ struct LookStage: View {
             }
             .padding(.leading, 8)
             .frame(height: 34)
-            row("Chat", symbol: "square.and.pencil")
+            row("New chat", symbol: "square.and.pencil")
             row("Missions", symbol: "flag")
             row("Rain today", chosen: true)
             Spacer(minLength: 0)
@@ -367,27 +367,11 @@ struct LookStage: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
     }
 
-    /// The agent's turn with the ring where the chosen placement puts it: the sizes and offsets of AgentScreen.turn
-    /// (AgentView.swift), at rest. Change them there and here together.
-    @ViewBuilder private func turn<C: View>(@ViewBuilder _ content: () -> C) -> some View {
-        switch ringPlace {
-        case .beside:
-            content().overlay(alignment: .topLeading) { ring(34).offset(x: textInset - 34 - 8, y: -6) }
-        case .above:
-            VStack(alignment: .leading, spacing: 4) {
-                ring(32).padding(.leading, textInset - 7)
-                content()
-            }
-        case .named:
-            VStack(alignment: .leading, spacing: 6) {
-                ring(24).padding(.leading, textInset - 5)
-                content()
-            }
+    private func turn<C: View>(@ViewBuilder _ content: () -> C) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ReplyMark(current: true, mode: .idle, engine: engine, name: ringPlace == .named ? "Violet" : nil)
+            content()
         }
-    }
-
-    private func ring(_ size: CGFloat) -> some View {
-        AgentRing(mode: .idle, engine: engine).frame(width: size, height: size)
     }
 
     /// The composer at rest (Composer.swift): its surface, its paddings and its own keys.

@@ -17,7 +17,7 @@ Currently only 3 identifiers exist in the entire Mac app (`Shield/ShieldView.swi
 | `Sidebar.swift` | Sidebar toggle (in top bar when hidden) | `"sidebar.toggle.show"` | `AgentShell.topKeys` |
 | `Sidebar.swift` | Top-bar New Chat button | `"topbar.new_chat"` | Visible when sidebar hidden |
 | `Sidebar.swift` | Top-bar Phone panel toggle | `"topbar.phone_panel_toggle"` | Already has `.accessibilityLabel("Phone")` |
-| `Sidebar.swift` | Chat | `"sidebar.nav.chat"` | Resume the current conversation and draft |
+| `Sidebar.swift` | New chat | `"sidebar.nav.chat"` | Start a fresh conversation and focus the composer |
 | `Sidebar.swift` | Nav row: Missions | `"sidebar.nav.missions"` | `place = .missions` |
 | `Sidebar.swift` | Nav row: Your apps | `"sidebar.nav.apps"` | `place = .apps` |
 | `Sidebar.swift` | Nav row: active builder | `"sidebar.builder.\(b.id)"` | Dynamic per build |

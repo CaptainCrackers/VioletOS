@@ -31,6 +31,17 @@ struct Mission: Identifiable, Hashable {
 
     static let repository = URL(string: "https://github.com/Immortal-Protocols/VioletOS")!
 
+    /// Keep the selected issue attached to the build instead of feeding it back to discovery.
+    var request: String {
+        if let issue { return "Build \(appTitle) in Preview (mission #\(issue))." }
+        return "Build \(appTitle) in Preview."
+    }
+
+    var buildBrief: String {
+        [text, goal ?? more, issue == nil ? nil : "Reference only — \(link.absoluteString)"]
+            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n")
+    }
+
     /// what the agent is told when you take the mission on
     var brief: String {
         if let issue {
@@ -366,7 +377,6 @@ private struct MissionRow: View {
     let copy: () -> Void
     let takeOn: () -> Void
     @State private var hover = false
-    @State private var starting = false
     @State private var detailHeight: CGFloat = 0
 
     var body: some View {
@@ -385,15 +395,12 @@ private struct MissionRow: View {
                 }
                 .foregroundStyle(Violet.ink)
                 .fixedSize()
-                Button(action: start) {
-                    HStack(spacing: 6) {
-                        if starting { AgentRing(mode: .load).frame(width: 14, height: 14) }
-                        Text(starting ? "Starting" : "Build")
-                    }
-                    .frame(minWidth: 52)
+                Button(action: takeOn) {
+                    Text("Build").frame(minWidth: 52)
                 }
                 .buttonStyle(Pill(kind: .dark, height: 30)).fixedSize()
-                .disabled(starting)
+                .accessibilityLabel("Build \(mission.name)")
+                .accessibilityIdentifier("mission.start.\(mission.id)")
                 Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Violet.inkFaint)
                     .rotationEffect(.degrees(open ? 180 : 0))
             }
@@ -464,7 +471,7 @@ private struct MissionRow: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(RoundedRectangle(cornerRadius: Look.current == .violet ? 6 : 14, style: .continuous).fill(Violet.fill))
             HStack(spacing: 6) {
-                Button(action: start) { Label(mission.kind == .apps ? "Build it now" : "Plan it with your agent", systemImage: "hammer") }
+                Button(action: takeOn) { Label(mission.kind == .apps ? "Build it now" : "Plan it with your agent", systemImage: "hammer") }
                     .buttonStyle(Pill(kind: .dark, height: 32))
                 Link(destination: mission.link) { Text(mission.issue == nil ? "The repository" : "View issue") }.buttonStyle(Pill(kind: .raised, height: 32))
                 Spacer()
@@ -488,14 +495,6 @@ private struct MissionRow: View {
         .background(RoundedRectangle(cornerRadius: Look.current == .violet ? 6 : 14, style: .continuous).fill(tile))
     }
 
-    /// a moment of the ring at work on the key, then the mission's chat opens
-    private func start() {
-        withAnimation(Violet.spring) { starting = true }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) {
-            takeOn()
-            starting = false
-        }
-    }
 }
 
 /// A builder on the leaderboard: place, face, name and commits, and the points large.

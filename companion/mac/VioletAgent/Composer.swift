@@ -12,6 +12,58 @@ import SwiftUI
 /// How far text sits in from the composer's edge; the conversation's text sits the same distance in from the column.
 let textInset: CGFloat = 18
 
+/// Draw inside the conversation so macOS cannot flip a popover below the window.
+struct AttachmentTarget: PreferenceKey {
+    struct Target {
+        let bounds: Anchor<CGRect>
+        let dismiss: () -> Void
+        let photos: () -> Void
+        let files: () -> Void
+    }
+    static var defaultValue: Target? { nil }
+    static func reduce(value: inout Target?, nextValue: () -> Target?) {
+        if let next = nextValue() { value = next }
+    }
+}
+
+struct AttachmentChoices: View {
+    let target: AttachmentTarget.Target
+    var body: some View {
+        GeometryReader { geo in
+            let button = geo[target.bounds]
+            Color.clear.contentShape(Rectangle()).onTapGesture(perform: target.dismiss)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                option("Photos", icon: "photo.on.rectangle", action: target.photos)
+                option("Files", icon: "folder", action: target.files)
+            }
+            .buttonStyle(SidebarRow())
+            .padding(6).frame(width: 168)
+            .background(Violet.ground, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).strokeBorder(Violet.line))
+            .shadow(color: .black.opacity(0.14), radius: 14, y: 4)
+            .fixedSize()
+            .frame(height: max(0, button.minY - 8), alignment: .bottom)
+            .offset(x: max(8, min(button.minX, geo.size.width - 176)))
+            .onExitCommand(perform: target.dismiss)
+            .accessibilityIdentifier("composer.attachment_options")
+        }
+    }
+
+    private func option(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Image(systemName: icon).frame(width: 18)
+                Text(title)
+            }
+            .font(Violet.text(14)).foregroundStyle(Violet.ink)
+            .padding(.horizontal, 10)
+            .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+    }
+}
+
 struct Composer: View {
     let state: ConversationState
     var acceptsDraftWhileStarting: Bool = true
@@ -133,7 +185,8 @@ struct Composer: View {
             .strokeBorder(Violet.ink.opacity(dropping ? 0.5 : 0), style: StrokeStyle(lineWidth: 1.5, dash: [5, 4])))
         // Esc stops dictation or voice chat
         .onExitCommand {
-            if dictation.listening { withAnimation(Violet.spring) { dictation.stop() } }
+            if choosing { choosing = false }
+            else if dictation.listening { withAnimation(Violet.spring) { dictation.stop() } }
             else if voice.on { voice.end() }
         }
         .background(RoundedRectangle(cornerRadius: Violet.composer, style: .continuous).fill(Violet.raised))
@@ -154,19 +207,15 @@ struct Composer: View {
             }
             .buttonStyle(RoundKey(dark: false))
             .disabled(!allowsFiles)
-            .popover(isPresented: $choosing, arrowEdge: .bottom) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Button {
-                        choosing = false
-                        DispatchQueue.main.async { photoPicker = true }
-                    } label: { Label("Photos", systemImage: "photo.on.rectangle").padding(8).frame(maxWidth: .infinity, alignment: .leading) }
-                    Button {
-                        choosing = false
-                        DispatchQueue.main.async { pickFiles() }
-                    } label: { Label("Files", systemImage: "folder").padding(8).frame(maxWidth: .infinity, alignment: .leading) }
-                }
-                .buttonStyle(SidebarRow()).font(Violet.text(14))
-                .labelStyle(.titleAndIcon).padding(10).frame(width: 180)
+            .anchorPreference(key: AttachmentTarget.self, value: .bounds) { bounds in
+                guard choosing && allowsFiles else { return nil }
+                return .init(bounds: bounds, dismiss: { choosing = false }, photos: {
+                    choosing = false
+                    DispatchQueue.main.async { photoPicker = true }
+                }, files: {
+                    choosing = false
+                    DispatchQueue.main.async { pickFiles() }
+                })
             }
             .onChange(of: choosing) { _, shown in if !shown { focused.wrappedValue = true } }
             .help("Add photos and files")

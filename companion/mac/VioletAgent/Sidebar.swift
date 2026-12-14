@@ -15,18 +15,17 @@ enum ShellTab {
     case agent, phone
 }
 
-/// Where the agent's ring stands in a conversation; three ways to compare.
+/// Where the agent's ring stands in a conversation; both styles keep the same alignment.
 enum RingPlace: String, CaseIterable, Identifiable {
-    case beside, above, named
+    case above, named
     var id: String { rawValue }
     var name: String {
         switch self {
-        case .beside: return "Beside the reply, on the left"
         case .above: return "Above the reply"
         case .named: return "Above, with the agent’s name"
         }
     }
-    var short: String { self == .beside ? "Beside" : self == .above ? "Above" : "With name" }
+    var short: String { self == .above ? "Above" : "With name" }
 }
 
 /// Memoizes `AgentShell.coexistingApps` by exact input value equality so multiple reads inside
@@ -92,12 +91,26 @@ struct AgentShell<PhonePage: View>: View {
     var showBuyVioletOverride: Bool? = nil
     @ViewBuilder var phonePage: PhonePage
 
+    /// Wait across provider startup without turning a button press into an editable draft.
+    private enum FirstTurn {
+        case newApp
+        case mission(Mission)
+        var title: String {
+            switch self {
+            case .newApp: return "New app"
+            case .mission(let m): return m.name
+            }
+        }
+    }
+    @State private var waitingForAgent: FirstTurn?
+    @State private var firstTurnFailed = false
+    @State private var retryProblem = false
     @State private var missionTurns: [ConversationItem] = []
     @State private var place = AgentPlace.current
     @State private var tab = ShellTab.agent
     @AppStorage("sidebar") private var sidebar = true
     @AppStorage("appearance") private var appearance: Appearance = .system
-    @AppStorage("ringPlace") private var ringPlace: RingPlace = .beside
+    @AppStorage("ringPlace") private var ringPlace: RingPlace = .above
     @AppStorage("keyTone") private var keyTone: KeyTone = .black
     @AppStorage("theme") private var theme: Theme = .aluminium
     @State private var phonePanel = false
@@ -121,7 +134,7 @@ struct AgentShell<PhonePage: View>: View {
     private func showPhone() {
         router.panel = true
         withAnimation(Violet.glide) { phonePanel = true }
-        if !Emulator.shared.on && Snapshot.directory == nil { Emulator.shared.start() }
+        if !Emulator.shared.on && Snapshot.directory == nil && PreviewScreen.requested == nil { Emulator.shared.start() }
     }
 
     private func hidePhone() {
@@ -165,7 +178,7 @@ struct AgentShell<PhonePage: View>: View {
         )
         return coexistingMemo.resolve(key: key) {
             if isCoexisting {
-                let emuItems = emuTenant == nil ? [] : state.items.filter {
+                let emuItems = state.items.filter {
                     guard case .build(let card) = $0.kind else { return false }
                     return card.deviceID == nil || card.deviceID == emuTenant?.phone?.key
                 }
@@ -264,7 +277,7 @@ struct AgentShell<PhonePage: View>: View {
         .environment(\.ringPlace, ringPlace)
         .environment(\.showPhone, showPhone)
         // when your agent starts building, the phone opens on the right to watch it arrive
-        .onChange(of: runningBuild?.id) { _, id in if id != nil { showPhone() } }
+        .onChange(of: runningBuild?.id) { _, id in if id != nil && !phonePanel { showPhone() } }
         .onAppear {
             let carried = router.carry
             router.carry = false
@@ -298,6 +311,12 @@ struct AgentShell<PhonePage: View>: View {
         .onChange(of: phonePanel) { _, now in router.panel = now }
         .onChange(of: place) { _, now in router.last = (now, tab); greetNewPhone() }
         .onChange(of: tab) { _, now in router.last = (place, now); greetNewPhone() }
+        .onChange(of: state.canCompose) { _, ready in
+            if ready && !firstTurnFailed { sendFirstTurn() }
+        }
+        .alert("Couldn’t start this build again", isPresented: $retryProblem) {
+            Button("OK", role: .cancel) {}
+        } message: { Text("Check the original device and agent connection, then try again.") }
         .onChange(of: state.chatReady) { _, _ in greetNewPhone() }
         .onChange(of: state.live == nil && state.streaming == nil) { _, _ in greetNewPhone() }
         .onChange(of: onboarding.record.pendingChat) { _, _ in greetNewPhone() }
@@ -418,11 +437,31 @@ struct AgentShell<PhonePage: View>: View {
     @ViewBuilder private var content: some View {
         switch place {
         case .current:
-            AgentScreen(state: current, actions: actions, draft: $draft, newChat: newChat, takeOn: takeOn,
+            AgentScreen(state: current, actions: currentActions, draft: $draft, newChat: newChat, takeOn: takeOn,
                         composerFocusRequest: composerFocusRequest, requestMissions: showMissions)
                 // a new chat is a new page: it appears, nothing slides across
                 .id(chats.since)
                 .transition(.opacity)
+                .safeAreaInset(edge: .top) {
+                    if let request = waitingForAgent {
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text(request.title).font(Violet.text(15).weight(.medium))
+                                Text(firstTurnFailed ? "The agent couldn’t start. Check your connection." : state.composeHint)
+                                    .font(Violet.text(13)).foregroundStyle(Violet.inkSoft)
+                            }
+                            Spacer()
+                            if let fix = actions.fix {
+                                Button(fix.label, action: fix.run).buttonStyle(Pill(kind: .dark))
+                            } else if state.canCompose {
+                                Button("Try again", action: sendFirstTurn).buttonStyle(Pill(kind: .dark))
+                            }
+                            Button("Cancel", action: newChat).buttonStyle(Pill())
+                        }
+                        .padding(16).background(Violet.raised, in: RoundedRectangle(cornerRadius: 16))
+                        .frame(maxWidth: Violet.column).padding(.horizontal, 24).padding(.top, 58)
+                    }
+                }
         case .chat(let id):
             if let record = chats.chats.first(where: { $0.id == id }) {
                 if actions.resume != nil {
@@ -446,7 +485,7 @@ struct AgentShell<PhonePage: View>: View {
                      openApp: { openPairedApp($0) },
                      openBuilderApp: { openBuilderApp($0) },
                      studioWorkspace: host.emulatorTenant?.studioWorkspaceURL,
-                     missions: { place = .missions })
+                     newApp: { begin(.newApp) }, missions: { place = .missions })
         case .buyViolet:
             BuyVioletPage(openVioletTab: { tab = .phone })
         case .settings:
@@ -465,7 +504,7 @@ struct AgentShell<PhonePage: View>: View {
                             canSendToViolet: b.origin.isEmulator && b.build.installed && b.build.appName != nil && host.physicalPhone != nil,
                             stop: { actions.stopBuild(rawID) },
                             retry: {
-                                if !actions.retryBuild(rawID) { place = .current }
+                                _ = retry(rawID)
                             },
                             share: { draft = "Share \(b.build.displayTitle) to the store"; place = .current })
             }
@@ -608,6 +647,7 @@ struct AgentShell<PhonePage: View>: View {
     /// A newly paired phone's one new chat: started when the chat can answer, and opened only if that does not take
     /// the user from what they are reading.
     private func greetNewPhone() {
+        guard waitingForAgent == nil else { return }
         let spot: ShellSpot = tab == .phone ? .violetTab : (place == .current ? .chatHome : .elsewhere)
         switch NewChatRule.step(pending: onboarding.record.pendingChat, shown: phone == nil ? nil : AppDelegate.shared.shownPhone?.key, chatReady: state.chatReady,
                                 busy: state.live != nil || state.streaming != nil, spot: spot) {
@@ -625,6 +665,7 @@ struct AgentShell<PhonePage: View>: View {
 
     /// A mission taken on: a chat of its own starts with it, and the agent is told what it is.
     private func showMissions(_ question: String, _ category: MissionQuery) {
+        waitingForAgent = nil
         let now = Date()
         let key = UUID().uuidString
         missionTurns.removeAll { $0.at < chats.since }
@@ -635,22 +676,54 @@ struct AgentShell<PhonePage: View>: View {
             kind: .message(user: false, text: (["Open missions"] + names).joined(separator: "\n"), linkURL: nil, linkLabel: nil)))
     }
 
+    private var currentActions: ConversationActions {
+        var result = actions
+        result.retryBuild = retry
+        return result
+    }
+
+    private func retry(_ id: String) -> Bool {
+        guard actions.retryBuild(id) else { retryProblem = true; return false }
+        place = .current
+        tab = .agent
+        return true
+    }
+
     private func takeOn(_ m: Mission) {
-        withAnimation(.easeOut(duration: 0.18)) {
-            if !current.items.isEmpty || chats.live != nil { chats.newChat(from: current.items); actions.newChat() }
-            chats.takeOn(m.id, missionTitle: m.name)
-            draft = ""
-            place = .current
-            tab = .agent
+        if m.kind == .apps, let active = builders.first(where: {
+            $0.origin.isEmulator && $0.build.title == m.appTitle &&
+                ($0.build.status == .running || $0.build.status == .queued)
+        }) {
+            place = .builder(active.id)
+            return
         }
-        // nothing can answer yet (local models still arriving): the mission waits in the composer, unsent
-        guard state.canCompose else { draft = m.brief; return }
-        if m.kind == .apps, !m.openEnded, let build = actions.build {
-            let request = "Mission: \(m.name). \(m.text) The app is already building in Preview. Walk me through the plan."
-            guard actions.send(request) else { draft = m.brief; return }
-            build(m.appTitle, m.text + " " + (m.goal ?? m.more))
-            showPhone()
-        } else if !actions.send(m.brief) { draft = m.brief }
+        begin(.mission(m))
+    }
+
+    private func begin(_ turn: FirstTurn) {
+        newChat()
+        if case .mission(let m) = turn { chats.takeOn(m.id, missionTitle: m.name) }
+        waitingForAgent = turn
+        sendFirstTurn()
+    }
+
+    private func sendFirstTurn() {
+        guard let turn = waitingForAgent, state.canCompose else { return }
+        waitingForAgent = nil
+        let started: Bool
+        switch turn {
+        case .newApp:
+            started = actions.send("Help me create a new app. Ask me one question at a time.")
+        case .mission(let m):
+            if m.kind == .apps, !m.openEnded, let launch = actions.startAppMission {
+                started = launch(m)
+                if started { showPhone() }
+            } else {
+                started = actions.send(m.brief)
+            }
+        }
+        firstTurnFailed = !started
+        if !started { waitingForAgent = turn }
     }
 
     private func writable(_ record: ChatRecord) -> ConversationState {
@@ -666,15 +739,14 @@ struct AgentShell<PhonePage: View>: View {
         var a = actions
         let resume = { [actions] in
             if !current.items.isEmpty || chats.live != nil { chats.newChat(from: current.items); actions.newChat() }
+            waitingForAgent = nil
             if let r = chats.reopen(record.id, missionTitle: record.mission.flatMap(Mission.named)?.name) {
                 actions.resume?(r.lines)
             }
             place = .current
         }
-        // the place changes with it, so words that cannot go wait in the composer there
-        let send: (String) -> Void = { [actions] text in resume(); if !actions.send(text) { draft = text } }
-        a.send = { send($0); return true }
-        a.queue = send
+        a.send = { text in resume(); return actions.send(text) }
+        a.queue = { text in resume(); actions.queue(text) }
         if let sendImages = actions.sendImages {
             a.sendImages = { text, images in
                 resume()
@@ -689,18 +761,20 @@ struct AgentShell<PhonePage: View>: View {
     }
 
     private func newChat() {
-        withAnimation(.easeOut(duration: 0.18)) {
-            if !current.items.isEmpty || chats.live != nil { chats.newChat(from: current.items) }
-            actions.newChat()
-            draft = ""
-            place = .current
-            tab = .agent
-            composerFocusRequest += 1
-        }
-        showPhone()
+        waitingForAgent = nil
+        firstTurnFailed = false
+        // Always reset the page identity, including a blank chat with only attachments or an unsent draft.
+        chats.newChat(from: current.items)
+        missionTurns.removeAll()
+        actions.newChat()
+        draft = ""
+        place = .current
+        tab = .agent
+        composerFocusRequest += 1
     }
 
     private func deleteCurrent() {
+        waitingForAgent = nil
         withAnimation(Violet.spring) {
             chats.deleteCurrent()
             actions.newChat()
@@ -752,14 +826,12 @@ struct Sidebar: View {
                     .accessibilityIdentifier("sidebar.toggle.hide")
             }
             .frame(height: 52)
-            // Return to the live composer without archiving the conversation or clearing its draft.
-            // Once the chat has a title, its history row owns the selection.
-            row(selected: place == .current && !hasCurrent, action: { place = .current }) {
+            row(selected: false, action: newChat) {
                 Image(systemName: "square.and.pencil").font(.system(size: 13)).frame(width: 16)
-                Text("Chat")
+                Text("New chat")
             }
             .accessibilityIdentifier("sidebar.nav.chat")
-            .help("Return to the current chat")
+            .help("Start a new chat  ⌘N")
             row(selected: place == .missions, action: { place = .missions }) {
                 Image(systemName: "flag").font(.system(size: 12.5)).frame(width: 16)
                 Text("Missions")
@@ -1014,7 +1086,7 @@ struct BuilderGlyph: View {
     }
 }
 
-private struct RingPlaceKey: EnvironmentKey { static let defaultValue = RingPlace.beside }
+private struct RingPlaceKey: EnvironmentKey { static let defaultValue = RingPlace.above }
 extension EnvironmentValues {
     var ringPlace: RingPlace {
         get { self[RingPlaceKey.self] }

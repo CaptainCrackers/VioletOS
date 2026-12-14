@@ -258,6 +258,22 @@ enum YourAppsCatalog {
         )
     }
 
+    /// Only look up the named app's entry point. Never show an unrelated file from another build.
+    static func localSource(for packageName: String, in workspace: URL) -> String? {
+        guard !packageName.isEmpty, packageName.utf8.count <= 64,
+              packageName.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }) else { return nil }
+        let root = workspace.standardizedFileURL.resolvingSymlinksInPath()
+        for path in ["apps/\(packageName)/src/main.rs", "python/\(packageName)/main.py"] {
+            let file = root.appendingPathComponent(path)
+            guard file.resolvingSymlinksInPath().path == file.path,
+                  let info = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  info.isRegularFile == true, let size = info.fileSize, size > 0, size <= 1_048_576,
+                  let source = try? String(contentsOf: file, encoding: .utf8) else { continue }
+            return source
+        }
+        return nil
+    }
+
     /// Locate a locally built shareable artifact for `packageName` in the phone's workspace, if present.
     static func localShareFile(for packageName: String, in workspace: URL?) -> URL? {
         guard let workspace, !packageName.isEmpty, !packageName.contains("/"), !packageName.contains("..") else { return nil }

@@ -77,7 +77,8 @@ extension ModelDecision {
 
 extension MacChat {
     var liveRun: LiveRun? {
-        thinking.map { LiveRun(detail: activity, started: $0, steps: activitySteps, plan: activePlan) }
+        let started = thinking ?? (streaming != nil && !activePlan.isEmpty ? lines.last?.at : nil)
+        return started.map { LiveRun(detail: activity, started: $0, steps: activitySteps, plan: activePlan) }
     }
 }
 
@@ -151,6 +152,7 @@ struct ConversationActions {
     /// False when it may not go now: the caller keeps the words.
     var send: (String) -> Bool = { _ in false }
     var sendImages: ((String, [String]) -> Bool)?
+    var retryImages: (String) -> [String] = { _ in [] }
     var queueImages: ((String, [String]) -> Void)?
     /// Cmd-Return: wait for the agent to finish, then send
     var queue: (String) -> Void = { _ in }
@@ -166,7 +168,8 @@ struct ConversationActions {
     /// Opens an app by its name on the phone with this key (nil: the phone shown now).
     var openApp: (String, String?) -> Void = { _, _ in }
     var stopBuild: (String) -> Void = { _ in }
-    /// Returns whether it started. Otherwise it could only be asked for again: that is in the message field.
+    /// Direct build and retry commands never edit the composer.
+    var startAppMission: ((Mission) -> Bool)?
     var retryBuild: (String) -> Bool = { _ in false }
     var approve: (String, Bool) -> Void = { _, _ in }
     var deny: (String) -> Void = { _ in }
@@ -447,15 +450,21 @@ struct LiveConversation: View {
         .onChange(of: mac.status) { _, now in if useMac && now == .off { mac.start() } }
         // apps written on this Mac before the phone was paired are built on it now, once the target phone is ready
         .task(id: handoffReadinessKey) {
+            if let preview = host.emulatorTenant, let key = preview.phone?.key,
+               preview.online || (Emulator.shared.ramInspector.isAttached && preview.phoneHelloDone) {
+                mac.handOff(Self.installer(preview), phoneKey: key, isPreview: true, missionsOnly: true)
+            }
             let ready = model.online || (Emulator.shared.ramInspector.isAttached && model.phoneHelloDone)
             guard ready, let key = model.phone?.key else { return }
-            mac.handOff(installer, phoneKey: key)
+            mac.handOff(installer, phoneKey: key, isPreview: model.phone?.isEmulator == true)
         }
     }
 
     private var handoffReadinessKey: String {
         let ready = model.online || (Emulator.shared.ramInspector.isAttached && model.phoneHelloDone)
-        return "\(model.phone?.key ?? ""):\(ready):\(Emulator.shared.state)"
+        let preview = host.emulatorTenant
+        let awaiting = mac.builds.filter { $0.status == .done && !$0.installed }.map(\.id).joined()
+        return "\(model.phone?.key ?? ""):\(ready):\(Emulator.shared.state):\(preview?.phone?.key ?? ""):\(preview?.online == true):\(preview?.phoneHelloDone == true):\(awaiting)"
 
     }
 
@@ -591,6 +600,7 @@ struct LiveConversation: View {
         if useMac {
             a.send = { mac.send($0) }
             a.sendImages = { mac.send($0, images: $1) }
+            a.retryImages = { mac.retryImages(for: $0) }
             a.queueImages = { mac.queue($0, images: $1) }
             a.queue = { mac.queue($0) }
             a.sendNow = { mac.sendNow($0) }
@@ -609,6 +619,12 @@ struct LiveConversation: View {
         a.build = { title, brief in
             mac.build(title: title, brief: brief, phoneKey: targetPhoneKey, install: install)
             if model.phone == nil, !Emulator.shared.on { Emulator.shared.start() }
+        }
+        a.startAppMission = { mission in
+            let target = host.emulatorTenant.flatMap { $0.phone == nil ? nil : $0 }
+            return mac.build(title: mission.appTitle, brief: mission.buildBrief,
+                             phoneKey: target?.phone?.key, install: target.map(Self.installer),
+                             previewOnly: true, missionRequest: mission.request)
         }
         a.pair = pair
         // A card's app opens on the phone it was built for, which need not be the one shown now.
@@ -642,25 +658,20 @@ struct LiveConversation: View {
             model.setBackend(kind)
             if kind == .codex, model.codexSignIn.asksOnPick { model.signInToCodex() }
         }
+        let send = a.send
         a.retryBuild = { id in
             if let b = mac.builds.first(where: { $0.id == id }) {
-                // For the phone it was for, not the one shown now.
-                let phone = b.phoneKey == nil ? model : model.host.tenants[b.phoneKey!]
-                if let phone, phone.phone != nil {
-                    mac.build(title: b.title, brief: b.brief, phoneKey: phone.phone?.key, install: Self.installer(phone))
-                } else if b.phoneKey == nil {
-                    mac.build(title: b.title, brief: b.brief, phoneKey: targetPhoneKey, install: install)
-                } else {
-                    draft = "Try building \(b.title) again"
-                    return false
-                }
-            } else if let (phone, number) = mission(id) {
-                phone.retryMission(number)
-            } else if let title = cardTitle(id) {
-                draft = "Try building \(title) again"
-                return false
+                let target: AgentModel? = b.previewOnly ? host.emulatorTenant : (b.phoneKey == nil ? model : b.phoneKey.flatMap { model.host.tenants[$0] })
+                guard b.previewOnly || b.phoneKey == nil || target?.phone != nil else { return false }
+                return mac.build(title: b.title, brief: b.brief, phoneKey: target?.phone?.key,
+                                 install: target?.phone == nil ? nil : target.map(Self.installer), previewOnly: b.previewOnly, replacing: id)
             }
-            return true
+            if let (phone, number) = mission(id) {
+                phone.retryMission(number)
+                return true
+            }
+            guard let title = cardTitle(id) else { return false }
+            return send("Try this build again with the original requirements.\n\(title)")
         }
         return a
     }
@@ -1024,6 +1035,7 @@ struct MacConversation: View {
         var a = ConversationActions()
         a.send = { chat.send($0) }
         a.sendImages = { chat.send($0, images: $1) }
+        a.retryImages = { chat.retryImages(for: $0) }
         a.queueImages = { chat.queue($0, images: $1) }
         a.queue = { chat.queue($0) }
         a.sendNow = { chat.sendNow($0) }
@@ -1035,14 +1047,17 @@ struct MacConversation: View {
             chat.build(title: title, brief: brief)
             if !Emulator.shared.on { Emulator.shared.start() }
         }
+        a.startAppMission = { mission in
+            chat.build(title: mission.appTitle, brief: mission.buildBrief, previewOnly: true, missionRequest: mission.request)
+        }
         a.stopBuild = { chat.stopBuild($0) }
         a.resume = { chat.resume($0) }
         a.signIn = { chat.signIn() }
         a.signOut = { chat.signOut() }
         a.accountName = chat.account
         a.retryBuild = { id in
-            if let b = chat.builds.first(where: { $0.id == id }) { chat.build(title: b.title, brief: b.brief) }
-            return true
+            guard let b = chat.builds.first(where: { $0.id == id }), b.phoneKey == nil || b.previewOnly else { return false }
+            return chat.build(title: b.title, brief: b.brief, previewOnly: b.previewOnly, replacing: id)
         }
         a.addModel = { if chat.status == .signIn { chat.signIn() } else { pair() } }
         if chat.status == .signIn { a.fix = ChatGPTBrowser.fix(for: chat) }
