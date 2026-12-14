@@ -36,7 +36,7 @@ targets:
           if [ "${VIOLET_SKIP_XCODE_BUNDLE_SCRIPTS:-0}" = "1" ]; then exit 0; fi
           CODE_SIGNING_ALLOWED="${CODE_SIGNING_ALLOWED:-YES}" bash "$SRCROOT/EmulatorSupervisor/build.sh" \
             "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/emulator-supervisor"
-      - name: Bundle pinned GitHub and Codex CLIs
+      - name: Bundle pinned GitHub and Codex CLIs and Node
         basedOnDependencyAnalysis: false
         script: |
           if [ "${VIOLET_SKIP_XCODE_BUNDLE_SCRIPTS:-0}" = "1" ]; then exit 0; fi
@@ -44,7 +44,8 @@ targets:
           bundler="$SRCROOT/scripts/companion_accounts.py"
           if [ "$VIOLET_AGENT_PROFILE" = Dev ] &&
              [ "$helpers/codex-aarch64" -nt "$bundler" ] &&
-             [ "$helpers/gh-arm64" -nt "$bundler" ]; then
+             [ "$helpers/gh-arm64" -nt "$bundler" ] &&
+             [ "$helpers/node" -nt "$bundler" ]; then
             exit 0
           fi
           export VIOLET_CLI_ARCHIVES="$SRCROOT/../../build/cli-archives"

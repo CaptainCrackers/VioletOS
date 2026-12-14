@@ -531,6 +531,7 @@ class SignInsideOutAndPipelineTests(unittest.TestCase):
             updater_macos.mkdir(parents=True)
 
             _make_thin_arm64_binary(helpers / "codex-aarch64")
+            _make_thin_arm64_binary(helpers / "node")
             _make_thin_arm64_binary(emu / "qemu-system-aarch64")
             _make_thin_arm64_binary(fw_ver / "Autoupdate")
             _make_thin_arm64_binary(fw_ver / "Sparkle")
@@ -584,6 +585,64 @@ class SignInsideOutAndPipelineTests(unittest.TestCase):
             self.assertIn(str(codex_ent), codex_cmds[0])
             self.assertEqual(len(qemu_cmds), 1)
             self.assertIn(str(be.QEMU_ENTITLEMENTS_PATH), qemu_cmds[0])
+            # The bundled Node is signed once, with hardened runtime, a timestamp and the JIT entitlements
+            node_cmds = [c for n, c in recorded if n == "sign-machos" and str(helpers / "node") in c]
+            self.assertEqual(len(node_cmds), 1)
+            for part in ("--options", "runtime", "--timestamp", str(codex_ent)):
+                self.assertIn(part, node_cmds[0])
+            # ...and those are the two Codex gets, nothing wider
+            self.assertEqual(snm.CODEX_ENTITLEMENTS_PLIST.count("com.apple.security.cs."), 2)
+            smoked = [s["binary"] for s in snm.smoke_test_helpers(FakeRunner(), app)]
+            self.assertIn("Contents/Helpers/node", smoked)
+
+    def test_bundled_node_needs_jit_entitlements_and_only_its_own_build_path(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app = _make_minimal_app(Path(td))
+            helpers = app / "Contents" / "Helpers"
+            helpers.mkdir(parents=True)
+            node = helpers / "node"
+            _make_thin_arm64_binary(node)
+            with node.open("ab") as fh:
+                fh.write(b"\x00/Users/admin/build/ws/out/Release\x00")
+            app_res, node_res = app.resolve(), node.resolve()
+            jit = {"com.apple.security.cs.allow-jit": True, "com.apple.security.cs.allow-unsigned-executable-memory": True}
+            node_ents: dict = {}
+
+            def fake_inspect(path: Path):
+                pres = path.resolve()
+                ents = {}
+                if pres == app_res:
+                    ents = {"com.apple.security.device.audio-input": True, "com.apple.security.device.camera": True}
+                elif pres == node_res:
+                    ents = node_ents
+                return True, "", {
+                    "identifier": "x", "format": "Mach-O", "flags": "(runtime)",
+                    "runtime": True, "adhoc": False, "authorities": ["Developer ID Application: Test (3UGCLFLDJ6)"],
+                    "team_id": "3UGCLFLDJ6", "timestamp": "Dec 9, 2026",
+                }, ents
+
+            def scan() -> list[str]:
+                ok_sub = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+                with mock.patch.object(smb, "inspect_codesign_and_entitlements", side_effect=fake_inspect), \
+                     mock.patch.object(smb, "run_cmd", return_value=ok_sub):
+                    return smb.scan_bundle(
+                        app,
+                        expected_bundle_id="com.immortal.violet.agent",
+                        expected_arch="arm64",
+                        team_id="3UGCLFLDJ6",
+                        verify_signed=True,
+                        allow_resource_macho=False,
+                        extra_forbidden_terms=[],
+                    )["problems"]
+
+            for ent in jit:
+                self.assertIn(f"Missing required entitlement {ent} on Contents/Helpers/node", scan())
+            node_ents.update(jit)
+            self.assertEqual([p for p in scan() if "Helpers/node" in p], [])
+            with node.open("ab") as fh:
+                fh.write(b"\x00/Users/someoneelse/node-src\x00")
+            self.assertEqual([p for p in scan() if "Helpers/node" in p],
+                             ["Developer path '/Users/someoneelse' found in Contents/Helpers/node"])
 
     def test_release_pipeline_separates_external_waits_and_guards_live_actions(self) -> None:
         with tempfile.TemporaryDirectory() as td:

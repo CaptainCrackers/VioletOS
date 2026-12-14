@@ -87,6 +87,7 @@ def _can_outer_resign_only(app: Path, identity: str) -> bool:
     sample_targets = [
         app / "Contents" / "Frameworks" / "Sparkle.framework",
         app / "Contents" / "Helpers" / "codex-aarch64",
+        app / "Contents" / "Helpers" / "node",
         app / "Contents" / "Helpers" / "emulator" / "qemu-system-aarch64",
     ]
     for target in sample_targets:
@@ -141,7 +142,7 @@ def sign_app_inside_out(app: Path, identity: str, entitlements: Path, *, outer_o
             if p.is_file() and not p.is_symlink():
                 magic = p.read_bytes()[:4]
                 if magic in (b"\xca\xfe\xba\xbe", b"\xcf\xfa\xed\xfe"):
-                    if p.name.startswith("codex"):
+                    if p.name.startswith("codex") or p.name == "node":
                         codex_ent = app.parent / ".codex-entitlements.plist"
                         codex_ent.write_text(snm.CODEX_ENTITLEMENTS_PLIST, encoding="utf-8")
                         try:

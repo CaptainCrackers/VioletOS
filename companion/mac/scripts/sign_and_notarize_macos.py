@@ -7,7 +7,7 @@ Mirrors the established Immortal Company / Lastbook macOS release sequence:
   2. Strip local debug symbols (-S) from main app binary if needed so no /Users/<dev> stabs ship
   3. Clear extended attributes (xattr -cr) and pre-scan the bundle (scan_macos_bundle.py)
   4. Sign bottom-up with Developer ID Application (pinned SHA-1), --options runtime --timestamp:
-     - All nested Mach-O binaries/dylibs (applying required JIT entitlements to codex*)
+     - All nested Mach-O binaries/dylibs (applying required JIT entitlements to codex* and node)
      - All nested .bundle / .framework / .app / .xpc / .appex containers
      - Top-level Violet Agent.app with clean release VioletAgent.entitlements (no get-task-allow)
   5. Verify post-signing bundle integrity & smoke-run re-signed helper binaries (--version)
@@ -341,7 +341,7 @@ def sign_bundle_inside_out(
             "runtime",
         ]
         rel = p.relative_to(app).as_posix()
-        if p.name.startswith("codex"):
+        if p.name.startswith("codex") or rel == "Contents/Helpers/node":
             cmd += ["--entitlements", str(codex_entitlements)]
         elif p.name == "qemu-system-aarch64":
             cmd += ["--entitlements", str(QEMU_ENTITLEMENTS_PATH)]
@@ -469,6 +469,7 @@ def smoke_test_helpers(runner: Runner, app: Path) -> list[dict]:
                 continue
             if (
                 name.startswith("codex")
+                or name == "node"
                 or name.startswith("gh-")
                 or name == "gh"
                 or name == "qemu-system-aarch64"
