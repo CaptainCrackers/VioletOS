@@ -186,7 +186,9 @@ conflicting slot maps, missing backup metadata and damaged checksums.
 Start with [guided setup](../../docs/fogona-factory-and-repair.md#new-dedicated-units)
 using `./violet-moto setup` before changing storage. Run its `check-volume` step
 after logical allocation and before any userdata claim. Verify both firmware sets and handle any blank B firmware
-while Android A is still available. On an existing Violet, use the read-only audit
+while Android A is still available. Stock on the June 2025 `U1TF34.100-35-14` build uses the same
+command with `--avbtool` and [its own steps](../../docs/fogona-factory-and-repair.md#unused-stock-on-the-june-2025-build).
+On an existing Violet, use the read-only audit
 first and preserve its storage.
 
 Use this layout before the first VioletOS boot on a phone whose owner has

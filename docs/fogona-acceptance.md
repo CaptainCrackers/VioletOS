@@ -34,6 +34,10 @@ shasum -a 256 build/first/handoff.json
 shasum -a 256 build/second/handoff.json
 ```
 
+For a phone set up [on the June 2025 build](fogona-factory-and-repair.md#unused-stock-on-the-june-2025-build),
+add `--avbtool "$avbtool"` to both commands. Each check then authenticates the phone's own A
+again and requires the same firmware on B and in all three readbacks.
+
 Stop on any failure. Keep the proven fallback and the evidence. Never force a
 refused activation, clear the successful mark, reset storage or advance a public
 feed as a repair. Developer keys and a lab CA belong on an isolated spare only.

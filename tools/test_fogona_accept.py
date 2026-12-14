@@ -72,6 +72,31 @@ class Acceptance(unittest.TestCase):
                         self.verify()
                 obs[key] = True
 
+    def test_own_firmware_must_be_the_reviewed_build_and_never_change(self):
+        def rewrite(*firmware):
+            for i, (directory, digest) in enumerate(zip(self.stages, firmware)):
+                receipt = json.loads((directory / 'handoff.json').read_text())
+                for key in ('stock_build', 'firmware_sha256', 'factory_zip_sha256'):
+                    receipt.pop(key, None)
+                receipt.update(digest)
+                found = write(directory / 'handoff.json', receipt)
+                if i:
+                    self.log['updates'][i - 1]['receipt_sha256'] = found
+        june = dict(stock_build=accept.repair.JUNE_BUILD, firmware_sha256=accept.repair.JUNE_FIRMWARE_SHA256)
+        pinned = dict(factory_zip_sha256=accept.repair.FACTORY_SHA256)
+        rewrite(june, june, june)
+        self.assertEqual(self.verify()['final_slot'], 'b')
+        for bad in (dict(june, firmware_sha256='b' * 64), dict(june, stock_build='another'),
+                    dict(june, **pinned), dict(june, firmware_sha256='short'), pinned, {}):
+            rewrite(june, june, bad)
+            with self.subTest(bad=bad), self.assertRaises((accept.repair.RepairError, KeyError)):
+                self.verify()
+        # Three readbacks that agree with each other are not enough.
+        for bad in (dict(june, firmware_sha256='b' * 64), dict(factory_zip_sha256='c' * 64)):
+            rewrite(bad, bad, bad)
+            with self.subTest(all=bad), self.assertRaises(accept.repair.RepairError):
+                self.verify()
+
     def test_bad_readback(self):
         path = self.stages[1] / 'verified/report.json'
         report = json.loads(path.read_text())
