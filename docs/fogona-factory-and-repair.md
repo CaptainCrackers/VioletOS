@@ -212,6 +212,13 @@ against the keys in the pinned ZIP and the build names Motorola signed, Android'
 image included. All 25 firmware partitions must also equal the reviewed June copy. B stays blank until Violet has started twice from A. Then B is
 filled from that A with the tool in [Rebuild a blank B](fogona-recover.md).
 
+On December 13, 2026 one unused phone went from stock Android through `check` with release 19.
+It started from A and B twice each, both slots were marked successful, and the last read
+matched. Those starts were checked over USB with injected taps. On that phone, a person's touch,
+joining Wi-Fi, mobile data and signed Settings updates are still to be tested, so it is at
+`acceptance` and is not released. The fill stopped once, after `boot_b`, because the tool then
+expected flag `0x3b`. With that corrected, it continued without starting again.
+
 The same rules apply as for [new dedicated units](#new-dedicated-units), including the
 claim and the checks before each `--boot-passed`. Read its **Interruption** paragraph too,
 but run the existing-phone audit it names **without `--firmware`**. These phones never match
