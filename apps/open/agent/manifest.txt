@@ -1,5 +1,5 @@
 # What the Violet Agent may use (runtime/open/policy.rs; packed into /apps/.manifests by tools/build_initfs.py).
 caps: net mic camera audio-out system
 serve: apps
-# /tmp/.locomo.*: Music exchange; /tmp/.agent-screen: user-authorized app-only capture; /tmp/.agent-display: one approved Display snapshot; /tmp/.home-under: Home's picture under the first run's pairing card (Home leaves it).
-tmp: .locomo .faceplate-ask .faceplate-send .agent-screen .agent-display .home-under
+# /tmp/.locomo.*: Music exchange; /tmp/.agent-screen: user-authorized app-only capture; /tmp/.agent-display: one approved Display snapshot; /tmp/.home-under: Home's picture under the first run's pairing card (Home leaves it); /tmp/.agent-offer.json: what the Mac offers, for Home's card.
+tmp: .locomo .faceplate-ask .faceplate-send .agent-screen .agent-display .agent-offer.json .home-under

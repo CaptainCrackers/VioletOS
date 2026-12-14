@@ -31,6 +31,10 @@ impl slot_health::LunMedia for ufs::Host {
     }
 }
 
+impl slot_health::BootLun for ufs::Host {
+    fn set_boot_lun_en(&mut self, value: u8) -> Result<(), ()> { ufs::Host::set_boot_lun_en(self, value) }
+}
+
 #[derive(Clone, Copy)]
 struct FogonaAbSlot {
     running: slot_health::BootSlot,
@@ -271,18 +275,28 @@ impl Disk {
     pub fn adopt_userdata(&mut self) -> &'static [u8] {
         b"NO USERDATA"
     }
-    pub fn mark_healthy_b(&mut self) -> Result<bool, ()> {
+    /// The system has run well: mark its slot successful, or leave it be when
+    /// this start is only a try. RETUS places boot_b on LUN 5 and boot_a on
+    /// LUN 3; the active flag and the installed image's stamp are checked
+    /// before either GPT is changed.
+    pub fn mark_or_hold(&mut self) -> Result<slot_health::Marked, ()> {
         let stamp = unsafe { &*(STAMP_VA as *const [u8; 40]) };
-        // RETUS places boot_b on LUN 5 and boot_a on LUN 3. mark checks
-        // the active flag and installed image stamp before changing either GPT.
-        for lun in [slot_health::BOOT_B_LUN, slot_health::BOOT_A_LUN] {
-            if let Ok(changed) = self.host.on_boot_lun(lun, |host| {
-                slot_health::mark(host, host.capacity(), stamp)
-            }) {
-                return Ok(changed);
-            }
-        }
-        Err(())
+        slot_health::mark_or_hold(&mut self.host, stamp)
+    }
+    pub fn ab_running_try(&mut self) -> Result<bool, ()> {
+        let stamp = unsafe { &*(STAMP_VA as *const [u8; 40]) };
+        slot_health::is_try(&mut self.host, self.ab_ota.ok_or(())?.running, stamp)
+    }
+    pub fn ab_keep_running(&mut self) -> Result<(), ()> {
+        let stamp = unsafe { &*(STAMP_VA as *const [u8; 40]) };
+        slot_health::mark_kept(&mut self.host, self.ab_ota.ok_or(())?.running, stamp)
+    }
+    /// The running image is the one in the active slot, and that slot is not
+    /// marked successful yet. False for a RAM trial and whenever the slot
+    /// tables leave any doubt.
+    pub fn on_trial(&mut self) -> bool {
+        let stamp = unsafe { &*(STAMP_VA as *const [u8; 40]) };
+        slot_health::detect_running_slot_luns(&mut self.host, stamp).is_ok_and(|s| s.running.trial)
     }
     /// Detect the active running VioletOS slot (LUN 3 `boot_a` or LUN 5 `boot_b`)
     /// by matching its `FGIMAGE1` stamp, verify UFS `bBootLunEn` is readable, and
@@ -314,13 +328,20 @@ impl Disk {
             Ok(state.active && state.successful && !state.unbootable)
         })
     }
+    pub fn ab_target_proven(&mut self) -> Result<bool, ()> {
+        let slot = self.ab_ota.ok_or(())?;
+        self.host.on_boot_lun(slot.target.boot_lun(), |host| {
+            let state = slot_health::read_slot_state(host, host.capacity(), slot.target)?;
+            Ok(state.successful && !state.unbootable)
+        })
+    }
     pub fn ab_guard_target_unbootable(&mut self) -> Result<(), ()> {
         let slot = self.ab_ota.ok_or(())?;
         self.host.on_boot_lun(slot.target.boot_lun(), |host| {
             slot_health::guard_slot_unbootable(host, host.capacity(), slot.target).map(|_| ())
         })
     }
-    pub fn ab_switch_to_target(&mut self) -> Result<(), ()> {
+    pub fn ab_switch_to_target(&mut self, as_try: bool) -> Result<(), ()> {
         let slot = self.ab_ota.ok_or(())?;
         // The initial check can precede a download by hours. Refuse to demote
         // the working slot if the target or UFS selection changed meanwhile.
@@ -328,8 +349,7 @@ impl Disk {
             return Err(());
         }
         slot_health::verify_slot_firmware_luns(&mut self.host, slot.target).map_err(|_| ())?;
-        slot_health::switch_active_slot_luns(&mut self.host, slot.running)?;
-        self.host.set_boot_lun_en(slot.target.ufs_boot_lun_en())
+        slot_health::switch_to_target(&mut self.host, slot.running, as_try)
     }
     pub fn ab_write_target_run(&mut self, first: u32, buf: &[u8]) -> Result<(), ()> {
         let slot = self.ab_ota.ok_or(())?;

@@ -202,6 +202,11 @@ pub struct Status {
     /// The agent is paired with a Mac (it says so in "agent.ui": "1|…").
     pub agent_paired: bool,
     pub screen_access: bool,
+    /// This phone has a cable to keep (the emulator has none), and USB access is on.
+    pub usb_here: bool,
+    pub usb_on: bool,
+    /// Turned off, and the phone could not keep that: said on its page until it is kept.
+    pub usb_unsaved: bool,
     pub screen_pair_ready: bool,
     pub screen_save_failed: bool,
     /// The relay the agent reaches its Mac through, as a host name (Settings › Agent › Relay).

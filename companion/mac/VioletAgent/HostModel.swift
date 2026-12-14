@@ -54,6 +54,9 @@ final class HostModel: ObservableObject {
     let buildServices = HostBuildServices()
     let promotionService: PromotionService
     let simulatorBuildCoordinator: SimulatorBuildCoordinator
+    private(set) lazy var ownerOS = OwnerOSInstaller(
+        promotions: promotionService, support: support, log: { [weak self] in self?.log($0) },
+        link: { [weak self] in self?.tenants[$0]?.ownerOSLink })
     let phoneTwinSync: PhoneTwinSyncEngine
     var legacyWorkspaceOwner: String? { saved.legacyWorkspaceOwner }
     private let logLock = NSLock()
@@ -67,6 +70,8 @@ final class HostModel: ObservableObject {
     private var local: LocalCompanion?
     private var localPort: UInt16?
     private var pairingLink: PhoneLink?
+    /// The last one that paired: it stays in the pairing room a while, for a phone our answer has not reached.
+    private var settledLink: PhoneLink?
     private var invitationID: UUID?
     private var timer: Timer?
     private var modelDownload: AgentModel?
@@ -291,6 +296,7 @@ final class HostModel: ObservableObject {
             tenant.sendPhoneJSON(payload)
             return true
         }
+        _ = ownerOS // goes on with a system that was on its way when the app last ended
         phoneTwinSync.transport = self
         phoneTwinSync.applier = Emulator.shared
 
@@ -461,6 +467,7 @@ final class HostModel: ObservableObject {
 
     func unpairPhysicalPhone() {
         endPairing()
+        leavePairingRoom()
         physicalReplacementKey = nil
         guard let phone = physicalPhone else { return }
         if let tenant = tenants[phone.key] { tenant.unpair() }
@@ -679,6 +686,7 @@ final class HostModel: ObservableObject {
 
     /// Offers a staged draft to the paired physical Violet phone (or queues it cleanly if offline).
     /// - `.osOverlay` / `.osFull`: always sends `staged_offer` (state `.offered`); live signed transfer runs on phone `accept_offer`.
+    ///   `.osFull` only to a phone whose hello says it takes one, and from a checkout.
     /// - `.app`: sends `staged_offer` if the phone advertised `staged_offers: true` in `hello`; otherwise installs live immediately.
     func promoteDraftToPhysicalPhone(id: String, done: @escaping (Bool, String) -> Void) {
         guard let physical = DeviceCoexistence.explicitSendToVioletTarget(phones: saved.phones),
@@ -692,6 +700,13 @@ final class HostModel: ObservableObject {
         }
         let macName = Host.current().localizedName ?? "Your Mac"
         let baseVersion = tenant.phoneVersion
+        // A phone that is away may come back with another system: its next hello decides then.
+        let osLink = tenant.ownerOSLink
+        if promo.kind == .osFull, let why = OwnerOSInstaller.refusal(promo, phone: osLink.ready ? osLink.phone : nil) {
+            promotionService.markFailed(id: id, error: why)
+            done(false, why)
+            return
+        }
         if !tenant.online {
             do {
                 _ = try promotionService.offerToPhone(
@@ -725,6 +740,7 @@ final class HostModel: ObservableObject {
                     macName: macName,
                     baseVersion: baseVersion,
                     isPhoneOnline: true,
+                    phoneTries: osLink.phone?.tries == true,
                     initialState: startsBuilding ? "building" : "ready",
                     initialPct: startsBuilding ? 10 : 0
                 )
@@ -738,6 +754,9 @@ final class HostModel: ObservableObject {
                             host: self
                         )
                         done(true, "Building \(offered.title) for \(physical.displayName)…")
+                    } else if promo.kind == .osFull {
+                        let choice = osLink.phone?.tries == true && offered.canTry == true ? "Choose Install or Try it first" : "Continue"
+                        done(true, "\(choice) on \(physical.displayName). Your Mac then builds the system and sends it.")
                     } else {
                         done(true, "Sent offer for \(offered.title) to \(physical.displayName). Tap Install on your phone.")
                     }
@@ -1358,6 +1377,7 @@ final class HostModel: ObservableObject {
     func stop() {
         timer?.invalidate()
         timer = nil
+        ownerOS.appEnds()
         // a download the next launch takes up again ends with the app (its partial files stay); any other is left
         // to finish by itself, as before
         if onboarding.record.path?.wantsLocal == true, !onboarding.record.localPaused {
@@ -1529,6 +1549,7 @@ final class HostModel: ObservableObject {
 
     private func newPairingLink(targetForCommands: Bool = false, userFacing: Bool = true) -> PhoneLink {
         endPairing()
+        if userFacing { leavePairingRoom() }
         let replacement = physicalReplacementKey
         let id = UUID()
         invitationID = id
@@ -1546,7 +1567,7 @@ final class HostModel: ObservableObject {
                     self.pairingError = "The relay connection was interrupted. Check both internet connections and try again."
                 }
             case .paired(let incoming):
-                // Both peers change rooms after the final handshake has left the relay outbox.
+                // This Mac changes rooms now; the phone does once our answer reaches it.
                 let retiring = self.pairingLink
                 self.invitationID = nil
                 self.pairingLink = nil
@@ -1582,7 +1603,12 @@ final class HostModel: ObservableObject {
                 if userFacing { self.pairingCompletion = UUID() }
                 self.onboarding.paired(key: phone.key, known: known, emulator: phone.relay == PhoneLink.emulatorRelay,
                                        shown: self.shownPhone?.key == phone.key, swaps: self.shownPhone?.key != before)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { retiring?.stop() }
+                self.settledLink?.stop()
+                self.settledLink = retiring
+                DispatchQueue.main.asyncAfter(deadline: .now() + 90) { [weak self, weak retiring] in
+                    guard let self, let retiring, self.settledLink === retiring else { return }
+                    self.leavePairingRoom()
+                }
             default: break
             }
         }
@@ -1691,6 +1717,11 @@ final class HostModel: ObservableObject {
         for file in ["pairing-code.txt", "pairing-code.png"] {
             try? FileManager.default.removeItem(at: support.appendingPathComponent(file))
         }
+    }
+
+    private func leavePairingRoom() {
+        settledLink?.stop()
+        settledLink = nil
     }
 
     private func endPairing(clearReplacement: Bool = false) {

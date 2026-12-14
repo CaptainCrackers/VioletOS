@@ -283,7 +283,10 @@ def verified_slot(disk, slot, keys, floor, g=QEMU):
     with Path(disk).open("rb") as f:
         f.seek((g.first[slot] + g.sectors - 1) * 512)
         sector = f.read(512)
-        _, version, _, layout, length, _ = ota_bundle.fields(sector)
+        key_id, version, _, layout, length, _ = ota_bundle.fields(sector)
+        if key_id == ota_bundle.OWNER_KEY_ID:
+            # It carries its own key, which verify() would go by.
+            raise ValueError("slot signed by an owner's key, which this bootloader does not trust")
         if layout != ota_bundle.LAYOUT_QEMU or not 0 < length <= (g.sectors - 1) * 512:
             raise ValueError("slot manifest layout or length")
         f.seek(g.first[slot] * 512)

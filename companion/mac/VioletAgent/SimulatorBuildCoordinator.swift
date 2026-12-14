@@ -254,32 +254,12 @@ final class SimulatorBuildCoordinator {
         let hermeticPython = env["VIOLET_HOST_PYTHON"].flatMap { FileManager.default.isExecutableFile(atPath: $0) ? $0 : nil }
         let pythonPath = hermeticPython ?? "/usr/bin/python3"
 
-        let result: (exitCode: Int32, stdout: String, stderr: String) = try await withCheckedThrowingContinuation { cont in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let proc = Process()
-                proc.executableURL = URL(fileURLWithPath: pythonPath)
-                proc.arguments = [script.path, "build-app", name, "--arch", arch, "--profile", "release"]
-                proc.currentDirectoryURL = localRepo
-                proc.environment = env
-                let outPipe = Pipe()
-                let errPipe = Pipe()
-                proc.standardOutput = outPipe
-                proc.standardError = errPipe
-                do {
-                    try proc.run()
-                    let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-                    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-                    proc.waitUntilExit()
-                    cont.resume(returning: (
-                        proc.terminationStatus,
-                        String(data: outData, encoding: .utf8) ?? "",
-                        String(data: errData, encoding: .utf8) ?? ""
-                    ))
-                } catch {
-                    cont.resume(throwing: error)
-                }
-            }
-        }
+        let result = try await Emulator.runSubprocess(
+            executableURL: URL(fileURLWithPath: pythonPath),
+            arguments: [script.path, "build-app", name, "--arch", arch, "--profile", "release"],
+            currentDirectoryURL: localRepo,
+            environment: env
+        )
 
         guard result.exitCode == 0 else {
             let tail = (result.stderr.isEmpty ? result.stdout : result.stderr)
@@ -391,13 +371,8 @@ final class SimulatorBuildCoordinator {
                 await MainActor.run {
                     if self.promotionService.promotion(id: offerId)?.state == .offered {
                         self.promotionService.markFailed(id: offerId, error: error.localizedDescription)
-                        _ = self.promotionService.sendPhoneJSON?(phoneKey, [
-                            "t": "offer_status",
-                            "offer_id": offerId,
-                            "state": "failed",
-                            "pct": 0,
-                            "error": error.localizedDescription,
-                        ])
+                        _ = self.promotionService.sendPhoneJSON?(
+                            phoneKey, PromotionService.endedPayload(offerId: offerId, reason: error.localizedDescription))
                     }
                 }
             }
@@ -408,6 +383,7 @@ final class SimulatorBuildCoordinator {
     /// - `.app`: streams & installs live over PhoneLink via `host.sendAppToPhysicalViolet`.
     /// - `.osOverlay`: ensures P-256 key enrollment, builds `--release` ELF, signs canonical `VOVL1\0`
     ///   payload, and streams `overlay_install` + `0x30` chunks + `overlay_install_end`.
+    /// - `.osFull`: builds, signs and sends a whole system (OwnerOSInstaller.swift).
     func executeAcceptedOffer(
         promotion: StagedPromotion,
         phoneKey: String,
@@ -590,17 +566,7 @@ final class SimulatorBuildCoordinator {
             }
 
         case .osFull:
-            DispatchQueue.main.async {
-                guard let tenant = host.tenants[phoneKey], tenant.online else {
-                    done(false, "Violet phone is offline. Full OS promotion requires a connected A/B Fogona handset.")
-                    return
-                }
-                guard LocalMacOverlaySigner.buildArch(from: targetArch) == "aarch64" else {
-                    done(false, "Full custom OS OTA is only supported on A/B aarch64 handsets (disabled on slot-A-only armv7 devices).")
-                    return
-                }
-                done(false, "Full custom OS OTA transfer is not yet wired; use per-app OS overlays for live promotion.")
-            }
+            host.ownerOS.start(promotion, phoneKey: phoneKey, done: done)
         }
     }
 

@@ -11,11 +11,14 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import datetime
 import fcntl
 import hashlib
 import hmac
 import http.server
+import importlib.util
+import io
 import json
 import os
 import plistlib
@@ -47,6 +50,8 @@ import boot_manifest  # noqa: E402
 import bundle_emulator as be  # noqa: E402
 import generate_appcast  # noqa: E402
 import mac_build_utils as mbu  # noqa: E402
+import ota_bundle  # noqa: E402
+import publish_ota  # noqa: E402
 import publish_r2  # noqa: E402
 import run_unit_tests as rut  # noqa: E402
 import rustc_wrapper  # noqa: E402
@@ -116,6 +121,82 @@ def _read_cpio_newc_entries(cpio_path: Path) -> list[dict]:
         entries.append({"name": name, "uid": uid, "gid": gid, "mtime": mtime, "filesize": filesize, "nlink": nlink})
         pos = ((pos + filesize + 3) // 4) * 4
     return entries
+
+
+class UsbTestImageTests(unittest.TestCase):
+    """VIOLET_TEST_USB_PROMPTS lets a computer answer the phone's own questions: never by
+    default and never in a release (targets/moto-g-play-2024/usb_access.h)."""
+
+    BOARD = REPO_ROOT / "targets/moto-g-play-2024"
+
+    def defines(self, **environ):
+        spec = importlib.util.spec_from_file_location("violet_fogona_build_usb", self.BOARD / "build.py")
+        build = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(build)
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            return build.usb_test_defines(environ), said.getvalue()
+
+    def test_only_a_build_that_asks_for_it_has_it_and_a_release_cannot(self) -> None:
+        for environ in ({}, {"VIOLET_TEST_USB_PROMPTS": ""}, {"VIOLET_TEST_USB_PROMPTS": "0"},
+                        {"VIOLET_RELEASE": "1"}, {"VIOLET_RELEASE": "1", "VIOLET_TEST_USB_PROMPTS": "0"}):
+            self.assertEqual(self.defines(**environ), ([], ""), environ)
+        defines, said = self.defines(VIOLET_TEST_USB_PROMPTS="1")
+        self.assertEqual(defines, ["-DFOGONA_USB_TEST_PROMPTS"])
+        self.assertIn("TEST IMAGE", said)
+        with self.assertRaisesRegex(SystemExit, "release"):
+            self.defines(VIOLET_TEST_USB_PROMPTS="1", VIOLET_RELEASE="1")
+        for other in ("yes", "true", "2", " 1"):
+            with self.assertRaises(SystemExit):
+                self.defines(VIOLET_TEST_USB_PROMPTS=other)
+
+    def test_nothing_else_can_turn_it_on(self) -> None:
+        tracked = subprocess.run(["git", "-C", str(REPO_ROOT), "grep", "-l", "FOGONA_USB_TEST_PROMPTS"],
+                                 capture_output=True, text=True, check=True).stdout.split()
+        self.assertEqual(sorted(set(tracked) - {"tools/test_release_invariants.py"}),
+                         ["targets/moto-g-play-2024/build.py", "targets/moto-g-play-2024/usb_access.h"])
+        with tempfile.TemporaryDirectory() as tmp:
+            for flags, want in ([], "0"), (["-DFOGONA_USB_TEST_PROMPTS"], "1"):
+                source = Path(tmp) / "image.c"
+                source.write_text('#include "usb_access.h"\n#include <stdio.h>\n'
+                                  'int main(void) { static unsigned char text[4096]; '
+                                  'fg_usb_health_text(text, sizeof text, &(struct fg_usb_health){0}); '
+                                  'return printf("%d %s", FG_USB_TEST_IMAGE, text) < 0; }\n')
+                subprocess.run(["cc", "-O2", *flags, "-I", str(self.BOARD), str(source), "-o", f"{tmp}/image"], check=True)
+                said = subprocess.run([f"{tmp}/image"], capture_output=True).stdout
+                self.assertTrue(said.startswith(want.encode()) and (ota_bundle.TEST_MARK in said) == (want == "1"))
+                self.assertEqual(ota_bundle.TEST_MARK in Path(f"{tmp}/image").read_bytes(), want == "1")
+
+    def test_the_release_key_signs_no_test_image(self) -> None:
+        note = ota_bundle.VERSION_NOTE + struct.pack("<2I", 3, 3 ^ 0xFFFFFFFF)
+        plain, marked = b"Z" * 64 + note, b"Z" * 64 + note + ota_bundle.TEST_MARK + b"\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            key = ota_bundle.sign.developer_key(Path(tmp))
+            point = ota_bundle.sign.public_point(key)
+
+            def signer(key_id):
+                return ota_bundle.sign.Signer("qemu", key_id, {key_id: point}, private=key)
+            for key_id, image in ((1, plain), (2, plain), (2, marked)):
+                data = ota_bundle.bundle(signer(key_id), 3, ota_bundle.LAYOUT_QEMU, image)
+                self.assertEqual(ota_bundle.verify(data, {key_id: point}, "qemu"), 3)
+            with self.assertRaisesRegex(ValueError, "test image"):
+                ota_bundle.bundle(signer(1), 3, ota_bundle.LAYOUT_QEMU, marked)
+            # the command a release is signed with: it says so and leaves nothing behind
+            for name in ota_bundle.QEMU_FILES:
+                (Path(tmp) / name).write_bytes(marked)
+            out = Path(tmp) / "release.vota"
+            with mock.patch.object(ota_bundle.sign, "config", return_value=signer(1)), \
+                    self.assertRaisesRegex(SystemExit, "test image"):
+                ota_bundle.main(["qemu", "--image", tmp, "-o", str(out)])
+            self.assertFalse(out.exists())
+
+            # and publishing looks for itself, whoever signed
+            (Path(tmp) / "boot.img").write_bytes(marked)
+            (Path(tmp) / "package-keys.json").write_text("{}")
+            for channel in ("rc", "prod"):
+                with mock.patch.object(publish_ota.subprocess, "run") as run, self.assertRaisesRegex(SystemExit, "test image"):
+                    publish_ota.main(["--channel", channel, "--build", tmp, "--version", "3"])
+                run.assert_not_called()
 
 
 class ReproducibilityAndLeakTests(unittest.TestCase):

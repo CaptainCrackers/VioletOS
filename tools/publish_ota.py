@@ -317,6 +317,9 @@ def main(argv: list[str] | None = None, git=None) -> int:
         raise SystemExit(f"missing image: {image_path}")
     if not keys_path.exists():
         raise SystemExit(f"missing {keys_path}")
+    # Whoever signs it: a computer can answer the questions of a phone that runs one.
+    if args.channel != "test" and ota_bundle.TEST_MARK in image_path.read_bytes():
+        raise SystemExit(f"Refusing a test image (VIOLET_TEST_USB_PROMPTS) on --channel {args.channel}: {image_path}")
 
     out_dir = (args.out_dir or (build_dir / f"ota-{args.channel}")).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)

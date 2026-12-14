@@ -24,7 +24,7 @@ mod sha;
 mod xts;
 
 #[allow(unused_imports)]
-pub use keys::{backoff_secs, format, params, set_pin, unlock, unlock_or_format, Error, NewPin, Params, PinSecret, RootKey, Secret, Throttle, VolumeKey, APPS, DATA, HEADER_SECTORS};
+pub use keys::{backoff_secs, format, params, set_access, set_pin, unlock, unlock_or_format, Error, NewPin, Params, PinSecret, RootKey, Secret, Throttle, VolumeKey, APPS, DATA, HEADER_SECTORS};
 #[allow(unused_imports)]
 pub use sha::{hmac, sha256};
 #[allow(unused_imports)]

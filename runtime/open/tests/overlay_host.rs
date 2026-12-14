@@ -417,6 +417,23 @@ fn base_os_digest_mismatch_and_os_update_auto_invalidation() {
     assert_eq!(plan.invalidated_os_update, vec![String::from("home")]);
     assert!(plan.to_mount.is_empty());
     assert!(!rebooted.is_authentic("/apps/home", &v1_meta.sha256));
+
+    // While that system is only being tried, what is there is the other one's: none of it runs,
+    // none of it is dropped, and the Mac and its floors are as they were.
+    let mut trying = State::parse_state(&saved, os_v2);
+    assert!(!trying.leave_alone(Some(false)) && !trying.left_alone, "kept, or an ordinary update");
+    // (a slot's record that cannot be read at the start is no reason to drop them)
+    let mut untold = State::parse_state(&saved, os_v2);
+    assert!(untold.leave_alone(None) && untold.left_alone);
+    assert!(trying.leave_alone(Some(true)) && trying.left_alone);
+    assert!(trying.active.is_empty() && !trying.is_authentic("/apps/home", &v1_meta.sha256));
+    assert!(trying.enrolled.is_some() && trying.last_seq_for("home") == 1);
+    let plan = trying.reconcile_on_boot(Arch::Aarch64);
+    assert!(plan.invalidated_os_update.is_empty() && plan.rollback_probation.is_none() && plan.to_mount.is_empty());
+    // Back on the system before, its app is there; a try of that same system runs it too.
+    let mut back = State::parse_state(&saved, os_v1);
+    assert!(!back.leave_alone(Some(true)) && !back.leave_alone(None) && !back.left_alone);
+    assert_eq!(back.reconcile_on_boot(Arch::Aarch64).to_mount, vec![String::from("home")]);
 }
 
 #[test]
@@ -541,4 +558,34 @@ fn reboot_during_probation_auto_rollback_and_revert_to_stock() {
     assert!(after_reboot.enrolled.is_none());
     assert!(!after_reboot.is_authentic("/apps/home", &home2.sha256));
     assert!(!after_reboot.is_authentic("/apps/music", &music1.sha256));
+}
+
+#[test]
+fn apply_reads_only_the_callers_own_staging_file() {
+    let (base, sha) = ([0x11u8; 32], [0x22u8; 32]);
+    let line = format!("home aarch64 {} 7 {} 3045", encode_hex(&base), encode_hex(&sha));
+    let meta = parse_apply(line.split_whitespace()).unwrap();
+    assert_eq!((meta.app_name.as_str(), meta.arch, meta.local_seq), ("home", Arch::Aarch64, 7));
+    assert_eq!((meta.base_os_digest, meta.sha256, meta.p256_sig.as_slice()), (base, sha, &[0x30u8, 0x45][..]));
+    // A path after the signature changes nothing: the command takes none.
+    assert_eq!(parse_apply(format!("{line} /data/notes").split_whitespace()), Ok(meta));
+    assert_eq!(staging_path("/apps/agent"), "/data/agent.overlay-staging");
+    let source = include_str!("../overlay.rs");
+    assert!(source.contains("let staged = staging_path(&caller_path);"));
+    for bad in ["home aarch64", &line.replace("aarch64", "mips"), &line.replace(" 7 ", " x "), &line.replace("3045", "30z5")] {
+        assert!(parse_apply(bad.split_whitespace()).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn a_mac_name_is_shortened_between_characters() {
+    assert_eq!(prompt_name("Studio Mac", 24), "Studio Mac");
+    assert_eq!(prompt_name("abcdefghijklmnopqrstuvwxyz", 24), "abcdefghijklmnopqrstuvwx");
+    // Byte 24 falls inside a character: that one is left out whole.
+    for lead in 18..24 {
+        let name = format!("{}\u{1f4bb}\u{e9}\u{e9}", "m".repeat(lead));
+        let short = prompt_name(&clean_mac_name(&name), 24).to_string();
+        assert!(short.len() <= 24 && name.starts_with(&short), "{lead}: {short}");
+    }
+    assert_eq!(prompt_name("\u{e9}", 1), "");
 }

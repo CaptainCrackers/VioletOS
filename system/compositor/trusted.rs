@@ -56,6 +56,17 @@ pub const CAP_SCREEN_ONCE: u32 = 1 << 14;
 /// Ephemeral app-only screen share of the foreground app for the paired Agent.
 /// Not a manifest capability and never persisted in /data/.grants.
 pub const CAP_SCREEN_APP: u32 = 1 << 15;
+/// Not capabilities: installing a system the phone's owner built, and going back to the one
+/// before. Display words both itself, from what Storage holds, and tells Storage of the answer
+/// (server.rs `settle_owner`); the Open Runtime only asks for them and hears what came of it.
+pub const CAP_OWNER_OS: u32 = 1 << 16;
+pub const CAP_OS_BACK: u32 = 1 << 17;
+/// The same for trying the owner's system, which the next restart ends, and for keeping the one
+/// that is being tried.
+pub const CAP_OWNER_TRY: u32 = 1 << 18;
+pub const CAP_OS_KEEP: u32 = 1 << 19;
+/// Not a capability: turning USB access on. Display words it and Storage keeps the answer.
+pub const CAP_USB: u32 = 1 << 20;
 pub const PAIR_NUMERIC: u8 = 1;
 pub const PAIR_JUST_WORKS: u8 = 2;
 pub const PAIR_PASSKEY: u8 = 3;
@@ -79,6 +90,13 @@ pub fn cap_words(cap: u32) -> Option<&'static str> {
 }
 pub fn is_screen_share_cap(cap: u32) -> bool {
     cap == CAP_SCREEN_ONCE || cap == CAP_SCREEN_APP
+}
+pub fn is_system_cap(cap: u32) -> bool {
+    is_owner_cap(cap) || cap == CAP_OS_BACK || cap == CAP_OS_KEEP || cap == CAP_USB
+}
+/// The prompts worded from the owner's manifest that waits in Storage.
+pub fn is_owner_cap(cap: u32) -> bool {
+    cap == CAP_OWNER_OS || cap == CAP_OWNER_TRY
 }
 
 /// A button on an overlay counts only for a press that began this long
@@ -275,7 +293,7 @@ mod sha;
 #[path = "../../services/storage/crypt/kdf.rs"]
 pub mod kdf;
 #[allow(unused_imports)]
-pub use sha::wipe;
+pub use sha::{sha256, wipe};
 
 /// Failures before any delay (crypt/keys.rs has the same schedule).
 pub const FREE_ATTEMPTS: u32 = 5;
@@ -319,6 +337,8 @@ pub struct Info {
     pub iterations: u32,
     pub wait: u64,
     pub salt: [u8; 16],
+    /// USB access is on (with `State::Open` only).
+    pub usb: bool,
 }
 
 /// A new passcode for the key block.
@@ -362,6 +382,8 @@ pub enum Step {
     Current(bool),
     New,
     Confirm,
+    /// The current passcode, for a system the person has just allowed.
+    Approve,
 }
 
 /// What has been typed, wiped when cleared.
@@ -389,6 +411,8 @@ impl Entry {
 /// Things the caller must do after a key or a slice of work (bits).
 /// The passcode was set, changed or removed (`is_set` says which).
 pub const CHANGED: u8 = 1;
+/// The passcode `Step::Approve` asked for was right.
+pub const APPROVED: u8 = 2;
 pub const UNLOCKED: u8 = 4;
 pub const DONE: u8 = 8;
 pub const REDRAW: u8 = 16;
@@ -406,6 +430,9 @@ pub struct Pass {
     pub locked: bool,
     /// The volume is open (its key unwrapped): /data is there.
     pub opened: bool,
+    /// USB access is on: what Storage said when it opened the volume, and what Display's own
+    /// switch did since (server.rs `settle_system`, `usb_off`). Until the volume is open: off.
+    pub usb: bool,
     /// No attempt is checked before this (monotonic ns).
     pub not_before: u64,
     pub step: Option<Step>,
@@ -433,6 +460,7 @@ impl Pass {
             stored: Stored::None,
             locked: false,
             opened: false,
+            usb: false,
             not_before: 0,
             step: None,
             digits: Entry::default(),
@@ -477,6 +505,7 @@ impl Pass {
             Some(i) => {
                 self.learn(&i, now);
                 self.opened = i.state == State::Open;
+                self.usb = self.opened && i.usb;
                 // A delay that was running starts again in full (Storage's
                 // own throttle does the same).
                 self.not_before = now + backoff_secs(i.failures) * 1_000_000_000;
@@ -551,6 +580,24 @@ impl Pass {
         true
     }
 
+    /// Ask for the passcode once, for what the person has just allowed
+    /// (`APPROVED` when it was right). False without a passcode, or not now.
+    pub fn approve(&mut self) -> bool {
+        if self.locked || self.step.is_some() || !matches!(self.stored, Stored::Set { .. }) {
+            return false;
+        }
+        self.step = Some(Step::Approve);
+        self.keyboard = matches!(self.stored, Stored::Set { alnum: true, .. });
+        true
+    }
+
+    /// What `approve` asked for is off: its pad goes.
+    pub fn approve_off(&mut self) {
+        if self.step == Some(Step::Approve) {
+            self.end();
+        }
+    }
+
     pub fn key(&mut self, k: u8, now: u64) -> u8 {
         let Some(step) = self.step else { return 0 };
         if self.job.is_some() {
@@ -581,7 +628,7 @@ impl Pass {
 
     fn submit(&mut self, step: Step, now: u64) -> u8 {
         match step {
-            Step::Unlock | Step::Current(_) => {
+            Step::Unlock | Step::Current(_) | Step::Approve => {
                 if now < self.not_before {
                     self.digits.clear();
                     self.note = "WAIT";
@@ -658,7 +705,7 @@ impl Pass {
         }
     }
 
-    /// The passcode typed for the lock screen or before a change.
+    /// The passcode typed for the lock screen, before a change or to approve a system.
     fn verified(&mut self, secret: &[u8; 32], now: u64, vault: &mut dyn Vault) -> u8 {
         let info = vault.unlock(secret);
         self.learn(&info, now);
@@ -695,10 +742,18 @@ impl Pass {
                     DONE | REDRAW
                 }
             }
+            Some(Step::Approve) => {
+                self.end();
+                APPROVED | DONE | REDRAW
+            }
             _ => {
                 self.end();
                 self.locked = false;
                 let opened = !self.opened;
+                if opened {
+                    // (only then: turned off since, it stays off even if Storage could not keep that)
+                    self.usb = info.usb;
+                }
                 self.opened = true;
                 UNLOCKED | REDRAW | if opened { OPENED } else { 0 }
             }
@@ -711,6 +766,7 @@ impl Pass {
             Some(Step::Current(_)) => "CURRENT PASSCODE",
             Some(Step::New) => "NEW PASSCODE",
             Some(Step::Confirm) => "CONFIRM PASSCODE",
+            Some(Step::Approve) => "PASSCODE TO ALLOW",
             None => "",
         }
     }
@@ -786,6 +842,8 @@ pub struct Ask {
     /// CAP_PAIR: the six digits (ASCII; zeros for none) and which prompt (PAIR_*).
     pub code: [u8; 6],
     pub kind: u8,
+    /// CAP_OWNER_OS and CAP_OWNER_TRY: the code of the key that signed the system, "XXXX-XXXX".
+    pub key: [u8; 9],
     /// Who asked: 0 the Open Runtime, or the badge of the component that
     /// did (the Bluetooth service's pairing prompt). Only the asker may
     /// withdraw it, and its answer goes to the asker alone.
@@ -803,7 +861,7 @@ impl Ask {
             title[len] = if b.is_ascii_lowercase() { b } else { clean(b) };
             len += 1;
         }
-        Ask { pid, cap, title, len, installed, code: [0; 6], kind: 0, by: 0, words: Words::NONE }
+        Ask { pid, cap, title, len, installed, code: [0; 6], kind: 0, key: [0; 9], by: 0, words: Words::NONE }
     }
     /// A pairing prompt: the device's name, the digits and which prompt.
     pub fn pair(pid: u32, name: &[u8], code: &[u8], kind: u8) -> Ask {
@@ -812,6 +870,20 @@ impl Ask {
             *d = if c.is_ascii_digit() { c } else { 0 };
         }
         a.kind = if matches!(kind, PAIR_NUMERIC | PAIR_JUST_WORKS | PAIR_PASSKEY) { kind } else { PAIR_JUST_WORKS };
+        a
+    }
+    /// The prompt for a system built on the Mac called `name`, and its key's code: to install it
+    /// (CAP_OWNER_OS) or to try it (CAP_OWNER_TRY).
+    pub fn owner_os(pid: u32, cap: u32, name: &[u8], key: [u8; 9]) -> Ask {
+        let mut a = Ask::new(pid, cap, name, false);
+        for (t, _) in a.title.iter_mut().zip(name).filter(|(_, &c)| c == b'\'') {
+            // (Studio's type has its apostrophe; the system font leaves a space)
+            *t = 0x92;
+        }
+        if a.title().iter().all(|&b| b == b' ') {
+            a.len = 0;
+        }
+        a.key = key;
         a
     }
     pub fn title(&self) -> &[u8] {
@@ -914,7 +986,7 @@ impl Ui {
     /// while the phone is locked or the passcode pad is up, for a
     /// capability no prompt asks for, and while another app's is up.
     pub fn ask(&mut self, a: Ask) -> bool {
-        let known = cap_words(a.cap).is_some() || a.cap == CAP_PAIR;
+        let known = cap_words(a.cap).is_some() || a.cap == CAP_PAIR || is_system_cap(a.cap);
         if self.pass.locked || self.pass.step.is_some() || !known || a.pid == 0 {
             return false;
         }

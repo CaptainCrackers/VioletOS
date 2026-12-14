@@ -850,7 +850,8 @@ impl Home {
             // Compact Studio update card right under the header, scrolling with the tiles
             if let (Some(u), Some(r)) = (&state.update, self.update_rect()) {
                 if r.touches(visible) {
-                    crate::update_card::draw(canvas, &self.fonts, u, r, visible, self.is_pressed(state, crate::ui::UPDATE), self.motion_ms);
+                    crate::update_card::draw(canvas, &self.fonts, u, r, visible, self.is_pressed(state, crate::ui::UPDATE), self.motion_ms,
+                        state.mac_offer.as_ref().and_then(crate::mac_offer::Offer::update_waits));
                     canvas.set_clip(visible);
                 }
             }

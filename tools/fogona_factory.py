@@ -234,6 +234,8 @@ def release_image(path):
     trusted = {sign.RELEASE_KEY_ID: sign.public_point(repair.ROOT / "image/keys/release-root.pub.pem")}
     ota_bundle.verify(data, trusted, "fogona")
     image = data[512:512 + length]
+    if ota_bundle.TEST_MARK in image:
+        raise repair.RepairError("This is a test image (VIOLET_TEST_USB_PROMPTS), not a release.")
     if ota_bundle.image_version(image) != version or phone_image.v4_payload_length(image) != len(image):
         raise repair.RepairError("Signed image version or Android v4 size differs from its bundle.")
     with tempfile.TemporaryDirectory(prefix="fogona-release-check-") as directory:

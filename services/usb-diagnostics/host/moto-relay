@@ -46,7 +46,9 @@ def main():
     args.details.write_text(json.dumps(details, indent=2) + "\n")
     nonce = (secrets.randbelow(0xFFFFFFFE) + 1).to_bytes(4, "little")
     record = nonce + bytes([len(ssid)]) + ssid.ljust(32, b"\0") + pmk + int(time.time()).to_bytes(4, "little")
-    subprocess.run([BUILD / "moto-package", "provision-wpa2"], input=record, check=True)
+    code = subprocess.run([BUILD / "moto-package", "provision-wpa2"], input=record).returncode
+    if code:
+        raise SystemExit(code)  # moto-package has said why
     print(f"Hosting {ssid.decode()}; pairing details in {args.details}", flush=True)
     result = subprocess.run([BUILD / "moto-package", "join-wifi"], env={**os.environ, "MOTO_WIFI_WAIT": str(args.wait)})
     raise SystemExit(result.returncode)

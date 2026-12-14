@@ -241,7 +241,8 @@ struct FgFwInfoHandoff {
     uint32_t modem_mdt_sha32;   /* big-endian first 4 bytes of modem.mdt SHA-256 */
     uint32_t modem_sha32;       /* big-endian first 4 bytes of modem segments SHA-256 */
     uint32_t wlanmdsp_sha32;    /* big-endian first 4 bytes of wlanmdsp.mbn SHA-256 */
-    char     label[24];
+    char     label[23];
+    uint8_t  slot_trial;        /* the loader found this image in an unmarked active slot; without magic too */
 };
 
 #define FG_CRASH_DIAG_HANDOFF_MAGIC  0x43525348u /* "CRSH" */

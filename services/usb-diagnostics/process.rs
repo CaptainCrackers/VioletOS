@@ -1,5 +1,6 @@
 //! Full-speed, endpoint-zero-only status device for the developer handset.
-use crate::protocol::{delay_ms, ticks, ticks_per_ms, Message, EXECUTE, OK};
+use crate::protocol::{delay_ms, ticks, ticks_per_ms, Message, EXECUTE, OK, USB_WORD};
+mod gate;
 const USB: usize = 0x09000000;
 const PHY: usize = 0x09001800;
 const CSR: usize = 0x12;
@@ -44,6 +45,13 @@ fn setup_bulk_ep1() {
     put_half(0x16, 0x0090);                    // RXCSR: CLRDATATOG | FLUSHFIFO
     put_half(0x16, 0x0010);                    // FLUSHFIFO again for double-buffered FIFO
     put(0x0e, 0); // INDEX = 0
+}
+/// What Display says a computer may do now, in its status page (which is
+/// blank, and so means nothing, until Display runs).
+fn access() -> u32 {
+    let word = unsafe { (0x09209000 as *const u32).add(USB_WORD).read_volatile() };
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    word
 }
 fn snapshot() -> [u8; 32] {
     let radio = 0x09200000 as *const u32;
@@ -322,6 +330,11 @@ pub fn run() -> ! {
                 }
                 if got+n==total {
                     install_out=None;
+                    // USB access may have gone off since the request
+                    if !gate::may(0x40, 0x49, access()) {
+                        put_half(CSR,0x60);
+                        continue;
+                    }
                     let control = 0x09210000 as *mut u32;
                     unsafe {
                         for i in total..200 {
@@ -357,6 +370,10 @@ pub fn run() -> ! {
             }
             let mut bytes=[0;40];
             for v in &mut bytes[..n] {*v=byte(0x20);}
+            if !gate::may(0x40, key as u8, access()) {
+                put_half(CSR,0x60);
+                continue;
+            }
             // 0x4c: a program for the Open Runtime to start, as a path.
             let ok=if key==0x4c {
                 open_request(&bytes[..n])
@@ -400,6 +417,10 @@ pub fn run() -> ! {
         let val = u16::from_le_bytes([s[2], s[3]]);
         let index = u16::from_le_bytes([s[4], s[5]]);
         let len = u16::from_le_bytes([s[6], s[7]]);
+        if !gate::may(s[0], s[1], access()) {
+            put_half(CSR, 0x40 | 0x20);
+            continue;
+        }
         match (s[0], s[1], val, index) {
             (0x80, 6, 0x100, 0) => send(&DEVICE, len),
             (0x80, 6, 0x200, 0) => send(if byte(1) & 0x10 != 0 { &CONFIG_HS } else { &CONFIG_FS }, len),
@@ -633,7 +654,7 @@ pub fn run() -> ! {
                 for (i, dest) in out.iter_mut().enumerate() {
                     *dest = unsafe { src.add(i).read_volatile() };
                 }
-                send(&out, len);
+                if gate::may(0xc0, 0x47, access()) { send(&out, len) } else { put_half(CSR, 0x40 | 0x20) }
             }
             // The Open Runtime's log ring (4 KiB), 64 bytes per request.
             (0xc0, 0x4d, 0, chunk) if chunk < 64 => {
@@ -653,7 +674,8 @@ pub fn run() -> ! {
                 let mut out = [0; 64];
                 let src = (0x09209000 + usize::from(page) * 64) as *const u32;
                 for (i, dest) in out.chunks_exact_mut(4).enumerate() {
-                    dest.copy_from_slice(&unsafe { src.add(i).read_volatile() }.to_le_bytes());
+                    let value = unsafe { src.add(i).read_volatile() };
+                    dest.copy_from_slice(&gate::status_word(usize::from(page) * 16 + i, value, access()).to_le_bytes());
                 }
                 send(&out, len);
             }

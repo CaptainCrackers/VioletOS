@@ -31,6 +31,7 @@ BUILDER = Path("targets/moto-g-play-2024/build.py")
 DEFAULT_IMAGE = Path("build/sel4/fogona/boot.img")
 BUILD_CACHE = DEFAULT_IMAGE.with_name(".violet-moto-cache.json")
 HOST = Path("build/sel4/fogona/fogona-host")
+HOST_SOURCE = Path("targets/moto-g-play-2024/fogona_host.c")
 ADAPTER = Path("services/usb-diagnostics/host/provision-publisher")
 KEY_PATTERN = re.compile(r"[0-9a-f]{32}\.[0-9a-f]{32}")
 ENTITLEMENTS_URL = "https://publish.apps.chariots.sh/fulfillment/entitlements"
@@ -143,6 +144,12 @@ def check_boot_slot(serial, slot):
             and getvar(serial, "slot-successful:b") == "yes"
             and getvar(serial, "slot-unbootable:b") == "no"):
         return True
+    if slot == "b" and active == "b":
+        raise CliError(
+            "Slot B is active but not marked successful: it is only being tried, or its first start was not finished. "
+            "Restart the phone normally (a tried system goes back to slot A), wait until it has run for 20 seconds, "
+            "then return to Fastboot and flash the slot that is active."
+        )
     expect(serial, "slot-successful:a", "yes")
     expect(serial, "slot-unbootable:a", "no")
     return False
@@ -264,6 +271,9 @@ def prepare_image(directory, *, rebuild):
     with BUILD_CACHE.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         key = checkout_key()
+        # A test image (usb_access.h) is made for one command, and never kept for another.
+        test_image = os.environ.get("VIOLET_TEST_USB_PROMPTS", "") not in ("", "0")
+        rebuild = rebuild or test_image
         if not rebuild:
             try:
                 cached = json.loads(BUILD_CACHE.read_text(encoding="utf-8"))
@@ -283,6 +293,9 @@ def prepare_image(directory, *, rebuild):
         staged = stage_image(DEFAULT_IMAGE, directory)
         if checkout_key() != key:
             raise CliError("VioletOS sources changed during the build. Run the command again.")
+        if test_image:
+            BUILD_CACHE.unlink(missing_ok=True)
+            return staged
         with tempfile.TemporaryDirectory(dir=BUILD_CACHE.parent) as cache_dir:
             record = Path(cache_dir) / BUILD_CACHE.name
             record.write_text(json.dumps({"checkout": key, "image_sha256": staged[2]}) + "\n", encoding="utf-8")
@@ -381,12 +394,22 @@ def run_reset_image(serial, directory, size, *, apply, check_storage=False):
     raise CliError("Lost contact with the reset image. Check USB and return the phone to bootloader Fastboot.")
 
 
-def repair_tools():
+def tools_path():
     directory = str(Path(__file__).resolve().parent / "tools")
     if directory not in sys.path:
         sys.path.insert(0, directory)
+
+
+def repair_tools():
+    tools_path()
     import fogona_repair
     return fogona_repair
+
+
+def phone_says():
+    tools_path()
+    import usb_access
+    return usb_access
 
 
 def installation_lock(serial):
@@ -429,13 +452,15 @@ def require_complete_b(serial, report):
     fogona_factory.require_switchable(report)
     if report["fastboot"]["slot-successful:b"] == "yes" or proven_b(serial):
         return
-    repair.require_unattempted(serial)
     heads = {p["name"]: bytes.fromhex(p["head"]) for p in report["extras"]}
     blank = [part for part in repair.EXTRAS if any(heads[f"{part}_a"]) and not any(heads[f"{part}_b"])]
     boot = next(p for p in report["parts"] if p["name"] == "boot_a")
     if blank or bytes.fromhex(boot.get("image_head", ""))[64:72] == b"FGIMAGE1":
-        raise repair.RepairError("B has no proven boot on this phone. Use recover for an existing Violet "
-                                 "or setup for new stock. A single flash cannot verify B.")
+        raise repair.RepairError("B has no proven boot on this phone. A system that was only tried, or an update that "
+                                 "did not finish, also clears B's mark. If B has run before, use flash --slot a, or "
+                                 "install from the phone and keep it, which marks B again. Otherwise use recover for an "
+                                 "existing Violet or setup for new stock. A single flash cannot verify B.")
+    repair.require_unattempted(serial)
 
 
 def factory_populate(args):
@@ -831,6 +856,9 @@ def publisher_tools(repo):
     host = repo / HOST
     if not adapter.is_file() or not host.is_file() or not os.access(host, os.X_OK):
         raise CliError("Build fogona-host in the VioletOS checkout as shown in the board guide.")
+    # An older one cannot wait for a phone that is starting, nor say what to turn on.
+    if host.stat().st_mtime < (repo / HOST_SOURCE).stat().st_mtime:
+        raise CliError("fogona-host is older than its source. Build it again as shown in the board guide.")
     return adapter, host
 
 
@@ -882,15 +910,26 @@ def provision(args):
 def write_key(adapter, host, location, code):
     env = dict(os.environ, FOGONA_LOCATION=location, VIOLET_PUBLISHER_BOARD=PRODUCT,
                VIOLET_MOTO_PACKAGE=str(host))
-    try:
-        result = subprocess.run(
-            [sys.executable, str(adapter)], input=json.dumps({"kind": "phone_key", "code": code}),
-            text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=100, env=env,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        raise CliError("Provisioning could not be confirmed. Check the USB connection and retry.") from None
-    if result.returncode:
-        raise CliError("The VioletOS adapter could not confirm the key write. Check USB and storage.")
+    says = phone_says()
+    # The phone may have kept the key and the cable gone before it said so. It takes the same
+    # key again, but no other one, and the station gives out a new one each time: so try here.
+    for again in (True, True, False):
+        try:
+            result = subprocess.run(
+                [sys.executable, str(adapter)], input=json.dumps({"kind": "phone_key", "code": code}),
+                text=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=100, env=env,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            raise CliError("Provisioning could not be confirmed. Check the USB connection and retry.") from None
+        if not result.returncode:
+            break
+        # Only its own sentences are repeated, never anything else the adapter wrote.
+        refused = says.refusal(result.returncode, result.stderr)
+        if refused == says.OLD_HOST:
+            refused = "The phone refused the key, and this fogona-host is too old to say why. Build it again."
+        if refused or not again:
+            raise CliError(refused or "The VioletOS adapter could not confirm the key write. Check USB and storage.")
+        time.sleep(2)
     print("The handset acknowledged the Chariot phone key. Link it in Settings → Chariot on the Mac.")
 
 
@@ -951,6 +990,8 @@ Never use setup or reset to repair them.
 Provision creates a test shipment ticket with your Google Cloud login
 and prompts privately for the station token. Flash offers paste, Google Cloud,
 or skip, then writes any issued phone key after reboot.
+A phone nobody has set up takes its key as it is. One with a passcode, a paired
+Mac or a key already takes it only while Settings, USB access is on.
 For a clean install, reset --apply quick-formats VioletOS storage and
 reinstalls on A. Run reset without --apply to check the layout and return to Fastboot.
 

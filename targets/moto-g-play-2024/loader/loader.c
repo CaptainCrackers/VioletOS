@@ -50,11 +50,25 @@ struct pstore_buf { volatile u32 sig, start, size; volatile u8 data[]; };
 static u32 pstore_len;
 static struct pstore_buf *pstore_zone;
 
+/* The AP watchdog. Armed first (wdt_arm) and left armed for the supervisor,
+ * so a start that hangs anywhere resets the phone (README "Going back by
+ * itself"). Every line logged serves it: a step that logs nothing must end
+ * well within WDT_BITE_S. */
+enum { AP_WDT = 0x0f017000, AP_WDT_HZ = 32765, WDT_BITE_S = 30 };
+u64 read_counter(void);
+u64 read_cntfrq(void);
+static u64 entered, served, longest_quiet;
+
 static inline void pstore_sync(void) {
     pstore_zone->start = pstore_len;
     pstore_zone->size = pstore_len;
     pstore_zone->sig = PSTORE_SIG;
     __asm__ volatile("dsb sy" ::: "memory");
+    /* Last: a fault that cannot reach the console must not serve it for ever. */
+    *(volatile u32 *)(AP_WDT + 4ul) = 1;
+    u64 now = read_counter();
+    if (served && now - served > longest_quiet) longest_quiet = now - served;
+    served = now;
 }
 static inline void pstore_init(u64 base) {
     pstore_zone = (struct pstore_buf *)base;
@@ -77,8 +91,6 @@ static inline void pstore_hex(u64 v) {
     pstore_sync();
 }
 
-u64 read_counter(void);
-u64 read_cntfrq(void);
 void psci_reset(void);
 u64 current_el(void);
 void drop_to_el1(void (*entry)(u64), u64 arg);
@@ -416,6 +428,9 @@ static void el1_main(u64 unused) {
     }
 #endif
 
+    u64 per_ms = read_cntfrq() / 1000ul;
+    logx("loader: ms        ", (read_counter() - entered) / per_ms);
+    logx("loader: quiet ms  ", longest_quiet / per_ms);
     __asm__ volatile(
         "dsb sy\n"
         "msr mair_el1, %0\n"
@@ -456,6 +471,21 @@ static inline void mmio_w32(u64 a, u32 v) {
     __asm__ volatile("dsb sy" ::: "memory");
     *(volatile u32 *)a = v;
     __asm__ volatile("dsb sy" ::: "memory");
+}
+
+/* Logs the bite time in 32 kHz ticks. 0: the register did not keep it, and the
+ * watchdog stays off rather than biting early. */
+static void wdt_arm(void) {
+    const u32 bite = WDT_BITE_S * AP_WDT_HZ;
+    mmio_w32(AP_WDT + 8ul, 0);
+    mmio_w32(AP_WDT + 4ul, 1);
+    mmio_w32(AP_WDT + 0x10ul, bite - 2 * AP_WDT_HZ);
+    mmio_w32(AP_WDT + 0x14ul, bite);
+    delay_us(200); /* several of its clocks */
+    u32 kept = mmio_r32(AP_WDT + 0x14ul);
+    if (kept == bite) mmio_w32(AP_WDT + 8ul, 1);
+    logx("loader: wdt kept  ", kept);
+    logx("loader: wdt bite  ", mmio_r32(AP_WDT + 8ul) & 1u ? bite : 0u);
 }
 
 static u16 cts_crc16(const u8 *data, u32 len) {
@@ -1140,6 +1170,7 @@ static void boot_lz4_dsp(const u8 *blob, const u8 *blob_end, u64 img0, u64 img1,
 }
 #endif
 
+extern const u8 fogona_image_stamp[]; /* head.S */
 #ifdef FOGONA_UFS_FIRMWARE
 static struct FgUfsFwResult fogona_ufs_res;
 
@@ -1483,10 +1514,11 @@ static u64 load_initfs(u64 fdt, u64 img0, u64 img1) {
 }
 
 void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
-    (void)entry_ticks;
+    entered = entry_ticks;
     loader_base = img0;
     pstore_init(PSTORE_CONSOLE);
     log("\n=== VioletOS AArch64 loader (fogona) ===\n");
+    wdt_arm();
     logx("loader: EL        ", current_el());
     logx("loader: FDT       ", fdt);
     logx("loader: image     ", img0);
@@ -1558,6 +1590,7 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
                 .stage_cap = 0x06000000u,
                 .pas_prepare = fogona_ufs_pas_cb,
                 .pas_ctx = (void *)0,
+                .image_stamp = fogona_image_stamp,
                 .log = logx,
                 .want_modem = want_modem,
                 .want_adsp = want_adsp,
@@ -1567,6 +1600,10 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
 #endif
             };
             int rc = fg_ufs_hw_load_firmware(&ufs_req, &fogona_ufs_res);
+#ifdef FOGONA_WLAN_LOADER
+            ((volatile struct FgFwInfoHandoff *)(uintptr_t)(FG_WLAN_HANDOFF + FG_FW_INFO_HANDOFF_OFFSET))->slot_trial =
+                fogona_ufs_res.slot_trial;
+#endif
             if (rc == FG_UFS_FW_OK) {
 #ifdef FOGONA_WLAN_LOADER
                 if (want_wlan) {
@@ -1704,7 +1741,6 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
 #endif
     fogona_mdss_smmu_map();
     u64 vrk_len = (u64)(vrk_blob_end - vrk_blob);
-    extern const u8 fogona_image_stamp[];
     fast_copy(ROOT_KEY_PA + 128, fogona_image_stamp, 40);
     if (vrk_len <= 128ul) fast_copy(ROOT_KEY_PA, vrk_blob, vrk_len);
     /* "ISAR" and ID_AA64ISAR0_EL1's low word, which EL0 cannot read, for

@@ -1,12 +1,19 @@
-"""Observe an already connected Fogona through the numeric wifi-health USB page."""
+"""Observe an already connected Fogona through the numeric wifi-health USB page.
+
+The phone answers it only while Settings, USB access is on (and the phone unlocked)."""
 import argparse
 from collections import Counter
 import json
 import math
+from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import time
+
+sys.path.append(str(Path(__file__).resolve().parents[2] / "tools"))
+import usb_access
 
 
 FAILURES = (
@@ -137,18 +144,34 @@ def read_page(host, location):
     return parse_page(proc.stdout)
 
 
+def needed(host, location):
+    """What to do on the phone before it answers, or None."""
+    try:
+        proc = subprocess.run([host, "--location", location, "status"], stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, timeout=40)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return usb_access.needed(proc.stdout)
+
+
 def clock():
     return time.clock_gettime(getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC))
 
 
 def run(host, location, seconds, interval):
     # Anchor the requested window to the first completed read, including failed reads.
+    refused = needed(host, location)
+    if refused:
+        print(refused, file=sys.stderr)
+        return usb_access.REFUSED
     soak = Soak(max_gap=2 * interval)
     deadline = None
     while True:
         page, error = None, None
         try:
             page = read_page(host, location)
+        except subprocess.CalledProcessError as exc:
+            error = "usb_access_refused" if exc.returncode == usb_access.REFUSED else "usb_read_failed"
         except (OSError, subprocess.SubprocessError):
             error = "usb_read_failed"
         except ValueError as exc:

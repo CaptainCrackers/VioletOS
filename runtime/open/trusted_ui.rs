@@ -120,6 +120,13 @@ struct State {
     voice: VoiceUi,
     /// Pending LocalMac overlay signing key enrollment prompt: `(sentinel_pid, pubkey, mac_name)`.
     enroll_prompt: Option<(u32, [u8; 65], String)>,
+    /// The prompt about a whole system (`ask_system`).
+    system: sysui::SystemAsk,
+    /// The question about USB access is up (`usb on`), and the touches the cable sent.
+    usb_asking: bool,
+    cable: sysui::CableTouches,
+    #[cfg(moto_board)]
+    cable_sent: u32,
 }
 
 const ENROLL_PROMPT_PID: u32 = 0x7fff_fffe;
@@ -164,6 +171,11 @@ fn st() -> &'static mut State {
             usb: false,
             voice: VoiceUi::default(),
             enroll_prompt: None,
+            system: sysui::SystemAsk::default(),
+            usb_asking: false,
+            cable: sysui::CableTouches::default(),
+            #[cfg(moto_board)]
+            cable_sent: 0,
         })
     }
 }
@@ -218,6 +230,33 @@ pub fn fp_armed() -> bool {
 pub fn word() -> u32 {
     st().word
 }
+/// After a fault (mod.rs `recover`): nothing more over the cable until Display has answered again.
+pub fn forget_usb() {
+    st().word &= !ST_USB;
+}
+/// USB access is on, and the phone unlocked.
+#[cfg_attr(not(any(moto_board, fogona_board)), allow(dead_code))]
+pub fn usb_access() -> bool {
+    st().word & ST_USB != 0
+}
+/// The cable sent a touch (Moto G Pure: "@sys bench", which the runtime itself plays).
+#[cfg(moto_board)]
+pub fn cable_touch(now: u64) {
+    let s = st();
+    s.cable_sent = s.cable_sent.wrapping_add(1);
+    s.cable.seen(s.cable_sent, now);
+}
+/// The last touch may have come from the cable and not from the person's hand.
+fn cable_touched(now: u64) -> bool {
+    cable_wait(now) != 0
+}
+/// How many seconds that lasts yet.
+fn cable_wait(now: u64) -> u64 {
+    // the Moto G Play's worker counts them (usb_access.h FG_USB_TOUCHES)
+    #[cfg(fogona_board)]
+    st().cable.seen(unsafe { (0x0950_0000 as *const u32).add(56).read_volatile() }, now);
+    st().cable.wait(now)
+}
 /// Keep the state word from a call made elsewhere (touches, presents).
 pub fn note_word(w: u32) {
     st().word = w;
@@ -232,7 +271,54 @@ pub fn screen_off() {
     if let Some((pid, _, _)) = s.enroll_prompt.take() {
         call(Message::new(EXECUTE, SCREEN_PROMPT, 0).with_arg(pid));
     }
+    // (Display refuses it by itself as the screen goes off)
+    s.system.closed(false);
+    s.usb_asking = false;
     call(Message::new(EXECUTE, SCREEN_SYNC, SYNC_ASLEEP));
+}
+/// Ask the person, for the app at `by`, about a whole system (`what`): the
+/// owner's whose manifest Storage holds, the one being tried or the previous one.
+/// Display words the prompt and tells Storage of a yes; `system_ask` only
+/// hears of it. OK, DENIED (not now) or INVALID (nothing to ask about).
+pub fn ask_system(by: &str, what: sysui::System) -> u32 {
+    if st().consent.prompt.is_some() {
+        return DENIED;
+    }
+    let r = call(Message::new(EXECUTE, SCREEN_PROMPT, what.cap()).with_arg(sysui::SystemAsk::PID));
+    if r.op == OK {
+        st().system.raised(by, what);
+        note("system prompt");
+    }
+    r.op
+}
+/// Ask the person whether a computer on the cable may use the phone. Display
+/// words the question, checks the passcode and has Storage keep a yes.
+fn ask_usb() -> &'static str {
+    if st().consent.prompt.is_some() {
+        return "error not now\n";
+    }
+    match call(Message::new(EXECUTE, SCREEN_PROMPT, sysui::CAP_USB).with_arg(sysui::USB_PROMPT_PID)).op {
+        OK => {
+            st().usb_asking = true;
+            note("usb access prompt");
+            "ok pending\n"
+        }
+        INVALID => "error no storage\n",
+        _ => "error not now\n",
+    }
+}
+pub fn system_ask<R>(f: impl FnOnce(&mut sysui::SystemAsk) -> R) -> R {
+    f(&mut st().system)
+}
+/// The manifest Storage held was replaced: a prompt about it goes.
+pub fn system_replaced() {
+    if st().system.replaced() {
+        call(Message::new(EXECUTE, SCREEN_PROMPT, 0).with_arg(sysui::SystemAsk::PID));
+    }
+}
+/// Whether there is a previous system to go back to.
+pub fn can_go_back() -> bool {
+    call(Message::new(EXECUTE, SCREEN_OS_BACK, 0)).arg == 1
 }
 /// Active ephemeral screen share, if Display still holds it.
 pub fn screen_share_active() -> Option<(u32, String, bool)> {
@@ -578,6 +664,7 @@ impl Runtime {
     pub fn ui_tick(&mut self, now: u64) {
         let front = if self.focused { self.foreground.and_then(|f| self.apps[f].as_ref()).map_or(0, |a| a.pid) } else { 0 };
         st().front = front;
+        cable_touched(now);
         let owner = if self.focused { self.foreground.and_then(|f| self.bundle_of(f)) } else { None };
         if st().front_owner.as_str() != owner.unwrap_or("") {
             st().front_owner = String::from(owner.unwrap_or(""));
@@ -802,6 +889,17 @@ impl Runtime {
             note("screen share revoked");
         }
         if bt_answered {
+        } else if events & EV_ANSWER != 0 && answered == sysui::SystemAsk::PID {
+            let allow = events & EV_ALLOW != 0;
+            st().system.closed(allow);
+            note(if allow { "system approved" } else { "system not approved" });
+            if st().system.kept() && self.overlay.left_alone {
+                // Its slot is marked: what was left alone for the system before is this one's now.
+                self.overlay_load();
+            }
+        } else if events & EV_ANSWER != 0 && answered == sysui::USB_PROMPT_PID {
+            st().usb_asking = false;
+            note(if events & EV_ALLOW != 0 { "usb access on" } else { "usb access not turned on" });
         } else if events & EV_ANSWER != 0 && st().enroll_prompt.as_ref().is_some_and(|(p, _, _)| *p == answered) {
             let (_, pubkey, mac_name) = st().enroll_prompt.take().unwrap();
             let allow = events & EV_ALLOW != 0;
@@ -1104,7 +1202,7 @@ impl Runtime {
         {
             return Err("busy");
         }
-        let title = if mac_name.len() > 24 { &mac_name[..24] } else { mac_name };
+        let title = super::overlay::prompt_name(mac_name, sysui::TITLE);
         let mut m = Message::new(EXECUTE, SCREEN_PROMPT, sysui::CAP_INSTALL_APPS).with_arg(ENROLL_PROMPT_PID);
         m.put_text(title.as_bytes());
         if call(m).op == OK {
@@ -1148,12 +1246,40 @@ impl Runtime {
     pub fn ui_may(&self, i: usize, line: &str) -> Result<(), &'static str> {
         let mut w = line.split_whitespace();
         let Some(verb) = w.next() else { return Ok(()) };
-        sysui::may(verb, w.next(), &self.caller(i))
+        let caller = self.caller(i);
+        sysui::may(verb, w.next(), &caller)?;
+        let agent = self.apps[i].as_ref().is_some_and(|a| a.path == super::appstore::INSTALLER);
+        // (Moto G Pure: the cable can also send the command itself)
+        if sysui::needs_a_hand(line, agent) && (caller.usb || cable_touched(sys::now_ns())) {
+            note("refused: the last touch came from the cable");
+            return Err("error touch the phone\n");
+        }
+        Ok(())
+    }
+
+    /// Whether the cable may write this now (sysui.rs `usb_install`).
+    #[cfg_attr(not(any(moto_board, fogona_board)), allow(dead_code))]
+    pub fn usb_may_install(&self, name: &str, offset: usize, data: &[u8]) -> bool {
+        let w = st().word;
+        let path = name.strip_prefix("data/").map(|rel| String::from("/data/") + rel).unwrap_or_default();
+        let allowed = sysui::usb_install(name, offset, data.len(), sysui::UsbState {
+            on: usb_access(),
+            pin_set: w & ST_PIN_SET != 0,
+            opened: opened(),
+            paired: self.agent_paired(),
+            key_there: self.fs.with(&path, |d| !d.is_empty()) == Some(true),
+            same_key: self.fs.with(&path, |d| d == data) == Some(true),
+        });
+        if !allowed {
+            note("usb install refused: USB access is off");
+        }
+        allowed
     }
 
     /// "passcode" (set=0|1 busy=0|1), "passcode set", "passcode off" (Settings
     /// in front; Display's keypad asks for the digits), "lock", "consent
-    /// CAP" (allow, deny or pending), "notify TEXT", "notifications" (Home).
+    /// CAP" (allow, deny or pending), "notify TEXT", "notifications" (Home),
+    /// "usb" (on=0|1 busy=0|1 here=0|1 wait=SECONDS until a touch is a hand's), "usb on" (Settings: Display asks), "usb off".
     pub fn ui_sys(&mut self, i: usize, verb: &str, line: &str) -> String {
         let mut words = line.split_whitespace().skip(1);
         let ok = |b: bool| String::from(if b { "ok\n" } else { "error\n" });
@@ -1176,6 +1302,17 @@ impl Runtime {
                     crate::log!("trusted ui: passcode KDF {} iterations", r.arg);
                 }
                 ok(r.op == OK)
+            }
+            ("usb", None) => {
+                let bit = |b: bool| if b { "1" } else { "0" };
+                // (the emulator has no cable: Settings leaves the row out)
+                alloc::format!("on={} busy={} here={} wait={}\n", bit(usb_access()), bit(st().usb_asking), bit(cfg!(any(moto_board, fogona_board))), cable_wait(sys::now_ns()))
+            }
+            ("usb", Some("on")) => String::from(ask_usb()),
+            ("usb", Some("off")) => {
+                let saved = call(Message::new(EXECUTE, SCREEN_USB, 0)).op == OK;
+                note("usb access off");
+                String::from(if saved { "ok\n" } else { "error not saved\n" })
             }
             ("lock", _) => ok(call(Message::new(EXECUTE, SCREEN_LOCK, 0)).arg == 1),
             ("brightness", None) => {

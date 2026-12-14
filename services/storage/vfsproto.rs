@@ -120,6 +120,12 @@ pub const APPS_FIRST: u64 = 4;
 /// handset). The Open Runtime's, at any time. Reply data: 32 bytes.
 pub const DISK_INFO: u32 = 24;
 
+/// Turn USB access on or off (Settings > USB access): one byte, 1 or 0, and
+/// nothing else. Display's only, over an open volume; it is kept in the
+/// sealed key block (crypt/keys.rs). The answer is UNLOCK's: OPEN with
+/// `KeyInfo.usb` as it now is. Any other state: it may not have been kept.
+pub const USB_ACCESS: u32 = 32;
+
 /// /data is open and served (and a passcode given was right).
 pub const OPEN: u64 = 0;
 /// A passcode is set and none was given: KeyInfo has its salt and count.
@@ -148,6 +154,8 @@ pub struct KeyInfo {
     /// (violetfs `SealEvent`): 0 nothing, 1 checked, 2 a first integrity
     /// record made, 3 made again after a build without integrity wrote /data.
     pub seal: u8,
+    /// USB access is on. Said with OPEN only: until then it is off.
+    pub usb: bool,
     pub failures: u32,
     pub iterations: u32,
     pub wait: u32,
@@ -155,7 +163,7 @@ pub struct KeyInfo {
 }
 impl KeyInfo {
     pub fn encode(&self, out: &mut [u8]) {
-        let flags = self.pin_set as u32 | (self.alnum as u32) << 1 | (self.formatted as u32) << 2 | ((self.seal & 3) as u32) << 3;
+        let flags = self.pin_set as u32 | (self.alnum as u32) << 1 | (self.formatted as u32) << 2 | ((self.seal & 3) as u32) << 3 | (self.usb as u32) << 12;
         put32(out, 0, flags);
         put32(out, 4, self.failures);
         put32(out, 8, self.iterations);
@@ -173,6 +181,7 @@ impl KeyInfo {
             alnum: flags & 2 != 0,
             formatted: flags & 4 != 0,
             seal: (flags >> 3 & 3) as u8,
+            usb: state == OPEN && flags & 1 << 12 != 0,
             failures: le32(b, 4),
             iterations: le32(b, 8),
             wait: le32(b, 12),

@@ -399,12 +399,17 @@ extern bool package_trial_fault_rejects(void);
 // manifest for the image Storage wrote and read back in the inactive slot.
 extern unsigned ota_verify(const unsigned char *manifest, unsigned slot_sectors, const unsigned char *digest,
                            unsigned *sectors, unsigned *why);
+// The same for a manifest with key ID 3, all 512 bytes of it: it carries its
+// own key, and is good only when `approved` (or null) is its approval.
+extern unsigned ota_verify_owner(const unsigned char *manifest, unsigned slot_sectors, const unsigned char *digest,
+                                 const unsigned char *approved, unsigned *sectors, unsigned *why);
 extern unsigned ota_system_version(void);
 // When to ask Storage to mark the running slot successful (ota.rs, Mark):
 // only after a healthy period since the last (re)start, retried until it works.
 extern void ota_mark_restart(void);
 extern bool ota_mark_due(bool healthy, unsigned now);
 extern void ota_mark_result(bool ok, unsigned now, unsigned second);
+extern void ota_mark_hold(void);
 // The floor record of the catalog parse() accepted last.
 static const unsigned char *catalog_floors;
 static unsigned catalog_floor_bytes;
@@ -3546,8 +3551,12 @@ static unsigned camera_platform(unsigned val, bool change, unsigned survey[10]) 
 // back; only the supervisor may make that slot the next one booted, after
 // checking the manifest's signature, target and version and that Storage's
 // digest is the signed one. "OTA1" checks the manifest alone (before the
-// image is sent), "OTA2" checks everything and switches.
-enum { OTA_CHECK = 0x3141544f, OTA_APPLY = 0x3241544f };
+// image is sent), "OTA2" checks everything and switches. A system the
+// phone's owner built (key ID 3, ota.rs) needs, besides, the approval the
+// person gave it on Display, which Storage keeps and the asker cannot.
+// "OTA4" starts the proven system in the other slot again, as it is: Storage
+// does it only once the person has approved that too.
+enum { OTA_CHECK = 0x3141544f, OTA_APPLY = 0x3241544f, OTA_BACK = 0x3441544f, OTA_OWNER_KEY = 3 };
 static bool ota_storage(unsigned op, unsigned value, const unsigned in[8], unsigned out[12]) {
   for (unsigned i = 0; i < 14; i++) seL4_SetMR(i, 0);
   seL4_SetMR(0, op);
@@ -3581,25 +3590,53 @@ static bool mark_running_slot(void) {
   return status == 0;
 }
 #endif
+// Bytes `at` to `end` of the manifest Storage holds, 40 at a time.
+static bool ota_manifest(unsigned manifest[128], unsigned at, unsigned end) {
+  unsigned words[12];
+  for (; at < end; at += 40) {
+    unsigned from = at > 512 - 40 ? 512 - 40 : at;
+    if (!ota_storage(0x4f54414d, from, 0, words)) return false;
+    for (unsigned i = 0; i < 10; i++) manifest[from / 4 + i] = words[2 + i];
+  }
+  return true;
+}
+// The manifest's version by the rules of its key (ota.rs), or 0 with *why.
+static unsigned ota_checked(const unsigned manifest[128], unsigned slot, const unsigned *digest, unsigned *sectors, unsigned *why) {
+  unsigned words[12];
+  const unsigned char *bytes = (const unsigned char *)manifest, *read_back = (const unsigned char *)digest;
+  if (manifest[1] != OTA_OWNER_KEY) return ota_verify(bytes, slot, read_back, sectors, why);
+  bool approved = ota_storage(0x4f544150, 0, 0, words);
+  return ota_verify_owner(bytes, slot, read_back, approved ? (const unsigned char *)&words[2] : 0, sectors, why);
+}
 // The update's version, or 0 with *why set (ota.rs; 8: Storage refused or
-// has no inactive slot, 9: the switch itself failed).
-static unsigned ota_request(bool apply, unsigned *why) {
-  unsigned info[12], words[12], manifest[32], sectors = 0, digest[8];
+// has no inactive slot, 9: the switch itself failed, 10: an owner's system
+// that is right in every way but not approved). What it is, either way:
+// *sectors of image (0 when the manifest is refused) and its *key.
+static unsigned ota_request(bool apply, unsigned *why, unsigned *sectors, unsigned *key) {
+  unsigned info[12], words[12], manifest[128], digest[8];
   *why = 8;
   if (!procs[STORAGE].package || !ota_storage(0x4f544149, 0, 0, info) || info[0] < 2) return 0;
-  for (unsigned at = 0; at < 128; at += 40) {
-    if (!ota_storage(0x4f54414d, at, 0, words)) return 0;
-    for (unsigned i = 0; i < 10 && at / 4 + i < 32; i++) manifest[at / 4 + i] = words[2 + i];
-  }
-  unsigned version = ota_verify((const unsigned char *)manifest, info[0], 0, &sectors, why);
+  if (!ota_manifest(manifest, 0, 128)) return 0;
+  *key = manifest[1];
+  if (*key == OTA_OWNER_KEY && !ota_manifest(manifest, 160, 512)) return 0;
+  unsigned version = ota_checked(manifest, info[0], 0, sectors, why);
   if (!version || !apply) return version;
   *why = 8;
-  if (!ota_storage(0x4f544144, sectors, 0, words) || words[0] != sectors) return 0;
+  if (!ota_storage(0x4f544144, *sectors, 0, words) || words[0] != *sectors) return 0;
   for (unsigned i = 0; i < 8; i++) digest[i] = words[2 + i];
-  version = ota_verify((const unsigned char *)manifest, info[0], (const unsigned char *)digest, &sectors, why);
+  version = ota_checked(manifest, info[0], digest, sectors, why);
   if (!version) return 0;
   *why = 9;
-  return ota_storage(0x4f544153, sectors, digest, 0) ? version : 0;
+  return ota_storage(0x4f544153, *sectors, digest, 0) ? version : 0;
+}
+// 1 once the other slot's proven system starts next, or 0 with *why (8 as
+// above; 9: not approved, nothing to go back to, or the switch failed).
+static unsigned ota_back(unsigned *why) {
+  unsigned info[12];
+  *why = 8;
+  if (!procs[STORAGE].package || !ota_storage(0x4f544149, 0, 0, info) || info[0] < 2) return 0;
+  *why = 9;
+  return ota_storage(0x4f544142, 0, 0, 0);
 }
 #if defined(VIOLET_MOTO) && VM_AARCH64
 // The watch page (watch.h) into this supervisor and every process of the
@@ -3698,6 +3735,7 @@ void root_main(seL4_BootInfo *bi) {
     volatile unsigned *health = (void *)LANE_BASE;
     unsigned healthy_since = ticks();
     bool settled = false;
+    bool open_stopped = false; // Home and every app are gone: not a slot to keep
     ota_mark_restart();
     health[1021] = healthy_since;
     unsigned limit = freq * (report[5] == 1 ? 2 : 20);
@@ -3723,6 +3761,9 @@ void root_main(seL4_BootInfo *bi) {
       }
 #endif
       if (!badge) {
+#ifdef VIOLET_FOGONA
+        fogona_watchdog_tick();
+#endif
 #ifdef VIOLET_MOTO
         // Never 0, which Touch reads as no heartbeat at all.
         if (touch_heartbeat) *touch_heartbeat = ++heartbeat ? heartbeat : ++heartbeat;
@@ -3751,6 +3792,9 @@ void root_main(seL4_BootInfo *bi) {
             // A healthy period ends the catalog's trial and keeps its floors.
             if (!settled) {
               settled = true;
+#ifdef VIOLET_FOGONA
+              fg_healthy = 1;
+#endif
               package_trial_healthy();
             }
             // And the boot slot: the bootloader stops spending its tries on
@@ -3759,16 +3803,19 @@ void root_main(seL4_BootInfo *bi) {
             // before Storage serves (storage_call): its start can take
             // minutes, and this loop must not wait in it.
 #if defined(VIOLET_MOTO) && VM_AARCH64
-            if (procs[STORAGE].package && storage_serving() && ota_mark_due(settled, ticks()))
+            if (procs[STORAGE].package && storage_serving() && ota_mark_due(settled && !open_stopped, ticks()))
               ota_mark_result(mark_running_slot(), ticks(), freq);
 #else
-            if (procs[STORAGE].package && storage_serving() && ota_mark_due(settled, ticks())) {
+            if (procs[STORAGE].package && storage_serving() && ota_mark_due(settled && !open_stopped, ticks())) {
 #ifdef VIOLET_FOGONA
               unsigned result[12] = {0};
               fg_mark_attempts++;
               bool ok = ota_storage(0x4f54414b, 0, 0, result);
-              fg_mark_result = ok ? 1 + result[0] : 3;
-              ota_mark_result(ok, ticks(), freq);
+              // A system that is only tried is held, not marked: the next
+              // restart goes back unless its owner keeps it (Display).
+              fg_mark_result = trial_mark_result(ok, result[0]);
+              ota_mark_result(fg_mark_result != TRIAL_MARK_FAILED, ticks(), freq);
+              if (fg_mark_result == TRIAL_MARK_HELD) ota_mark_hold();
 #else
               ota_mark_result(ota_storage(0x4f54414b, 0, 0, 0), ticks(), freq);
 #endif
@@ -3795,6 +3842,9 @@ void root_main(seL4_BootInfo *bi) {
 #endif
         if (open_warm_restart()) continue; // contained: the runtime closes one app and goes on
         check(seL4_TCB_Suspend(procs[OPEN_RT].task.thread));
+#ifndef VIOLET_TEST_ISOLATION
+        open_stopped = true;
+#endif
         continue;
       }
       if (badge >= 16) {
@@ -4137,14 +4187,17 @@ void root_main(seL4_BootInfo *bi) {
         error = 0;
       } else
 #endif
-      if (badge == PACKAGES && op == EXECUTE && key == 17 && (val == OTA_CHECK || val == OTA_APPLY)) {
-        // A full-system update (ota_request): the version, or the refusal in its place.
-        unsigned why = 0;
-        result = ota_request(val == OTA_APPLY, &why);
+      if (badge == PACKAGES && op == EXECUTE && key == 17 && (val == OTA_CHECK || val == OTA_APPLY || val == OTA_BACK)) {
+        // A full-system update (ota_request): the version, or the refusal in
+        // its place; then this system's version, the image's sectors and the key ID.
+        unsigned why = 0, sectors = 0, signer = 0;
+        result = val == OTA_BACK ? ota_back(&why) : ota_request(val == OTA_APPLY, &why, &sectors, &signer);
         error = result ? 0 : 2;
         if (!result) result = why;
         for (unsigned i = 0; i < 14; i++) seL4_SetMR(i, 0);
         seL4_SetMR(3, ota_system_version());
+        seL4_SetMR(4, sectors);
+        seL4_SetMR(5, signer);
       } else
       if (badge == PACKAGES && op == EXECUTE && (key == 17 || key == 18)) {
         if (val != USB_DIAG && update_catalog(val, key == 18))

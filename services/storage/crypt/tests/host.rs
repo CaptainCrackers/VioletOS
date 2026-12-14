@@ -669,6 +669,82 @@ fn a_passcode_change_that_writes_one_copy_is_in_effect_and_repaired() {
 }
 
 #[test]
+fn usb_access_is_off_until_turned_on_and_both_copies_say_so() {
+    let usb = |d: &TestDisk| crypt::params(&mut d.clone(), &root()).unwrap().usb;
+    let (mut disk, key) = with_pin(4);
+    // An earlier build's block has zeros there: off.
+    assert!(!usb(&disk));
+    assert_eq!(sector(&disk, 0)[28..32], [0; 4]);
+    // On, with no passcode asked here; the wrap is not touched, so the same one opens it.
+    let wrapped = sector(&disk, 0)[32..128].to_vec();
+    crypt::set_access(&mut disk, &root(), true).unwrap();
+    for copy in 0..2 {
+        assert_eq!(sector(&disk, copy)[28..32], [1, 0, 0, 0]);
+        assert_eq!(sector(&disk, copy)[32..128], wrapped[..]);
+    }
+    assert!(usb(&disk));
+    assert_eq!(key_of(unlock(&disk, Some(&pin(4)))), Ok(*key.expose()));
+    // Kept through wrong guesses, a changed passcode and one taken away.
+    assert!(unlock(&disk, Some(&pin(9))).is_err() && usb(&disk));
+    crypt::set_pin(&mut disk, &root(), Some(&pin(4)), Some(&new_pin(&pin(5))), &[7; 16], &mut Throttle::new(), 0).unwrap();
+    assert!(usb(&disk));
+    crypt::set_pin(&mut disk, &root(), Some(&pin(5)), None, &[8; 16], &mut Throttle::new(), 0).unwrap();
+    assert!(usb(&disk));
+    // Nobody turns it on by writing the disk: the seal covers it.
+    crypt::set_access(&mut disk, &root(), false).unwrap();
+    assert!(!usb(&disk));
+    let forged = TestDisk::from_image(disk.image());
+    poke(&forged, 28, |b| *b = 1);
+    assert!(!usb(&forged), "the forged copy does not verify; the other one says off");
+    poke(&forged, 512 + 28, |b| *b = 1);
+    assert_eq!(crypt::params(&mut forged.clone(), &root()), Err(Error::Damaged));
+    // Off is in both copies: losing either never brings on back.
+    for copy in 0..2 {
+        let one = TestDisk::from_image(disk.image());
+        poke(&one, copy * 512 + 140, |b| *b ^= 1);
+        assert!(!usb(&one), "copy {copy}");
+    }
+    // Another phone's root key changes nothing; an erased phone is off.
+    let image = disk.image();
+    assert!(crypt::set_access(&mut disk, &RootKey::new(&[9; 32]), true).is_err());
+    assert_eq!(disk.image(), image);
+    crypt::set_access(&mut disk, &root(), true).unwrap();
+    crypt::format(&mut disk, &root(), &mut entropy(5)).unwrap();
+    assert!(!usb(&disk));
+}
+
+#[test]
+fn turning_usb_access_off_is_done_only_when_both_copies_say_so() {
+    let usb = |d: &TestDisk| crypt::params(&mut d.clone(), &root()).unwrap().usb;
+    let (mut disk, _) = formatted();
+    crypt::set_access(&mut disk, &root(), true).unwrap();
+    // Each of the four operations (write, flush, twice) failing is told.
+    for step in 0..4 {
+        let mut d = TestDisk::from_image(disk.image());
+        d.fail_at(Some(step));
+        assert_eq!(crypt::set_access(&mut d, &root(), false), Err(Error::Io), "step {step}");
+        d.fail_at(None);
+        // One copy off: the next start with no passcode mends the other.
+        if !usb(&d) {
+            assert!(unlock(&d, None).is_ok());
+            for copy in 0..2 {
+                let one = TestDisk::from_image(d.image());
+                poke(&one, copy * 512 + 140, |b| *b ^= 1);
+                assert!(!usb(&one), "step {step} copy {copy}");
+            }
+        }
+    }
+    // A cut at any moment of turning it on leaves on or off, and a block that opens.
+    let (mut disk, key) = formatted();
+    disk.record();
+    crypt::set_access(&mut disk, &root(), true).unwrap();
+    let s = disk.0.borrow();
+    sweep(&s.base, &s.log, |cut, image| {
+        assert_eq!(key_of(unlock(&TestDisk::from_image(image), None)), Ok(*key.expose()), "cut {cut}");
+    });
+}
+
+#[test]
 fn erasing_a_volume_never_brings_its_old_key_back_after_a_power_cut() {
     let (mut disk, old) = with_pin(4);
     // Many changes, so the old block's generation is high.

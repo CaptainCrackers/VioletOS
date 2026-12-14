@@ -2,7 +2,7 @@
 //! old look's, for a comparison by eye with the Faceplate reference (handoff/screens/owner-allow
 //! and owner-pair). Not part of `make test-unit`:
 //!
-//!   rustc --edition=2021 --test -O system/compositor/tests/prompts_png.rs -o build/tests/display/prompts
+//!   rustc --edition=2021 --test -O --cfg band_over_app system/compositor/tests/prompts_png.rs -o build/tests/display/prompts
 //!   build/tests/display/prompts --ignored          (writes build/tests/display/prompt-pictures/*.ppm)
 //!
 //! Under the prompt lies a stand-in for Studio's Home (white, its boxes #f0f0f0), the system
@@ -199,6 +199,17 @@ fn pictures() {
             }
         }
     }
+    // a system of the owner's, with the longest name a manifest holds, and going back to the last
+    for (ask, name) in [
+        (Ask::owner_os(7, trusted::CAP_OWNER_OS, b"Wilhelmina's MacBook Pro", *b"1A2B-3C4D"), "owner-os"),
+        (Ask::owner_os(7, trusted::CAP_OWNER_TRY, b"Wilhelmina's MacBook Pro", *b"1A2B-3C4D"), "owner-try"),
+        (Ask::new(7, trusted::CAP_OS_KEEP, b"", false), "os-keep"),
+        (Ask::new(7, trusted::CAP_OS_BACK, b"", false), "os-back"),
+        (Ask::new(7, trusted::CAP_USB, b"", false), "usb-access"),
+    ] {
+        draw(&ask, Some(true), &format!("studio-{name}"));
+        draw(&ask, None, &format!("old-{name}"));
+    }
     // the scrim lies over the app once: the white Home under it is 18 % darker
     assert_eq!(a.px[(300 * W + 4) as usize], ui_mix_check());
     assert_eq!(CAP_PAIR, trusted::CAP_PAIR);
@@ -241,4 +252,20 @@ fn band_pictures() {
     band(status(46, true, 4, Some(100), 0), true, "band-both");
     band(status(46, false, 5, Some(91), ST_LTE), false, "band-cell-old");
     band(status(46, false, 0, Some(45), 0), true, "band-45");
+    // USB access on: over Home, over the lock screen and the old look's question
+    let on = 8;
+    for (name, mode) in [("band-usb", None), ("band-usb-lock", Some(trusted::Mode::Lock)), ("band-usb-old", Some(trusted::Mode::Prompt))] {
+        let mut s = Screen::home();
+        {
+            let word = status(46, true, 4, Some(91), 0);
+            let ink = ui::band_ink(|_, _| 0xffff_ffff, 0);
+            let mut pen = ui::Pen::new(&mut s, Rect::new(0, 0, W, trusted::BAND_H));
+            match mode {
+                None => ui::paint_over(&mut pen, word, on, &ui::VoiceRender::ZERO, ink, true),
+                Some(mode) => ui::band_system(&mut pen, mode, on, word, false),
+            }
+        }
+        s.save(name);
+        assert!((0..trusted::BAND_H * W).any(|i| s.px[i as usize] == if mode.is_some() { ui::AMBER } else { 0xffff_b020 }), "{name}");
+    }
 }
