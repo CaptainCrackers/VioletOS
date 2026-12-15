@@ -393,9 +393,19 @@ final class PromotionService: ObservableObject {
     private struct Hello {
         let macName: String, baseVersion: Int, phoneTries: Bool, osRefusal: String?
     }
-    /// Offers no phone has answered yet. A phone answers each one at once; one sent in the half
-    /// minute before this Mac notices that the phone is gone reaches nobody.
-    private var unanswered: Set<String> = []
+    /// Offers no phone has answered yet, with when they went. A phone answers each one at once; one sent in
+    /// the half minute before this Mac notices that the phone is gone reaches nobody. Not saved: an offer
+    /// still out when the app starts is owed again (see `load`).
+    private var unanswered: [String: Date] = [:]
+    /// The order offers went out in, this run: a phone's answer puts back only the offers sent before it.
+    private var sendCount = 0
+    /// Whole systems still out when the app started: timed like any offer, but not sent again (see `load`).
+    private var notResent: Set<String> = []
+    private var sentRank: [String: Int] = [:]
+    /// How long a phone that is online may take to answer an offer before it goes back to Send.
+    static let answerTimeout: TimeInterval = 90
+    /// Whether this Mac has the phone now. Unset (a test), it counts as there.
+    var phoneIsOnline: ((_ phoneKey: String) -> Bool)?
 
     /// Sends a PhoneLink JSON payload to the given physical phone key. Returns true if sent online.
     var sendPhoneJSON: ((_ phoneKey: String, _ payload: [String: Any]) -> Bool)?
@@ -657,8 +667,9 @@ final class PromotionService: ObservableObject {
         }
         let (candidate, payload) = try prep.get()
         guard let payload else { return candidate }
-        stateLock.withLock { _ = unanswered.insert(id) }
+        stateLock.withLock { unanswered[id] = Date(); sendCount += 1; sentRank[id] = sendCount }
         let sent = sendPhoneJSON?(phoneKey, payload) ?? false
+        if sent { expireLater() }
         return mutateStore {
             guard let idx = lockedItems.firstIndex(where: { $0.id == id }) else {
                 return (false, candidate)
@@ -692,7 +703,8 @@ final class PromotionService: ObservableObject {
     /// Queued, or offered to a phone that was gone already. An overlay is built at once, and its
     /// build tells the phone itself.
     private func goesAtHello(_ item: StagedPromotion) -> Bool {
-        item.state == .queued || (item.state == .offered && item.kind != .osOverlay && unanswered.contains(item.id))
+        item.state == .queued || (item.state == .offered && item.kind != .osOverlay && unanswered[item.id] != nil
+            && !notResent.contains(item.id))
     }
 
     /// What the phone was tried with is over, kept or not: what waited for that goes now.
@@ -748,7 +760,7 @@ final class PromotionService: ObservableObject {
             }
         }
         var sentIDs: [String] = []
-        stateLock.withLock { unanswered.formUnion(queued.map(\.id)) }
+        stateLock.withLock { for entry in queued { unanswered[entry.id] = Date(); sendCount += 1; sentRank[entry.id] = sendCount } }
         for entry in queued {
             if sendPhoneJSON?(phoneKey, entry.payload) == true {
                 sentIDs.append(entry.id)
@@ -756,6 +768,7 @@ final class PromotionService: ObservableObject {
         }
         let sentSet = Set(sentIDs)
         stateLock.withLock { sentAtHello = sentSet }
+        expireLater() // (also what stays out from before: an overlay is not sent again)
         guard !sentIDs.isEmpty else { return [] }
         return mutateStore {
             var out: [StagedPromotion] = []
@@ -779,7 +792,7 @@ final class PromotionService: ObservableObject {
         targetArch: String = "aarch64"
     ) -> Bool {
         guard let type = payload["t"] as? String else { return false }
-        if let answered = payload["offer_id"] as? String { stateLock.withLock { _ = unanswered.remove(answered) } }
+        if let answered = payload["offer_id"] as? String { stateLock.withLock { _ = unanswered.removeValue(forKey: answered) } }
         switch type {
         case "accept_offer":
             guard let offerId = payload["offer_id"] as? String else { return true }
@@ -847,6 +860,12 @@ final class PromotionService: ObservableObject {
                 _ = sendPhoneJSON?(phoneKey, ["t": "os_ack", "offer_id": offerId])
             }
             if known?.kind == .osFull {
+                if ["ready", "building"].contains(rawState) {
+                    mutateStore {
+                        guard let idx = lockedItems.firstIndex(where: { $0.id == offerId }) else { return (false, ()) }
+                        return (replaced(by: idx), ())
+                    }
+                }
                 if let phoneKey { sendHeldOffers(phoneKey) }
                 return true
             }
@@ -866,6 +885,10 @@ final class PromotionService: ObservableObject {
                 case "promoting", "downloading", "installing":
                     lockedItems[idx].state = .promoting
                     return (true, ())
+                case "ready", "building":
+                    // The phone shows this offer now. It holds one card, so any other offer to it went away
+                    // without a word: that one can be sent again.
+                    return (replaced(by: idx), ())
                 case "dismissed", "cancelled":
                     lockedItems[idx].state = .dismissed
                     lockedItems[idx].waitingPhone = nil
@@ -952,6 +975,59 @@ final class PromotionService: ObservableObject {
     private func onMain(_ change: @escaping (PromotionService) -> Void) {
         if Thread.isMainThread { change(self) } else { DispatchQueue.main.async { [weak self] in if let self { change(self) } } }
     }
+
+    /// Other offers to the phone of `idx`, sent before it, that its card no longer shows go back to Send.
+    /// (Called with the store locked. One sent after it, or before this run, is left to its own answer.)
+    private func replaced(by idx: Int) -> Bool {
+        guard let phone = lockedItems[idx].targetPhoneKey, let rank = sentRank[lockedItems[idx].id] else { return false }
+        var changed = false
+        for other in lockedItems.indices where other != idx && lockedItems[other].state == .offered
+            && lockedItems[other].targetPhoneKey == phone && (sentRank[lockedItems[other].id] ?? 0) < rank {
+            lockedItems[other].state = .staged
+            lockedItems[other].lastError = "Your phone showed \(lockedItems[idx].title) in its place. Send it again."
+            unanswered.removeValue(forKey: lockedItems[other].id)
+            changed = true
+        }
+        return changed
+    }
+
+    private func expireLater() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.answerTimeout + 1) { [weak self] in
+            self?.expireUnanswered()
+        }
+    }
+
+    /// An offer that a phone this Mac has did not answer in time never reached it: it goes back to Send.
+    /// One to a phone that is away is sent again at its hello instead.
+    @discardableResult
+    func expireUnanswered(now: Date = Date()) -> [String] {
+        let late: [String] = stateLock.withLock {
+            unanswered.filter { now.timeIntervalSince($0.value) >= Self.answerTimeout }.map(\.key)
+        }
+        guard !late.isEmpty else { return [] }
+        // (asked outside the lock: the answer may come from the main thread)
+        let phones: [String: String] = stateLock.withLock {
+            Dictionary(uniqueKeysWithValues: lockedItems.compactMap { item in
+                late.contains(item.id) && item.state == .offered ? item.targetPhoneKey.map { (item.id, $0) } : nil
+            })
+        }
+        let here = Set(phones.filter { phoneIsOnline?($0.value) ?? true }.keys)
+        let ended: [String] = mutateStore {
+            var ended: [String] = []
+            for idx in lockedItems.indices where here.contains(lockedItems[idx].id) && lockedItems[idx].state == .offered {
+                lockedItems[idx].state = .staged
+                lockedItems[idx].lastError = "Your phone didn’t answer. Send it again."
+                ended.append(lockedItems[idx].id)
+            }
+            return (!ended.isEmpty, ended)
+        }
+        stateLock.withLock {
+            for id in late where promotion(lockedID: id)?.state != .offered || ended.contains(id) { unanswered.removeValue(forKey: id) }
+        }
+        return ended
+    }
+
+    private func promotion(lockedID id: String) -> StagedPromotion? { lockedItems.first { $0.id == id } }
 
     /// Ends a send that had been accepted, here and on the phone's card.
     func fail(id: String, phoneKey: String, reason: String) {
@@ -1342,6 +1418,38 @@ final class PromotionService: ObservableObject {
             changed = true
         }
 
+        // 1b. An offer still out cannot be known to have reached the phone. An overlay's build was lost with the
+        // app: it goes back to Send, and the phone's card ends at its hello. Another is offered again at the
+        // hello, the newest one per phone only (the phone holds one card).
+        var owed: [String: Date] = [:]
+        var newestOffer: [String: Int] = [:]
+        for idx in normalized.indices where normalized[idx].state == .offered {
+            if normalized[idx].kind == .osOverlay {
+                normalized[idx].state = .staged
+                normalized[idx].lastError = "This Mac’s app closed before \(normalized[idx].title) was built. Send it again."
+                normalized[idx].waitingPhone = normalized[idx].targetPhoneKey
+                changed = true
+                continue
+            }
+            let phone = normalized[idx].targetPhoneKey ?? ""
+            if let prev = newestOffer[phone], normalized[prev].localSeq > normalized[idx].localSeq {
+                normalized[idx].state = .staged
+                normalized[idx].lastError = "Your phone has one card at a time. Send it again."
+                changed = true
+            } else {
+                if let prev = newestOffer[phone] {
+                    normalized[prev].state = .staged
+                    normalized[prev].lastError = "Your phone has one card at a time. Send it again."
+                    changed = true
+                }
+                newestOffer[phone] = idx
+            }
+        }
+        // (a whole system's card repeats the owner's answer itself at the hello: sent again, that answer is lost)
+        // It is timed all the same: one that never reached the phone goes back to Send once the phone is here.
+        for idx in newestOffer.values { owed[normalized[idx].id] = Date() }
+        let systemsOut = Set(newestOffer.values.filter { normalized[$0].kind == .osFull }.map { normalized[$0].id })
+
         // 2. Enforce the single-slot invariant ("at most 1 active draft per slotKey") on load.
         // What the phone starts next, is trying or went back from, sits beside a newer draft.
         var newestIdxBySlot: [String: Int] = [:]
@@ -1368,6 +1476,8 @@ final class PromotionService: ObservableObject {
 
         stateLock.lock()
         lockedItems = normalized
+        unanswered = owed
+        notResent = systemsOut
         nextLocalSeq = max(1, snapshot.nextLocalSeq)
         let seq = nextLocalSeq
         stateLock.unlock()

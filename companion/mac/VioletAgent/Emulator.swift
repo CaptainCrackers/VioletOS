@@ -5512,7 +5512,8 @@ private struct PromotionStagingPopover: View {
         let progress = promotions.progress[item.id]
         let sendingOS = item.kind == .osFull && item.state == .promoting
         let trying = promotions.isTrying(phoneKey: host.physicalPhone?.key)
-        let pending = promotions.activePromotions.contains { $0.state == .offered || $0.state == .promoting || $0.state == .queued }
+        // (an offer waiting on the phone does not hold the rest: sent, another takes its place on the phone's one card)
+        let pending = promotions.activePromotions.contains { $0.state == .promoting || $0.state == .queued }
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
                 Image(systemName: item.kind == .app ? "app.dashed" : "gearshape")

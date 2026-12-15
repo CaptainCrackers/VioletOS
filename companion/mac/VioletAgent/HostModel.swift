@@ -291,6 +291,10 @@ final class HostModel: ObservableObject {
             }
         }
 
+        promotionService.phoneIsOnline = { [weak self] phoneKey in
+            let ask = { self?.tenants[phoneKey]?.online ?? false }
+            return Thread.isMainThread ? ask() : DispatchQueue.main.sync(execute: ask)
+        }
         promotionService.sendPhoneJSON = { [weak self] phoneKey, payload in
             guard let self, let tenant = self.tenants[phoneKey], tenant.online else { return false }
             tenant.sendPhoneJSON(payload)

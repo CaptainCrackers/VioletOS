@@ -546,6 +546,8 @@ private func runAll() throws {
     try tryFirst()
     try lateWordFromPhone()
     try macAppRestartedMidSend()
+    try offersThatWentNowhere()
+    try offersInTurn()
     try removedOfferTold()
     try phoneWentAwayMidInstall()
     try sendsOnlyWhatIsStillWanted()
@@ -579,6 +581,7 @@ private final class Rig {
             self.heard.append(o)
             return true
         }
+        svc.phoneIsOnline = { [unowned self] _ in self.online }
         // The build streams it at once; the phone's word comes later.
         svc.onExecuteAcceptedOffer = { _, _, _, done in done(true, "streamed") }
     }
@@ -653,6 +656,125 @@ private func macAppRestartedMidSend() throws {
     try check(rig.ends(overlay) == ["failed"], "The phone hears it ended: \(rig.ends(overlay))")
     _ = rig.svc.flushQueuedOffers(forPhoneKey: "p", macName: "Mac")
     try check(rig.ends(overlay) == ["failed"], "Only once: \(rig.ends(overlay))")
+}
+
+/// No offer is out for good: one the phone replaced, never answered, or had out when the app closed can be sent
+/// again, and an offer waiting on the phone does not hold up another.
+private func offersThatWentNowhere() throws {
+    // The phone holds one card: the offer it shows now took the place of the one before.
+    var rig = Rig()
+    let app = rig.svc.stage(kind: .app, targetName: "miniatures", title: "Miniatures", summary: "").id
+    _ = try rig.svc.offerToPhone(id: app, phoneKey: "p", macName: "Mac", isPhoneOnline: true)
+    rig.status(app, "ready")
+    try check(rig.state(app) == .offered, "Offered and shown")
+    let overlay = rig.svc.stage(kind: .osOverlay, targetName: "miniatures", title: "Miniatures OS", summary: "").id
+    _ = try rig.svc.offerToPhone(id: overlay, phoneKey: "p", macName: "Mac", isPhoneOnline: true)
+    let other = try rig.accepted(.app, "notes", on: "q")
+    rig.status(overlay, "building", 10)
+    try check(rig.state(overlay) == .offered, "The new offer is out")
+    let back = rig.svc.promotion(id: app)
+    try check(back?.state == .staged && back?.lastError?.contains("in its place") == true,
+              "The offer the phone no longer shows goes back to Send: \(String(describing: back?.state))")
+    try check(rig.state(other) != .staged, "Another phone's send is left alone")
+
+    // Never answered by a phone this Mac has: back to Send after the time limit, and not before.
+    rig = Rig()
+    let quiet = rig.svc.stage(kind: .app, targetName: "timer", title: "Timer", summary: "").id
+    _ = try rig.svc.offerToPhone(id: quiet, phoneKey: "p", macName: "Mac", isPhoneOnline: true)
+    try check(rig.svc.expireUnanswered(now: Date().addingTimeInterval(30)).isEmpty && rig.state(quiet) == .offered, "Still in time")
+    let later = Date().addingTimeInterval(PromotionService.answerTimeout + 1)
+    try check(rig.svc.expireUnanswered(now: later) == [quiet], "Late")
+    try check(rig.state(quiet) == .staged && rig.svc.promotion(id: quiet)?.lastError == "Your phone didn’t answer. Send it again.",
+              "Back to Send, saying why")
+    // Answered in time: it stays, however long its owner takes on the phone.
+    let shown = rig.svc.stage(kind: .app, targetName: "clock", title: "Clock", summary: "").id
+    _ = try rig.svc.offerToPhone(id: shown, phoneKey: "p", macName: "Mac", isPhoneOnline: true)
+    rig.status(shown, "ready")
+    try check(rig.svc.expireUnanswered(now: later.addingTimeInterval(3600)).isEmpty && rig.state(shown) == .offered, "Answered: it waits on the phone")
+    // To a phone that is away it is sent again at the hello instead.
+    let away = rig.svc.stage(kind: .app, targetName: "notes", title: "Notes", summary: "").id
+    _ = try rig.svc.offerToPhone(id: away, phoneKey: "p", macName: "Mac", isPhoneOnline: true)
+    rig.online = false
+    try check(rig.svc.expireUnanswered(now: Date().addingTimeInterval(PromotionService.answerTimeout + 1)).isEmpty, "Away: kept")
+    rig.online = true
+    rig.heard = []
+    _ = rig.svc.flushQueuedOffers(forPhoneKey: "p", macName: "Mac")
+    try check(rig.heard.contains { $0["t"] as? String == "staged_offer" && $0["offer_id"] as? String == away }, "Sent again at the hello")
+
+    // Out when the app closed: what was not answered is not known to have arrived.
+    rig = Rig()
+    let first = rig.svc.stage(kind: .app, targetName: "a", title: "A", summary: "").id
+    _ = try rig.svc.offerToPhone(id: first, phoneKey: "p", macName: "Mac", isPhoneOnline: true)
+    let second = rig.svc.stage(kind: .app, targetName: "b", title: "B", summary: "").id
+    _ = try rig.svc.offerToPhone(id: second, phoneKey: "p", macName: "Mac", isPhoneOnline: true)
+    let built = rig.svc.stage(kind: .osOverlay, targetName: "c", title: "C", summary: "").id
+    _ = try rig.svc.offerToPhone(id: built, phoneKey: "p", macName: "Mac", isPhoneOnline: true)
+    rig.online = false
+    rig.relaunch()
+    try check(rig.state(first) == .staged, "The older of two offers to one phone goes back to Send")
+    try check(rig.state(second) == .offered, "The newest app offer is still out")
+    let lost = rig.svc.promotion(id: built)
+    try check(lost?.state == .staged && lost?.lastError?.isEmpty == false, "An overlay whose build closed with the app goes back to Send")
+    rig.online = true
+    rig.heard = []
+    _ = rig.svc.flushQueuedOffers(forPhoneKey: "p", macName: "Mac")
+    try check(rig.heard.contains { $0["t"] as? String == "staged_offer" && $0["offer_id"] as? String == second }, "Offered again at the hello")
+    try check(rig.ends(built) == ["cleared"], "The overlay's card on the phone ends: \(rig.ends(built))")
+    try check(!rig.heard.contains { $0["t"] as? String == "staged_offer" && $0["offer_id"] as? String == first }, "The older one is not")
+}
+
+/// Answers that come in out of turn, and whole systems, after the review of the above.
+private func offersInTurn() throws {
+    // Two out at once: the phone shows the later one, and only the earlier goes back to Send, whatever order
+    // the answers come in.
+    var rig = Rig()
+    let a = rig.svc.stage(kind: .app, targetName: "a", title: "A", summary: "").id
+    let b = rig.svc.stage(kind: .app, targetName: "b", title: "B", summary: "").id
+    _ = try rig.svc.offerToPhone(id: a, phoneKey: "p", macName: "Mac", isPhoneOnline: true)
+    _ = try rig.svc.offerToPhone(id: b, phoneKey: "p", macName: "Mac", isPhoneOnline: true)
+    rig.status(a, "ready")
+    try check(rig.state(a) == .offered && rig.state(b) == .offered, "An earlier answer resets nothing sent after it")
+    rig.status(b, "ready")
+    try check(rig.state(a) == .staged && rig.state(b) == .offered, "The later answer resets the earlier offer")
+    rig.status(a, "ready")
+    try check(rig.state(b) == .offered, "A late echo of the earlier offer leaves the later alone")
+
+    // A whole system shown in an app's place resets the app.
+    rig = Rig()
+    let app = rig.svc.stage(kind: .app, targetName: "notes", title: "Notes", summary: "").id
+    _ = try rig.svc.offerToPhone(id: app, phoneKey: "p", macName: "Mac", isPhoneOnline: true)
+    rig.status(app, "ready")
+    let system = rig.svc.stage(kind: .osFull, targetName: "os", title: "System", summary: "").id
+    _ = try rig.svc.offerToPhone(id: system, phoneKey: "p", macName: "Mac", isPhoneOnline: true)
+    rig.svc.handlePhoneMessage(["t": "offer_status", "offer_id": system, "state": "ready", "pct": 0], fromPhoneKey: "p")
+    try check(rig.state(app) == .staged && rig.state(system) == .offered, "The system's card took the app's place")
+
+    // Out when the app closed: a whole system is not sent again (its card repeats the owner's answer itself),
+    // and an older offer beside it goes back to Send rather than over its card.
+    rig = Rig()
+    let older = rig.svc.stage(kind: .app, targetName: "clock", title: "Clock", summary: "").id
+    _ = try rig.svc.offerToPhone(id: older, phoneKey: "p", macName: "Mac", isPhoneOnline: true)
+    let newer = rig.svc.stage(kind: .osFull, targetName: "os", title: "System", summary: "").id
+    _ = try rig.svc.offerToPhone(id: newer, phoneKey: "p", macName: "Mac", isPhoneOnline: true)
+    rig.online = false
+    rig.relaunch()
+    try check(rig.state(newer) == .offered && rig.state(older) == .staged, "The system stays offered; the app goes back to Send")
+    rig.online = true
+    rig.heard = []
+    _ = rig.svc.flushQueuedOffers(forPhoneKey: "p", macName: "Mac")
+    try check(!rig.heard.contains { $0["t"] as? String == "staged_offer" }, "Nothing offered over it: \(rig.heard)")
+    rig.svc.handlePhoneMessage(["t": "accept_offer", "offer_id": newer, "kind": "os_full", "again": true], fromPhoneKey: "p")
+    try check(rig.state(newer) == .promoting, "The owner's repeated tap is taken")
+    // One that never reached the phone: no answer comes, and it goes back to Send in time.
+    rig = Rig()
+    let lost = rig.svc.stage(kind: .osFull, targetName: "os", title: "System", summary: "").id
+    _ = try rig.svc.offerToPhone(id: lost, phoneKey: "p", macName: "Mac", isPhoneOnline: true)
+    rig.relaunch()
+    rig.heard = []
+    _ = rig.svc.flushQueuedOffers(forPhoneKey: "p", macName: "Mac")
+    try check(!rig.heard.contains { $0["t"] as? String == "staged_offer" }, "Not sent again")
+    _ = rig.svc.expireUnanswered(now: Date().addingTimeInterval(PromotionService.answerTimeout + 1))
+    try check(rig.state(lost) == .staged, "Back to Send: \(String(describing: rig.state(lost)))")
 }
 
 /// The phone went away while it took an overlay (its Agent died at 90%): the draft fails here so it can be
@@ -810,7 +932,9 @@ private func tryFirst() throws {
     _ = svc.flushQueuedOffers(forPhoneKey: "phone", macName: "Mac", phoneTries: true)
     try check(offers().isEmpty, "Nor while it is tried")
     says(newer.id, "went_back")
-    try check(offers().compactMap { $0["offer_id"] as? String } == [clock] && svc.promotion(id: clock)?.state == .offered, "It goes once the try is over")
+    // (with the Notes offer the phone never answered before the relaunch: it is owed again too)
+    try check(offers().compactMap { $0["offer_id"] as? String } == [app.id, clock] && svc.promotion(id: clock)?.state == .offered,
+              "It goes once the try is over: \(offers().compactMap { $0["offer_id"] as? String })")
     let back = svc.promotion(id: newer.id)
     try check(back?.state == .wentBack && back?.lastError == nil && acks() == 1 && !svc.isTrying(phoneKey: "phone"), "Went back")
     try check(PromotionNotice(text: "x", offerID: newer.id).message(in: svc.items) == "Your phone went back to the system from before.", "Said so")
