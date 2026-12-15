@@ -1168,7 +1168,7 @@ struct ReviewedAppSend {
     }
 
     var titleText: String { "Send \(title) to \(phoneName)?" }
-    var actionTitle: String { online ? "Send" : "Queue for When Connected" }
+    var actionTitle: String { online ? "Send" : "Send when connected" }
     var detail: String {
         online ? "Your phone will show this app for installation." : "This app will be sent when \(phoneName) reconnects."
     }
@@ -1286,7 +1286,7 @@ struct PromoteToPhoneButton: View {
         case .promoted: return "Installed on phone"
         case .superseded: return "Newer version available"
         case .failed: return "Retry Send"
-        default: return online ? "Send to phone" : "Queue for phone"
+        default: return online ? "Send to phone" : "Send when connected"
         }
     }
 }

@@ -300,6 +300,41 @@ final class HostModel: ObservableObject {
             tenant.sendPhoneJSON(payload)
             return true
         }
+        // A phone that pulls (docs/offer-pull.md).
+        promotionService.macName = Host.current().localizedName ?? "Your Mac"
+        promotionService.blobPiece = AgentModel.bulkPiece - 16
+        promotionService.phoneOffersPull = { [weak self] phoneKey in
+            let ask = { self?.tenants[phoneKey]?.offersPull ?? false }
+            return Thread.isMainThread ? ask() : DispatchQueue.main.sync(execute: ask)
+        }
+        promotionService.phoneOverlayBase = { [weak self] phoneKey in
+            let ask = { self?.tenants[phoneKey]?.overlayBaseHex }
+            return Thread.isMainThread ? ask() : DispatchQueue.main.sync(execute: ask)
+        }
+        promotionService.sendPhoneBulk = { [weak self] phoneKey, kind, body in
+            self?.tenants[phoneKey]?.sendBulk(kind: kind, body) ?? false
+        }
+        promotionService.appProgram = { [weak self] promotion, phoneKey in
+            guard let self else { throw PromotionSafetyError.releaseBuildFailed("Host unavailable.") }
+            return try self.appProgram(promotion, for: phoneKey)
+        }
+        // As AppBuildDeployPipeline does before it pushes a Python app.
+        promotionService.ensurePhoneFont = { [weak self] phoneKey in
+            Task { @MainActor in try? await self?.tenants[phoneKey]?.ensureFontIfPossible() }
+        }
+        // As a pushed install records it, then the phone's own list.
+        promotionService.onPulledAppInstalled = { [weak self] phoneKey, promotion in
+            Task { @MainActor in
+                guard let tenant = self?.tenants[phoneKey] else { return }
+                tenant.recordStudioInstalledApp(name: promotion.targetName, title: promotion.title, bytes: promotion.blob?.bytes ?? 0)
+                tenant.refreshPhoneApps()
+            }
+        }
+        promotionService.buildOverlay = { [weak self] promotion, phoneKey in
+            guard let self else { return }
+            let arch = self.tenants[phoneKey]?.phoneArch ?? self.saved.phones.first { $0.key == phoneKey }?.architecture ?? "aarch64"
+            self.simulatorBuildCoordinator.prebuildOSOverlay(promotion: promotion, phoneKey: phoneKey, targetArch: arch, host: self)
+        }
         _ = ownerOS // goes on with a system that was on its way when the app last ended
         phoneTwinSync.transport = self
         phoneTwinSync.applier = Emulator.shared
@@ -711,6 +746,32 @@ final class HostModel: ObservableObject {
             done(false, why)
             return
         }
+        // A phone that pulls is published to, here or away: it hears the list now or at its hello.
+        if tenant.offersPull {
+            do {
+                let offered = try promotionService.offerToPhone(
+                    id: id,
+                    phoneKey: physical.key,
+                    macName: macName,
+                    baseVersion: baseVersion,
+                    isPhoneOnline: tenant.online,
+                    phoneTries: osLink.phone?.tries == true
+                )
+                let phone = physical.displayName
+                switch offered.state {
+                case .failed: done(false, offered.lastError ?? "Couldn’t send \(offered.title).")
+                case _ where !tenant.online: done(true, "\(offered.title) waits for \(phone) to connect.")
+                case _ where offered.build?.state == "building": done(true, "Building \(offered.title) for \(phone)…")
+                case _ where offered.kind == .osFull:
+                    let choice = osLink.phone?.tries == true && offered.canTry == true ? "Choose Install or Try it first" : "Continue"
+                    done(true, "\(choice) on \(phone). Your Mac then builds the system and sends it.")
+                default: done(true, "Sent \(offered.title) to \(phone). Tap Install on your phone.")
+                }
+            } catch {
+                done(false, error.localizedDescription)
+            }
+            return
+        }
         if !tenant.online {
             do {
                 _ = try promotionService.offerToPhone(
@@ -843,6 +904,22 @@ final class HostModel: ObservableObject {
         case .physical(let deviceID, let pkg):
             tenants[deviceID]?.openAppOnPhone(pkg) { _, _, _, _ in }
         }
+    }
+
+    /// The program a published app's blob holds: the file `sendAppToPhysicalViolet` would send, checked the same way
+    /// for the phone it is published to.
+    private func appProgram(_ promotion: StagedPromotion, for phoneKey: String) throws -> Data {
+        let workspace = promotion.workspacePath.map { URL(fileURLWithPath: $0) }
+        guard let file = promotion.artifactPath.map({ URL(fileURLWithPath: $0) })
+                ?? YourAppsCatalog.localShareFile(for: promotion.targetName, in: workspace)
+                ?? YourAppsCatalog.localShareFile(for: promotion.targetName, in: emulatorTenant?.workspace) else {
+            throw PromotionSafetyError.releaseBuildFailed("Could not locate the built app file for \(promotion.title).")
+        }
+        try PromotionService.validatePhysicalArtifact(url: file)
+        let data = try Data(contentsOf: file)
+        _ = try AppBuildDeployPipeline.validateProgram(data, name: promotion.targetName, sourceDir: nil,
+                                                       expectedArch: tenants[phoneKey]?.phoneArch, isEmulator: false)
+        return data
     }
 
     /// Explicitly deliver a built app from the emulator to the paired physical Violet phone.

@@ -456,6 +456,8 @@ pub struct Record {
     pub as_try: bool,
     /// And it ran well: back in the system from before, the phone did what was asked.
     pub tried: bool,
+    /// Its card came from the Mac's list (`offer_list`), at this gen (`StagedOffer::listed`).
+    pub gen: Option<u64>,
 }
 
 impl Record {
@@ -473,6 +475,7 @@ impl Record {
             kept: false,
             as_try: i.as_try,
             tried: false,
+            gen: None,
         }
     }
 
@@ -495,15 +498,20 @@ impl Record {
             kept: v["kept"] == true,
             as_try: v["try"] == true,
             tried: v["tried"] == true,
+            gen: v["gen"].as_u64(),
         })
     }
 
     fn json(&self) -> Value {
-        json!({
+        let mut v = json!({
             "offer_id": self.offer_id, "title": self.title, "mac_name": self.mac_name,
             "slot": self.slot.to_string(), "base": self.base, "outcome": self.outcome.word(),
             "told": self.told, "linked": self.linked, "kept": self.kept, "try": self.as_try, "tried": self.tried,
-        })
+        });
+        if let Some(gen) = self.gen {
+            v["gen"] = gen.into();
+        }
+        v
     }
 
     /// The file's records, at most one for each slot.
@@ -552,6 +560,8 @@ impl Record {
             can_try: false,
             as_try: self.as_try,
             tell_failed: false,
+            pull: None,
+            listed: self.gen,
         }
     }
 
@@ -859,7 +869,8 @@ impl crate::Agent {
             println!("agent: os_install {}: the next start is slot {}", i.offer_id, if i.from == 'a' { 'b' } else { 'a' });
             (self.sys_hook)(&format!("set {RESTART_KEY} 1"));
             // (the record of the system that runs stays: this one may not start)
-            let new = Record::of(&i);
+            let mut new = Record::of(&i);
+            new.gen = self.staged_offer.as_ref().filter(|o| o.offer_id == new.offer_id).and_then(|o| o.listed);
             self.os_records.retain(|r| r.slot != new.slot);
             self.os_records.push(new);
             self.save_os_records();
@@ -1066,11 +1077,18 @@ impl crate::Agent {
         if let Some(i) = self.os_records.iter().position(untold) {
             let r = self.os_records.remove(i);
             self.save_os_records();
+            let gen = self.staged_offer.as_ref().and_then(|o| o.listed).or(r.gen);
             self.clear_staged_offer();
-            self.send_json(json!({"t": "dismiss_offer", "offer_id": r.offer_id, "kind": "os_full"}));
+            let mut said = json!({"t": "dismiss_offer", "offer_id": r.offer_id, "kind": "os_full"});
+            // (one from the Mac's list: not put back by it while the Mac has not heard, pull.rs)
+            if let Some(gen) = gen {
+                self.remember_done(&r.offer_id, "dismissed", "", gen);
+                said["gen"] = gen.into();
+            }
+            self.send_json(said);
             return true;
         }
-        let Some(offer) = self.staged_offer.as_ref().filter(|o| o.went_back() || o.state == "unreachable") else { return false };
+        let Some(offer) = self.staged_offer.clone().filter(|o| o.went_back() || o.state == "unreachable") else { return false };
         let of = if offer.state == "unreachable" { Outcome::Installed } else { Outcome::RolledBack };
         if let Some(i) = self.os_records.iter().position(|r| r.outcome == of && r.offer_id == offer.offer_id) {
             if of == Outcome::Installed {
@@ -1081,6 +1099,10 @@ impl crate::Agent {
             self.save_os_records();
         }
         self.clear_staged_offer();
+        if let Some(gen) = offer.listed {
+            self.remember_done(&offer.offer_id, "dismissed", "", gen);
+            self.send_json(json!({"t": "dismiss_offer", "offer_id": offer.offer_id, "kind": "os_full", "gen": gen}));
+        }
         true
     }
 
@@ -1271,6 +1293,13 @@ mod tests {
         assert_eq!(p.count("update ask"), 1);
         assert_eq!(i.stand().state, "restart_ready");
         assert_eq!(Record::of(&i).slot, 'b');
+        // A card from the Mac's list keeps its gen in the record, and a card made from it again has it
+        // (put away, it goes into the done list: pull.rs).
+        let mut r = Record::of(&i);
+        assert_eq!(Record::read(&Record::write(&[r.clone()]))[0].gen, None);
+        r.gen = Some(4);
+        let back = Record::read(&Record::write(&[r]));
+        assert_eq!((back[0].gen, back[0].card().listed), (Some(4), Some(4)));
     }
 
     #[test]

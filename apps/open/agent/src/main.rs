@@ -21,6 +21,7 @@ mod llm;
 mod locomo;
 mod motion;
 mod os_install;
+mod pull;
 mod scan;
 mod publisher;
 mod secure;
@@ -298,6 +299,8 @@ struct Agent {
     os_now: Option<os_install::Now>,
     os_looked: Option<Instant>,
     os_files: os_install::Files,
+    /// An app or overlay the Mac publishes, on its way here (pull.rs).
+    pull: pull::Pulls,
     /// When this process started: the phone was just unlocked (runtime/open/device.rs `start_home`).
     started: Instant,
     /// The agent's words so far this turn, shown as they arrive.
@@ -412,6 +415,7 @@ pub(crate) fn test_agent() -> Agent {
         os_now: None,
         os_looked: None,
         os_files: os_install::Files::test(),
+        pull: pull::Pulls::new(pull::Files::test()),
         started: Instant::now(),
         partial: None,
         install: None,
@@ -814,6 +818,7 @@ impl Agent {
         self.status = self.connected();
         self.say_hello();
         self.os_session();
+        self.pull_session();
         if !self.muted && (self.pending_mic_wake || self.home_session) {
             println!("agent: waking Mac voice session after handshake");
             self.send_json(json!({"t": "mic", "listening": true}));
@@ -853,6 +858,7 @@ impl Agent {
             "arch": if cfg!(target_pointer_width = "64") { "aarch64" } else { "aarch32" },
             "board": board_name(self.emulator),
             "staged_offers": true,
+            "offers_pull": 1,
             "build_snapshot": 1,
             "custom_os_ota": slot_sectors >= 2,
             "overlay_enrolled": overlay_enrolled,
@@ -915,6 +921,8 @@ impl Agent {
                     i.data(body, Instant::now());
                 }
             }
+            // a piece of an app or overlay the phone pulls (pull.rs)
+            0x36 => self.blob_piece(body),
             0x30 if body.len() >= 4 => {
                 let offset = u32::from_le_bytes(body[..4].try_into().unwrap()) as u64;
                 if self.overlay_install.is_some() {
@@ -1093,6 +1101,7 @@ impl Agent {
             "hello_again" => {
                 self.say_hello();
                 self.os_session();
+                self.pull_session();
             }
             "builds" => {
                 if let Some(sequence) = self.builds.take(&v) {
@@ -1107,6 +1116,8 @@ impl Agent {
                 self.tell_failed_builds();
             }
             "staged_offer" => self.receive_staged_offer(&v),
+            "offer_list" => self.receive_offer_list(&v),
+            "blob_missing" => self.receive_blob_missing(&v),
             "offer_status" => self.receive_offer_status(&v),
             "clear_offer" | "staged_offer_clear" => {
                 if !self.os_restart_waits() {
@@ -1299,55 +1310,12 @@ impl Agent {
 
     fn finish_install(&mut self) {
         let Some(i) = self.install.take() else { return };
-        let staged = "/apps/.agent-install";
         println!("agent: install {}: {} bytes arrived in {} ms over the {}", i.name, i.size, i.started.elapsed().as_millis(), if self.direct_up.is_some() { "direct path" } else { "relay" });
-        let data = if i.deflate {
-            miniz_oxide::inflate::decompress_to_vec_with_limit(&i.data, 8 << 20).unwrap_or_default()
-        } else {
-            i.data.clone()
-        };
-        let digest = secure::hex(&secure::sha256(&[&data]));
-        // Compressed programs are kept compressed ("VZ1", the length, the DEFLATE):
-        // the Open Runtime runs the program and stores half the bytes.
-        let package = data.starts_with(b"VGZ1");
-        let stored = if i.deflate && !package {
-            let mut v = b"VZ1\0".to_vec();
-            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            v.extend_from_slice(&i.data);
-            v
-        } else {
-            data.clone()
-        };
-        let r = if data.len() != i.bytes || digest != i.sha256 {
-            format!("error the program arrived damaged ({} of {} bytes)", data.len(), i.bytes)
-        } else if let Err(e) = std::fs::write(staged, &stored) {
-            let _ = std::fs::remove_file(staged);
-            format!("error {e}")
-        } else {
-            let result = violet::sys(&format!("install {} {}", i.name, i.title));
-            let _ = std::fs::remove_file(staged);
-            result
-        };
-        let ok = r.starts_with("ok");
-        // an application installed
-        if ok {
-            violet::faceplate::feel::haptic("success");
-        }
+        let (r, package) = self.install_program(&i.name, &i.title, &i.data, i.deflate, i.bytes, &i.sha256);
         let ms = i.started.elapsed().as_millis() as u64;
         println!("agent: install {} -> {r} in {ms} ms", i.name);
-        // The runtime stored a package that replaces one but unpacks it at the next start.
-        let restart = ok && r.contains("after-restart");
-        if restart {
-            self.status = format!("{} is installed: restart the phone to use it", i.title);
-        } else if ok && package {
-            self.status = format!("{} is installed", i.title);
-        } else if ok {
-            self.built = Some((i.name.clone(), i.title.clone()));
-            self.status = format!("{} is installed", i.title);
-        } else {
-            self.status = format!("Could not install {}", i.title);
-        }
-        self.activity = Activity::Listening;
+        let restart = self.installed_program(&i.name, &i.title, &r, package);
+        let ok = r.starts_with("ok");
         let error = r.strip_prefix("error ").unwrap_or("").to_string();
         self.send_json_sure(json!({"t": "installed", "name": i.name, "request": i.request, "ok": ok, "error": error, "ms": ms, "restart": restart}));
         if ok {
@@ -1372,6 +1340,64 @@ impl Agent {
                 }
             }
         }
+    }
+
+    /// An app's bytes as the Mac sent them (`wire`, raw DEFLATE when `deflate`) into place: inflated,
+    /// checked against its length and SHA-256, stored, and `install`ed. The runtime's answer, and
+    /// whether it is a package. Pushed (`install_end`) and pulled (pull.rs) apps both come here.
+    fn install_program(&mut self, name: &str, title: &str, wire: &[u8], deflate: bool, bytes: usize, sha256: &str) -> (String, bool) {
+        let staged = self.pull.files.app_stage.clone();
+        let data = if deflate {
+            miniz_oxide::inflate::decompress_to_vec_with_limit(wire, 8 << 20).unwrap_or_default()
+        } else {
+            wire.to_vec()
+        };
+        let digest = secure::hex(&secure::sha256(&[&data]));
+        // Compressed programs are kept compressed ("VZ1", the length, the DEFLATE):
+        // the Open Runtime runs the program and stores half the bytes.
+        let package = data.starts_with(b"VGZ1");
+        let stored = if deflate && !package {
+            let mut v = b"VZ1\0".to_vec();
+            v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            v.extend_from_slice(wire);
+            v
+        } else {
+            data.clone()
+        };
+        let r = if data.len() != bytes || digest != sha256 {
+            format!("error the program arrived damaged ({} of {} bytes)", data.len(), bytes)
+        } else if let Err(e) = std::fs::write(&staged, &stored) {
+            let _ = std::fs::remove_file(&staged);
+            format!("error {e}")
+        } else {
+            let result = (self.sys_hook)(&format!("install {name} {title}"));
+            let _ = std::fs::remove_file(&staged);
+            result
+        };
+        (r, package)
+    }
+
+    /// What an install's answer means on this screen. True when the phone has to restart to use it.
+    fn installed_program(&mut self, name: &str, title: &str, r: &str, package: bool) -> bool {
+        let ok = r.starts_with("ok");
+        // an application installed
+        if ok {
+            violet::faceplate::feel::haptic("success");
+        }
+        // The runtime stored a package that replaces one but unpacks it at the next start.
+        let restart = ok && r.contains("after-restart");
+        if restart {
+            self.status = format!("{title} is installed: restart the phone to use it");
+        } else if ok && package {
+            self.status = format!("{title} is installed");
+        } else if ok {
+            self.built = Some((name.into(), title.into()));
+            self.status = format!("{title} is installed");
+        } else {
+            self.status = format!("Could not install {title}");
+        }
+        self.activity = Activity::Listening;
+        restart
     }
 
     fn stop_speaking(&mut self, tell: bool) {
@@ -1609,8 +1635,17 @@ impl Agent {
 
     /// Receive a Mac → Phone `staged_offer` (single-slot latest-draft-wins; supports `supersedes`).
     pub(crate) fn receive_staged_offer(&mut self, v: &Value) {
+        if self.take_staged_offer(v) {
+            let Some(o) = self.staged_offer.as_ref() else { return };
+            let said = json!({"t": "offer_status", "offer_id": o.offer_id, "state": o.state, "pct": o.pct});
+            self.send_json(said);
+        }
+    }
+
+    /// A new offer of the Mac's becomes the card, unless a system on its way keeps its own: true when it did.
+    pub(crate) fn take_staged_offer(&mut self, v: &Value) -> bool {
         let Some(mut offer) = StagedOffer::from_json(v, &self.mac_name()) else {
-            return;
+            return false;
         };
         offer.accepted = false;
         offer.as_try = false;
@@ -1626,7 +1661,7 @@ impl Agent {
             } else {
                 self.refuse_offer(&offer.offer_id);
             }
-            return;
+            return false;
         }
         if let Some(prev) = &self.staged_offer {
             let supersedes = v["supersedes"].as_str().unwrap_or("");
@@ -1639,18 +1674,9 @@ impl Agent {
             println!("agent: staged_offer {} ({}) \"{}\"", offer.offer_id, offer.kind, offer.title);
         }
         offer.persist();
-        let compact = offer.compact_setting();
-        let offer_id = offer.offer_id.clone();
-        let state = offer.state.clone();
-        let pct = offer.pct;
+        self.offer_pub = Some(offer.compact_setting());
         self.staged_offer = Some(offer);
-        self.offer_pub = Some(compact);
-        self.send_json(json!({
-            "t": "offer_status",
-            "offer_id": offer_id,
-            "state": state,
-            "pct": pct
-        }));
+        true
     }
 
     /// Receive a Mac → Phone `offer_status` update (progress, installed, failed, cleared).
@@ -1751,6 +1777,8 @@ impl Agent {
             let _ = std::fs::remove_file(&self.overlay_stage_path);
         }
         self.stop_install("Stopped before it was installed");
+        // (a pulled one: settled by what the runtime runs, or installed again from its file, pull.rs)
+        self.settle_installing();
     }
 
     /// The link went: an app or overlay on its way stops, and its offer says it failed.
@@ -1760,13 +1788,15 @@ impl Agent {
         self.install = None;
         self.abort_overlay_install();
         self.stop_install(why);
+        self.pause_pull();
     }
 
     /// An app or overlay offer being installed will not be: Home shows it failed (the owner can
     /// ask for it again), and the Mac hears it when a session is up (`tell_install_failed`).
     /// A whole system has its own way (os_install.rs).
     fn stop_install(&mut self, why: &str) {
-        let Some(cur) = self.staged_offer.as_mut().filter(|o| o.state == "installing" && o.raw_kind != "os_full") else { return };
+        // (a pulled one only waits for the Mac: pull.rs)
+        let Some(cur) = self.staged_offer.as_mut().filter(|o| o.state == "installing" && o.raw_kind != "os_full" && o.pull.is_none()) else { return };
         println!("agent: offer {}: {why}", cur.offer_id);
         cur.state = "failed".into();
         cur.pct = 0;
@@ -1790,6 +1820,7 @@ impl Agent {
     }
 
     pub(crate) fn clear_staged_offer(&mut self) {
+        self.drop_pull();
         self.staged_offer = None;
         StagedOffer::clear_files();
         self.offer_pub = Some("-".into());
@@ -1813,6 +1844,9 @@ impl Agent {
         // write `agent.cmd`, and would turn a try into an install.)
         if offer.raw_kind == "os_full" && offer.accepted && offer.state == "building" {
             return;
+        }
+        if offer.pull.is_some() {
+            return self.accept_pull();
         }
         if as_try && !offer.can_try {
             // (not installed for good instead)
@@ -1863,10 +1897,17 @@ impl Agent {
         if self.dismiss_os_card() || self.os_restart_waits() {
             return;
         }
+        // (what was pulled of it goes, and the Mac hears it ended here: pull.rs)
+        self.drop_pull();
         let Some(offer) = self.staged_offer.take() else {
             self.clear_staged_offer();
             return;
         };
+        // (one from the Mac's list: not put back by it while the Mac has not heard)
+        let gen = offer.listed_gen();
+        if let Some(gen) = gen {
+            self.remember_done(&offer.offer_id, "dismissed", "", gen);
+        }
         if offer.kind == "os" {
             if !self.abort_overlay_install() {
                 // (one an Agent before this one staged: no one finishes it now)
@@ -1876,12 +1917,16 @@ impl Agent {
         }
         self.clear_staged_offer();
         println!("agent: dismiss_offer {}", offer.offer_id);
-        self.send_json(json!({
+        let mut said = json!({
             "t": "dismiss_offer",
             "offer_id": offer.offer_id,
             "kind": offer.raw_kind,
             "target_name": offer.target_name
-        }));
+        });
+        if let Some(gen) = gen {
+            said["gen"] = gen.into();
+        }
+        self.send_json(said);
     }
 
     /// Home → Agent `offer_dismiss <offer_id>`: only that offer, the one shown or the one held behind it.
@@ -1894,7 +1939,12 @@ impl Agent {
             return;
         };
         println!("agent: dismiss_offer {offer_id}");
-        self.send_json(json!({"t": "dismiss_offer", "offer_id": held.offer_id, "kind": held.raw_kind, "target_name": held.target_name}));
+        let mut said = json!({"t": "dismiss_offer", "offer_id": held.offer_id, "kind": held.raw_kind, "target_name": held.target_name});
+        if let Some(gen) = held.listed_gen() {
+            self.remember_done(&held.offer_id, "dismissed", "", gen);
+            said["gen"] = gen.into();
+        }
+        self.send_json(said);
     }
 
     /// Settings → Agent `revert_custom_os`: unshadow any active overlay, clear custom OS metadata, and notify Mac.
@@ -2198,11 +2248,7 @@ impl Agent {
             let _ = std::fs::remove_file(&ov.stage_path);
             format!("error incomplete overlay transfer ({} of {} bytes)", ov.received, ov.size)
         } else {
-            let cmd = format!(
-                "overlay apply {} {} {} {} {} {}",
-                ov.name, ov.arch, ov.base, ov.local_seq, ov.sha256, ov.sig
-            );
-            in_words((self.sys_hook)(&cmd).trim())
+            self.apply_overlay(&ov.name, &ov.arch, &ov.base, ov.local_seq, &ov.sha256, &ov.sig)
         };
 
         let ms = ov.started.elapsed().as_millis() as u64;
@@ -2211,31 +2257,7 @@ impl Agent {
         self.dirty = true;
 
         if resp.starts_with("ok") {
-            violet::faceplate::feel::haptic("success");
-            let (mac_name, title, summary, raw_kind, target_name, base_version, local_seq) =
-                if let Some(cur) = self.staged_offer.as_ref() {
-                    (
-                        cur.mac_name.clone(),
-                        cur.title.clone(),
-                        cur.summary.clone(),
-                        cur.raw_kind.clone(),
-                        if cur.target_name.is_empty() { ov.name.clone() } else { cur.target_name.clone() },
-                        cur.base_version,
-                        cur.local_seq.or(Some(ov.local_seq)),
-                    )
-                } else {
-                    (
-                        self.mac_name(),
-                        ov.title.clone(),
-                        String::new(),
-                        String::from("os_overlay"),
-                        ov.name.clone(),
-                        None,
-                        Some(ov.local_seq),
-                    )
-                };
-            persist_custom_os(&mac_name, &title, &summary, &raw_kind, &target_name, base_version, local_seq);
-            self.tell_custom_os();
+            self.overlay_applied(&ov.name, &ov.title, ov.local_seq);
             self.clear_staged_offer();
             self.status = format!("{} is installed", ov.title);
             self.send_json(json!({
@@ -2270,6 +2292,34 @@ impl Agent {
             }));
         }
         self.poll_twin(true);
+    }
+
+    /// `overlay apply` of what is staged at `overlay_stage_path`: the runtime's answer, in words.
+    /// Pushed (`overlay_install_end`) and pulled (pull.rs) overlays both come here.
+    fn apply_overlay(&mut self, name: &str, arch: &str, base: &str, local_seq: u64, sha256: &str, sig: &str) -> String {
+        let cmd = format!("overlay apply {name} {arch} {base} {local_seq} {sha256} {sig}");
+        in_words((self.sys_hook)(&cmd).trim())
+    }
+
+    /// An overlay was applied: whose build it is is kept, and Settings shows it.
+    fn overlay_applied(&mut self, name: &str, title: &str, local_seq: u64) {
+        violet::faceplate::feel::haptic("success");
+        let (mac_name, title, summary, raw_kind, target_name, base_version, local_seq) =
+            if let Some(cur) = self.staged_offer.as_ref() {
+                (
+                    cur.mac_name.clone(),
+                    cur.title.clone(),
+                    cur.summary.clone(),
+                    cur.raw_kind.clone(),
+                    if cur.target_name.is_empty() { name.to_string() } else { cur.target_name.clone() },
+                    cur.base_version,
+                    cur.local_seq.or(Some(local_seq)),
+                )
+            } else {
+                (self.mac_name(), title.to_string(), String::new(), String::from("os_overlay"), name.to_string(), None, Some(local_seq))
+            };
+        persist_custom_os(&mac_name, &title, &summary, &raw_kind, &target_name, base_version, local_seq);
+        self.tell_custom_os();
     }
 
     pub(crate) fn poll_twin(&mut self, force: bool) {
@@ -2719,6 +2769,7 @@ fn main() {
         os_now: None,
         os_looked: None,
         os_files: os_install::Files::phone(),
+        pull: pull::Pulls::new(pull::Files::phone()),
         started: Instant::now(),
         partial: None,
         install: None,
@@ -2984,6 +3035,7 @@ fn main() {
         a.poll_shield();
         a.poll_overlay_enroll();
         a.poll_os(Instant::now());
+        a.step_pull(Instant::now());
         a.poll_twin(false);
         if a.session.is_none() {
             if a.llm.busy() {
@@ -3275,7 +3327,7 @@ pub(crate) mod tests {
         assert_eq!(saved.peer_name, "Studio Mac");
     }
 
-    fn paired_sessions() -> (secure::Session, secure::Session, secure::Identity, [u8; 16]) {
+    pub(crate) fn paired_sessions() -> (secure::Session, secure::Session, secure::Identity, [u8; 16]) {
         let phone = secure::Identity::from_seed([7; 32]);
         let mac = secure::Identity::from_seed([22; 32]);
         let (pk, mk) = (phone.public(), mac.public());
@@ -4447,6 +4499,11 @@ pub(crate) struct StagedOffer {
     pub as_try: bool,
     /// It failed while the Mac was away, and the Mac has not heard it yet.
     pub tell_failed: bool,
+    /// From a Mac that publishes its offers (`offer_list`): its part and the phone's (pull.rs).
+    pub pull: Option<pull::Card>,
+    /// A whole system's card from that list, and the item's gen there: put away here, it goes into
+    /// the done list so the list does not bring it back (pull.rs `end_listed_os`).
+    pub listed: Option<u64>,
 }
 
 impl StagedOffer {
@@ -4505,6 +4562,10 @@ impl StagedOffer {
             as_try: v["try"] == true,
             // (our own file's: the Mac's never says it)
             tell_failed: v["tell_failed"] == true,
+            // (our own file's)
+            pull: pull::Card::from_json(&v["pull"]),
+            // (our own file's)
+            listed: v["listed"].as_u64(),
         })
     }
 
@@ -4526,7 +4587,14 @@ impl StagedOffer {
             "can_try": self.can_try,
             "try": self.as_try,
             "tell_failed": self.tell_failed,
+            "pull": self.pull.as_ref().map(pull::Card::to_json),
+            "listed": self.listed,
         })
+    }
+
+    /// The gen of the Mac's list item this card is, when it came from one (`offer_list`).
+    pub(crate) fn listed_gen(&self) -> Option<u64> {
+        self.pull.as_ref().map(|c| c.gen).or(self.listed)
     }
 
     /// The phone was back in the system from before: the new one did not start, or was only tried.

@@ -509,6 +509,8 @@ final class AgentModel: ObservableObject {
     private var pythonAfterRestart: Bool { pythonRestartPeer != nil && pythonRestartPeer == phone?.key }
     @Published private(set) var phoneArch: String?
     @Published private(set) var phoneSupportsStagedOffers = false
+    /// The phone pulls what this Mac publishes to it (`offers_pull` in its hello; docs/offer-pull.md). Kept while it is away.
+    @Published private(set) var offersPull = false
     /// From its latest hello, kept while it is away.
     @Published private(set) var ownerOSPhone: OwnerOSPhone?
     @Published private(set) var phoneVersion: Int = 0
@@ -3644,6 +3646,13 @@ final class AgentModel: ObservableObject {
         return true
     }
 
+    /// A binary record on the bulk queue (a published blob's `0x36` pieces).
+    func sendBulk(kind: UInt8, _ body: Data) -> Bool {
+        guard online else { return false }
+        link.send(kind: kind, body, bulk: true)
+        return true
+    }
+
     /// The phone's owner removed an overlay: what of it has not left yet stays here. Its pieces carry no
     /// offer id, so they go by where they sit: after its `overlay_install` (or from the front, once that left),
     /// through its `overlay_install_end`.
@@ -3680,7 +3689,7 @@ final class AgentModel: ObservableObject {
 
     private func phoneMessage(_ o: [String: Any]) {
         switch o["t"] as? String {
-        case "accept_offer", "dismiss_offer", "offer_status":
+        case "accept_offer", "dismiss_offer", "offer_status", "blob_need":
             if o["t"] as? String == "dismiss_offer", let id = o["offer_id"] as? String,
                host.promotionService.promotion(id: id)?.kind == .osOverlay {
                 dropOverlay(id)
@@ -3790,6 +3799,7 @@ final class AgentModel: ObservableObject {
                 }
             }
             if o["version"] != nil {
+                offersPull = o["offers_pull"] as? Int == 1
                 ownerOSPhone = OwnerOSPhone(hello: o)
                 phoneHello = true
                 let firstHello = helloWatch.heard()
@@ -3809,17 +3819,27 @@ final class AgentModel: ObservableObject {
                     )
                 }
                 deliverReadyMission()
-                // (an offer sent twice would take the owner's tap on the first one back)
-                if firstHello, phone?.isEmulator != true, let peer = phone?.key {
-                    let macName = Host.current().localizedName ?? "Your Mac"
-                    let baseVersion = o["version"] as? Int ?? 0
-                    host.promotionService.flushQueuedOffers(
-                        forPhoneKey: peer,
-                        macName: macName,
-                        baseVersion: baseVersion,
+                // A phone that pulls hears the whole list at each hello: it can be applied twice.
+                if offersPull, phone?.isEmulator != true, let peer = phone?.key {
+                    host.promotionService.pullHello(
+                        phoneKey: peer,
+                        macName: Host.current().localizedName ?? "Your Mac",
+                        baseVersion: o["version"] as? Int ?? 0,
                         phoneTries: ownerOSPhone?.tries == true,
                         osRefusal: ownerOSPhone?.refusal
                     )
+                }
+                // (an offer sent twice would take the owner's tap on the first one back)
+                if firstHello, phone?.isEmulator != true, let peer = phone?.key {
+                    if !offersPull {
+                        host.promotionService.flushQueuedOffers(
+                            forPhoneKey: peer,
+                            macName: Host.current().localizedName ?? "Your Mac",
+                            baseVersion: o["version"] as? Int ?? 0,
+                            phoneTries: ownerOSPhone?.tries == true,
+                            osRefusal: ownerOSPhone?.refusal
+                        )
+                    }
                     host.ownerOS.phoneReady(peer)
                 }
             }
@@ -4522,10 +4542,8 @@ final class AgentModel: ObservableObject {
     private func send(name: String, title: String, data: Data, timeout: Double, request delivery: UUID? = nil, _ done: @escaping (Bool, String) -> Void) {
         guard installs[name] == nil else { return done(false, "an install for this app is already in progress") }
         let request = delivery ?? UUID()
-        // Raw DEFLATE halves a Rust program; the phone's link is the slow part.
-        let packed = (try? (data as NSData).compressed(using: .zlib) as Data) ?? data
-        let deflated = packed.count < data.count * 9 / 10
-        let wire = deflated ? packed : data
+        // (the bytes a published app's blob holds too)
+        let (wire, deflated) = BlobStore.appWire(data)
         // Bulk, in pieces of a dozen fragments: Violet's speech, stops and
         // replies go between them instead of waiting for the whole app.
         link.send(["t": "install", "name": name, "request": request.uuidString, "title": title, "size": wire.count, "bytes": data.count,

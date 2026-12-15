@@ -320,11 +320,110 @@ struct StagedPromotion: Codable, Identifiable, Equatable, Sendable {
     var canTry: Bool?
     /// The phone's owner chose to try this `.osFull` draft, not to install it for good.
     var asTry: Bool?
+    /// The phone this Mac publishes it to, one that pulls (`offers_pull`): at most one item per phone.
+    var publishedTo: String?
+    /// The Mac's part of a published item: built, being built, or why not.
+    var build: OfferBuild?
+    /// What the phone pulls, once built (and signed, for an overlay).
+    var blob: OfferBlob?
+    /// How many times the Mac has sent it (Send or Retry): a higher one starts the phone's card over.
+    /// A file saved before it has none, which is 0.
+    var gen: Int?
 
     var slotKey: String { "\(kind.rawValue):\(targetName)" }
 
     /// A system on its way to the phone was built from its own copy: what Preview does no longer matters to it.
     var leftPreview: Bool { kind == .osFull && [.promoting, .awaitingRestart, .trying].contains(state) }
+}
+
+/// `build` of an `offer_list` item (docs/offer-pull.md).
+struct OfferBuild: Codable, Equatable, Sendable {
+    var state: String // building, ready or failed
+    var pct: Int = 0
+    var message: String = ""
+
+    static let ready = OfferBuild(state: "ready", pct: 100)
+}
+
+/// `blob` of an `offer_list` item: the exact bytes the phone pulls, and how to install them.
+struct OfferBlob: Codable, Equatable, Sendable {
+    var sha256: String
+    var size: Int
+    // An app, as `install` says it.
+    var encoding: String?
+    var bytes: Int?
+    var rawSha256: String?
+    // An overlay, as `overlay_install` says it, with the key it is signed with.
+    var name: String?
+    var arch: String?
+    var base: String?
+    var seq: Int?
+    var sig: String?
+    var pubkey: String?
+    /// An app that is a Python script (`#!`), which needs the phone's text font. Not sent.
+    var python: Bool?
+
+    var json: [String: Any] {
+        var out: [String: Any] = ["sha256": sha256, "size": size]
+        let optional: [(String, Any?)] = [("encoding", encoding), ("bytes", bytes), ("raw_sha256", rawSha256), ("name", name),
+                                          ("arch", arch), ("base", base), ("seq", seq), ("sig", sig), ("pubkey", pubkey)]
+        for case let (key, value?) in optional { out[key] = value }
+        return out
+    }
+}
+
+/// Content-addressed files under `<support>/blobs/<sha256>`, which phones pull in `0x36` pieces.
+struct BlobStore {
+    let directory: URL
+    /// The most one `blob_need` asks for.
+    static let maxNeed = 262_144
+    /// The most a phone takes: an app's wire bytes, an overlay's ELF.
+    static let maxApp = 8 << 20
+    static let maxOverlay = 16 << 20
+
+    /// Only 64 lowercase hex characters name a blob (the name comes from the phone).
+    static func isName(_ sha: String) -> Bool {
+        sha.utf8.count == 64 && sha.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    func url(_ sha: String) -> URL? { Self.isName(sha) ? directory.appendingPathComponent(sha) : nil }
+
+    @discardableResult
+    func put(_ data: Data) throws -> String {
+        let sha = LocalMacOverlaySigner.encodeHex(LocalMacOverlaySigner.sha256Data(of: data))
+        let file = directory.appendingPathComponent(sha)
+        if !FileManager.default.fileExists(atPath: file.path) {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try data.write(to: file, options: .atomic)
+        }
+        return sha
+    }
+
+    func size(_ sha: String) -> Int? {
+        url(sha).flatMap { try? FileManager.default.attributesOfItem(atPath: $0.path)[.size] as? Int }
+    }
+
+    func read(_ sha: String, offset: Int, count: Int) -> Data? {
+        guard let file = url(sha), let handle = try? FileHandle(forReadingFrom: file) else { return nil }
+        defer { try? handle.close() }
+        guard (try? handle.seek(toOffset: UInt64(offset))) != nil else { return nil }
+        return try? handle.read(upToCount: count) ?? Data()
+    }
+
+    /// Everything else goes.
+    func prune(keeping: Set<String>) {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        for name in names where !keeping.contains(name) {
+            try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
+        }
+    }
+
+    /// The bytes an app goes to the phone as: raw DEFLATE halves a Rust program, and the phone's link is the slow part.
+    static func appWire(_ data: Data) -> (wire: Data, deflated: Bool) {
+        let packed = (try? (data as NSData).compressed(using: .zlib) as Data) ?? data
+        let deflated = packed.count < data.count * 9 / 10
+        return (deflated ? packed : data, deflated)
+    }
 }
 
 /// How far an `.osFull` draft is, for the Mac's list. Not saved.
@@ -423,10 +522,39 @@ final class PromotionService: ObservableObject {
     /// Optional callback invoked when a staged OS edit is reverted from the Mac UI.
     var onRevertOSEdit: ((_ promotion: StagedPromotion) -> Void)?
 
+    // A phone whose hello says `offers_pull` is published to and pulls (docs/offer-pull.md).
+    var phoneOffersPull: ((_ phoneKey: String) -> Bool)?
+    /// The phone's `overlay_base`, which an overlay is signed for.
+    var phoneOverlayBase: ((_ phoneKey: String) -> String?)?
+    /// Starts an overlay's `--release` build, which ends in `overlayBuilt` or `overlayBuildFailed`.
+    var buildOverlay: ((_ promotion: StagedPromotion, _ phoneKey: String) -> Void)?
+    /// The program an app's blob is made of, checked for the phone it goes to. Unset, the file at `artifactPath`.
+    var appProgram: ((_ promotion: StagedPromotion, _ phoneKey: String) throws -> Data)?
+    /// Sends the text font a Python app draws with, if that phone lacks it (as a pushed install does first).
+    var ensurePhoneFont: ((_ phoneKey: String) -> Void)?
+    /// A phone that pulls installed a published app: the Mac's list of that phone's apps hears of it.
+    var onPulledAppInstalled: ((_ phoneKey: String, _ promotion: StagedPromotion) -> Void)?
+    /// Sends a binary record on the phone's bulk queue.
+    var sendPhoneBulk: ((_ phoneKey: String, _ kind: UInt8, _ body: Data) -> Bool)?
+    /// A `0x36` piece's bytes, at most (`AgentModel.bulkPiece - 16`).
+    var blobPiece = 12 * 1200 - 64 - 16
+    static let blobRecord: UInt8 = 0x36
+    var macName = "Your Mac"
+    let blobs: BlobStore
+    private let supportDirectory: URL
+    /// What the phone's hello said, for the items it is published.
+    private var pullHellos: [String: (baseVersion: Int, phoneTries: Bool)] = [:]
+    /// Phones whose hello is answered with one list at its end.
+    private var quietPhones: Set<String> = []
+
     init(supportDirectory: URL, fileManager: FileManager = .default) {
         self.fm = fileManager
+        self.supportDirectory = supportDirectory
         self.storeURL = supportDirectory.appendingPathComponent("staged-promotions.json")
+        self.blobs = BlobStore(directory: supportDirectory.appendingPathComponent("blobs", isDirectory: true))
         load()
+        // What no published item names is left over from an item that ended.
+        blobs.prune(keeping: Set(lockedItems.compactMap { $0.publishedTo == nil ? nil : $0.blob?.sha256 }))
     }
 
     // MARK: - Queries
@@ -634,6 +762,13 @@ final class PromotionService: ObservableObject {
         initialPct: Int = 0
     ) throws -> StagedPromotion {
         onMain { $0.installedID = nil }
+        if phoneOffersPull?(phoneKey) == true {
+            self.macName = macName
+            stateLock.withLock { pullHellos[phoneKey] = (baseVersion, phoneTries) }
+            let published = try publish(id: id, to: phoneKey)
+            if isPhoneOnline, published.publishedTo == phoneKey, published.blob?.python == true { ensurePhoneFont?(phoneKey) }
+            return published
+        }
         let prep: Result<(StagedPromotion, [String: Any]?), PromotionSafetyError> = mutateStore {
             guard let idx = lockedItems.firstIndex(where: { $0.id == id }) else {
                 return (false, .failure(.promotionNotFound("Staged promotion '\(id)' was not found.")))
@@ -698,6 +833,356 @@ final class PromotionService: ObservableObject {
     /// It tries a system, or does from its next start (its hello comes before word of that).
     private static func triesNext(_ items: [StagedPromotion], _ phoneKey: String) -> Bool {
         items.contains { ($0.state == .trying || $0.state == .awaitingRestart && $0.asTry == true) && $0.targetPhoneKey == phoneKey }
+    }
+
+    // MARK: - Published offers (docs/offer-pull.md)
+
+    /// The item this Mac publishes to `phoneKey`, if any.
+    func published(to phoneKey: String) -> StagedPromotion? {
+        stateLock.withLock { lockedItems.first { $0.publishedTo == phoneKey } }
+    }
+
+    func isPublished(_ id: String) -> Bool { promotion(id: id)?.publishedTo != nil }
+
+    /// Publish `id` to a phone that pulls. What was published there before goes back to Send: the phone
+    /// shows one card. The phone hears the list now, or at its hello. `sent`: the owner sent it (Send or Retry),
+    /// so its `gen` goes up; not when this Mac only makes its blob again.
+    private func publish(id: String, to phoneKey: String, sent: Bool = true) throws -> StagedPromotion {
+        guard let item = promotion(id: id) else {
+            throw PromotionSafetyError.promotionNotFound("Staged promotion '\(id)' was not found.")
+        }
+        // (an app's blob is made first, so the list goes once, with it)
+        let made: (blob: OfferBlob?, build: OfferBuild)
+        do {
+            made = item.kind == .app ? try makeAppBlob(item, phoneKey) : readyOverlay(item, phoneKey)
+        } catch {
+            return refuse(item, message: error.localizedDescription)
+        }
+        let result: Result<StagedPromotion, PromotionSafetyError> = mutateStore {
+            guard let idx = lockedItems.firstIndex(where: { $0.id == id }) else {
+                return (false, .failure(.promotionNotFound("Staged promotion '\(id)' was not found.")))
+            }
+            if lockedItems[idx].state == .superseded {
+                return (false, .failure(.supersededPromotion("Draft '\(lockedItems[idx].title)' was superseded by a newer revision.")))
+            }
+            if Self.isTrying(lockedItems, phoneKey) {
+                return (false, .failure(.physicalPhoneUnavailable(Self.tryingFirst)))
+            }
+            if lockedItems[idx].kind == .osFull, Self.awaitsRestart(lockedItems, phoneKey) {
+                return (false, .failure(.physicalPhoneUnavailable("Restart your phone first. Another system on it waits to start.")))
+            }
+            // A system under way on that phone keeps its record: nothing takes its place.
+            if lockedItems[idx].publishedTo != phoneKey, Self.installsSystem(lockedItems, phoneKey, besides: id) {
+                return (false, .failure(.physicalPhoneUnavailable(Self.systemInstalling)))
+            }
+            let title = lockedItems[idx].title
+            for other in lockedItems.indices where other != idx && lockedItems[other].publishedTo == phoneKey {
+                lockedItems[other].publishedTo = nil
+                lockedItems[other].state = .staged
+                lockedItems[other].lastError = "Replaced on your phone by \(title). Send it again."
+            }
+            lockedItems[idx].publishedTo = phoneKey
+            lockedItems[idx].targetPhoneKey = phoneKey
+            lockedItems[idx].waitingPhone = nil
+            if sent { lockedItems[idx].gen = (lockedItems[idx].gen ?? 0) + 1 }
+            lockedItems[idx].build = made.build
+            lockedItems[idx].blob = made.blob
+            if made.build.state == "failed" {
+                lockedItems[idx].state = .failed
+                lockedItems[idx].lastError = made.build.message
+            } else {
+                lockedItems[idx].state = .offered
+                lockedItems[idx].lastError = nil
+            }
+            return (true, .success(lockedItems[idx]))
+        }
+        let published = try result.get()
+        if published.kind == .osOverlay, published.blob == nil { buildOverlay?(published, phoneKey) }
+        return published
+    }
+
+    static let systemInstalling = "Your phone is installing a system. Send this when it is done."
+
+    /// A whole system other than `id` is installing on `phoneKey`, waits for its restart, or is tried there.
+    private static func installsSystem(_ items: [StagedPromotion], _ phoneKey: String, besides id: String) -> Bool {
+        items.contains { $0.id != id && $0.kind == .osFull && [.promoting, .awaitingRestart, .trying].contains($0.state)
+            && ($0.publishedTo ?? $0.targetPhoneKey) == phoneKey }
+    }
+
+    /// A word from the phone about an earlier send of the item than this Mac's last: a `gen` it says, lower than
+    /// the item's. A phone that says none (from before `gen`) is taken at its word.
+    static func isStale(_ payload: [String: Any], _ item: StagedPromotion?) -> Bool {
+        guard let item, let gen = payload["gen"] as? Int else { return false }
+        return gen < (item.gen ?? 0)
+    }
+
+    /// An app's blob: the bytes `install` would send, checked for `phoneKey`'s architecture. One larger than a
+    /// phone takes throws: it is never published.
+    private func makeAppBlob(_ item: StagedPromotion, _ phoneKey: String) throws -> (blob: OfferBlob?, build: OfferBuild) {
+        let raw: Data
+        do {
+            raw = try appProgram.map { try $0(item, phoneKey) } ?? Self.artifactProgram(item)
+        } catch {
+            return (nil, OfferBuild(state: "failed", message: error.localizedDescription))
+        }
+        // (the phone inflates it whole: over the limit raw, it is refused too)
+        guard raw.count <= BlobStore.maxApp else { throw PromotionSafetyError.releaseBuildFailed(Self.tooLarge(item, BlobStore.maxApp)) }
+        let (wire, deflated) = BlobStore.appWire(raw)
+        guard wire.count <= BlobStore.maxApp else { throw PromotionSafetyError.releaseBuildFailed(Self.tooLarge(item, BlobStore.maxApp)) }
+        do {
+            let sha = try blobs.put(wire)
+            let rawSha = LocalMacOverlaySigner.encodeHex(LocalMacOverlaySigner.sha256Data(of: raw))
+            return (OfferBlob(sha256: sha, size: wire.count, encoding: deflated ? "deflate" : "none", bytes: raw.count, rawSha256: rawSha,
+                              python: raw.starts(with: Data("#!".utf8))), .ready)
+        } catch {
+            return (nil, OfferBuild(state: "failed", message: error.localizedDescription))
+        }
+    }
+
+    static func tooLarge(_ item: StagedPromotion, _ limit: Int) -> String {
+        "\(item.title) is too large for your phone. It takes at most \(limit >> 20) MB."
+    }
+
+    /// Not published, and no longer if it was: it failed here, and says why.
+    private func refuse(_ item: StagedPromotion, message: String) -> StagedPromotion {
+        let refused: StagedPromotion? = mutateStore {
+            guard let idx = lockedItems.firstIndex(where: { $0.id == item.id }) else { return (false, nil) }
+            lockedItems[idx].publishedTo = nil
+            lockedItems[idx].build = nil
+            lockedItems[idx].blob = nil
+            lockedItems[idx].state = .failed
+            lockedItems[idx].lastError = message
+            return (true, lockedItems[idx])
+        }
+        return refused ?? item
+    }
+
+    private static func artifactProgram(_ item: StagedPromotion) throws -> Data {
+        guard let path = item.artifactPath, !path.isEmpty else {
+            throw PromotionSafetyError.releaseBuildFailed("Could not locate the built app file for \(item.title).")
+        }
+        let url = URL(fileURLWithPath: path)
+        try validatePhysicalArtifact(url: url)
+        return try Data(contentsOf: url)
+    }
+
+    /// An overlay built before keeps its blob, signed again if the phone's base changed. Otherwise it is built.
+    private func readyOverlay(_ item: StagedPromotion, _ phoneKey: String) -> (blob: OfferBlob?, build: OfferBuild) {
+        guard item.kind == .osOverlay else { return (nil, .ready) } // (a whole system has its own pull)
+        guard let blob = item.blob, held(blob) else {
+            return (nil, OfferBuild(state: "building", pct: 10, message: "Building…"))
+        }
+        do {
+            return (try signedAgain(blob, item, phoneKey), .ready)
+        } catch {
+            return (nil, OfferBuild(state: "failed", message: error.localizedDescription))
+        }
+    }
+
+    private func signedAgain(_ blob: OfferBlob, _ item: StagedPromotion, _ phoneKey: String) throws -> OfferBlob {
+        guard let base = phoneOverlayBase?(phoneKey)?.lowercased(), base != blob.base else { return blob }
+        return try signedBlob(item, sha256: blob.sha256, size: blob.size, arch: blob.arch ?? "aarch64", base: base)
+    }
+
+    private func signedBlob(_ item: StagedPromotion, sha256: String, size: Int, arch: String, base: String?) throws -> OfferBlob {
+        guard let base, LocalMacOverlaySigner.decodeHex(base)?.count == 32 else {
+            throw PromotionSafetyError.overlaySigningFailed("Violet phone did not report a valid overlay_base OS digest.")
+        }
+        guard let digest = LocalMacOverlaySigner.decodeHex(sha256),
+              let overlayArch = LocalMacOverlaySigner.overlayArch(from: arch) else {
+            throw PromotionSafetyError.overlaySigningFailed("Unsupported overlay architecture '\(arch)'.")
+        }
+        let signer = try LocalMacOverlaySigner(supportDirectory: supportDirectory)
+        let seq = max(1, item.localSeq)
+        let sig = try signer.signOverlay(appName: item.targetName, arch: overlayArch, baseOSHex: base,
+                                         localSeq: UInt64(seq), sha256: digest)
+        return OfferBlob(sha256: sha256, size: size, name: item.targetName, arch: overlayArch, base: base.lowercased(),
+                         seq: seq, sig: sig, pubkey: signer.publicKeyHex)
+    }
+
+    /// An overlay's build ended: signed for the phone's base, stored and published again.
+    func overlayBuilt(id: String, elf: Data, arch: String) {
+        guard let item = promotion(id: id), let phone = item.publishedTo else { return }
+        let blob: OfferBlob
+        do {
+            guard !elf.isEmpty else {
+                throw PromotionSafetyError.releaseBuildFailed("Built release ELF for '\(item.targetName)' is empty.")
+            }
+            // (its blob is never stored or published: the phone's card says why)
+            guard elf.count <= BlobStore.maxOverlay else {
+                throw PromotionSafetyError.releaseBuildFailed(Self.tooLarge(item, BlobStore.maxOverlay))
+            }
+            let sha = try blobs.put(elf)
+            blob = try signedBlob(item, sha256: sha, size: elf.count, arch: arch, base: phoneOverlayBase?(phone))
+        } catch {
+            return overlayBuildFailed(id: id, message: error.localizedDescription)
+        }
+        mutateStore {
+            guard let idx = lockedItems.firstIndex(where: { $0.id == id && $0.publishedTo == phone }) else { return (false, ()) }
+            lockedItems[idx].blob = blob
+            lockedItems[idx].build = .ready
+            return (true, ())
+        }
+    }
+
+    /// The build failed: the phone's card says why, and the item can be sent again or removed.
+    func overlayBuildFailed(id: String, message: String) {
+        mutateStore {
+            guard let idx = lockedItems.firstIndex(where: { $0.id == id && $0.publishedTo != nil }) else { return (false, ()) }
+            lockedItems[idx].build = OfferBuild(state: "failed", message: message)
+            lockedItems[idx].blob = nil
+            lockedItems[idx].state = .failed
+            lockedItems[idx].lastError = message
+            return (true, ())
+        }
+    }
+
+    /// One `offer_list` item: what `staged_offer` says, with the Mac's part.
+    static func offerListItem(for promo: StagedPromotion, baseVersion: Int, phoneTries: Bool) -> [String: Any] {
+        var item = makeStagedOfferPayload(for: promo, macName: "", baseVersion: baseVersion, phoneTries: phoneTries)
+        for key in ["t", "mac_name", "state", "pct"] { item.removeValue(forKey: key) }
+        let build = promo.build ?? .ready
+        item["build"] = build.state
+        item["pct"] = build.pct
+        item["message"] = build.message
+        item["gen"] = promo.gen ?? 0
+        if build.state == "ready", promo.kind != .osFull, let blob = promo.blob { item["blob"] = blob.json }
+        return item
+    }
+
+    /// Tells the phone the whole of what this Mac publishes to it. One that is away hears it at its hello.
+    @discardableResult
+    func sendOfferList(to phoneKey: String) -> Bool {
+        let (item, hello) = stateLock.withLock { (lockedItems.first { $0.publishedTo == phoneKey }, pullHellos[phoneKey]) }
+        let items = item.map { [Self.offerListItem(for: $0, baseVersion: hello?.baseVersion ?? 0, phoneTries: hello?.phoneTries ?? false)] }
+        return sendPhoneJSON?(phoneKey, ["t": "offer_list", "mac_name": macName, "items": items ?? []]) ?? false
+    }
+
+    /// A phone that pulls said hello: what was queued for it before this Mac knew goes (the newest wins its one
+    /// card), an overlay is signed again for a new base or built again after a relaunch, and it hears the list.
+    func pullHello(phoneKey: String, macName: String, baseVersion: Int = 0, phoneTries: Bool = false, osRefusal: String? = nil) {
+        self.macName = macName
+        stateLock.withLock { pullHellos[phoneKey] = (baseVersion, phoneTries); quietPhones.insert(phoneKey) }
+        defer {
+            stateLock.withLock { _ = quietPhones.remove(phoneKey) }
+            // (a Python app it may pull draws with the phone's text font, as a pushed one does)
+            if let item = published(to: phoneKey), item.kind == .app, item.blob?.python == true { ensurePhoneFont?(phoneKey) }
+            sendOfferList(to: phoneKey)
+        }
+        let queued = stateLock.withLock { lockedItems }
+            .filter { $0.state == .queued && ($0.targetPhoneKey ?? phoneKey) == phoneKey }
+            .sorted { $0.localSeq < $1.localSeq }
+        for item in queued { _ = try? publish(id: item.id, to: phoneKey) }
+        if let osRefusal {
+            mutateStore {
+                guard let idx = lockedItems.firstIndex(where: { $0.publishedTo == phoneKey && $0.kind == .osFull && $0.state == .offered })
+                else { return (false, ()) }
+                lockedItems[idx].state = .failed
+                lockedItems[idx].lastError = osRefusal
+                lockedItems[idx].build = OfferBuild(state: "failed", message: osRefusal)
+                return (true, ())
+            }
+        }
+        if let item = published(to: phoneKey), item.build?.state != "failed" {
+            switch item.kind {
+            case .app where !held(item.blob):
+                _ = try? publish(id: item.id, to: phoneKey, sent: false)
+            case .osOverlay:
+                if let blob = item.blob, held(blob) {
+                    let again = Result { try signedAgain(blob, item, phoneKey) }
+                    mutateStore {
+                        guard let idx = lockedItems.firstIndex(where: { $0.id == item.id && $0.publishedTo == phoneKey }) else { return (false, ()) }
+                        switch again {
+                        case .success(let signed):
+                            guard signed != blob else { return (false, ()) }
+                            lockedItems[idx].blob = signed
+                        case .failure(let error):
+                            lockedItems[idx].blob = nil
+                            lockedItems[idx].build = OfferBuild(state: "failed", message: error.localizedDescription)
+                            lockedItems[idx].state = .failed
+                            lockedItems[idx].lastError = error.localizedDescription
+                        }
+                        return (true, ())
+                    }
+                } else {
+                    // (its build was lost with this Mac's app, or its file is gone)
+                    if item.blob != nil {
+                        mutateStore {
+                            guard let idx = lockedItems.firstIndex(where: { $0.id == item.id }) else { return (false, ()) }
+                            lockedItems[idx].blob = nil
+                            lockedItems[idx].build = OfferBuild(state: "building", pct: 10, message: "Building…")
+                            return (true, ())
+                        }
+                    }
+                    buildOverlay?(item, phoneKey)
+                }
+            default:
+                break
+            }
+        }
+    }
+
+    /// The blob's file is here, whole.
+    private func held(_ blob: OfferBlob?) -> Bool { blob.map { blobs.size($0.sha256) == $0.size } ?? false }
+
+    /// How the phone fares with a published app or overlay. It is applied as said, any number of times.
+    private func pulledStatus(_ id: String, _ state: String, pct: Int, message: String?, phoneKey: String, gen: Int? = nil) {
+        let next: PromotionState
+        switch state {
+        case "ready", "accepted": next = .offered
+        case "downloading", "installing": next = .promoting
+        case "installed": next = .promoted
+        case "failed": next = .failed
+        case "dismissed": next = .dismissed
+        default: return
+        }
+        let installed: StagedPromotion? = mutateStore {
+            guard let idx = lockedItems.firstIndex(where: { $0.id == id }), lockedItems[idx].kind != .osFull else { return (false, nil) }
+            let was = lockedItems[idx]
+            // Not published any more, only an install changes it: that happened.
+            guard was.publishedTo == phoneKey || next == .promoted else { return (false, nil) }
+            // About an earlier send: only an install changes it (that happened).
+            if next != .promoted, let gen, gen < (was.gen ?? 0) { return (false, nil) }
+            // A build that failed here stays failed until it is sent again.
+            if next == .offered, was.build?.state == "failed" { return (false, nil) }
+            lockedItems[idx].state = next
+            lockedItems[idx].lastError = next == .failed ? (message ?? "It failed on your phone.") : nil
+            if next == .promoted || next == .dismissed { lockedItems[idx].publishedTo = nil }
+            let newlyInstalled = next == .promoted && was.state != .promoted && was.kind == .app
+            return (lockedItems[idx] != was, newlyInstalled ? lockedItems[idx] : nil)
+        }
+        // (once, as a pushed install records it)
+        if let installed { onPulledAppInstalled?(phoneKey, installed) }
+        setProgress(id: id) { old in
+            guard next == .promoting else { return nil }
+            var p = old ?? PromotionProgress(stage: "installing")
+            p.stage = "installing"
+            p.pct = max(0, min(100, pct))
+            return p
+        }
+    }
+
+    /// `blob_need`: those bytes go in `0x36` pieces, in order, on the bulk queue.
+    private func serveBlob(_ payload: [String: Any], to phoneKey: String) {
+        let sha = (payload["sha256"] as? String ?? "").lowercased()
+        guard let size = blobs.size(sha), let prefix = LocalMacOverlaySigner.decodeHex(sha)?.prefix(8) else {
+            _ = sendPhoneJSON?(phoneKey, ["t": "blob_missing", "sha256": sha])
+            return
+        }
+        // The phone says where and how much: a window inside the blob, or nothing (no sum can overflow).
+        guard let offset = payload["offset"] as? Int, let len = payload["len"] as? Int,
+              offset >= 0, len > 0, offset < size else { return }
+        let end = offset + min(len, BlobStore.maxNeed, size - offset)
+        guard let bytes = blobs.read(sha, offset: offset, count: end - offset) else { return }
+        var at = 0
+        while at < bytes.count {
+            var body = Data(prefix)
+            withUnsafeBytes(of: UInt64(offset + at).littleEndian) { body.append(contentsOf: $0) }
+            let piece = bytes[bytes.startIndex + at ..< bytes.startIndex + min(at + blobPiece, bytes.count)]
+            body.append(piece)
+            guard sendPhoneBulk?(phoneKey, Self.blobRecord, body) == true else { return }
+            at += blobPiece
+        }
     }
 
     /// Queued, or offered to a phone that was gone already. An overlay is built at once, and its
@@ -793,6 +1278,43 @@ final class PromotionService: ObservableObject {
     ) -> Bool {
         guard let type = payload["t"] as? String else { return false }
         if let answered = payload["offer_id"] as? String { stateLock.withLock { _ = unanswered.removeValue(forKey: answered) } }
+        // A phone that pulls says how it fares, and asks for bytes; this Mac pushes nothing to it but a whole system.
+        if let phoneKey, phoneOffersPull?(phoneKey) == true {
+            let offerId = payload["offer_id"] as? String ?? ""
+            let kind = promotion(id: offerId)?.kind ?? PromotionKind(rawValue: payload["kind"] as? String ?? "")
+            switch type {
+            case "blob_need":
+                serveBlob(payload, to: phoneKey)
+                return true
+            case "accept_offer" where kind != .osFull:
+                return true
+            case "offer_status" where kind != .osFull:
+                let message = (payload["message"] as? String ?? payload["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                pulledStatus(offerId, (payload["state"] as? String ?? "").lowercased(), pct: payload["pct"] as? Int ?? 0,
+                             message: message?.isEmpty == false ? message : nil, phoneKey: phoneKey, gen: payload["gen"] as? Int)
+                return true
+            case "dismiss_offer" where kind != .osFull:
+                pulledStatus(offerId, "dismissed", pct: 0, message: nil, phoneKey: phoneKey, gen: payload["gen"] as? Int)
+                return true
+            // A whole system's card the phone ended (put away, or failed or gone back and then put away), said now
+            // or from its done list at a hello: dismissed here, so it leaves the list. One about an earlier send
+            // changes nothing.
+            case "dismiss_offer" where kind == .osFull,
+                 "offer_status" where kind == .osFull && (payload["state"] as? String)?.lowercased() == "dismissed":
+                guard !Self.isStale(payload, promotion(id: offerId)) else { return true }
+                mutateStore {
+                    guard let idx = lockedItems.firstIndex(where: { $0.id == offerId }), lockedItems[idx].state.isActive
+                    else { return (false, ()) }
+                    lockedItems[idx].state = .dismissed
+                    lockedItems[idx].waitingPhone = nil
+                    return (true, ())
+                }
+                setProgress(id: offerId) { _ in nil }
+                return true
+            default:
+                break // (a whole system goes as before; ended, it leaves the list)
+            }
+        }
         switch type {
         case "accept_offer":
             guard let offerId = payload["offer_id"] as? String else { return true }
@@ -1065,8 +1587,9 @@ final class PromotionService: ObservableObject {
     func phoneLeft(_ phoneKey: String) -> [String] {
         let ended: [String] = mutateStore {
             var ended: [String] = []
+            // (a phone that pulls goes on from where it was at its next hello)
             for idx in lockedItems.indices where lockedItems[idx].state == .promoting && lockedItems[idx].kind != .osFull
-                && lockedItems[idx].targetPhoneKey == phoneKey {
+                && lockedItems[idx].targetPhoneKey == phoneKey && lockedItems[idx].publishedTo == nil {
                 lockedItems[idx].state = .failed
                 lockedItems[idx].lastError = "Your phone went away while \(lockedItems[idx].title) was installing. Send it again."
                 lockedItems[idx].waitingPhone = phoneKey
@@ -1239,8 +1762,9 @@ final class PromotionService: ObservableObject {
         let promo: StagedPromotion? = mutateStore {
             guard let idx = lockedItems.firstIndex(where: { $0.id == id }) else { return (false, nil) }
             let target = lockedItems[idx]
-            // The phone shows what it was offered until it hears this, now or at its hello.
-            if target.state == .offered { lockedItems[idx].waitingPhone = target.targetPhoneKey }
+            // The phone shows what it was offered until it hears this, now or at its hello. (One that pulls
+            // hears the list without it: see mutateStore.)
+            if target.state == .offered, target.publishedTo == nil { lockedItems[idx].waitingPhone = target.targetPhoneKey }
             lockedItems[idx].state = .dismissed
             return (true, target)
         }
@@ -1369,11 +1893,23 @@ final class PromotionService: ObservableObject {
     @discardableResult
     private func mutateStore<T>(_ body: () -> (changed: Bool, result: T)) -> T {
         stateLock.lock()
+        let before = publishedLocked()
         let outcome = body()
+        // What leaves the Mac's list (installed, removed, replaced by a newer draft) leaves the phone's too.
+        var unpublished = false
+        for idx in lockedItems.indices where lockedItems[idx].publishedTo != nil && !lockedItems[idx].state.isActive {
+            lockedItems[idx].publishedTo = nil
+            unpublished = true
+        }
+        let after = publishedLocked()
+        let phones = Set(before.keys).union(after.keys).filter { before[$0] != after[$0] && !quietPhones.contains($0) }
         let snapshot = lockedItems
         let seq = nextLocalSeq
         stateLock.unlock()
-        if outcome.changed {
+        if !phones.isEmpty {
+            onMain { service in for phone in phones { service.sendOfferList(to: phone) } }
+        }
+        if outcome.changed || unpublished {
             saveSnapshot(PromotionStoreSnapshot(version: 1, nextLocalSeq: seq, items: snapshot))
             if Thread.isMainThread {
                 items = snapshot
@@ -1386,6 +1922,14 @@ final class PromotionService: ObservableObject {
             }
         }
         return outcome.result
+    }
+
+    /// What each phone is published: the Mac's part of it, which the phone hears again when it changes.
+    private struct Shown: Equatable { let id: String; let gen: Int?; let build: OfferBuild?; let blob: OfferBlob? }
+    private func publishedLocked() -> [String: Shown] {
+        var out: [String: Shown] = [:]
+        for item in lockedItems { if let phone = item.publishedTo { out[phone] = Shown(id: item.id, gen: item.gen, build: item.build, blob: item.blob) } }
+        return out
     }
 
     private static func pruneHistoryIfNeeded(_ array: inout [StagedPromotion]) {
@@ -1407,7 +1951,8 @@ final class PromotionService: ObservableObject {
 
         // 1. Recover any `.promoting` items left behind if the app closed mid-transfer. An overlay or app the
         // phone was taking cannot finish: it failed, and the phone's card ends at its next hello.
-        for idx in normalized.indices where normalized[idx].state == .promoting {
+        // A published item keeps its state: the phone's next report settles it.
+        for idx in normalized.indices where normalized[idx].state == .promoting && normalized[idx].publishedTo == nil {
             if normalized[idx].kind != .osFull, let phoneKey = normalized[idx].targetPhoneKey {
                 normalized[idx].state = .failed
                 normalized[idx].lastError = "This Mac's app closed while \(normalized[idx].title) was installing. Send it again."
@@ -1423,7 +1968,7 @@ final class PromotionService: ObservableObject {
         // hello, the newest one per phone only (the phone holds one card).
         var owed: [String: Date] = [:]
         var newestOffer: [String: Int] = [:]
-        for idx in normalized.indices where normalized[idx].state == .offered {
+        for idx in normalized.indices where normalized[idx].state == .offered && normalized[idx].publishedTo == nil {
             if normalized[idx].kind == .osOverlay {
                 normalized[idx].state = .staged
                 normalized[idx].lastError = "This Mac’s app closed before \(normalized[idx].title) was built. Send it again."
@@ -1472,6 +2017,10 @@ final class PromotionService: ObservableObject {
             } else {
                 newestIdxBySlot[key] = idx
             }
+        }
+        for idx in normalized.indices where normalized[idx].publishedTo != nil && !normalized[idx].state.isActive {
+            normalized[idx].publishedTo = nil
+            changed = true
         }
 
         stateLock.lock()

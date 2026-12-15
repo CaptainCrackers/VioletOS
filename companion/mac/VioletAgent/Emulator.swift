@@ -5620,6 +5620,7 @@ private struct PromotionStagingPopover: View {
                 ? "Waiting until you keep the system you are trying, or restart your phone"
                 : "Waiting for \(destination(item)) to connect"
         case .offered:
+            if item.build?.state == "building" { return "Building for \(destination(item))…" }
             return host.physicalTenant?.ownerOSPhone?.tries == true && item.canTry == true
                 ? "Choose Install or Try it first on \(destination(item))" : "Continue on \(destination(item))"
         case .promoting: return promotions.progress[item.id]?.line(phone: destination(item)) ?? "Sending to \(destination(item))…"
