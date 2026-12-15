@@ -589,3 +589,32 @@ fn a_mac_name_is_shortened_between_characters() {
     }
     assert_eq!(prompt_name("\u{e9}", 1), "");
 }
+
+#[test]
+fn an_overlay_too_large_or_with_no_room_is_an_error_not_a_panic() {
+    // The 11.8 MB "Miniatures" overlay: read a piece at a time into one
+    // buffer reserved for its size, never grown or copied.
+    let file: Vec<u8> = (0..11_835_368u32).map(|n| n as u8).collect();
+    let mut pieces = 0;
+    let got = read_overlay(file.len() as u64, MAX_OVERLAY_BYTES, |at, len| {
+        pieces += 1;
+        assert!(len <= 64 << 10, "a piece of {len} bytes");
+        let at = at as usize;
+        Some(file[at..(at + len).min(file.len())].to_vec())
+    })
+    .expect("read");
+    assert!(got == file && got.capacity() == file.len() && pieces > 100);
+    // Over 16 MiB: refused before anything is read or reserved.
+    let unread = |_: u64, _: usize| -> Option<Vec<u8>> { panic!("read") };
+    let big = read_overlay(MAX_OVERLAY_BYTES as u64 + 1, MAX_OVERLAY_BYTES, unread).unwrap_err();
+    assert!(big.contains("larger than"), "{big}");
+    // No room in the heap for it: the answer the Agent reports, not an abort.
+    let none = read_overlay(1 << 62, usize::MAX, unread).unwrap_err();
+    assert!(none.starts_with("not enough memory"), "{none}");
+    // A file that ends early (or a failed read) is not taken for the overlay.
+    assert!(read_overlay(1000, MAX_OVERLAY_BYTES, |at, _| Some(if at < 500 { vec![1; 10] } else { Vec::new() })).is_err());
+    assert!(read_overlay(1000, MAX_OVERLAY_BYTES, |_, _| None).is_err());
+    // The runtime reads the staged and the persisted overlay this way.
+    let source = include_str!("../overlay.rs");
+    assert!(!source.contains("d.to_vec()"), "an overlay copied whole into the heap");
+}

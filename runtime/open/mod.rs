@@ -1348,6 +1348,10 @@ impl Runtime {
         if trusted_ui::screen_share_app_gone(app.pid) {
             let _ = self.fs.unlink("/tmp/.agent-screen", false);
         }
+        // The paired agent is started again behind Home (`keep_agent`).
+        if app.path == appstore::INSTALLER {
+            self.life.agent.ended(app.exit_code);
+        }
         if !app.new_hash && app.path == appstore::INSTALLER {
             trusted_ui::call(snapshot::process_ended(app.pid));
             let _ = self.fs.unlink(snapshot::PATH, false);
@@ -3263,6 +3267,45 @@ impl Runtime {
             if let Some(v) = lifecycle::heap_victim(&self.candidates(None)) {
                 self.close_for_memory(v, "runtime heap");
             }
+        }
+        self.keep_agent(now);
+    }
+
+    /// The paired agent runs behind Home for the Mac: when it has ended (a
+    /// fault, a runtime fault closing it, a close for memory, an exit) it is
+    /// started again the way first focus starts it, later each time, and
+    /// left down when it keeps ending (lifecycle.rs `Keeper`). Not while a
+    /// swap of it is under way, memory is short or nothing is paired.
+    fn keep_agent(&mut self, now: u64) {
+        let running = self.apps.iter().flatten().any(|a| a.path == appstore::INSTALLER);
+        let mut keep = core::mem::take(&mut self.life.agent);
+        let said = keep.tick(now, running, contain::STATE.recovered(), || {
+            let swapping = self.hotswap.pending.as_ref().is_some_and(|p| p.path == appstore::INSTALLER)
+                || self.hotswap.probation.contains_key(appstore::INSTALLER)
+                || self.overlay.pending.as_ref().is_some_and(|p| p.path == appstore::INSTALLER)
+                || self.overlay.probation.as_ref().is_some_and(|p| p.path == appstore::INSTALLER);
+            self.home_tried
+                && trusted_ui::opened()
+                && !swapping
+                && self.life.pressure == lifecycle::Pressure::Normal
+                && heap::HEAP.stats().1 >= heap::LOW_BYTES
+                && self.store.checking("agent").is_none()
+                && self.fs.stat(appstore::INSTALLER).is_some()
+                && self.agent_paired()
+        });
+        self.life.agent = keep;
+        match said {
+            lifecycle::Keep::Start => {
+                // A command Home left for the agent that ended is not its
+                // successor's (a stale "talk" would open the microphone).
+                self.ephemeral_settings.remove("agent.cmd");
+                match self.launch(appstore::INSTALLER, &[], None) {
+                    Ok(_) => log!("restarted the agent in the background"),
+                    Err(e) => log!("could not restart the agent: {}", e),
+                }
+            }
+            lifecycle::Keep::GiveUp => log!("agent: ended again and again, left down until it is opened"),
+            lifecycle::Keep::Nothing => {}
         }
     }
 

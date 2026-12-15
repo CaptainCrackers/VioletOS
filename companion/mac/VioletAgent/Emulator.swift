@@ -5541,7 +5541,7 @@ private struct PromotionStagingPopover: View {
                             notice = PromotionNotice(text: message, offerID: ok ? item.id : nil)
                         }
                     } label: {
-                        Text(online ? (failed ? "Retry" : "Send") : "Queue")
+                        Text(online ? (failed ? "Retry" : "Send") : "Send when connected")
                             .fixedSize().frame(height: 30)
                     }
                     .buttonStyle(PreviewActionStyle())
@@ -5562,7 +5562,8 @@ private struct PromotionStagingPopover: View {
                         : item.state == .trying ? "Remove from List. Your phone stays as it is." : "Remove from List")
                     .accessibilityLabel("Remove from List")
                     .accessibilityIdentifier("promotion.remove.\(item.id)")
-                } else if !active && item.state != .offered {
+                } else if !active {
+                    // (also an offer the phone has not answered: the owner is never stuck behind it)
                     Button { removing = item } label: {
                         Image(systemName: "minus.circle").font(.system(size: 15)).frame(width: 24, height: 28)
                     }

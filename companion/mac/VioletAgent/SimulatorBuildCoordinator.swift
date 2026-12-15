@@ -496,6 +496,8 @@ final class SimulatorBuildCoordinator {
                                 try? await Task.sleep(nanoseconds: 2_500_000_000)
                                 if Task.isCancelled { break }
                                 await MainActor.run {
+                                    // (not for an overlay removed, failed or ended on the phone meanwhile)
+                                    guard self.promotionService.stillSending(promotion.id) else { return }
                                     _ = self.promotionService.sendPhoneJSON?(phoneKey, [
                                         "t": "offer_status",
                                         "offer_id": promotion.id,
@@ -532,6 +534,11 @@ final class SimulatorBuildCoordinator {
 
                     // 5. Transition phone card inline to Installing and stream overlay_install -> 0x30 chunks -> overlay_install_end.
                     await MainActor.run {
+                        // Removed on the phone, or ended here, while it was built: none of it goes.
+                        guard self.promotionService.stillSending(promotion.id) else {
+                            done(false, self.promotionService.promotion(id: promotion.id)?.lastError ?? "Stopped on your phone.")
+                            return
+                        }
                         guard let tenant = host.tenants[phoneKey], tenant.online else {
                             done(false, "Violet phone went offline before the signed overlay could be streamed.")
                             return

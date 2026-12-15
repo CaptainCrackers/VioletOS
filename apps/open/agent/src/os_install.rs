@@ -551,6 +551,7 @@ impl Record {
             accepted: true,
             can_try: false,
             as_try: self.as_try,
+            tell_failed: false,
         }
     }
 
@@ -1026,6 +1027,8 @@ impl crate::Agent {
         }
         self.say_os_install();
         self.say_os_results();
+        // (an app or overlay that stopped while it was away: main.rs `stop_install`)
+        self.tell_install_failed();
         // (a tap while the Mac was away never reached it; `again`: one that did counts once)
         let tapped = self.staged_offer.as_ref().filter(|o| o.raw_kind == "os_full" && o.accepted && o.state == "building" && self.os_install.is_none());
         if let Some(o) = tapped {

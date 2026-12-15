@@ -1329,7 +1329,9 @@ impl Runtime {
 
     /// Start the Home app, if there is one. It stays running; "home" shows it.
     /// `agent`: also the paired agent behind it (at first focus; not after a
-    /// contained fault, mod.rs `recover`, where it may be running still).
+    /// contained fault, mod.rs `recover`, where it may be running still: if
+    /// it is not, mod.rs `keep_agent` starts it the same way, once the
+    /// supervisor's quiet period is over).
     pub fn start_home(&mut self, agent: bool) {
         if self.fs.stat(super::HOME_APP).is_none() {
             return;

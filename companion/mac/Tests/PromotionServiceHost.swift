@@ -347,7 +347,9 @@ private func runAll() throws {
     let rawSnap = PromotionStoreSnapshot(version: 1, nextLocalSeq: 3, items: [legacyDupOld, stuckPromoting])
     try enc.encode(rawSnap).write(to: hygieneDir.appendingPathComponent("staged-promotions.json"))
     let hygieneSvc = PromotionService(supportDirectory: hygieneDir)
-    try check(hygieneSvc.promotion(id: "stuck-1")?.state == .staged, "Stuck .promoting must recover to .staged on load()")
+    // (an overlay the phone was taking when the app closed cannot finish: it failed, and can be sent again)
+    try check(hygieneSvc.promotion(id: "stuck-1")?.state == .failed, "Stuck .promoting overlay must recover to .failed on load()")
+    try check(hygieneSvc.promotion(id: "stuck-1")?.waitingPhone == "phone-abc", "Its phone hears that at its hello")
     try check(hygieneSvc.promotion(id: "dup-old")?.state == .superseded, "Duplicate older active slot must be marked .superseded on load()")
     try check(hygieneSvc.activePromotions.count == 1, "Only 1 active item must remain for slot after load()")
 
@@ -542,8 +544,186 @@ private func runAll() throws {
     }
 
     try tryFirst()
+    try lateWordFromPhone()
+    try macAppRestartedMidSend()
+    try removedOfferTold()
+    try phoneWentAwayMidInstall()
+    try sendsOnlyWhatIsStillWanted()
 
     print("PromotionServiceHost: ALL PASSED")
+}
+
+/// A service on its own directory whose phone is online while `online` says so; it keeps what was sent.
+private final class Rig {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("rig-\(UUID().uuidString)")
+    var svc: PromotionService
+    var online = true
+    var heard: [[String: Any]] = []
+
+    init() {
+        svc = PromotionService(supportDirectory: dir)
+        wire()
+    }
+
+    deinit { try? FileManager.default.removeItem(at: dir) }
+
+    /// The app started again on the same directory.
+    func relaunch() {
+        svc = PromotionService(supportDirectory: dir)
+        wire()
+    }
+
+    func wire() {
+        svc.sendPhoneJSON = { [unowned self] _, o in
+            guard self.online else { return false }
+            self.heard.append(o)
+            return true
+        }
+        // The build streams it at once; the phone's word comes later.
+        svc.onExecuteAcceptedOffer = { _, _, _, done in done(true, "streamed") }
+    }
+
+    /// Staged, offered to a phone ("p" unless said) and accepted there.
+    func accepted(_ kind: PromotionKind, _ name: String, on phone: String = "p") throws -> String {
+        let id = svc.stage(kind: kind, targetName: name, title: name.capitalized, summary: "").id
+        _ = try svc.offerToPhone(id: id, phoneKey: phone, macName: "Mac", isPhoneOnline: true)
+        svc.handlePhoneMessage(["t": "accept_offer", "offer_id": id], fromPhoneKey: phone)
+        return id
+    }
+
+    func says(_ o: [String: Any]) { svc.handlePhoneMessage(o, fromPhoneKey: "p") }
+
+    func status(_ id: String, _ state: String, _ pct: Int = 0) {
+        says(["t": "offer_status", "offer_id": id, "state": state, "pct": pct])
+    }
+
+    func state(_ id: String) -> PromotionState? { svc.promotion(id: id)?.state }
+
+    /// What the phone heard ending `id`.
+    func ends(_ id: String) -> [String] {
+        heard.filter { $0["t"] as? String == "offer_status" && $0["offer_id"] as? String == id }.compactMap { $0["state"] as? String }
+    }
+}
+
+/// Word from the phone still on its way after a draft was removed, installed or replaced brings nothing back.
+private func lateWordFromPhone() throws {
+    let rig = Rig()
+    let overlay = try rig.accepted(.osOverlay, "miniatures")
+    rig.status(overlay, "installing", 50)
+    try check(rig.state(overlay) == .promoting, "Installing")
+    rig.says(["t": "dismiss_offer", "offer_id": overlay])
+    rig.status(overlay, "installing", 95)
+    try check(rig.state(overlay) == .dismissed, "A late installing must not bring a removed overlay back: \(String(describing: rig.state(overlay)))")
+    rig.status(overlay, "failed")
+    try check(rig.state(overlay) == .dismissed, "Nor a late failure: \(String(describing: rig.state(overlay)))")
+
+    // The build ending after the owner removed it does not bring it back as failed, nor tells the phone.
+    rig.heard = []
+    rig.svc.fail(id: overlay, phoneKey: "p", reason: "Stopped on your phone.")
+    try check(rig.state(overlay) == .dismissed && rig.ends(overlay).isEmpty, "A removed draft stays removed when its build ends")
+    rig.svc.markFailed(id: overlay, error: "x")
+    try check(rig.state(overlay) == .dismissed, "markFailed leaves a removed draft alone")
+
+    let app = try rig.accepted(.app, "notes")
+    try check(rig.state(app) == .promoted, "An app is installed")
+    rig.status(app, "installing", 40)
+    try check(rig.state(app) == .promoted, "A late installing leaves an installed app alone")
+
+    // What the phone really has still counts.
+    let again = try rig.accepted(.osOverlay, "clock")
+    rig.says(["t": "dismiss_offer", "offer_id": again])
+    rig.status(again, "installed", 100)
+    try check(rig.state(again) == .promoted, "The phone has it after all")
+}
+
+/// The app quit while an overlay was going to the phone: it comes back failed, and the phone's card ends at its hello.
+private func macAppRestartedMidSend() throws {
+    let rig = Rig()
+    let overlay = try rig.accepted(.osOverlay, "miniatures")
+    rig.status(overlay, "installing", 90)
+    rig.online = false
+    rig.relaunch()
+    let back = rig.svc.promotion(id: overlay)
+    try check(back?.state == .failed && back?.lastError?.isEmpty == false,
+              "After a restart the overlay is failed with a reason: \(String(describing: back?.state))")
+    try check(!rig.svc.activePromotions.contains { [.offered, .promoting, .queued].contains($0.state) }, "Nothing holds up the next send")
+    rig.online = true
+    rig.heard = []
+    _ = rig.svc.flushQueuedOffers(forPhoneKey: "p", macName: "Mac")
+    try check(rig.ends(overlay) == ["failed"], "The phone hears it ended: \(rig.ends(overlay))")
+    _ = rig.svc.flushQueuedOffers(forPhoneKey: "p", macName: "Mac")
+    try check(rig.ends(overlay) == ["failed"], "Only once: \(rig.ends(overlay))")
+}
+
+/// The phone went away while it took an overlay (its Agent died at 90%): the draft fails here so it can be
+/// sent again, nothing else waits behind it, and the phone's card ends once it is back.
+private func phoneWentAwayMidInstall() throws {
+    let rig = Rig()
+    let overlay = try rig.accepted(.osOverlay, "miniatures")
+    rig.status(overlay, "installing", 90)
+    try check(rig.state(overlay) == .promoting, "Installing")
+    let system = try rig.accepted(.osFull, "os")
+    try check(rig.state(system) == .promoting, "A whole system on its way")
+    let other = try rig.accepted(.osOverlay, "elsewhere", on: "q")
+
+    rig.online = false
+    let ended = rig.svc.phoneLeft("p")
+    try check(ended == [overlay], "Only the overlay for that phone ends: \(ended)")
+    let failed = rig.svc.promotion(id: overlay)
+    try check(failed?.state == .failed && failed?.lastError == "Your phone went away while Miniatures was installing. Send it again.",
+              "Failed, saying why: \(String(describing: failed?.lastError))")
+    try check(rig.state(system) == .promoting, "OwnerOSInstaller keeps the whole system")
+    try check(rig.state(other) == .promoting, "Another phone's send goes on")
+    try check(!rig.svc.stillSending(overlay), "Nothing more goes for it")
+
+    rig.online = true
+    rig.heard = []
+    _ = rig.svc.flushQueuedOffers(forPhoneKey: "p", macName: "Mac")
+    try check(rig.ends(overlay) == ["failed"], "The phone's card ends at its hello: \(rig.ends(overlay))")
+    _ = rig.svc.flushQueuedOffers(forPhoneKey: "p", macName: "Mac")
+    try check(rig.ends(overlay) == ["failed"], "Only once: \(rig.ends(overlay))")
+
+    // Sent again: it is offered anew, and no old word ends the new card.
+    rig.heard = []
+    _ = try rig.svc.offerToPhone(id: overlay, phoneKey: "p", macName: "Mac", isPhoneOnline: true)
+    try check(rig.state(overlay) == .offered && rig.ends(overlay).isEmpty, "Offered again")
+}
+
+/// The overlay build checks the draft before each word and before it streams the overlay.
+private func sendsOnlyWhatIsStillWanted() throws {
+    let rig = Rig()
+    let overlay = try rig.accepted(.osOverlay, "miniatures")
+    try check(rig.svc.stillSending(overlay), "Accepted: it goes")
+    rig.says(["t": "dismiss_offer", "offer_id": overlay])
+    try check(!rig.svc.stillSending(overlay), "Removed on the phone: it does not")
+    rig.status(overlay, "installing", 95)
+    try check(!rig.svc.stillSending(overlay), "Nor after late word from the phone")
+    try check(!rig.svc.stillSending("long gone"), "Nor what this Mac no longer lists")
+}
+
+/// An offer the owner removes here before the phone answered: its card on the phone ends.
+private func removedOfferTold() throws {
+    let rig = Rig()
+    let id = rig.svc.stage(kind: .osOverlay, targetName: "miniatures", title: "Miniatures", summary: "").id
+    _ = try rig.svc.offerToPhone(id: id, phoneKey: "p", macName: "Mac", isPhoneOnline: true)
+    rig.online = false
+    rig.svc.revert(id: id)
+    try check(rig.state(id) == .dismissed, "Removed")
+    rig.online = true
+    rig.heard = []
+    _ = rig.svc.flushQueuedOffers(forPhoneKey: "p", macName: "Mac")
+    try check(rig.ends(id) == ["cleared"], "The phone's card ends at its hello: \(rig.ends(id))")
+
+    // So too a whole system it was offered: Remove shows for it as well.
+    let system = rig.svc.stage(kind: .osFull, targetName: "os", title: "System", summary: "").id
+    _ = try rig.svc.offerToPhone(id: system, phoneKey: "p", macName: "Mac", isPhoneOnline: true)
+    rig.online = false
+    rig.svc.revert(id: system)
+    rig.online = true
+    rig.heard = []
+    _ = rig.svc.flushQueuedOffers(forPhoneKey: "p", macName: "Mac")
+    let cancels = rig.heard.filter { $0["t"] as? String == "os_cancel" && $0["offer_id"] as? String == system }
+    try check(cancels.count == 1, "The phone's system card ends at its hello: \(rig.heard)")
 }
 
 /// A whole system the phone's owner tries first: shown until it is kept or the phone went back.

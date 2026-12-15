@@ -3034,6 +3034,8 @@ final class AgentModel: ObservableObject {
                 shield.setEnabled(false)
                 disconnectPublisher()
                 cutOffInstalls()
+                // An overlay on its way cannot finish now: it fails so it can be sent again, and the phone hears it at its hello.
+                if let key = phone?.key { host.promotionService.phoneLeft(key) }
                 if !overlayStatusWaiters.isEmpty {
                     let waiters = overlayStatusWaiters
                     overlayStatusWaiters.removeAll()
@@ -3642,6 +3644,21 @@ final class AgentModel: ObservableObject {
         return true
     }
 
+    /// The phone's owner removed an overlay: what of it has not left yet stays here. Its pieces carry no
+    /// offer id, so they go by where they sit: after its `overlay_install` (or from the front, once that left),
+    /// through its `overlay_install_end`.
+    private func dropOverlay(_ offerId: String) {
+        func names(_ t: String) -> (UInt8, Data) -> Bool {
+            { kind, body in
+                guard kind == 0x10, let o = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else { return false }
+                return o["t"] as? String == t && o["offer_id"] as? String == offerId
+            }
+        }
+        if link.dropBulkRun(from: names("overlay_install"), through: names("overlay_install_end")) {
+            log("overlay_install \(offerId.prefix(8)) dismissed: its pieces not yet sent stay here")
+        }
+    }
+
     /// What OwnerOSInstaller needs of this phone's link.
     var ownerOSLink: OwnerOSInstaller.Link {
         OwnerOSInstaller.Link(
@@ -3664,6 +3681,10 @@ final class AgentModel: ObservableObject {
     private func phoneMessage(_ o: [String: Any]) {
         switch o["t"] as? String {
         case "accept_offer", "dismiss_offer", "offer_status":
+            if o["t"] as? String == "dismiss_offer", let id = o["offer_id"] as? String,
+               host.promotionService.promotion(id: id)?.kind == .osOverlay {
+                dropOverlay(id)
+            }
             let arch = phoneArch ?? phone?.architecture ?? "aarch64"
             host.promotionService.handlePhoneMessage(o, fromPhoneKey: phone?.key, targetArch: arch)
             if let key = phone?.key { host.ownerOS.receive(o, phoneKey: key) }

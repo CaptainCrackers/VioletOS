@@ -202,6 +202,35 @@ pub struct BootReconcilePlan {
     pub to_mount: Vec<String>,
 }
 
+/// Bytes of an overlay file read at a time (`read_overlay`).
+const READ_PIECE: usize = 64 << 10;
+
+/// The whole of an overlay file of `size` bytes, read a piece at a time
+/// (`read_at(offset, len)`) into one buffer reserved for it up front, so
+/// it is never grown or copied. A file over `limit` (MAX_OVERLAY_BYTES), or
+/// one the runtime's heap has no room for, is an error the caller answers
+/// with: not the failed allocation that would take the runtime down with
+/// the app it was serving. So is a file that ends early.
+pub fn read_overlay(size: u64, limit: usize, mut read_at: impl FnMut(u64, usize) -> Option<Vec<u8>>) -> Result<Vec<u8>, &'static str> {
+    let size = match usize::try_from(size) {
+        Ok(n) if n <= limit => n,
+        _ => return Err("overlay binary is larger than 16 MiB"),
+    };
+    let mut out = Vec::new();
+    if out.try_reserve_exact(size).is_err() {
+        return Err("not enough memory for the overlay");
+    }
+    while out.len() < size {
+        let want = (size - out.len()).min(READ_PIECE);
+        let piece = read_at(out.len() as u64, want).ok_or("overlay binary could not be read")?;
+        if piece.is_empty() || piece.len() > want {
+            return Err("overlay binary changed while it was read");
+        }
+        out.extend_from_slice(&piece);
+    }
+    Ok(out)
+}
+
 pub fn app_path(name: &str) -> String {
     format!("/apps/{}", name)
 }
@@ -1005,10 +1034,10 @@ mod runtime_impl {
                 let path = app_path(&app);
                 let Some(meta) = self.overlay.active.get(&path).map(|a| a.meta.clone()) else { continue };
                 let bin_path = binary_store_path(&app);
-                let bytes = self.fs.with(&bin_path, |d| d.to_vec());
+                let bytes = self.overlay_read(&bin_path);
                 let is_builtin = self.fs.local().has_image_app(&app);
                 let ok = match bytes {
-                    Some(buf) => {
+                    Ok(buf) => {
                         match self.overlay.verify_persisted(&meta, &buf, Arch::current(), is_builtin, sentinel::sha256, verify_p256) {
                             Ok(()) => self.fs.local_mut().replace_layer_vec(&path, buf),
                             Err(e) => {
@@ -1017,8 +1046,8 @@ mod runtime_impl {
                             }
                         }
                     }
-                    None => {
-                        log!("overlay: missing persisted binary for {}, reverting to stock", app);
+                    Err(e) => {
+                        log!("overlay: persisted binary for {}: {}, reverting to stock", app, e);
                         false
                     }
                 };
@@ -1034,6 +1063,27 @@ mod runtime_impl {
             if dirty {
                 self.overlay_save_state();
             }
+        }
+
+        /// A staged or persisted overlay, whole (`read_overlay`), leaving the
+        /// heap at least LOW_BYTES for everything else.
+        fn overlay_read(&self, path: &str) -> Result<Vec<u8>, &'static str> {
+            let size = match self.fs.stat(path) {
+                Some(st) if st.mode & super::super::fs::S_IFMT != super::super::fs::S_IFDIR => st.size,
+                _ if path.ends_with(".overlay-staging") => return Err("staged overlay binary not found"),
+                _ => return Err("missing"),
+            };
+            // Before the buffer is reserved, not after: the pieces read into
+            // it are allocated too, and must not find the heap empty.
+            let free = super::super::heap::HEAP.stats().1;
+            if usize::try_from(size).map_or(true, |n| free < n.saturating_add(super::super::heap::LOW_BYTES)) {
+                return Err(if size > MAX_OVERLAY_BYTES as u64 { "overlay binary is larger than 16 MiB" } else { "not enough memory for the overlay" });
+            }
+            let bytes = read_overlay(size, MAX_OVERLAY_BYTES, |at, len| self.fs.read_at(path, at, len))?;
+            if super::super::heap::HEAP.stats().1 < super::super::heap::LOW_BYTES {
+                return Err("not enough memory for the overlay");
+            }
+            Ok(bytes)
         }
 
         /// Called on warm restart of OPEN_RT after a fault.
@@ -1247,8 +1297,13 @@ mod runtime_impl {
                         return format!("error {}\n", OverlayError::Busy.as_str());
                     }
                     let staged = staging_path(&caller_path);
-                    let Some(bytes) = self.fs.with(&staged, |d| d.to_vec()) else {
-                        return String::from("error staged overlay binary not found\n");
+                    let bytes = match self.overlay_read(&staged) {
+                        Ok(bytes) => bytes,
+                        Err(e) => {
+                            // Not left on /data: the next send stages it afresh.
+                            let _ = self.fs.unlink(&staged, false);
+                            return format!("error {}\n", e);
+                        }
                     };
                     let _ = self.fs.unlink(&staged, false);
                     let is_builtin = self.fs.local().has_image_app(app_name);
