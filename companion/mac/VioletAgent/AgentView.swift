@@ -22,6 +22,7 @@ struct AgentScreen: View {
     private var live: LiveRun? {
         state.live ?? pending.map { LiveRun(detail: "Thinking", started: $0, steps: []) }
     }
+    @State private var missionPages: [String: Int] = [:]
     @State private var sendFeedback: String?
     @State private var revealed: String?
     @StateObject private var dictation = Dictation()
@@ -217,9 +218,15 @@ struct AgentScreen: View {
             VStack(spacing: 0) {
                 // a mission's card stays at the top, under the bar, while the conversation scrolls under it
                 if let mission = state.mission {
-                    MissionBanner(mission: mission, builds: state.items.compactMap {
-                        if case .build(let b) = $0.kind { return b } else { return nil }
-                    })
+                    let hasPlan = state.items.contains { item in
+                        if case .plan = item.kind { return true }
+                        return false
+                    }
+                    MissionBanner(mission: mission, planning: live != nil || state.streaming != nil,
+                                  hasPlan: hasPlan, builds: state.items.compactMap {
+                                      if case .build(let b) = $0.kind { return b }
+                                      return nil
+                                  })
                     .padding(.top, 58)
                     .padding(.bottom, 4)
                     .frame(maxWidth: Violet.column)
@@ -425,7 +432,7 @@ struct AgentScreen: View {
                 YourMessage(text: text).transition(.lift)
             } else if let result = MissionPage(id: item.id) {
                 turn(anchor: ringAt == item.id && !state.readOnly) {
-                    MissionChoices(result: result, send: takeOn, focusDraft: { focused = true })
+                    MissionChoices(result: result, send: takeOn, focusDraft: { focused = true }, browsing: $missionPages[item.id])
                         .padding(.horizontal, textInset)
                 }
             } else {
@@ -489,6 +496,10 @@ struct AgentScreen: View {
     private func tryAgain() {
         for item in state.items.reversed() {
             if case .message(let user, let text, _, _) = item.kind, user {
+                if let mission = state.mission, mission.kind != .apps, text == mission.request, let start = actions.startSystemMission {
+                    if !start(mission) { sendFeedback = refusal }
+                    return
+                }
                 if !sendNow(text, images: actions.retryImages(item.id)) { withAnimation(Violet.spring) { sendFeedback = refusal } }
                 return
             }
@@ -527,9 +538,16 @@ struct AgentScreen: View {
     }
 
     private func send() {
-        let previous = state.items.last.flatMap { MissionPage(id: $0.id)?.category }
+        let previous = state.items.last.flatMap { MissionPage(id: $0.id) }
+        if requestMissions != nil, files.isEmpty, !state.readOnly,
+           let selected = MissionCatalog.shared.selection(draft, after: previous, browsing: state.items.last.flatMap { missionPages[$0.id] }) {
+            draft = ""
+            sendFeedback = nil
+            takeOn(selected)
+            return
+        }
         if let requestMissions, files.isEmpty, !state.readOnly,
-           let category = MissionQuery.parse(draft, following: previous) {
+           let category = MissionQuery.parse(draft, following: previous?.category) {
             requestMissions(draft.trimmingCharacters(in: .whitespacesAndNewlines), category)
             draft = ""
             sendFeedback = nil
@@ -1410,6 +1428,8 @@ private struct SoftEdges: ViewModifier {
 /// The mission a chat took on, at the top of it: a flag, what it is and what it is worth, and where it stands.
 private struct MissionBanner: View {
     let mission: Mission
+    let planning: Bool
+    let hasPlan: Bool
     let builds: [BuildCardState]
 
     var body: some View {
@@ -1455,7 +1475,9 @@ private struct MissionBanner: View {
             }
         }
         if mission.openEnded { return "Choosing the idea" }
-        return mission.kind == .apps ? "Starting" : "Planning"
+        if mission.kind == .apps { return "Starting" }
+        if planning { return hasPlan ? "Working" : "Planning" }
+        return hasPlan ? "Plan ready" : "Mission"
     }
 }
 

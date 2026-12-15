@@ -56,6 +56,7 @@ enum MacChatHost {
         account("ada")
         turnHandoff()
         missionWriter()
+        missionPlan()
         imageAndPlan()
         steerRefused()
         steersRefusedInOrder()
@@ -100,6 +101,25 @@ enum MacChatHost {
         c.newChat()
         check(c.activePlan.isEmpty, "clears the active plan on reset")
         check(c.retryImages(for: line).isEmpty, "New chat clears image selections")
+    }
+
+    private static func missionPlan() {
+        clear()
+        let c = chat("mission-plan")
+        let request = "Build File Safety (mission #42)."
+        let message = QueuedMessage(text: request, missionContext: "Reference only — file checks for issue 42")
+        check(c.send(message), "a selected mission starts before the model is ready")
+        same(c.activity, "Planning", "immediate planning feedback")
+        wait("mission plan steps") { c.activePlan.count == 3 }
+        check(c.lines.first?.text == request, "the issue context is not displayed in chat")
+        wait("mission plan completion") { !c.inTurn }
+        same(asked().count, 1, "the mission is submitted exactly once")
+        check(asked().first?.contains("file checks for issue 42") == true, "the model receives the goal")
+        same(c.lines.last?.plan, ["Review the issue", "Make the change", "Test in Preview"], "live steps survive the turn")
+        check(c.lines.last?.proposal == nil, "system missions never request another Build click")
+        same(c.lines.last?.text, "I’ll check file access first.", "no control lines in the answer")
+        c.newChat()
+        clear()
     }
 
     private static func missionWriter() {
@@ -485,6 +505,17 @@ enum MacChatHost {
                     note("item/agentMessage/delta", ["itemId": "i\(getpid())-\(n)", "delta": "First reply"])
                     item("First reply")
                     usleep(700_000)
+                    end("completed")
+                    continue
+                }
+                if text.hasPrefix("Build File Safety (mission #42)") {
+                    note("turn/plan/updated", ["turnId": "u\(n)", "plan": [
+                        ["step": "Review the issue", "status": "inProgress"],
+                        ["step": "Make the change", "status": "pending"],
+                        ["step": "Test in Preview", "status": "pending"]
+                    ]])
+                    usleep(250_000)
+                    item("I’ll check file access first.\nBUILD: File Safety | irrelevant app")
                     end("completed")
                     continue
                 }

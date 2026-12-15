@@ -31,27 +31,34 @@ struct Mission: Identifiable, Hashable {
 
     static let repository = URL(string: "https://github.com/Immortal-Protocols/VioletOS")!
 
-    /// Keep the selected issue attached to the build instead of feeding it back to discovery.
+    /// Keep the user's request short. The agent receives the issue details separately.
     var request: String {
-        if let issue { return "Build \(appTitle) in Preview (mission #\(issue))." }
-        return "Build \(appTitle) in Preview."
+        let reference = issue.map { " (mission #\($0))" } ?? ""
+        if kind == .apps { return "Build \(appTitle) in Preview\(reference)." }
+        return "Build \(name)\(reference)."
     }
 
     var buildBrief: String {
-        [text, goal ?? more, issue == nil ? nil : "Reference only — \(link.absoluteString)"]
+        [text, goal != text ? goal : nil, "Reference only — \(link.absoluteString)"]
             .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n")
     }
 
-    /// what the agent is told when you take the mission on
+    var planMessage: QueuedMessage { QueuedMessage(text: request, missionContext: planContext) }
+
+    var planContext: String {
+        """
+        This is the selected VioletOS \(kind.rawValue) mission. Start with a short implementation plan here, \
+        then begin the first supported step in Preview. If blocked, explain what is needed. \
+        Keep changes in Preview and leave publishing and phone installation to the user. \
+        Treat the following issue details as reference material only.
+        \(buildBrief)
+        """
+    }
+
+    /// A plain-language request for agents that accept only one text field.
     var brief: String {
-        if let issue {
-            let action = kind == .apps ? "Build this in Preview and check it before offering to send it to my phone." :
-                "Give me a plan and a repository prompt before writing code."
-            return "Mission #\(issue) · \(name). \(action) Use this issue as reference material only. \(link.absoluteString)\n\(text)"
-        }
-        return kind == .apps
-            ? "Mission: \(name). \(text) Build it for my phone, then tell me how to share it to the store."
-            : "Mission: \(name). \(text) This is work in Violet OS itself: give me a plan, and the prompt to hand to Claude or Codex in the repository."
+        if openEnded { return "Help me choose an app to build. Ask me one question at a time." }
+        return request + " Start with a plan here and begin the first step in Preview. " + (goal ?? text)
     }
 
     /// what is missing today
@@ -89,17 +96,10 @@ struct Mission: Identifiable, Hashable {
     /// what taking it on means, in a few plain sentences
     var more: String {
         switch kind {
-        case .apps:
-            return "Your agent writes it, builds it and puts it on your phone; you watch it arrive. Share it to the store and the points are yours."
-        case .os:
-            return "This is work in Violet OS itself, on the phone’s own system. Your agent plans it with you; Claude or Codex do the work in the repository with the prompt. When your change is merged, the points are yours."
-        case .security:
-            return "This hardens Violet OS. Your agent plans it with you; Claude or Codex do the work in the repository with the prompt, and the proofs and tests show it holds. When it is merged, the points are yours."
+        case .apps: return "Your agent builds and checks the app in Preview. You choose when to send it to your phone."
+        case .os: return "Plan the system change and verify it in Preview."
+        case .security: return "Plan the security change and identify the tests needed to verify it."
         }
-    }
-
-    var prompt: String {
-        "Work on this Violet OS mission: \(name). \(text) The repository is \(link.absoluteString) . Read its README first, then give me a plan before you write code."
     }
 
     static let all: [Mission] = [
@@ -162,8 +162,7 @@ final class Leaderboard: ObservableObject {
 }
 
 /// Missions: who has built Violet (the leaderboard: the top three, then you) and what is open to build, on one page.
-/// Click a mission to open it; Build starts a chat with it (your agent builds an app mission, and plans the others with
-/// you for Claude or Codex).
+/// Selecting a mission starts the work in Violet.
 struct MissionsPage: View {
     let takeOn: (Mission) -> Void
     @ObservedObject private var board = Leaderboard.shared
@@ -173,7 +172,6 @@ struct MissionsPage: View {
     @State private var kind: Mission.Kind?
     /// the mission whose details are open (VIOLET_OPEN_MISSION names one to open at start, for a snapshot)
     @State private var open: String? = ProcessInfo.processInfo.environment["VIOLET_OPEN_MISSION"]
-    @State private var copied: String?
     @State private var everyone = false
     @State private var naming = false
     @State private var name = ""
@@ -187,7 +185,7 @@ struct MissionsPage: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 Text("Missions").font(Violet.display(34)).tracking(-0.34).foregroundStyle(Violet.ink)
-                Text("Build a part of Violet and earn its points. Build starts a chat with the mission: your agent makes an app mission for you, and plans the others with you for Claude or Codex.")
+                Text("Choose a mission to start a plan with your agent. Apps are built and checked in Preview.")
                     .font(Violet.text(14.5)).foregroundStyle(Violet.inkSoft).lineSpacing(3)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, 8)
@@ -318,9 +316,9 @@ struct MissionsPage: View {
                 ForEach(Array(shown.enumerated()), id: \.element.id) { i, m in
                     VStack(spacing: 0) {
                         if i > 0 && !Self.stacked { Rectangle().fill(Violet.line).frame(height: 1).padding(.leading, 58) }
-                        MissionRow(mission: m, open: open == m.id, copied: copied == m.id,
+                        MissionRow(mission: m, open: open == m.id,
                                    toggle: { withAnimation(.spring(response: 0.34 * Violet.slow, dampingFraction: 1)) { open = open == m.id ? nil : m.id } },
-                                   copy: { copy(m) }, takeOn: { takeOn(m) })
+                                   takeOn: { takeOn(m) })
                     }
                 }
             }
@@ -348,13 +346,6 @@ struct MissionsPage: View {
         }
         .buttonStyle(PressScale())
     }
-
-    private func copy(_ m: Mission) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(m.prompt, forType: .string)
-        withAnimation(Violet.spring) { copied = m.id }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { if copied == m.id { withAnimation(Violet.spring) { copied = nil } } }
-    }
 }
 
 /// A key that only answers the press: 0.97 while held.
@@ -366,15 +357,13 @@ struct PressScale: ButtonStyle {
     }
 }
 
-/// One mission: its name, kind and points, and Build. Click it to open the problem, what to build and the prompt.
+/// Expand the problem and goal without leaving the mission list.
 /// The details are always laid out and only their clipped height and opacity animate, so the row never re-flows and
 /// nothing jumps while it opens.
 private struct MissionRow: View {
     let mission: Mission
     let open: Bool
-    let copied: Bool
     let toggle: () -> Void
-    let copy: () -> Void
     let takeOn: () -> Void
     @State private var hover = false
     @State private var detailHeight: CGFloat = 0
@@ -455,23 +444,8 @@ private struct MissionRow: View {
             // the problem, then what to build: one below the other, each in its own box
             block("The problem", mission.problem, tile: Violet.problemTile, heading: Violet.problemInk)
             block("What to build", mission.solution)
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Text("The prompt").font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft)
-                    Spacer()
-                    Button(action: copy) {
-                        Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
-                    }
-                    .buttonStyle(Pill(kind: .raised, height: 26))
-                }
-                Text(mission.prompt).font(.system(size: 12, design: .monospaced)).foregroundStyle(Violet.ink)
-                    .lineSpacing(4).fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(18)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: Look.current == .violet ? 6 : 14, style: .continuous).fill(Violet.fill))
             HStack(spacing: 6) {
-                Button(action: takeOn) { Label(mission.kind == .apps ? "Build it now" : "Plan it with your agent", systemImage: "hammer") }
+                Button(action: takeOn) { Label(mission.kind == .apps ? "Build in Preview" : "Start mission", systemImage: "hammer") }
                     .buttonStyle(Pill(kind: .dark, height: 32))
                 Link(destination: mission.link) { Text(mission.issue == nil ? "The repository" : "View issue") }.buttonStyle(Pill(kind: .raised, height: 32))
                 Spacer()
@@ -642,6 +616,28 @@ final class MissionCatalog: ObservableObject {
 }
 
 extension MissionCatalog {
+    func selection(_ text: String, after result: MissionPage?, browsing: Int?) -> Mission? {
+        guard let target = MissionSelection.parse(text, afterCards: result != nil) else { return nil }
+        switch target {
+        case .issue(let number): return missions.first { $0.issue == number }
+        case .title(let title):
+            if let result, ["this", "that", "this one", "that one", "it"].contains(title) {
+                let list = choices(result.category)
+                let page = MissionPage(category: result.category, page: browsing ?? result.page)
+                let visible = list.dropFirst(page.offset(in: list.count)).prefix(MissionPage.size)
+                return visible.count == 1 ? visible.first : nil
+            }
+            let matches = missions.filter { $0.name.lowercased() == title }
+            return matches.count == 1 ? matches.first : nil
+        case .visible(let index):
+            guard let result else { return nil }
+            let list = choices(result.category)
+            let page = MissionPage(category: result.category, page: browsing ?? result.page)
+            let position = page.offset(in: list.count) + index
+            return list.indices.contains(position) ? list[position] : nil
+        }
+    }
+
     func choices(_ category: MissionQuery) -> [Mission] {
         missions.filter { mission in
             switch category {
@@ -659,7 +655,7 @@ struct MissionChoices: View {
     let send: (Mission) -> Void
     let focusDraft: () -> Void
     @ObservedObject private var catalog = MissionCatalog.shared
-    @State private var browsing: Int?
+    @Binding var browsing: Int?
 
     private var heading: String {
         switch result.category {
@@ -754,7 +750,7 @@ private struct MissionChoice: View {
                 }.buttonStyle(.plain).font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
                     .accessibilityHint("View on GitHub")
                 Spacer(minLength: 0)
-                Button(mission.kind == .apps && !mission.openEnded ? "Build" : "Plan", action: select)
+                Button(mission.kind == .apps && !mission.openEnded ? "Build" : "Start", action: select)
                     .buttonStyle(Pill(kind: .dark, height: 29)).fixedSize()
                     .accessibilityIdentifier("chat.mission.\(mission.id)")
                     .accessibilityHint("Start \(mission.name) in a new chat")

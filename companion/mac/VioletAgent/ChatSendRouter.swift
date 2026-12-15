@@ -81,6 +81,8 @@ struct QueuedMessage: Identifiable, Equatable {
     /// it was sent, and the agent never got it
     var takenBack = false
     var images: [String] = []
+    /// Reference material for this turn only. Keep the visible request short.
+    var missionContext: String? = nil
 }
 
 extension Array where Element == QueuedMessage {
@@ -630,6 +632,42 @@ struct PinnedBuildLayout {
         let room = max(0, height - 140 - (hasProblem ? 32 : 0))
         compact = room < Double(count * 68)
         visible = !compact || room >= Double(count * 38) ? count : max(0, Int((room - 34) / 38))
+    }
+}
+
+/// Resolve only explicit build requests. A question or an ambiguous choice
+/// must never start a build. Ordinals refer to the cards actually on screen.
+enum MissionSelection: Equatable {
+    case issue(Int), visible(Int), title(String)
+
+    static func parse(_ text: String, afterCards: Bool) -> Self? {
+        var words = text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: ".!?"))
+            .split(whereSeparator: \.isWhitespace).map(String.init)[...]
+        if words.first == "please" { words = words.dropFirst() }
+        if ["can", "could", "would"].contains(words.first), words.dropFirst().first == "you" {
+            words = words.dropFirst(2)
+        }
+        if words.first == "please" { words = words.dropFirst() }
+        guard let verb = words.first, ["build", "start", "implement"].contains(verb) else { return nil }
+        words = words.dropFirst()
+        if words.first == "the" { words = words.dropFirst() }
+        if words.last == "please" { words = words.dropLast() }
+        let qualified = words.first == "mission" || words.last == "mission"
+        if words.first == "mission" { words = words.dropFirst() }
+        if words.last == "mission" { words = words.dropLast() }
+        if words.count == 1, let word = words.first, word.hasPrefix("#") || qualified,
+           let number = Int(word.hasPrefix("#") ? word.dropFirst() : word[...]), number > 0 {
+            return .issue(number)
+        }
+        guard !words.isEmpty, afterCards || qualified else { return nil }
+        let target = words.joined(separator: " ")
+        if afterCards {
+            let ordinal = words.last == "one" && words.count > 1 ? words.dropLast().joined(separator: " ") : target
+            if let index = ["first", "second", "third"].firstIndex(of: ordinal) { return .visible(index) }
+            if let index = ["1st", "2nd", "3rd"].firstIndex(of: ordinal) { return .visible(index) }
+        }
+        return .title(target)
     }
 }
 

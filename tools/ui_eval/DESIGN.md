@@ -25,7 +25,7 @@ Currently only 3 identifiers exist in the entire Mac app (`Shield/ShieldView.swi
 | `Sidebar.swift` | Chat history | `"sidebar.chat_history"` | Scroll this region while the build rows and Chats heading stay in place |
 | `AgentView.swift` | Live status | `"chat.activity"` | Alongside the current ring |
 | `Missions.swift` | Mission result | `"chat.mission.\(mission.id)"` | Starts the selected app or plan |
-| `Sidebar.swift` | Sidebar New Chat button | `"sidebar.new_chat"` | Already has `.accessibilityLabel("New chat")` |
+| `Sidebar.swift` | Chats heading | `"sidebar.chats_heading"` | Fixed above history, with New chat in the main navigation |
 | `Sidebar.swift` | Current chat row | `"sidebar.chat.current"` | `place = .current` |
 | `Sidebar.swift` | Device chat group header | `"sidebar.group.\(group.key)"` | `emulator` vs `physical:...` |
 | `Sidebar.swift` | Non-default live device chat row | `"sidebar.live_device.\(group.key)"` | Physical phone live turn |

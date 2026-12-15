@@ -169,6 +169,7 @@ struct ConversationActions {
     var stopBuild: (String) -> Void = { _ in }
     /// Direct build and retry commands never edit the composer.
     var startAppMission: ((Mission) -> Bool)?
+    var startSystemMission: ((Mission) -> Bool)?
     var retryBuild: (String) -> Bool = { _ in false }
     var approve: (String, Bool) -> Void = { _, _ in }
     var deny: (String) -> Void = { _ in }
@@ -598,6 +599,7 @@ struct LiveConversation: View {
         var a = ConversationActions()
         if useMac {
             a.send = { mac.send($0) }
+            a.startSystemMission = { mac.send($0.planMessage) }
             a.sendImages = { mac.send($0, images: $1) }
             a.retryImages = { mac.retryImages(for: $0) }
             a.queueImages = { mac.queue($0, images: $1) }
@@ -1033,6 +1035,7 @@ struct MacConversation: View {
     private var actions: ConversationActions {
         var a = ConversationActions()
         a.send = { chat.send($0) }
+        a.startSystemMission = { chat.send($0.planMessage) }
         a.sendImages = { chat.send($0, images: $1) }
         a.retryImages = { chat.retryImages(for: $0) }
         a.queueImages = { chat.queue($0, images: $1) }

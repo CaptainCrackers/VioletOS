@@ -139,7 +139,7 @@ def main() -> int:
                 ax,
                 required_ids=[
                     "composer.input", "topbar.phone_panel_toggle", "phone_panel",
-                    "sidebar.nav.chat", "sidebar.nav.missions", "sidebar.nav.apps", "sidebar.new_chat",
+                    "sidebar.nav.chat", "sidebar.nav.missions", "sidebar.nav.apps", "sidebar.chats_heading",
                     "sidebar.nav.connect_agent", "sidebar.nav.violet_tab", "sidebar.nav.settings",
                 ],
             )

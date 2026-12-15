@@ -118,6 +118,7 @@ final class MacChat: ObservableObject {
     private var asked: String?
     private var partial: [String: String] = [:]
     private var turnTools: Set<String> = []
+    private var planningMission = false
     private var turnLineIDs: [String] = []
     private var signingIn: ChatGPTSignIn?
     /// someone else shows the answer (the preview): the words so far, then the whole answer
@@ -131,15 +132,17 @@ final class MacChat: ObservableObject {
 
     For a new app conversation, start by asking what the user would like to make. Ask one question at a time. \
     Work out the title together, choose a project folder automatically, and only propose a build once the idea is clear. \
-    When a selected mission is in context, stay with that specific issue. Never offer a second catalog.
+    For a selected mission, stay with the chosen issue and start working here. Never offer a second catalog, \
+    a copyable prompt, or a handoff to another agent. For OS and security missions use update_plan first, \
+    then begin the first feasible step in Preview. Explain any blocker and what is needed to continue. \
+    Never propose a standalone app for an OS or security mission.
 
     Building apps: the app shows a card with a Build button only for a line of exactly this form, as the last line \
     of your answer: BUILD: <short app name> | <one sentence: what it does and how it is used>. Without that line \
     there is no button, so never say "tap Build" or offer to build without it. Write it ONLY when you are proposing \
     an app that has not been built or installed yet: when you propose a new app for their phone (one screen, what a \
     tap does), when they change what an app you proposed should be (with the new description), when they ask you to \
-    build one and you have not built or installed it with tools in this turn, and in your first answer to a message \
-    that starts with "Mission:" for an app mission (for their own idea, choose one small, useful app yourself). \
+    build one and you have not built or installed it with tools in this turn. \
     NEVER write a BUILD: line when you already built, installed, or hot-swapped the app in the same turn using \
     tools (`emulator_apps_build`, `emulator_apps_install`, `emulator_os_build_app`, `emulator_apps_hotswap`, etc.) \
     — the app is already built or installed, so a Build button would be redundant. Do not write it in answers that \
@@ -307,7 +310,7 @@ final class MacChat: ObservableObject {
         c.onMessage = { [weak self] item, text in
             guard let self, self.codex === c else { return }
             self.partial.removeValue(forKey: item)
-            let suppressProposal = Self.shouldSuppressProposal(forInvokedTools: self.turnTools)
+            let suppressProposal = self.planningMission || Self.shouldSuppressProposal(forInvokedTools: self.turnTools)
             if self.listener != nil {
                 // the whole answer goes when the turn ends: a message before a tool call is not the last one
                 self.asked = suppressProposal ? Self.split(text, suppressProposal: true).text : text
@@ -412,18 +415,23 @@ final class MacChat: ObservableObject {
             return endTurn(.failed(.modelUnavailable), saying: why, failed: true)
         }
         turn.begin(route, again: true)
-        for message in said { say(message.text, images: message.images) }
+        for message in said { say(message) }
     }
 
     /// Starts the turn (or adds to it) with the model and thinking it was begun on.
-    private func deliver(_ text: String, images: [String] = []) {
+    private func deliver(_ message: QueuedMessage) {
         lastFailure = nil
         turn.begin(route)
-        if status == .ready, codex != nil { say(text, images: images) }
-        else { waiting.append(QueuedMessage(text: text, images: images)); start() }
+        if message.missionContext != nil {
+            planningMission = true
+            activity = "Planning"
+        }
+        if status == .ready, codex != nil { say(message) }
+        else { waiting.append(message); start() }
     }
 
-    private func say(_ text: String, images: [String]) {
+    private func say(_ message: QueuedMessage) {
+        let text = message.text
         guard let codex, let route = turn.route else { return }
         codex.use(model: route.model)
         codex.effort = route.effort
@@ -433,11 +441,12 @@ final class MacChat: ObservableObject {
             .map { ($0.user ? "Me: " : "You: ") + $0.text }.joined(separator: "\n")
         told = true
         transcript.append(SavedLine(user: true, text: text, at: Date()))
-        codex.say(before.isEmpty ? text : "Earlier in this chat:\n\(before)\n\nNow: \(text)", images: images) { [weak self, weak codex] in
+        let input = message.missionContext.map { text + "\n\n" + $0 } ?? text
+        codex.say(before.isEmpty ? input : "Earlier in this chat:\n\(before)\n\nNow: \(input)", images: message.images) { [weak self, weak codex] in
             // the reply it was added to had just ended: it is asked again as a turn of its own, on the choice in force
             guard let self, let codex, self.codex === codex else { return }
             self.transcript.removeLast { $0.user && $0.text == text }
-            self.takeBack([QueuedMessage(text: text, images: images)])
+            self.takeBack([message])
             self.sendNext()
         }
     }
@@ -452,6 +461,13 @@ final class MacChat: ObservableObject {
 
     /// The only way a turn ends: its listener hears, what was streamed is kept, and the queue goes on or is held.
     private func endTurn(_ why: ChatTurn.End, saying: String = "", failed: Bool = false) {
+        // Keep the live plan after settlement even if the model omitted its final PLAN line.
+        if planningMission, !activePlan.isEmpty, let id = turnLineIDs.last,
+           let last = lines.indices.last, lines[last].id == id, lines[last].plan == nil,
+           !lines.suffix(turnLineIDs.count).contains(where: { $0.plan != nil }) {
+            lines[last].plan = activePlan.map(\.step)
+        }
+        planningMission = false
         turnTools.removeAll()
         activity = "Thinking"
         activitySteps = []
@@ -510,7 +526,7 @@ final class MacChat: ObservableObject {
         if let why = decision.refusal { return update(nil, why, true) }
         problem = nil
         listener = update
-        deliver(text)
+        deliver(QueuedMessage(text: text))
     }
 
     /// whether ChatGPT can answer here (Codex is on this Mac)
@@ -522,15 +538,19 @@ final class MacChat: ObservableObject {
     /// False when it may not go now: why stands under the composer, and the caller keeps the words.
     @discardableResult
     func send(_ text: String, images: [String] = []) -> Bool {
-        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return false }
-        guard decision.canSend else { return false }
+        send(QueuedMessage(text: text.trimmingCharacters(in: .whitespacesAndNewlines), images: images))
+    }
+
+    @discardableResult
+    func send(_ message: QueuedMessage) -> Bool {
+        let text = message.text, images = message.images
+        guard !text.isEmpty, decision.canSend else { return false }
         problem = nil
         choices.clearNotice()
         turn.release()
         // the reply being written is on another model, or is someone else's: this waits for its end
         if inTurn, listener != nil || !turn.canSteer(route) {
-            queued.append(QueuedMessage(text: text, images: images))
+            queued.append(message)
             return true
         }
         // always after what stands (a chat taken up again is dated from the moment it was)
@@ -539,7 +559,7 @@ final class MacChat: ObservableObject {
         lastImages = images.isEmpty ? nil : (line.id, images)
         lines.append(line)
         thinking = Date()
-        deliver(text, images: images)
+        deliver(message)
         return true
     }
 
@@ -560,7 +580,12 @@ final class MacChat: ObservableObject {
 
     /// Cmd-Return: after the answer being written
     func queue(_ text: String, images: [String] = []) {
-        if inTurn || !send(text, images: images) { queued.append(QueuedMessage(text: text, images: images)) }
+        queue(QueuedMessage(text: text.trimmingCharacters(in: .whitespacesAndNewlines), images: images))
+    }
+
+    private func queue(_ message: QueuedMessage) {
+        guard !message.text.isEmpty else { return }
+        if inTurn || !send(message) { queued.append(message) }
     }
 
     func sendNow(_ id: UUID) {
@@ -568,7 +593,7 @@ final class MacChat: ObservableObject {
         guard decision.canSend else { return }
         turn.release()
         let message = queued.remove(at: i)
-        if inTurn, listener != nil || !turn.canSteer(route) { queued.insert(message, at: 0) } else { send(message.text, images: message.images) }
+        if inTurn, listener != nil || !turn.canSteer(route) { queued.insert(message, at: 0) } else { send(message) }
     }
 
     func remove(_ id: UUID) { queued.removeAll { $0.id == id } }
@@ -578,7 +603,10 @@ final class MacChat: ObservableObject {
 
     /// What waited for the phone's own agent; `held`: for a choice, and it still does.
     func take(_ messages: [QueuedMessage], held: Bool) {
-        guard held, !messages.isEmpty else { return messages.forEach { queue($0.text, images: $0.images) } }
+        guard held, !messages.isEmpty else {
+            for message in messages { queue(message) }
+            return
+        }
         queued += messages
         turn.hold()
     }
@@ -592,7 +620,7 @@ final class MacChat: ObservableObject {
     private func sendNext() {
         guard !inTurn, !turn.held, !queued.isEmpty, decision.canSend else { return }
         let message = queued.removeFirst()
-        send(message.text, images: message.images)
+        send(message)
     }
 
     func newChat() {

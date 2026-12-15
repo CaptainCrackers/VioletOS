@@ -439,6 +439,7 @@ struct AgentShell<PhonePage: View>: View {
                         .keyboardShortcut("s", modifiers: [.command, .control])
                         .accessibilityIdentifier("sidebar.toggle.show")
                     Button(action: newChat) { Image(systemName: "square.and.pencil") }.help("New chat  ⌘N")
+                        .keyboardShortcut("n", modifiers: .command)
                         .accessibilityIdentifier("topbar.new_chat")
                 }
                 .buttonStyle(RoundKey(dark: false, size: 30))
@@ -761,6 +762,8 @@ struct AgentShell<PhonePage: View>: View {
             if m.kind == .apps, !m.openEnded, let launch = actions.startAppMission {
                 started = launch(m)
                 if started { preparePreview() }
+            } else if m.kind != .apps, let plan = actions.startSystemMission {
+                started = plan(m)
             } else {
                 started = actions.send(m.brief)
             }
@@ -858,6 +861,8 @@ struct Sidebar: View {
     var openModels: () -> Void = {}
     @State private var renaming: RenameTarget?
     @State private var newTitle = ""
+    @State private var hiddenHistory: VerticalEdge.Set = []
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -875,6 +880,7 @@ struct Sidebar: View {
                 Image(systemName: "square.and.pencil").font(.system(size: 13)).frame(width: 16)
                 Text("New chat")
             }
+            .keyboardShortcut("n", modifiers: .command)
             .accessibilityIdentifier("sidebar.nav.chat")
             .help("Start a new chat  ⌘N")
             row(selected: place == .missions, action: { place = .missions }) {
@@ -895,19 +901,28 @@ struct Sidebar: View {
             GeometryReader { space in
                 VStack(alignment: .leading, spacing: 0) {
                     activeBuilds(height: space.size.height)
-                    chatHeading.padding(.top, 12)
+                    Text("Chats")
+                        .font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft)
+                        .frame(height: 24).padding(.leading, 12).padding(.top, 12)
+                        .accessibilityAddTraits(.isHeader)
+                        .accessibilityIdentifier("sidebar.chats_heading")
                     ScrollView {
                         chatHistory
                     }
                     .scrollIndicators(.never)
                     .contentMargins(.vertical, 6, for: .scrollContent)
-                    .mask {
-                        VStack(spacing: 0) {
-                            LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom).frame(height: 8)
-                            Color.black
-                            LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom).frame(height: 8)
+                    .onScrollGeometryChange(for: VerticalEdge.Set.self) { geometry in
+                        var clipped: VerticalEdge.Set = []
+                        // SwiftUI reports -topInset at the start. Compare in content coordinates.
+                        let offset = geometry.contentOffset.y + geometry.contentInsets.top
+                        if offset > 1 { clipped.insert(.top) }
+                        if offset + geometry.containerSize.height < geometry.contentSize.height - 1 {
+                            clipped.insert(.bottom)
                         }
-                    }
+                        return clipped
+                    } action: { _, edges in hiddenHistory = edges }
+                    .overlay(alignment: .top) { historyEdge(.top) }
+                    .overlay(alignment: .bottom) { historyEdge(.bottom) }
                     .padding(.bottom, 6)
                     .accessibilityIdentifier("sidebar.chat_history")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1000,25 +1015,23 @@ struct Sidebar: View {
         }
     }
 
-    private var chatHeading: some View {
-        HStack {
-            Text("Chats").font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft)
-            Spacer()
-            Button(action: newChat) {
-                Image(systemName: "square.and.pencil")
-                    .font(.system(size: 13))
-                    .foregroundStyle(Violet.inkSoft)
-                    .frame(width: 28, height: 28)
-                    .contentShape(Rectangle())
+    // Blur only the content moving under the heading and footer. Full rows stay
+    // sharp at rest, including the first and last row of a short history.
+    @ViewBuilder private func historyEdge(_ edge: VerticalEdge) -> some View {
+        if hiddenHistory.contains(edge == .top ? .top : .bottom) {
+            ZStack {
+                if !reduceTransparency { Rectangle().fill(.ultraThinMaterial).opacity(0.38) }
+                LinearGradient(colors: [Violet.side, Violet.side.opacity(0.8), Violet.side.opacity(0)],
+                               startPoint: edge == .top ? .top : .bottom,
+                               endPoint: edge == .top ? .bottom : .top)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("New chat")
-            .accessibilityIdentifier("sidebar.new_chat")
-            .help("New chat  ⌘N")
-            .keyboardShortcut("n", modifiers: .command)
+            .frame(height: 22)
+            .mask(LinearGradient(colors: [.black, .black.opacity(0.76), .clear],
+                                 startPoint: edge == .top ? .top : .bottom,
+                                 endPoint: edge == .top ? .bottom : .top))
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
         }
-        .padding(.leading, 12)
-        .padding(.trailing, 4)
     }
 
     private var chatHistory: some View {
