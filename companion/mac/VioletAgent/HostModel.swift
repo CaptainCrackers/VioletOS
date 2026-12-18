@@ -262,8 +262,7 @@ final class HostModel: ObservableObject {
             }
             self.refreshLocalModels()
             self.refreshModelResources(forceDiskRescan: true)
-            // The installer publishes its final snapshot after this call: the Mac's own start looks on the next
-            // main turn, when both units and the emptied queue can be seen.
+            // Recheck after the installer publishes the verified unit and advances its queue.
             Task { @MainActor [weak self] in self?.startLocalModelsIfWanted() }
         }
         let locomoDir = base.appendingPathComponent("com.locomomusic.mac/runtime-cpp-q8", isDirectory: true)
@@ -1627,11 +1626,13 @@ final class HostModel: ObservableObject {
         guard !madeUpRun else { return }
         let here = localInstalled
         // Inkling starts from the Python environment, not from the speech weights: each starts when it is here.
-        guard (here.inkling || here.speech), !LocalModelStartup.hasPendingInstall(modelInstallSnapshot),
-              macWantsLocalModels(canStart: true) else { return }
+        guard macWantsLocalModels(canStart: true) else { return }
         // a start that failed is not tried again by itself: the row says why, and Start is the owner's
-        if here.inkling, MacLocalModels.startsByItself(wanted: true, lastStartFailed: macModels.inklingFailure != nil) { macModels.startInkling() }
-        if here.speech, MacLocalModels.startsByItself(wanted: true, lastStartFailed: macModels.speechFailed) { macModels.startSpeech() }
+        if here.inkling, !LocalModelStartup.hasPendingInstall(modelInstallSnapshot),
+           MacLocalModels.startsByItself(wanted: true, lastStartFailed: macModels.inklingFailure != nil) { macModels.startInkling() }
+        if onboarding.record.voice != false,
+           LocalModelStartup.canWarmSpeech(modelInstallSnapshot, installed: here.speech),
+           MacLocalModels.startsByItself(wanted: true, lastStartFailed: macModels.speechFailed) { macModels.startSpeech() }
     }
 
     /// The Start button, on this Mac: what it answers, and the start itself when it may.
@@ -2165,9 +2166,9 @@ final class HostModel: ObservableObject {
                   InklingAssetProbe.needsRuntimeUpgrade() {
             // (when it is installed, the Mac's own start follows: modelInstaller.onUnitInstalled)
             installInkling()
-        } else {
-            startLocalModelsIfWanted()
         }
+        // A resumed Inkling download has no speech completion callback on this launch.
+        startLocalModelsIfWanted()
     }
 
     func stop() {

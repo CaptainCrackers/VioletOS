@@ -19,7 +19,7 @@ enum MacLocalModels {
     // MARK: starting at launch
 
     /// Whether the models start by themselves, at launch and when an install finishes: only for an owner who chose
-    /// Local or Both at setup, with both installed and nothing still arriving (`canStart`), on a Mac that can run
+    /// Local or Both at setup, when the requested model can start (`canStart`), on a Mac that can run
     /// them, and not in a run that switched them off. Everyone else has the Start button.
     static func autoStarts(record: OnboardingRecord, canStart: Bool, support: LocalSupport, speechEnabled: Bool,
                            allBro: Bool) -> Bool {

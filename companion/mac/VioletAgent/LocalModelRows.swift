@@ -56,7 +56,6 @@ struct ModelRowItem: Identifiable {
     let externallyInstalling: Bool
     /// the model being fetched now, when the row stands for several
     var activeItemName: String? = nil
-    var waitingDetail: String? = nil
     var parts: [ModelRowPart] = []
     /// Inkling is installed and Speech is not: Inkling starts only beside Speech, so its row offers no Start
     var needsSpeech = false
@@ -193,9 +192,6 @@ extension ModelRowItem {
     }
 
     private func plainFace(_ actions: LocalModelsViewActions) -> ModelRowFace {
-        if let waitingDetail, state != .ready && state != .running && state != .unavailable {
-            return ModelRowFace(line: waitingDetail, word: "Waiting", spoken: "Waiting")
-        }
         if externallyInstalling {
             return ModelRowFace(line: nonEmptyDetail ?? "Installing…", spoken: "Installing", bar: true)
         }
@@ -357,14 +353,13 @@ struct ModelRows {
     let installSnapshot: ModelInstallSnapshot
     let resourceSnapshot: ModelResourceSnapshot
     let locomoInstalling: Bool
-    let speechDependencyWait: String?
 
 
     static func items(for entries: [LocalModelEntry], installSnapshot: ModelInstallSnapshot,
                       resourceSnapshot: ModelResourceSnapshot = ModelResourceSnapshot(),
-                      locomoInstalling: Bool = false, speechDependencyWait: String? = nil) -> [ModelRowItem] {
+                      locomoInstalling: Bool = false) -> [ModelRowItem] {
         let rows = ModelRows(installSnapshot: installSnapshot, resourceSnapshot: resourceSnapshot,
-                             locomoInstalling: locomoInstalling, speechDependencyWait: speechDependencyWait)
+                             locomoInstalling: locomoInstalling)
         let speech = entries.filter { Self.isSpeechPart($0) }
         let speechUnit = rows.speechItem(speech)
         var out: [ModelRowItem] = []
@@ -414,9 +409,7 @@ struct ModelRows {
             diskBytes: usage?.disk.bytes,
             ram: usage?.ram,
             tooltip: tips.joined(separator: " · "),
-            externallyInstalling: locomoInstalling && entry.id == "locomo-music",
-            waitingDetail: ModelInstallUnit.speechStack.modelIDs.contains(entry.id)
-                ? speechDependencyWait : nil
+            externallyInstalling: locomoInstalling && entry.id == "locomo-music"
         )
     }
 
@@ -466,7 +459,6 @@ struct ModelRows {
             tooltip: parts.map { "\($0.name): \($0.identifier)" }.joined(separator: "\n"),
             externallyInstalling: false,
             activeItemName: install?.phase == .downloading ? lead.name : nil,
-            waitingDetail: speechDependencyWait,
             parts: parts.map {
                 ModelRowPart(id: $0.id, name: $0.name, purpose: Self.purpose(for: $0.id),
                              diskBytes: resourceSnapshot.entry(for: $0.id)?.disk.bytes)

@@ -508,13 +508,6 @@ struct LocalModelsListView: View {
 
     @State private var width: CGFloat = 640
 
-    private var speechDependencyWait: String? {
-        if entries.contains(where: { $0.id == "bro-voice" && ($0.state == .ready || $0.state == .running || $0.state == .starting) }) {
-            return nil
-        }
-        return LocalModelStartup.speechDependencyWait(installSnapshot)
-    }
-
     private var compact: Bool { width < ModelsLayout.compactBelow }
 
     /// A fixed order, so nothing moves when a model starts: what you talk to first, then what builds on it.
@@ -641,7 +634,7 @@ struct LocalModelsListView: View {
 
     private func items(for group: LocalModelCategoryGroup) -> [ModelRowItem] {
         ModelRows.items(for: group.entries, installSnapshot: installSnapshot, resourceSnapshot: resourceSnapshot,
-                        locomoInstalling: locomoInstalling, speechDependencyWait: speechDependencyWait)
+                        locomoInstalling: locomoInstalling)
     }
 }
 
