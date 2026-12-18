@@ -212,6 +212,8 @@ struct ConversationActions {
     var pair: () -> Void = {}
     /// the one thing that would let it answer (sign in to ChatGPT), shown under the composer
     var fix: (label: String, run: () -> Void)?
+    /// stops the reply being written (nil: nothing here to stop)
+    var stop: (() -> Void)? = nil
 }
 
 // MARK: from the model
@@ -973,7 +975,8 @@ struct LiveConversation: View {
     }
 }
 
-/// The window with no phone's agent: the same unified conversation, with ChatGPT answering from this Mac.
+/// The window with no phone's agent: the same unified conversation, answered from this Mac by Inkling (for an
+/// owner who chose the local models) or by ChatGPT. No phone is needed to chat; one is needed only to send to it.
 struct MacConversation: View {
     @ObservedObject var chat: MacChat
     @ObservedObject private var chats = ChatStore.forSupport(AppDelegate.shared.support)
@@ -982,31 +985,38 @@ struct MacConversation: View {
     @State private var draft = DraftStore()
     let pair: () -> Void
 
-    /// Local models alone were chosen at setup: ChatGPT does not answer here, and nothing asks for it. What stands
-    /// in the chat's place is the wait: the download, then a phone (or the emulator) for the local chat to run through.
-    private var localWait: (hint: String, fix: (label: String, run: () -> Void))? {
-        guard onboarding.record.path == .local else { return nil }
-        if host.modelInstallSnapshot.localVoiceGroup.phase.isTerminalReady {
-            return (LocalWait.needsPhone, (LocalWait.startEmulator, { ShellRouter.shared.pending = .emulator }))
+    /// Inkling on this Mac answers here (MacLocalChatRule): ChatGPT is not asked, and nothing asks for it.
+    private var localAnswers: Bool { host.macChatAnswersLocally }
+
+    /// What stands under the composer while Inkling cannot answer yet: the download, then its start. Nil when it can.
+    private var localWait: (hint: String, fix: (label: String, run: () -> Void)?)? {
+        guard localAnswers else { return nil }
+        let gate = host.macLocalChatGate
+        guard !gate.canCompose else { return nil }
+        switch gate.fix {
+        case .openModels(let label)?: return (gate.hint, (label, { ShellRouter.shared.pending = .models }))
+        case .startInkling?: return (gate.hint, (MacLocalChatCopy.start, { host.startModel(id: "inkling-llm") }))
+        case nil: return (gate.hint, nil)
         }
-        let wait = LocalWait.waiting(host.modelInstallSnapshot)
-        return (wait.hint, (wait.label, { ShellRouter.shared.pending = .models }))
     }
 
     var body: some View {
         AgentShell(state: state, actions: actions, chats: chats, draft: draft, phone: nil, pair: pair) {
-            Text("No phone paired yet. Until it is, ChatGPT answers from this Mac, on your plan.")
+            // who is answering, by name
+            Text(MacLocalChatCopy.under(local: localAnswers))
                 .font(Violet.text(13.5)).foregroundStyle(Violet.inkSoft)
         }
             .onAppear {
                 syncUnifiedStore()
-                chat.start()
+                // the local models start by themselves when the setup choice asks for them (asking twice is nothing)
+                host.startLocalModelsIfWanted()
+                if onboarding.record.path != .local { chat.start() }
             }
             .onChange(of: chat.lines) { _, _ in
                 syncUnifiedStore()
             }
             .onChange(of: chat.status) { _, now in
-                if now == .off && localWait == nil {
+                if now == .off && !localAnswers {
                     chat.start()
                 }
             }
@@ -1027,13 +1037,8 @@ struct MacConversation: View {
         let composer = HostModel.macComposer(chat)
         s.canCompose = composer.canCompose
         s.composeHint = composer.hint
-        if chat.status == .signIn, chat.signInPhase != .idle { s.composeHint = chat.notice ?? "" }
+        if chat.status == .signIn, chat.signInPhase != .idle, !localAnswers { s.composeHint = chat.notice ?? "" }
         s.chatReady = composer.canCompose
-        if let localWait {
-            s.canCompose = false
-            s.chatReady = false
-            s.composeHint = localWait.hint
-        }
         s.items = mergedMacItems
         s.streaming = chat.streaming
         s.live = chat.thinking.map { LiveRun(detail: "Thinking", started: $0, steps: []) }
@@ -1048,11 +1053,13 @@ struct MacConversation: View {
         s.modelOptions = decision.options(.codex, host.modelChoices, path: .typedChat)
         s.thinking = decision.thinking(.codex, host.modelChoices, path: .typedChat)
         s.notice = s.notice ?? host.modelChoices.notice ?? decision.refusal
-        if localWait != nil {
-            // local models alone were chosen: the picker names them, not ChatGPT
-            s.models = [ModelChoice(id: "local", name: "Local", line: "Runs on this Mac.", selected: true)]
+        if localAnswers {
+            // Inkling answers: the picker names it, not ChatGPT, and ChatGPT's refusals are not this chat's
+            s.models = [ModelChoice(id: "local", name: "Inkling 2 Mini", line: "Runs on this Mac.", selected: true)]
             s.modelOptions = nil
             s.thinking = nil
+            s.notice = chat.notice
+            s.chatGPT = nil
         }
         return s
     }
@@ -1118,7 +1125,8 @@ struct MacConversation: View {
         }
         a.addModel = { if chat.status == .signIn { chat.signIn() } else { pair() } }
         if chat.status == .signIn { a.fix = ChatGPTBrowser.fix(for: chat) }
-        if let localWait { a.fix = localWait.fix }
+        if localAnswers { a.fix = localWait?.fix }
+        if chat.canStopReply { a.stop = { chat.stopReply() } }
         return a
     }
 }

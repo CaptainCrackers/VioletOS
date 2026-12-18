@@ -1,7 +1,8 @@
 // Violet with ChatGPT on this Mac: the conversation goes straight to ChatGPT through the signed-in Codex app server
 // (the same sign-in the builder uses, on your ChatGPT plan), so the agent talks even with no phone paired and no
 // local models. It only talks: a read-only thread with no tools. When a phone's own agent is running, that agent
-// answers instead (LiveConversation).
+// answers instead (LiveConversation). An owner who chose the local models is answered here by Inkling on this Mac
+// instead (MacLocalChat.swift): the same chat, the same words kept, no account.
 import AppKit
 import Combine
 import SwiftUI
@@ -52,7 +53,7 @@ final class MacChat: ObservableObject {
 
     /// The reply being written and the queue behind it: on until both end, whatever ends them (`endTurn`).
     @Published private(set) var turn = ChatTurn()
-    var inTurn: Bool { turn.active }
+    var inTurn: Bool { turn.active || localTurn }
     /// a turn ended and none followed it
     var onTurnEnded: () -> Void = {}
     /// what went wrong with the last message, or another model that answered it, in one sentence
@@ -85,6 +86,12 @@ final class MacChat: ObservableObject {
         if status == .ready, !inTurn { sayWaiting() }
         sendNext()
     }
+
+    /// Inkling is writing a reply here (the local route's own turn; ChatGPT's is `turn`)
+    @Published private(set) var localTurn = false
+    private var localRequest: LocalChatRequest?
+    private var localAsked: UUID?
+    private var localShown = Date.distantPast
 
     private let codexHome: URL
     private let workspace: URL
@@ -487,6 +494,7 @@ final class MacChat: ObservableObject {
     func send(_ text: String) -> Bool {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return false }
+        if answersLocally { return sendLocal(text) }
         guard decision.canSend else { return false }
         problem = nil
         choices.clearNotice()
@@ -502,6 +510,112 @@ final class MacChat: ObservableObject {
         thinking = Date()
         deliver(text)
         return true
+    }
+
+    // MARK: answered by Inkling on this Mac
+
+    /// What the host tells this chat about the local model. Nil (a phone's own typed chat, a test of ChatGPT):
+    /// ChatGPT alone answers.
+    struct LocalRoute {
+        /// Inkling answers the next message (MacLocalChatRule)
+        var answers: () -> Bool
+        /// where the Inkling server listens
+        var port: () -> Int
+    }
+    var local: LocalRoute?
+    var answersLocally: Bool { local?.answers() == true }
+    /// ChatGPT cannot answer here now: signed out, or not on this Mac at all
+    var chatGPTNotConnected: Bool { status == .signIn || !Self.available }
+
+    private func sendLocal(_ text: String) -> Bool {
+        problem = nil
+        if localTurn {
+            queued.append(QueuedMessage(text: text))
+            return true
+        }
+        let at = max(Date(), (lines.last?.at ?? .distantPast).addingTimeInterval(0.001))
+        lines.append(Line(id: UUID().uuidString, user: true, text: text, at: at))
+        transcript.append(SavedLine(user: true, text: text, at: at))
+        thinking = Date()
+        localTurn = true
+        let asked = UUID()
+        localAsked = asked
+        localShown = .distantPast
+        // the whole chat goes along, as far as it fits (LocalChatHistory): the same words this window shows
+        let request = LocalChatRequest(
+            port: local?.port() ?? 8080,
+            turns: lines.map { LocalChatHistory.Turn(user: $0.user, text: $0.text) },
+            onDelta: { [weak self] words in
+                guard let self, self.localAsked == asked else { return }
+                // the words reach the window at most every 80 ms; the whole reply stands when it ends
+                let now = Date()
+                guard now.timeIntervalSince(self.localShown) >= StreamCoalescer.interval else { return }
+                self.localShown = now
+                self.thinking = nil
+                self.streaming = words
+            },
+            onEnd: { [weak self] result in
+                guard let self, self.localAsked == asked else { return }
+                self.localEnded(result)
+            })
+        localRequest = request
+        request.start()
+        return true
+    }
+
+    private func localEnded(_ result: Result<String, LocalChatRequest.Failure>) {
+        let came = localRequest?.words.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        endLocalTurn()
+        switch result {
+        case .success(let said):
+            let id = UUID().uuidString
+            settledID = id
+            transcript.append(SavedLine(user: false, text: said, at: Date()))
+            lines.append(Line(id: id, user: false, text: said, at: Date()))
+            // what waited behind it goes next, one at a time
+            if !queued.isEmpty, answersLocally { _ = sendLocal(queued.removeFirst().text) }
+        case .failure(let failure):
+            // what had come stays, and one plain sentence says why it ended; what waits in line stays there
+            keepLocalWords(came)
+            problem = MacLocalChatCopy.sentence(failure)
+            failures += 1
+            AppDelegate.shared.log("local chat on this Mac failed: \(failure)")
+        }
+        if !inTurn { onTurnEnded() }
+    }
+
+    /// A reply from Inkling is being written, and Stop would end it.
+    var canStopReply: Bool { localTurn }
+
+    /// Stop: the reply ends where it is, its words so far stay in the chat, and nothing is said about a failure.
+    func stopReply() {
+        guard let request = localRequest else { return }
+        request.cancel()
+        let came = request.words.trimmingCharacters(in: .whitespacesAndNewlines)
+        endLocalTurn()
+        keepLocalWords(came)
+        if !inTurn { onTurnEnded() }
+    }
+
+    /// A new chat: the reply ends and nothing of it is kept.
+    private func dropLocalReply() {
+        localRequest?.cancel()
+        endLocalTurn()
+    }
+
+    private func endLocalTurn() {
+        localRequest = nil
+        localAsked = nil
+        localTurn = false
+        thinking = nil
+        streaming = nil
+    }
+
+    private func keepLocalWords(_ words: String) {
+        guard !words.isEmpty else { return }
+        let line = Line(id: UUID().uuidString, user: false, text: words, at: Date())
+        transcript.append(line.saved)
+        lines.append(line)
     }
 
     /// Whether the composer may send now, and what to say when not.
@@ -526,6 +640,11 @@ final class MacChat: ObservableObject {
 
     func sendNow(_ id: UUID) {
         guard let i = queued.firstIndex(where: { $0.id == id }) else { return }
+        if answersLocally {
+            // one reply at a time: it goes now, or stays first in line
+            if !localTurn { _ = sendLocal(queued.remove(at: i).text) } else if i != 0 { queued.insert(queued.remove(at: i), at: 0) }
+            return
+        }
         guard decision.canSend else { return }
         turn.release()
         let message = queued.remove(at: i)
@@ -556,6 +675,7 @@ final class MacChat: ObservableObject {
     }
 
     func newChat() {
+        dropLocalReply()
         let shouldRestart = codex != nil || status == .ready || status == .starting
         let previous = codex
         codex = nil
@@ -579,6 +699,7 @@ final class MacChat: ObservableObject {
 
     /// End this provider session without discarding the visible current chat or what waits in line.
     func pause(_ why: ChatTurn.End = .paused) {
+        stopReply()
         let previous = codex
         codex = nil
         previous?.interrupt()
@@ -1305,6 +1426,8 @@ final class MacChat: ObservableObject {
     var notice: String? {
         if signInPhase == .waiting { return ChatGPTSignIn.handoff }
         if signInPhase == .failed, status != .ready { return signInProblem ?? ChatGPTSignIn.Failure.didNotFinish }
+        // Inkling answers here: nothing about ChatGPT is asked of the owner
+        if answersLocally { return problem }
         if let problem, status != .signIn { return problem }
         switch status {
         case .signIn: return "Sign in to ChatGPT to talk to Violet on this Mac."

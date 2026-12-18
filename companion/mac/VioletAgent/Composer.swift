@@ -81,6 +81,8 @@ struct Composer: View {
     let pickModel: (String) -> Void
     let addModel: () -> Void
     let toggleDictation: () -> Void
+    /// stops the reply being written; with an empty composer the send key becomes Stop
+    var stop: (() -> Void)? = nil
 
     private var empty: Bool { draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && files.isEmpty }
 
@@ -212,17 +214,18 @@ struct Composer: View {
             .accessibilityIdentifier("composer.dictate")
             // voice chat while the composer is empty; send as soon as there is something to send
             Button {
-                if empty { voice.start() } else { send() }
+                if empty, let stop { stop() } else if empty { voice.start() } else { send() }
             } label: {
-                // voice chat wears the same five bars as dictation; send is an arrow
-                if empty { VoiceBars().transition(.opacity) } else { Image(systemName: "arrow.up").transition(.opacity) }
+                // voice chat wears the same five bars as dictation; send is an arrow; a reply being written, a square
+                if empty, stop != nil { Image(systemName: "stop.fill").transition(.opacity) }
+                else if empty { VoiceBars().transition(.opacity) } else { Image(systemName: "arrow.up").transition(.opacity) }
             }
-            .buttonStyle(ActionKey(tone: empty ? .live : .ink))
-            .disabled(empty && (!state.canCompose || dictation.listening))
-            .help(empty ? "Voice chat" : "Send (Return) · queue it for after (⌘Return)")
-            .accessibilityLabel(empty ? "Voice chat" : "Send")
+            .buttonStyle(ActionKey(tone: empty && stop == nil ? .live : .ink))
+            .disabled(empty && stop == nil && (!state.canCompose || dictation.listening))
+            .help(empty ? (stop != nil ? "Stop the reply" : "Voice chat") : "Send (Return) · queue it for after (⌘Return)")
+            .accessibilityLabel(empty ? (stop != nil ? "Stop the reply" : "Voice chat") : "Send")
             .accessibilityIdentifier("composer.send")
-            .accessibilityValue(empty ? "voice" : "send")
+            .accessibilityValue(empty ? (stop != nil ? "stop" : "voice") : "send")
             .animation(Violet.spring, value: empty)
         }
     }

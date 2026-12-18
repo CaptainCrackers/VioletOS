@@ -318,8 +318,9 @@ struct SidebarModelsItem: View {
 
     private var badge: LocalModelsBadge {
         LocalModelsBadge.from(snapshot: host.modelInstallSnapshot, record: onboarding.record,
-                              hasPhone: !host.tenants.isEmpty,
-                              localChatRunning: host.tenants.values.contains { $0.canCompose })
+                              // Inkling running on this Mac is a chat that can be talked to, phone or no phone
+                              hasPhone: !host.tenants.isEmpty || host.macModels.inklingReady,
+                              localChatRunning: host.tenants.values.contains { $0.canCompose } || host.macModels.inklingReady)
     }
 
     var body: some View {

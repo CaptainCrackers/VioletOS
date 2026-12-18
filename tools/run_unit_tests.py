@@ -1799,8 +1799,8 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
         ("AppUpdaterHost", [va / "UpdaterPolicy.swift", ts / "AppUpdaterHost.swift"], REPO / "build/tests/companion-store/app-updater", 12),
         ("MacChatHost", [*(va / f"{n}.swift" for n in (
             "AgentIsolation", "ModelSelection", "AppModel", "AppModelCodex", "Codex", "CodexLogin", "ChatSendRouter", "UnifiedChatStore",
-            "Secure", "Store", "PhoneApps", "YourAppsCatalog", "BuyViolet", "DeviceCoexistence", "HostJobQueue", "MacChat", "VoiceChat")),
-            ts / "MacChatStubs.swift", ts / "MacChatHost.swift"], REPO / "build/tests/companion-app-model/mac-chat", 8),
+            "Secure", "Store", "PhoneApps", "YourAppsCatalog", "BuyViolet", "DeviceCoexistence", "HostJobQueue", "MacLocalChat", "MacChat", "VoiceChat")),
+            ts / "MacChatStubs.swift", ts / "FakeInklingServer.swift", ts / "MacChatHost.swift"], REPO / "build/tests/companion-app-model/mac-chat", 8),
         ("MacLocalModelsHost", [va / "AgentIsolation.swift", va / "ModelInstaller.swift", va / "LocalModelsStatus.swift", va / "LocalModelStartup.swift", va / "MacLocalModels.swift", va / "Onboarding.swift", va / "MacLocalChat.swift", ts / "MacLocalModelsHost.swift"], REPO / "build/tests/companion-local-models/mac-local", 8),
         ("MacLocalChatHost", [va / "MacLocalChat.swift", ts / "FakeInklingServer.swift", ts / "MacLocalChatHost.swift"], REPO / "build/tests/companion-app-model/mac-local-chat", 8),
         ("ChatSendRouterHost", [va / "ChatSendRouter.swift", ts / "ChatSendRouterHost.swift"], REPO / "build/tests/companion-store/chat-send-router", 12),

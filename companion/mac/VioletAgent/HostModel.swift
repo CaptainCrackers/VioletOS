@@ -1239,7 +1239,7 @@ final class HostModel: ObservableObject {
     }
 
     /// Starts the local models on this Mac by themselves, phone or no phone, when MacLocalModels says so: at
-    /// launch and when an install finishes. Asking twice starts nothing twice.
+    /// launch, when an install finishes, and when the chat with no phone is shown. Asking twice starts nothing twice.
     func startLocalModelsIfWanted() {
         guard !madeUpRun else { return }
         let here = localInstalled
@@ -1648,6 +1648,10 @@ final class HostModel: ObservableObject {
             }
         }
         local?.start()
+        // the chat with no phone asks here who answers it, each time a message goes
+        MacChat.shared.local = MacChat.LocalRoute(
+            answers: { [weak self] in self?.macChatAnswersLocally ?? false },
+            port: { [weak self] in self?.macModels.port ?? NanoServer.defaultPort })
         if let invitation = commandInvitation { pair(invitation) }
         if args.contains("--show-code") { showCode() }
         timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
@@ -2075,11 +2079,12 @@ final class HostModel: ObservableObject {
         // the same route and the same yes or no as the composer
         let useMac = model?.usesTypedChat ?? true
         let mac = model?.typedChat ?? MacChat.shared
-        if useMac, mac.status == .off {
+        // (ChatGPT is not started for a chat Inkling answers)
+        if useMac, mac.status == .off, !mac.answersLocally {
             model?.prepareTypedChat()
             mac.start()
         }
-        let composer = model?.composer ?? Self.macComposer(mac, localOnly: onboarding.record.path == .local)
+        let composer = model?.composer ?? Self.macComposer(mac)
         let provider = useMac ? "mac_chat" : "phone_agent"
         guard composer.canCompose else {
             return ["ok": false, "sent": false, "blocked": true,
@@ -2097,8 +2102,34 @@ final class HostModel: ObservableObject {
     }
 
     /// Whether the typed chat on this Mac may send now, and what to say when not.
-    static func macComposer(_ mac: MacChat, localOnly: Bool = false) -> (canCompose: Bool, hint: String) {
-        localOnly ? (false, ChatSendRouter.macReadiness(for: .unavailable).hint) : mac.composer
+    /// When Inkling answers it (the owner's setup choice, with no phone), that is whether Inkling is running.
+    static func macComposer(_ mac: MacChat) -> (canCompose: Bool, hint: String) {
+        guard mac.answersLocally else { return mac.composer }
+        let gate = AppDelegate.shared.macLocalChatGate
+        return (gate.canCompose, gate.hint)
+    }
+
+    /// Whether Inkling on this Mac answers the chat with no phone: the setup choice, and whether ChatGPT can.
+    var macChatAnswersLocally: Bool {
+        let path = onboarding.record.path
+        return MacLocalChatRule.localAnswers(
+            wantsLocal: path?.wantsLocal == true, wantsChatGPT: path?.wantsChatGPT != false,
+            chatGPTConnected: !MacChat.shared.chatGPTNotConnected,
+            localInstalled: modelInstallSnapshot.localVoiceGroup.phase.isTerminalReady)
+    }
+
+    /// The local chat's composer: the download first, then Inkling itself, as this Mac holds it.
+    var macLocalChatGate: MacLocalChatGate.Answer {
+        let snapshot = modelInstallSnapshot
+        let wait = snapshot.localVoiceGroup.phase.isTerminalReady ? nil : Optional(LocalWait.waiting(snapshot))
+        let inkling: MacLocalChatGate.Inkling
+        if activeFixtureMode != nil {
+            // a made-up Models page: Inkling is as it says
+            inkling = snapshot.state(for: "inkling-llm")?.phase == .readyToUse ? .ready : .off
+        } else {
+            inkling = macModels.inklingReady ? .ready : macModels.inklingStarting ? .starting : .off
+        }
+        return MacLocalChatGate.composer(install: wait, inkling: inkling)
     }
 
     /// Captures the Violet Agent main window to PNG using `CGWindowListCreateImage` without

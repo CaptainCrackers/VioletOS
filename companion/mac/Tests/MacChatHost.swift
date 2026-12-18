@@ -64,7 +64,115 @@ enum MacChatHost {
         refusals()
         anotherAccount()
         spoken()
+        answeredByInkling()
         print("MacChatHost: ok")
+    }
+
+    /// The chat with no phone, answered by Inkling on this Mac: the same chat and the same kept words, a reply that
+    /// streams, Stop, what waits in line, and one plain sentence when Inkling cannot answer. ChatGPT is never asked.
+    private static func answeredByInkling() {
+        clear()
+        let server = FakeInkling()
+        defer { server.stop() }
+        var local = true
+        let c = chat("inkling")
+        c.local = MacChat.LocalRoute(answers: { local }, port: { server.port })
+        let go = DispatchSemaphore(value: 0)
+        server.on { call in
+            call.head()
+            call.piece("Hello")
+            go.wait()
+            call.piece(" from Inkling.")
+            call.chunk("data: [DONE]\n\n")
+            call.end()
+        }
+        check(c.send("Who is this?"), "it goes with no ChatGPT and no phone")
+        check(c.inTurn && c.canStopReply, "a reply is being written, and can be stopped")
+        wait("the first words show") { c.streaming == "Hello" }
+        same(c.lines.map(\.text), ["Who is this?"], "the reply is not a line until it ends")
+        c.queue("And then?")
+        same(c.queued.map(\.text), ["And then?"], "a second message waits for the first reply")
+        go.signal(); go.signal()
+        wait("both replies end") { !c.inTurn && c.lines.count == 4 }
+        same(c.lines.map(\.text), ["Who is this?", "Hello from Inkling.", "And then?", "Hello from Inkling."], "asked one at a time, in order")
+        same(c.lines.map(\.user), [true, false, true, false], "who said what")
+        check(c.streaming == nil && c.thinking == nil && c.queued.isEmpty && c.problem == nil, "nothing is left over")
+        let second = (server.calls.last?.body["messages"] as? [[String: String]] ?? []).map { $0["content"] ?? "" }
+        same(Array(second.dropFirst()), ["Who is this?", "Hello from Inkling.", "And then?"], "Inkling is sent the chat so far")
+        same(c.status, .off, "ChatGPT was never started")
+        same(asked(), [], "and never asked")
+
+        // the words are in the same chat store: a new launch has them
+        let again = chat("inkling")
+        same(again.lines.map(\.text), c.lines.map(\.text), "kept on disk like any chat here")
+
+        // Stop: the reply ends where it is, its words stay, and nothing is called a failure
+        server.on { call in
+            call.head()
+            call.piece("One two")
+            var byte: UInt8 = 0
+            _ = recv(call.fd, &byte, 1, 0)
+            call.drop()
+        }
+        check(c.send("Count for me"), "it goes")
+        wait("words show") { c.streaming == "One two" }
+        let failed = c.failures
+        c.stopReply()
+        check(!c.inTurn && !c.canStopReply && c.streaming == nil, "stopped")
+        same(c.lines.last?.text, "One two", "the words that had come are kept")
+        check(c.problem == nil && c.failures == failed, "Stop is not a failure")
+        settle()
+        same(c.lines.last?.text, "One two", "and nothing arrives after it")
+
+        // Inkling is not running: one plain sentence, the message stays in the chat, what waits in line stays there
+        let down = FakeInkling()
+        let dead = down.port
+        down.stop()
+        let d = chat("inkling-down")
+        d.local = MacChat.LocalRoute(answers: { true }, port: { dead })
+        check(d.send("Anyone?"), "it is asked")
+        d.queue("Later")
+        wait("it is told") { !d.inTurn }
+        same(d.problem, "Inkling 2 Mini is not running on this Mac. Start it in Settings → Models, then send again.", "why, in one sentence")
+        same(d.notice, d.problem, "and that is what stands under the composer, with nothing about ChatGPT")
+        same(d.lines.map(\.text), ["Anyone?"], "no made-up reply")
+        same(d.queued.map(\.text), ["Later"], "what waited is not sent into the same failure")
+        same(d.failures, 1, "counted once")
+
+        // out of memory in the middle: what had come stays, and the sentence says so
+        server.on { call in
+            if call.path.hasSuffix("/violet/runtime-error") {
+                return call.json(200, ["code": "metal_out_of_memory", "error": "Inkling ran out of GPU memory (Metal: Insufficient Memory)."])
+            }
+            call.head()
+            call.piece("Partly")
+            usleep(50_000)
+            call.drop()
+        }
+        check(c.send("A long one"), "it goes")
+        wait("it is told") { !c.inTurn }
+        same(c.lines.last?.text, "Partly", "the words that came are kept")
+        same(c.problem, "Inkling ran out of memory on this Mac. Start it again in Settings → Models, then send again.", "out of memory, plainly")
+
+        // a new chat ends a reply being written and keeps none of it
+        server.on { call in
+            call.head()
+            call.piece("Never kept")
+            var byte: UInt8 = 0
+            _ = recv(call.fd, &byte, 1, 0)
+            call.drop()
+        }
+        check(c.send("Start"), "it goes")
+        wait("words show") { c.streaming == "Never kept" }
+        c.newChat()
+        check(c.lines.isEmpty && !c.inTurn && c.streaming == nil && c.problem == nil, "a new chat is empty and quiet")
+        settle()
+        check(c.lines.isEmpty, "and stays so")
+
+        // the choice changed (ChatGPT connected, for an owner who chose both): the next message is ChatGPT's again
+        local = false
+        check(!c.answersLocally, "the host is asked each time")
+        same(c.status, .off, "still not started by any of this")
     }
 
     /// Words added to a reply that had just ended are a message of their own, on the model shown.

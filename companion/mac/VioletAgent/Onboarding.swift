@@ -391,7 +391,8 @@ enum LocalModelsBadge: Equatable {
         // the rest is only for someone who chose the local models at setup
         guard record.done, record.path?.wantsLocal == true else { return .hidden }
         guard group.phase.isTerminalReady else { return .paused }
-        // ready is said only when something can be said to it: the local chat runs through a paired phone or the emulator
+        // ready is said only when something can be said to it: a phone's agent, or Inkling running on this Mac
+        // (the caller counts this Mac's own chat as one, so `hasPhone` is then true as well)
         if hasPhone, localChatRunning || group.phase == .readyToUse { return record.acknowledged >= 2 ? .hidden : .ready }
         if hasPhone { return record.acknowledged >= 2 ? .hidden : .starting }
         return record.acknowledged >= 1 ? .hidden : .installed
@@ -446,7 +447,6 @@ enum LocalModelsBadge: Equatable {
 /// What stands in the chat's place while the local models are the only path and cannot answer yet.
 enum LocalWait {
     static let downloading = "Local models are still downloading."
-    static let needsPhone = "Local chat runs through your Violet. Pair it, or start the emulator."
     static let starting = "Local chat is starting. You can type now and send when it’s ready."
     static let seeProgress = "See progress"
     static let paused = "The local models download is paused."
@@ -460,7 +460,6 @@ enum LocalWait {
         if case .failed = group.phase { return (stopped, openModels) }
         return (paused, openModels)
     }
-    static let startEmulator = "Start the emulator"
 
     /// Whether a phone on the local backend whose speech models are missing starts their download by
     /// itself. Not for Bro, not when ChatGPT alone was chosen at setup, and not once the user stopped the

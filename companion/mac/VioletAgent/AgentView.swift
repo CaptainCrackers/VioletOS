@@ -581,7 +581,7 @@ struct AgentScreen: View {
                              dictation.start()
                          }
                      }
-                 })
+                 }, stop: actions.stop)
             .matchedGeometryEffect(id: "composer", in: space)
     }
 
