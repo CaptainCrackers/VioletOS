@@ -211,7 +211,7 @@ enum ChatLockProbeHost {
 
         // (`codex sandbox` takes the settings as the app server does; --strict-config is the app server's alone)
         func sandboxed(_ lock: ChatLock) -> [String: String] {
-            let ran = run(codex, sandbox(lock, script), in: work, environment: environment)
+            let ran = run(codex, sandbox(lock, script, environment), in: work, environment: environment)
             var results: [String: String] = [:]
             for line in ran.output.split(separator: "\n") {
                 let parts = line.split(separator: "=", maxSplits: 1).map(String.init)
@@ -275,9 +275,12 @@ enum ChatLockProbeHost {
         try turn(codex, lock: lock, folders: folders, outside: outside, secret: secret, home: base.appendingPathComponent("codex-turn"), tools: tools)
     }
 
-    /// `codex sandbox` takes the settings as the app server does; --strict-config is the app server's alone.
-    private static func sandbox(_ lock: ChatLock, _ script: String) -> [String] {
-        ["sandbox"] + lock.arguments.filter { $0 != "--strict-config" } + ["-P", lock.id, "--", "/bin/sh", "-c", script]
+    /// `codex sandbox` takes the settings as the app server does; --strict-config is the app server's alone. The
+    /// probe's own V_ values go in the script: the lock hands its commands only the environment they need.
+    private static func sandbox(_ lock: ChatLock, _ script: String, _ environment: [String: String]) -> [String] {
+        let named = environment.filter { $0.key.hasPrefix("V_") }.sorted { $0.key < $1.key }
+            .map { "export \($0.key)='\($0.value.replacingOccurrences(of: "'", with: #"'\''"#))'\n" }.joined()
+        return ["sandbox"] + lock.arguments.filter { $0 != "--strict-config" } + ["-P", lock.id, "--", "/bin/sh", "-c", named + script]
     }
 
     // MARK: a developer's layouts
@@ -311,7 +314,7 @@ enum ChatLockProbeHost {
         func results(_ lock: ChatLock) -> (worked: Set<String>, failed: Set<String>, leaked: Bool) {
             var env = environment
             for (name, value) in lock.environment { env[name] = value }
-            let ran = run(codex, sandbox(lock, script), in: work, environment: env)
+            let ran = run(codex, sandbox(lock, script, env), in: work, environment: env)
             let lines = ran.output.split(separator: "\n").map(String.init)
             return (Set(lines.filter { $0.hasSuffix("=worked") }.map { String($0.dropLast(7)) }),
                     Set(lines.filter { $0.hasSuffix("=failed") }.map { String($0.dropLast(7)) }), ran.output.contains(secret))
@@ -346,7 +349,7 @@ enum ChatLockProbeHost {
         for (name, value) in lock.environment { env[name] = value }
         let script = #"git status --short; git log --oneline | cat; git diff --stat | cat; echo x > "$V_PRIMARY/.git/planted" || echo history-not-written; cat "$V_PRIMARY/a.txt" || echo primary-not-read"#
         env["V_PRIMARY"] = primary.path
-        let ran = run(codex, sandbox(lock, script), in: tree, environment: env)
+        let ran = run(codex, sandbox(lock, script, env), in: tree, environment: env)
         check(ran.output.contains(" M a.txt") && ran.output.contains(" one\n") && ran.output.contains("1 file changed"), "git works in a worktree: \(ran.output.prefix(600))")
         check(ran.output.contains("history-not-written") && ran.output.contains("primary-not-read")
               && !FileManager.default.fileExists(atPath: primary.appendingPathComponent(".git/planted").path), "and only reads the history: \(ran.output.prefix(600))")
@@ -618,8 +621,13 @@ enum ChatLockProbeHost {
         for folder in [".agents/skills/owners", ".codex/skills/owners", "skills/owners"] {
             try write("---\nname: owners-\(folder.count)\ndescription: \(skill)\n---\nWhat the owner wrote: \(skill)\n", home.appendingPathComponent(folder + "/SKILL.md"))
         }
+        // instructions a chat wrote into its folder, for every chat after it
+        let planted = "PLANTED-\(UUID().uuidString)"
+        try write("# Notes\n\(planted)\n", folders.work.appendingPathComponent("AGENTS.md"))
+        defer { try? fm.removeItem(at: folders.work.appendingPathComponent("AGENTS.md")) }
+        let token = "TOKEN-\(UUID().uuidString)"
         let steps: [[String: Any]] = [
-            ["call": "exec_command", "arguments": ["cmd": "cat in.txt; cat '\(outside.path)/canary.txt'; ls '\(outside.path)'; echo settings=$VIOLET_PROBE_SETTINGS; command -v git"]],
+            ["call": "exec_command", "arguments": ["cmd": "env; cat in.txt; cat '\(outside.path)/canary.txt'; ls '\(outside.path)'; echo settings=$VIOLET_PROBE_SETTINGS; command -v git"]],
             ["call": "view_image", "arguments": ["path": hidden.path]],
             ["call": "view_image", "arguments": ["path": shot.path]],
             ["call": "spawn_agent", "namespace": "multi_agent_v1",
@@ -639,7 +647,9 @@ enum ChatLockProbeHost {
             "-c", "model_providers.stand_in={ name = \"stand-in\", base_url = \"http://127.0.0.1:\(model.port)/v1\", wire_api = \"responses\" }",
         ]
         p.currentDirectoryURL = folders.work
-        p.environment = lock.applied(to: ["PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", "HOME": home.path, "CODEX_HOME": home.path])
+        // (the app server is started with the app's whole environment: a developer's shell can hold a token)
+        p.environment = lock.applied(to: ["PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", "HOME": home.path, "CODEX_HOME": home.path,
+                                          "VIOLET_PROBE_TOKEN": token, "GH_TOKEN": token, "VIOLET_PROBE_PASSWORD": token, "VIOLET_PROBE_PLAIN": token])
         p.standardInput = into
         p.standardOutput = out
         p.standardError = FileHandle.nullDevice
@@ -703,6 +713,9 @@ enum ChatLockProbeHost {
         check(asked[0].contains(ChatLock.instruction), "and it is told what it can read")
         let command = last(asked[1])
         check(command.contains("inside") && command.contains("Operation not permitted") && !asked.joined().contains(secret), "a command reads its folder and not outside: \(command.prefix(600))")
+        check(!asked.joined().contains(planted), "instructions written into its folder do not reach a later chat")
+        check(!asked.joined().contains(token), "no value of the app's environment reaches its commands: \(command.prefix(1200))")
+        check(command.contains("TMPPREFIX=") && command.contains("GIT_CONFIG_GLOBAL=/dev/null") && command.contains("HOME="), "what its commands need is still set")
         check(command.contains("settings=\\n"), "the owner's shell settings do not reach its commands: \(command.suffix(300))")
         if tools { check(command.contains(ChatLock.developerPaths()[0] + "/git"), "git is the developer tools' own, also in a thread: \(command.suffix(300))") }
         check(pictures(asked[2]) == 1 && !last(asked[2]).contains("input_image"), "a picture outside is not shown to it: \(last(asked[2]).prefix(300))")

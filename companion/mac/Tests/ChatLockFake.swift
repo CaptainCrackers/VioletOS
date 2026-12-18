@@ -17,6 +17,21 @@ enum FakeLockedCodex {
                 config["skills"] = ["include_instructions": value.hasSuffix("=true")]
             } else if value == "allow_login_shell=false" || value == "allow_login_shell=true" {
                 config["allow_login_shell"] = value.hasSuffix("=true")
+            } else if value.hasPrefix("project_doc_max_bytes="), let n = Int(value.dropFirst("project_doc_max_bytes=".count)) {
+                config["project_doc_max_bytes"] = n
+            } else if value.hasPrefix("shell_environment_policy.inherit="), let word = text(String(value.dropFirst("shell_environment_policy.inherit=".count))) {
+                var policy = config["shell_environment_policy"] as? [String: Any] ?? [:]
+                policy["inherit"] = word
+                config["shell_environment_policy"] = policy
+            } else if value.hasPrefix("shell_environment_policy.set=") {
+                var policy = config["shell_environment_policy"] as? [String: Any] ?? [:], set: [String: String] = [:]
+                let body = String(value.dropFirst("shell_environment_policy.set=".count))
+                let entry = try! NSRegularExpression(pattern: #"([A-Za-z_][A-Za-z0-9_]*) = ("(?:[^"\\]|\\.)*")"#)
+                for match in entry.matches(in: body, range: NSRange(body.startIndex..., in: body)) {
+                    set[String(body[Range(match.range(at: 1), in: body)!])] = text(String(body[Range(match.range(at: 2), in: body)!]))
+                }
+                policy["set"] = set
+                config["shell_environment_policy"] = policy
             } else if value.hasPrefix("features."), value.hasSuffix("=false") || value.hasSuffix("=true") {
                 features[String(value.dropFirst("features.".count).prefix { $0 != "=" })] = value.hasSuffix("=true")
             } else if value.hasPrefix("permissions."), let equals = value.firstIndex(of: "=") {
