@@ -46,6 +46,7 @@ struct MacLocalChatHost {
         busy(server)
         tooLong(server)
         gate()
+        rules()
         server.stop()
         if failures > 0 { print("\(failures) failed"); exit(1) }
         print("MacLocalChatHost: ok")
@@ -312,7 +313,40 @@ struct MacLocalChatHost {
         check(!off.canCompose && off.fix == .startInkling && off.hint == "Inkling 2 Mini is not running on this Mac.", "not started: one key starts it here")
         let waiting = Gate.composer(install: ("Local models are still downloading.", "See progress"), inkling: .off)
         check(!waiting.canCompose && waiting.fix == .openModels("See progress") && waiting.hint == "Local models are still downloading.", "still downloading")
-        check(MacLocalChatCopy.under(local: true) == "No phone paired yet. Inkling answers from this Mac.", "the line under the chat names Inkling")
+        check(MacLocalChatCopy.under(local: true) == "Inkling answers from this Mac.", "the line under the chat names Inkling")
+        check(!MacLocalChatCopy.under(local: true).contains("phone") && !MacLocalChatCopy.under(local: false).contains("phone"),
+              "and asks for no phone")
         check(MacLocalChatCopy.under(local: false).contains("ChatGPT answers from this Mac"), "or ChatGPT, when it answers")
+    }
+
+    // MARK: whose chat, and an app asked for in plain words
+
+    static func rules() {
+        typealias Rule = MacLocalChatRule
+        // the chat's own model, once picked, decides whatever the setup was
+        check(Rule.localAnswers(picked: true, wantsLocal: false, wantsChatGPT: true, chatGPTConnected: true, localInstalled: false),
+              "a chat picked Local stays Local")
+        check(!Rule.localAnswers(picked: false, wantsLocal: true, wantsChatGPT: false, chatGPTConnected: false, localInstalled: true),
+              "a chat picked ChatGPT stays ChatGPT")
+        check(Rule.localAnswers(picked: nil, wantsLocal: true, wantsChatGPT: false, chatGPTConnected: false, localInstalled: true)
+              && !Rule.localAnswers(picked: nil, wantsLocal: false, wantsChatGPT: true, chatGPTConnected: true, localInstalled: true),
+              "nothing picked yet: as this Mac was set up")
+        // a Local chat is not given to a voice assistant on ChatGPT; one on this Mac hears it
+        check(!Rule.voiceHearsChat(chatLocal: true, voiceOnMac: false), "a Local chat never reaches ChatGPT by voice")
+        check(Rule.voiceHearsChat(chatLocal: true, voiceOnMac: true) && Rule.voiceHearsChat(chatLocal: false, voiceOnMac: false)
+              && Rule.voiceHearsChat(chatLocal: false, voiceOnMac: true), "otherwise it is heard")
+
+        let ask = LocalBuildAsk.proposal
+        check(ask("make me a tip calculator app")?.title == "Tip Calculator", "make me a … app")
+        check(ask("make me a tip calculator app")?.brief == "make me a tip calculator app", "the whole message is the brief")
+        check(ask("Please build an egg timer app for the kitchen")?.title == "Egg Timer", "please build an … app")
+        check(ask("can you create a really big shiny bouncing ball app")?.title == "Big Shiny Bouncing Ball", "four words at most, those before app")
+        check(ask("Can you please write a notes app?")?.title == "Notes", "can you please write a … app?")
+        check(ask("what makes a good app?") == nil, "a question about apps is not a request")
+        check(ask("make a list of apps") == nil && ask("make an app") == nil && ask("build me the timer app") == nil,
+              "nothing named, or no a/an: no card")
+        check(MacLocalChatCopy.instructions.contains("BUILD: <short app name> | ") && !MacLocalChatCopy.instructions.contains("you cannot build apps"),
+              "Inkling is told how to propose an app, and that it can")
+        check(MacLocalChatCopy.needsChatGPT.hasPrefix("Missions need ChatGPT"), "only missions still need ChatGPT")
     }
 }

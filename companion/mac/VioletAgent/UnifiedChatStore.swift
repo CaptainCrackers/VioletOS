@@ -4,6 +4,8 @@
 //
 // On disk, under the app's support folder:
 //   chats/<id>.json    one chat (ChatFile), written whole on each change
+//   chats/<id>/        that chat's own files (ChatFolders: what was added to its messages, its screenshots, its
+//                      temporary files), kept as long as the chat is; its ChatGPT reads this folder and no other's
 //   chats/state.json   which chat is the current one, and the model the last new chat was started on
 // The list is made at launch by reading chats/*.json. A file that does not decode is skipped and left alone.
 //
@@ -179,7 +181,11 @@ final class ChatStore: ObservableObject {
         let stateFile = folder.appendingPathComponent("state.json")
         if let data = try? Data(contentsOf: stateFile), let state = try? decoder.decode(State.self, from: data) {
             lastModel = state.lastModel
-            currentID = state.current.flatMap { files[$0] == nil ? nil : $0 }
+            if let id = state.current, Self.validID(id) {
+                // (a chat in which nothing was said yet has no file, but may have a folder: it is the same chat)
+                if files[id] == nil { files[id] = ChatFile(id: id, started: Date(), updated: Date(), model: lastModel) }
+                currentID = id
+            }
         } else if !fm.fileExists(atPath: stateFile.path) {
             // the first launch of this build: the apps that waited to be installed wait again, once
             takeEarlierBuilds(support.appendingPathComponent("mac-chat/waiting-builds.json"))
@@ -211,6 +217,16 @@ final class ChatStore: ObservableObject {
     }
 
     static func newID() -> String { UUID().uuidString.lowercased() }
+
+    /// The folder that holds this chat's own files (nil: kept in memory, or not a chat's id). It is the chat's for
+    /// as long as the chat is, and goes when the chat is deleted.
+    func folder(of id: String) -> URL? {
+        guard let folder, Self.validID(id) else { return nil }
+        return folder.appendingPathComponent(id, isDirectory: true)
+    }
+
+    /// Where every chat keeps its records and its files (nil: kept in memory).
+    var chatsFolder: URL? { folder }
 
     // MARK: reading
 
@@ -280,12 +296,6 @@ final class ChatStore: ObservableObject {
         saveState()
         publish()
         return made.id
-    }
-
-    /// An earlier chat becomes the current one.
-    @discardableResult
-    func reopen(_ id: UUID, missionTitle: String? = nil) -> ChatRecord? {
-        makeCurrent(id.uuidString.lowercased()).map(Self.record)
     }
 
     @discardableResult
@@ -410,9 +420,11 @@ final class ChatStore: ObservableObject {
         try? Self.coder().0.encode(file).write(to: folder.appendingPathComponent(file.id + ".json"), options: .atomic)
     }
 
+    /// The chat's record and its own files go.
     private func remove(_ id: String) {
         guard let folder, Self.validID(id) else { return }
         try? FileManager.default.removeItem(at: folder.appendingPathComponent(id + ".json"))
+        if let files = self.folder(of: id) { try? FileManager.default.removeItem(at: files) }
     }
 
     private func saveState() {

@@ -650,6 +650,8 @@ final class HostModel: ObservableObject {
         }
         objectWillChange.send()
         engine.choiceChanged()
+        // (a voice assistant on ChatGPT hears a chat only while ChatGPT answers it)
+        currentChatChanged()
     }
 
     /// A phone started a new conversation after the ChatGPT account changed: no other open session may carry the
@@ -1049,24 +1051,21 @@ final class HostModel: ObservableObject {
         }
     }
 
-    /// What BuildPlace decides from for an app called `name`, as this Mac stands now.
-    func buildPlaceFacts(_ asker: BuildPlace.Asker, _ name: String) -> BuildPlace.Facts {
+    /// What BuildPlace decides from, for a build asked for by `asker`, as this Mac stands now.
+    func buildPlaceFacts(_ asker: BuildPlace.Asker) -> BuildPlace.Facts {
         var facts = BuildPlace.Facts()
         facts.asker = asker
         facts.hasPreview = hasEmulatorCapability
         facts.handset = physicalPhone?.key
         facts.alsoHandset = alsoHandset
         let receiving: String? = { if case .handset(let key) = asker { return key } else { return facts.handset } }()
-        if let receiving, let tenant = tenants[receiving] {
-            facts.autoApps = tenant.peer.autoApps
-            facts.onHandset = tenant.phoneAppsInventory.apps.contains { $0.name == name && !$0.builtIn }
-        }
+        if let receiving, let tenant = tenants[receiving] { facts.autoApps = tenant.peer.autoApps }
         return facts
     }
 
     private func wirePlaces() {
         MacChat.shared.places = MacChat.Places(
-            facts: { [weak self] asker, name in self?.buildPlaceFacts(asker, name) ?? BuildPlace.Facts() },
+            facts: { [weak self] asker in self?.buildPlaceFacts(asker) ?? BuildPlace.Facts() },
             isHandset: { [weak self] key in self?.saved.phones.contains { $0.key == key && !$0.isEmulator } ?? false },
             preview: { [weak self] in
                 guard let self, case .ready(let key) = BuildHandOff.decide(self.handOffFacts) else { return nil }

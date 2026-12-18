@@ -62,7 +62,7 @@ final class MacChat: ObservableObject {
 
     private func keepLines() {
         guard let store, !loading else { return }
-        if chatID == nil, !lines.isEmpty { chatID = store.currentID ?? store.newChat() }
+        if chatID == nil, !lines.isEmpty { _ = ensureChat() }
         if let chatID { store.setLines(lines.map(\.kept), chat: chatID) }
     }
     /// the ChatGPT account this Mac is signed in with (its email), once ChatGPT has started
@@ -288,8 +288,21 @@ final class MacChat: ObservableObject {
         loading = false
     }
 
+    /// The chat this engine holds, made in the store when there is none yet (nil: the windowless answerer of one
+    /// phone, which keeps nothing there).
+    private func ensureChat() -> String? {
+        guard let store else { return nil }
+        if chatID == nil { chatID = store.currentID ?? store.newChat() }
+        return chatID
+    }
+
+    /// The folder of this chat's own files: `chats/<id>/`, one for each chat for as long as it is, so a chat taken
+    /// up again has its files back and no chat can read another's. (The windowless answerer of one phone keeps its
+    /// files in its own folder.)
+    var chatFolder: URL { ensureChat().flatMap { store?.folder(of: $0) } ?? workspace }
+
     /// The files added to this chat's messages, as copies in its own folder: all its ChatGPT can read of them.
-    private var files: ChatFiles { ChatFiles(folder: ChatFolders(chat: workspace, work: nil).attachments) }
+    private var files: ChatFiles { ChatFiles(folder: ChatFolders(chat: chatFolder, work: nil).attachments) }
 
     /// Copies what the owner added to a message into the chat's folder: the message names the copies.
     func attach(_ urls: [URL]) -> Result<[URL], ChatFiles.Failure> { files.add(urls) }
@@ -321,13 +334,14 @@ final class MacChat: ObservableObject {
         }
         let login = CodexLogin(home: codexHome, binary: binary)
         try? login.prepare()
-        try? FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
         let localRepo: URL? = AppDelegate.shared.effectiveLocalRepo ?? Emulator.shared.osWorkspaceURL
         // ChatGPT reads only its own folder here and the files added to a message (ChatLock.swift): the VioletOS
-        // source it works on, or with none a folder of its own, never the saved chats beside it
-        let folders = ChatFolders(chat: workspace, work: localRepo)
-        // the app's own folder and the sign-in stay closed to it, wherever a developer keeps them
-        let closed = [Emulator.shared.supportDirectory, codexHome]
+        // source it works on, or with none a folder of its own, never the saved chats beside it. Its folders are this
+        // chat's: another chat's files are not among them (a thread is started anew for each chat)
+        let folders = ChatFolders(chat: chatFolder, work: localRepo)
+        // the app's own folder, every chat's records and files, and the sign-in stay closed to it, wherever a
+        // developer keeps them (only this chat's three folders are opened again)
+        let closed = [Emulator.shared.supportDirectory, codexHome] + (store?.chatsFolder.map { [$0] } ?? [])
         guard (try? folders.prepare()) != nil, ChatLock.separable(folders, closed: closed) else {
             stopped = false
             status = .failed(ChatLock.failure)
@@ -885,7 +899,7 @@ final class MacChat: ObservableObject {
         if store.currentID == nil || store.currentID == chatID { store.newChat() }
         chatID = store.currentID
         applyModel()
-        if restartAfterClear { start() }
+        if restartAfterClear, !answersLocally { start() }
     }
 
     /// A chat a phone made, with the id the phone gave it, is the current one.
@@ -895,7 +909,7 @@ final class MacChat: ObservableObject {
         store.newChat(id: id)
         chatID = store.currentID
         applyModel()
-        if restartAfterClear { start() }
+        if restartAfterClear, !answersLocally { start() }
     }
 
     /// A phone asked for the reply to end: Inkling's stops where it is; ChatGPT's turn is ended.
@@ -910,7 +924,7 @@ final class MacChat: ObservableObject {
         clear()
         take(store.makeCurrent(id))
         applyModel()
-        if restartAfterClear { start() }
+        if restartAfterClear, !answersLocally { start() }
     }
 
     /// The model of the chat this engine holds, as far as the owner picked one: Inkling is asked through
@@ -939,9 +953,9 @@ final class MacChat: ObservableObject {
         if status != .signIn { status = .off }
         waiting = []
         queued = []
-        // one files folder for every chat: what was added stays, only the temporary files go
+        // a chat's files stay in its own folder as long as the chat is (the store deletes them with it); the
+        // windowless answerer of one phone keeps none past its conversation
         if store == nil { ChatFolders(chat: workspace, work: nil).clear() }
-        else { try? FileManager.default.removeItem(at: ChatFolders(chat: workspace, work: nil).scratch) }
         endTurn(.newChat, saying: "A new chat was started.", failed: true)
         turn = ChatTurn()
         lines = []
@@ -1009,7 +1023,7 @@ final class MacChat: ObservableObject {
             notes[i].card.words = words
             notes[i].card.title = title
         } else {
-            if chatID == nil, let store { chatID = store.currentID ?? store.newChat() }
+            _ = ensureChat()
             notes.append((chatID, ChatFile.Card(id: id, title: title, stage: stage, asked: key ?? "mac", words: words, at: Date())))
         }
         itemsCache = nil
@@ -1231,8 +1245,8 @@ final class MacChat: ObservableObject {
     /// What the engine asks of whoever owns the devices (HostModel). Nil in a test or the windowless answerer:
     /// a checked app then waits for `handOff`.
     struct Places {
-        /// what BuildPlace decides from, for a build of `name` asked by `asker` (mission, system and once are the build's)
-        var facts: (_ asker: BuildPlace.Asker, _ name: String) -> BuildPlace.Facts
+        /// what BuildPlace decides from, for a build asked for by `asker` (mission, system and once are the build's)
+        var facts: (_ asker: BuildPlace.Asker) -> BuildPlace.Facts
         /// this key is a paired handset's (not Preview's)
         var isHandset: (_ key: String) -> Bool
         /// puts a checked app in Preview, when Preview can take it now (nil: it waits for the hand-off)
@@ -1293,6 +1307,8 @@ final class MacChat: ObservableObject {
     @discardableResult
     func build(title: String, brief: String, asker: BuildPlace.Asker = .mac,
                previewOnly: Bool = false, missionRequest: String? = nil, replacing: String? = nil, once: Bool = false) -> Bool {
+        // a mission's app is ChatGPT's to write: with Inkling answering nothing is written (and no request is put in the chat)
+        if missionRequest != nil, answersLocally { problem = MacLocalChatCopy.needsChatGPT; return false }
         let name = Self.normalizedAppSlug(from: title)
         // Red-Team #9: dedupe active builds by normalized package slug and who asked.
         guard !builds.contains(where: {
@@ -1309,7 +1325,7 @@ final class MacChat: ObservableObject {
             lines.append(line)
             transcript.append(line.saved)
         }
-        if chatID == nil, let store { chatID = store.currentID ?? store.newChat() }
+        _ = ensureChat()
         let id = UUID().uuidString
         let jobID = UUID()
         let folder = buildsFolder.appendingPathComponent("\(name)-\(id.prefix(6))")
@@ -1608,7 +1624,7 @@ final class MacChat: ObservableObject {
         guard let b = builds.first(where: { $0.id == id }), b.status == .running else { return finishBuildQueueSlot(id) }
         placing.insert(id)
         defer { placing.remove(id) }
-        var facts = places?.facts(b.asker, b.name) ?? BuildPlace.Facts()
+        var facts = places?.facts(b.asker) ?? BuildPlace.Facts()
         facts.asker = b.asker
         facts.mission = b.previewOnly
         facts.once = b.once
@@ -1667,7 +1683,7 @@ final class MacChat: ObservableObject {
         if b.preview == .waiting, let install = given ?? places?.preview() { run(id, .preview, install) }
         if b.handset == .waiting, let places {
             // (one that waited through a restart is decided again for the handset as it is now)
-            let facts = b.handsetKey == nil || b.handsetDelivery == nil ? places.facts(b.asker, b.name) : nil
+            let facts = b.handsetKey == nil || b.handsetDelivery == nil ? places.facts(b.asker) : nil
             guard let key = b.handsetKey ?? facts?.handset else { return }
             let delivery = b.handsetDelivery ?? (facts?.autoApps == false ? .card : .install)
             guard let install = delivery == .card ? places.handsetCard(key) : places.handset(key) else { return }
@@ -1710,9 +1726,9 @@ final class MacChat: ObservableObject {
     /// "Once" on a card: this app also goes on the handset. "Always": the Mac's switch goes on first.
     func alsoOnHandset(_ id: String, always: Bool) {
         if always { places?.always() }
-        guard let b = builds.first(where: { $0.id == id }), b.status == .done, b.handset == .none || b.handset == .failed,
+        guard revive(id), let b = builds.first(where: { $0.id == id }), b.status == .done, b.handset == .none || b.handset == .failed,
               let places else { return }
-        var facts = places.facts(b.asker, b.name)
+        var facts = places.facts(b.asker)
         facts.once = true
         guard let key = BuildPlace.decide(facts).handset else { return }
         updateBuild(id) { $0.once = true; $0.handset = .waiting; $0.handsetKey = key; $0.handsetDelivery = facts.autoApps ? .install : .card }
@@ -1721,17 +1737,19 @@ final class MacChat: ObservableObject {
     }
 
     /// The chat's tools built or installed these apps in Preview during the turn that just ended. Preview has them,
-    /// so only the handset part of the decision is acted on: an app that is on the handset keeps updating there.
+    /// so only the handset part of the decision is acted on, once per app and turn: with a handset paired each gets
+    /// a card, which installs it there (the Mac's switch is on, or it was asked on the handset) or asks whether to.
+    /// With no handset nothing is added: the words of the turn say what was done.
     func placeToolBuilds() {
         let apps = turnApps.sorted()
         turnApps.removeAll()
         guard let places, !apps.isEmpty, let workspace = AppDelegate.shared.emulatorTenant?.workspace else { return }
         for name in apps {
-            var facts = places.facts(turnAsker, name)
+            var facts = places.facts(turnAsker)
             facts.asker = turnAsker
             let to = BuildPlace.decide(facts)
-            guard let key = to.handset else { continue }
-            if chatID == nil, let store { chatID = store.currentID ?? store.newChat() }
+            guard to.handset != nil || (turnAsker == .mac && places.handsetPaired()) else { continue }
+            _ = ensureChat()
             var b = MacBuild(id: UUID().uuidString, jobID: UUID(), title: name.prefix(1).uppercased() + name.dropFirst(),
                              brief: "", started: Date(), folder: workspace)
             b.ended = Date()
@@ -1742,8 +1760,8 @@ final class MacChat: ObservableObject {
             b.chat = chatID
             b.asker = turnAsker
             b.preview = turnAsker == .mac ? .installed : .none
-            b.handset = .waiting
-            b.handsetKey = key
+            b.handset = to.handset == nil ? .none : .waiting
+            b.handsetKey = to.handset
             b.handsetDelivery = to.delivery
             b.fromTools = true
             b.installFolder = workspace
@@ -1838,11 +1856,21 @@ final class MacChat: ObservableObject {
 
     /// a build was checked with nothing to install it on, and now waits
     var onBuildWaiting: (() -> Void)?
+    /// exactly one handset was paired when the cards last said where they are
+    private var handsetWasPaired = false
 
     /// The hand-off: every place a checked app still waits for is tried again, and an app Inkling could not start
     /// writing is started. A build is installed in a place once: one that fails there ends with its sentence, and
     /// is not sent again by itself. `install`: what puts an app in Preview now (nil: whoever owns the devices says).
     func handOff(_ install: Installer? = nil) {
+        // a handset paired or unpaired since: each card's sentence, and whether it asks, follow (decision 4)
+        let paired = places?.handsetPaired() ?? false
+        if paired != handsetWasPaired {
+            handsetWasPaired = paired
+            itemsCache = nil
+            keepCards()
+            objectWillChange.send()
+        }
         for id in localWaits { startLocal(id) }
         for b in builds where b.status == .done && !b.superseded && (b.preview == .waiting || b.handset == .waiting) {
             deliver(b.id, preview: install)
@@ -1904,35 +1932,17 @@ final class MacChat: ObservableObject {
     }
 
     /// The apps that were checked and still waited when the app last quit wait again, with their cards: the
-    /// hand-off installs them like any other. One whose checked file is gone is not brought back, and a card of a
-    /// build that was still being written when the app quit says that it stopped.
+    /// hand-off installs them like any other (for Preview, or for a handset that was away). One whose checked file
+    /// is gone is not brought back, and a card of a build that was still being written when the app quit says that
+    /// it stopped.
     private func restoreWaitingBuilds() {
         guard let store else { return }
-        let fm = FileManager.default
         for file in store.newestFirst {
             var cards = file.cards
             for (i, c) in cards.enumerated() where !builds.contains(where: { $0.id == c.id }) {
-                if c.stage == "waiting", let built = c.built, fm.fileExists(atPath: built), let path = c.folder {
-                    let folder = URL(fileURLWithPath: path)
-                    var b = MacBuild(id: c.id, jobID: UUID(), title: c.title, brief: c.brief ?? c.title, started: c.at, folder: folder)
-                    b.ended = c.at
-                    b.steps = ["Checked it on this Mac"]
-                    b.detail = ""
-                    b.status = .done
-                    b.position = 3
-                    b.name = c.name
-                    b.chat = file.id
-                    b.asker = BuildPlace.Asker(saved: c.asked)
-                    b.previewOnly = c.mission
-                    b.preview = c.preview == .installing ? .waiting : c.preview
-                    b.handset = c.handset == .installing ? .waiting : c.handset
-                    if case .handset(let key) = b.asker { b.handsetKey = key }
-                    b.builtBinary = URL(fileURLWithPath: built)
-                    b.installFolder = folder
-                    b.code = (try? String(contentsOf: folder.appendingPathComponent("python/\(c.name)/main.py"), encoding: .utf8)) ?? ""
+                let waits = c.stage == "waiting" || c.stage == "installing" || c.handset == .waiting || c.handset == .installing
+                if waits, let b = revived(c, chat: file.id) {
                     builds.append(b)
-                    // (a folder under mac-builds is this app's own: it goes when a newer build of the same app takes its place)
-                    made.insert(folder.lastPathComponent)
                 } else if ["queued", "building", "checking", "installing", "waiting"].contains(c.stage) {
                     cards[i].stage = "stopped"
                     cards[i].words = "Stopped."
@@ -1940,6 +1950,50 @@ final class MacChat: ObservableObject {
             }
             store.setCards(cards, chat: file.id)
         }
+    }
+
+    /// A checked app as its card was kept, ready to be installed from where it was checked (nil: its checked file is
+    /// gone, or the card is not of an app written here).
+    private func revived(_ c: ChatFile.Card, chat: String) -> MacBuild? {
+        guard let built = c.built, FileManager.default.fileExists(atPath: built), let path = c.folder, !c.name.isEmpty else { return nil }
+        let folder = URL(fileURLWithPath: path)
+        var b = MacBuild(id: c.id, jobID: UUID(), title: c.title, brief: c.brief ?? c.title, started: c.at, folder: folder)
+        b.ended = c.at
+        b.steps = ["Checked it on this Mac"]
+        b.detail = ""
+        b.status = .done
+        b.position = c.preview == .installed || c.handset == .installed || c.handset == .sent ? 4 : 3
+        b.name = c.name
+        b.chat = chat
+        b.asker = BuildPlace.Asker(saved: c.asked)
+        b.previewOnly = c.mission
+        b.preview = c.preview == .installing ? .waiting : c.preview
+        b.handset = c.handset == .installing ? .waiting : c.handset
+        if case .handset(let key) = b.asker { b.handsetKey = key }
+        b.builtBinary = URL(fileURLWithPath: built)
+        b.installFolder = folder
+        b.code = (try? String(contentsOf: folder.appendingPathComponent("python/\(c.name)/main.py"), encoding: .utf8)) ?? ""
+        // (a folder under mac-builds is this app's own: it goes when a newer build of the same app takes its place)
+        made.insert(folder.lastPathComponent)
+        return b
+    }
+
+    /// A card of an earlier run of the app that still asks "Install on your handset?" is a build again, so its keys
+    /// work after a relaunch too.
+    private func revive(_ id: String) -> Bool {
+        guard !builds.contains(where: { $0.id == id }), let store else { return builds.contains { $0.id == id } }
+        for file in store.newestFirst {
+            guard let c = file.cards.first(where: { $0.id == id }), Self.asksHandset(c), let b = revived(c, chat: file.id) else { continue }
+            builds.append(b)
+            return true
+        }
+        return false
+    }
+
+    /// A kept card in Preview that may still go on the handset: asked on the Mac, not a mission, never sent there or
+    /// sent and failed.
+    private static func asksHandset(_ c: ChatFile.Card) -> Bool {
+        c.asked == "mac" && !c.mission && c.preview == .installed && (c.handset == .none || c.handset == .failed)
     }
 
     func stopBuild(_ id: String) {
@@ -2116,6 +2170,17 @@ final class MacChat: ObservableObject {
         card.previewOnly = c.mission
         card.chat = chat
         card.place = status == .done ? c.words : ""
+        // an app written here says where it is as things stand now (a handset paired since, or no longer), and one
+        // that may still go on the handset keeps its keys
+        if status == .done, c.preview != .none || c.handset != .none {
+            let place = BuildPlace.Card(asked: BuildPlace.Asker(saved: c.asked), mission: c.mission, preview: c.preview,
+                                        handset: c.handset, handsetPaired: places?.handsetPaired() ?? false)
+            let words = BuildPlace.words(place)
+            if !words.isEmpty, c.handset != .failed { card.place = words }
+            if Self.asksHandset(c), c.built.map({ FileManager.default.fileExists(atPath: $0) }) == true {
+                card.placeKeys = BuildPlace.keys(place).map(\.rawValue)
+            }
+        }
         return ConversationItem(id: c.id, at: c.at, kind: .build(card))
     }
 

@@ -2,8 +2,9 @@
 //
 // - Asked on the handset (typed in its Agent app, or spoken to it): it goes on that handset. The handset's own
 //   setting says whether it installs by itself or shows a card with Install.
-// - Asked on the Mac: Preview. The handset too when the Mac's "Also on handset" switch is on, when "Once" was
-//   pressed on the card, or when an app of that name is already on the handset (so it keeps updating there).
+// - Asked on the Mac: Preview. The handset too only when the Mac's "Also on handset" switch is on or "Once" was
+//   pressed on the card (an app that is already on the handset is no exception: its card asks). With no Preview
+//   on this Mac it has nowhere else to go, so it goes on the handset.
 // - A mission asked on the Mac stays in Preview. A system change never installs on a handset from the Mac's side
 //   without a card.
 //
@@ -33,8 +34,6 @@ enum BuildPlace {
         var alsoHandset = false
         /// "Once" was pressed on this card
         var once = false
-        /// an agent-installed app of this name is on the handset (not a built-in one)
-        var onHandset = false
         /// the receiving handset's setting, as last heard
         var autoApps = true
     }
@@ -56,7 +55,7 @@ enum BuildPlace {
             let too = f.handset != nil && (f.alsoHandset || f.once)
             return Places(preview: true, handset: too ? f.handset : nil, delivery: too ? .card : nil)
         }
-        let too = f.handset != nil && (f.alsoHandset || f.once || f.onHandset || !f.hasPreview)
+        let too = f.handset != nil && (f.alsoHandset || f.once || !f.hasPreview)
         return Places(preview: f.hasPreview, handset: too ? f.handset : nil,
                       delivery: too ? (f.autoApps ? .install : .card) : nil)
     }

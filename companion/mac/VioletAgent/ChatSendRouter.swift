@@ -86,40 +86,6 @@ struct QueuedMessage: Identifiable, Equatable {
     var mid: String? = nil
 }
 
-extension Array where Element == QueuedMessage {
-    /// Words the agent never got wait at the front, after those taken back before them.
-    mutating func takeBack(_ texts: [String]) {
-        insert(contentsOf: texts.map { QueuedMessage(text: $0, takenBack: true) }, at: prefix(while: \.takenBack).count)
-    }
-}
-
-/// The messages waiting for a phone's agent, and whether they may go by themselves.
-struct FollowUps: Equatable {
-    var messages: [QueuedMessage] = []
-    /// they wait for a new choice of model, or an explicit send
-    private(set) var held = false
-
-    /// The last message failed in a way the next one would too. Nothing in line: nothing to hold.
-    mutating func hold() { if !messages.isEmpty { held = true } }
-    mutating func release() { held = false }
-    /// The one that goes now by itself.
-    func next(busy: Bool) -> QueuedMessage? { held || busy ? nil : messages.first }
-    /// Words the agent never got wait at the front, for a choice that can take them.
-    mutating func putBack(_ texts: [String]) {
-        messages.takeBack(texts)
-        hold()
-    }
-    /// From the chat that answered until now; `held`: they waited there for a choice, and still do.
-    mutating func take(_ more: [QueuedMessage], held: Bool) {
-        messages += more
-        if held { hold() }
-    }
-    mutating func takeAll() -> [QueuedMessage] {
-        defer { self = FollowUps() }
-        return messages
-    }
-}
-
 extension RangeReplaceableCollection where Self: BidirectionalCollection {
     mutating func removeLast(where match: (Element) -> Bool) {
         if let i = lastIndex(where: match) { remove(at: i) }

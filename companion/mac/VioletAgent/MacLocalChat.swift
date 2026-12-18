@@ -13,6 +13,9 @@ enum MacLocalChatRule {
                                localInstalled: localInstalled)
     }
 
+    /// A chat Inkling answers keeps everything on this Mac: a device's voice assistant that runs on ChatGPT is not
+    /// given its words (one on this Mac is). A chat on ChatGPT is given to either.
+    static func voiceHearsChat(chatLocal: Bool, voiceOnMac: Bool) -> Bool { !chatLocal || voiceOnMac }
 
     /// Inkling answers when the owner chose Local, or chose Both and ChatGPT is not connected while the local models
     /// are here. Someone who chose ChatGPT alone, or was here before the choice existed, keeps ChatGPT.

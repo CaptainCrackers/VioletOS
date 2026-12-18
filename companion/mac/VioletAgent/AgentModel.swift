@@ -35,8 +35,8 @@ final class AgentModel: ObservableObject {
     private(set) var peer = PhoneChats.Peer()
 
     /// A chat message for this phone (PhoneChats.swift): only to one that shows the Mac's chats.
-    func sendChat(_ message: [String: Any]) {
-        guard peer.chats, online else { return }
+    func sendChat(_ message: @autoclosure () -> [String: Any]) {
+        guard online, let message = peer.outgoing(message()) else { return }
         link.send(message)
     }
 
@@ -75,9 +75,11 @@ final class AgentModel: ObservableObject {
     /// It is the Mac's current chat, or for a phone that keeps its own conversation, that conversation.
     private var voiceContext: [[String: Any]] {
         let own = handsetTexts.conversation != nil && !peer.chats
-        return host.modelChoices.voiceContext(own ? handsetContext.map { ($0.user, $0.text, $0.said) }
-                                                  : MacChat.shared.lines.suffix(80).map { ($0.user, $0.text, $0.saved.said) },
-                                              onMac: backendKind != .codex)
+        let onMac = backendKind != .codex
+        // (a chat Inkling answers is not given to a voice assistant on ChatGPT)
+        let chat = MacLocalChatRule.voiceHearsChat(chatLocal: host.macChatAnswersLocally, voiceOnMac: onMac)
+            ? MacChat.shared.lines.suffix(80).map { ($0.user, $0.text, $0.saved.said) } : []
+        return host.modelChoices.voiceContext(own ? handsetContext.map { ($0.user, $0.text, $0.said) } : chat, onMac: onMac)
     }
 
     private var voiceContextTold = ""
@@ -87,7 +89,7 @@ final class AgentModel: ObservableObject {
     func chatContextChanged() {
         guard let voice = agent as? VoiceAgent, voiceReady, textTurnStatus == .idle, !modelPickerReplyInFlight,
               activeHandsetText == nil else { return }
-        let mark = "\(MacChat.shared.chatID ?? "")/\(MacChat.shared.lines.count)/\(MacChat.shared.lines.last?.id ?? "")"
+        let mark = "\(MacChat.shared.chatID ?? "")/\(MacChat.shared.lines.count)/\(MacChat.shared.lines.last?.id ?? "")/\(host.macChatAnswersLocally)"
         guard mark != voiceContextTold else { return }
         voiceContextTold = mark
         voice.setConversation(voiceContext)
@@ -4366,8 +4368,12 @@ final class AgentModel: ObservableObject {
         case "running": stage = "building"; words = detail
         case "done":
             stage = "installed"
+            // (in Preview: the handset too when the Mac's "Also on handset" switch says so; a card of this kind has
+            // no keys, so it does not ask)
             words = cardSent.contains(id) ? "Ready. Tap Install on your handset."
-                : phone?.isEmulator == true ? "In Preview." : "On your handset."
+                : phone?.isEmulator == true
+                ? BuildPlace.words(BuildPlace.Card(preview: .installed, handset: alsoSent[id] ?? .none, reason: alsoFailed[id] ?? ""))
+                : "On your handset."
         case "cancelled": stage = "stopped"; words = "Stopped."
         case "failed": stage = "failed"; words = result.isEmpty ? detail : result
         default: stage = "queued"; words = ""
@@ -4378,13 +4384,16 @@ final class AgentModel: ObservableObject {
 
     /// the builds of this device's agent that went to the handset as a card with Install
     private var cardSent: Set<Int> = []
+    /// Preview's builds that also went on the handset (the Mac's switch), and why one could not
+    private var alsoSent: [Int: BuildPlace.State] = [:]
+    private var alsoFailed: [Int: String] = [:]
 
     private func install(_ args: [String: Any], fromBuilder: Bool = false, _ done: @escaping (Bool, String) -> Void) {
         guard missionDelivery == nil else { return done(false, "Another app is being installed on this phone.") }
         // asked on this handset: its own switch says whether the app installs or arrives as a card with Install
         if fromBuilder, let key = phone?.key, phone?.isEmulator == false, host.physicalPhone?.key == key,
            let name = args["name"] as? String,
-           BuildPlace.decide(host.buildPlaceFacts(.handset(key), name)).delivery == .card {
+           BuildPlace.decide(host.buildPlaceFacts(.handset(key))).delivery == .card {
             let title = args["title"] as? String ?? name
             let path = (args["path"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let staged = host.promotionService.stage(kind: .app, targetName: name, title: title, summary: "Built by your agent",
@@ -4394,6 +4403,25 @@ final class AgentModel: ObservableObject {
                 done(ok, ok ? "Ready. Tap Install on your handset." : text)
             }
             return
+        }
+        // asked of Preview's own agent counts as asked on the Mac: with the switch on it goes on the handset too
+        var done = done
+        if fromBuilder, phone?.isEmulator == true, let task = building?.task, let name = args["name"] as? String,
+           BuildPlace.decide(host.buildPlaceFacts(.mac)).handset != nil {
+            let inPreview = done
+            done = { [weak self] ok, text in
+                inPreview(ok, text)
+                guard ok, let self else { return }
+                self.alsoSent[task] = .installing
+                self.noteBuild(task)
+                self.host.sendAppToPhysicalViolet(name: name, title: args["title"] as? String ?? name, fromWorkspace: self.workspace) { [weak self] sent, why in
+                    DispatchQueue.main.async {
+                        self?.alsoSent[task] = sent ? .installed : .failed
+                        self?.alsoFailed[task] = sent ? nil : why
+                        self?.noteBuild(task)
+                    }
+                }
+            }
         }
         prepareInstall(args, fromBuilder: fromBuilder) { artifact, data, error in
             guard let artifact, let data else { return done(false, error) }

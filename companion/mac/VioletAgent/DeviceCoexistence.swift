@@ -124,11 +124,6 @@ enum DeviceCoexistence {
         physicalPhone(in: phones)
     }
 
-    /// Folder holding the unified single `chats.json` shared across Mac, emulator, and paired physical phones.
-    static func unifiedChatStoreFolder(support: URL) -> URL {
-        support
-    }
-
     /// Sidebar title for the unified current chat row.
     static func unifiedChatRowTitle(
         currentTitleOverride: String?,
