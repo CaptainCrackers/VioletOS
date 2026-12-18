@@ -293,6 +293,27 @@ struct OnboardingHost {
         plan.inkling = true
         check(!plan.voiceOn && plan.installs == [.inkling] && plan.totalLine == "Total download: 17.9 GB",
               "Inkling alone: the environment and Inkling, no speech weights")
+        check(SetupPlan.installRequest(plan.installs) == .one("inkling-llm")
+              && ModelInstallUnit.unit(for: "inkling-llm") == .inkling,
+              "Voice unticked, Inkling kept: only Inkling is asked for, never the speech queue")
+        check(SetupPlan.installRequest([.speechStack, .inkling]) == .both && SetupPlan.installRequest([.speechStack]) == .one("voice-vad")
+              && SetupPlan.installRequest([]) == .none, "both: one queue; Voice alone: Speech; ChatGPT alone: nothing")
+        do {
+            var draft = OnboardingRecord(); draft.draftVoice = false; draft.draftBrain = .both
+            let back = try? JSONDecoder().decode(OnboardingRecord.self, from: JSONEncoder().encode(draft))
+            check(back?.draftVoice == false && back?.draftBrain == .both, "setup ticks survive a quit and relaunch")
+            var small = SetupPlan.defaults(mac: MacFacts(appleSilicon: true, memoryBytes: 16 * gb, freeBytes: 400_000_000_000), chatGPT: .unknown)
+            check(small.chatGPTButton == .signIn, "ChatGPT not yet known: sign-in still offered")
+            small.chatGPT = .unavailable
+            check(small.canContinue && small.path == nil, "no Inkling and no ChatGPT: continue with no brain, never a dead end")
+            var inklingOnly = OnboardingRecord(); inklingOnly.done = true; inklingOnly.path = .local; inklingOnly.voice = false
+            check(LocalWait.resumeUnits(record: inklingOnly, snapshot: ModelInstallSnapshot()) == [.inkling],
+                  "relaunch mid-install with Voice off: only Inkling resumes, never Speech")
+            var inklingHere = ModelInstallSnapshot()
+            inklingHere.byModelID["inkling-llm"] = ModelInstallState(modelID: "inkling-llm", phase: .readyToStart)
+            check(!LocalWait.resumes(record: inklingOnly, snapshot: inklingHere, support: .supported, fixture: false),
+                  "Inkling here, Voice off: nothing resumes")
+        }
         plan.voice = true
         check(plan.voiceOn && plan.installs == [.speechStack, .inkling] && plan.totalLine == "Total download: 21.2 GB",
               "Voice and Inkling: the environment counted once")

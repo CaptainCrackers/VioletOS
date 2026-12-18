@@ -47,8 +47,8 @@ final class Onboarding: ObservableObject {
     /// starts the install of what setup asked for (the host's)
     var startInstall: (Set<ModelInstallUnit>) -> Void = { _ in }
     /// the owner's ticks on the setup screen (nil: as SetupPlan.defaults has it)
-    @Published var voiceTick: Bool?
-    @Published var brainPick: SetupPlan.Brain?
+    @Published var voiceTick: Bool? { didSet { change { $0.draftVoice = voiceTick } } }
+    @Published var brainPick: SetupPlan.Brain? { didSet { change { $0.draftBrain = brainPick } } }
     var selectConversationAssistant: (ModelPath?) -> Void = { _ in }
     private let store: OnboardingStore
     private let facts: () -> MacFacts
@@ -83,6 +83,8 @@ final class Onboarding: ObservableObject {
             store.save(record)
         }
         pick = record.path ?? fixture.pick
+        voiceTick = record.draftVoice
+        brainPick = record.draftBrain
     }
 
     private func change(_ edit: (inout OnboardingRecord) -> Void) {
@@ -196,7 +198,7 @@ struct OnboardingView: View {
                     .stroke(Violet.inkSoft, style: StrokeStyle(lineWidth: 1.4, lineCap: .round, lineJoin: .round))
                     .frame(width: 150, height: 64)
                     .accessibilityHidden(true)
-                Text(SetupPlan.subtitle).font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
+                Text(SetupPlan.subtitle).font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
             }
             .frame(maxWidth: .infinity)
             HStack(alignment: .top, spacing: 12) {
@@ -252,6 +254,7 @@ struct OnboardingView: View {
             case .choose: break
             case .connecting, .failed: if self.plan.chatGPTButton == .signIn { signIn() }
             case .violet, .missions, .models, .home:
+                guard self.plan.canContinue else { return }
                 finish(self.plan)
                 ShellRouter.shared.pending = ShellRequest(scene: scene)
             }

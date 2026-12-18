@@ -31,6 +31,9 @@ struct OnboardingRecord: Codable, Equatable {
     var connectBannerDismissed = false
     /// Voice was ticked at setup: the speech models were asked for, whatever the brain (nil: set up before Voice was a choice)
     var voice: Bool?
+    /// the setup screen's ticks before Continue, so a quit and relaunch keeps them
+    var draftVoice: Bool?
+    var draftBrain: SetupPlan.Brain?
 
     init() {}
 
@@ -43,6 +46,8 @@ struct OnboardingRecord: Codable, Equatable {
         acknowledged = try c.decodeIfPresent(Int.self, forKey: .acknowledged) ?? 0
         connectBannerDismissed = try c.decodeIfPresent(Bool.self, forKey: .connectBannerDismissed) ?? false
         voice = try c.decodeIfPresent(Bool.self, forKey: .voice)
+        draftVoice = try? c.decodeIfPresent(Bool.self, forKey: .draftVoice)
+        draftBrain = try? c.decodeIfPresent(SetupPlan.Brain.self, forKey: .draftBrain)
     }
 
     /// Where setup ends: a new chat with Preview beside it, never the pairing page (the banner leads there).
@@ -356,7 +361,7 @@ struct SetupPlan: Equatable {
     var chatGPTPicked: Bool = false
 
     /// The Brain column: a straight choice of three.
-    enum Brain: Equatable, CaseIterable { case inkling, chatGPT, both }
+    enum Brain: String, Codable, Equatable, CaseIterable { case inkling, chatGPT, both }
     var brain: Brain { inklingOn ? (chatGPTPicked ? .both : .inkling) : .chatGPT }
     mutating func pick(_ choice: Brain) {
         inkling = choice != .chatGPT
@@ -421,6 +426,18 @@ struct SetupPlan: Equatable {
     }
 
     /// The weights of each pick, and the Python environment once when either is picked.
+    /// How the setup's picks reach the installer: both through the one queue (Speech, then Inkling), each alone by
+    /// itself. Inkling alone brings the Python environment and no speech weights.
+    enum InstallRequest: Equatable { case none, both, one(String) }
+    static func installRequest(_ units: Set<ModelInstallUnit>) -> InstallRequest {
+        switch (units.contains(.speechStack), units.contains(.inkling)) {
+        case (true, true): return .both
+        case (true, false): return .one("voice-vad")
+        case (false, true): return .one("inkling-llm")
+        case (false, false): return .none
+        }
+    }
+
     var totalBytes: Int64 {
         guard !installs.isEmpty else { return 0 }
         return ModelInstallCatalog.estimatedEnvironmentBytes
@@ -440,11 +457,12 @@ struct SetupPlan: Equatable {
         }
     }
 
-    /// Continue: Inkling picked, or ChatGPT/Both picked and signed in.
-    var canContinue: Bool { chatGPT != .waiting && (brain == .inkling || chatGPT.signedIn) }
+    /// Continue: Inkling picked, or ChatGPT/Both picked and signed in. Where ChatGPT cannot be had at all, the
+    /// owner goes on with no brain and the app explains: setup is never a dead end.
+    var canContinue: Bool { chatGPT != .waiting && (brain == .inkling || chatGPT.signedIn || chatGPT == .unavailable) }
 
     // the screen's words
-    static let title = "Set up your Violet"
+    static let title = "Construct Violet"
     static let subtitle = "Violet uses your Mac to power its voice and chat."
     static let voiceTitle = "Local"
     static let voiceWhat = "Fast, local, real-time voice."
@@ -488,9 +506,9 @@ struct SetupPlan: Equatable {
     enum ChatGPTButton: Equatable { case signIn, cancel, none }
     var chatGPTButton: ChatGPTButton {
         switch chatGPT {
-        case .unavailable, .signedIn, .unknown: return .none
+        case .unavailable, .signedIn: return .none
         case .waiting: return .cancel
-        case .signedOut, .didNotFinish: return .signIn
+        case .signedOut, .didNotFinish, .unknown: return .signIn
         }
     }
     /// the same words as the ChatGPT button in Settings → Models
@@ -653,8 +671,14 @@ enum LocalWait {
         // says so itself when the rest does not fit
         case .supported, .needsSpace: break
         }
-        let group = snapshot.localVoiceGroup
-        return !group.phase.isTerminalReady && snapshot.activeUnit == nil && snapshot.queuedUnits.isEmpty
+        return !resumeUnits(record: record, snapshot: snapshot).isEmpty
+            && snapshot.activeUnit == nil && snapshot.queuedUnits.isEmpty
+    }
+
+    /// What a resume carries on with: only what setup asked for (Voice unticked: Inkling alone), and not here yet.
+    static func resumeUnits(record: OnboardingRecord, snapshot: ModelInstallSnapshot) -> Set<ModelInstallUnit> {
+        let wanted: Set<ModelInstallUnit> = record.voice == false ? [.inkling] : Set(ModelInstallUnit.allCases)
+        return wanted.filter { unit in !unit.modelIDs.allSatisfy { snapshot.byModelID[$0]?.phase.isTerminalReady == true } }
     }
 }
 
