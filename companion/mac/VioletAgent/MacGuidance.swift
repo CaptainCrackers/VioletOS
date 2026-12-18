@@ -186,10 +186,12 @@ struct MacGuidance: Equatable {
     /// Said in place of starting a download in Settings → Models (Install, Install all, Resume, Retry), or nil when
     /// it may start. A Mac whose chip or memory rules the local models out downloads none of them: the same rule
     /// as setup, in the same words. Otherwise only room on the disk can stand in the way.
-    func installRefusal(_ units: Set<ModelInstallUnit>, snapshot: ModelInstallSnapshot, freeBytes: Int64?) -> String? {
+    func installRefusal(_ units: Set<ModelInstallUnit>, snapshot: ModelInstallSnapshot, speechPartlyHere: Bool = false,
+                        freeBytes: Int64?) -> String? {
         switch local {
         case .no(.chip), .no(.memory): return localReason(tile: false)
-        default: return Self.spaceRefusal(installing: units, snapshot: snapshot, freeBytes: freeBytes)?.message
+        default:
+            return Self.spaceRefusal(installing: units, snapshot: snapshot, speechPartlyHere: speechPartlyHere, freeBytes: freeBytes)?.message
         }
     }
 
@@ -240,12 +242,16 @@ struct MacGuidance: Equatable {
 
     /// The same, for what the Models page is about to download. Units already here need nothing. A part download
     /// whose size is not known is left to the installer, which measures it and says so itself.
-    static func spaceRefusal(installing units: Set<ModelInstallUnit>, snapshot: ModelInstallSnapshot, freeBytes: Int64?) -> SpaceRefusal? {
+    /// `speechPartlyHere`: some of Speech's models are on disk (one was removed, the rest stayed). Only the
+    /// missing ones download, and their size is not known here, so Speech is not counted.
+    static func spaceRefusal(installing units: Set<ModelInstallUnit>, snapshot: ModelInstallSnapshot, speechPartlyHere: Bool = false,
+                             freeBytes: Int64?) -> SpaceRefusal? {
         var wanted: Set<ModelInstallUnit> = []
         var downloaded: Int64 = 0
         for unit in units {
             let states = unit.modelIDs.compactMap(snapshot.state(for:))
             if !states.isEmpty, states.allSatisfy({ $0.phase.isTerminalReady }) { continue }
+            if unit == .speechStack, speechPartlyHere { continue }
             if states.contains(where: \.hasResumableData) {
                 guard unit == .inkling, let have = states.compactMap({ $0.progress?.downloadedBytes }).max() else { return nil }
                 downloaded += have

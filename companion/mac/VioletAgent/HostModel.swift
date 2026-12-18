@@ -1654,16 +1654,26 @@ final class HostModel: ObservableObject {
     var modelsGuidanceLine: String {
         let (guidance, free) = guidanceForModels()
         let space = guidance.local.ok
-            ? MacGuidance.spaceRefusal(installing: MacGuidance.missing(modelInstallSnapshot), snapshot: modelInstallSnapshot, freeBytes: free)
+            ? MacGuidance.spaceRefusal(installing: MacGuidance.missing(modelInstallSnapshot), snapshot: modelInstallSnapshot,
+                                       speechPartlyHere: speechPartlyHere, freeBytes: free)
             : nil
         return guidance.modelsPageLine(space: space)
+    }
+
+    /// Speech is not installed, and some of its models are still on disk (one part was removed): installing it
+    /// again downloads only what is missing.
+    private var speechPartlyHere: Bool {
+        guard activeFixtureMode == nil, MacGuidance.missing(modelInstallSnapshot).contains(.speechStack) else { return false }
+        let remover = modelRemover
+        return ModelInstallUnit.speechStack.modelIDs.contains { remover.hasAnything(of: .speechStack, part: $0) }
     }
 
     /// A download is not started on a Mac that cannot run the local models, or when it does not fit on the disk:
     /// one sentence says why (MacGuidance.installRefusal).
     private func refusedInstall(_ units: Set<ModelInstallUnit>) -> Bool {
         let (guidance, free) = guidanceForModels()
-        guard let refusal = guidance.installRefusal(units, snapshot: modelInstallSnapshot, freeBytes: free) else { return false }
+        guard let refusal = guidance.installRefusal(units, snapshot: modelInstallSnapshot, speechPartlyHere: speechPartlyHere,
+                                                    freeBytes: free) else { return false }
         modelActionMessage = refusal
         log("model download not started: \(refusal)")
         return true

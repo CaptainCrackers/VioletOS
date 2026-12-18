@@ -381,11 +381,21 @@ struct MacGuidanceHost {
         check(MacGuidance.spaceRefusal(installing: [.inkling], snapshot: partial, freeBytes: 1_000_000_000) == nil,
               "a part download whose size is not known is not refused here")
 
+        // one part of Speech was removed and the rest is on disk: only that part downloads, so the whole is not asked for
+        check(MacGuidance.spaceRefusal(installing: [.speechStack], snapshot: snapshot(.idle), freeBytes: 1_000_000_000)?.what == "Speech needs"
+              && MacGuidance.spaceRefusal(installing: [.speechStack], snapshot: snapshot(.idle), speechPartlyHere: true, freeBytes: 1_000_000_000) == nil,
+              "Speech with a part removed is not refused for the whole of Speech")
+        check(MacGuidance.spaceRefusal(installing: both, snapshot: snapshot(.idle), speechPartlyHere: true, freeBytes: 15_900_000_000)?.message
+              == "Inkling 2 Mini needs 19 GB of free disk space. This Mac has 15 GB free. Free some space, then try again.",
+              "and Inkling beside it is still counted, alone")
+
         // on a Mac that runs them, the entry points' refusal is the disk's
         let runs = MacGuidance(support: .supported, memoryGB: 64, chatGPT: .signedOut)
         check(runs.installRefusal(both, snapshot: snapshot(.idle), freeBytes: 15_900_000_000)
               == "Local models need 24 GB of free disk space. This Mac has 15 GB free. Free some space, then try again."
               && runs.installRefusal(both, snapshot: snapshot(.idle), freeBytes: 24_000_000_000) == nil, "Install all: refused for room only")
+        check(runs.installRefusal([.speechStack], snapshot: snapshot(.idle), speechPartlyHere: true, freeBytes: 1_000_000_000) == nil,
+              "Install on Speech after a part was removed starts")
 
         // the Models page line with what is still to install
         let mac = MacGuidance(support: .supported, memoryGB: 64, chatGPT: .signedOut)
