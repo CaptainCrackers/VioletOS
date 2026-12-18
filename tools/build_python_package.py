@@ -80,7 +80,11 @@ ENCODINGS = {"__init__.py", "aliases.py", "utf_8.py", "utf_8_sig.py", "ascii.py"
 
 def font():
     """The glyph atlas from apps/lib/violet/examples/font_atlas.rs."""
-    if not FONT.exists():
+    # Also rebuild an atlas left by a previous version of the app generator.
+    library = ROOT / "apps/lib/violet"
+    inputs = (library / "examples/font_atlas.rs", library / "fonts/faceplate/Inter-Regular.ttf",
+              library / "fonts/faceplate/Inter-Medium.ttf")
+    if not FONT.exists() or any(path.exists() and path.stat().st_mtime_ns > FONT.stat().st_mtime_ns for path in inputs):
         rustc, _ = build_initfs.toolchain(build_initfs.app()["target"])   # any toolchain the build has: this runs on the Mac
         env = dict(os.environ, RUSTC=str(rustc), CARGO_HOME=str(ROOT / "build/cargo-home"))
         subprocess.run([str(rustc.parent / "cargo"), "run", "-q", "--release", "--example", "font_atlas", "-p", "violet",

@@ -34,10 +34,33 @@ final class MacChat: ObservableObject {
     /// what was said in this chat, for a Codex that has not heard it: an earlier chat taken up again, or this one
     /// after its Codex ended
     private var transcript: [SavedLine] = []
+    // Only retain explicit image selections for the last send in this session.
+    // Never reconstruct file permissions from message text or archived conversations.
+    private var lastImages: (id: String, paths: [String])?
+    func retryImages(for id: String) -> [String] {
+        guard let lastImages, lastImages.id == id else { return [] }
+        return lastImages.paths
+    }
     /// the Codex that runs now has heard it
     private var told = false
     @Published private(set) var streaming: String?
     @Published private(set) var thinking: Date?
+    var activityStarted: Date? {
+        guard thinking != nil || streaming != nil else { return nil }
+        return turn.began ?? thinking
+    }
+    @Published private(set) var activity = "Thinking"
+    @Published private(set) var activitySteps: [String] = []
+    @Published private(set) var activePlan: [Codex.PlanItem] = []
+    private func reportActivity(_ event: String) {
+        guard listener == nil, turn.active, streaming?.isEmpty != false, event != "idle" else { return }
+        if thinking == nil { thinking = Date() }
+        let next = AgentActivity.summary(event, fallback: "Thinking")
+        if next != activity {
+            if activity != "Thinking" { activitySteps.append(activity) }
+            activity = next
+        }
+    }
     @Published private(set) var status: Status = .off
     /// The sign-in opened from here: open in the browser, or ended without signing in.
     enum SignInPhase: Equatable { case idle, waiting, failed }
@@ -90,7 +113,7 @@ final class MacChat: ObservableObject {
     private let workspace: URL
     private var codex: Codex?
     /// said before ChatGPT was ready
-    private var waiting: [String] = []
+    private var waiting: [QueuedMessage] = []
     /// Codex ended by itself after it had answered here: the next message starts it again
     private(set) var stopped = false
     /// the last whole message of a reply someone else shows
@@ -100,6 +123,7 @@ final class MacChat: ObservableObject {
     private var streamItem: String?
     private var streamFlush = StreamCoalescer()
     private var turnTools: Set<String> = []
+    private var planningMission = false
     private var turnLineIDs: [String] = []
     private var signingIn: ChatGPTSignIn?
     /// someone else shows the answer (the preview): the words so far, then the whole answer
@@ -111,19 +135,31 @@ final class MacChat: ObservableObject {
     Violet app on the user's Mac. Answer in a few plain sentences, as you would say them aloud: no headings, no \
     tables, no markdown. Think it through before you answer: a good answer matters more than a fast one.
 
+    For a new app conversation, start by asking what the user would like to make. Ask one question at a time. \
+    Work out the title together, choose a project folder automatically, and only propose a build once the idea is clear. \
+    For a selected mission, stay with the chosen issue and start working here. Never offer a second catalog, \
+    a copyable prompt, or a handoff to another agent. For OS and security missions use update_plan first, \
+    then begin the first feasible step in Preview. Explain any blocker and what is needed to continue. \
+    Never propose a standalone app for an OS or security mission.
+
     Building apps: the app shows a card with a Build button only for a line of exactly this form, as the last line \
     of your answer: BUILD: <short app name> | <one sentence: what it does and how it is used>. Without that line \
     there is no button, so never say "tap Build" or offer to build without it. Write it ONLY when you are proposing \
     an app that has not been built or installed yet: when you propose a new app for their phone (one screen, what a \
     tap does), when they change what an app you proposed should be (with the new description), when they ask you to \
-    build one and you have not built or installed it with tools in this turn, and in your first answer to a message \
-    that starts with "Mission:" for an app mission (for their own idea, choose one small, useful app yourself). \
+    build one and you have not built or installed it with tools in this turn. \
     NEVER write a BUILD: line when you already built, installed, or hot-swapped the app in the same turn using \
     tools (`emulator_apps_build`, `emulator_apps_install`, `emulator_os_build_app`, `emulator_apps_hotswap`, etc.) \
     — the app is already built or installed, so a Build button would be redundant. Do not write it in answers that \
     only discuss, ask or chat, and never explain the line. The app builds on their phone or on the VioletOS \
     emulator, so never say you cannot build.
 
+    For multi-step work, use update_plan before starting and update the active step as you go.
+    Report each milestone in everyday language.
+    Keep command lines, tool identifiers and raw return values out of progress messages.
+    Run probes outside the visible app. Never draw debug output or Rust Result strings on a Preview screen.
+    Launch the user interface only when it is ready, then verify it with a screenshot.
+    Use the current Studio controls, system fonts, grouped rows and shared back control in generated apps.
     Plans: when you plan work with them (a mission that is not an app, or when they ask how something would be \
     done), end with one line of this form, which the app shows as a plan: PLAN: <step> | <step> | <step> (three to \
     seven short steps, each a few words, in the order you would do them). Never both a BUILD and a PLAN line. \
@@ -222,8 +258,22 @@ final class MacChat: ObservableObject {
         let first = route
         let c = Codex("chat", workspace: chatWorkspace, instructions: Self.instructions, tools: CapabilityCatalog.codexTools(for: .macChat), sandbox: chatSandbox, effort: first.effort, fast: false)
         c.onLog = { AppDelegate.shared.log($0) }
+        c.onActivity = { [weak self, weak c] event in
+            guard let self, self.codex === c else { return }
+            self.reportActivity(event)
+        }
+        c.onPlan = { [weak self, weak c] plan in
+            guard let self, self.codex === c, self.turn.active, self.listener == nil else { return }
+            self.activePlan = plan
+            if self.thinking == nil && self.streaming == nil { self.thinking = Date() }
+        }
+        c.onProgress = { [weak self, weak c] event in
+            guard let self, self.codex === c else { return }
+            self.reportActivity(event)
+        }
         c.onTool = { [weak self] name, args, done in
             self?.recordTurnTool(name)
+            self?.reportActivity("calling " + name)
             Task {
                 let context = await MainActor.run { () -> CapabilityExecutionContext in
                     let host = AppDelegate.shared
@@ -270,7 +320,7 @@ final class MacChat: ObservableObject {
             // the whole message is here: it stands at once, and a flush still owed has nothing to add
             self.partial.removeValue(forKey: item)
             self.streamFlush.finish()
-            let suppressProposal = Self.shouldSuppressProposal(forInvokedTools: self.turnTools)
+            let suppressProposal = self.planningMission || Self.shouldSuppressProposal(forInvokedTools: self.turnTools)
             if self.listener != nil {
                 // the whole answer goes when the turn ends: a message before a tool call is not the last one
                 self.asked = suppressProposal ? Self.split(text, suppressProposal: true).text : text
@@ -279,6 +329,15 @@ final class MacChat: ObservableObject {
             self.settledID = item
             self.streaming = nil
             self.thinking = nil
+            self.activity = "Thinking"
+            // A completed message normally precedes turn/completed by a few milliseconds.
+            // Only show another indicator if the same turn actually keeps working.
+            let began = self.turn.began
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) { [weak self] in
+                guard let self, self.turn.active, self.turn.began == began, self.settledID == item,
+                      self.thinking == nil, self.streaming == nil, self.listener == nil else { return }
+                self.thinking = Date()
+            }
             let (said, proposal) = Self.split(text, suppressProposal: suppressProposal)
             self.turnLineIDs.append(item)
             self.transcript.append(SavedLine(user: false, text: said, at: Date()))
@@ -366,17 +425,23 @@ final class MacChat: ObservableObject {
             return endTurn(.failed(.modelUnavailable), saying: why, failed: true)
         }
         turn.begin(route, again: true)
-        for text in said { say(text) }
+        for message in said { say(message) }
     }
 
     /// Starts the turn (or adds to it) with the model and thinking it was begun on.
-    private func deliver(_ text: String) {
+    private func deliver(_ message: QueuedMessage) {
         lastFailure = nil
         turn.begin(route)
-        if status == .ready, codex != nil { say(text) } else { waiting.append(text); start() }
+        if message.missionContext != nil {
+            planningMission = true
+            activity = "Planning"
+        }
+        if status == .ready, codex != nil { say(message) }
+        else { waiting.append(message); start() }
     }
 
-    private func say(_ text: String) {
+    private func say(_ message: QueuedMessage) {
+        let text = message.text
         guard let codex, let route = turn.route else { return }
         codex.use(model: route.model)
         codex.effort = route.effort
@@ -386,19 +451,22 @@ final class MacChat: ObservableObject {
             .map { ($0.user ? "Me: " : "You: ") + $0.text }.joined(separator: "\n")
         told = true
         transcript.append(SavedLine(user: true, text: text, at: Date()))
-        codex.say(before.isEmpty ? text : "Earlier in this chat:\n\(before)\n\nNow: \(text)") { [weak self, weak codex] in
+        let input = message.missionContext.map { text + "\n\n" + $0 } ?? text
+        codex.say(before.isEmpty ? input : "Earlier in this chat:\n\(before)\n\nNow: \(input)", images: message.images) { [weak self, weak codex] in
             // the reply it was added to had just ended: it is asked again as a turn of its own, on the choice in force
             guard let self, let codex, self.codex === codex else { return }
             self.transcript.removeLast { $0.user && $0.text == text }
-            self.takeBack([text])
+            self.takeBack([message])
             self.sendNext()
         }
     }
 
     /// Words ChatGPT did not get wait at the front of the line, not in the chat as if they had been sent.
-    private func takeBack(_ texts: [String]) {
-        for text in texts { lines.removeLast { $0.user && $0.text == text } }
-        queued.takeBack(texts)
+    private func takeBack(_ messages: [QueuedMessage]) {
+        for message in messages { lines.removeLast { $0.user && $0.text == message.text } }
+        var unsent = messages
+        for index in unsent.indices { unsent[index].takenBack = true }
+        queued.insert(contentsOf: unsent, at: queued.prefix(while: \.takenBack).count)
     }
 
     /// The only way a turn ends: its listener hears, what was streamed is kept, and the queue goes on or is held.
@@ -406,14 +474,25 @@ final class MacChat: ObservableObject {
     private func flushStream() {
         guard streamFlush.fire(), let item = streamItem, let words = partial[item] else { return }
         // the build line is for the app, not for reading: it never shows while the answer streams
-        let shown = Self.split(words).text
+        let shown = MacChatProposalPolicy.streamingText(words)
         if let listener { listener(shown, nil, false); return }
+        guard !shown.isEmpty else { return }
         thinking = nil
         streaming = shown
     }
 
     private func endTurn(_ why: ChatTurn.End, saying: String = "", failed: Bool = false) {
+        // Keep the live plan after settlement even if the model omitted its final PLAN line.
+        if planningMission, !activePlan.isEmpty, let id = turnLineIDs.last,
+           let last = lines.indices.last, lines[last].id == id, lines[last].plan == nil,
+           !lines.suffix(turnLineIDs.count).contains(where: { $0.plan != nil }) {
+            lines[last].plan = activePlan.map(\.step)
+        }
+        planningMission = false
         turnTools.removeAll()
+        activity = "Thinking"
+        activitySteps = []
+        activePlan = []
         turnLineIDs.removeAll()
         // a stream that ends without its message keeps what came, to the last word (not only what was shown)
         let owed = streamFlush.pending ? streamItem.flatMap { partial[$0] }.map { Self.split($0).text } : nil
@@ -473,7 +552,7 @@ final class MacChat: ObservableObject {
         if let why = decision.refusal { return update(nil, why, true) }
         problem = nil
         listener = update
-        deliver(text)
+        deliver(QueuedMessage(text: text))
     }
 
     /// whether ChatGPT can answer here (Codex is on this Mac)
@@ -484,23 +563,29 @@ final class MacChat: ObservableObject {
 
     /// False when it may not go now: why stands under the composer, and the caller keeps the words.
     @discardableResult
-    func send(_ text: String) -> Bool {
-        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return false }
-        guard decision.canSend else { return false }
+    func send(_ text: String, images: [String] = []) -> Bool {
+        send(QueuedMessage(text: text.trimmingCharacters(in: .whitespacesAndNewlines), images: images))
+    }
+
+    @discardableResult
+    func send(_ message: QueuedMessage) -> Bool {
+        let text = message.text, images = message.images
+        guard !text.isEmpty, decision.canSend else { return false }
         problem = nil
         choices.clearNotice()
         turn.release()
         // the reply being written is on another model, or is someone else's: this waits for its end
         if inTurn, listener != nil || !turn.canSteer(route) {
-            queued.append(QueuedMessage(text: text))
+            queued.append(message)
             return true
         }
         // always after what stands (a chat taken up again is dated from the moment it was)
         let at = max(Date(), (lines.last?.at ?? .distantPast).addingTimeInterval(0.001))
-        lines.append(Line(id: UUID().uuidString, user: true, text: text, at: at))
+        let line = Line(id: UUID().uuidString, user: true, text: text, at: at)
+        lastImages = images.isEmpty ? nil : (line.id, images)
+        lines.append(line)
         thinking = Date()
-        deliver(text)
+        deliver(message)
         return true
     }
 
@@ -520,8 +605,13 @@ final class MacChat: ObservableObject {
     }
 
     /// Cmd-Return: after the answer being written
-    func queue(_ text: String) {
-        if inTurn || !send(text) { queued.append(QueuedMessage(text: text)) }
+    func queue(_ text: String, images: [String] = []) {
+        queue(QueuedMessage(text: text.trimmingCharacters(in: .whitespacesAndNewlines), images: images))
+    }
+
+    private func queue(_ message: QueuedMessage) {
+        guard !message.text.isEmpty else { return }
+        if inTurn || !send(message) { queued.append(message) }
     }
 
     func sendNow(_ id: UUID) {
@@ -529,7 +619,7 @@ final class MacChat: ObservableObject {
         guard decision.canSend else { return }
         turn.release()
         let message = queued.remove(at: i)
-        if inTurn, listener != nil || !turn.canSteer(route) { queued.insert(message, at: 0) } else { send(message.text) }
+        if inTurn, listener != nil || !turn.canSteer(route) { queued.insert(message, at: 0) } else { send(message) }
     }
 
     func remove(_ id: UUID) { queued.removeAll { $0.id == id } }
@@ -539,7 +629,10 @@ final class MacChat: ObservableObject {
 
     /// What waited for the phone's own agent; `held`: for a choice, and it still does.
     func take(_ messages: [QueuedMessage], held: Bool) {
-        guard held, !messages.isEmpty else { return messages.forEach { queue($0.text) } }
+        guard held, !messages.isEmpty else {
+            for message in messages { queue(message) }
+            return
+        }
         queued += messages
         turn.hold()
     }
@@ -552,10 +645,12 @@ final class MacChat: ObservableObject {
 
     private func sendNext() {
         guard !inTurn, !turn.held, !queued.isEmpty, decision.canSend else { return }
-        send(queued.removeFirst().text)
+        let message = queued.removeFirst()
+        send(message)
     }
 
     func newChat() {
+        lastImages = nil
         let shouldRestart = codex != nil || status == .ready || status == .starting
         let previous = codex
         codex = nil
@@ -599,6 +694,7 @@ final class MacChat: ObservableObject {
 
     /// A private device chat receives only that device's current conversation.
     func setConversationContext(_ saved: [SavedLine]) {
+        lastImages = nil
         pause()
         transcript = saved
     }
@@ -615,7 +711,7 @@ final class MacChat: ObservableObject {
         let now = Date()
         // dated from now, in their order: the current chat shows what was said since it began
         lines = saved.enumerated().map { i, l in
-            Line(id: UUID().uuidString, user: l.user, text: l.text, at: now.addingTimeInterval(Double(i + 1) * 0.001),
+            Line(id: MissionPage.savedID(l.lineID) ?? UUID().uuidString, user: l.user, text: l.text, at: now.addingTimeInterval(Double(i + 1) * 0.001),
                  saidAt: l.said ?? .distantPast)
         }
         transcript = lines.map(\.saved)
@@ -631,23 +727,49 @@ final class MacChat: ObservableObject {
     }
 
     /// Signs this Mac out of ChatGPT (`codex logout` with the app's Codex home).
+    @Published private(set) var signingOut = false
     func signOut() {
-        signedOut()
-        if fixture != nil { return }
-        guard let binary = Codex.cloudBinary() else { return }
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: binary)
-        p.arguments = ["logout"]
-        p.environment = ProcessInfo.processInfo.environment.merging(["CODEX_HOME": codexHome.path]) { _, new in new }
-        p.standardOutput = FileHandle.nullDevice
-        p.standardError = FileHandle.nullDevice
-        try? p.run()
-        p.waitUntilExit()
-        AppDelegate.shared.chatGPTDidSignOut()
+        guard !signingOut else { return }
+        cancelSignIn()
+        signInProblem = nil
+        if fixture != nil { signedOut(); return }
+        guard let binary = Codex.cloudBinary() else {
+            signInProblem = "Codex isn’t available. ChatGPT is still connected."
+            return
+        }
+        signingOut = true
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: binary)
+        process.arguments = ["logout"]
+        process.environment = ProcessInfo.processInfo.environment.merging(["CODEX_HOME": codexHome.path]) { _, new in new }
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        process.terminationHandler = { [weak self] task in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.signingOut = false
+                if task.terminationStatus == 0 {
+                    self.signedOut()
+                    AppDelegate.shared.chatGPTDidSignOut()
+                } else {
+                    self.signInProblem = "Couldn’t disconnect ChatGPT. Try again."
+                }
+            }
+        }
+        do { try process.run() }
+        catch {
+            signingOut = false
+            signInProblem = "Couldn’t start Codex to disconnect ChatGPT. Try again."
+        }
+    }
+
+    func reopenSignIn() {
+        if signingIn?.reopenBrowser() != true { signIn() }
     }
 
     /// This Mac is signed out, here or from another phone's chat: the reply ends, the words and the queue stay.
     func signedOut() {
+        lastImages = nil
         let previous = codex
         codex = nil
         previous?.stop()
@@ -667,6 +789,7 @@ final class MacChat: ObservableObject {
     /// ChatGPT sign-in in the browser (the Codex app server's own login, with the app's Codex home; no Terminal);
     /// when it ends well, ChatGPT starts. A Mac already signed in starts at once and no browser opens.
     func signIn() {
+        guard !signingOut else { return }
         // asked again while one is open (its browser tab was lost): that one ends and a new one starts
         if signInPhase == .waiting { cancelSignIn() }
         signInProblem = nil
@@ -758,6 +881,9 @@ final class MacChat: ObservableObject {
         var installed = false
         /// paired phone key this build belongs to (nil when started before a phone was paired)
         var phoneKey: String? = nil
+        var previewOnly = false
+        /// Preserve the previous job for diagnostics but present its retry in its place.
+        var replaces: String? = nil
         /// pre-built binary path so handOff and installMacApp never run MacAppBuild.run twice
         var builtBinary: URL? = nil
         /// a later build of the same app is done: the folder this one was written in is gone, and it is not put on
@@ -783,15 +909,24 @@ final class MacChat: ObservableObject {
         return (try? CapabilityPathValidator.validateAppName(candidate)) ?? "app"
     }
 
-    func build(title: String, brief: String, phoneKey: String? = nil, install: Installer? = nil) {
+    /// A mission goes straight to the writer. Record its visible turn for future follow-ups,
+    /// without also asking the conversational model for a second build proposal.
+    @discardableResult
+    func build(title: String, brief: String, phoneKey: String? = nil, install: Installer? = nil,
+               previewOnly: Bool = false, missionRequest: String? = nil, replacing: String? = nil) -> Bool {
         let name = Self.normalizedAppSlug(from: title)
         // Red-Team #9: dedupe active builds by normalized package slug + target workspace/phoneKey.
         guard !builds.contains(where: {
             $0.name == name && $0.phoneKey == phoneKey && ($0.status == .running || $0.status == .queued)
-        }) else { return }
+        }) else { return false }
         guard let binary = Codex.cloudBinary() else {
             status = .failed("Codex isn’t on this Mac, so nothing can be written here.")
-            return
+            return false
+        }
+        if let missionRequest {
+            let line = Line(id: UUID().uuidString, user: true, text: missionRequest, at: Date())
+            lines.append(line)
+            transcript.append(line.saved)
         }
         let id = UUID().uuidString
         let jobID = UUID()
@@ -807,7 +942,8 @@ final class MacChat: ObservableObject {
             status: .queued,
             position: 0,
             name: name,
-            phoneKey: phoneKey
+            phoneKey: phoneKey,
+            previewOnly: previewOnly, replaces: replacing
         )
         builds.append(b)
         installers[id] = install
@@ -983,6 +1119,7 @@ final class MacChat: ObservableObject {
                 })
             }
         }
+        return true
     }
 
     private var installers: [String: Installer] = [:]
@@ -1057,7 +1194,7 @@ final class MacChat: ObservableObject {
         guard built.ok, let builtPath = built.path else {
             if b.fixes < 2, let writer = writers[id] {
                 // the error goes back to the writer once or twice: it answers with the whole file again
-                updateBuild(id) { b in b.fixes += 1; b.code = ""; b.steps.append("Fixing what the check found"); b.detail = "Fixing it" }
+                updateBuild(id) { b in b.fixes += 1; b.code = ""; b.position = 2; b.steps.append("Fixing what the check found"); b.detail = "Fixing it" }
                 seen[id] = Date()
                 writer.say("The build failed with this. Answer with the corrected main.py only.\n\n\(built.error)")
                 return
@@ -1073,7 +1210,7 @@ final class MacChat: ObservableObject {
         let builtURL = URL(fileURLWithPath: builtPath)
         var installFolder = b.folder
         var installBinaryURL = builtURL
-        if let key = b.phoneKey ?? AppDelegate.shared.shownPhone?.key,
+        if let key = b.phoneKey ?? (b.previewOnly ? nil : AppDelegate.shared.shownPhone?.key),
            let targetWorkspace = AppDelegate.shared.tenants[key]?.workspace {
             busy.insert(id)
             defer { free(id) }
@@ -1153,9 +1290,9 @@ final class MacChat: ObservableObject {
 
     /// Installs the apps checked here before a phone was paired, once each.
     /// Marks `handed` only after install succeeds (Red-Team #12).
-    func handOff(_ install: @escaping Installer, phoneKey: String? = nil) {
-        for b in builds where b.status == .done && !b.installed && !b.superseded && !handed.contains(b.id)
-            && !inFlightHandOff.contains(b.id) && (b.phoneKey == nil || b.phoneKey == phoneKey) {
+    func handOff(_ install: @escaping Installer, phoneKey: String? = nil, isPreview: Bool = false, missionsOnly: Bool = false) {
+        for b in builds where b.status == .done && !b.installed && !b.superseded && !handed.contains(b.id) && !inFlightHandOff.contains(b.id)
+            && (!missionsOnly || b.previewOnly) && (!b.previewOnly || isPreview) && (b.phoneKey == nil || b.phoneKey == phoneKey) {
             inFlightHandOff.insert(b.id)
             let id = b.id
             let builtBinary = b.builtBinary ?? b.folder.appendingPathComponent("target/python/\(b.name)")
@@ -1351,7 +1488,8 @@ final class MacChat: ObservableObject {
                 out.append(ConversationItem(id: l.id + "-build", at: l.at.addingTimeInterval(0.001), kind: .proposal(title: title, brief: l.brief ?? title)))
             }
         }
-        for b in scopedBuilds {
+        let superseded = Set(builds.compactMap(\.replaces))
+        for b in scopedBuilds where !superseded.contains(b.id) {
             let active = b.status == .running || b.status == .queued
             var card = BuildCardState(title: b.title, status: b.status, position: b.position, detail: b.detail, steps: b.steps,
                                       seconds: active ? nil : (b.ended ?? Date()).timeIntervalSince(b.started),

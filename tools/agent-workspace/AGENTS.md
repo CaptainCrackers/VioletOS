@@ -25,10 +25,10 @@ An app is either **Rust** (native, fastest) or **Python** (a single script, no c
 
 - Screen 720 × 1600 pixels, touch only. Draw into `Screen::canvas()`, then `screen.show_all(&c)` (or `screen.show(&c, rect)` for a part).
 - `violet::events()` gives touch and lifecycle events: `e.kind == violet::device::TOUCH_DOWN` with `e.x`, `e.y`; `e.focus_gained()` means redraw everything; `e.low_memory()` means free caches (sent once to apps behind the front one).
-- No Home button: a swipe up from the bottom edge goes home from every app, so don't draw `violet::header`. Draw the title yourself (64 px regular, 40 from the left, top at y 176) and, last in every full draw, the home bar: a 96 × 4 rounded rect centred 12 px from the bottom in `rgb(179, 179, 179)`. Keep the bottom 112 px free of anything to tap or drag. DESIGN.md has the rest of the look.
-- Colours in `violet::colors` (`BACKGROUND`, `PANEL`, `INK`, `MUTED`, `ACCENT`); `violet::rgb(r, g, b)` for others.
-- Text: `let fonts = Fonts::load(); let face = fonts.bold(40.0);` then `face.draw(c, text, x, baseline_y, color)`, `face.centered(c, text, x0, x1, baseline_y, color)`, `face.width(text)`.
-- Shapes: `c.fill(Rect::new(x0, y0, x1, y1), color)`, `c.round_rect(rect, radius, color)`, `c.circle(cx, cy, r, color)`, `c.line(x0, y0, x1, y1, width, color)`. Buttons: `violet::button(c, &face, rect, label, bg, ink)`.
+- Use the Studio example in apps/example/src/main.rs for all new screens. Use violet::faceplate::Typography::load() for Inter and violet::faceplate::studio for page, name, row, key and figure. Values passed to Studio are points (360 × 800). Touch and Rect coordinates are pixels at 2×.
+- Use the example's header with detail enabled on inner screens. Include its Back hit target and chevron-left icon. Keep the root title centered without a Home control. Draw faceplate::home_indicator last. Reserve the bottom 112 pixels for the system gesture.
+- For lists, use studio::EDGE, studio::ROW_H and studio::gap(). Keep one dark primary action and use the lighter key for secondary actions. Fit long names with Typography::fit.
+- Send diagnostics to logs. Never put debug values, probe output or Rust Result strings on the canvas, even temporarily. Test probes separately from the app launched in Preview.
 - State that should survive a restart goes in a small file directly in `/data` named after the app: `/data/NAME` or `/data/NAME.something` (NAME is the app's name; up to 16 characters in all, up to 4 KiB): `std::fs::write("/data/NAME", …)`. An app cannot see or write any other name in `/data`; `std::env::args().next()` is `/apps/NAME`.
 
 ## What the app may use (both recipes)

@@ -1,5 +1,5 @@
-//! Bake the Go fonts into a glyph atlas for Python apps (tools/build_python_package.py):
-//! the same faces and rasterizer as violet::Fonts, at fixed sizes, so a Python
+//! Bake the Studio Inter fonts into a glyph atlas for Python apps (tools/build_python_package.py):
+//! the same faces and rasterizer as faceplate::Typography, at fixed sizes, so a Python
 //! app's text looks like a Rust app's without a font engine on the phone.
 //!
 //!     cargo run --example font_atlas -- OUT
@@ -16,8 +16,8 @@ const EXTRA: &str = "‹›…•°×÷–—‘’“”←→↑↓€£¥±·
 fn main() {
     let out = std::env::args().nth(1).expect("usage: font_atlas OUT");
     let fonts: [(u8, &[u8]); 2] = [
-        (0, include_bytes!("../fonts/Go-Regular.ttf")),
-        (1, include_bytes!("../fonts/Go-Bold.ttf")),
+        (0, include_bytes!("../fonts/faceplate/Inter-Regular.ttf")),
+        (1, include_bytes!("../fonts/faceplate/Inter-Medium.ttf")),
     ];
     let chars: Vec<char> = (32u8..127).map(char::from).chain(EXTRA.chars()).collect();
     let mut head = Vec::new();

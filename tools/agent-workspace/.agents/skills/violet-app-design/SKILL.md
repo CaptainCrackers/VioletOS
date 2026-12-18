@@ -19,11 +19,9 @@ the rules; this is the order to apply them in, and the checks to run before you 
 
 ## 2. Lay it out on the grid
 
-- Margins 40 on both sides; tiles 640 wide; 2 px between stacked tiles, 16 between tiles in a grid; a section
-  gap about three times the gap inside it.
-- The title at the top, alone: no Home button (a swipe up from the bottom goes home). The home bar last, at the
-  foot, and nothing to tap in the bottom 112 px.
-- Type from DESIGN.md only: the big figure 120, row titles 40, body 32, secondary 24 in SOFT. Never below 24.
+- Rust uses the Studio example's Inter typography, centered title and grouped rows. Use studio::gap() and the shared key sizes. On a detail screen copy the example's icon-only back control and hit target. Python uses the Tally example's studio_header with detail enabled.
+- Keep secondary actions separate from navigation and give the main action a black key. The home indicator goes last. Keep the bottom 112 px free for the system gesture.
+- Verify a long row title, a detail screen, the back control and an empty list in Preview. Keep debug output in logs.
 - One ink. Status in words, never in colour.
 
 ## 3. Make every touch answer

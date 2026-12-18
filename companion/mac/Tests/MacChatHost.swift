@@ -54,6 +54,10 @@ enum MacChatHost {
         }
         setenv("PIXEL_CODEX_BIN", URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path, 1)
         account("ada")
+        turnHandoff()
+        missionWriter()
+        missionPlan()
+        imageAndPlan()
         steerRefused()
         steersRefusedInOrder()
         signInLost()
@@ -68,6 +72,84 @@ enum MacChatHost {
     }
 
     /// Words added to a reply that had just ended are a message of their own, on the model shown.
+    private static func turnHandoff() {
+        let chat = started("turn-handoff")
+        check(chat.send("HANDOFF"), "the first message starts")
+        check(chat.activityStarted != nil, "thinking starts before the first server event")
+        wait("message completion before turn end") { chat.lines.last?.text == "First reply" }
+        check(chat.thinking == nil && chat.streaming == nil, "no second thinking row after the final delta")
+        wait("work continues") { chat.thinking != nil }
+        wait("turn ends") { !chat.inTurn }
+        check(chat.activityStarted == nil && chat.streaming == nil, "all live feedback clears on completion")
+        same(chat.lines.map(\.text), ["HANDOFF", "First reply"], "the visible answer settles exactly once")
+        let catalog = MissionPage(category: .apps, page: 2).id("test")
+        chat.resume([SavedLine(user: false, text: "Open missions", lineID: catalog)])
+        check(chat.lines.first?.id == catalog, "reopening preserves visual cards and their page")
+        chat.newChat()
+        clear()
+    }
+
+    private static func imageAndPlan() {
+        let c = started("image-plan")
+        check(c.send("PHOTO", images: ["/tmp/explicit photo.png"]), "accepts an image")
+        let line = c.lines.last(where: { $0.user })?.id ?? ""
+        same(c.retryImages(for: line), ["/tmp/explicit photo.png"], "retry retains selected images")
+        check(c.retryImages(for: "unrelated").isEmpty, "another turn cannot inherit attachments")
+        wait("structured plan") { c.activePlan.count == 3 }
+        same(c.activePlan.map(\.status), [.completed, .inProgress, .pending], "step statuses stay ordered")
+        check(c.thinking != nil, "feedback before first reply")
+        c.newChat()
+        check(c.activePlan.isEmpty, "clears the active plan on reset")
+        check(c.retryImages(for: line).isEmpty, "New chat clears image selections")
+    }
+
+    private static func missionPlan() {
+        clear()
+        let c = chat("mission-plan")
+        let request = "Build File Safety (mission #42)."
+        let message = QueuedMessage(text: request, missionContext: "Reference only — file checks for issue 42")
+        check(c.send(message), "a selected mission starts before the model is ready")
+        same(c.activity, "Planning", "immediate planning feedback")
+        wait("mission plan steps") { c.activePlan.count == 3 }
+        check(c.lines.first?.text == request, "the issue context is not displayed in chat")
+        wait("mission plan completion") { !c.inTurn }
+        same(asked().count, 1, "the mission is submitted exactly once")
+        check(asked().first?.contains("file checks for issue 42") == true, "the model receives the goal")
+        same(c.lines.last?.plan, ["Review the issue", "Make the change", "Test in Preview"], "live steps survive the turn")
+        check(c.lines.last?.proposal == nil, "system missions never request another Build click")
+        same(c.lines.last?.text, "I’ll check file access first.", "no control lines in the answer")
+        c.newChat()
+        clear()
+    }
+
+    private static func missionWriter() {
+        clear()
+        let c = started("mission-writer")
+        let request = "Build Sample Chopper in Preview (mission #195)."
+        func launch() -> Bool {
+            c.build(title: "Sample Chopper", brief: "Slice audio", previewOnly: true, missionRequest: request)
+        }
+        check(launch(), "the selected mission starts at once")
+        check(!launch(), "a second click cannot start a duplicate")
+        same(c.lines.map(\.text), [request], "a single message goes into the conversation")
+        same(c.builds.count, 1, "a card is available before the writer starts")
+        check(c.builds[0].previewOnly, "the mission stays in Preview")
+        wait("writer stream") { c.builds.first?.code.contains("import violet") == true }
+        check(c.builds[0].position == 2, "writing has its own stage")
+        check(asked().count == 1 && asked()[0].contains("Write this app: Sample Chopper. Slice audio"), "only the writer receives a request")
+        c.stopBuild(c.builds[0].id)
+        let previous = c.builds[0].id
+        check(c.build(title: "Sample Chopper", brief: "Slice audio", previewOnly: true, replacing: previous),
+              "a stopped job retries directly")
+        check(!c.unifiedItems.contains { $0.id == previous }, "a superseded card cannot offer retry again")
+        same(c.lines.map(\.text), [request], "retry leaves the request in place")
+        same(c.builds.count, 2, "retry made another build")
+        c.stopBuild(c.builds[1].id)
+        c.newChat()
+        check(c.lines.isEmpty, "New chat clears the current thread")
+        clear()
+    }
+
     private static func steerRefused() {
         let c = started("steer")
         c.send("SLOW first")
@@ -415,6 +497,38 @@ enum MacChatHost {
                 record("\(p["model"] ?? "") \(whole)")
                 reply(["turn": ["id": "u\(n)"]])
                 note("turn/started", ["turn": ["id": "u\(n)"]])
+                if text.hasPrefix("Write this app: Sample Chopper.") {
+                    note("item/agentMessage/delta", ["itemId": "writer", "delta": "import violet"])
+                    continue
+                }
+                if text == "HANDOFF" {
+                    note("item/agentMessage/delta", ["itemId": "i\(getpid())-\(n)", "delta": "First reply"])
+                    item("First reply")
+                    usleep(700_000)
+                    end("completed")
+                    continue
+                }
+                if text.hasPrefix("Build File Safety (mission #42)") {
+                    note("turn/plan/updated", ["turnId": "u\(n)", "plan": [
+                        ["step": "Review the issue", "status": "inProgress"],
+                        ["step": "Make the change", "status": "pending"],
+                        ["step": "Test in Preview", "status": "pending"]
+                    ]])
+                    usleep(250_000)
+                    item("I’ll check file access first.\nBUILD: File Safety | irrelevant app")
+                    end("completed")
+                    continue
+                }
+                if text == "PHOTO" {
+                    let images = (p["input"] as? [[String: Any]])?.filter { $0["type"] as? String == "localImage" }
+                    guard images?.count == 1, images?.first?["path"] as? String == "/tmp/explicit photo.png" else { exit(2) }
+                    note("turn/plan/updated", ["turnId": "u\(n)", "plan": [
+                        ["step": "Review the request", "status": "completed"],
+                        ["step": "Write the app", "status": "inProgress"],
+                        ["step": "Test the app", "status": "pending"]
+                    ]])
+                    continue
+                }
                 if text.hasPrefix("DIE") { exit(1) }
                 if text.hasPrefix("AUTH") { end("failed", "unauthorized"); continue }
                 note("item/agentMessage/delta", ["itemId": "i\(getpid())-\(n)", "delta": "writing"])

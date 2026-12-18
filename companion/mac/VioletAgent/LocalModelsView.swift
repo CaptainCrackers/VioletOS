@@ -166,48 +166,88 @@ struct ModelsStateWord: View {
 /// The ChatGPT account: connected, or the key that connects it. It is an account, not a model on this Mac,
 /// so it stands in a section of its own.
 struct ModelsAccountRow: View {
-    let connected: Bool
-    let connect: (() -> Void)?
-    var signOut: (() -> Void)? = nil
+    // The phone connection and the Mac profile's ChatGPT login are independent.
+    // Both surfaces observe the same owner, including its active browser handoff.
+    @ObservedObject private var chat = MacChat.shared
+    @State private var confirming = false
+    @AppStorage("chatGPT.wasConnected") private var wasConnected = false
+    var inPhone = false
+
+    private var preview: Bool { PreviewScreen.requested != nil }
+    private var connected: Bool { preview || chat.status == .ready }
+    private var waiting: Bool { chat.signInPhase == .waiting }
+    private var status: String {
+        if preview { return "Connected" }
+        if chat.signingOut { return "Disconnecting…" }
+        if waiting { return "Waiting for your browser" }
+        switch chat.status {
+        case .ready: return "Connected"
+        case .off, .starting: return "Checking connection…"
+        case .failed: return "Unavailable"
+        case .signIn: return "Not connected"
+        }
+    }
+
+    private var explanation: String {
+        if preview { return "you@example.com" }
+        if let issue = chat.signInProblem { return issue }
+        if waiting { return "Finish signing in in your browser, then come back here." }
+        if case .failed(let reason) = chat.status { return reason }
+        if connected { return chat.account ?? "Connected on this Mac" }
+        return "Use your ChatGPT plan for chat and app builds on this Mac."
+    }
 
     var body: some View {
-        HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("ChatGPT")
-                    .font(Violet.text(15).weight(.medium))
-                    .foregroundStyle(Violet.ink)
-                Text("Harder questions and app builds, on your ChatGPT plan")
-                    .font(Violet.text(13))
-                    .foregroundStyle(Violet.inkSoft)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("ChatGPT, harder questions and app builds, on your ChatGPT plan")
-            .accessibilityValue(connected ? "Connected" : "Not connected")
-
-            if connected {
-                ModelsStateWord(text: "Connected", ready: true)
-                    .accessibilityHidden(true)
-                if let signOut {
-                    Button("Sign out", action: signOut)
-                        .buttonStyle(Pill(kind: .raised, height: 28))
-                        .fixedSize()
-                        .accessibilityLabel("Sign out of ChatGPT")
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 10) {
+                        Text("ChatGPT").font(Violet.text(15).weight(.medium)).foregroundStyle(Violet.ink)
+                        ModelsStateWord(text: status, ready: connected && !chat.signingOut)
+                    }
+                    Text(explanation).font(Violet.text(13)).foregroundStyle(Violet.inkSoft)
+                        .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                 }
-            } else {
-                Button("Connect") { connect?() }
-                    .buttonStyle(Pill(kind: .dark, height: 28))
-                    .fixedSize()
-                    .disabled(connect == nil)
-                    .accessibilityLabel("Connect ChatGPT")
-                    .accessibilityHint("Signs in with your ChatGPT account")
+                Spacer(minLength: 0)
+                if connected && !waiting {
+                    Button("Disconnect") { confirming = true }
+                        .buttonStyle(Pill(height: 34)).fixedSize()
+                        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Violet.line).allowsHitTesting(false))
+                        .disabled(chat.signingOut || preview)
+                        .accessibilityIdentifier("account.disconnect")
+                        .confirmationDialog("Disconnect ChatGPT for this Mac and its paired phones?", isPresented: $confirming, titleVisibility: .visible) {
+                            Button("Disconnect", role: .destructive, action: chat.signOut)
+                            Button("Cancel", role: .cancel) {}
+                        } message: {
+                            Text("Active ChatGPT replies will stop. Your chats and local models stay here.")
+                        }
+                }
+            }
+            if waiting {
+                StudioActions {
+                    Button("Open browser", action: chat.reopenSignIn).buttonStyle(Pill(kind: .dark, height: 34))
+                    Button("Cancel", action: chat.cancelSignIn).buttonStyle(Pill(height: 34))
+                }
+            } else if chat.status == .starting && !connected {
+                ProgressView().controlSize(.small)
+            } else if !connected {
+                Button(chat.signInPhase == .failed ? "Try again" : wasConnected ? "Reconnect" : "Connect ChatGPT") {
+                    chat.signIn()
+                }.buttonStyle(Pill(kind: .dark, height: 34))
+                    .accessibilityIdentifier(inPhone ? "phone_details.signin_chatgpt" : "models.connect_chatgpt")
             }
         }
-        .padding(.horizontal, ModelsLayout.inset)
-        .padding(.vertical, 11)
-        .frame(minHeight: 56)
+        .padding(.horizontal, inPhone ? 0 : ModelsLayout.inset)
+        .padding(.vertical, inPhone ? 0 : 14)
         .modelsTile()
+        .onAppear {
+            if connected && !preview { wasConnected = true }
+            if chat.status == .off, PreviewScreen.requested == nil { chat.start() }
+        }
+        .onChange(of: chat.status) { _, status in
+            if status == .ready { wasConnected = true }
+            if status == .off, PreviewScreen.requested == nil { chat.start() }
+        }
     }
 }
 
@@ -217,7 +257,7 @@ private struct ModelRowView: View {
     let item: ModelRowItem
     let compact: Bool
     let actions: LocalModelsViewActions
-    @Binding var partsShown: Bool
+    @State private var partsShown = false
     @State private var confirmingRemoval = false
     /// read once when Remove is clicked: it measures what would be removed
     @State private var removalText = ""
@@ -230,9 +270,6 @@ private struct ModelRowView: View {
             HStack(alignment: .center, spacing: 12) {
                 words(face)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                if !compact, !item.resourceTexts.isEmpty {
-                    resources
-                }
                 VStack(alignment: .trailing, spacing: 7) {
                     slot(face)
                     if actions.canRemoveModel(item.targetID) {
@@ -285,7 +322,7 @@ private struct ModelRowView: View {
         let label = [item.name, item.purpose].compactMap { $0 }.joined(separator: ", ")
         let value = spokenValue(face)
         VStack(alignment: .leading, spacing: 2) {
-            if item.parts.isEmpty {
+            if item.parts.isEmpty && item.resourceTexts.isEmpty {
                 nameText
             } else {
                 Button {
@@ -302,8 +339,8 @@ private struct ModelRowView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(label)
-                .accessibilityValue("\(value), \(partsShown ? "models shown" : "models hidden")")
-                .accessibilityHint("Shows or hides the \(item.parts.count) models it is made of")
+                .accessibilityValue("\(value), \(partsShown ? "details shown" : "details hidden")")
+                .accessibilityHint("Show or hide components and resource use")
             }
             if let line = face.line, !face.lineIsProblem {
                 Text(line)
@@ -312,11 +349,11 @@ private struct ModelRowView: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityHidden(!item.parts.isEmpty)
             }
-            if compact, !item.resourceTexts.isEmpty {
+            if partsShown, !item.resourceTexts.isEmpty {
                 resources.padding(.top, 1)
             }
         }
-        .modifier(RowWordsAccessibility(combined: item.parts.isEmpty, label: label, value: value))
+        .modifier(RowWordsAccessibility(combined: item.parts.isEmpty && item.resourceTexts.isEmpty, label: label, value: value))
     }
 
     private var nameText: some View {
@@ -428,7 +465,6 @@ struct LocalModelsListView: View {
     var heading: String? = nil
 
     @State private var width: CGFloat = 640
-    @AppStorage("models.speechPartsShown") private var speechPartsShown = false
 
     private var speechDependencyWait: String? {
         if entries.contains(where: { $0.id == "bro-voice" && ($0.state == .ready || $0.state == .running || $0.state == .starting) }) {
@@ -441,15 +477,15 @@ struct LocalModelsListView: View {
 
     /// A fixed order, so nothing moves when a model starts: what you talk to first, then what builds on it.
     private var groups: [LocalModelCategoryGroup] {
-        let order: [LocalModelCategory] = [.localVoice, .appBuilding, .safetyAndSystem, .music, .broVoice]
-        return LocalModelsSummary(entries: entries).groupedByPurpose.sorted {
+        let order: [LocalModelCategory] = [.localVoice, .appBuilding, .safetyAndSystem, .broVoice]
+        return LocalModelsSummary(entries: entries.filter { $0.id != "locomo-music" }).groupedByPurpose.sorted {
             (order.firstIndex(of: $0.category) ?? order.count) < (order.firstIndex(of: $1.category) ?? order.count)
         }
     }
 
     /// What a start, an import or the Locomo plugin has to say, when no row is saying it already.
     private var message: String? {
-        guard let msg = actionMessage, !msg.isEmpty else { return nil }
+        guard let msg = actionMessage, !msg.isEmpty, !msg.localizedCaseInsensitiveContains("locomo") else { return nil }
         return msg
     }
 
@@ -524,8 +560,7 @@ struct LocalModelsListView: View {
 
             VStack(spacing: 0) {
                 ForEach(Array(rows.enumerated()), id: \.element.id) { index, item in
-                    ModelRowView(item: item, compact: compact, actions: actions,
-                                 partsShown: item.parts.isEmpty ? .constant(false) : $speechPartsShown)
+                    ModelRowView(item: item, compact: compact, actions: actions)
                     if index < rows.count - 1 {
                         Rectangle().fill(Violet.line).frame(height: 1)
                             .padding(.leading, ModelsLayout.inset)

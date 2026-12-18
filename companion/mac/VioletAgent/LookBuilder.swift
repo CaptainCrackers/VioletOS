@@ -1,7 +1,7 @@
 // Settings → Look, as a builder: a piece of this window drawn live (the sidebar's tone, your message, the reply with
 // the ring at its place, a step, the composer with its talk key) and, beside or under it, the six choices. Every
 // choice changes only this Mac's window, so the preview is the window itself, at its real size, from the same
-// tokens and keys (Style.swift); nothing is scaled, so the texture over the window lies over it as over the rest.
+// tokens and keys (Style.swift); the preview uses the same controls at their native size.
 // `--preview settings` opens it with made-up data.
 //
 // A choice is one stop for Tab; the arrows choose, and what is chosen applies at once. The page keeps its place and
@@ -11,17 +11,15 @@ import SwiftUI
 
 /// The six choices, in the order they are laid out and tabbed through.
 enum LookField: Hashable, CaseIterable {
-    case ground, look, appearance, texture, keyTone, ringPlace
+    case ground, appearance, keyTone, ringPlace
 }
 
 struct LookBuilder: View {
     @Binding var theme: Theme
-    @Binding var texture: Texture
-    @Binding var look: Look
     @Binding var keyTone: KeyTone
     @Binding var appearance: Appearance
     @Binding var ringPlace: RingPlace
-    /// the look, key colour, ground and texture as one value: Violet's tokens are read as views draw, so the
+    /// the key colour and ground as one value: Violet's tokens are read as views draw, so the
     /// preview is drawn again when it changes
     let stamp: String
 
@@ -76,7 +74,7 @@ struct LookBuilder: View {
         .animation(still ? nil : .easeOut(duration: 0.16), value: stamp)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Preview")
-        .accessibilityValue("\(theme.name), \(look.name), \(appearance.name), texture \(texture.name), talk key \(keyTone.name), the ring \(ringPlace.name)")
+        .accessibilityValue("\(theme.name), Studio, \(appearance.name), talk key \(keyTone.name), the ring \(ringPlace.name)")
         .accessibilityAddTraits(.isImage)
     }
 
@@ -90,12 +88,11 @@ struct LookBuilder: View {
                         // two abreast: the ground's nine swatches take the room the three talk keys leave
                         VStack(alignment: .leading, spacing: 20) {
                             HStack(alignment: .top, spacing: 24) { groundChoice; keyToneChoice.frame(width: 130) }
-                            HStack(alignment: .top, spacing: 24) { lookChoice; appearanceChoice }
-                            HStack(alignment: .top, spacing: 24) { textureChoice; ringPlaceChoice }
+                            HStack(alignment: .top, spacing: 24) { appearanceChoice; ringPlaceChoice }
                         }
                     } else {
                         VStack(alignment: .leading, spacing: 20) {
-                            groundChoice; lookChoice; appearanceChoice; textureChoice; keyToneChoice; ringPlaceChoice
+                            groundChoice; appearanceChoice; keyToneChoice; ringPlaceChoice
                         }
                     }
                 }
@@ -129,29 +126,11 @@ struct LookBuilder: View {
         }
     }
 
-    private var lookChoice: some View {
-        group(.look, "Interface style") {
-            LookRadio(field: .look, title: "Interface style", options: Look.allCases, selection: $look, focus: $focus, stamp: stamp,
-                      name: \.name) { item, on in
-                segment(item == .liquid ? "Liquid" : item.name, on: on)
-            }
-        }
-    }
-
     private var appearanceChoice: some View {
         group(.appearance, "Appearance") {
             LookRadio(field: .appearance, title: "Appearance", options: Appearance.allCases, selection: $appearance, focus: $focus, stamp: stamp,
                       name: \.name) { item, on in
                 segment(item == .system ? "Auto" : item.name, symbol: item.symbol, on: on)
-            }
-        }
-    }
-
-    private var textureChoice: some View {
-        group(.texture, "Texture") {
-            LookRadio(field: .texture, title: "Texture", options: Texture.allCases, selection: $texture, focus: $focus, stamp: stamp,
-                      name: \.name) { item, on in
-                segment(item.name, on: on)
             }
         }
     }
@@ -388,27 +367,11 @@ struct LookStage: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
     }
 
-    /// The agent's turn with the ring where the chosen placement puts it: the sizes and offsets of AgentScreen.turn
-    /// (AgentView.swift), at rest. Change them there and here together.
-    @ViewBuilder private func turn<C: View>(@ViewBuilder _ content: () -> C) -> some View {
-        switch ringPlace {
-        case .beside:
-            content().overlay(alignment: .topLeading) { ring(34).offset(x: textInset - 34 - 8, y: -6) }
-        case .above:
-            VStack(alignment: .leading, spacing: 4) {
-                ring(32).padding(.leading, textInset - 7)
-                content()
-            }
-        case .named:
-            VStack(alignment: .leading, spacing: 6) {
-                ring(24).padding(.leading, textInset - 5)
-                content()
-            }
+    private func turn<C: View>(@ViewBuilder _ content: () -> C) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ReplyMark(current: true, mode: .idle, engine: engine, name: ringPlace == .named ? "Violet" : nil)
+            content()
         }
-    }
-
-    private func ring(_ size: CGFloat) -> some View {
-        AgentRing(mode: .idle, engine: engine).frame(width: size, height: size)
     }
 
     /// The composer at rest (Composer.swift): its surface, its paddings and its own keys.

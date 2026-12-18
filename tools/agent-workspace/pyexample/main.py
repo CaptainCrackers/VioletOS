@@ -18,10 +18,18 @@ pressed = None                      # which of "key", "undo", "reset" is down
 confirm = False                     # Reset asks once before it clears
 
 
-def studio_header(title):
-    """The top in Violet's look: the page and the title. No Home button: a swipe up from the bottom goes home."""
+def studio_header(title, detail=False, pressed=False):
+    """On a detail page the back control occupies the left side of the header."""
     s.fill(GROUND)
-    s.text(40, 176, title, size=64, color=INK, bg=GROUND)
+    s.text_center(120, 96, 480, title, size=32, color=INK, bg=GROUND)
+    if detail:
+        s.rect(24, 76, 88, 88, TILE_DOWN if pressed else TILE, radius=38)
+        s.line(75, 106, 61, 120, INK, width=4)
+        s.line(61, 120, 75, 134, INK, width=4)
+
+
+def back_hit(x, y):
+    return 16 <= x < 144 and 60 <= y < 180
 
 
 def home_bar():

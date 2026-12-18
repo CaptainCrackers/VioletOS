@@ -136,12 +136,8 @@ struct PreviewRoot: View {
         let send: (String) -> Void = { text in
             state.items.append(ConversationItem(id: UUID().uuidString, at: Date(), kind: .message(user: true, text: text, linkURL: nil, linkLabel: nil)))
             state.live = LiveRun(detail: "Thinking", started: Date(), steps: [])
-            if let m = Mission.all.first(where: { text.hasPrefix("Mission: \($0.name).") }) {
-                Task { @MainActor in await takeOn(m) }
-                return
-            }
             // a real answer from ChatGPT on this Mac when it can (not while photographing)
-            if Snapshot.directory == nil && MacChat.available {
+            if Snapshot.directory == nil && MacChat.available && !CommandLine.arguments.contains("--offline-preview") {
                 Task { @MainActor in
                     _ = await chatGPT(text)
                     if !state.queued.isEmpty { _ = actions.send(state.queued.removeFirst().text) }
@@ -165,6 +161,38 @@ struct PreviewRoot: View {
         }
         // the preview's builds are made up, step by step
         a.build = { title, _ in Task { @MainActor in await runBuild(title: title) } }
+        a.startSystemMission = { mission in
+            let id = UUID().uuidString
+            state.items.append(ConversationItem(id: id, at: Date(),
+                kind: .message(user: true, text: mission.request, linkURL: nil, linkLabel: nil)))
+            state.live = LiveRun(detail: "Planning", started: Date(), steps: [])
+            Task { @MainActor in
+                if Snapshot.directory == nil && MacChat.available && !CommandLine.arguments.contains("--offline-preview") {
+                    _ = await chatGPT(mission.request + "\n\n" + mission.planContext)
+                    return
+                }
+                try? await Task.sleep(for: .seconds(1.3))
+                guard state.live != nil, state.items.last?.id == id else { return }
+                state.live = nil
+                state.items.append(ConversationItem(id: id + "-reply", at: Date(),
+                    kind: .message(user: false, text: "I’ll start by checking how \(mission.name) works today.", linkURL: nil, linkLabel: nil)))
+                state.items.append(ConversationItem(id: id + "-plan", at: Date(),
+                    kind: .plan(["Review the issue and current behavior", "Make the change in Preview", "Verify the result with a test"])))
+            }
+            return true
+        }
+        a.startAppMission = { mission in
+            state.items.append(ConversationItem(id: UUID().uuidString, at: Date(),
+                kind: .message(user: true, text: mission.request, linkURL: nil, linkLabel: nil)))
+            Task { @MainActor in await runBuild(title: mission.appTitle) }
+            return true
+        }
+        a.retryBuild = { id in
+            guard let card = build(id) else { return false }
+            state.items.removeAll { $0.id == id }
+            Task { @MainActor in await runBuild(title: card.title) }
+            return true
+        }
         a.stopBuild = { id in
             update(id) { $0.status = .stopped; $0.canStop = false; $0.detail = "Stopped. Try again when you like."; $0.retryLabel = "try again" }
         }
@@ -192,6 +220,7 @@ struct PreviewRoot: View {
     static func answer(to text: String) -> String {
         let said = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = said.lowercased()
+        if lower.hasPrefix("help me create a new app") { return "What would you like your app to do?" }
         let quoted = said.count > 70 ? String(said.prefix(68)) + "…" : said
         if ["make", "build", "app", "game"].contains(where: lower.contains) {
             return "I’d start with one screen for “\(quoted)”, then build it for your phone and put it on Home. This is the preview, so nothing is built; paired with your phone, I would make it now."
@@ -218,7 +247,9 @@ struct PreviewRoot: View {
                     if !reply.isEmpty {
                         state.items.append(ConversationItem(id: id, at: Date(), kind: .message(user: false, text: reply, linkURL: nil, linkLabel: nil)))
                     }
-                    if let proposal {
+                    if let steps = MacChat.plan(final ?? "") {
+                        state.items.append(ConversationItem(id: id + "-plan", at: Date(), kind: .plan(steps)))
+                    } else if let proposal {
                         state.items.append(ConversationItem(id: id + "-build", at: Date(), kind: .proposal(title: proposal.title, brief: proposal.brief)))
                     }
                     done.resume(returning: reply)
@@ -250,38 +281,6 @@ struct PreviewRoot: View {
     private func build(_ id: String) -> BuildCardState? {
         if let item = state.items.first(where: { $0.id == id }), case .build(let b) = item.kind { return b }
         return nil
-    }
-
-    /// A mission taken on in the preview: an app is planned, built step by step and comes up on the phone; the
-    /// others get a plan and the prompt.
-    @MainActor private func takeOn(_ m: Mission) async {
-        let real = Snapshot.directory == nil && MacChat.available
-        if real {
-            // ChatGPT answers the mission itself; the build that follows is made up (no phone builds in the preview)
-            // (the build itself starts from the shell's Build: a made-up one here)
-            _ = await chatGPT(m.brief + " Answer in two or three sentences: what you will make, then that you start now. No BUILD line: it is already building.")
-            return
-        }
-        try? await Task.sleep(for: .seconds(1.2))
-        state.live = nil
-        guard m.kind == .apps else {
-            await say("Here is the plan for \(m.name.prefix(1).lowercased() + m.name.dropFirst()): read how the board brings it up today, write the driver as its own service, and prove it on the handset with one test. The prompt for Claude or Codex is in the mission; when the change is merged, the \(m.points) points are yours.")
-            return
-        }
-        var title = m.name
-        for p in ["A ", "An "] where title.hasPrefix(p) { title = String(title.dropFirst(p.count)) }
-        if title.hasSuffix(" app") { title = String(title.dropLast(4)) }
-        if m.name == "Whatever you want on it" { title = "Your app" }
-        title = title.prefix(1).uppercased() + title.dropFirst()
-        await say("Taking it on. Nothing in the store does this yet, so I’m making \(title): \(m.text.prefix(1).lowercased() + m.text.dropFirst()) Watch it come up on your phone.")
-    }
-
-    private static func appTitle(_ m: Mission) -> String {
-        var title = m.name
-        for p in ["A ", "An "] where title.hasPrefix(p) { title = String(title.dropFirst(p.count)) }
-        if title.hasSuffix(" app") { title = String(title.dropLast(4)) }
-        if m.name == "Whatever you want on it" { title = "Your app" }
-        return title.prefix(1).uppercased() + title.dropFirst()
     }
 
     /// What a builder writes for a small Violet app (made up, for the preview).
@@ -411,7 +410,7 @@ struct PreviewRoot: View {
             ConversationItem(id: "4", at: at(10), kind: .build(BuildCardState(
                 title: "Scorekeeper", status: .running, position: 3, detail: "Building it for your phone",
                 steps: ["Looked in the store", "Wrote it: 212 lines of Rust"],
-                seconds: nil, started: Date().addingTimeInterval(-19), canStop: true))),
+                seconds: nil, started: Date().addingTimeInterval(-19), canStop: true, code: sampleSource("Scorekeeper")))),
             ConversationItem(id: "5", at: at(20), kind: .approval(ApprovalState(
                 title: "Share Scorekeeper to the store?",
                 detail: "It becomes a public repository on your GitHub, tagged for the Violet store. Anyone can install it.",
@@ -433,7 +432,7 @@ struct PreviewRoot: View {
         var s = ready
         let m = Mission.named("A camera app")!
         s.items = history + [
-            ConversationItem(id: "m1", at: Date().addingTimeInterval(-40), kind: .message(user: true, text: m.brief, linkURL: nil, linkLabel: nil)),
+            ConversationItem(id: "m1", at: Date().addingTimeInterval(-40), kind: .message(user: true, text: m.request, linkURL: nil, linkLabel: nil)),
             ConversationItem(id: "m2", at: Date().addingTimeInterval(-38), kind: .message(user: false, text: "Taking it on. Nothing in the store does this yet, so I’m making Camera: an app to take, keep and show pictures. Watch it come up on your phone.", linkURL: nil, linkLabel: nil)),
             ConversationItem(id: "m3", at: Date().addingTimeInterval(-30), kind: .build(BuildCardState(
                 title: "Camera", status: .running, position: 2, detail: "Writing it",
