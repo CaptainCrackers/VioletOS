@@ -127,6 +127,11 @@ struct BuildCardState: Equatable {
     var isApp = true
     /// its name as read with the phone's apps in hand (nil: read from the title alone)
     var known: BuildName.Named? = nil
+    /// checked on this Mac and not on a device yet: it is installed when Preview is ready (BuildHandOff says
+    /// whether it is, or why not)
+    var waitsToInstall = false
+    /// a later build of the same app took its place: it is not installed after that one
+    var superseded = false
 
     private var naming: BuildName.Named { known ?? BuildNames.of(title) }
     /// What it is called wherever it is named: the app's name. The title of a build the chat agent handed over is

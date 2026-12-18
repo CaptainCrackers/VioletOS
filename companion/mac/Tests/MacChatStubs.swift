@@ -33,7 +33,8 @@ final class AppDelegate {
     var codexHome: URL { Self.home }
     var support: URL { Self.home }
     var repo: URL { Self.home }
-    var workspaceTemplate: URL { Self.home }
+    /// (not there: a build's folder is made empty, not copied from the folder it lies in)
+    var workspaceTemplate: URL { Self.home.appendingPathComponent("template") }
     var effectiveLocalRepo: URL? { nil }
     var shownPhone: Phone? { nil }
     var emulatorTenant: Tenant? { nil }
@@ -75,7 +76,9 @@ enum ChatGPTFixture { case signedOut, signedIn, succeeds, cancels, fails, missin
 }
 enum MacAppBuild {
     struct Built { var ok = false; var path: String?; var error = "" }
-    static func run(_ name: String, in folder: URL) async -> Built { Built() }
+    /// what the check on this Mac answers next
+    static var next = Built()
+    static func run(_ name: String, in folder: URL) async -> Built { next }
 }
 enum AppBuildDeployPipeline {
     struct Synced { let binaryURL: URL }
@@ -86,7 +89,7 @@ struct BuildCardState {
     var title: String, status: Status, position: Double, detail: String, steps: [String]
     var seconds: Double?, started: Date?, canStop = false, retryLabel: String?
     var code: String?, installed = true, appName: String?, file: URL?, deviceID: String?
-    var macPlan = false
+    var macPlan = false, waitsToInstall = false, superseded = false
 }
 struct ConversationItem {
     enum Kind {

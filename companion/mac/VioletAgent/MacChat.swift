@@ -1104,7 +1104,11 @@ final class MacChat: ObservableObject {
             b.builtBinary = installBinaryURL
         }
         guard let install = installers[id] else {
-            return updateBuild(id) { $0.status = .done; $0.position = 3 }
+            // nothing here to put it on: it waits, and whoever owns the devices is told once (HostModel hands it
+            // over when Preview is ready; see BuildHandOff)
+            updateBuild(id) { $0.status = .done; $0.position = 3 }
+            onBuildWaiting?()
+            return
         }
         updateBuild(id) { $0.detail = "Putting it on your phone"; $0.position = 3.6 }
         inFlightHandOff.insert(id)
@@ -1151,7 +1155,12 @@ final class MacChat: ObservableObject {
     private var handed: Set<String> = []
     private var inFlightHandOff: Set<String> = [] { didSet { itemsCache = nil } }
 
-    /// Installs the apps checked here before a phone was paired, once each.
+    /// a build was checked with nothing to install it on, and now waits
+    var onBuildWaiting: (() -> Void)?
+
+    /// Installs the apps checked here before a phone was paired, once each. A build stays in this chat, which
+    /// owns it for its whole life: it is never moved or copied to the device's own chat. One that fails to install
+    /// ends failed with its sentence, and is not sent again by itself.
     /// Marks `handed` only after install succeeds (Red-Team #12).
     func handOff(_ install: @escaping Installer, phoneKey: String? = nil) {
         for b in builds where b.status == .done && !b.installed && !b.superseded && !handed.contains(b.id)
@@ -1359,6 +1368,8 @@ final class MacChat: ObservableObject {
                                       retryLabel: b.status == .failed || b.status == .stopped ? "try again" : nil)
             card.code = b.code.isEmpty ? nil : Self.unfenced(b.code)
             card.installed = b.installed
+            card.superseded = b.superseded
+            card.waitsToInstall = b.status == .done && !b.installed && !b.superseded
             card.appName = b.name
             card.macPlan = true
             card.deviceID = b.phoneKey

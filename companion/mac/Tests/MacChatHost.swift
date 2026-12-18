@@ -54,6 +54,11 @@ enum MacChatHost {
         }
         setenv("PIXEL_CODEX_BIN", URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path, 1)
         account("ada")
+        buildWaits()
+        handOffOnce()
+        handOffFails()
+        cardSurvivesSwap()
+        decisions()
         steerRefused()
         steersRefusedInOrder()
         signInLost()
@@ -65,6 +70,181 @@ enum MacChatHost {
         anotherAccount()
         spoken()
         print("MacChatHost: ok")
+    }
+
+    // MARK: an app written with no device to put it on, and its hand-over (BuildHandOff)
+
+    /// Writes and checks an app in this chat (the fake ChatGPT answers with a source, the check passes) and
+    /// returns the build's id once it has ended.
+    private static func built(_ title: String, in c: MacChat, line: UInt = #line) -> String {
+        let program = home.appendingPathComponent("built-\(UUID().uuidString)")
+        try! Data("program".utf8).write(to: program)
+        MacAppBuild.next = MacAppBuild.Built(ok: true, path: program.path, error: "")
+        let before = Set(c.builds.map(\.id))
+        c.build(title: title, brief: "A small app for the test.")
+        guard let id = c.builds.map(\.id).first(where: { !before.contains($0) }) else {
+            check(false, "the build begins", line: line)
+            return ""
+        }
+        wait("it is written and checked", line: line) {
+            let status = c.builds.first { $0.id == id }?.status
+            return status != .running && status != .queued
+        }
+        return id
+    }
+    private static func build(_ id: String, in c: MacChat) -> MacChat.MacBuild { c.builds.first { $0.id == id }! }
+    private static func card(_ id: String, in items: [ConversationItem]) -> BuildCardState? {
+        for item in items where item.id == id { if case .build(let card) = item.kind { return card } }
+        return nil
+    }
+
+    /// An installer that only notes that it was asked, and answers when the test says.
+    private final class Installs {
+        var asked: [String] = []
+        private var answers: [(Bool, String) -> Void] = []
+        var installer: MacChat.Installer {
+            { [self] name, _, _, _, done in asked.append(name); answers.append(done) }
+        }
+        func answer(_ ok: Bool, _ text: String = "") {
+            let waiting = answers
+            answers = []
+            waiting.forEach { $0(ok, text) }
+        }
+    }
+
+    /// With nothing to install it on, a checked app ends done and not installed, and says once that it waits.
+    private static func buildWaits() {
+        let c = chat("waits")
+        var told = 0
+        c.onBuildWaiting = { told += 1 }
+        let id = built("Focus Timer", in: c)
+        same(build(id, in: c).status, .done, "it is written and checked")
+        check(!build(id, in: c).installed, "and is on no device")
+        let shown = card(id, in: c.unifiedItems)
+        check(shown?.installed == false && shown?.waitsToInstall == true, "its card says that it waits")
+        settle()
+        same(told, 1, "whoever hands it over is told once")
+    }
+
+    /// The hand-over installs a waiting app exactly once, however often it is asked for.
+    private static func handOffOnce() {
+        let c = chat("once"), installs = Installs(), key = String(repeating: "ab", count: 32)
+        let id = built("Tally Two", in: c)
+        c.handOff(installs.installer, phoneKey: key)
+        c.handOff(installs.installer, phoneKey: key)
+        same(installs.asked, ["tallytwo"], "asked twice before the answer, it is installed once")
+        same(build(id, in: c).status, .running, "it is on its way")
+        check(card(id, in: c.unifiedItems)?.waitsToInstall == false, "and waits no more")
+        installs.answer(true)
+        wait("it is installed") { build(id, in: c).installed }
+        same(build(id, in: c).status, .done, "it ends done")
+        same(build(id, in: c).phoneKey, key, "on the device it was handed to")
+        let shown = card(id, in: c.unifiedItems)
+        check(shown?.installed == true && shown?.deviceID == key && shown?.waitsToInstall == false, "and its card says where")
+        c.handOff(installs.installer, phoneKey: key)
+        settle()
+        same(installs.asked.count, 1, "it is not installed a second time")
+    }
+
+    /// An install that fails ends the build with why, and nothing sends it again by itself.
+    private static func handOffFails() {
+        let c = chat("fails"), installs = Installs(), key = String(repeating: "cd", count: 32)
+        let id = built("Dice", in: c)
+        c.handOff(installs.installer, phoneKey: key)
+        installs.answer(false, "why")
+        wait("it failed") { build(id, in: c).status == .failed }
+        same(build(id, in: c).detail, "why", "with the reason")
+        check(card(id, in: c.unifiedItems)?.waitsToInstall == false, "it does not say it waits")
+        c.handOff(installs.installer, phoneKey: key)
+        settle()
+        same(installs.asked.count, 1, "and it is not tried again unasked")
+    }
+
+    /// The window changes from "no device" to the device's own when Preview registers: the card stays, once.
+    private static func cardSurvivesSwap() {
+        let shared = started("shared"), device = started("device"), installs = Installs()
+        let key = String(repeating: "ef", count: 32)
+        say("build me something", to: shared)
+        say("said to the device", to: device)
+        let id = built("Counter", in: shared)
+        func deviceWindow() -> [ConversationItem] {
+            BuildHandOff.deviceWindowItems(own: device.unifiedItems, shared: shared.unifiedItems)
+        }
+        func messages(_ items: [ConversationItem]) -> [String] {
+            items.compactMap { if case .message(_, let text, _, _) = $0.kind { return text } else { return nil } }
+        }
+        check(card(id, in: shared.unifiedItems)?.waitsToInstall == true, "the window with no device shows it waiting")
+        same(deviceWindow().filter { $0.id == id }.count, 1, "the device's window shows the same card, once")
+        check(card(id, in: deviceWindow())?.waitsToInstall == true, "still waiting")
+        check(!messages(deviceWindow()).contains("build me something"), "the other chat's words are not said twice")
+        check(messages(deviceWindow()).contains("said to the device"), "the device's own are there")
+        shared.handOff(installs.installer, phoneKey: key)
+        same(card(id, in: deviceWindow())?.status, .running, "it shows the install")
+        installs.answer(true)
+        wait("it is installed") { build(id, in: shared).installed }
+        same(deviceWindow().filter { $0.id == id }.count, 1, "the same card, once")
+        let shown = card(id, in: deviceWindow())
+        check(shown?.installed == true && shown?.deviceID == key, "now installed, on that device")
+        same(device.builds.count, 0, "the build was not copied to the device's chat")
+        shared.newChat()
+        device.newChat()
+    }
+
+    /// Ready to install, or the reason in words and the one key that helps.
+    private static func decisions() {
+        typealias H = BuildHandOff
+        let key = String(repeating: "12", count: 32)
+        func decide(_ change: (inout H.Facts) -> Void) -> H.Decision {
+            var f = H.Facts()
+            change(&f)
+            return H.decide(f)
+        }
+        // the keys could not be read: it says so, with the store's own reason, and offers to try again
+        let reason = "Unlock your login keychain, then try again."
+        let unreadable = decide { $0.keys = .unreadable(reason); $0.preview = .running }
+        same(unreadable, .wait(.keysUnreadable(reason)), "unreadable keys are the reason")
+        let said = H.sentence(.keysUnreadable(reason))
+        check(said.contains("can’t open its saved keys") && said.contains(reason), "said in words, with why")
+        same(H.remedy(unreadable, panelOpen: true), .retryKeys, "and can be tried again")
+        same(H.label(.retryKeys), "Try again", "by its name")
+        check(!H.sentence(.keysUnreadable(nil)).hasSuffix(" "), "with no reason it is still a sentence")
+        // Preview's own keys, kept in the app's folder, are enough for Preview
+        same(decide { $0.keys = .emulatorOnly; $0.preview = .running; $0.target = key; $0.online = true }, .ready(key),
+             "Preview works without the keychain")
+        same(decide { $0.keys = .unreadable(nil); $0.preview = .running; $0.target = key; $0.attached = true; $0.helloDone = true },
+             .ready(key), "a device that is here is ready whatever the keys")
+        // Preview's states
+        same(decide { $0.preview = .none }, .wait(.noPreview), "no Preview on this Mac")
+        same(decide { $0.preview = .off }, .wait(.previewOff), "off")
+        same(decide { $0.preview = .off; $0.target = key }, .wait(.previewOff), "off, though it is known")
+        same(decide { $0.preview = .starting }, .wait(.starting), "starting")
+        same(decide { $0.preview = .running }, .wait(.starting), "running, not yet known to this Mac")
+        same(decide { $0.preview = .setUpFailed }, .wait(.previewSetUpFailed), "its set-up did not finish")
+        same(decide { $0.preview = .failed("No disk space.") }, .wait(.previewFailed("No disk space.")), "it could not start")
+        same(decide { $0.preview = .running; $0.target = key }, .wait(.connecting), "known, not connected")
+        same(decide { $0.preview = .running; $0.target = key; $0.attached = true }, .wait(.connecting), "nor said hello")
+        same(decide { $0.preview = .running; $0.target = key; $0.online = true }, .ready(key), "connected")
+        same(decide { $0.preview = .off; $0.target = key; $0.targetIsEmulator = false }, .wait(.phoneAway), "a phone that is away")
+        same(decide { $0.target = key; $0.targetIsEmulator = false; $0.online = true }, .ready(key), "a phone that is here")
+        // each key does something, or is not there
+        same(H.label(H.remedy(.ready(key), panelOpen: true)), "Install in Preview", "ready")
+        same(H.label(H.remedy(.wait(.previewOff), panelOpen: true)), "Start Preview", "off")
+        for wait in [H.Wait.previewFailed("x"), .previewSetUpFailed, .connecting] {
+            same(H.label(H.remedy(.wait(wait), panelOpen: true)), "Restart Preview", "\(wait)")
+        }
+        same(H.label(H.remedy(.wait(.starting), panelOpen: false)), "Show Preview", "starting, out of view")
+        same(H.label(H.remedy(.wait(.starting), panelOpen: true)), nil, "starting, in view: no key that does nothing")
+        same(H.label(H.remedy(.wait(.noPreview), panelOpen: true)), nil, "nor with no Preview")
+        same(H.label(H.remedy(.wait(.phoneAway), panelOpen: false)), nil, "nor for a phone that is away")
+        for wait in [H.Wait.keysUnreadable(nil), .noPreview, .previewOff, .previewFailed("x"), .previewSetUpFailed,
+                     .starting, .connecting, .phoneAway] {
+            check(!H.sentence(wait).isEmpty, "every wait has its sentence")
+        }
+        // Preview's panel speaks up only when it runs and is not linked
+        same(H.panelNotice(.wait(.connecting), previewRunning: true), .connecting, "on and not connected")
+        same(H.panelNotice(.wait(.starting), previewRunning: true), nil, "starting needs no notice")
+        same(H.panelNotice(.wait(.keysUnreadable(nil)), previewRunning: false), nil, "nor a Preview that is off")
+        same(H.panelNotice(.ready(key), previewRunning: true), nil, "nor one that is ready")
     }
 
     /// Words added to a reply that had just ended are a message of their own, on the model shown.
@@ -417,6 +597,12 @@ enum MacChatHost {
                 note("turn/started", ["turn": ["id": "u\(n)"]])
                 if text.hasPrefix("DIE") { exit(1) }
                 if text.hasPrefix("AUTH") { end("failed", "unauthorized"); continue }
+                // the writer of an app (MacChat.build): a small source that passes for one
+                if text.hasPrefix("Write this app:") {
+                    item("# a test app\nimport violet\nviolet.run()\n")
+                    end("completed")
+                    continue
+                }
                 note("item/agentMessage/delta", ["itemId": "i\(getpid())-\(n)", "delta": "writing"])
                 if text.hasPrefix("SLOW") || text.hasPrefix("LATE") { slow = text.hasPrefix("SLOW"); continue }
                 item("reply to \(who) \(n)")
