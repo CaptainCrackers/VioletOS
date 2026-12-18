@@ -265,6 +265,52 @@ struct OnboardingHost {
         check(reloaded?.connectBannerDismissed == true && reloaded?.showsConnectBanner(pairedHandsets: 0) == false, "closed stays closed after reload")
         let from139 = try JSONDecoder().decode(OnboardingRecord.self, from: Data(#"{"version":1,"done":true,"acknowledged":2}"#.utf8))
         check(!from139.connectBannerDismissed, "a record from 1.3.9 reads with the banner not yet closed")
+        check(from139.voice == nil && OnboardingLaunch.decide(record: from139, signals: nobody, arguments: [], fresh: false) == .skip,
+              "an owner updating from 1.3.9 does not see setup again")
+
+        // the Voice and Brain screen
+        let big = MacFacts(appleSilicon: true, memoryBytes: 64 * gb, freeBytes: 400_000_000_000)
+        let mac16 = MacFacts(appleSilicon: true, memoryBytes: 16 * gb, freeBytes: 400_000_000_000)
+        var plan = SetupPlan.defaults(mac: big, chatGPT: .signedOut)
+        check(plan.voiceOn && plan.inklingOn && plan.installs == [.speechStack, .inkling] && plan.path == .local
+              && plan.totalLine == "Total download: 21.2 GB" && plan.canContinue
+              && plan.chatGPTTitle == "Add ChatGPT for harder tasks",
+              "a big Mac: Voice and Inkling on, both download, Continue open")
+        plan.chatGPT = .signedIn("me@example.com")
+        check(plan.path == .both && plan.installs == [.speechStack, .inkling], "Inkling and ChatGPT: both answer")
+        plan.inkling = false
+        check(plan.path == .chatGPT && plan.installs == [.speechStack] && plan.totalLine == "Total download: 3.9 GB" && plan.canContinue,
+              "Voice with ChatGPT as the brain installs only the speech models")
+        plan.voice = false
+        check(plan.installs.isEmpty && plan.totalLine == "Nothing to download" && plan.path == .chatGPT && plan.canContinue,
+              "ChatGPT alone, Voice off: nothing installs")
+        plan.chatGPT = .signedOut
+        check(!plan.canContinue && plan.path == nil, "no brain: Continue waits")
+        plan.inkling = true
+        check(plan.voiceLocked && plan.voiceOn && plan.installs == [.speechStack, .inkling] && plan.voiceLine.hasSuffix("Inkling needs it."),
+              "Inkling brings the speech models it runs on")
+        plan.chatGPT = .waiting
+        check(!plan.canContinue && plan.chatGPTButton == .cancel, "while signing in, Continue waits")
+
+        var cant = SetupPlan.defaults(mac: mac16, chatGPT: .signedOut)
+        check(!cant.inklingOn && cant.voiceOn && cant.installs == [.speechStack] && !cant.canContinue
+              && cant.fitLine(cant.inklingFit) == "Needs 32 GB of memory. This Mac has 16 GB."
+              && cant.chatGPTTitle == "You can still use your ChatGPT account" && cant.chatGPTButton == .signIn,
+              "16 GB: Inkling off with the reason, ChatGPT offered, Continue waits")
+        cant.inkling = true
+        check(!cant.inklingOn && cant.path == nil, "Inkling cannot be ticked on where it does not fit")
+        cant.chatGPT = .signedIn(nil)
+        check(cant.canContinue && cant.path == .chatGPT && cant.installs == [.speechStack], "16 GB with ChatGPT: voice installs, ChatGPT answers")
+        let intel = SetupPlan.defaults(mac: MacFacts(appleSilicon: false, memoryBytes: 64 * gb), chatGPT: .signedOut)
+        check(!intel.voiceOn && !intel.inklingOn && intel.installs.isEmpty, "Intel: neither")
+        let tight = SetupPlan.defaults(mac: MacFacts(appleSilicon: true, memoryBytes: 64 * gb, freeBytes: 9_000_000_000), chatGPT: .signedOut)
+        check(tight.voiceOn && !tight.inklingOn && tight.installs == [.speechStack], "9 GB free: Voice fits, Inkling does not")
+        let have = SetupPlan.defaults(mac: MacFacts(appleSilicon: true, memoryBytes: 64 * gb, freeBytes: 0, localInstalled: true), chatGPT: .signedOut)
+        check(have.inklingOn && have.installs.isEmpty && have.canContinue, "already installed: nothing to download")
+        let guidance = MacGuidance(support: .needsMemory(haveGB: 16), memoryGB: 16, chatGPT: .signedIn(nil))
+        check(guidance.installRefusal([.speechStack], snapshot: snapshot(.idle), freeBytes: 400_000_000_000) == nil
+              && guidance.installRefusal([.inkling], snapshot: snapshot(.idle), freeBytes: 400_000_000_000) != nil,
+              "under the memory floor Speech alone still installs; Inkling does not")
 
         if failures > 0 { print("\(failures) onboarding checks failed"); exit(1) }
         print("onboarding host: ok")

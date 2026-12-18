@@ -222,6 +222,9 @@ struct MacGuidanceHost {
             let refused = guidance.installRefusal(units, snapshot: snapshot(.idle), freeBytes: 400_000_000_000)
             if !row.silicon {
                 check(refused == "Local models need a Mac with Apple silicon.", "\(row.name): Install refused for the chip (got \(refused ?? "nil"))")
+            } else if row.memory < 32 && !units.contains(.inkling) {
+                // the memory floor is Inkling's: Speech alone installs (Voice with ChatGPT as the brain)
+                check(refused == nil, "\(row.name): Speech alone installs under the floor (got \(refused ?? "nil"))")
             } else if row.memory < 32 {
                 check(refused == "Local models need 32 GB of memory. This Mac has \(row.memory) GB of memory.",
                       "\(row.name): Install refused for memory (got \(refused ?? "nil"))")

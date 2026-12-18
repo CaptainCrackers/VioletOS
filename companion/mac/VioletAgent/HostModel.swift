@@ -294,7 +294,12 @@ final class HostModel: ObservableObject {
             let installed = self?.modelInstallSnapshot.localVoiceGroup.phase.isTerminalReady ?? false
             return MacFacts.live(installed: installed, volume: InklingAssetProbe.assetsDirectory())
         })
-        onboarding.startLocalInstall = { [weak self] in self?.installAllLocalVoice() }
+        onboarding.startInstall = { [weak self] units in
+            guard let self else { return }
+            // both: the one queue that installs Speech, then Inkling; Voice alone: Speech only
+            if units.contains(.inkling) { self.installAllLocalVoice() }
+            else if units.contains(.speechStack) { self.installModel(id: "voice-vad") }
+        }
         onboarding.selectConversationAssistant = { [weak self] path in
             guard let self, let path else { return }
             // Completing setup is an explicit choice. Loading an older onboarding
@@ -1911,7 +1916,7 @@ final class HostModel: ObservableObject {
         modelActionMessage = nil
         if let unit = ModelInstallUnit.unit(for: id) {
             if refusedInstall([unit]) { return }
-            setup?.requestedLocal()
+            setup?.requestedLocal([unit])
         }
         modelInstaller.install(modelID: id)
     }
@@ -1919,8 +1924,9 @@ final class HostModel: ObservableObject {
     func installAllLocalVoice() {
         guard !importingInkling else { return }
         modelActionMessage = nil
-        if refusedInstall(MacGuidance.missing(modelInstallSnapshot)) { return }
-        setup?.requestedLocal()
+        let missing = MacGuidance.missing(modelInstallSnapshot)
+        if refusedInstall(missing) { return }
+        setup?.requestedLocal(missing)
         modelInstaller.installAllLocalVoice()
     }
 
@@ -1934,7 +1940,7 @@ final class HostModel: ObservableObject {
         guard !importingInkling else { return }
         modelActionMessage = nil
         if let unit = ModelInstallUnit.unit(for: modelID), refusedInstall([unit]) { return }
-        setup?.requestedLocal()
+        setup?.requestedLocal(ModelInstallUnit.unit(for: modelID).map { [$0] } ?? Set(ModelInstallUnit.allCases))
         modelInstaller.resume(modelID: modelID)
     }
 

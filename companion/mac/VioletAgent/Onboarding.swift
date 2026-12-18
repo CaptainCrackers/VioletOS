@@ -29,6 +29,8 @@ struct OnboardingRecord: Codable, Equatable {
     var acknowledged = 0
     /// the owner closed "Have a Violet? Connect it" at the top of the chat: it does not come back
     var connectBannerDismissed = false
+    /// Voice was ticked at setup: the speech models were asked for, whatever the brain (nil: set up before Voice was a choice)
+    var voice: Bool?
 
     init() {}
 
@@ -40,6 +42,7 @@ struct OnboardingRecord: Codable, Equatable {
         localPaused = try c.decodeIfPresent(Bool.self, forKey: .localPaused) ?? false
         acknowledged = try c.decodeIfPresent(Int.self, forKey: .acknowledged) ?? 0
         connectBannerDismissed = try c.decodeIfPresent(Bool.self, forKey: .connectBannerDismissed) ?? false
+        voice = try c.decodeIfPresent(Bool.self, forKey: .voice)
     }
 
     /// Where setup ends: a new chat with Preview beside it, never the pairing page (the banner leads there).
@@ -337,6 +340,135 @@ struct OnboardingScreen: Equatable {
 
     /// the one button waits until it is known whether ChatGPT is already signed in (a moment at launch)
     var primaryEnabled: Bool { !(primary == .connect && chatGPT == .unknown) }
+}
+
+// MARK: the setup screen: Voice and Brain
+
+/// The first-run screen: Voice on the left, the brain on the right (Inkling on this Mac, ChatGPT under it), a total
+/// download at the bottom. What can be ticked, what each tick installs, and when Continue opens the app.
+struct SetupPlan: Equatable {
+    var mac: MacFacts
+    var chatGPT: ChatGPTState
+    /// the owner's ticks; `defaults(for:)` gives the first ones
+    var voice: Bool
+    var inkling: Bool
+
+    enum Fit: Equatable {
+        case fits
+        case installed
+        /// the plain reason it cannot be had here
+        case no(String)
+        var ok: Bool { if case .no = self { return false } else { return true } }
+    }
+
+    /// Speech alone: its files and the installer's reserve.
+    static let speechRoomBytes = ModelInstallCatalog.estimatedSpeechBytes + MacGuidance.reserveBytes
+    static let voiceSize = MacGuidance.size(ModelInstallCatalog.estimatedSpeechBytes)
+    static let inklingSize = MacGuidance.size(ModelInstallCatalog.estimatedInklingBytes)
+
+    private static func gb(_ bytes: Int64) -> Int { Int(bytes / 1_000_000_000) }
+
+    var voiceFit: Fit {
+        if !mac.appleSilicon { return .no("Needs a Mac with Apple silicon.") }
+        if mac.localInstalled { return .installed }
+        if let free = mac.freeBytes, free < Self.speechRoomBytes {
+            let need = Int((Double(Self.speechRoomBytes) / 1_000_000_000).rounded(.up))
+            return .no("Needs \(need) GB of free disk space. This Mac has \(Self.gb(free)) GB free.")
+        }
+        return .fits
+    }
+
+    var inklingFit: Fit {
+        switch LocalSupport.check(mac) {
+        case .supported: return mac.localInstalled ? .installed : .fits
+        case .needsAppleSilicon: return .no("Needs a Mac with Apple silicon.")
+        case .needsMemory(let have): return .no("Needs \(LocalSupport.memoryGB) GB of memory. This Mac has \(have) GB.")
+        case .needsSpace(let free): return .no("Needs \(LocalSupport.spaceGB) GB of free disk space. This Mac has \(free) GB free.")
+        }
+    }
+
+    /// The first ticks: each on where it fits.
+    static func defaults(mac: MacFacts, chatGPT: ChatGPTState) -> SetupPlan {
+        var plan = SetupPlan(mac: mac, chatGPT: chatGPT, voice: false, inkling: false)
+        plan.voice = plan.voiceFit.ok
+        plan.inkling = plan.inklingFit.ok
+        return plan
+    }
+
+    /// Inkling as it stands: ticked and possible here.
+    var inklingOn: Bool { inkling && inklingFit.ok }
+    /// Inkling runs on the speech models' tools, so with Inkling on Voice is on and cannot be unticked.
+    var voiceLocked: Bool { inklingOn }
+    var voiceOn: Bool { voiceLocked || (voice && voiceFit.ok) }
+
+    /// What Continue downloads. Nothing of Voice when it is unticked; nothing already on this Mac.
+    var installs: Set<ModelInstallUnit> {
+        if mac.localInstalled { return [] }
+        var units: Set<ModelInstallUnit> = []
+        if voiceOn { units.insert(.speechStack) }
+        if inklingOn { units.insert(.inkling) }
+        return units
+    }
+
+    var totalBytes: Int64 { installs.reduce(0) { $0 + MacGuidance.bytes($1) } }
+    var totalLine: String {
+        installs.isEmpty ? "Nothing to download" : "Total download: \(MacGuidance.size(totalBytes))"
+    }
+
+    /// What answers: kept as the record's path, which the rest of the app reads.
+    var path: ModelPath? {
+        switch (inklingOn, chatGPT.signedIn) {
+        case (true, true): return .both
+        case (true, false): return .local
+        case (false, true): return .chatGPT
+        case (false, false): return nil
+        }
+    }
+
+    /// Continue waits for a brain: Inkling ticked, or ChatGPT signed in.
+    var canContinue: Bool { chatGPT != .waiting && (inklingOn || chatGPT.signedIn) }
+
+    // the screen's words
+    static let title = "Set up your Violet"
+    static let subtitle = "This sets up your Violet phone and the Mac app."
+    static let voiceWhat = "Fast, real-time voice on this Mac."
+    static let inklingWhat = "Answers on this Mac. Private, no account."
+
+    func fitLine(_ fit: Fit) -> String {
+        switch fit {
+        case .fits: return "Fits on this Mac."
+        case .installed: return "Already on this Mac."
+        case .no(let why): return why
+        }
+    }
+
+    var voiceLine: String { voiceLocked && voiceFit.ok ? fitLine(voiceFit) + " Inkling needs it." : fitLine(voiceFit) }
+
+    /// The ChatGPT option under Inkling.
+    var chatGPTTitle: String {
+        if chatGPT == .unavailable { return "ChatGPT" }
+        return inklingFit.ok ? "Add ChatGPT for harder tasks" : "You can still use your ChatGPT account"
+    }
+
+    var chatGPTLine: String {
+        switch chatGPT {
+        case .unavailable: return "This copy of Violet Agent can’t connect to ChatGPT."
+        case .signedIn(let who): return who.map { "Connected as \($0)." } ?? "Connected."
+        case .waiting: return "Finish signing in in your browser."
+        case .didNotFinish: return "Sign-in didn’t finish. Try again."
+        case .unknown, .signedOut: return inklingFit.ok ? "Optional. Uses your ChatGPT plan." : "Uses your ChatGPT plan."
+        }
+    }
+
+    enum ChatGPTButton: Equatable { case signIn, cancel, none }
+    var chatGPTButton: ChatGPTButton {
+        switch chatGPT {
+        case .unavailable, .signedIn, .unknown: return .none
+        case .waiting: return .cancel
+        case .signedOut, .didNotFinish: return .signIn
+        }
+    }
+    var chatGPTButtonTitle: String { chatGPTButton == .cancel ? "Cancel" : "Sign in" }
 }
 
 // MARK: the sidebar's word on the local models
