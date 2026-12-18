@@ -17,13 +17,15 @@ enum ChatSendRouter {
     static func decide(
         draft: String,
         filePaths: [String] = [],
+        /// the paths are copies in the chat's own folder (ChatLock.swift), not the files where they lie
+        added: Bool = false,
         canCompose: Bool,
         composeHint: String
     ) -> ChatSendDecision {
         var text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         if !filePaths.isEmpty {
             let listing = filePaths.map { "- " + $0 }.joined(separator: "\n")
-            text += (text.isEmpty ? "" : "\n\n") + "Files on this Mac:\n" + listing
+            text += (text.isEmpty ? "" : "\n\n") + (added ? "Files added to this chat:\n" : "Files on this Mac:\n") + listing
         }
         guard !text.isEmpty else { return .ignoreEmpty }
         guard canCompose else {
@@ -36,16 +38,11 @@ enum ChatSendRouter {
         return .send(text: text)
     }
 
-    /// ChatGPT answers in the private typed chat only while the phone's voice worker cannot: speech is off or its
-    /// models are not here, or a reply typed there is still being written.
+    /// For a phone that keeps its own conversation (one that does not show the Mac's chats): ChatGPT answers what
+    /// is typed on it in that phone's private thread only while its voice worker cannot, because speech is off or
+    /// its models are not here, or a reply there is still being written. Never a route of the Mac's window.
     static func usesTypedChat(chatGPT: Bool, speech: Bool, voiceModels: Bool, typedTurn: Bool) -> Bool {
         chatGPT && (!speech || !voiceModels || typedTurn)
-    }
-
-    /// New chat on the Mac begins the phones' conversations anew. After a change of ChatGPT account it is asked for
-    /// to continue with ChatGPT: another phone, which Violet or Bro answers, then keeps its own.
-    static func newChatEnds(shown: Bool, chatGPT: Bool, accountChanged: Bool) -> Bool {
-        shown || chatGPT || !accountChanged
     }
 
     enum MacProviderStatus: Equatable {
@@ -83,40 +80,10 @@ struct QueuedMessage: Identifiable, Equatable {
     var images: [String] = []
     /// Reference material for this turn only. Keep the visible request short.
     var missionContext: String? = nil
-}
-
-extension Array where Element == QueuedMessage {
-    /// Words the agent never got wait at the front, after those taken back before them.
-    mutating func takeBack(_ texts: [String]) {
-        insert(contentsOf: texts.map { QueuedMessage(text: $0, takenBack: true) }, at: prefix(while: \.takenBack).count)
-    }
-}
-
-/// The messages waiting for a phone's agent, and whether they may go by themselves.
-struct FollowUps: Equatable {
-    var messages: [QueuedMessage] = []
-    /// they wait for a new choice of model, or an explicit send
-    private(set) var held = false
-
-    /// The last message failed in a way the next one would too. Nothing in line: nothing to hold.
-    mutating func hold() { if !messages.isEmpty { held = true } }
-    mutating func release() { held = false }
-    /// The one that goes now by itself.
-    func next(busy: Bool) -> QueuedMessage? { held || busy ? nil : messages.first }
-    /// Words the agent never got wait at the front, for a choice that can take them.
-    mutating func putBack(_ texts: [String]) {
-        messages.takeBack(texts)
-        hold()
-    }
-    /// From the chat that answered until now; `held`: they waited there for a choice, and still do.
-    mutating func take(_ more: [QueuedMessage], held: Bool) {
-        messages += more
-        if held { hold() }
-    }
-    mutating func takeAll() -> [QueuedMessage] {
-        defer { self = FollowUps() }
-        return messages
-    }
+    /// where it was said ("mac", or "phone": typed in a phone's Agent app, with that phone's key and its own id)
+    var via = "mac"
+    var from: String? = nil
+    var mid: String? = nil
 }
 
 extension RangeReplaceableCollection where Self: BidirectionalCollection {
@@ -653,20 +620,6 @@ enum NewAppChat {
     /// `said`: the owner's own messages in the current chat, in order. `made`: it holds a build, a proposal or an
     /// approval, which is more than the key's own question.
     static func untouched(said: [String], made: Bool) -> Bool { !made && said == [ask] }
-}
-
-/// A chat that was put away keeps its words, not its cards. The apps written on this Mac while it was the current
-/// chat are drawn in it again, from what the app still holds of them, each after the words said before it.
-enum EarlierChat {
-    /// `said`: when each kept line was said, in order (nil: not known). `made`: when each app was begun.
-    /// For each app: how many of the lines it comes after, or nil when it was not begun in this chat.
-    static func places(said: [Date?], made: [Date], started: Date, ended: Date) -> [Int?] {
-        made.map { at in
-            // (a chat is dated from its first words, and the app those words asked for is begun in the same moment)
-            guard at >= started.addingTimeInterval(-1), at <= ended else { return nil }
-            return (said.lastIndex { $0.map { $0 <= at } ?? false } ?? -1) + 1
-        }
-    }
 }
 
 enum AppBuildProgress {

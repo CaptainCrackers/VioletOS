@@ -1,5 +1,5 @@
 // Chats and builders: SwiftUI/AgentState adapters over UnifiedChatStore.swift.
-// All Mac, emulator, and physical Violet turns live in one unified chat store at <support>/chats.json.
+// The chats themselves are files under <support>/chats (UnifiedChatStore.swift).
 import Foundation
 import SwiftUI
 
@@ -15,33 +15,6 @@ enum AgentPlace: Hashable {
 }
 
 extension ChatStore {
-    /// Unified store shared by all devices under the host's Application Support folder.
-    static func of(_ model: AgentModel) -> ChatStore {
-        forSupport(model.host.support)
-    }
-
-    /// Puts what was said in the current unified chat away under its title, and starts an empty one.
-    func newChat(from items: [ConversationItem]) {
-        let itemLines: [SavedLine] = items.compactMap { item in
-            if case .message(let user, let text, _, _) = item.kind {
-                return SavedLine(
-                    user: user,
-                    text: text,
-                    at: item.at == .distantPast ? nil : item.at,
-                    sourceKey: nil,
-                    lineID: item.id,
-                    saidAt: item.saidAt
-                )
-            }
-            return nil
-        }
-        newChat(
-            fromLines: itemLines,
-            startedAt: items.first?.at,
-            missionTitle: mission.flatMap(Mission.named)?.name
-        )
-    }
-
     /// What the current chat is called: its first words.
     static func title(of items: [ConversationItem]) -> String? {
         for item in items {
@@ -61,7 +34,8 @@ extension ChatRecord {
         s.canCompose = false
         s.online = true
         s.items = lines.enumerated().map { i, line in
-            ConversationItem(id: MissionPage.savedID(line.lineID) ?? "\(id)-\(i)", at: started.addingTimeInterval(Double(i)),
+            // (a line keeps the moment it was said; one without is placed after the chat's start)
+            ConversationItem(id: MissionPage.savedID(line.lineID) ?? "\(id)-\(i)", at: line.at ?? started.addingTimeInterval(Double(i)),
                              kind: .message(user: line.user, text: line.text, linkURL: nil, linkLabel: nil))
         }
         return s

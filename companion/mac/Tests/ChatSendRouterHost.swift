@@ -60,14 +60,6 @@ enum ChatSendRouterHost {
         precondition(MissionPage(id: page.id("key")) == page)
         precondition(MissionPage(id: "catalog/os/key")?.page == 0)
         precondition(MissionPage(id: "catalog/") == nil)
-        // an earlier chat shows the apps that were begun in it, each after the words said before it
-        let t0 = Date(timeIntervalSince1970: 1_000)
-        func t(_ s: Double) -> Date { t0.addingTimeInterval(s) }
-        precondition(EarlierChat.places(said: [t(0), t(30), t(60)], made: [t(0.01), t(45), t(200), t(-50)], started: t(0), ended: t(90))
-                     == [1, 2, nil, nil], "after its ask; not one begun after the chat was left, or before it began")
-        precondition(EarlierChat.places(said: [nil, nil], made: [t(5)], started: t(0), ended: t(90)) == [0],
-                     "lines of unknown time: the app is still shown")
-        precondition(EarlierChat.places(said: [], made: [], started: t(0), ended: t(90)).isEmpty)
         // New app pressed again with nothing said since leads back to the chat it started
         precondition(NewAppChat.untouched(said: [NewAppChat.ask], made: false))
         precondition(!NewAppChat.untouched(said: [], made: false), "an empty chat is not one New app started")
@@ -120,7 +112,6 @@ enum ChatSendRouterHost {
         precondition(issues[0].section("Summary") == "Measure time." && issues[0].points == 250)
 
         try testSendReadinessAndDraftPreservation()
-        testFollowUps()
         testWhoAnswersTyping()
         try testAllThreeMissionStartersMoreChoicesAndCustomIdea()
         try testSharedNanoServerTransient429Policy()
@@ -146,6 +137,10 @@ enum ChatSendRouterHost {
             composeHint: ""
         )
         precondition(withFile == .send(text: "Check this\n\nFiles on this Mac:\n- /tmp/spec.txt"))
+        // a chat that reads only its own folder is sent copies there, and is told that they were added to it
+        let added = ChatSendRouter.decide(draft: " ", filePaths: ["/chat/attachments/spec.txt", "/chat/attachments/spec 2.txt"],
+                                          added: true, canCompose: true, composeHint: "")
+        precondition(added == .send(text: "Files added to this chat:\n- /chat/attachments/spec.txt\n- /chat/attachments/spec 2.txt"))
 
         // Unavailable/unconfigured provider: visibly explains what is needed AND preserves user's exact draft.
         let originalDraft = "Build an offline timer with lap splits"
@@ -177,41 +172,8 @@ enum ChatSendRouterHost {
         precondition(ready.canCompose && ChatSendRouter.decide(draft: originalDraft, canCompose: ready.canCompose, composeHint: ready.hint) == .send(text: originalDraft))
     }
 
-    /// What waits in line while a phone's agent works, when that agent's last message did not run.
-    private static func testFollowUps() {
-        var line = FollowUps()
-        line.messages = [QueuedMessage(text: "two"), QueuedMessage(text: "three")]
-        precondition(line.next(busy: true) == nil)
-        precondition(line.next(busy: false)?.text == "two")
-        line.hold()
-        precondition(line.next(busy: false) == nil && line.messages.count == 2, "nothing goes by itself and nothing is lost")
-        line.putBack(["one"])
-        precondition(line.messages.map(\.text) == ["one", "two", "three"], "words never sent go first")
-        line.release()
-        precondition(line.next(busy: false)?.text == "one", "a new choice lets them go")
-        line.hold()
-        precondition(line.takeAll().count == 3 && !line.held && line.messages.isEmpty, "another agent takes them, not the hold")
-        line.hold()
-        precondition(!line.held, "an empty line is not held, so a later message goes")
-        line.putBack(["unsent"])
-        precondition(line.next(busy: false) == nil, "put back, they wait for a choice")
-        line.putBack(["unsent too"])
-        precondition(line.messages.map(\.text) == ["unsent", "unsent too"], "one by one, they keep their order")
-        line = FollowUps()
-        line.take([QueuedMessage(text: "moved")], held: true)
-        precondition(line.next(busy: false) == nil, "what waited for a choice in the other chat waits here too")
-        line.release()
-        line.take([QueuedMessage(text: "more")], held: false)
-        precondition(line.next(busy: false)?.text == "moved" && line.messages.count == 2, "after a new choice they go, in order")
-    }
-
+    /// Who answers what is typed on a phone that keeps its own conversation (a phone on system 20).
     private static func testWhoAnswersTyping() {
-        for shown in [true, false] { for chatGPT in [true, false] {
-            precondition(ChatSendRouter.newChatEnds(shown: shown, chatGPT: chatGPT, accountChanged: false), "a new chat is every phone's")
-        } }
-        precondition(!ChatSendRouter.newChatEnds(shown: false, chatGPT: false, accountChanged: true), "one for a new account is not for the others")
-        precondition(ChatSendRouter.newChatEnds(shown: true, chatGPT: false, accountChanged: true)
-                     && ChatSendRouter.newChatEnds(shown: false, chatGPT: true, accountChanged: true))
         func typed(_ chatGPT: Bool, speech: Bool = true, models: Bool = true, turn: Bool = false) -> Bool {
             ChatSendRouter.usesTypedChat(chatGPT: chatGPT, speech: speech, voiceModels: models, typedTurn: turn)
         }

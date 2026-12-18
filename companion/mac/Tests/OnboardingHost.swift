@@ -1,5 +1,5 @@
 // Host test for first-run setup's rules (VioletAgent/Onboarding.swift): who sees it, what this Mac can run, what the
-// choice screen offers, what the sidebar says about the local models, and a newly paired phone's one new chat.
+// choice screen offers, what the sidebar says about the local models, and who was here before (old chat files or new ones).
 // Run by `make test-unit` on a Mac.
 import Foundation
 
@@ -43,7 +43,7 @@ struct OnboardingHost {
         // the record survives a round trip, and an unknown path reads as none
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("violet-onboarding-\(UUID().uuidString)")
         let store = OnboardingStore(file: folder.appendingPathComponent("onboarding.json"))
-        var kept = OnboardingRecord(); kept.done = true; kept.path = .both; kept.pendingChat = "abc"; kept.greeted = ["abc"]
+        var kept = OnboardingRecord(); kept.done = true; kept.path = .both
         store.save(kept)
         check(store.load() == kept, "the record is kept between launches")
         try? Data(#"{"done":true,"path":"something-new"}"#.utf8).write(to: store.file!)
@@ -194,17 +194,26 @@ struct OnboardingHost {
         if let part = LocalModelsBadge.overall(voices) { check(abs(part - 3.9 * 0.5 / (17.335 + 3.9)) < 0.001, "the voice models count the ones done, not one file") }
         else { check(false, "the voice models are measured as they arrive") }
 
-        // a newly paired phone's one new chat
-        check(NewChatRule.owes(known: [], greeted: [], incoming: "a", emulator: false), "a new phone is owed a chat")
-        check(!NewChatRule.owes(known: ["a"], greeted: [], incoming: "a", emulator: false), "a saved pairing paired again is not")
-        check(!NewChatRule.owes(known: [], greeted: ["a"], incoming: "a", emulator: false), "nor one forgotten and paired again")
-        check(!NewChatRule.owes(known: [], greeted: [], incoming: "a", emulator: true), "nor the emulator")
-        check(NewChatRule.step(pending: nil, shown: "a", chatReady: true, busy: false, spot: .violetTab) == .nothing, "nothing owed, nothing done")
-        check(NewChatRule.step(pending: "a", shown: "b", chatReady: true, busy: false, spot: .violetTab) == .nothing, "another phone's conversation is left alone")
-        check(NewChatRule.step(pending: "a", shown: "a", chatReady: false, busy: false, spot: .violetTab) == .wait, "it waits for the chat to be ready")
-        check(NewChatRule.step(pending: "a", shown: "a", chatReady: true, busy: true, spot: .violetTab) == .wait, "and for the agent to finish")
-        check(NewChatRule.step(pending: "a", shown: "a", chatReady: true, busy: false, spot: .violetTab) == .create(open: true), "then it opens")
-        check(NewChatRule.step(pending: "a", shown: "a", chatReady: true, busy: false, spot: .elsewhere) == .create(open: false), "but never over what is being read")
+        // who was here before: chat files of an earlier version (no longer read as chats) or of this one
+        func signals(_ files: [String: String]) -> ExistingSignals {
+            let support = FileManager.default.temporaryDirectory.appendingPathComponent("violet-signals-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: support) }
+            for (name, body) in files {
+                let file = support.appendingPathComponent(name)
+                try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try? Data(body.utf8).write(to: file)
+            }
+            return ExistingSignals.gather(support: support, codexHome: support.appendingPathComponent("codex"), savedPhones: 0)
+        }
+        let old = #"[{"id":"a","user":true,"text":"hello","at":0}]"#
+        for name in ["chats.json", "mac-chat/current-chat.json", "mac-chat/chats.json"] {
+            check(OnboardingLaunch.decide(record: nil, signals: signals([name: old]), arguments: [], fresh: false) == .migrate,
+                  "an owner with only \(name) of an earlier version is an existing owner")
+        }
+        check(OnboardingLaunch.decide(record: nil, signals: signals(["chats/state.json": #"{"version":1}"#]), arguments: [], fresh: false) == .migrate,
+              "an owner with only this version's chats is an existing owner")
+        check(OnboardingLaunch.decide(record: nil, signals: signals(["chats.json": "[]", "chats/.DS_Store": ""]), arguments: [], fresh: false) == .show,
+              "an empty list and a hidden file are nobody")
 
         check(ChatGPTFixture.from(["VIOLET_CHATGPT_FIXTURE": "succeeds"]) == .succeeds && ChatGPTFixture.from([:]) == nil, "the ChatGPT fixture")
         check(OnboardingFixture.from(["VIOLET_ONBOARDING": "fresh", "VIOLET_ONBOARDING_PICK": "local"]) == OnboardingFixture(fresh: true, pick: .local), "the first-run fixture")

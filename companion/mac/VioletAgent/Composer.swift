@@ -29,18 +29,6 @@ final class DraftStore: ObservableObject {
     static let unused = DraftStore()
 }
 
-/// One draft for each phone, kept while the window lives, so what you were writing to a phone is still there when
-/// you come back to it.
-final class DraftStores {
-    private var stores: [String: DraftStore] = [:]
-    func of(_ key: String) -> DraftStore {
-        if let store = stores[key] { return store }
-        let store = DraftStore()
-        stores[key] = store
-        return store
-    }
-}
-
 /// The system's own editor of the text field being typed in. A field that is given the focus selects all it holds,
 /// and a key handler only sees the whole text: the caret and the selection are the editor's.
 enum FieldEditor {
@@ -144,6 +132,8 @@ struct Composer: View {
     let toggleDictation: () -> Void
     /// stops the reply being written; with an empty composer the send key becomes Stop
     var stop: (() -> Void)? = nil
+    /// said beside the files added to a message (a chat that reads only what is added to it)
+    var fileNote: String? = nil
 
     private var empty: Bool { draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && files.isEmpty }
 
@@ -167,6 +157,11 @@ struct Composer: View {
                 }
                 .scrollIndicators(.never)
                 .transition(.resolve)
+                if let fileNote {
+                    Text(fileNote).font(Violet.text(11)).foregroundStyle(Violet.inkSoft)
+                        .padding(.horizontal, textInset).transition(.resolve)
+                        .accessibilityIdentifier("composer.file_note")
+                }
             }
             ZStack(alignment: .topLeading) {
                 if voice.on {

@@ -37,7 +37,7 @@ final class AppDelegate {
     var workspaceTemplate: URL { Self.home.appendingPathComponent("template") }
     var effectiveLocalRepo: URL? { nil }
     var shownPhone: Phone? { nil }
-    var emulatorTenant: Tenant? { nil }
+    var emulatorTenant: Tenant? = nil
     var emulatorPhone: Phone? { nil }
     func log(_ line: String) {}
     func chatGPTConnected(_ account: ChatGPTAccount, client: String?) { modelChoices.signedIn(account, client: client) }
@@ -53,6 +53,8 @@ struct CapabilityExecutionContext {
     var localRepo: URL?
     var activePhoneKey: String?
     var isEmulatorTarget: Bool
+    var screenshotDirectory: URL?
+    var ownFolders: [URL] = []
 }
 final class Emulator {
     final class Coordinator {
@@ -93,6 +95,7 @@ struct BuildCardState {
     var code: String?, installed = true, appName: String?, file: URL?, deviceID: String?
     var macPlan = false, waitsToInstall = false, superseded = false, previewOnly = false
     var earlier: [String] = []
+    var chat: String?, place = "", placeKeys: [String] = []
 }
 struct ConversationItem {
     enum Kind {

@@ -4,7 +4,7 @@
 // - Default build/chat routing (emulator by default; never silently sending to physical phone when stopped)
 // - Explicit "Send to Violet" targeting (physical phone only)
 // - Unified Your Apps (both devices, clear origin, preserved offline caches, no same-name conflation, distinct open routing)
-// - Unified Chats (single shared <support>/chats.json across Mac, emulator, and physical Violet; unified sidebar labels)
+// - The sidebar's labels of the current chat (the chats themselves: UnifiedChatHost)
 import Foundation
 
 @main
@@ -15,11 +15,9 @@ enum DeviceCoexistenceHost {
         try testEmulatorOnly()
         testAmbiguousLegacyPhonesNeverRoute()
         testAssistantSelectionTargets()
-        testConversationContextIsolation()
         try testAssistantSelectionPersistsAndReconnects()
         try testSameNameAppsNoConflationAndDistinctOpenRouting()
-        try testUnifiedChatStoreAndCrossDeviceLiveTurns()
-        try testUnifiedChatRowLabelsAndRenameDelete()
+        testUnifiedChatRowLabels()
         print("DeviceCoexistenceHost: all tests passed")
     }
 
@@ -132,36 +130,6 @@ enum DeviceCoexistenceHost {
         precondition(DeviceCoexistence.explicitSendToVioletTarget(phones: phones) == nil)
     }
 
-    private static func testConversationContextIsolation() {
-        let mixed = [
-            SavedLine(user: true, text: "Legacy unattributed private message"),
-            SavedLine(user: true, text: "Phone private message", sourceKey: physicalKey),
-            SavedLine(user: true, text: "Mac private message", sourceKey: "mac"),
-            SavedLine(user: true, text: "My favorite color is lavender", sourceKey: emulatorKey),
-            SavedLine(user: false, text: "Guest private reply", sourceKey: "guest"),
-            SavedLine(user: false, text: "I will remember lavender", sourceKey: emulatorKey),
-            SavedLine(user: true, text: "  \n  ", sourceKey: emulatorKey),
-        ]
-        let context = DeviceCoexistence.conversationContext(sourceKey: emulatorKey, lines: mixed)
-        precondition(context.map(\.text) == ["My favorite color is lavender", "I will remember lavender"],
-                     "Same-chat model switching must preserve relevant history in chronological order")
-        precondition(context.map(\.user) == [true, false])
-        precondition(DeviceCoexistence.conversationContext(sourceKey: physicalKey, lines: mixed).map(\.text)
-                     == ["Phone private message"], "Another phone's messages must remain separate")
-        precondition(DeviceCoexistence.conversationContext(sourceKey: emulatorKey, lines: []).isEmpty,
-                     "A new chat must start with no previous conversation")
-        precondition(DeviceCoexistence.conversationContext(sourceKey: "missing", lines: mixed).isEmpty)
-
-        let many = (0..<120).map { SavedLine(user: $0 % 2 == 0, text: "Turn \($0)", sourceKey: emulatorKey) }
-        let bounded = DeviceCoexistence.conversationContext(sourceKey: emulatorKey, lines: many)
-        precondition(bounded == Array(many.suffix(80)), "Keep the newest context within the message limit")
-        let long = [SavedLine(user: true, text: String(repeating: "é", count: 40_000), sourceKey: emulatorKey),
-                    SavedLine(user: false, text: "Latest reply", sourceKey: emulatorKey)]
-        let capped = DeviceCoexistence.conversationContext(sourceKey: emulatorKey, lines: long)
-        precondition(capped.map { $0.text.count }.reduce(0, +) <= 32_000)
-        precondition(capped.last?.text == "Latest reply", "Length bounds must keep the newest reply intact")
-    }
-
     private static func testAssistantSelectionTargets() {
         let physical = makePhysical()
         let emulator = makeEmulator()
@@ -261,76 +229,7 @@ enum DeviceCoexistenceHost {
         precondition(physItem.openTarget == .physical(deviceID: physicalKey, packageName: "tapcounter"))
     }
 
-    private static func testUnifiedChatStoreAndCrossDeviceLiveTurns() throws {
-        let fm = FileManager.default
-        let tmp = fm.temporaryDirectory.appendingPathComponent("violet-unified-coexist-\(UUID().uuidString)")
-        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: tmp) }
-
-        // Unified ChatStore folder lives directly in `<support>/chats.json`, never split per phone.
-        let storeFolder = DeviceCoexistence.unifiedChatStoreFolder(support: tmp)
-        precondition(storeFolder.standardizedFileURL == tmp.standardizedFileURL)
-
-        let phones = [makePhysical(), makeEmulator()]
-        // Device-level coexistence remains intact: default target stays emulator-first while
-        // explicit Send to Violet targets the paired physical phone only.
-        precondition(DeviceCoexistence.defaultChatTarget(phones: phones, hasEmulatorCapability: true)?.key == emulatorKey)
-        precondition(DeviceCoexistence.explicitSendToVioletTarget(phones: phones)?.key == physicalKey)
-
-        let store = ChatStore(folder: storeFolder)
-        let t0 = Date(timeIntervalSince1970: 1_750_000_100)
-        let t1 = t0.addingTimeInterval(2)
-        let t2 = t0.addingTimeInterval(4)
-        let t3 = t0.addingTimeInterval(6)
-
-        // Turns originating from emulator, physical Violet, and Mac all merge into the SAME active unified thread.
-        store.syncSource(key: "emulator", lines: [
-            UnifiedChatSourceLine(id: "e1", user: true, text: "Build a tap counter", at: t0, sourceKey: "emulator"),
-            UnifiedChatSourceLine(id: "e2", user: false, text: "Prototyping Tap Counter in emulator", at: t1, sourceKey: "emulator"),
-        ])
-        store.syncSource(key: "physical:\(physicalKey)", lines: [
-            UnifiedChatSourceLine(id: "p1", user: true, text: "Nice, can we send it to my Violet?", at: t2, sourceKey: "physical:\(physicalKey)"),
-        ])
-        store.syncSource(key: "mac", lines: [
-            UnifiedChatSourceLine(id: "m1", user: false, text: "Verified in preview; ready to promote to Violet phone.", at: t3, sourceKey: "mac"),
-        ])
-
-        precondition(store.live?.lines.count == 4)
-        precondition(store.live?.lines.map(\.text) == [
-            "Build a tap counter",
-            "Prototyping Tap Counter in emulator",
-            "Nice, can we send it to my Violet?",
-            "Verified in preview; ready to promote to Violet phone.",
-        ])
-        precondition(store.live?.lines.compactMap(\.sourceKey) == [
-            "emulator",
-            "emulator",
-            "physical:\(physicalKey)",
-            "mac",
-        ])
-
-        let unifiedFile = tmp.appendingPathComponent("chats.json")
-        precondition(fm.fileExists(atPath: unifiedFile.path))
-        precondition(!fm.fileExists(atPath: tmp.appendingPathComponent("phones/\(emulatorKey)/chats.json").path))
-        precondition(!fm.fileExists(atPath: tmp.appendingPathComponent("phones/\(physicalKey)/chats.json").path))
-
-        // Relaunching reloads the unified active conversation intact with zero duplicates.
-        let reloaded = ChatStore(folder: storeFolder)
-        precondition(reloaded.live?.lines.count == 4)
-        precondition(reloaded.live?.title == "Build a tap counter")
-
-        // New chat archives the entire multi-device conversation into one unified saved entry and resets active state.
-        reloaded.newChatFromLive()
-        precondition(reloaded.live == nil)
-        precondition(reloaded.chats.count == 1)
-        precondition(reloaded.chats[0].lines.count == 4)
-
-        let afterReset = ChatStore(folder: storeFolder)
-        precondition(afterReset.live == nil)
-        precondition(afterReset.chats.count == 1)
-    }
-
-    private static func testUnifiedChatRowLabelsAndRenameDelete() throws {
+    private static func testUnifiedChatRowLabels() {
         // Unified sidebar title priority: custom override -> mission -> firstUserText -> firstAnyText -> heard -> "This chat".
         precondition(DeviceCoexistence.unifiedChatRowTitle(
             currentTitleOverride: "Custom Timer",
@@ -373,39 +272,5 @@ enum DeviceCoexistenceHost {
         precondition(DeviceCoexistence.unifiedChatRowSubtitle(heard: "", isReplying: true, hasMission: true) == "Live · replying")
         precondition(DeviceCoexistence.unifiedChatRowSubtitle(heard: "", isReplying: false, hasMission: true) == "Mission · now")
         precondition(DeviceCoexistence.unifiedChatRowSubtitle(heard: "", isReplying: false, hasMission: false) == "Now")
-
-        // Both active and saved unified chats support rename & delete cleanly across reloads.
-        let fm = FileManager.default
-        let tmp = fm.temporaryDirectory.appendingPathComponent("violet-unified-rename-del-\(UUID().uuidString)")
-        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: tmp) }
-
-        let store = ChatStore(folder: tmp)
-        let t0 = Date(timeIntervalSince1970: 1_750_000_200)
-        store.syncSource(key: "mac", lines: [
-            UnifiedChatSourceLine(id: "m1", user: true, text: "First unified thread", at: t0, sourceKey: "mac"),
-        ])
-        store.renameCurrent(to: "Pinned Notes")
-        store.newChatFromLive()
-        precondition(store.chats.count == 1 && store.chats[0].title == "Pinned Notes")
-
-        let savedID = store.chats[0].id
-        store.rename(savedID, to: "Archived Notes")
-        precondition(ChatStore(folder: tmp).chats[0].title == "Archived Notes")
-
-        // Delete active current chat removes it cleanly without archiving it into `chats`.
-        let t1 = Date().addingTimeInterval(1)
-        store.syncSource(key: "physical:\(physicalKey)", lines: [
-            UnifiedChatSourceLine(id: "p2", user: true, text: "Throwaway voice test", at: t1, sourceKey: "physical:\(physicalKey)"),
-        ])
-        precondition(store.live != nil)
-        store.deleteCurrent()
-        precondition(store.live == nil)
-        precondition(store.chats.count == 1)
-
-        // Delete saved chat removes it persistently.
-        store.delete(savedID)
-        let reloaded = ChatStore(folder: tmp)
-        precondition(reloaded.chats.isEmpty && reloaded.live == nil)
     }
 }

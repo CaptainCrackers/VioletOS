@@ -62,7 +62,8 @@ enum VioletTabState: Equatable {
 
 /// Coexistence policy helpers shared by HostModel, Sidebar, Your Apps, and Chats.
 enum DeviceCoexistence {
-    /// The unified assistant picker controls Preview and the sole paired handset.
+    /// Which devices' voice assistants a pick on one of them reaches: Preview and the sole paired handset.
+    /// (The Mac's chats keep their own model, picked in the chat: UnifiedChatStore.swift.)
     /// Count saved identities, including offline phones, so connection churn never
     /// redirects a selection to a different person's phone. With several handsets
     /// there is no implicit shared assistant scope, so only the source is changed.
@@ -75,22 +76,6 @@ enum DeviceCoexistence {
             if !targets.contains(phone.key) { targets.append(phone.key) }
         }
         return targets
-    }
-
-    /// Only this device's active chat is supplied to its assistant. Legacy lines
-    /// without a source cannot safely be attributed to a device.
-    static func conversationContext(sourceKey: String, lines: [SavedLine]) -> [SavedLine] {
-        var remaining = 32_000
-        var result: [SavedLine] = []
-        for line in lines.reversed() where line.sourceKey == sourceKey {
-            guard result.count < 80, remaining > 0 else { break }
-            guard !line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
-            let text = String(line.text.suffix(remaining))
-            result.append(SavedLine(user: line.user, text: text, at: line.at,
-                                    sourceKey: line.sourceKey, lineID: line.lineID, saidAt: line.saidAt))
-            remaining -= text.count
-        }
-        return result.reversed()
     }
 
     /// Exactly one handset owns this instance. Legacy ambiguity cannot route traffic.
@@ -137,11 +122,6 @@ enum DeviceCoexistence {
     /// Explicit "Send to Violet" target: always the paired physical Violet, never the emulator.
     static func explicitSendToVioletTarget(phones: [PairedPhone]) -> PairedPhone? {
         physicalPhone(in: phones)
-    }
-
-    /// Folder holding the unified single `chats.json` shared across Mac, emulator, and paired physical phones.
-    static func unifiedChatStoreFolder(support: URL) -> URL {
-        support
     }
 
     /// Sidebar title for the unified current chat row.

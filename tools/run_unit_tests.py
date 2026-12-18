@@ -1147,7 +1147,14 @@ def add_swift_test(
     def do_run() -> tuple[bool, str]:
         if not dag.results[comp_name][0]:
             return False, "skipped due to compile failure"
-        return run_cmd([str(out_bin)], cwd=REPO)
+        ok, out = run_cmd([str(out_bin)], cwd=REPO)
+        # A host test that needs what this machine lacks says so on a line of its own and passes: the
+        # summary line names it, so a run that probed nothing is never read as a pass.
+        skipped = next((line for line in out.splitlines() if line.startswith("SKIPPED:")), None)
+        if ok and skipped:
+            ALL_SKIPPED.append(f"swift:{name}")
+            print(f"SKIP [swift:{name}] {skipped[len('SKIPPED:'):].strip()}", flush=True)
+        return ok, out
 
     dag.add(f"run:swift:{name}", do_run, deps=[comp_name], priority=priority)
 
@@ -1770,7 +1777,7 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
         ("PairingStoreRecoveryHost", [va / "AgentIsolation.swift", va / "Secure.swift", va / "Store.swift", ts / "PairingStoreRecoveryHost.swift"], REPO / "build/tests/companion-store/store-recovery", 8),
         ("MissionBuildsHost", [va / "MissionBuilds.swift", ts / "MissionBuildsHost.swift"], REPO / "build/tests/companion-store/mission-builds", 10),
         ("PublisherHost", [va / "AgentIsolation.swift", va / "HostJobQueue.swift", va / "Publisher.swift", ts / "PublisherHost.swift"], REPO / "build/tests/companion-publisher/host", 10),
-        ("AppModelHost", [va / "AppModel.swift", va / "AppModelCodex.swift", va / "Codex.swift", va / "CodexLogin.swift", ts / "AppModelHost.swift", ts / "AppModelCodexHost.swift"], REPO / "build/tests/companion-app-model/host", 8),
+        ("AppModelHost", [va / "AppModel.swift", va / "AppModelCodex.swift", va / "ChatLock.swift", va / "Codex.swift", va / "CodexLogin.swift", ts / "AppModelHost.swift", ts / "AppModelCodexHost.swift"], REPO / "build/tests/companion-app-model/host", 8),
         ("LocalModelsStatusHost", [va / "AgentIsolation.swift", va / "LocalModelsStatus.swift", va / "ModelInstaller.swift", va / "ModelResourceUsage.swift", va / "LocalModelRows.swift", ts / "LocalModelsStatusHost.swift"], REPO / "build/tests/companion-local-models/host", 10),
         ("OnboardingHost", [va / "AgentIsolation.swift", va / "ModelInstaller.swift", va / "LocalModelsStatus.swift", va / "MacLocalModels.swift", va / "Onboarding.swift", va / "MacGuidance.swift", ts / "OnboardingHost.swift"], REPO / "build/tests/companion-onboarding/host", 10),
         ("MacGuidanceHost", [va / "AgentIsolation.swift", va / "ModelInstaller.swift", va / "LocalModelsStatus.swift", va / "MacLocalModels.swift", va / "Onboarding.swift", va / "MacGuidance.swift", ts / "MacGuidanceHost.swift"], REPO / "build/tests/companion-onboarding/guidance", 10),
@@ -1778,7 +1785,7 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
         ("BroGatingHost", [va / "AgentIsolation.swift", va / "LocalModelsStatus.swift", va / "ModelSelection.swift", va / "VoiceBackend.swift", va / "BroAgent.swift", ts / "BroGatingHost.swift"], REPO / "build/tests/companion-bro-gating/host", 8),
         ("BroTaskModelHost", [va / "AgentIsolation.swift", va / "LocalModelsStatus.swift", va / "ModelSelection.swift", va / "VoiceBackend.swift", va / "BroAgent.swift", ts / "BroTaskModelHost.swift"], REPO / "build/tests/companion-bro-gating/task-models", 8),
         ("VoiceModelContractHost", [va / "AgentIsolation.swift", va / "LocalModelsStatus.swift", va / "ModelSelection.swift", va / "VoiceBackend.swift", va / "BroAgent.swift", va / "VoiceAgent.swift", va / "CodexLogin.swift", ts / "VoiceModelContractHost.swift"], REPO / "build/tests/companion-bro-gating/voice-model-contract", 2),
-        ("ModelSelectionHost", [va / "AgentIsolation.swift", va / "ModelSelection.swift", va / "AppModel.swift", va / "AppModelCodex.swift", va / "Codex.swift", va / "CodexLogin.swift", ts / "ModelSelectionHost.swift"], REPO / "build/tests/companion-app-model/model-selection", 8),
+        ("ModelSelectionHost", [va / "AgentIsolation.swift", va / "ModelSelection.swift", va / "AppModel.swift", va / "AppModelCodex.swift", va / "ChatLock.swift", va / "Codex.swift", va / "CodexLogin.swift", ts / "ChatLockFake.swift", ts / "ModelSelectionHost.swift"], REPO / "build/tests/companion-app-model/model-selection", 8),
         # 9 newly wired pure-Foundation standalone host tests:
         ("BundledEmulatorHost", [va / "AgentIsolation.swift", va / "Secure.swift", va / "Store.swift", va / "PhoneApps.swift", va / "BuyViolet.swift", va / "Direct.swift", va / "Relay.swift", va / "PhoneLink.swift", va / "LocalRelayServer.swift", va / "EmulatorNetRelay.swift", va / "EmulatorCPIO.swift", va / "EmulatorOSStore.swift", va / "EmulatorShmRing.swift", va / "BundledEmulator.swift", va / "EmulatorQMP.swift", va / "EmulatorSnapshot.swift", ts / "BundledEmulatorHost.swift"], REPO / "build/tests/companion-emulator/bundled", 1),
         ("EmulatorControlHost", [va / "AgentIsolation.swift", va / "Secure.swift", va / "Store.swift", va / "PhoneApps.swift", va / "BuyViolet.swift", va / "Direct.swift", va / "Relay.swift", va / "PhoneLink.swift", va / "LocalRelayServer.swift", va / "EmulatorNetRelay.swift", va / "EmulatorCPIO.swift", va / "EmulatorOSStore.swift", va / "EmulatorShmRing.swift", va / "BundledEmulator.swift", va / "EmulatorProcessGuard.swift", va / "EmulatorQMP.swift", va / "EmulatorRAMInspector.swift", ts / "EmulatorControlHost.swift"], REPO / "build/tests/companion-emulator/control", 0),
@@ -1787,8 +1794,10 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
         ("OwnerOSInstallHost", [va / "AgentIsolation.swift", va / "HermeticToolchain.swift", va / "PromotionService.swift", va / "OwnerOSBuild.swift", va / "OwnerOSBundle.swift", va / "OwnerOSTransfer.swift", va / "OwnerOSInstaller.swift", ts / "OwnerOSInstallHost.swift"], REPO / "build/tests/companion-promotion/owner-install", 18),
         ("PromotionServiceHost", [va / "PromotionService.swift", ts / "PromotionServiceHost.swift"], REPO / "build/tests/companion-promotion/host", 8),
         ("PhoneTwinSyncHost", [va / "AgentIsolation.swift", va / "EmulatorCPIO.swift", va / "EmulatorShmRing.swift", va / "BundledEmulator.swift", va / "EmulatorOSStore.swift", va / "CapabilityCatalog.swift", va / "CapabilityRuntime.swift", va / "EmulatorControlServer.swift", va / "PromotionService.swift", va / "PhoneTwinSync.swift", ts / "PhoneTwinSyncHost.swift"], REPO / "build/tests/companion-twin/host", 4),
-        ("DeviceCoexistenceHost", [va / "AgentIsolation.swift", va / "UnifiedChatStore.swift", va / "Secure.swift", va / "Store.swift", va / "PhoneApps.swift", va / "YourAppsCatalog.swift", va / "BuyViolet.swift", va / "DeviceCoexistence.swift", ts / "DeviceCoexistenceHost.swift"], REPO / "build/tests/companion-store/coexistence", 8),
-        ("UnifiedChatHost", [va / "AgentIsolation.swift", va / "UnifiedChatStore.swift", va / "Secure.swift", va / "Store.swift", va / "PhoneApps.swift", va / "YourAppsCatalog.swift", va / "BuyViolet.swift", va / "DeviceCoexistence.swift", va / "CapabilityCatalog.swift", va / "EmulatorPolicy.swift", va / "HermeticToolchain.swift", ts / "UnifiedChatHost.swift"], REPO / "build/tests/companion-store/unified-chat", 6),
+        ("DeviceCoexistenceHost", [va / "AgentIsolation.swift", va / "BuildPlace.swift", va / "UnifiedChatStore.swift", va / "Secure.swift", va / "Store.swift", va / "PhoneApps.swift", va / "YourAppsCatalog.swift", va / "BuyViolet.swift", va / "DeviceCoexistence.swift", ts / "DeviceCoexistenceHost.swift"], REPO / "build/tests/companion-store/coexistence", 8),
+        ("UnifiedChatHost", [va / "AgentIsolation.swift", va / "BuildPlace.swift", va / "UnifiedChatStore.swift", va / "Secure.swift", va / "Store.swift", va / "PhoneApps.swift", va / "YourAppsCatalog.swift", va / "BuyViolet.swift", va / "DeviceCoexistence.swift", va / "CapabilityCatalog.swift", va / "EmulatorPolicy.swift", va / "HermeticToolchain.swift", ts / "UnifiedChatHost.swift"], REPO / "build/tests/companion-store/unified-chat", 6),
+        ("BuildPlaceHost", [va / "BuildPlace.swift", ts / "BuildPlaceHost.swift"], REPO / "build/tests/companion-store/build-place", 10),
+        ("PhoneChatsHost", [va / "AgentIsolation.swift", va / "BuildPlace.swift", va / "UnifiedChatStore.swift", va / "PhoneChats.swift", ts / "PhoneChatsHost.swift"], REPO / "build/tests/companion-store/phone-chats", 10),
         ("ModelResourceUsageHost", [va / "AgentIsolation.swift", va / "LocalModelsStatus.swift", va / "ModelInstaller.swift", va / "ModelResourceUsage.swift", ts / "ModelResourceUsageHost.swift"], REPO / "build/tests/companion-local-models/resource-usage", 8),
         ("LocalModelStartupHost", [va / "AgentIsolation.swift", va / "LocalModelsStatus.swift", va / "ModelInstaller.swift", va / "LocalModelStartup.swift", ts / "LocalModelStartupHost.swift"], REPO / "build/tests/companion-local-models/startup", 5),
         ("ModelInstallerHost", [va / "AgentIsolation.swift", va / "LocalModelsStatus.swift", va / "ModelInstaller.swift", ts / "ModelInstallerHost.swift"], REPO / "build/tests/companion-local-models/installer", 10),
@@ -1800,11 +1809,14 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
         ("AppUpdaterHost", [va / "UpdaterPolicy.swift", ts / "AppUpdaterHost.swift"], REPO / "build/tests/companion-store/app-updater", 12),
         ("ScrollTouchHost", [va / "ScrollTouch.swift", ts / "ScrollTouchHost.swift"], REPO / "build/tests/companion-emulator/scroll-touch", 12),
         ("MacChatHost", [*(va / f"{n}.swift" for n in (
-            "AgentIsolation", "ModelSelection", "AppModel", "AppModelCodex", "Codex", "CodexLogin", "ChatSendRouter", "UnifiedChatStore",
+            "AgentIsolation", "ModelSelection", "AppModel", "AppModelCodex", "ChatLock", "Codex", "CodexLogin", "ChatSendRouter", "BuildPlace", "UnifiedChatStore",
             "Secure", "Store", "PhoneApps", "YourAppsCatalog", "BuyViolet", "DeviceCoexistence", "HostJobQueue", "BuildHandOff", "MacLocalChat", "MacChat", "VoiceChat")),
-            ts / "MacChatStubs.swift", ts / "FakeInklingServer.swift", ts / "MacChatHost.swift"], REPO / "build/tests/companion-app-model/mac-chat", 8),
+            ts / "MacChatStubs.swift", ts / "FakeInklingServer.swift", ts / "ChatLockFake.swift", ts / "MacChatHost.swift"], REPO / "build/tests/companion-app-model/mac-chat", 8),
         ("MacLocalModelsHost", [va / "AgentIsolation.swift", va / "ModelInstaller.swift", va / "LocalModelsStatus.swift", va / "LocalModelStartup.swift", va / "MacLocalModels.swift", va / "Onboarding.swift", va / "MacGuidance.swift", va / "MacLocalChat.swift", ts / "MacLocalModelsHost.swift"], REPO / "build/tests/companion-local-models/mac-local", 8),
         ("MacLocalChatHost", [va / "MacLocalChat.swift", ts / "FakeInklingServer.swift", ts / "MacLocalChatHost.swift"], REPO / "build/tests/companion-app-model/mac-local-chat", 8),
+        ("ChatLockHost", [va / "AppModel.swift", va / "AppModelCodex.swift", va / "ChatLock.swift", va / "Codex.swift", va / "CodexLogin.swift", ts / "ChatLockFake.swift", ts / "ChatLockHost.swift"], REPO / "build/tests/companion-chat-lock/host", 8),
+        # Real commands under the chat's lock, run by the Codex the app ships; without that binary (CI) it skips itself.
+        ("ChatLockProbeHost", [va / "ChatLock.swift", ts / "ChatLockProbeHost.swift"], REPO / "build/tests/companion-chat-lock/probe", 8),
         ("ChatSendRouterHost", [va / "ChatSendRouter.swift", ts / "ChatSendRouterHost.swift"], REPO / "build/tests/companion-store/chat-send-router", 12),
         ("HandsetTextQueueAdversarialHost", [va / "ChatSendRouter.swift", ts / "HandsetTextQueueAdversarialHost.swift"], REPO / "build/tests/companion-store/handset-text-queue", 12),
         ("ChatModelSelectionAdversarialHost", [va / "ChatSendRouter.swift", ts / "ChatModelSelectionAdversarialHost.swift"], REPO / "build/tests/companion-store/chat-model-selection", 12),

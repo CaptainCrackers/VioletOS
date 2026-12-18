@@ -29,11 +29,8 @@ final class ShellRouter: ObservableObject {
     /// Settings opens on Models (read as the page is made), and turns to it when already open
     var openModels = false
     @Published var modelsAsked = 0
-    var last: (place: AgentPlace, tab: ShellTab)?
     /// the phone was open beside the conversation
     var panel = false
-    /// the next shell to appear takes up where the last one was
-    var carry = false
 }
 
 /// First-run setup's state for the app: whether the choice is still to be made, what was chosen, and what follows
@@ -139,16 +136,6 @@ final class Onboarding: ObservableObject {
         change { $0.acknowledged = level }
     }
 
-    /// A phone was paired. A new one that the window now shows is owed its one new chat; either way the next shell
-    /// takes up where this one was, so pairing never throws the user back to the start.
-    func paired(key: String, known: [String], emulator: Bool, shown: Bool, swaps: Bool) {
-        // only a pairing that changes which conversation the window shows carries the place across
-        if swaps { ShellRouter.shared.carry = true }
-        guard shown, NewChatRule.owes(known: known, greeted: record.greeted, incoming: key, emulator: emulator) else { return }
-        change { $0.greeted.append(key); $0.pendingChat = key }
-    }
-
-    func clearPendingChat() { change { $0.pendingChat = nil } }
 }
 
 // MARK: the choice

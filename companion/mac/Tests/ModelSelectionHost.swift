@@ -515,7 +515,8 @@ enum ModelSelectionHost {
         check(list().1 != nil, "a partial list is a failed one")
         try fm.removeItem(at: home.appendingPathComponent("second-page-fails"))
 
-        let chat = Codex("chat", workspace: home, instructions: "", tools: [], sandbox: "read-only", effort: "high", fast: false)
+        let chat = Codex("chat", workspace: home, instructions: "", tools: [], effort: "high", fast: false,
+                         lock: .chat(ChatFolders(chat: home, work: nil)))
         chat.modelPerTurn = true
         chat.use(model: "gpt-gone")
         var ended: [Bool] = [], rerouted: [String] = [], ready = false
@@ -564,7 +565,8 @@ private enum FakeCodex {
                 else if FileManager.default.fileExists(atPath: home.appendingPathComponent("second-page-fails").path) {
                     send(["id": id, "error": ["code": -32000, "message": "no"]])
                 } else { reply(["data": [model("gpt-6.2-sol", false)]]) }
-            case "thread/start": reply(["thread": ["id": "t"]])
+            case "config/read": reply(["config": FakeLockedCodex.config()])
+            case "thread/start": reply(FakeLockedCodex.started(p).merging(["thread": ["id": "t"]]) { $1 })
             case "turn/start":
                 let asked = p["model"] as? String ?? "none"
                 log += "\(asked) \(p["effort"] as? String ?? "none") \(p["serviceTierForTurn"] as? String ?? "none")\n"

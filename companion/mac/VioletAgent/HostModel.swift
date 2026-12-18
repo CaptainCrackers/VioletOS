@@ -302,7 +302,8 @@ final class HostModel: ObservableObject {
             let selected: AgentBackendKind = path == .chatGPT ? .codex : .local
             self.saved.preferredConversationBackend = selected.rawValue
             Store.save(self.saved)
-            if let key = self.shownPhone?.key, let tenant = self.tenants[key] {
+            // (each device's own voice assistant; the Mac's chats keep the model the owner picks in them)
+            if let tenant = self.emulatorTenant ?? self.physicalTenant {
                 self.setConversationBackend(selected, source: tenant)
             }
         }
@@ -610,10 +611,47 @@ final class HostModel: ObservableObject {
         objectWillChange.send()
     }
 
-    /// A pick reaches every agent at once, not only the phone shown.
+    /// A pick reaches the chat engine and every device's voice assistant at once.
     private func modelPicked(_ provider: ModelProvider) {
         for tenant in tenants.values { tenant.modelChoiceChanged(provider) }
-        if provider == .codex { MacChat.shared.choiceChanged() }
+        if provider == .codex {
+            // the model and thinking picked are this chat's from now on, and the next new chat's
+            if !macChatAnswersLocally {
+                let route = modelChoices.route(.typedChat)
+                chatStore.setModel(ChatModelPick(kind: "chatgpt", model: route.model, effort: route.effort))
+            }
+            MacChat.shared.choiceChanged()
+        }
+    }
+
+    /// The agent of Preview (with none, of the handset) starts where its tenant is made and when setup ends, not
+    /// with a window that shows it. (A handset beside Preview starts when its link comes up, as before.)
+    func startPreviewAgent() {
+        guard !onboarding.needed else { return }
+        (emulatorTenant ?? physicalTenant)?.start()
+    }
+
+    /// The Mac's chats (UnifiedChatStore.swift): the one the engine answers from.
+    var chatStore: ChatStore { MacChat.shared.store ?? ChatStore.forSupport(support) }
+
+    /// The owner picked who answers the current chat: Inkling on this Mac, or ChatGPT.
+    func pickChatModel(local: Bool) {
+        guard local != macChatAnswersLocally || chatStore.currentModel == nil else { return }
+        let engine = MacChat.shared
+        // the reply being written was the other model's: it ends where it is
+        if engine.inTurn { engine.pause() }
+        if local {
+            chatStore.setModel(.local)
+            startLocalModelsIfWanted()
+        } else {
+            let route = modelChoices.route(.typedChat)
+            chatStore.setModel(ChatModelPick(kind: "chatgpt", model: route.model, effort: route.effort))
+            if engine.status == .off { engine.start() }
+        }
+        objectWillChange.send()
+        engine.choiceChanged()
+        // (a voice assistant on ChatGPT hears a chat only while ChatGPT answers it)
+        currentChatChanged()
     }
 
     /// A phone started a new conversation after the ChatGPT account changed: no other open session may carry the
@@ -645,25 +683,32 @@ final class HostModel: ObservableObject {
 
     static let unifiedChatResetNotification = Notification.Name("violet.unifiedChat.reset")
 
-    /// Resets transient chat state and queued messages across MacChat and all paired device models.
-    /// `source`: the phone whose chat it was asked in.
-    @MainActor func resetActiveConversationsForNewChat(from source: AgentModel? = nil) {
-        let accountChanged = modelChoices.accountChanged
-        if accountChanged { tenants.values.forEach { $0.forgetHandsetWords() } }
+    /// New chat on the Mac: the engine's reply ends and a new chat is the current one. No device's own conversation
+    /// changes (a phone is not told); each running voice assistant is told what the current chat now holds.
+    @MainActor func resetActiveConversationsForNewChat() {
+        // nothing said under another ChatGPT account goes on in a phone's own conversation either
+        if modelChoices.accountChanged { tenants.values.forEach { $0.forgetHandsetWords() } }
         modelChoices.newChat()
         MacChat.shared.newChat()
+        currentChatChanged()
+    }
+
+    /// An earlier chat is taken up again.
+    @MainActor func reopenChat(_ id: UUID) {
+        MacChat.shared.open(id.uuidString.lowercased())
+        currentChatChanged()
+    }
+
+    /// Another chat is the current one: each running voice assistant hears its words.
+    private func currentChatChanged() {
         for tenant in tenants.values {
-            if ChatSendRouter.newChatEnds(shown: tenant === source, chatGPT: tenant.backendKind == .codex, accountChanged: accountChanged) {
-                tenant.clearActiveChatState()
-            } else { tenant.forgetCloudContext() }
-            ConversationLedger.of(tenant).resetForNewChat()
+            tenant.chatContextChanged()
         }
         NotificationCenter.default.post(name: Self.unifiedChatResetNotification, object: self)
     }
 
-    /// Archives the active unified conversation (if non-empty) and resets every connected provider cleanly.
+    /// Starts a new chat (the one that was current is kept by the store).
     @MainActor func archiveAndStartNewChat() {
-        ChatStore.forSupport(support).newChatFromLive()
         resetActiveConversationsForNewChat()
     }
 
@@ -985,15 +1030,206 @@ final class HostModel: ObservableObject {
         case .running: facts.preview = emulator.setUpFailed ? .setUpFailed : .running
         case .failed(let why): facts.preview = .failed(why)
         }
-        // the device the window shows: Preview whenever this Mac has one, a phone only on a Mac with no Preview
-        if let phone = shownPhone, let tenant = tenants[phone.key] {
+        // Preview is the place this decision is about; a handset's own readiness is its tenant's (readyForMacApp)
+        if let phone = emulatorPhone, let tenant = tenants[phone.key] {
             facts.target = phone.key
-            facts.targetIsEmulator = phone.isEmulator
+            facts.targetIsEmulator = true
             facts.online = tenant.online
             facts.helloDone = tenant.phoneHelloDone
-            facts.attached = phone.isEmulator && emulator.ramInspector.isAttached
+            facts.attached = emulator.ramInspector.isAttached
         }
         return facts
+    }
+
+    // MARK: where a build goes (BuildPlace)
+
+    /// "Also on handset": builds asked for on this Mac also install on the handset. Kept for the whole Mac.
+    @Published var alsoHandset = AgentIsolation.defaults.bool(forKey: BuildPlace.alsoHandsetKey) {
+        didSet {
+            guard alsoHandset != oldValue else { return }
+            AgentIsolation.defaults.set(alsoHandset, forKey: BuildPlace.alsoHandsetKey)
+        }
+    }
+
+    /// What BuildPlace decides from, for a build asked for by `asker`, as this Mac stands now.
+    func buildPlaceFacts(_ asker: BuildPlace.Asker) -> BuildPlace.Facts {
+        var facts = BuildPlace.Facts()
+        facts.asker = asker
+        facts.hasPreview = hasEmulatorCapability
+        facts.handset = physicalPhone?.key
+        facts.alsoHandset = alsoHandset
+        let receiving: String? = { if case .handset(let key) = asker { return key } else { return facts.handset } }()
+        if let receiving, let tenant = tenants[receiving] { facts.autoApps = tenant.peer.autoApps }
+        return facts
+    }
+
+    private func wirePlaces() {
+        MacChat.shared.places = MacChat.Places(
+            facts: { [weak self] asker in self?.buildPlaceFacts(asker) ?? BuildPlace.Facts() },
+            isHandset: { [weak self] key in self?.saved.phones.contains { $0.key == key && !$0.isEmulator } ?? false },
+            preview: { [weak self] in
+                guard let self, case .ready(let key) = BuildHandOff.decide(self.handOffFacts) else { return nil }
+                return self.tenants[key]?.macAppInstaller
+            },
+            handset: { [weak self] key in
+                guard let self, let tenant = self.tenants[key], tenant.readyForMacApp else { return nil }
+                return { [weak self, weak tenant] name, title, folder, built, done in
+                    if let built { tenant?.installMacApp(name: name, title: title, from: folder, builtBinary: built, done) }
+                    // (built by a tool in Preview's workspace: the file there is the one that goes)
+                    else { self?.sendAppToPhysicalViolet(name: name, title: title, fromWorkspace: folder, done: done) }
+                }
+            },
+            handsetCard: { [weak self] key in
+                guard let self, self.physicalPhone?.key == key else { return nil }
+                // the Review & Send path without the review sheet: staged, then offered (kept for a handset that is away)
+                return { [weak self] name, title, folder, built, done in
+                    guard let self else { return done(false, "") }
+                    let file = built ?? YourAppsCatalog.localShareFile(for: name, in: folder)
+                    let staged = self.promotionService.stage(kind: .app, targetName: name, title: title, summary: "Built on this Mac",
+                                                             artifactPath: file?.path, workspacePath: folder.path)
+                    self.promoteDraftToPhysicalPhone(id: staged.id, done: done)
+                }
+            },
+            previewWait: { [weak self] in
+                guard let self, case .wait(let why) = self.buildHandOff else { return "" }
+                return BuildHandOff.sentence(why)
+            },
+            always: { [weak self] in self?.alsoHandset = true },
+            handsetPaired: { [weak self] in self?.physicalPhone != nil },
+            localWorkspace: { [weak self] in (self?.emulatorTenant ?? self?.physicalTenant)?.workspace },
+            localBuild: { [weak self] request, events in self?.macLocalBuild(request, events) })
+    }
+
+    /// Inkling's builder for the Mac's chat: one, in the workspace it writes in, started with its first build.
+    private var macBuilder: (workspace: URL, builder: LocalInklingBuilder)?
+    private var macBuilderEvents: MacChat.LocalBuild?
+
+    private func macLocalBuild(_ request: String, _ events: MacChat.LocalBuild) -> MacChat.LocalWriter? {
+        guard let tenant = emulatorTenant ?? physicalTenant else { return nil }
+        let workspace = tenant.workspace
+        macBuilderEvents = events
+        func ask(_ builder: LocalInklingBuilder) {
+            builder.build(request, lang: "python")
+        }
+        if let kept = macBuilder, kept.workspace == workspace, kept.builder.isRunning, kept.builder.ready {
+            ask(kept.builder)
+            return MacChat.LocalWriter(cancel: { [weak builder = kept.builder] in builder?.cancel() })
+        }
+        macBuilder?.builder.stop()
+        let builder = LocalInklingBuilder(repo: repo, workspace: workspace, codexHome: codexHome,
+                                          port: macModels.port, architecture: tenant.phoneArch ?? "aarch64")
+        macBuilder = (workspace, builder)
+        builder.onLog = { [weak self] line in self?.log(line) }
+        builder.onProgress = { [weak self] detail in self?.macBuilderEvents?.progress(detail) }
+        builder.onInstall = { [weak self] name, title, path in self?.macBuilderEvents?.installed(name, title, path) }
+        builder.onDone = { [weak self] ok, summary in self?.macBuilderEvents?.done(ok, summary) }
+        builder.onStop = { [weak self, weak builder] in
+            guard let self, let builder, self.macBuilder?.builder === builder else { return }
+            self.macBuilder = nil
+            self.macBuilderEvents?.done(false, "Inkling’s builder stopped. Try again.")
+        }
+        builder.start { [weak self, weak builder] error in
+            guard let self, let builder, self.macBuilder?.builder === builder else { return }
+            if let error {
+                self.log("Mac chat local builder: \(error)")
+                self.macBuilderEvents?.done(false, "Inkling’s builder couldn’t start on this Mac. Try again.")
+                return
+            }
+            ask(builder)
+        }
+        return MacChat.LocalWriter(cancel: { [weak builder] in builder?.cancel() })
+    }
+
+    // MARK: the Mac's chats on a phone (PhoneChats.swift)
+
+    private var chatLiveWatch: AnyCancellable?
+    private var chatLiveSent: PhoneChats.Live = .idle
+    private var chatLiveID: String?
+
+    private func watchChats() {
+        chatStore.onChanged = { [weak self] in self?.publishChats() }
+        // the reply being written, at the pace the window shows it, and not more often than every 300 ms
+        chatLiveWatch = MacChat.shared.objectWillChange
+            .throttle(for: .milliseconds(300), scheduler: DispatchQueue.main, latest: true)
+            .sink { [weak self] in self?.publishLive() }
+    }
+
+    private func modelLabel(_ chat: ChatFile) -> String {
+        (chat.model ?? ChatModelPick(kind: macChatAnswersLocally ? "local" : "chatgpt")).label
+    }
+
+    /// `chat_list` as it stands now.
+    var chatList: [String: Any] {
+        PhoneChats.list(chatStore.newestFirst, current: chatStore.currentID, model: modelLabel)
+    }
+
+    /// Every connected phone that shows the Mac's chats gets the list again (it asks for what it lacks).
+    private func publishChats() {
+        let phones = tenants.values.filter { $0.peer.chats && $0.online }
+        guard !phones.isEmpty else { return }
+        let list = chatList
+        for phone in phones { phone.sendChat(list) }
+    }
+
+    private func publishLive() {
+        let engine = MacChat.shared
+        let now: PhoneChats.Live = engine.streaming.map { .writing($0) } ?? (engine.inTurn || engine.thinking != nil ? .thinking : .idle)
+        let id = engine.chatID
+        guard now != chatLiveSent || id != chatLiveID else { return }
+        // a chat that was being written and is no longer the current one ends there
+        if let was = chatLiveID, was != id, chatLiveSent != .idle {
+            for phone in tenants.values where phone.peer.chats && phone.online { phone.sendChat(PhoneChats.live(was, .idle)) }
+        }
+        chatLiveSent = now
+        chatLiveID = id
+        guard let id else { return }
+        for phone in tenants.values where phone.peer.chats && phone.online { phone.sendChat(PhoneChats.live(id, now)) }
+    }
+
+    /// Why the model of a chat cannot answer now, in the engine's own words (nil: it can).
+    private func chatRefusal(_ pick: ChatModelPick?) -> String? {
+        let engine = MacChat.shared
+        if pick?.isLocal ?? macChatAnswersLocally {
+            let gate = macLocalChatGate
+            return gate.canCompose ? nil : gate.hint
+        }
+        if !MacChat.available { return "ChatGPT can’t answer on your Mac." }
+        if engine.status == .signIn { return "Sign in to ChatGPT on your Mac." }
+        if case .failed(let why) = engine.status, !engine.stopped { return why }
+        return engine.decision.refusal
+    }
+
+    /// A chat message from a phone that shows the Mac's chats.
+    @MainActor func phoneChat(_ message: [String: Any], from phone: AgentModel) {
+        guard phone.peer.chats, let key = phone.phone?.key else { return }
+        let engine = MacChat.shared, store = chatStore
+        switch message["t"] as? String {
+        case "chat_need":
+            guard let need = PhoneChats.need(message) else { return }
+            // a chat this Mac does not hold: the list says so
+            if let chat = store.file(need.id) { phone.sendChat(PhoneChats.part(chat, from: need.from)) }
+            else { phone.sendChat(chatList) }
+        case "chat_say":
+            guard let say = PhoneChats.Say(message) else { return }
+            let chat = store.file(say.id)
+            let verdict = PhoneChats.check(say, chat: chat, current: engine.chatID, waiting: engine.waitingMids,
+                                           refusal: chatRefusal(chat?.model ?? (chat == nil ? store.modelForNewChat : nil)),
+                                           busy: engine.inTurn || !engine.queued.isEmpty)
+            switch verdict {
+            case .error(let why): phone.sendChat(PhoneChats.said(id: say.id, mid: say.mid, error: why))
+            case .again: phone.sendChat(PhoneChats.said(id: say.id, mid: say.mid))
+            case .accept(let new):
+                if new { engine.newChat(id: say.id); currentChatChanged() }
+                else if say.id != engine.chatID { engine.open(say.id); currentChatChanged() }
+                if !engine.answersLocally, engine.status == .off { engine.start() }
+                let sent = engine.send(say.text, via: "phone", from: key, mid: say.mid)
+                phone.sendChat(PhoneChats.said(id: say.id, mid: say.mid,
+                                               error: sent ? nil : (engine.notice ?? chatRefusal(store.currentModel) ?? "Your Mac couldn’t take this message. Try again.")))
+            }
+        case "chat_stop":
+            if message["id"] as? String == engine.chatID, engine.inTurn { engine.stopFromPhone() }
+        default: break
+        }
     }
 
     /// The one place an app that waits is handed over: decides, and when the device is ready has each chat
@@ -1007,9 +1243,8 @@ final class HostModel: ObservableObject {
         if decision != buildHandOff { buildHandOff = decision }
         let previewOnly = BuildHandOff.decidePreviewOnly(facts)
         if previewOnly != previewOnlyHandOff { previewOnlyHandOff = previewOnly }
-        MacChat.handOver(decision, shared: MacChat.shared, isPreview: facts.target != nil && facts.targetIsEmulator) { [tenants] key in
-            tenants[key].map { ($0.typedChat, $0.macAppInstaller) }
-        }
+        // each place a checked app waits for is tried (the engine asks `places`, which reads the same facts)
+        MacChat.shared.handOff()
         return decision
     }
 
@@ -1079,11 +1314,7 @@ final class HostModel: ObservableObject {
     /// while active and returns to any paired physical phone when stopped.
     func setEmulatorActive(_ active: Bool) {
         guard emulatorActive != active else { return }
-        let before = shownPhone?.key
         emulatorActive = active
-        if shownPhone?.key != before {
-            ShellRouter.shared.carry = true
-        }
     }
 
     /// Register the provisioned local emulator identity so Violet Agent connects over LocalCompanion
@@ -1108,13 +1339,6 @@ final class HostModel: ObservableObject {
                 return
             }
         }
-        let before = shownPhone?.key
-        let known = saved.phones.map(\.key)
-        if before != publicKeyHex {
-            // Set carry BEFORE mutating @Published `saved`/`tenants` so the incoming LiveConversation
-            // preserves the open phone panel on its very first onAppear.
-            ShellRouter.shared.carry = true
-        }
         var updated = saved
         let phone = updated.registerLocalEmulator(key: publicKeyHex, relay: PhoneLink.emulatorRelay)
         guard Store.save(updated, allowInteraction: allowInteraction) else {
@@ -1138,12 +1362,6 @@ final class HostModel: ObservableObject {
         }
         attach(phone)
         refreshEmulatorContextSnapshot()
-        let after = shownPhone?.key
-        onboarding.paired(key: phone.key, known: known, emulator: true,
-                          shown: after == phone.key, swaps: after != before)
-        if after != before {
-            ShellRouter.shared.carry = true
-        }
     }
 
     func refreshLocalModels(forceProbe: Bool = false) {
@@ -1870,6 +2088,13 @@ final class HostModel: ObservableObject {
         MacChat.shared.local = MacChat.LocalRoute(
             answers: { [weak self] in self?.macChatAnswersLocally ?? false },
             port: { [weak self] in self?.macModels.port ?? NanoServer.defaultPort })
+        wirePlaces()
+        watchChats()
+        // what waited when the app last quit is offered with the places as they are now (cards that ask about the
+        // handset ask only while one is paired)
+        handOffWaitingBuilds()
+        // a voice assistant that is free hears what the Mac's chat has said since
+        MacChat.shared.onTurnEnded = { [weak self] in self?.tenants.values.forEach { $0.chatContextChanged() } }
         if let invitation = commandInvitation { pair(invitation) }
         if args.contains("--show-code") { showCode() }
         timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
@@ -1935,10 +2160,7 @@ final class HostModel: ObservableObject {
             let directory = try PhoneFiles.prepare(key: p.key, support: support, legacyOwner: legacyWorkspaceOwner)
             let tenant = AgentModel(host: self, phone: p, directory: directory)
             tenants[p.key] = tenant
-            // Eagerly attach ledger & chat store so phone-originated turns on non-default devices
-            // (e.g. a paired physical Violet while the emulator is shown) are tracked and persisted live.
-            _ = ChatStore.of(tenant)
-            _ = ConversationLedger.of(tenant)
+            startPreviewAgent()
             configureCommands(for: tenant)
             tenant.connect(localPort: localPort)
             refreshEmulatorContextSnapshot()
@@ -2030,6 +2252,7 @@ final class HostModel: ObservableObject {
         refreshEmulatorContextSnapshot()
         // Give a locally requested encrypted unpair a chance to leave via HTTP polling.
         tenant.detach()
+        MacChat.forgetDevice(deviceSupport: tenant.support)
         configureAppModel(nil, for: key, label: "", login: nil)
         refreshLocalModels()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { tenant.close() }
@@ -2103,11 +2326,6 @@ final class HostModel: ObservableObject {
                 self.relayUp = false
                 self.scanning = false
                 self.clearCode()
-                // a phone that already has its folder here was paired before (also before setup kept a list)
-                let hadFolder = FileManager.default.fileExists(
-                    atPath: self.support.appendingPathComponent("phones").appendingPathComponent(incoming.key).path)
-                let known = self.saved.phones.map(\.key) + (hadFolder ? [incoming.key] : [])
-                let before = self.shownPhone?.key
                 self.pairingConnecting = false
                 var next = self.saved
                 guard let phone = next.acceptPairing(incoming, replacing: replacement) else {
@@ -2130,8 +2348,6 @@ final class HostModel: ObservableObject {
                 // Its folder here is kept by the phone's key, so builds from before an unpairing are in it.
                 self.tenants[phone.key]?.retireMissionsForNewPairing()
                 if userFacing { self.pairingCompletion = UUID() }
-                self.onboarding.paired(key: phone.key, known: known, emulator: phone.relay == PhoneLink.emulatorRelay,
-                                       shown: self.shownPhone?.key == phone.key, swaps: self.shownPhone?.key != before)
                 self.settledLink?.stop()
                 self.settledLink = retiring
                 DispatchQueue.main.asyncAfter(deadline: .now() + 90) { [weak self, weak retiring] in
@@ -2156,13 +2372,6 @@ final class HostModel: ObservableObject {
         if pairingKeysAvailable && restored.seed != saved.seed {
             pairingError = "This Mac’s saved identity changed while Violet was open. Quit and reopen Violet to load it safely."
             return false
-        }
-        // Restoring previously inaccessible tenants can replace the conversation
-        // view. Keep the user on the Violet tab to see the recovered phone.
-        if shownPhone?.key != DeviceCoexistence.defaultChatTarget(
-            phones: restored.phones, hasEmulatorCapability: hasEmulatorCapability
-        )?.key {
-            ShellRouter.shared.carry = true
         }
         let recovered = !pairingKeysAvailable
         identity = Store.identity(restored)
@@ -2285,37 +2494,30 @@ final class HostModel: ObservableObject {
     /// Dispatches a chat message through the active conversation composer path without touching
     /// the user's mouse, keyboard, or window focus.
     @MainActor func sendMacChat(text: String, newChat: Bool = false) -> [String: Any] {
-        let shown = shownPhone
-        let model = shown.flatMap { tenants[$0.key] }
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return ["ok": false, "sent": false, "error": "Chat message text is empty."] }
+        let mac = MacChat.shared
         // a new chat can be the very thing that lets this message go
         var started = false
-        if newChat, (model?.modelDecision ?? MacChat.shared.decision).needsNewChat {
+        if newChat, mac.decision.needsNewChat {
             archiveAndStartNewChat()
             started = true
         }
-        // the same route and the same yes or no as the composer
-        let useMac = model?.usesTypedChat ?? true
-        let mac = model?.typedChat ?? MacChat.shared
         // (ChatGPT is not started for a chat Inkling answers)
-        if useMac, mac.status == .off, !mac.answersLocally {
-            model?.prepareTypedChat()
-            mac.start()
-        }
-        let composer = model?.composer ?? Self.macComposer(mac)
-        let provider = useMac ? "mac_chat" : "phone_agent"
+        if mac.status == .off, !mac.answersLocally { mac.start() }
+        // the same yes or no as the composer
+        let composer = Self.macComposer(mac)
         guard composer.canCompose else {
             return ["ok": false, "sent": false, "blocked": true,
                     "reason": composer.hint.isEmpty ? ChatSendRouter.defaultBlockedReason : composer.hint,
-                    "provider": provider, "phoneKey": shown?.key ?? ""]
+                    "provider": "mac_chat", "phoneKey": ""]
         }
         if newChat, !started { archiveAndStartNewChat() }
-        let sent = useMac ? mac.send(clean) : model.map { ConversationLedger.of($0).send(clean) } ?? false
-        var result: [String: Any] = ["ok": sent, "sent": sent, "provider": provider, "phoneKey": shown?.key ?? "", "text": clean]
+        let sent = mac.send(clean)
+        var result: [String: Any] = ["ok": sent, "sent": sent, "provider": "mac_chat", "phoneKey": "", "text": clean]
         if !sent {
             result["blocked"] = true
-            result["reason"] = (model?.modelDecision ?? mac.decision).refusal ?? ChatSendRouter.defaultBlockedReason
+            result["reason"] = mac.decision.refusal ?? ChatSendRouter.defaultBlockedReason
         }
         return result
     }
@@ -2328,10 +2530,12 @@ final class HostModel: ObservableObject {
         return (gate.canCompose, gate.hint)
     }
 
-    /// Whether Inkling on this Mac answers the chat with no phone: the setup choice, and whether ChatGPT can.
+    /// Whether Inkling on this Mac answers the current chat: the chat's own model once the owner picked one, and
+    /// until then the setup choice and whether ChatGPT can.
     var macChatAnswersLocally: Bool {
         let path = onboarding.record.path
         return MacLocalChatRule.localAnswers(
+            picked: chatStore.currentModel.map(\.isLocal),
             wantsLocal: path?.wantsLocal == true, wantsChatGPT: path?.wantsChatGPT != false,
             chatGPTConnected: !MacChat.shared.chatGPTNotConnected,
             localInstalled: modelInstallSnapshot.localVoiceGroup.phase.isTerminalReady)

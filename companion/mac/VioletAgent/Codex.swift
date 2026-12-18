@@ -130,6 +130,7 @@ final class Codex {
 
     private var permissionArguments: [String] {
         if isAppAnswerer { return AppQuestionPermissions.arguments }
+        if let lock { return lock.arguments }
         guard isBuilder else { return [] }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.withoutEscapingSlashes]
@@ -144,6 +145,10 @@ final class Codex {
         return ["--strict-config", "-c", "default_permissions=\"\(Self.builderPermissions)\"", "-c", profile]
     }
     private let sandbox: String
+    /// The typed chat and the app writer run under a lock on what they may read (ChatLock.swift), checked when
+    /// their thread starts. Without one they do not start.
+    private let lock: ChatLock?
+    private var needsLock: Bool { label == "chat" || label == "writer" }
     /// how hard it thinks: low, medium, high, xhigh or max (nil: the model has no levels); a change applies from the next turn
     var effort: String?
     let label: String
@@ -154,7 +159,8 @@ final class Codex {
     /// false: the standard tier, for answers that should take their time rather than come at once
     private var fast = true
 
-    init(_ label: String, workspace: URL, instructions: String, tools: [[String: Any]], sandbox: String = "workspace-write", effort: String? = "low", fast: Bool = true) {
+    init(_ label: String, workspace: URL, instructions: String, tools: [[String: Any]], sandbox: String = "workspace-write", effort: String? = "low", fast: Bool = true, lock: ChatLock? = nil) {
+        self.lock = lock
         self.fast = fast
         self.label = label
         self.workspace = workspace
@@ -191,7 +197,7 @@ final class Codex {
         return (override + installed + onPath).first { $0.hasPrefix("/") && fm.isExecutableFile(atPath: $0) }
     }
 
-    private static func bundledBinary() -> String? {
+    static func bundledBinary() -> String? {
         #if arch(arm64)
         let architecture = "aarch64"
         #else
@@ -208,17 +214,34 @@ final class Codex {
         return binary() ?? bundledBinary()
     }
 
+    /// The Codex for a thread under a lock (ChatLock.swift): the one the app ships comes first, since the lock is
+    /// probed against that version and another one a developer has installed may not start a locked thread at
+    /// all. PIXEL_CODEX_BIN still names another on purpose.
+    static func lockedBinary(environment: [String: String] = ProcessInfo.processInfo.environment,
+                             bundled: String? = bundledBinary(), installed: () -> String? = { binary() }) -> String? {
+        if let named = environment["PIXEL_CODEX_BIN"], named.hasPrefix("/"), FileManager.default.isExecutableFile(atPath: named) { return named }
+        return bundled ?? installed()
+    }
+
     private static let launchQueue = DispatchQueue(label: "violet.codex.launch", qos: .userInitiated)
     private var stopped = false
 
     /// `accountOnly` ends at the sign-in check; `listOnly` ends with every page of the account's models in `available`.
     func start(login: CodexLogin, accountOnly: Bool = false, listOnly: Bool = false, account: @escaping (Bool) -> Void, ready: @escaping (String?) -> Void) {
         stopped = false
+        if needsLock, lock == nil {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.stopped else { return }
+                ready(ChatLock.failure)
+            }
+            return
+        }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: login.binary)
         p.arguments = ["app-server"] + permissionArguments
         p.currentDirectoryURL = workspace
         var env = AgentSetupTool.withoutChariot(login.environment)
+        if let lock { env = lock.applied(to: env) }
         if let architecture { env["VIOLET_ARCH"] = architecture }
         p.environment = env
         let inPipe = Pipe(), outPipe = Pipe()
@@ -344,6 +367,27 @@ final class Codex {
             params["permissions"] = Self.builderPermissions
             params["runtimeWorkspaceRoots"] = expectedRoots
         }
+        if needsLock {
+            guard let lock else { return ready(ChatLock.failure) }
+            params.removeValue(forKey: "sandbox")
+            params.merge(lock.thread) { _, locked in locked }
+            // the settings Codex runs with are read back, and the thread's answer names the profile in force:
+            // with either one wrong there is no thread
+            return call("config/read", ["cwd": workspace.path, "includeLayers": false]) { [weak self] read, _ in
+                guard let self else { return }
+                self.call("thread/start", params) { [weak self] r, err in
+                    guard let self else { return }
+                    if let err { return ready(err) }
+                    guard lock.verified(config: read?["config"] as? [String: Any], started: r) else {
+                        self.onLog("Codex \(self.label): the lock is not in force")
+                        return ready(ChatLock.failure)
+                    }
+                    self.thread = (r?["thread"] as? [String: Any])?["id"] as? String
+                    self.onLog("Codex \(self.label): \(self.model), \(self.tier), \(lock.id)")
+                    ready(self.thread == nil ? "Codex did not start a thread" : nil)
+                }
+            }
+        }
         call("thread/start", params) { [weak self] r, err in
             guard let self else { return }
             if let err { return ready(err) }
@@ -457,6 +501,7 @@ final class Codex {
             onLog("Codex \(label): requested \(model), \(effort ?? "no level"), \(tier)")
         }
         if isBuilder { params["permissions"] = Self.builderPermissions }
+        if let lock { params["permissions"] = lock.id }
         call("turn/start", params) { [weak self] r, err in
             if let err {
                 self?.onLog("Codex \(self?.label ?? "") turn failed\(self?.modelPerTurn == true ? "" : ": " + err)")

@@ -20,16 +20,25 @@ struct Line: Identifiable {
 }
 
 final class AgentModel: ObservableObject {
-    /// Cloud typing remains available without local speech downloads. Each device
-    /// owns a separate thread, workspace and transcript rather than the Mac singleton.
-    lazy var typedChat: MacChat = {
+    /// The answerer of a phone that keeps its own conversation (one that does not show the Mac's chats): what is
+    /// typed on it is answered by ChatGPT here when no voice worker runs. It has no window, keeps nothing in the
+    /// Mac's chats, and Inkling never answers in it. A phone that shows the Mac's chats is answered by the one
+    /// engine (MacChat.shared) and never uses this.
+    private(set) lazy var typedChat: MacChat = {
         let chat = MacChat.forDevice(codexHome: codexHome, deviceSupport: support, appSupport: host.support)
-        chat.onConversationChanged = { [weak self] lines in self?.syncTypedChat(lines) }
-        // a turn typed on the Mac kept the phone's waiting: they go now
         chat.onTurnEnded = { [weak self] in DispatchQueue.main.async { self?.drainHandsetTexts() } }
-        chat.onBuildWaiting = { [weak self] in self?.host.handOffWaitingBuilds() }
         return chat
     }()
+
+    /// What this phone said of itself in its last hello: whether it shows the Mac's chats, and its two install
+    /// switches. Kept in memory only: a build is delivered to a handset after its hello.
+    private(set) var peer = PhoneChats.Peer()
+
+    /// A chat message for this phone (PhoneChats.swift): only to one that shows the Mac's chats.
+    func sendChat(_ message: @autoclosure () -> [String: Any]) {
+        guard online, let message = peer.outgoing(message()) else { return }
+        link.send(message)
+    }
 
     /// Puts an app that was written and checked on this Mac onto this device.
     var macAppInstaller: MacChat.Installer {
@@ -51,55 +60,39 @@ final class AgentModel: ObservableObject {
         return false
     }
 
-    private func syncTypedChat(_ lines: [MacChat.Line]) {
-        let source = ConversationLedger.sourceKey(for: self)
-        ChatStore.of(self).syncSource(key: source + ":typed", lines: lines.map { $0.source(source) })
-    }
-
-    var activeConversationContext: [SavedLine] {
-        DeviceCoexistence.conversationContext(sourceKey: ConversationLedger.sourceKey(for: self),
-                                             lines: ChatStore.of(self).unifiedLiveLines)
-    }
-
-    func prepareTypedChat() {
-        guard !typedChat.inTurn else { return }
-        syncTypedChat(typedChat.lines)
-        typedChat.setConversationContext(handsetTexts.conversation != nil ? handsetContext : activeConversationContext)
-        let ledger = ConversationLedger.of(self)
-        let held = ledger.queueHeld
-        typedChat.take(ledger.takeQueued(), held: held)
-    }
-
     /// What was said in the phone's own conversation, each line with when, so only its account hears it again.
     private var handsetContext: [SavedLine] { handsetTexts.said.map { SavedLine(user: $0.user, text: $0.text, at: $0.at) } }
 
-    /// Use the private cloud thread only when speech is unavailable. Startup of
-    /// an installed voice worker keeps its existing per-device route.
+    /// What is typed on a phone that keeps its own conversation is answered in the private cloud thread only when
+    /// speech is unavailable. Never a route of the Mac's window.
     var usesTypedChat: Bool {
         ChatSendRouter.usesTypedChat(chatGPT: backendKind == .codex, speech: speechEnabled,
                                      voiceModels: voiceModelsDownloaded, typedTurn: typedChat.inTurn)
     }
 
-    func activateVoiceConversation() {
-        guard backendKind == .codex else { return }
-        let held = typedChat.queueHeld  // before the pause, which holds what waits too
-        typedChat.pause()
-        moveTypedQueue(held: held)
-        (agent as? VoiceAgent)?.setConversation(voiceContext)
-    }
-
-    /// What waited for the typed chat waits for the phone's own agent.
-    private func moveTypedQueue(held: Bool) {
-        let waiting = typedChat.takeQueued()
-        if !waiting.isEmpty { ConversationLedger.of(self).take(waiting, held: held) }
-    }
-
     /// The conversation a voice worker starts with. Nothing said under another account goes to ChatGPT; the model on
     /// this Mac gets every line, with those marked for it to keep.
+    /// It is the Mac's current chat, or for a phone that keeps its own conversation, that conversation.
     private var voiceContext: [[String: Any]] {
-        host.modelChoices.voiceContext(handsetTexts.conversation != nil ? handsetContext.map { ($0.user, $0.text, $0.said) }
-                                           : activeConversationContext.map { ($0.user, $0.text, $0.said) },
-                                       onMac: backendKind != .codex)
+        let own = handsetTexts.conversation != nil && !peer.chats
+        let onMac = backendKind != .codex
+        // (a chat Inkling answers is not given to a voice assistant on ChatGPT)
+        let chat = MacLocalChatRule.voiceHearsChat(chatLocal: host.macChatAnswersLocally, voiceOnMac: onMac)
+            ? MacChat.shared.lines.suffix(80).map { ($0.user, $0.text, $0.saved.said) } : []
+        return host.modelChoices.voiceContext(own ? handsetContext.map { ($0.user, $0.text, $0.said) } : chat, onMac: onMac)
+    }
+
+    private var voiceContextTold = ""
+
+    /// The Mac's current chat changed (another chat, or new words in it): a voice worker that is free hears it.
+    /// One in the middle of a turn is left alone, and is told with the next change.
+    func chatContextChanged() {
+        guard let voice = agent as? VoiceAgent, voiceReady, textTurnStatus == .idle, !modelPickerReplyInFlight,
+              activeHandsetText == nil else { return }
+        let mark = "\(MacChat.shared.chatID ?? "")/\(MacChat.shared.lines.count)/\(MacChat.shared.lines.last?.id ?? "")/\(host.macChatAnswersLocally)"
+        guard mark != voiceContextTold else { return }
+        voiceContextTold = mark
+        voice.setConversation(voiceContext)
     }
 
     // MARK: the chosen model
@@ -161,22 +154,15 @@ final class AgentModel: ObservableObject {
         releaseHeld()
     }
 
-    /// What waited for a model that can answer goes: the phone's messages and the Mac's.
+    /// What waited for a model that can answer goes: the phone's messages.
     private func releaseHeld() {
         handsetHeld = false
         drainHandsetTexts()
-        ConversationLedger.of(self).release()
-    }
-
-    /// A message waiting in line here may go: a worker takes one at a time, and the phone's go first.
-    var takesFollowUp: Bool {
-        backendKind == .bro || (!modelPickerReplyInFlight && activeHandsetText == nil && (handsetHeld || handsetTexts.next == nil))
     }
 
     /// The next message would fail as the last one did: what waits in line stays there.
     private func holdQueues() {
         handsetHeld = true
-        ConversationLedger.of(self).hold()
     }
 
     /// This Mac signed in to ChatGPT, from here or from another chat: what waited for that goes once ChatGPT is ready.
@@ -184,7 +170,6 @@ final class AgentModel: ObservableObject {
         typedChat.signedInElsewhere()
         guard backendKind == .codex else { return }
         handsetHeld = false
-        ConversationLedger.of(self).releaseHold()
     }
 
     /// ChatGPT is ready on this Mac. A voice worker says by itself when it is; the typed chat starts with a message.
@@ -222,12 +207,13 @@ final class AgentModel: ObservableObject {
         (agent as? VoiceAgent)?.setConversation([])
     }
 
-    var hasConversation: Bool { !handsetTexts.history.isEmpty || !activeConversationContext.isEmpty }
+    /// something was said in this phone's own conversation
+    var hasConversation: Bool { !handsetTexts.history.isEmpty }
 
     /// The phone's saved conversation was said under another ChatGPT account: it ends, on the phone as well. One
     /// that Violet or Bro answers goes on; what was said in it before now is never given to the new account.
     func forgetHandsetWords() {
-        guard backendKind == .codex, !handsetTexts.history.isEmpty else { return }
+        guard backendKind == .codex, !peer.chats, !handsetTexts.history.isEmpty else { return }
         let scope = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         do {
             guard try handsetTexts.reset(scope) else { return }
@@ -1335,7 +1321,6 @@ final class AgentModel: ObservableObject {
         guard target != backendKind else { return }
         modelNotice = nil
         handsetHeld = false
-        ConversationLedger.of(self).releaseHold()
         log("Switching voice backend from \(backendKind.rawValue) to \(target.rawValue)")
         resetVoiceBackend(to: target)
         switch target {
@@ -1349,10 +1334,8 @@ final class AgentModel: ObservableObject {
         case .codex:
             if started && speechEnabled && voiceModelsDownloaded { startVoiceModels() }
         }
-        // with a voice worker for ChatGPT, what waits in line is for that worker when it is ready
-        if target != .codex { typedChat.pause(); moveTypedQueue(held: false) }
+        if target != .codex { typedChat.pause() }
         else if usesTypedChat {
-            prepareTypedChat()
             drainHandsetTexts()  // no voice worker will come to say it is ready for the phone's messages
         }
         refreshLocalModels()
@@ -1467,17 +1450,6 @@ final class AgentModel: ObservableObject {
         refreshLocalModels()
     }
 
-    /// A typed turn from the Mac window (silent on the phone unless the phone opted in). False when it may not go:
-    /// the caller keeps the words.
-    @discardableResult
-    func userTurn(_ t: String) -> Bool {
-        guard canCompose else { return false }
-        guard modelDecision.canSend else { return false }
-        host.modelChoices.clearNotice()
-        agent.text(t, origin: .macText)
-        return true
-    }
-
     /// Give the agent a new name from the Mac window.
     func rename(_ name: String) {
         let n = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(24))
@@ -1485,61 +1457,10 @@ final class AgentModel: ObservableObject {
         agent.rename(n)
     }
 
-    /// Clears transient active-chat state when starting or deleting the unified current chat.
-    func clearActiveChatState() {
-        modelNotice = nil
-        handsetHeld = false
-        // a worker on an older Codex, or signed in as someone else, cannot open this chat: the new one brings its own
-        let replace = backendKind == .codex && agent is VoiceAgent && (needsNewChatFor != nil || workerAccountChanged)
-        needsNewChatFor = nil
-        workerAccountChanged = false
-        if replace, !handsetTypedPeer { restartForNewChat = true }
-        if handsetTypedPeer {
-            let scope = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-            do {
-                if try handsetTexts.reset(scope) {
-                    handsetTextTimeout?.cancel()
-                    activeHandsetText = nil
-                    handsetTextReplyID = nil
-                    link.send(["t": "new_conversation", "conversation_id": scope])
-                    resetVoiceBackend(to: backendKind)
-                    if backendKind == .bro { startBro() } else { startVoiceModels() }
-                }
-            } catch { log("Could not reset handset conversation: \(error.localizedDescription)") }
-        }
-        buildReceiptGeneration = UUID()
-        installedTaskApps.removeAll()
-        let wasActive = textTurnStatus != .idle
-            || !replyLatest.isEmpty
-            || !heard.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        heard = ""
-        clearReplies()
-        pendingBuildLink = nil
-        textTurnStatus = .idle
-        typedChat.newChat()
-        if restartForNewChat {
-            restartForNewChat = false
-            resetVoiceBackend(to: backendKind)
-            startVoiceModels()
-        }
-        else if let voice = agent as? VoiceAgent { voice.setConversation([]) }
-        else if backendKind == .bro {
-            resetVoiceBackend(to: .bro)
-            if started && speechEnabled { startBro() }
-        }
-        if wasActive {
-            suppressInterruptedAssistantTurn = true
-            agent.interrupt()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-                self?.suppressInterruptedAssistantTurn = false
-            }
-        }
-        writeStatus()
-    }
-
-    private var restartForNewChat = false
     /// the worker refused a turn because another account is signed in
     private var workerAccountChanged = false
+    /// where the turn being answered came from (TurnOrigin): spoken on the device, typed on it, or a test's `--say`
+    private var turnOrigin = TurnOrigin.phone.rawValue
 
     /// An event on the active backend's bus.
     private func bus(_ m: [String: Any]) {
@@ -1586,7 +1507,7 @@ final class AgentModel: ObservableObject {
             }
             sayPending()
             drainHandsetTexts()
-            ConversationLedger.of(self).continueQueue()
+            chatContextChanged()
             refreshLocalModels()
         case "chat_model":
             acknowledgedModel = m["seq"] as? Int ?? acknowledgedModel
@@ -1604,7 +1525,6 @@ final class AgentModel: ObservableObject {
             modelNotice = modelDecision.notice(why)
             let unsent = m["unsent"] as? [String] ?? []
             for text in unsent { lines.removeLast { $0.user && $0.text == text } }
-            ConversationLedger.of(self).putBack(unsent)
             textTurnStatus = .idle
             if let active = activeHandsetText { finishHandsetText(active, error: why) } else { sendPhoneVoiceNotice(why) }
         case "status":
@@ -1644,13 +1564,17 @@ final class AgentModel: ObservableObject {
             let t = m["text"] as? String ?? ""
             heard = ""
             lines.append(Line(user: true, text: t))
-            if let active = activeHandsetText, m["origin"] as? String == TurnOrigin.phoneText.rawValue {
+            turnOrigin = m["origin"] as? String ?? TurnOrigin.phone.rawValue
+            if let active = activeHandsetText, turnOrigin == TurnOrigin.phoneText.rawValue {
                 handsetTextReplyID = "\(m["id"] ?? "")"
                 sendHandsetTranscript(user: true, text: t, final: true, messageID: active)
             } else {
                 // Bro answers each message by itself; a worker's reply is cut off by the next one
                 if backendKind != .bro, let active = activeHandsetText { finishHandsetText(active, error: "Reply interrupted. Please send again.") }
-                sendHandsetTranscript(user: true, text: t, final: true)
+                // (words typed on the Mac for this worker, a test's `--say`, are not the phone's to show)
+                if turnOrigin != TurnOrigin.macText.rawValue { sendHandsetTranscript(user: true, text: t, final: true) }
+                // spoken on this device: a line of the Mac's current chat
+                if turnOrigin == TurnOrigin.phone.rawValue { MacChat.shared.appendHeard(user: true, text: t, from: phone?.key) }
             }
             log("user: \(t)")
             if requestAt == nil || activity == "listening" {
@@ -1662,10 +1586,10 @@ final class AgentModel: ObservableObject {
             if abandoned { break }
             let t = m["text"] as? String ?? ""
             replyArrived("\(m["id"] ?? "")", t)
-            sendHandsetTranscript(user: false, text: t, final: false, messageID: handsetMessageID(for: m))
+            if turnOrigin != TurnOrigin.macText.rawValue {
+                sendHandsetTranscript(user: false, text: t, final: false, messageID: handsetMessageID(for: m))
+            }
         case "assistant_turn":
-            // Bro says by its text status when it is free; a worker is free now
-            defer { if backendKind != .bro { ConversationLedger.of(self).continueQueue() } }
             modelPickerReplyInFlight = false
             answeringRoute = nil
             let beforeFailure = VoiceTurnFailure.words(m)
@@ -1697,9 +1621,13 @@ final class AgentModel: ObservableObject {
             } else if let messageID, let error = HandsetTextQueue.replyError(text: t, interrupted: interrupted) {
                 finishHandsetText(messageID, error: error)
             } else if !abandoned {
-                sendHandsetTranscript(user: false, text: t, final: true, messageID: messageID)
+                if turnOrigin != TurnOrigin.macText.rawValue || messageID != nil {
+                    sendHandsetTranscript(user: false, text: t, final: true, messageID: messageID)
+                }
                 if let messageID { finishHandsetText(messageID, reply: t) }
             }
+            // the answer to what was spoken on this device: a line of the Mac's current chat
+            if turnOrigin == TurnOrigin.phone.rawValue, messageID == nil { MacChat.shared.appendHeard(user: false, text: t, from: phone?.key) }
             log("agent: \(t)\(interrupted ? " (interrupted; heard: \"\(heardText)\")" : "")")
         case "task":
             if let t = m["task"] as? [String: Any], let id = t["id"] as? Int {
@@ -1708,12 +1636,14 @@ final class AgentModel: ObservableObject {
                     log("task \(id) (\(t["kind"] ?? "")): \(status) \((t["result"] as? String ?? "").prefix(160))")
                 }
                 tasks[id] = installedTaskApps[id]?.applying(to: t) ?? t
+                noteBuild(id)
             }
         case "assistant_name":
             let n = m["name"] as? String ?? agentName
             agentName = n
             updateProfile { $0.agentName = n }
-            link.send(["t": "hello", "name": Host.current().localizedName ?? "Mac", "agent_name": n, "shield": true, "typed_status": true])
+            link.send(["t": "hello", "name": Host.current().localizedName ?? "Mac", "agent_name": n, "shield": true, "typed_status": true,
+                       "chats": PhoneChats.version])
             log("the agent is now called \(n)")
         case "voice":
             updateProfile { $0.voice = m["voice"] as? String }
@@ -3270,7 +3200,7 @@ final class AgentModel: ObservableObject {
                 let locomoActive = Self.locomoFeatureEnabled && self.phone?.relay != PhoneLink.emulatorRelay && locomoApp != nil
                 var hello: [String: Any] = ["t": "hello", "name": Host.current().localizedName ?? "Mac",
                                             "agent_name": agentName, "shield": true, "locomo": locomoActive, "typed_status": true,
-                                            "llm": appModelAvailable]
+                                            "llm": appModelAvailable, "chats": PhoneChats.version]
                 if locomoActive {
                     hello["locomo_lan"] = LocomoServer.shared.urls
                     hello["locomo_token"] = locomoToken
@@ -3947,7 +3877,13 @@ final class AgentModel: ObservableObject {
             MainActor.assumeIsolated { publisher.receive(peer: peer, id: id, proof: o["proof"] as? String) }
         case "hello":
             sendChatModels(force: true)
-            if o["typed_status"] as? Bool == true, let scope = o["conversation_id"] as? String {
+            peer = PhoneChats.Peer(hello: o)
+            if peer.chats {
+                // it shows the Mac's chats: it gets the list (and asks for what it lacks); its own conversation
+                // of before is not taken up
+                handsetTypedPeer = false
+                sendChat(host.chatList)
+            } else if o["typed_status"] as? Bool == true, let scope = o["conversation_id"] as? String {
                 handsetTypedPeer = true
                 if (try? handsetTexts.establish(scope)) == true {
                     replayHandsetTexts(ids: o["message_ids"] as? [String] ?? [])
@@ -4108,6 +4044,10 @@ final class AgentModel: ObservableObject {
             case "cancel": handsetDictation.cancel(id)
             default: break
             }
+        case "chat_need", "chat_say", "chat_stop":
+            MainActor.assumeIsolated { host.phoneChat(o, from: self) }
+        case "install_prefs":
+            peer.take(prefs: o)
         case "chat_models":
             sendChatModels(force: true, requestID: o["request_id"] as? String)
         case "select_chat_model":
@@ -4414,8 +4354,75 @@ final class AgentModel: ObservableObject {
         refreshLocalModels()
     }
 
+    /// A build this device's own agent ran (asked by voice, or in a phone that keeps its own conversation), as a
+    /// card in the Mac's current chat that says where it is.
+    private func noteBuild(_ id: Int) {
+        guard let task = tasks[id], let key = phone?.key, (task["kind"] as? String).map({ $0 == "build" }) ?? true else { return }
+        let goal = (task["goal"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !goal.isEmpty else { return }
+        let receipt = InstalledAppReceipt(task: task)
+        let detail = (task["detail"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let result = (task["result"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let stage: String, words: String
+        switch task["status"] as? String ?? "" {
+        case "running": stage = "building"; words = detail
+        case "done":
+            stage = "installed"
+            // (in Preview: the handset too when the Mac's "Also on handset" switch says so; a card of this kind has
+            // no keys, so it does not ask)
+            words = cardSent.contains(id) ? "Ready. Tap Install on your handset."
+                : phone?.isEmulator == true
+                ? BuildPlace.words(BuildPlace.Card(preview: .installed, handset: alsoSent[id] ?? .none, reason: alsoFailed[id] ?? ""))
+                : "On your handset."
+        case "cancelled": stage = "stopped"; words = "Stopped."
+        case "failed": stage = "failed"; words = result.isEmpty ? detail : result
+        default: stage = "queued"; words = ""
+        }
+        MacChat.shared.noteDeviceBuild(id: "task-\(key)-\(id)", title: receipt?.title ?? (goal.prefix(1).uppercased() + goal.dropFirst()),
+                                       stage: stage, words: words, from: phone?.isEmulator == true ? nil : key)
+    }
+
+    /// the builds of this device's agent that went to the handset as a card with Install
+    private var cardSent: Set<Int> = []
+    /// Preview's builds that also went on the handset (the Mac's switch), and why one could not
+    private var alsoSent: [Int: BuildPlace.State] = [:]
+    private var alsoFailed: [Int: String] = [:]
+
     private func install(_ args: [String: Any], fromBuilder: Bool = false, _ done: @escaping (Bool, String) -> Void) {
         guard missionDelivery == nil else { return done(false, "Another app is being installed on this phone.") }
+        // asked on this handset: its own switch says whether the app installs or arrives as a card with Install
+        if fromBuilder, let key = phone?.key, phone?.isEmulator == false, host.physicalPhone?.key == key,
+           let name = args["name"] as? String,
+           BuildPlace.decide(host.buildPlaceFacts(.handset(key))).delivery == .card {
+            let title = args["title"] as? String ?? name
+            let path = (args["path"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let staged = host.promotionService.stage(kind: .app, targetName: name, title: title, summary: "Built by your agent",
+                                                     artifactPath: path.isEmpty ? nil : path, workspacePath: workspace.path)
+            if let task = building?.task { cardSent.insert(task) }
+            host.promoteDraftToPhysicalPhone(id: staged.id) { ok, text in
+                done(ok, ok ? "Ready. Tap Install on your handset." : text)
+            }
+            return
+        }
+        // asked of Preview's own agent counts as asked on the Mac: with the switch on it goes on the handset too
+        var done = done
+        if fromBuilder, phone?.isEmulator == true, let task = building?.task, let name = args["name"] as? String,
+           BuildPlace.decide(host.buildPlaceFacts(.mac)).handset != nil {
+            let inPreview = done
+            done = { [weak self] ok, text in
+                inPreview(ok, text)
+                guard ok, let self else { return }
+                self.alsoSent[task] = .installing
+                self.noteBuild(task)
+                self.host.sendAppToPhysicalViolet(name: name, title: args["title"] as? String ?? name, fromWorkspace: self.workspace) { [weak self] sent, why in
+                    DispatchQueue.main.async {
+                        self?.alsoSent[task] = sent ? .installed : .failed
+                        self?.alsoFailed[task] = sent ? nil : why
+                        self?.noteBuild(task)
+                    }
+                }
+            }
+        }
         prepareInstall(args, fromBuilder: fromBuilder) { artifact, data, error in
             guard let artifact, let data else { return done(false, error) }
             let rawPath = (args["path"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)

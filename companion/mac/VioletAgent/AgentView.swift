@@ -570,7 +570,7 @@ struct AgentScreen: View {
                              dictation.start()
                          }
                      }
-                 }, stop: actions.stop)
+                 }, stop: actions.stop, fileNote: actions.attach == nil ? nil : ChatLock.hint)
             .matchedGeometryEffect(id: "composer", in: space)
     }
 
@@ -593,7 +593,7 @@ struct AgentScreen: View {
         }
     }
 
-    private var selectedImages: [String] {
+    private func images(in files: [URL]) -> [String] {
         files.compactMap { url in
             guard let type = try? url.resourceValues(forKeys: [.contentTypeKey]).contentType,
                   type.conforms(to: .image) else { return nil }
@@ -625,12 +625,11 @@ struct AgentScreen: View {
             sendFeedback = nil
             return
         }
-        let images = selectedImages
-        deliver { sendNow($0, images: images) }
+        deliver { sendNow($0, images: images(in: $1)) }
     }
     private func queueIt() {
-        let images = selectedImages
-        deliver { text in
+        deliver { text, sent in
+            let images = images(in: sent)
             if !images.isEmpty, let queueImages = actions.queueImages { queueImages(text, images) }
             else { actions.queue(text) }
             return true
@@ -642,14 +641,25 @@ struct AgentScreen: View {
         SendRefusal.says(fresh: actions.whyNot(), notice: state.notice, canCompose: state.canCompose, hint: state.composeHint)
     }
 
-    /// `go`: false when the message could not go after all, so it stays in the composer.
-    private func deliver(_ go: (String) -> Bool) {
-        switch ChatSendRouter.decide(
-            draft: draft.text,
-            filePaths: files.map(\.path),
-            canCompose: state.canCompose,
-            composeHint: state.composeHint
-        ) {
+    /// `go`: the words and the files as they are sent; false when the message could not go after all, so it stays
+    /// in the composer.
+    private func deliver(_ go: (String, [URL]) -> Bool) {
+        var decision = ChatSendRouter.decide(draft: draft.text, filePaths: files.map(\.path),
+                                             canCompose: state.canCompose, composeHint: state.composeHint)
+        // a chat that reads only its own folder is sent copies there, and the message names the copies
+        var sent = files, copied = false
+        if case .send = decision, !files.isEmpty, let attach = actions.attach {
+            switch attach(files) {
+            case .failure(let why):
+                withAnimation(Violet.spring) { sendFeedback = why.sentence }
+                return
+            case .success(let copies):
+                (sent, copied) = (copies, true)
+                decision = ChatSendRouter.decide(draft: draft.text, filePaths: copies.map(\.path), added: true,
+                                                 canCompose: state.canCompose, composeHint: state.composeHint)
+            }
+        }
+        switch decision {
         case .ignoreEmpty:
             return
         case .blocked(let reason, _):
@@ -661,7 +671,8 @@ struct AgentScreen: View {
             let kept = (draft.text, files)
             withAnimation(Violet.lift) { draft.text = ""; files = [] }
             dictationBase = ""
-            if !go(text) {
+            if !go(text, sent) {
+                if copied { actions.discard(sent) }
                 (draft.text, files) = kept
                 withAnimation(Violet.spring) { sendFeedback = refusal }
             }
@@ -753,6 +764,7 @@ private struct ItemRow: View, Equatable {
             BuildRow(id: id, build: build, device: device,
                      stop: { hands.actions.stopBuild(id) },
                      retry: { _ = hands.actions.retryBuild(id) },
+                     placeKey: { hands.actions.placeKey(id, $0) },
                      share: { hands.share(build.name) },
                      open: build.appName.map { name in { hands.actions.openApp(name, build.deviceID) } })
                 .padding(.leading, textInset)
@@ -1413,6 +1425,8 @@ private struct BuildRow: View {
     var device: PairedPhone? = nil
     let stop: () -> Void
     let retry: () -> Void
+    /// a key under the sentence that says where the app is ("Once", "Always", "Try again")
+    var placeKey: (String) -> Void = { _ in }
     let share: () -> Void
     /// opens the app on the phone, when the Mac knows its name there
     var open: (() -> Void)? = nil
@@ -1454,6 +1468,12 @@ private struct BuildRow: View {
             StudioActions {
                 switch build.status {
                 case .done:
+                    // "Install on your handset?": once, or from now on
+                    ForEach(build.placeKeys, id: \.self) { key in
+                        Button(key) { placeKey(key) }
+                            .buttonStyle(Pill(kind: key == build.placeKeys.first ? .dark : .raised, height: 40))
+                            .accessibilityIdentifier("chat.build.\(id).place.\(key)")
+                    }
                     if build.installed {
                         Button {
                             // (the panel is the emulator's: opening on a phone must not start it)
@@ -1485,7 +1505,7 @@ private struct BuildRow: View {
                     } else if build.waitsToInstall {
                         // installs it, or changes what stands in the way; no key when neither can be done
                         WaitingToInstallKey().environment(\.buildHandOff, handOff.about(build))
-                    } else if build.isApp, !build.superseded {
+                    } else if build.isApp, !build.superseded, build.place.isEmpty {
                         ShowPreviewKey()
                     }
                 case .failed, .stopped:
@@ -1542,13 +1562,15 @@ private struct BuildRow: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// ready to be installed, or why not: the words for a build that waits come from this one decision
     @Environment(\.buildHandOff) private var handOff
-    private var motion: String { "\(build.status)|\(build.steps.count)|\(build.installed)|\(build.waitsToInstall)|\(build.code == nil)" }
+    private var motion: String { "\(build.status)|\(build.steps.count)|\(build.installed)|\(build.waitsToInstall)|\(build.code == nil)|\(build.place)" }
     private var label: String {
         switch build.status {
         case .queued: return "Waiting"
         case .running: return build.activity
         // (something else the agent did on the phone has nothing to install)
         case .done:
+            // where it is, in the one sentence BuildPlace wrote for it
+            if !build.place.isEmpty { return build.place }
             return !build.isApp ? "Done" : build.installed ? installedLabel
                 : build.superseded ? "A newer build took its place"
                 : "Checked on this Mac · " + BuildHandOff.waiting(handOff.about(build).decision, onPhone: handOff.about(build).onPhone)
