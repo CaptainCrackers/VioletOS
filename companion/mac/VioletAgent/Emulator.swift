@@ -5508,12 +5508,13 @@ private struct PromotionStagingPopover: View {
         let bound = item.targetPhoneKey == nil || item.targetPhoneKey == host.physicalPhone?.key
         let failed = item.state == .failed || item.state == .rolledBack
         let ready = item.state == .staged || item.state == .wentBack || failed
-        let active = item.state == .promoting || busyID == item.id
+        // (what a phone pulls is never under way here: it can be removed while that phone has it, or is away)
+        let active = (item.state == .promoting && !item.pulled) || busyID == item.id
         let progress = promotions.progress[item.id]
         let sendingOS = item.kind == .osFull && item.state == .promoting
         let trying = promotions.isTrying(phoneKey: host.physicalPhone?.key)
         // (an offer waiting on the phone does not hold the rest: sent, another takes its place on the phone's one card)
-        let pending = promotions.activePromotions.contains { $0.state == .promoting || $0.state == .queued }
+        let pending = promotions.activePromotions.contains { $0.holdsSends }
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
                 Image(systemName: item.kind == .app ? "app.dashed" : "gearshape")
@@ -5527,7 +5528,7 @@ private struct PromotionStagingPopover: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 0)
-                if active {
+                if active || (item.state == .promoting && online) {
                     ProgressView().controlSize(.small)
                 } else if ready && bound, let phone = host.physicalPhone {
                     Button {
@@ -5623,7 +5624,9 @@ private struct PromotionStagingPopover: View {
             if item.build?.state == "building" { return "Building for \(destination(item))…" }
             return host.physicalTenant?.ownerOSPhone?.tries == true && item.canTry == true
                 ? "Choose Install or Try it first on \(destination(item))" : "Continue on \(destination(item))"
-        case .promoting: return promotions.progress[item.id]?.line(phone: destination(item)) ?? "Sending to \(destination(item))…"
+        case .promoting:
+            if item.pulled, !online { return "Waiting for \(destination(item)) to reconnect" }
+            return promotions.progress[item.id]?.line(phone: destination(item)) ?? "Sending to \(destination(item))…"
         case .awaitingRestart: return "Waiting for your phone to restart. Unlock it to \(item.asTry == true ? "try the system" : "finish")."
         case .trying: return "Trying it on \(destination(item)). A restart goes back."
         case .wentBack: return "Your phone went back to the system from before."

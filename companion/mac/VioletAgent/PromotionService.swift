@@ -334,6 +334,12 @@ struct StagedPromotion: Codable, Identifiable, Equatable, Sendable {
 
     /// A system on its way to the phone was built from its own copy: what Preview does no longer matters to it.
     var leftPreview: Bool { kind == .osFull && [.promoting, .awaitingRestart, .trying].contains(state) }
+    /// An app or overlay published to a phone that pulls it. How far the phone is with it is the phone's to say,
+    /// so it is never under way on this Mac: it can be removed or replaced whatever the phone last said.
+    var pulled: Bool { publishedTo != nil && kind != .osFull }
+    /// Nothing else is sent while this is under way here: it waits for its phone, or this Mac builds or sends it.
+    /// Not one a phone pulls, which would hold every other draft for as long as that phone is away.
+    var holdsSends: Bool { state == .queued || (state == .promoting && !pulled) }
 }
 
 /// `build` of an `offer_list` item (docs/offer-pull.md).
@@ -392,7 +398,8 @@ struct BlobStore {
     func put(_ data: Data) throws -> String {
         let sha = LocalMacOverlaySigner.encodeHex(LocalMacOverlaySigner.sha256Data(of: data))
         let file = directory.appendingPathComponent(sha)
-        if !FileManager.default.fileExists(atPath: file.path) {
+        // (one cut short when the app ended is written again, not offered as it is)
+        if size(sha) != data.count {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             try data.write(to: file, options: .atomic)
         }
@@ -1069,6 +1076,23 @@ final class PromotionService: ObservableObject {
             if let item = published(to: phoneKey), item.kind == .app, item.blob?.python == true { ensurePhoneFont?(phoneKey) }
             sendOfferList(to: phoneKey)
         }
+        // What was offered to it the old way (by this Mac's app before it updated, or before the phone did, or
+        // before this hello said that it pulls) is on no list: its card goes with this hello's list. So it is
+        // published like what was queued, and the old way's waiting for an answer ends.
+        mutateStore {
+            held[phoneKey] = nil
+            sentAtHello.subtract(lockedItems.filter { $0.targetPhoneKey == phoneKey }.map(\.id))
+            var changed = false
+            for idx in lockedItems.indices where lockedItems[idx].state == .offered && lockedItems[idx].publishedTo == nil
+                && lockedItems[idx].targetPhoneKey == phoneKey {
+                lockedItems[idx].state = .queued
+                lockedItems[idx].waitingPhone = nil
+                unanswered.removeValue(forKey: lockedItems[idx].id)
+                notResent.remove(lockedItems[idx].id)
+                changed = true
+            }
+            return (changed, ())
+        }
         let queued = stateLock.withLock { lockedItems }
             .filter { $0.state == .queued && ($0.targetPhoneKey ?? phoneKey) == phoneKey }
             .sorted { $0.localSeq < $1.localSeq }
@@ -1202,6 +1226,31 @@ final class PromotionService: ObservableObject {
                           phoneTries: hello.phoneTries, osRefusal: hello.osRefusal)
     }
 
+    /// A phone that pulled said hello without it (it went back to a system from before): it reads no list, so
+    /// what was published to it is offered the old way. An offer goes again with this hello; a system under way
+    /// goes on as it is.
+    private func unpublish(from phoneKey: String) {
+        guard published(to: phoneKey) != nil, phoneOffersPull?(phoneKey) != true else { return }
+        stateLock.withLock { _ = quietPhones.insert(phoneKey) } // (it would not read the empty list)
+        defer { stateLock.withLock { _ = quietPhones.remove(phoneKey) } }
+        let again: [String] = mutateStore {
+            var again: [String] = []
+            for idx in lockedItems.indices where lockedItems[idx].publishedTo == phoneKey {
+                let ours = lockedItems[idx].pulled
+                lockedItems[idx].publishedTo = nil
+                lockedItems[idx].targetPhoneKey = phoneKey
+                lockedItems[idx].build = nil
+                lockedItems[idx].blob = nil
+                if lockedItems[idx].state == .offered || (ours && lockedItems[idx].state == .promoting) {
+                    lockedItems[idx].state = .queued
+                    again.append(lockedItems[idx].id)
+                }
+            }
+            return (true, again)
+        }
+        for id in again { setProgress(id: id) { _ in nil } }
+    }
+
     /// Flushes all `.queued` promotions for a physical phone as soon as it comes online, with the
     /// offers it never answered, after word of what ended here while it was away.
     /// `osRefusal`: why this phone cannot take a whole system, which fails a queued one.
@@ -1214,6 +1263,7 @@ final class PromotionService: ObservableObject {
         phoneTries: Bool = false,
         osRefusal: String? = nil
     ) -> [StagedPromotion] {
+        unpublish(from: phoneKey)
         tellEnds()
         let waits: Bool = stateLock.withLock {
             let waits = Self.triesNext(lockedItems, phoneKey)
@@ -1288,6 +1338,11 @@ final class PromotionService: ObservableObject {
                 return true
             case "accept_offer" where kind != .osFull:
                 return true
+            // How a system fared, for one this Mac no longer lists (the phone names no kind): answered as below,
+            // or the phone says it again at every hello.
+            case "offer_status" where kind == nil && ["installed", "rolled_back", "went_back"].contains((payload["state"] as? String ?? "").lowercased()):
+                _ = sendPhoneJSON?(phoneKey, ["t": "os_ack", "offer_id": offerId])
+                return true
             case "offer_status" where kind != .osFull:
                 let message = (payload["message"] as? String ?? payload["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                 pulledStatus(offerId, (payload["state"] as? String ?? "").lowercased(), pct: payload["pct"] as? Int ?? 0,
@@ -1310,6 +1365,9 @@ final class PromotionService: ObservableObject {
                     return (true, ())
                 }
                 setProgress(id: offerId) { _ in nil }
+                return true
+            // A system's failure from before it was sent again here: the card of this send is still to come.
+            case "offer_status" where (payload["state"] as? String)?.lowercased() == "failed" && Self.isStale(payload, promotion(id: offerId)):
                 return true
             default:
                 break // (a whole system goes as before; ended, it leaves the list)
@@ -1951,7 +2009,16 @@ final class PromotionService: ObservableObject {
 
         // 1. Recover any `.promoting` items left behind if the app closed mid-transfer. An overlay or app the
         // phone was taking cannot finish: it failed, and the phone's card ends at its next hello.
-        // A published item keeps its state: the phone's next report settles it.
+        // A published app or overlay keeps its state: the phone's next report settles it. A published system
+        // was being built or sent here, which only this Mac can say: its build was lost with the app, so it is
+        // offered as before. Its phone says its yes again at its hello, and the build starts anew; a transfer
+        // that can go on takes it up before that (OwnerOSInstaller.restore).
+        for idx in normalized.indices where normalized[idx].state == .promoting && normalized[idx].publishedTo != nil
+            && normalized[idx].kind == .osFull {
+            normalized[idx].state = .offered
+            normalized[idx].waitingPhone = nil
+            changed = true
+        }
         for idx in normalized.indices where normalized[idx].state == .promoting && normalized[idx].publishedTo == nil {
             if normalized[idx].kind != .osFull, let phoneKey = normalized[idx].targetPhoneKey {
                 normalized[idx].state = .failed

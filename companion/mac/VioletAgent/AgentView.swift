@@ -1414,7 +1414,7 @@ struct ReviewedAppSend {
             done(false, "The connection changed. Review the app again.")
             return
         }
-        guard !service.activePromotions.contains(where: { $0.state == .queued || $0.state == .promoting }) else {
+        guard !service.activePromotions.contains(where: { $0.holdsSends }) else {
             done(false, "Finish the previous send on your phone or check its progress in Preview.")
             return
         }

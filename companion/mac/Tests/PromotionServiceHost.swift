@@ -555,6 +555,7 @@ private func runAll() throws {
     try pullOffers()
     try pullFixes()
     try pullGensAndSystems()
+    try pullHandOvers()
 
     print("PromotionServiceHost: ALL PASSED")
 }
@@ -1438,6 +1439,223 @@ private func pullGensAndSystems() throws {
     says(["t": "offer_status", "offer_id": os, "state": "installed"])
     try check(svc.promotion(id: os)?.state == .promoted && svc.published(to: "p") == nil, "Installed: unpublished")
     try check(try publish(later).publishedTo == "p", "Done: it goes")
+}
+
+/// docs/offer-pull.md, where the two ways meet and where this Mac's app or the phone goes away: a system's build
+/// lost with the app, an offer made the old way to a phone that now pulls (and the reverse), a pulled item whose
+/// phone is away, a system this Mac no longer lists, and the bytes of a window past the first.
+private func pullHandOvers() throws {
+    let fm = FileManager.default
+    let dir = fm.temporaryDirectory.appendingPathComponent("pull-hand-overs-\(UUID().uuidString)")
+    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: dir) }
+
+    var svc = PromotionService(supportDirectory: dir)
+    var pulls: Set<String> = ["p", "p2"]
+    var heard: [(phone: String, o: [String: Any])] = []
+    var pieces: [Data] = []
+    var programs: [String: Data] = [:]
+    var executed: [String] = []
+    func wire() {
+        svc.phoneOffersPull = { pulls.contains($0) }
+        svc.phoneOverlayBase = { _ in String(repeating: "ab", count: 32) }
+        svc.sendPhoneJSON = { phone, o in heard.append((phone, o)); return true }
+        svc.sendPhoneBulk = { _, _, body in pieces.append(body); return true }
+        svc.buildOverlay = { _, _ in }
+        svc.onExecuteAcceptedOffer = { item, _, _, _ in executed.append(item.id) }
+        svc.appProgram = { item, _ in try unwrap(programs[item.targetName], "No program for \(item.targetName)") }
+        svc.blobPiece = 1000
+    }
+    wire()
+    func relaunch() {
+        svc = PromotionService(supportDirectory: dir)
+        wire()
+    }
+    func said(_ t: String) -> [[String: Any]] { heard.filter { $0.o["t"] as? String == t }.map(\.o) }
+    func listed(_ phone: String = "p") -> [String]? {
+        heard.last { $0.phone == phone && $0.o["t"] as? String == "offer_list" }
+            .map { ($0.o["items"] as? [[String: Any]] ?? []).compactMap { $0["offer_id"] as? String } }
+    }
+    func says(_ o: [String: Any], _ phone: String = "p") { svc.handlePhoneMessage(o, fromPhoneKey: phone) }
+    func status(_ id: String, _ state: String, gen: Int? = nil) {
+        var o: [String: Any] = ["t": "offer_status", "offer_id": id, "state": state, "pct": 0]
+        if let gen { o["gen"] = gen }
+        says(o)
+    }
+    func app(_ name: String, _ program: Data? = nil) -> String {
+        programs[name] = program ?? Data("\(name) program".utf8)
+        return svc.stage(kind: .app, targetName: name, title: name.capitalized, summary: "").id
+    }
+    func send(_ id: String, to phone: String = "p", online: Bool = true) throws -> StagedPromotion {
+        try svc.offerToPhone(id: id, phoneKey: phone, macName: "Mac", baseVersion: 7, isPhoneOnline: online)
+    }
+    func end(_ ids: String...) { for id in ids { svc.revert(id: id) } }
+
+    // 1. A system being built for a phone that pulls when this Mac's app ends: after the relaunch it is offered
+    // as before (not a spinner for good), nothing cancels the phone's card, and the phone's repeated yes at its
+    // hello starts the build anew.
+    let os = svc.stage(kind: .osFull, targetName: "violetos", title: "VioletOS", summary: "").id
+    _ = try send(os)
+    says(["t": "accept_offer", "offer_id": os, "kind": "os_full"])
+    try check(executed == [os] && svc.promotion(id: os)?.state == .promoting && svc.promotion(id: os)?.publishedTo == "p", "Building the system")
+    relaunch()
+    heard = []
+    var lost = svc.promotion(id: os)
+    try check(lost?.state == .offered && lost?.publishedTo == "p" && lost?.waitingPhone == nil && lost?.holdsSends == false,
+              "The build was lost with the app: offered again, not under way (\(String(describing: lost?.state)))")
+    svc.pullHello(phoneKey: "p", macName: "Mac", baseVersion: 7)
+    try check(listed() == [os] && said("os_cancel").isEmpty, "Its card stays on the phone: \(heard.map(\.o))")
+    says(["t": "accept_offer", "offer_id": os, "kind": "os_full", "again": true])
+    try check(executed == [os, os] && svc.promotion(id: os)?.state == .promoting, "The phone's yes, said again, builds it anew")
+    says(["t": "accept_offer", "offer_id": os, "kind": "os_full", "again": true])
+    try check(executed == [os, os], "Once")
+    // A transfer that goes on after the relaunch takes it up as it was (OwnerOSInstaller.restore).
+    relaunch()
+    svc.setSending(id: os, true)
+    lost = svc.promotion(id: os)
+    try check(lost?.state == .promoting && lost?.publishedTo == "p", "Taken up again, still published")
+    // A failure from before it was sent again says nothing about this send.
+    svc.markFailed(id: os, error: "The build broke")
+    _ = try send(os)
+    try check(svc.promotion(id: os)?.gen == 2 && svc.promotion(id: os)?.state == .offered, "Retry: gen 2")
+    status(os, "failed", gen: 1)
+    try check(svc.promotion(id: os)?.state == .offered, "A failure of the send before is stale")
+    status(os, "failed", gen: 2)
+    try check(svc.promotion(id: os)?.state == .failed, "This send's failure counts")
+    end(os)
+
+    // 2. Offered the old way, then the phone's hello says it pulls (this Mac's app updated, or the phone did):
+    // the newest is published, so the card stays; the other goes back to Send. Nothing waits on a timer.
+    pulls = []
+    let one = app("one"), two = app("two")
+    _ = try send(one)
+    _ = try send(two)
+    try check(said("staged_offer").count == 2 && svc.promotion(id: two)?.state == .offered && svc.promotion(id: two)?.publishedTo == nil,
+              "Offered the old way")
+    pulls = ["p", "p2"]
+    heard = []
+    svc.pullHello(phoneKey: "p", macName: "Mac", baseVersion: 7)
+    try check(heard.count == 1 && listed() == [two], "One list, with the newest: \(heard.map(\.o))")
+    try check(svc.promotion(id: two)?.state == .offered && svc.promotion(id: two)?.publishedTo == "p" && svc.promotion(id: two)?.blob != nil,
+              "Published, with its blob")
+    try check(svc.promotion(id: one)?.state == .staged && svc.promotion(id: one)?.lastError == "Replaced on your phone by Two. Send it again.",
+              "The other can be sent again: \(svc.promotion(id: one)?.lastError ?? "-")")
+    try check(svc.expireUnanswered(now: Date().addingTimeInterval(600)).isEmpty && svc.promotion(id: two)?.state == .offered,
+              "Published: no answer is waited for")
+    end(one, two)
+    // The same when this Mac's app starts again in between (the installed build's saved file).
+    pulls = []
+    let saved = app("saved")
+    _ = try send(saved)
+    relaunch()
+    pulls = ["p", "p2"]
+    heard = []
+    svc.pullHello(phoneKey: "p", macName: "Mac", baseVersion: 7)
+    try check(listed() == [saved] && svc.promotion(id: saved)?.publishedTo == "p", "After a relaunch too")
+    end(saved)
+    // And what waited for the phone to connect, before this Mac knew that it pulls: the newest is its card.
+    pulls = []
+    let early = app("early"), late = app("late")
+    _ = try send(early, online: false)
+    _ = try send(late, online: false)
+    try check(svc.promotion(id: early)?.state == .queued && svc.promotion(id: late)?.state == .queued, "Both wait")
+    pulls = ["p", "p2"]
+    heard = []
+    svc.pullHello(phoneKey: "p", macName: "Mac", baseVersion: 7)
+    try check(said("offer_list").count == 1 && listed() == [late] && said("staged_offer").isEmpty, "One list with the newer, no push: \(heard.map(\.o))")
+    try check(svc.promotion(id: early)?.state == .staged && svc.promotion(id: early)?.lastError == "Replaced on your phone by Late. Send it again.",
+              "The older goes back to Send")
+    end(early)
+
+    // 3. The reverse: a phone that pulled says hello without it. It reads no list, so the offer goes the old way.
+    pulls = ["p2"]
+    heard = []
+    svc.flushQueuedOffers(forPhoneKey: "p", macName: "Mac", baseVersion: 7)
+    let back = svc.promotion(id: late)
+    try check(back?.state == .offered && back?.publishedTo == nil && back?.blob == nil, "No longer published: \(String(describing: back?.state))")
+    try check(heard.map { $0.o["t"] as? String } == ["staged_offer"] && heard[0].o["offer_id"] as? String == late, "Offered the old way: \(heard.map(\.o))")
+    end(late)
+    pulls = ["p", "p2"]
+
+    // 4. A pulled app the phone was downloading when it went away: it holds nothing on this Mac. It keeps its
+    // state (the phone goes on at its hello), another draft can be sent, and it can be removed.
+    let big = app("big"), next = app("next")
+    _ = try send(big)
+    status(big, "downloading")
+    let going = try unwrap(svc.promotion(id: big), "Big")
+    try check(going.state == .promoting && going.pulled && !going.holdsSends, "Pulled: under way on the phone, not here")
+    try check(svc.phoneLeft("p").isEmpty && svc.promotion(id: big)?.state == .promoting && svc.promotion(id: big)?.waitingPhone == nil,
+              "The phone left: its pull goes on later")
+    try check(!svc.activePromotions.contains { $0.holdsSends }, "Nothing holds the other drafts")
+    svc.revert(id: big)
+    try check(svc.promotion(id: big)?.state == .dismissed && svc.published(to: "p") == nil && listed() == [], "Removed while the phone had it")
+    status(big, "downloading")
+    try check(svc.promotion(id: big)?.state == .dismissed, "Late word of it changes nothing")
+    _ = try send(next)
+    status(next, "installing")
+    let other = app("other")
+    try check(try send(other).publishedTo == "p" && svc.promotion(id: next)?.state == .staged, "Another takes its place")
+    end(next, other)
+    // (the old way still holds them: there this Mac is sending)
+    pulls = []
+    let pushed = app("pushed")
+    _ = try send(pushed)
+    says(["t": "accept_offer", "offer_id": pushed])
+    try check(svc.promotion(id: pushed)?.holdsSends == true, "A pushed install is under way here")
+    try check(svc.phoneLeft("p") == [pushed], "And ends when its phone leaves")
+    end(pushed)
+    pulls = ["p", "p2"]
+
+    // 5. At launch a published offer is left as it is: not back to Send, not waited on like a pushed one.
+    let home = svc.stage(kind: .osOverlay, targetName: "home", title: "Home", summary: "").id
+    let kept = app("kept")
+    _ = try send(home)
+    _ = try send(kept, to: "p2")
+    relaunch()
+    for (id, phone) in [(home, "p"), (kept, "p2")] {
+        let item = svc.promotion(id: id)
+        try check(item?.state == .offered && item?.publishedTo == phone && item?.lastError == nil && item?.waitingPhone == nil,
+                  "Published and offered, as before the relaunch: \(String(describing: item))")
+    }
+    try check(svc.expireUnanswered(now: Date().addingTimeInterval(600)).isEmpty && svc.promotion(id: kept)?.state == .offered, "Nothing is timed")
+    end(home, kept)
+
+    // 6. How a system fared, for one this Mac no longer lists: answered, as to a phone that does not pull.
+    heard = []
+    for state in ["installed", "rolled_back", "went_back"] { status("gone-\(state)", state) }
+    try check(heard.map { $0.o["t"] as? String } == ["os_ack", "os_ack", "os_ack"] && heard[1].o["offer_id"] as? String == "gone-rolled_back",
+              "os_ack for each: \(heard.map(\.o))")
+    status("gone", "failed")
+    status("gone", "downloading")
+    try check(heard.count == 3, "Nothing else is answered")
+
+    // 7. blob_need past the first window: each piece says where it starts in the blob, and holds those bytes.
+    var noise = Data(count: BlobStore.maxNeed + 5000)
+    noise.withUnsafeMutableBytes { arc4random_buf($0.baseAddress, $0.count) }
+    let wide = app("wide", noise)
+    let blob = try unwrap(try send(wide).blob, "Wide's blob")
+    try check(blob.encoding == "none" && blob.size == noise.count, "Sent as it is")
+    func window(_ offset: Int, _ len: Int) throws -> Data {
+        pieces = []
+        says(["t": "blob_need", "sha256": blob.sha256, "offset": offset, "len": len])
+        var joined = Data()
+        for piece in pieces {
+            try check(piece.prefix(8) == LocalMacOverlaySigner.decodeHex(blob.sha256)!.prefix(8) && piece.count <= 16 + 1000, "sha256[0..8], one piece")
+            let at = piece.dropFirst(8).prefix(8).enumerated().reduce(0) { $0 | Int($1.element) << (8 * $1.offset) }
+            try check(at == offset + joined.count, "A piece at \(at), not \(offset + joined.count)")
+            joined.append(piece.dropFirst(16))
+        }
+        return joined
+    }
+    try check(try window(1234, 2500) == noise.subdata(in: 1234..<3734) && pieces.count == 3, "A window in the middle, in three pieces")
+    try check(try window(700, 10_000_000) == noise.subdata(in: 700..<700 + BlobStore.maxNeed), "At most one window's worth")
+    // A blob's file cut short (the app ended as it was written) is written again.
+    let file = try unwrap(svc.blobs.url(blob.sha256), "Its file")
+    try noise.prefix(100).write(to: file)
+    try check(try svc.blobs.put(noise) == blob.sha256 && svc.blobs.size(blob.sha256) == noise.count, "Whole again")
+    try check(svc.blobs.url("../x") == nil && svc.blobs.url(String(repeating: "a", count: 63)) == nil
+              && svc.blobs.url(String(repeating: "A", count: 64)) == nil && svc.blobs.url(String(repeating: "a", count: 64)) != nil,
+              "Only a sha256 in lowercase hex names a blob")
 }
 
 private func unwrap<T>(_ value: T?, _ msg: String) throws -> T {
