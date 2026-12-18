@@ -173,6 +173,10 @@ struct OnboardingHost {
         check(LocalWait.downloadsForPhone(record: local, setupEnabled: true, bro: false), "a phone's missing speech models download")
         check(LocalWait.downloadsForPhone(record: nil, setupEnabled: true, bro: false), "with no setup record too")
         var voiceOff = local; voiceOff.voice = false
+        var retried = voiceOff; retried.requestedLocal([.inkling], tooSmall: false)
+        check(retried.voice == false, "Retry on a failed Inkling download with Voice off keeps Voice off")
+        retried.requestedLocal([.speechStack], tooSmall: false)
+        check(retried.voice == true, "installing Speech from Settings turns Voice on")
         check(!LocalWait.downloadsForPhone(record: voiceOff, setupEnabled: true, bro: false),
               "Voice off at setup: the emulator's local backend does not download Speech at launch")
         check(!LocalWait.startsLocalVoice(record: voiceOff, chatGPTVoice: false) && LocalWait.startsLocalVoice(record: local, chatGPTVoice: false),

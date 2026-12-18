@@ -1974,7 +1974,7 @@ final class HostModel: ObservableObject {
         guard !importingInkling else { return }
         modelActionMessage = nil
         if let unit = ModelInstallUnit.unit(for: modelID), refusedInstall([unit]) { return }
-        setup?.requestedLocal()
+        setup?.requestedLocal(ModelInstallUnit.unit(for: modelID).map { [$0] } ?? [])
         modelInstaller.retry(modelID: modelID)
     }
 

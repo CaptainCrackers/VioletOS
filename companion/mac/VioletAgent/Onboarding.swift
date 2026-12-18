@@ -50,6 +50,15 @@ struct OnboardingRecord: Codable, Equatable {
         draftBrain = try? c.decodeIfPresent(SetupPlan.Brain.self, forKey: .draftBrain)
     }
 
+    /// A local install was asked for (setup, Install, Resume or Retry in Settings): only the units named count, so
+    /// Retry on Inkling with Voice off leaves Voice off.
+    mutating func requestedLocal(_ units: Set<ModelInstallUnit>, tooSmall: Bool) {
+        if path == .chatGPT, !tooSmall, units.contains(.inkling) { path = .both }
+        localPaused = false
+        // Speech installed from Settings later: Voice is wanted now
+        if units.contains(.speechStack) { voice = true }
+    }
+
     /// Where setup ends: a new chat with Preview beside it, never the pairing page (the banner leads there).
     static let firstPage = FirstPage.newChat
 
