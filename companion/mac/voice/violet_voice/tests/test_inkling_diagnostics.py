@@ -1,4 +1,5 @@
 """Native stderr survives the adapter's generic-error boundary."""
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -160,6 +161,105 @@ class DrainedWorkerTests(unittest.TestCase):
             handler.json_response = lambda *_: self.fail("answered by the patch")
             handler.do_GET()
             self.assertTrue(handler.fell_through)
+
+
+class SpokenReplyTests(unittest.TestCase):
+    """A spoken reply skips Inkling's thinking and leaves token by token."""
+
+    def adapter(self):
+        from inkling_server import _patch_spoken_replies, ANSWER
+        seen = {}
+
+        class Tokenizer:
+            def apply_chat_template(self, messages, **kwargs):
+                return "PROMPT"
+
+            def decode(self, ids, **kwargs):
+                return "".join(chr(t) for t in ids)
+
+        class Handler:
+            def do_POST(self):
+                pass
+
+        class InklingBackend:
+            def __init__(self):
+                self.tokenizer = Tokenizer()
+
+            def prepare(self, payload):
+                seen["payload"] = dict(payload)
+                return dict(text=self.tokenizer.apply_chat_template([]))
+
+            def execute(self, plan):
+                return "buffered"
+
+        def sse_events(result, include_usage=True):
+            yield dict(choices=[dict(delta=dict(role="assistant"))])
+            yield dict(choices=[dict(delta=dict(content=result["choices"][0]["message"]["content"]))])
+            yield dict(choices=[dict(delta={}, finish_reason="stop")])
+
+        base = SimpleNamespace(parse_completion=lambda text, tools, **kw: dict(content=text, finish_reason="stop"), Handler=Handler,
+                               sse_events=sse_events, MODEL_ID="flint", NATIVE_CHUNK=65536, AdapterError=RuntimeError)
+        adapter = SimpleNamespace(InklingBackend=InklingBackend, base=base)
+        _patch_spoken_replies(adapter)
+        return adapter, InklingBackend(), seen, ANSWER
+
+    def test_none_prefills_the_answer_and_the_parser_gets_it_back(self):
+        adapter, backend, seen, answer = self.adapter()
+        self.assertEqual(backend.prepare({"messages": [], "reasoning_effort": "none"})["text"], "PROMPT" + answer)
+        self.assertNotIn("reasoning_effort", seen["payload"])  # the pinned adapter refuses the key
+        self.assertEqual(backend.prepare({"messages": []})["text"], "PROMPT")  # only that request
+        self.assertEqual(adapter.base.parse_completion("Paris.", None)["content"], answer + "Paris.")
+        self.assertEqual(adapter.base.parse_completion(answer + "Hi", None)["content"], answer + "Hi")
+
+    def test_tools_still_think(self):
+        _, backend, _, _ = self.adapter()
+        plan = backend.prepare({"messages": [], "tools": [{}], "reasoning_effort": "none"})
+        self.assertEqual(plan["text"], "PROMPT")
+        self.assertEqual(backend.execute(plan), "buffered")
+
+    def test_a_streamed_reply_leaves_in_steps_and_equals_one_long_request(self):
+        import inkling_server
+        adapter, backend, _, _ = self.adapter()
+        reply = [ord(c) for c in "Paris is lovely."] + [0]  # 0: EOS
+
+        class Worker:
+            def __init__(self):
+                self.cache, self.out, self.calls = 0, 0, []
+
+            def request(self, r):
+                self.calls.append(r)
+                if r["reset"]:
+                    self.cache, self.out = 0, 0
+                if r["tokens"] and self.out:
+                    assert r["tokens"] == [reply[self.out]], "fed the greedy token"
+                    self.out += 1
+                before = self.cache
+                tokens = reply[self.out:self.out + r["max_tokens"]]
+                self.out += len(tokens)
+                self.cache = before + len(r["tokens"]) + len(tokens)
+                logits = None
+                if r["return_logits"] and self.out < len(reply):
+                    logits = [0.0] * 128
+                    logits[reply[self.out]] = 1.0
+                return dict(tokens=tokens, cache_after=self.cache, final_logits=logits,
+                            prefill_seconds=0.0, decode_seconds=0.0)
+
+        sent = []
+        handler = SimpleNamespace(wfile=SimpleNamespace(write=lambda b: sent.append(b), flush=lambda: None))
+        backend.worker, backend.closed, backend.epoch, backend.eos = Worker(), False, 0, {0}
+        backend.sequence, backend.failures, backend.abort = 0, 0, lambda: None
+        plan = dict(violet_stream=handler, epoch=0, reused=0, suffix=[1, 2, 3], budget=64, reset=True,
+                    ids=[1, 2, 3], tools=None)
+        result = backend.execute(plan)
+        deltas = [json.loads(b.decode()[5:])["choices"][0]["delta"]["content"] for b in sent]
+        self.assertEqual("".join(deltas), "Paris is lovely.")
+        self.assertEqual(deltas[0], "Paris is lovely."[:inkling_server.FIRST_TOKENS])
+        self.assertGreater(len(deltas), 1)
+        self.assertTrue(result["choices"][0]["message"]["content"].endswith("Paris is lovely."))
+        self.assertEqual(backend.cached_ids, [1, 2, 3] + reply)
+        # what the client was already sent is not sent again at the end
+        events = list(adapter.base.sse_events(result))
+        self.assertFalse(any("content" in e["choices"][0]["delta"] for e in events))
 
 
 if __name__ == "__main__":

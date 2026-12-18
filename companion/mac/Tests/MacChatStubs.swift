@@ -110,6 +110,7 @@ struct ConversationItem {
 final class Dictation: ObservableObject {
     @Published var listening = false
     @Published var text = ""
+    @Published var level: Double = 0
     @Published var problem: String?
     func start() { text = ""; listening = true }
     func cancel() { text = ""; listening = false }

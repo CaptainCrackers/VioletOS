@@ -394,14 +394,33 @@ class LocalInklingChat:
                         for row in (history or [])[-2 * MAX_HISTORY_TURNS:]]
         self._lock = threading.Lock()
 
+    def _system_prompt(self) -> str:
+        sys_prompt = self.system()
+        if self.local_only:
+            sys_prompt += (
+                "\nReply in 1 short spoken sentence with plain words (no markdown, no lists, no follow-up questions). "
+                "When the user names an app to open, edit, or publish, call open_app, build_app, or share_app directly without calling list_apps first. "
+                "Only say an app build started after build_app returns ok. "
+                "Before calling remove_app, ask for spoken confirmation without calling any tool."
+            )
+        return sys_prompt
+
     def start(self) -> None:
         self.ready.clear()
         started = time.monotonic()
+        # The check is also the first turn's head start: Inkling keeps this system prompt in its cache, so the
+        # first spoken turn prefills only what was said (~0.1 s, not ~1.3 s for the whole prompt).
+        try:
+            system = self._system_prompt()
+        except Exception:
+            system = ""
         startup_prompt = {
             "model": self.model,
-            "messages": [{"role": "user", "content": "Say ok."}],
+            "messages": ([{"role": "system", "content": system}] if system else [])
+                        + [{"role": "user", "content": "Say ok."}],
             "temperature": 0.0,
             "max_tokens": 8,
+            "reasoning_effort": "none",
         }
         try:
             try:
@@ -421,7 +440,7 @@ class LocalInklingChat:
                 if "Metal: Insufficient Memory" in detail:
                     raise InklingUnavailable(detail, code="out_of_memory") from exc
                 # The adapter discards the failed native session. Try once with a fresh worker.
-                self.log("[violet] Inkling startup check failed; retrying with a fresh worker")
+                self.log(f"[violet] Inkling startup check failed ({detail or 'no detail'}); retrying with a fresh worker")
                 response = _chat_completion(self.port, startup_prompt, timeout=45.0)
             if not isinstance(response["choices"][0]["message"], dict):
                 raise ValueError("Inkling returned an invalid chat response")
@@ -478,14 +497,7 @@ class LocalInklingChat:
         if not self.ready.is_set():
             raise InklingUnavailable("Inkling 2 Mini is not ready")
         with self._lock:
-            sys_prompt = self.system()
-            if self.local_only:
-                sys_prompt += (
-                    "\nReply in 1 short spoken sentence with plain words (no markdown, no lists, no follow-up questions). "
-                    "When the user names an app to open, edit, or publish, call open_app, build_app, or share_app directly without calling list_apps first. "
-                    "Only say an app build started after build_app returns ok. "
-                    "Before calling remove_app, ask for spoken confirmation without calling any tool."
-                )
+            sys_prompt = self._system_prompt()
             retry_app = self.local_only and self.tool_executor is not None and bool(_APP_RETRY_RE.search(text))
             if retry_app:
                 sys_prompt += ("\nThe owner explicitly asked to retry an app build. Call build_app with the full app "
@@ -515,6 +527,9 @@ class LocalInklingChat:
                     payload["parallel_tool_calls"] = False
                 elif tools:
                     payload["tools"] = tools
+                else:
+                    # spoken at once: Inkling answers without thinking first (inkling_server.py prefills the answer)
+                    payload["reasoning_effort"] = "none"
                 try:
                     if not tools and not retry_app:
                         content, tool_calls = self._stream_reply(payload, on_piece, cancelled)

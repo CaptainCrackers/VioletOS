@@ -231,6 +231,7 @@ final class HostModel: ObservableObject {
         macModels.phoneUsingSpeech = { [weak self] in
             self?.tenants.values.contains { $0.voiceReady || $0.voiceStarting } ?? false
         }
+        VoiceChat.log = { [weak self] in self?.log("voice key: " + $0) }
         macModels.onChange = { [weak self] in
             guard let self else { return }
             // "Starting…" is said only while it is: the row says what came of it
@@ -238,6 +239,8 @@ final class HostModel: ObservableObject {
             if self.modelActionMessage == MacLocalModels.startingSpeech, self.macModels.speech != .starting { self.modelActionMessage = nil }
             self.refreshLocalModels()
             self.objectWillChange.send()
+            // the waveform key's voice server waits, started, so a press listens at once
+            MacLiveVoice.prewarm(self)
         }
         modelInstaller.onChange = { [weak self] snapshot in
             guard let self else { return }
@@ -2102,6 +2105,7 @@ final class HostModel: ObservableObject {
         MacChat.shared.local = MacChat.LocalRoute(
             answers: { [weak self] in self?.macChatAnswersLocally ?? false },
             port: { [weak self] in self?.macModels.port ?? NanoServer.defaultPort })
+        VoiceChat.makeLive = MacLiveVoice.make
         wirePlaces()
         watchChats()
         // the apps that waited for Preview in the version before this one wait again (looked for once)
