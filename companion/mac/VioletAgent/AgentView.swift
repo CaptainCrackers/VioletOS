@@ -1897,14 +1897,17 @@ struct BuildPanel: View {
     @State private var expanded = false
     @State private var savedSource: String?
     @State private var copied = false
+    /// ready to be installed, or why not: the plan's last step says it while the app waits
+    @Environment(\.buildHandOff) private var handOff
     private var live: Bool { build.status == .queued || build.status == .running }
     private var source: String? { build.code ?? savedSource }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             // (the four steps are an app's: something else the agent did on the phone has its words under Details)
-            if build.status != .done, build.isApp {
-                PlanCard(steps: build.plan(), title: "Plan")
+            // (and the plan stays while a checked app waits to be installed: three steps done, the last still to come)
+            if build.isApp, build.status != .done || build.waitsToInstall {
+                PlanCard(steps: build.plan(waiting: BuildHandOff.waiting(handOff.decision, onPhone: handOff.onPhone)), title: "Plan")
             }
             if build.isApp { code }
             BuildDetails(build: build)
@@ -1999,12 +2002,19 @@ extension BuildCardState {
         return AgentActivity.summary(detail, fallback: "Working on the app")
     }
 
-    func plan() -> [PlanStep] {
+    /// `waiting`: what the last step says while the app is checked and not installed yet.
+    func plan(waiting: String = "Install the app") -> [PlanStep] {
         let failed = status == .failed || status == .stopped
         let stage = AppBuildProgress.stage(position: position, detail: detail, mac: macPlan, hasCode: code != nil)
         let names = macPlan
             ? ["Prepare the workspace", "Write the app", "Check it on this Mac", "Install the app"]
             : ["Review the request", "Write the app", "Build and check the app", "Install the app"]
+        // checked, and waiting for somewhere to be installed: nothing is being worked on, and one step is left
+        if status == .done, waitsToInstall {
+            return names.indices.map { i in
+                PlanStep(id: i, text: i == names.count - 1 ? waiting : names[i], state: i == names.count - 1 ? .next : .done)
+            }
+        }
         return names.enumerated().map { i, name in
             let active = i == stage
             let status: PlanState = active ? (failed ? .failed : .now) : i < stage ? .done : .next
