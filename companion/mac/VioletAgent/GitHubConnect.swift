@@ -40,7 +40,7 @@ enum GitHubWords {
 
     // disconnecting
     static let disconnectQuestion = "Disconnect GitHub?"
-    static let disconnectDetail = "This also signs out the gh command on this Mac. Apps you shared stay on GitHub."
+    static let disconnectDetail = "This also signs out gh and git for GitHub on this Mac. Apps you shared stay on GitHub."
     static let disconnectFailed = "Couldn’t disconnect. Try again."
 
     // sharing
@@ -53,6 +53,8 @@ enum GitHubWords {
     static let sharePublicly = "Share publicly"
     static let sharing = "Sharing…"
     static let shared = "Shared."
+    static let notListed = "Not in the Store yet. Share again to list it."
+    static let needsDeveloperTools = "Sharing needs Apple’s developer tools. In Terminal, run xcode-select --install, then share again."
     static func shareFailed(_ reason: String) -> String { "Couldn’t share. \(reason)" }
     static let notAnApp = "This app can’t be shared from here."
     static let sharingOff = "Sharing is turned off for this phone."
@@ -161,6 +163,8 @@ final class GitHubAccount: ObservableObject {
     /// tells a run that was cancelled or overtaken from the one in hand
     private var serial = 0
     private var checking = false
+    /// asked again while gh was still answering: that answer may be from before a sign-in, so it is asked afresh
+    private var checkAgain = false
 
     init(cli: GitHubCLI?, openBrowser: @escaping (URL) -> Bool, copy: @escaping (String) -> Void) {
         self.cli = cli
@@ -205,13 +209,16 @@ final class GitHubAccount: ObservableObject {
 
     /// Asks gh which account it is signed in as.
     func refresh() {
-        guard let cli, !checking, signIn == nil, !disconnecting else { return }
+        guard let cli, signIn == nil, !disconnecting else { return }
+        if checking { checkAgain = true; return }
         checking = true
+        checkAgain = false
         var said = ""
         let started = cli.run(Self.accountArguments, output: { said += $0 }) { [weak self] code in
             guard let self else { return }
             self.checking = false
             guard self.signIn == nil, !self.disconnecting else { return }
+            if self.checkAgain { return self.refresh() }
             let was = self.name
             self.status = Self.account(exit: code, said: said)
             // (connected since: whatever went wrong with connecting no longer matters)
@@ -285,7 +292,9 @@ final class GitHubAccount: ObservableObject {
         problem = nil
     }
 
-    /// Signs gh out of github.com on this Mac. Only after the owner agreed to the confirmation.
+    /// Signs gh out of github.com on this Mac. Only after the owner agreed to the confirmation. gh (2.106.0) revokes
+    /// its token, so copies of it stop working too, and takes github.com's saved sign-in out of git's credential
+    /// helpers: the confirmation says gh and git. Offline it cannot revoke, keeps the sign-in and leaves with an error.
     func disconnect() {
         guard let cli, case .connected(let name) = status, !disconnecting else { return }
         problem = nil
@@ -325,6 +334,8 @@ struct GitHubShareResult: Equatable {
     var ok: Bool
     var url: URL?
     var reason: String?
+    /// false when the app is public but the store's topic could not be put on it
+    var listed = true
 
     /// share.py's one line of JSON.
     static func read(_ data: Data) -> GitHubShareResult {
@@ -333,7 +344,7 @@ struct GitHubShareResult: Equatable {
         }
         if object["ok"] as? Bool == true, let text = object["url"] as? String, let url = URL(string: text),
            url.scheme == "https", url.host == GitHubAccount.host {
-            return GitHubShareResult(ok: true, url: url)
+            return GitHubShareResult(ok: true, url: url, listed: object["listed"] as? Bool ?? true)
         }
         return GitHubShareResult(ok: false, reason: (object["reason"] as? String) ?? "The share didn’t finish.")
     }
@@ -349,10 +360,30 @@ struct GitHubShareScript: GitHubSharing {
     /// companion/mac, which holds scripts/ (asked for when an app is shared, not when this is made)
     let directory: () -> URL
     let gh: String?
-    var python = "/usr/bin/python3"
+    /// the Python that runs it, asked for when an app is shared: the app's own when it has one
+    var python: () -> String = { "/usr/bin/python3" }
     var environment = ProcessInfo.processInfo.environment
+    /// whether Apple's developer tools are installed. Without them /usr/bin/python3 is a stub that only puts up the
+    /// system's offer to install them, so it is not started (share.py checks the same for git)
+    var developerTools: () -> Bool = GitHubShareScript.developerToolsInstalled
+
+    static func developerToolsInstalled() -> Bool {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/xcode-select")
+        process.arguments = ["-p"]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do { try process.run() } catch { return false }
+        process.waitUntilExit()
+        return process.terminationStatus == 0
+    }
 
     func share(workspace: URL, name: String, namespace: String, done: @escaping (GitHubShareResult) -> Void) {
+        let python = python()
+        if python.hasPrefix("/usr/bin/"), !developerTools() {
+            return DispatchQueue.main.async { done(GitHubShareResult(ok: false, reason: GitHubWords.needsDeveloperTools)) }
+        }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: python)
         // --owner-confirmed: the entry refuses without it, and only GitHubShares.confirm() gets here
@@ -384,6 +415,8 @@ final class GitHubShares: ObservableObject {
     enum State: Equatable {
         case sharing
         case shared(URL)
+        /// public on GitHub, without the topic the store finds it by
+        case sharedUnlisted(URL)
         case failed(String)
 
         /// What the card says under the app.
@@ -391,6 +424,7 @@ final class GitHubShares: ObservableObject {
             switch self {
             case .sharing: return GitHubWords.sharing
             case .shared(let url): return GitHubWords.shared + " " + (url.host ?? "") + url.path
+            case .sharedUnlisted(let url): return GitHubWords.shared + " " + (url.host ?? "") + url.path + " " + GitHubWords.notListed
             case .failed(let reason): return GitHubWords.shareFailed(reason)
             }
         }
@@ -431,7 +465,7 @@ final class GitHubShares: ObservableObject {
         sharer.share(workspace: workspace, name: name, namespace: request.namespace) { [weak self] result in
             guard let self else { return }
             if result.ok, let url = result.url {
-                self.states[request.id] = .shared(url)
+                self.states[request.id] = result.listed ? .shared(url) : .sharedUnlisted(url)
             } else {
                 self.states[request.id] = .failed(result.reason ?? "Try again.")
             }
@@ -440,20 +474,29 @@ final class GitHubShares: ObservableObject {
     }
 }
 
-/// "Share Scorekeeper to the store", typed: which app is meant.
+/// "Share Scorekeeper to the store", typed: which app is meant. Also "share it to the store" and "publish
+/// Scorekeeper", so the words the app itself suggests put the question; anything else goes to the chat, where
+/// share_app shares nothing from the Mac and says where the key is.
 enum GitHubShareIntent {
-    /// The name in the sentence, or nil when it is not that sentence.
-    static func name(in text: String) -> String? {
-        let pattern = "^\\s*(?:please\\s+)?share\\s+(.+?)\\s+(?:to|on|in)\\s+the\\s+store\\s*[.!]?\\s*$"
+    private static let it: Set<String> = ["it", "this", "that", "the app", "this app", "that app", "my app"]
+
+    /// What the sentence asks to share, lowercased, and whether it says where to (the store, GitHub, publicly) or
+    /// says "publish". Nil when it is not that sentence.
+    static func asked(in text: String) -> (what: String, plainly: Bool)? {
+        let pattern = "^\\s*(?:please\\s+)?(?:(?:can|could)\\s+you\\s+)?(share|publish)\\s+(.+?)"
+            + "(\\s+(?:(?:to|on|in)\\s+the\\s+(?:app\\s+)?store|publicly|(?:to|on)\\s+github))?"
+            + "(?:,?\\s+please)?\\s*[.!?]?\\s*$"
         guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
               let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
-              let range = Range(match.range(at: 1), in: text) else { return nil }
-        return String(text[range])
+              let verb = Range(match.range(at: 1), in: text), let what = Range(match.range(at: 2), in: text) else { return nil }
+        return (text[what].lowercased(), text[verb].lowercased() == "publish" || match.range(at: 3).location != NSNotFound)
     }
 
     /// The latest of `names` the sentence means (they are in the chat's order), or nil: the words then go to the chat.
+    /// "It" is the latest app, and only when the sentence plainly means the store.
     static func match(_ text: String, names: [String]) -> Int? {
-        guard let wanted = name(in: text)?.lowercased() else { return nil }
-        return names.lastIndex { $0.lowercased() == wanted }
+        guard let asked = asked(in: text) else { return nil }
+        if it.contains(asked.what) { return asked.plainly ? names.indices.last : nil }
+        return names.lastIndex { $0.lowercased() == asked.what }
     }
 }

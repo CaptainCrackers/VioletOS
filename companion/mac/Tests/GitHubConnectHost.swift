@@ -171,7 +171,7 @@ enum GitHubConnectHostTest {
 
         // Disconnect signs this Mac's gh out of that account; when gh cannot, the card says so and stays connected
         precondition(GitHubWords.disconnectQuestion == "Disconnect GitHub?")
-        precondition(GitHubWords.disconnectDetail == "This also signs out the gh command on this Mac. Apps you shared stay on GitHub.")
+        precondition(GitHubWords.disconnectDetail == "This also signs out gh and git for GitHub on this Mac. Apps you shared stay on GitHub.")
         set("logout-fails")
         c.press()   // (the key itself disconnects nothing: the confirmation does)
         precondition(!c.disconnecting)
@@ -244,13 +244,61 @@ enum GitHubConnectHostTest {
             == GitHubShareResult(ok: false, reason: "There is no app named game in the workspace."))
         precondition(GitHubShareResult.read(Data()) == GitHubShareResult(ok: false, reason: "The share didn’t finish."))
 
+        // public, but the store's topic could not be put on it: the card says both, and never "Couldn’t share"
+        precondition(GitHubShareResult.read(Data(#"{"ok": true, "url": "https://github.com/owner/game", "listed": false}"#.utf8))
+            == GitHubShareResult(ok: true, url: URL(string: "https://github.com/owner/game"), listed: false))
+        shares.ask(request)
+        precondition(shares.confirm())
+        sharer.done?(GitHubShareResult(ok: true, url: URL(string: "https://github.com/owner/game-aabbcc001122"), listed: false))
+        precondition(shares.states[request.id]?.words
+            == "Shared. github.com/owner/game-aabbcc001122 Not in the Store yet. Share again to list it.")
+
         // "Share X to the store", typed: the latest app of that name; anything else is a message for the chat
-        precondition(GitHubShareIntent.name(in: "Share Scorekeeper to the store") == "Scorekeeper")
-        precondition(GitHubShareIntent.name(in: "  share plant diary to the Store. ") == "plant diary")
-        precondition(GitHubShareIntent.name(in: "Can you share Scorekeeper with my sister?") == nil)
-        precondition(GitHubShareIntent.name(in: "Share to the store") == nil)
-        precondition(GitHubShareIntent.match("share scorekeeper to the store", names: ["Scorekeeper", "Plants", "Scorekeeper"]) == 2)
+        let built = ["Scorekeeper", "Plant Diary", "Scorekeeper"]
+        precondition(GitHubShareIntent.match("Share Scorekeeper to the store", names: built) == 2)
+        precondition(GitHubShareIntent.match("  share plant diary to the Store. ", names: built) == 1)
         precondition(GitHubShareIntent.match("Share Chess to the store", names: ["Scorekeeper"]) == nil)
+        precondition(GitHubShareIntent.match("Can you share Scorekeeper with my sister?", names: built) == nil)
+        precondition(GitHubShareIntent.match("Share to the store", names: built) == nil)
+        // the words the app itself suggests ("when you like it, share it to the store"), and "publish"
+        for words in ["share it to the store", "Share it to the Store!", "please share this app to the app store",
+                      "publish it", "Can you publish it?", "share it publicly", "share it on GitHub, please"] {
+            precondition(GitHubShareIntent.match(words, names: ["Scorekeeper", "Plant Diary"]) == 1, words)
+        }
+        precondition(GitHubShareIntent.match("publish Scorekeeper", names: built) == 2)
+        precondition(GitHubShareIntent.match("Share Plant Diary", names: built) == 1)
+        precondition(GitHubShareIntent.match("share it to the store", names: []) == nil, "nothing built here")
+        for words in ["share it", "share it with my sister", "what does share it to the store do", "don't share it to the store",
+                      "publish a blog post", "share"] {
+            precondition(GitHubShareIntent.match(words, names: built) == nil, words)
+        }
+
+        // a Mac without Apple's developer tools: /usr/bin/python3 would only put up the system's install offer, so it
+        // is not started, and the card says what is needed
+        let stub = root.appendingPathComponent("ran")
+        let bare = GitHubShares(sharer: GitHubShareScript(directory: { mac }, gh: gh.path, python: { "/usr/bin/python3" },
+                                                          environment: environment, developerTools: { false }), account: c)
+        bare.ask(request)
+        let made = calls().filter { $0.hasPrefix("repo ") }.count
+        precondition(bare.confirm())
+        wait { bare.states[request.id] != .sharing }
+        precondition(bare.states[request.id]?.words
+            == "Couldn’t share. Sharing needs Apple’s developer tools. In Terminal, run xcode-select --install, then share again.")
+        precondition(calls().filter { $0.hasPrefix("repo ") }.count == made && !fm.fileExists(atPath: stub.path))
+        // the app's own Python is used when it has one, whatever the Mac has
+        let own = root.appendingPathComponent("own python3")
+        precondition(fm.createFile(atPath: own.path, contents: Data("""
+        #!/bin/sh
+        touch "\(stub.path)"
+        echo '{"ok": true, "url": "https://github.com/owner/own"}'
+
+        """.utf8), attributes: [.posixPermissions: 0o755]))
+        let carried = GitHubShares(sharer: GitHubShareScript(directory: { mac }, gh: gh.path, python: { own.path },
+                                                             environment: environment, developerTools: { false }), account: c)
+        carried.ask(request)
+        precondition(carried.confirm())
+        wait { carried.states[request.id] != .sharing }
+        precondition(carried.states[request.id]?.words == "Shared. github.com/owner/own" && fm.fileExists(atPath: stub.path))
 
         // the whole way, as the app does it: the real share.py through its entry, with the fake gh and the Mac's git
         let app = workspace.appendingPathComponent("python/game")

@@ -21,7 +21,8 @@ extension GitHubShareScript {
 
 extension GitHubShares {
     static let shared = GitHubShares(
-        sharer: GitHubShareScript(directory: GitHubShareScript.inApp, gh: AgentSetupTool.githubCLI),
+        sharer: GitHubShareScript(directory: GitHubShareScript.inApp, gh: AgentSetupTool.githubCLI,
+                                  python: { HermeticToolchain.shared.python() ?? "/usr/bin/python3" }),
         account: .shared)
 
     /// "Share to the Store" on a build: puts the question for that app. The workspace and the repository's name are
@@ -39,7 +40,8 @@ extension GitHubShares {
         ask(request)
     }
 
-    /// "Share X to the store", typed in a chat that has X built: the question is put and the words are not sent.
+    /// "Share X to the store" (or "share it to the store", "publish X"), typed in a chat that has X built: the
+    /// question is put and the words are not sent.
     /// False for anything else, which goes to the chat as before.
     func takes(_ text: String, items: [ConversationItem]) -> Bool {
         let builds = items.compactMap { item -> BuildCardState? in
@@ -260,10 +262,13 @@ struct GitHubShareLine: View {
                         ProgressView().controlSize(.small)
                         Text(state.words).foregroundStyle(Violet.inkSoft)
                     }
-                case .shared(let url):
-                    HStack(spacing: 5) {
-                        Text(GitHubWords.shared).foregroundStyle(Violet.inkSoft)
-                        Link((url.host ?? "") + url.path, destination: url).foregroundStyle(Violet.ink).underline()
+                case .shared(let url), .sharedUnlisted(let url):
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 5) {
+                            Text(GitHubWords.shared).foregroundStyle(Violet.inkSoft)
+                            Link((url.host ?? "") + url.path, destination: url).foregroundStyle(Violet.ink).underline()
+                        }
+                        if state == .sharedUnlisted(url) { Text(GitHubWords.notListed).foregroundStyle(Violet.inkSoft) }
                     }
                 case .failed:
                     Text(state.words).foregroundStyle(Violet.problemInk)
