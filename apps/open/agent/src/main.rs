@@ -1673,6 +1673,8 @@ impl Agent {
         } else {
             println!("agent: staged_offer {} ({}) \"{}\"", offer.offer_id, offer.kind, offer.title);
         }
+        // (what was pulled of the card before goes with it)
+        self.drop_pull();
         offer.persist();
         self.offer_pub = Some(offer.compact_setting());
         self.staged_offer = Some(offer);
@@ -1773,22 +1775,45 @@ impl Agent {
             self.offer_pub = Some("-".into());
         }
         // A new process has no transfer: one on its way when the last one ended stopped there.
+        // An overlay the owner asked for whose bytes had not begun (no stage, no percent) is
+        // still the Mac's to build and send: its card stays, and the Mac hears the yes again
+        // (`say_accepted_again`).
+        let staged = std::path::Path::new(&self.overlay_stage_path).exists();
         if self.overlay_install.is_none() {
             let _ = std::fs::remove_file(&self.overlay_stage_path);
         }
-        self.stop_install("Stopped before it was installed");
+        let waits = !staged && self.staged_offer.as_ref().is_some_and(StagedOffer::waits_for_build);
+        if !waits {
+            self.stop_install("Stopped before it was installed");
+        }
         // (a pulled one: settled by what the runtime runs, or installed again from its file, pull.rs)
         self.settle_installing();
+        self.sweep_pulls();
     }
 
-    /// The link went: an app or overlay on its way stops, and its offer says it failed.
+    /// The link went: an app or overlay whose bytes were coming in stops, and its offer says it
+    /// failed. So does an app the Mac had not begun to send (it sends at once, so it was lost).
+    /// An overlay the owner asked for whose bytes had not begun stays as it is: the Mac may
+    /// still be building it, and sends it when the link is back (`say_accepted_again`).
     fn stop_transfers(&mut self, why: &str) {
-        // Installing needs the Mac: with the link gone, nothing more arrives for it, whether its
-        // bytes were coming in or not yet (an accepted offer the Mac had not started sending).
         self.install = None;
-        self.abort_overlay_install();
-        self.stop_install(why);
+        let coming = self.abort_overlay_install();
+        if coming || !self.staged_offer.as_ref().is_some_and(StagedOffer::waits_for_build) {
+            self.stop_install(why);
+        }
         self.pause_pull();
+    }
+
+    /// A session is up: the Mac hears again that the owner asked for a pushed overlay whose
+    /// bytes have not begun, in case the first yes was lost with the link (`again`: one that
+    /// reached it counts once, as for a whole system).
+    pub(crate) fn say_accepted_again(&mut self) {
+        if self.install.is_some() || self.overlay_install.is_some() {
+            return;
+        }
+        let Some(o) = self.staged_offer.as_ref().filter(|o| o.waits_for_build()) else { return };
+        let accept = json!({"t": "accept_offer", "offer_id": o.offer_id, "kind": o.raw_kind, "target_name": o.target_name, "again": true});
+        self.send_json(accept);
     }
 
     /// An app or overlay offer being installed will not be: Home shows it failed (the owner can
@@ -3881,6 +3906,67 @@ pub(crate) mod tests {
         assert_eq!(hello["overlay_base"], base_hex);
     }
 
+    /// The hello says this phone pulls what the Mac publishes (without it the Mac pushes, as to
+    /// VioletOS 20), and with each hello, a new session's or one the Mac asked for again, the Mac
+    /// hears what ended here and where the card is.
+    #[test]
+    fn each_hello_says_the_phone_pulls_and_what_became_of_the_macs_items() {
+        use serde_json::json;
+        let (mut a, rx, mut mac_s, mac, room, _) = connected_agent();
+        a.on_json(json!({"t": "offer_list", "mac_name": "Studio Mac", "items": [{"offer_id": "A1", "kind": "app", "target_name": "dots", "title": "Dots", "build": "building", "gen": 3}]}));
+        a.remember_done("D1", "installed", "", 2);
+        let _ = drain_json(&rx, &mut mac_s);
+        let heard = |said: &[Value]| {
+            let hello = said.iter().find(|m| m["t"] == "hello").expect("a hello");
+            assert_eq!(hello["offers_pull"], 1, "{hello}");
+            assert_eq!(hello["staged_offers"], true, "an older Mac still pushes: {hello}");
+            let of = |id: &str| said.iter().filter(|m| m["t"] == "offer_status" && m["offer_id"] == id).map(|m| (m["state"].as_str().unwrap().to_string(), m["gen"].as_u64())).collect::<Vec<_>>();
+            assert_eq!(of("D1"), [("installed".to_string(), Some(2))], "{said:?}");
+            assert_eq!(of("A1"), [("ready".to_string(), Some(3))], "{said:?}");
+        };
+        // The Mac lost the hello on the way and asks for it again.
+        a.on_json(json!({"t": "hello_again"}));
+        heard(&drain_json(&rx, &mut mac_s));
+        // A new session.
+        a.on_net(link::Net::PeerDown);
+        a.offer_hello();
+        let hp = secure::parse_hello(&rx.try_recv().expect("offer hello sent"), &room).unwrap();
+        let answer = secure::answer(&mac, secure::MAC, secure::SESSION, &room, None, &hp.x);
+        let message = answer.message.clone();
+        let mut mac_s = secure::complete(answer, &hp, secure::MAC, &room, &a.me.public(), &mac.public()).unwrap();
+        a.on_hello(&message);
+        heard(&drain_json(&rx, &mut mac_s));
+    }
+
+    /// A pushed app is checked as a pulled one is (`install_program`): what it inflates to has the
+    /// length and SHA-256 the Mac named, or the runtime is not asked to install it.
+    #[test]
+    fn a_pushed_app_that_is_not_what_the_mac_named_is_not_installed() {
+        use serde_json::json;
+        let program: Vec<u8> = (0..3000u32).map(|i| (i * 31 % 251) as u8).collect();
+        let wire = miniz_oxide::deflate::compress_to_vec(&program, 6);
+        let sha = secure::hex(&secure::sha256(&[&program]));
+        for (bytes, sha256, fine) in [(3000, sha.clone(), true), (3001, sha.clone(), false), (3000, "0".repeat(64), false)] {
+            let (mut a, rx, mut mac_s, _, _, _) = connected_agent();
+            let cmds = Arc::new(Mutex::new(Vec::<String>::new()));
+            let seen = cmds.clone();
+            a.sys_hook = Box::new(move |cmd| {
+                seen.lock().unwrap().push(cmd.to_string());
+                String::from("ok\n")
+            });
+            a.on_json(json!({"t": "install", "name": "dots", "title": "Dots", "size": wire.len(), "encoding": "deflate", "bytes": bytes, "sha256": sha256}));
+            a.on_record(&chunk(0, &wire));
+            a.on_json(json!({"t": "install_end"}));
+            let said = drain_json(&rx, &mut mac_s);
+            let installed = said.iter().find(|m| m["t"] == "installed").expect("an answer");
+            assert_eq!(installed["ok"], fine, "{bytes} {sha256}: {installed}");
+            assert_eq!(cmds.lock().unwrap().iter().any(|c| c == "install dots Dots"), fine, "{bytes} {sha256}");
+            if !fine {
+                assert!(installed["error"].as_str().unwrap().starts_with("the program arrived damaged"), "{installed}");
+            }
+        }
+    }
+
     #[test]
     fn overlay_enroll_triggers_trusted_ui_and_polls_until_approved() {
         use serde_json::json;
@@ -4079,22 +4165,99 @@ pub(crate) mod tests {
         std::env::temp_dir().join(format!("agent-overlay-{what}-{}.stage", std::process::id())).display().to_string()
     }
 
+    /// The Mac builds an overlay for minutes after the owner's yes. A link that blips meanwhile
+    /// fails nothing: the card stays, the Mac hears the yes again when it is back (once a
+    /// session, in case the first was lost), and what it then sends is installed.
     #[test]
-    fn a_link_lost_before_any_bytes_fails_an_accepted_offer() {
+    fn a_link_lost_before_any_bytes_leaves_an_accepted_overlay_for_the_mac_to_send() {
         use serde_json::json;
-        let (mut a, _rx, _mac_s, _, _, _) = connected_agent();
-        a.on_json(json!({"t": "staged_offer", "offer_id": "AF9A", "kind": "os_overlay", "target_name": "miniatures", "title": "Miniatures"}));
-        a.accept_staged_offer(false);
-        assert_eq!(a.staged_offer.as_ref().unwrap().state, "installing");
-        a.on_net(link::Net::PeerDown);
-        assert_eq!(a.offer_pub.as_deref(), Some("os|failed|0|Miniatures"));
+        for loss in [link::Net::PeerDown, link::Net::Lost("socket reset".into())] {
+            let (mut a, rx, mut mac_s, _, _, _) = connected_agent();
+            a.overlay_stage_path = stage_path("blip");
+            a.sys_hook = Box::new(|_| String::from("ok\n"));
+            a.on_json(json!({"t": "staged_offer", "offer_id": "AF9A", "kind": "os_overlay", "target_name": "miniatures", "title": "Miniatures"}));
+            a.accept_staged_offer(false);
+            assert_eq!(a.staged_offer.as_ref().unwrap().state, "installing");
+            let _ = drain_json(&rx, &mut mac_s);
+            a.on_net(loss);
+            let offer = a.staged_offer.as_ref().unwrap();
+            assert_eq!((offer.state.as_str(), offer.tell_failed), ("installing", false));
+            assert_eq!(a.offer_pub.as_deref(), Some("os|installing|0|Miniatures"));
+
+            let (phone_s, mut mac_s, _, _) = paired_sessions();
+            a.session = Some(phone_s);
+            a.os_session();
+            let said = drain_json(&rx, &mut mac_s);
+            assert!(said.iter().all(|m| m["t"] != "offer_status"), "nothing failed: {said:?}");
+            let again: Vec<_> = said.iter().filter(|m| m["t"] == "accept_offer").collect();
+            assert_eq!(again.len(), 1, "{said:?}");
+            assert_eq!((again[0]["offer_id"].as_str(), again[0]["kind"].as_str(), again[0]["again"].as_bool()), (Some("AF9A"), Some("os_overlay"), Some(true)));
+            // The Mac's build ends and it sends: installed.
+            a.on_json(overlay_meta("AF9A", 100));
+            a.on_record(&chunk(0, &[7; 100]));
+            // (its bytes come: the yes is not said again)
+            a.os_session();
+            assert!(drain_json(&rx, &mut mac_s).iter().all(|m| m["t"] != "accept_offer"));
+            a.on_json(json!({"t": "overlay_install_end", "offer_id": "AF9A", "name": "miniatures"}));
+            assert!(a.staged_offer.is_none(), "installed");
+            assert!(drain_json(&rx, &mut mac_s).iter().any(|m| m["t"] == "offer_status" && m["state"] == "installed"));
+            let _ = std::fs::remove_file(&a.overlay_stage_path);
+        }
+        // The Mac said it was sending (its build was over): what it sent was lost with the link.
+        let (mut d, _rx, _mac_s, _, _, _) = connected_agent();
+        d.on_json(json!({"t": "staged_offer", "offer_id": "D1", "kind": "os_overlay", "target_name": "miniatures", "title": "Miniatures"}));
+        d.accept_staged_offer(false);
+        d.on_json(json!({"t": "offer_status", "offer_id": "D1", "state": "installing", "pct": 25}));
+        d.on_net(link::Net::PeerDown);
+        assert_eq!(d.offer_pub.as_deref(), Some("os|failed|0|Miniatures"));
+        // An app is sent at once: one the owner asked for whose bytes never began was lost with the link.
+        let (mut c, _rx, _mac_s, _, _, _) = connected_agent();
+        c.on_json(json!({"t": "staged_offer", "offer_id": "C1", "kind": "app", "target_name": "dots", "title": "Dots"}));
+        c.accept_staged_offer(false);
+        c.on_net(link::Net::PeerDown);
+        assert_eq!(c.offer_pub.as_deref(), Some("app|failed|0|Dots"));
         // An offer not asked for stays as it was.
-        let (mut b, _rx, _mac_s, _, _, _) = connected_agent();
+        let (mut b, rx, mut mac_s, _, _, _) = connected_agent();
         b.on_json(json!({"t": "staged_offer", "offer_id": "B1", "kind": "app", "target_name": "dots", "title": "Dots"}));
         let before = b.offer_pub.clone();
         b.on_net(link::Net::PeerDown);
         assert_eq!(b.staged_offer.as_ref().unwrap().state, "ready");
         assert_eq!(b.offer_pub, before);
+        let (phone_s, mut mac_s2, _, _) = paired_sessions();
+        b.session = Some(phone_s);
+        let _ = drain_json(&rx, &mut mac_s);
+        b.os_session();
+        assert!(drain_json(&rx, &mut mac_s2).iter().all(|m| m["t"] != "accept_offer"), "no yes the owner did not give");
+    }
+
+    /// The same when the Agent itself was started again while the Mac built: an overlay whose
+    /// bytes had not begun stays; one whose bytes had begun stopped with the Agent before.
+    #[test]
+    fn a_new_agent_keeps_an_accepted_overlay_whose_bytes_had_not_begun() {
+        let kept = |pct: u64| {
+            super::StagedOffer::from_json(&serde_json::json!({"offer_id": "AF9A", "raw_kind": "os_overlay", "state": "installing", "pct": pct, "accepted": true,
+                "target_name": "miniatures", "title": "Miniatures"}), "Studio Mac").unwrap()
+        };
+        let (mut a, rx, mut mac_s, _, _, _) = connected_agent();
+        a.overlay_stage_path = stage_path("kept");
+        a.hydrate_offer(Some(kept(0)));
+        a.os_start();
+        assert_eq!(a.offer_pub.as_deref(), Some("os|installing|0|Miniatures"));
+        a.os_session();
+        let said = drain_json(&rx, &mut mac_s);
+        assert!(said.iter().any(|m| m["t"] == "accept_offer" && m["offer_id"] == "AF9A" && m["again"] == true), "{said:?}");
+        assert!(said.iter().all(|m| m["t"] != "offer_status"), "{said:?}");
+        // Some of it had come (a percent, or a stage the Agent before left): no one finishes it.
+        for (pct, staged) in [(40, false), (0, true)] {
+            let mut b = super::test_agent();
+            b.overlay_stage_path = stage_path("kept-begun");
+            if staged {
+                std::fs::write(&b.overlay_stage_path, [0u8; 8]).unwrap();
+            }
+            b.hydrate_offer(Some(kept(pct)));
+            assert_eq!(b.offer_pub.as_deref(), Some("os|failed|0|Miniatures"), "{pct} {staged}");
+            assert!(!std::path::Path::new(&b.overlay_stage_path).exists());
+        }
     }
 
     /// (14 Dec: the link went while 11.8 MB of "Miniatures" came, and Home said "Installing… 90%"
@@ -4595,6 +4758,12 @@ impl StagedOffer {
     /// The gen of the Mac's list item this card is, when it came from one (`offer_list`).
     pub(crate) fn listed_gen(&self) -> Option<u64> {
         self.pull.as_ref().map(|c| c.gen).or(self.listed)
+    }
+
+    /// A pushed overlay the owner asked for, shown as installing with nothing of it here yet (no
+    /// percent, from the Mac or of its bytes): the Mac is building it.
+    fn waits_for_build(&self) -> bool {
+        self.kind == "os" && self.raw_kind != "os_full" && self.pull.is_none() && self.accepted && self.state == "installing" && self.pct == 0
     }
 
     /// The phone was back in the system from before: the new one did not start, or was only tried.

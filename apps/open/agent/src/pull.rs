@@ -19,6 +19,8 @@ use crate::secure;
 const WINDOW: u64 = 256 << 10;
 /// No piece for this long: the same is asked for again.
 const QUIET: Duration = Duration::from_secs(15);
+/// The owner could not be asked to approve the Mac's key: it is tried again this often.
+const ASK_AGAIN: Duration = Duration::from_secs(3);
 /// What ended here, kept until the Mac has heard it.
 const DONE_KEPT: usize = 8;
 const MAX_APP: u64 = 8 << 20;
@@ -27,6 +29,9 @@ pub const DAMAGED: &str = "It arrived damaged";
 pub const GONE: &str = "Your Mac no longer has this. Send it again from your Mac.";
 pub const NOT_APPROVED: &str = "Not approved on this phone";
 pub const WAITING: &str = "Waiting for your Mac…";
+/// The owner's approval of the Mac's key cannot be asked for now (the phone is locked, asleep or
+/// showing something else of the system's).
+pub const UNLOCK: &str = "Unlock to approve your Mac";
 pub const TOO_LARGE: &str = "Too large for this phone";
 pub const UNREADABLE: &str = "This came in a form this phone cannot read";
 const NOT_BUILT: &str = "Your Mac could not build it";
@@ -67,6 +72,9 @@ pub struct Card {
     pub build_message: String,
     pub summary: String,
     pub blob: Option<Value>,
+    /// An overlay's: the Mac's overlay key, on the item from the start or with its blob, so the
+    /// owner is asked to approve it when they tap Install, not when the build ends.
+    pub pubkey: String,
     /// How many times the Mac has sent it (a higher one starts it over here), and, when its build is
     /// ready, why this phone cannot take its blob (empty when it can).
     pub gen: u64,
@@ -89,7 +97,7 @@ pub struct Card {
 impl Card {
     pub fn new(item: &Value, raw_kind: &str) -> Card {
         let mut c = Card {
-            build: String::new(), build_pct: 0, build_message: String::new(), summary: String::new(), blob: None, gen: 0, refused: String::new(),
+            build: String::new(), build_pct: 0, build_message: String::new(), summary: String::new(), blob: None, pubkey: String::new(), gen: 0, refused: String::new(),
             phase: "ready".into(), pct: 0, message: String::new(), by_build: false, applying: None, again: false,
         };
         c.refresh(item, raw_kind);
@@ -107,6 +115,9 @@ impl Card {
         self.build_message = item["message"].as_str().unwrap_or("").trim().into();
         self.summary = item["summary"].as_str().unwrap_or("").trim().into();
         self.gen = gen(item);
+        if let Some(key) = item["pubkey"].as_str().or(item["blob"]["pubkey"].as_str()) {
+            self.pubkey = key.trim().into();
+        }
         let refused = if self.build == "ready" { refusal(&item["blob"], raw_kind) } else { None };
         self.refused = refused.unwrap_or("").into();
         self.blob = Some(item["blob"].clone()).filter(|_| self.build == "ready" && refused.is_none());
@@ -161,6 +172,7 @@ impl Card {
             build_message: v["build_message"].as_str().unwrap_or("").into(),
             summary: v["summary"].as_str().unwrap_or("").into(),
             blob: Some(v["blob"].clone()).filter(Value::is_object),
+            pubkey: v["pubkey"].as_str().unwrap_or("").into(),
             gen: v["gen"].as_u64().unwrap_or(0),
             refused: v["refused"].as_str().unwrap_or("").into(),
             phase: v["phase"].as_str().unwrap_or("ready").into(),
@@ -174,7 +186,7 @@ impl Card {
 
     pub fn to_json(&self) -> Value {
         json!({"build": self.build, "build_pct": self.build_pct, "build_message": self.build_message, "summary": self.summary,
-            "blob": self.blob, "gen": self.gen, "refused": self.refused, "phase": self.phase, "pct": self.pct, "message": self.message,
+            "blob": self.blob, "pubkey": self.pubkey, "gen": self.gen, "refused": self.refused, "phase": self.phase, "pct": self.pct, "message": self.message,
             "by_build": self.by_build,
             "applying": self.applying.as_ref().map(|(name, seq)| json!({"name": name, "seq": seq})), "again": self.again})
     }
@@ -272,21 +284,33 @@ impl Transfer {
 
     /// The file is the blob the Mac named.
     fn sound(&self) -> bool {
-        std::fs::read(&self.path).is_ok_and(|d| secure::hex(&secure::sha256(&[&d])) == self.sha256)
+        secure::sha256_file(&self.path).is_ok_and(|d| secure::hex(&d) == self.sha256)
     }
 }
 
+/// The owner's approval of the Mac's overlay key, for the card's overlay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Approval {
+    /// Not looked at yet.
+    Unknown,
+    /// The owner is being asked (Trusted UI): since when, and when the runtime was last asked how it went.
+    Asked(Instant, Instant),
+    /// The owner could not be asked (the phone is locked, asleep or busy): tried again then.
+    Later(Instant),
+    Given,
+}
+
 /// The Agent's pull: its files, the transfer on its way, and the owner's approval of the Mac's
-/// overlay key while it is waited for (`(since, last looked)`).
+/// overlay key.
 pub struct Pulls {
     pub files: Files,
     transfer: Option<Transfer>,
-    enrolling: Option<(Instant, Instant)>,
+    approval: Approval,
 }
 
 impl Pulls {
     pub fn new(files: Files) -> Pulls {
-        Pulls { files, transfer: None, enrolling: None }
+        Pulls { files, transfer: None, approval: Approval::Unknown }
     }
 }
 
@@ -346,6 +370,12 @@ impl crate::Agent {
 
     /// The card's item again: the Mac's part is taken, the phone's stays.
     fn refresh_card(&mut self, item: &Value) {
+        // (the owner sent a whole system again on the Mac: its card starts over here, as a new
+        // offer of it does, unless it is on its way or waits for its restart)
+        let again = self.staged_offer.as_ref().is_some_and(|o| o.raw_kind == "os_full" && o.listed.is_some_and(|l| gen(item) > l));
+        if again && self.os_install.is_none() && !self.os_restart_waits() {
+            return self.new_card(item);
+        }
         let Some(cur) = self.staged_offer.as_mut() else { return };
         if cur.raw_kind == "os_full" {
             // (a whole system has its own way, os_install.rs: only how its build goes is the Mac's,
@@ -355,10 +385,16 @@ impl crate::Agent {
                 cur.listed = listed;
                 cur.persist();
             }
+            // (the Mac says the same at every hello: only news is taken, or a failed build would
+            // buzz each time)
             if let Some(b @ ("building" | "failed")) = item["build"].as_str() {
-                let mut said = item.clone();
-                said["state"] = b.into();
-                self.receive_offer_status(&said);
+                let pct = item["pct"].as_u64().map(|p| p.min(100) as u8);
+                let news = cur.state != b || (b == "building" && pct.is_some_and(|p| p != cur.pct)) || crate::said(item).is_some_and(|w| w != cur.summary);
+                if news {
+                    let mut said = item.clone();
+                    said["state"] = b.into();
+                    self.receive_offer_status(&said);
+                }
             }
             return;
         }
@@ -382,7 +418,7 @@ impl crate::Agent {
             }
             self.pull.transfer = None;
             if again {
-                self.pull.enrolling = None;
+                self.pull.approval = Approval::Unknown;
             }
         }
         self.show_card(true);
@@ -403,11 +439,18 @@ impl crate::Agent {
             let _ = std::fs::remove_file(self.pull.files.partial(&sha));
         }
         self.pull.transfer = None;
-        self.pull.enrolling = None;
+        self.pull.approval = Approval::Unknown;
         let Some(cur) = self.staged_offer.as_mut() else { return };
         if cur.raw_kind == "os_full" {
             // (its own way, os_install.rs; put away here, the done list keeps it from coming back)
             cur.listed = Some(gen(item));
+            if item["build"] == "failed" {
+                // (the Mac cannot build or send it: the card says so from the start, not "Install")
+                cur.state = "failed".into();
+                cur.pct = 0;
+                cur.summary = crate::said(item).unwrap_or_else(|| NOT_BUILT.into());
+                self.offer_pub = Some(cur.compact_setting());
+            }
             return cur.persist();
         }
         cur.pull = Some(Card::new(item, &cur.raw_kind));
@@ -439,11 +482,13 @@ impl crate::Agent {
     /// "failed"); written down when `write`. True when it shows something else now.
     fn show_card(&mut self, write: bool) -> bool {
         let away = self.session.is_none();
+        let unasked = matches!(self.pull.approval, Approval::Later(_));
         let Some(cur) = self.staged_offer.as_mut() else { return false };
         let Some(card) = cur.pull.as_ref() else { return false };
         let (state, pct, summary) = match card.phase.as_str() {
             "failed" => ("failed", 0, card.message.clone()),
             "installing" => ("installing", card.pct, String::new()),
+            "accepted" if unasked => ("installing", card.pct, UNLOCK.into()),
             "accepted" | "downloading" => ("installing", card.pct, if away { WAITING.into() } else { String::new() }),
             _ if card.build == "building" => ("building", card.build_pct, card.build_message.clone()),
             _ => ("ready", 0, card.summary.clone()),
@@ -508,17 +553,24 @@ impl crate::Agent {
         if self.staged_offer.as_ref().is_some_and(|o| o.pull.as_ref().is_some_and(|c| c.applying.is_some())) {
             return self.settle_applying();
         }
-        let Some((sha, size, raw_kind)) = self.staged_offer.as_ref().and_then(|o| {
+        let Some((sha, size, overlay, key)) = self.staged_offer.as_ref().and_then(|o| {
             let card = o.pull.as_ref().filter(|c| c.going())?;
-            Some((card.sha256()?.to_string(), card.size(), o.raw_kind.clone()))
+            Some((card.sha256().map(String::from), card.size(), o.raw_kind == "os_overlay", !card.pubkey.is_empty()))
         }) else {
-            // (none accepted, or the Mac has not built it yet)
+            // (none accepted)
             self.pull.transfer = None;
             return;
         };
-        if raw_kind == "os_overlay" && !self.pull_enrolled(now) {
+        // (the owner is asked about the Mac's key once they tapped Install, while the Mac still
+        // builds, if the Mac has said its key by then)
+        if overlay && (sha.is_some() || key) && !self.pull_enrolled(now) {
             return;
         }
+        let Some(sha) = sha else {
+            // (the Mac has not built it yet)
+            self.pull.transfer = None;
+            return;
+        };
         if self.pull.transfer.as_ref().is_none_or(|t| t.sha256 != sha) {
             self.pull.transfer = Some(Transfer::open(self.pull.files.partial(&sha), &sha, size));
         }
@@ -563,45 +615,67 @@ impl crate::Agent {
         }
     }
 
-    /// An overlay is only applied with the Mac's key enrolled: the owner is asked once (Trusted UI,
-    /// as `overlay_enroll`) and the answer waited for. False while it is not.
+    /// An overlay is only applied with the Mac's key enrolled: the owner is asked (Trusted UI, as
+    /// `overlay_enroll`) and the answer waited for. A phone that cannot ask now (locked, asleep,
+    /// showing something else) is not a refusal: it is asked again until it can. False while the
+    /// key is not enrolled.
     fn pull_enrolled(&mut self, now: Instant) -> bool {
         if self.pull.transfer.is_some() {
             return true;
         }
-        if let Some((since, last)) = self.pull.enrolling {
-            if now.saturating_duration_since(last) < crate::OVERLAY_ENROLL_POLL_EVERY {
-                return false;
+        match self.pull.approval {
+            Approval::Given => return true,
+            Approval::Asked(since, last) => {
+                if now.saturating_duration_since(last) < crate::OVERLAY_ENROLL_POLL_EVERY {
+                    return false;
+                }
+                self.pull.approval = Approval::Asked(since, now);
             }
-            self.pull.enrolling = Some((since, now));
+            Approval::Later(at) if now < at => return false,
+            Approval::Later(_) | Approval::Unknown => {}
         }
         if self.overlay_status().0 {
-            self.pull.enrolling = None;
+            let unasked = matches!(self.pull.approval, Approval::Later(_));
+            self.pull.approval = Approval::Given;
+            if unasked {
+                self.show_card(true);
+            }
             return true;
         }
-        match self.pull.enrolling {
-            Some((since, _)) => {
-                if now.saturating_duration_since(since) >= crate::OVERLAY_ENROLL_POLL_TIMEOUT {
-                    println!("agent: the Mac's overlay key was not approved");
-                    self.pull_failed(NOT_APPROVED);
-                }
+        if let Approval::Asked(since, _) = self.pull.approval {
+            if now.saturating_duration_since(since) >= crate::OVERLAY_ENROLL_POLL_TIMEOUT {
+                println!("agent: the Mac's overlay key was not approved");
+                self.pull_failed(NOT_APPROVED);
             }
-            None => {
-                let Some(cur) = self.staged_offer.as_ref() else { return false };
-                let pubkey = cur.pull.as_ref().and_then(|c| c.blob.as_ref()?["pubkey"].as_str().map(String::from)).unwrap_or_default();
-                let mac = cur.mac_name.replace(['\n', '\r'], " ");
-                let answer = if pubkey.len() == 130 && pubkey.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    crate::in_words((self.sys_hook)(&format!("overlay enroll {pubkey} {mac}")).trim())
-                } else {
-                    "error invalid public key".into()
-                };
-                println!("agent: overlay enroll ({mac}) for a pulled overlay -> {answer}");
-                if answer.starts_with("ok") {
-                    self.pull.enrolling = Some((now, now));
-                } else {
-                    self.pull_failed(NOT_APPROVED);
-                }
+            return false;
+        }
+        let Some(cur) = self.staged_offer.as_ref() else { return false };
+        let pubkey = cur.pull.as_ref().map(|c| c.pubkey.clone()).unwrap_or_default();
+        let mac = cur.mac_name.replace(['\n', '\r'], " ");
+        let answer = if pubkey.len() == 130 && pubkey.bytes().all(|b| b.is_ascii_hexdigit()) {
+            crate::in_words((self.sys_hook)(&format!("overlay enroll {pubkey} {mac}")).trim())
+        } else {
+            "error invalid public key".into()
+        };
+        let unasked = matches!(self.pull.approval, Approval::Later(_));
+        if answer.starts_with("ok") {
+            println!("agent: overlay enroll ({mac}) for a pulled overlay -> {answer}");
+            self.pull.approval = Approval::Asked(now, now);
+            if unasked {
+                self.show_card(true);
             }
+        } else if answer.contains("locked") || answer.contains("busy") {
+            // (runtime/open/trusted_ui.rs `request_overlay_enroll`: nobody was asked)
+            if !unasked {
+                println!("agent: overlay enroll ({mac}) for a pulled overlay -> {answer}: asked again once the phone can");
+            }
+            self.pull.approval = Approval::Later(now + ASK_AGAIN);
+            if !unasked {
+                self.show_card(true);
+            }
+        } else {
+            println!("agent: overlay enroll ({mac}) for a pulled overlay -> {answer}");
+            self.pull_failed(NOT_APPROVED);
         }
         false
     }
@@ -759,9 +833,24 @@ impl crate::Agent {
     /// What was on its way of the card stops, and its bytes go.
     pub(crate) fn drop_pull(&mut self) {
         self.pull.transfer = None;
-        self.pull.enrolling = None;
+        self.pull.approval = Approval::Unknown;
         if let Some(sha) = self.staged_offer.as_ref().and_then(|o| o.pull.as_ref()?.sha256()) {
             let _ = std::fs::remove_file(self.pull.files.partial(sha));
+        }
+    }
+
+    /// At start: a partial file no card names (its card was replaced or lost while the Agent was
+    /// down) is deleted, or up to 16 MiB of it would stay for good.
+    pub(crate) fn sweep_pulls(&mut self) {
+        let kept = self.staged_offer.as_ref().and_then(|o| o.pull.as_ref()?.sha256()).map(|sha| self.pull.files.partial(sha));
+        let prefix = std::path::Path::new(&self.pull.files.prefix);
+        let (Some(dir), Some(start)) = (prefix.parent(), prefix.file_name().and_then(|n| n.to_str())) else { return };
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path().display().to_string();
+            if entry.file_name().to_str().is_some_and(|n| n.starts_with(start)) && kept.as_deref() != Some(path.as_str()) {
+                println!("agent: {path}: a blob no card pulls");
+                let _ = std::fs::remove_file(&path);
+            }
         }
     }
 
@@ -1001,6 +1090,9 @@ mod tests {
         assert_eq!(have(&a), 0);
         a.on_record(&piece(&sha, 0, &bytes[..100]));
         a.on_record(&piece(&sha, 0, &bytes[..100]));
+        assert_eq!(have(&a), 100);
+        // (nor one that would run past the blob's end)
+        a.on_record(&piece(&sha, 100, &[bytes[100..].to_vec(), vec![0; 1]].concat()));
         assert_eq!(have(&a), 100);
         // (nothing more is asked while the window comes)
         a.step_pull(Instant::now() + Duration::from_secs(14));
@@ -1273,6 +1365,11 @@ mod tests {
 
     /// An overlay's runtime: whether this Mac's key is enrolled, what enroll answers, and what was applied.
     fn overlay_phone(a: &mut Agent, enroll: &'static str) -> (Arc<Mutex<bool>>, Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<u8>>>) {
+        overlay_phone_saying(a, Arc::new(Mutex::new(enroll)))
+    }
+
+    /// The same, with an answer to `overlay enroll` that can change (the phone is unlocked).
+    fn overlay_phone_saying(a: &mut Agent, enroll: Arc<Mutex<&'static str>>) -> (Arc<Mutex<bool>>, Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<u8>>>) {
         let (enrolled, cmds, applied) = (Arc::new(Mutex::new(false)), Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![])));
         let (e, c, g) = (enrolled.clone(), cmds.clone(), applied.clone());
         a.overlay_stage_path = format!("{}overlay", a.pull.files.prefix);
@@ -1282,7 +1379,7 @@ mod tests {
             if cmd == "overlay status" {
                 format!("enrolled={} mac=Studio arch=aarch64 base={} probation=0 active=none rollbacks=0\n", *e.lock().unwrap() as u8, "1".repeat(64))
             } else if cmd.starts_with("overlay enroll ") {
-                enroll.into()
+                (*enroll.lock().unwrap()).into()
             } else if cmd.starts_with("overlay apply ") {
                 *g.lock().unwrap() = std::fs::read(&stage).unwrap_or_default();
                 "ok pid=42\n".into()
@@ -1326,17 +1423,23 @@ mod tests {
 
     #[test]
     fn an_overlay_whose_key_the_owner_refuses_fails() {
-        // The runtime refuses at once ...
-        let (mut a, rx, mut mac_s, _, _, _) = connected_agent();
-        let (_, _, applied) = overlay_phone(&mut a, "error locked or covered\n");
+        // The Mac's key is not one (it goes into a command of the runtime's: never asked about) ...
         let (_, blob) = overlay_blob(&data(100));
-        a.on_json(list(&[item("O1", "os_overlay", Some(blob.clone()))]));
-        a.handle_agent_cmd("offer_accept");
-        assert_eq!((card(&a).phase.as_str(), a.staged_offer.as_ref().unwrap().summary.as_str()), ("failed", NOT_APPROVED));
-        assert_eq!(states(&drain_json(&rx, &mut mac_s), "O1").last().map(String::as_str), Some("failed"));
+        for key in [format!("04{} x", "c".repeat(126)), "04cc".into(), format!("04{}", "g".repeat(128)), String::new()] {
+            let (mut a, rx, mut mac_s, _, _, _) = connected_agent();
+            let (_, cmds, applied) = overlay_phone(&mut a, "ok consent_required\n");
+            let mut bad = blob.clone();
+            bad["pubkey"] = key.clone().into();
+            a.on_json(list(&[item("O1", "os_overlay", Some(bad))]));
+            a.handle_agent_cmd("offer_accept");
+            assert_eq!((card(&a).phase.as_str(), a.staged_offer.as_ref().unwrap().summary.as_str()), ("failed", NOT_APPROVED), "{key}");
+            assert_eq!(states(&drain_json(&rx, &mut mac_s), "O1").last().map(String::as_str), Some("failed"));
+            assert!(cmds.lock().unwrap().iter().all(|c| !c.starts_with("overlay enroll")), "{key}");
+            assert!(applied.lock().unwrap().is_empty());
+        }
         // ... or the owner does not approve in time.
         let (mut b, rx, mut mac_s, _, _, _) = connected_agent();
-        let _ = overlay_phone(&mut b, "ok consent_required\n");
+        let (_, _, applied) = overlay_phone(&mut b, "ok consent_required\n");
         b.on_json(list(&[item("O1", "os_overlay", Some(blob))]));
         b.handle_agent_cmd("offer_accept");
         assert_eq!(card(&b).phase, "accepted");
@@ -1547,8 +1650,313 @@ mod tests {
         let _ = std::fs::remove_file(c.pull.files.partial(&sha));
     }
 
+    /// (The first overlay from a Mac: the owner tapped Install, the Mac built for minutes, and the
+    /// phone was asleep when the blob came. It said "Not approved on this phone", and nobody had
+    /// been asked.) A phone that cannot ask now waits, and asks once it can.
     #[test]
-    fn the_hello_says_the_phone_pulls_and_the_files_are_the_agents_own() {
+    fn a_phone_that_cannot_ask_about_the_key_waits_and_asks_once_it_can() {
+        for cannot in ["error locked or busy\n", "error busy\n"] {
+            let (mut a, rx, mut mac_s, _, _, _) = connected_agent();
+            let answer = Arc::new(Mutex::new(cannot));
+            let (enrolled, cmds, applied) = overlay_phone_saying(&mut a, answer.clone());
+            let asked = |cmds: &Arc<Mutex<Vec<String>>>| cmds.lock().unwrap().iter().filter(|c| c.starts_with("overlay enroll")).count();
+            let elf = data(5000);
+            let (sha, blob) = overlay_blob(&elf);
+            a.on_json(list(&[item("O1", "os_overlay", Some(blob))]));
+            let _ = drain_json(&rx, &mut mac_s);
+            a.handle_agent_cmd("offer_accept");
+            let start = Instant::now();
+            let cur = a.staged_offer.as_ref().unwrap();
+            assert_eq!((card(&a).phase.as_str(), cur.state.as_str(), cur.summary.as_str()), ("accepted", "installing", UNLOCK), "{cannot}");
+            let said = drain_json(&rx, &mut mac_s);
+            assert_eq!(states(&said, "O1"), ["accepted"], "not failed: {cannot}");
+            assert!(needs(&said).is_empty());
+            // (not on every pass of the loop)
+            a.step_pull(start + Duration::from_millis(500));
+            assert_eq!(asked(&cmds), 1);
+            a.step_pull(start + ASK_AGAIN + Duration::from_secs(1));
+            assert_eq!(asked(&cmds), 2);
+            assert_eq!(card(&a).phase, "accepted");
+            // the owner unlocks the phone: asked, and the card no longer says to unlock
+            *answer.lock().unwrap() = "ok consent_required\n";
+            let unlocked = start + 3 * ASK_AGAIN;
+            a.step_pull(unlocked);
+            assert_eq!(asked(&cmds), 3);
+            assert_eq!(a.staged_offer.as_ref().unwrap().summary, "");
+            assert!(drain_json(&rx, &mut mac_s).iter().all(|m| m["state"] != "failed"));
+            *enrolled.lock().unwrap() = true;
+            a.step_pull(unlocked + Duration::from_secs(1));
+            let said = serve(&mut a, &rx, &mut mac_s, &elf, &sha);
+            assert_eq!(states(&said, "O1").last().map(String::as_str), Some("installed"), "{cannot}");
+            assert_eq!(*applied.lock().unwrap(), elf);
+            assert_eq!(asked(&cmds), 3);
+            let _ = std::fs::remove_file(&a.overlay_stage_path);
+        }
+    }
+
+    /// The owner is asked about the Mac's key when they tap Install (docs/offer-pull.md), while the
+    /// Mac still builds, when its item says the key by then.
+    #[test]
+    fn the_key_is_asked_about_at_install_while_the_mac_builds() {
+        let (mut a, rx, mut mac_s, _, _, _) = connected_agent();
+        let (enrolled, cmds, applied) = overlay_phone(&mut a, "ok consent_required\n");
+        let asked = |cmds: &Arc<Mutex<Vec<String>>>| cmds.lock().unwrap().iter().filter(|c| c.starts_with("overlay enroll")).count();
+        let elf = data(5000);
+        let (sha, blob) = overlay_blob(&elf);
+        let mut building = item("O1", "os_overlay", None);
+        building["pubkey"] = blob["pubkey"].clone();
+        a.on_json(list(&[building.clone()]));
+        assert_eq!(asked(&cmds), 0, "not before the owner taps Install");
+        let start = Instant::now();
+        a.handle_agent_cmd("offer_accept");
+        assert!(cmds.lock().unwrap().iter().any(|c| *c == format!("overlay enroll 04{} Studio Mac", "c".repeat(128))), "asked at the tap");
+        *enrolled.lock().unwrap() = true;
+        a.step_pull(start + Duration::from_secs(1));
+        // (the runtime is not asked again on each pass while the Mac builds)
+        let looked = cmds.lock().unwrap().len();
+        a.step_pull(start + Duration::from_secs(5));
+        a.on_json(list(&[building]));
+        a.step_pull(start + Duration::from_secs(50));
+        assert_eq!(cmds.lock().unwrap().len(), looked);
+        assert_eq!(card(&a).phase, "accepted");
+        let _ = drain_json(&rx, &mut mac_s);
+        // built, long after: pulled and applied with nothing more to ask
+        a.on_json(list(&[item("O1", "os_overlay", Some(blob))]));
+        let said = serve(&mut a, &rx, &mut mac_s, &elf, &sha);
+        assert_eq!(states(&said, "O1").last().map(String::as_str), Some("installed"));
+        assert_eq!(*applied.lock().unwrap(), elf);
+        assert_eq!(asked(&cmds), 1);
+        let _ = std::fs::remove_file(&a.overlay_stage_path);
+
+        // A Mac whose item has no key until its blob: asked when the blob comes.
+        let (mut b, _rx, _mac_s, _, _, _) = connected_agent();
+        let (_, cmds, _) = overlay_phone(&mut b, "ok consent_required\n");
+        b.on_json(list(&[item("O1", "os_overlay", None)]));
+        b.handle_agent_cmd("offer_accept");
+        assert_eq!(asked(&cmds), 0);
+        b.on_json(list(&[item("O1", "os_overlay", Some(overlay_blob(&elf).1))]));
+        assert_eq!(asked(&cmds), 1);
+        // A card kept across a restart keeps the key.
+        assert_eq!(Card::from_json(&card(&b).to_json()).unwrap().pubkey, format!("04{}", "c".repeat(128)));
+    }
+
+    /// What the Mac names goes into the runtime's commands, word by word: a name that is not one
+    /// word of the expected kind fails the card, and no command is made of it.
+    #[test]
+    fn names_from_the_mac_that_are_not_plain_words_make_no_command() {
+        // An app's name.
+        for name in ["../x y", "dots extra", "a/b", ""] {
+            let (mut a, rx, mut mac_s, _, _, _) = connected_agent();
+            let (cmds, _) = installing(&mut a);
+            let bytes = data(1000);
+            let (sha, blob) = blob_of(&bytes);
+            let mut i = item("A1", "app", Some(blob));
+            i["target_name"] = name.into();
+            a.on_json(list(&[i]));
+            a.handle_agent_cmd("offer_accept");
+            let said = serve(&mut a, &rx, &mut mac_s, &bytes, &sha);
+            assert_eq!(states(&said, "A1").last().map(String::as_str), Some("failed"), "{name:?}");
+            assert_eq!(a.staged_offer.as_ref().unwrap().summary, "bad name", "{name:?}");
+            assert!(cmds.lock().unwrap().iter().all(|c| !c.starts_with("install")), "{name:?}: {:?}", cmds.lock().unwrap());
+        }
+        // An overlay's name, arch, base and signature.
+        for (field, word) in [("name", "ho me"), ("arch", "aarch64 x"), ("base", ""), ("sig", "33\t33"), ("name", "")] {
+            let (mut a, rx, mut mac_s, _, _, _) = connected_agent();
+            let (enrolled, cmds, applied) = overlay_phone(&mut a, "ok consent_required\n");
+            *enrolled.lock().unwrap() = true;
+            let elf = data(2000);
+            let (sha, mut blob) = overlay_blob(&elf);
+            blob[field] = word.into();
+            a.on_json(list(&[item("O1", "os_overlay", Some(blob))]));
+            a.handle_agent_cmd("offer_accept");
+            let said = serve(&mut a, &rx, &mut mac_s, &elf, &sha);
+            assert_eq!(states(&said, "O1").last().map(String::as_str), Some("failed"), "{field} {word:?}");
+            assert_eq!(a.staged_offer.as_ref().unwrap().summary, "invalid overlay", "{field} {word:?}");
+            assert!(cmds.lock().unwrap().iter().all(|c| !c.starts_with("overlay apply")), "{field} {word:?}");
+            assert!(applied.lock().unwrap().is_empty());
+            assert!(!std::path::Path::new(&a.pull.files.partial(&sha)).exists());
+        }
+    }
+
+    /// The program inside is checked too, not only the bytes that came: inflated, it has the
+    /// length and the SHA-256 the Mac named, or it is not installed.
+    #[test]
+    fn an_app_that_inflates_to_something_else_is_not_installed() {
+        let program = data(3000);
+        let wire = miniz_oxide::deflate::compress_to_vec(&program, 6);
+        let raw = secure::hex(&secure::sha256(&[&program]));
+        for (bytes, raw_sha, fine) in [(3000, raw.clone(), true), (2999, raw.clone(), false), (3000, "0".repeat(64), false), (3000, String::new(), false)] {
+            let (mut a, rx, mut mac_s, _, _, _) = connected_agent();
+            let (cmds, _) = installing(&mut a);
+            let (sha, mut blob) = blob_of(&wire);
+            blob["encoding"] = "deflate".into();
+            blob["bytes"] = bytes.into();
+            if !raw_sha.is_empty() {
+                blob["raw_sha256"] = raw_sha.clone().into();
+            }
+            a.on_json(list(&[item("A1", "app", Some(blob))]));
+            a.handle_agent_cmd("offer_accept");
+            let said = serve(&mut a, &rx, &mut mac_s, &wire, &sha);
+            let ran = cmds.lock().unwrap().iter().any(|c| c.starts_with("install "));
+            assert_eq!(ran, fine, "{bytes} {raw_sha}");
+            assert_eq!(states(&said, "A1").last().map(String::as_str), Some(if fine { "installed" } else { "failed" }));
+            if !fine {
+                let why = &a.staged_offer.as_ref().unwrap().summary;
+                assert!(why.starts_with("the program arrived damaged"), "{why}");
+                assert!(!std::path::Path::new(&a.pull.files.app_stage).exists());
+            }
+        }
+        // Not compressed: the bytes pulled are the program, of the length it says.
+        let (mut a, rx, mut mac_s, _, _, _) = connected_agent();
+        let (cmds, _) = installing(&mut a);
+        let (sha, mut blob) = blob_of(&program);
+        blob["bytes"] = 2999.into();
+        a.on_json(list(&[item("A1", "app", Some(blob))]));
+        a.handle_agent_cmd("offer_accept");
+        let said = serve(&mut a, &rx, &mut mac_s, &program, &sha);
+        assert_eq!(states(&said, "A1").last().map(String::as_str), Some("failed"));
+        assert!(cmds.lock().unwrap().iter().all(|c| !c.starts_with("install ")));
+    }
+
+    /// (14 Dec: "Miniatures" was 11.8 MB.) An overlay may be up to 16 MiB, an app 8.
+    #[test]
+    fn an_overlay_between_the_apps_limit_and_its_own_is_taken() {
+        let sha = "a".repeat(64);
+        for (kind, size, refused) in [
+            ("os_overlay", 12u64 << 20, ""),
+            ("os_overlay", crate::MAX_OVERLAY_BYTES as u64, ""),
+            ("os_overlay", crate::MAX_OVERLAY_BYTES as u64 + 1, TOO_LARGE),
+            ("app", 8 << 20, ""),
+            ("app", 12 << 20, TOO_LARGE),
+        ] {
+            let (mut a, _rx, _mac_s, _, _, _) = connected_agent();
+            let mut blob = overlay_blob(b"x").1;
+            blob["sha256"] = sha.clone().into();
+            blob["size"] = size.into();
+            a.on_json(list(&[item("O1", kind, Some(blob))]));
+            assert_eq!((card(&a).refused.as_str(), card(&a).phase.as_str()), (refused, if refused.is_empty() { "ready" } else { "failed" }), "{kind} {size}");
+            assert_eq!(card(&a).blob.is_some(), refused.is_empty(), "{kind} {size}");
+        }
+    }
+
+    /// Retry on the Mac sends a whole system again (a higher gen): its card starts over, or the
+    /// phone would answer "failed" to the Retry and the Mac would show it failed again at once.
+    #[test]
+    fn a_higher_gen_starts_a_whole_systems_card_over() {
+        let system = |gen: u64| json!({"offer_id": "S1", "kind": "os_full", "title": "System", "summary": "A new look", "build": "ready", "gen": gen, "can_try": 1});
+        for ended in ["failed", "went_back", "rolled_back", "unreachable", "building"] {
+            let (mut a, rx, mut mac_s, _, _, _) = connected_agent();
+            a.on_json(list(&[system(2)]));
+            {
+                let cur = a.staged_offer.as_mut().unwrap();
+                (cur.state, cur.summary, cur.accepted, cur.as_try, cur.pct) = (ended.into(), "It did not fit".into(), true, true, 40);
+            }
+            let _ = drain_json(&rx, &mut mac_s);
+            // The same gen again (each hello): the phone's part stays, and the Mac hears it.
+            a.on_json(list(&[system(2)]));
+            let cur = a.staged_offer.as_ref().unwrap();
+            assert_eq!((cur.state.as_str(), cur.accepted, cur.listed), (ended, true, Some(2)), "{ended}");
+            let said = drain_json(&rx, &mut mac_s);
+            assert!(said.iter().any(|m| m["t"] == "offer_status" && m["state"] == ended && m["gen"] == 2), "{ended} {said:?}");
+            // An older one that comes late changes nothing.
+            a.on_json(list(&[system(1)]));
+            assert_eq!(a.staged_offer.as_ref().unwrap().state, ended);
+            let _ = drain_json(&rx, &mut mac_s);
+            // Sent again on the Mac.
+            a.on_json(list(&[system(3)]));
+            let cur = a.staged_offer.as_ref().unwrap();
+            assert_eq!((cur.state.as_str(), cur.pct, cur.summary.as_str(), cur.accepted, cur.as_try, cur.listed), ("ready", 0, "A new look", false, false, Some(3)), "{ended}");
+            assert_eq!(a.offer_pub.as_deref(), Some("os|ready|0|System"));
+            let said = drain_json(&rx, &mut mac_s);
+            let told: Vec<_> = said.iter().filter(|m| m["t"] == "offer_status" && m["offer_id"] == "S1").collect();
+            assert_eq!(told.len(), 1, "{said:?}");
+            assert_eq!((told[0]["state"].as_str(), told[0]["gen"].as_u64()), (Some("ready"), Some(3)), "{ended}");
+        }
+        // A card not from a list (an older Mac's) that a list then names keeps its state.
+        let (mut b, _rx, _mac_s, _, _, _) = connected_agent();
+        b.on_json(json!({"t": "staged_offer", "offer_id": "S1", "kind": "os_full", "title": "System"}));
+        b.staged_offer.as_mut().unwrap().state = "went_back".into();
+        b.on_json(list(&[system(4)]));
+        let cur = b.staged_offer.as_ref().unwrap();
+        assert_eq!((cur.state.as_str(), cur.listed), ("went_back", Some(4)));
+    }
+
+    /// A whole system the Mac cannot send (its list says `build: failed`) is shown failed from the
+    /// first list, not as one to install; and the same news at every hello buzzes once.
+    #[test]
+    fn a_whole_system_the_mac_cannot_send_is_failed_at_first_sight_and_buzzes_once() {
+        use violet::faceplate::feel;
+        let refused = |why: &str| json!({"offer_id": "S1", "kind": "os_full", "title": "System", "build": "failed", "message": why, "gen": 1});
+        let (mut a, rx, mut mac_s, _, _, _) = connected_agent();
+        feel::record(true);
+        a.on_json(list(&[refused("This phone has no room for it")]));
+        let cur = a.staged_offer.as_ref().unwrap();
+        assert_eq!((cur.state.as_str(), cur.summary.as_str(), cur.listed), ("failed", "This phone has no room for it", Some(1)));
+        assert_eq!(a.offer_pub.as_deref(), Some("os|failed|0|System"));
+        assert_eq!(states(&drain_json(&rx, &mut mac_s), "S1"), ["failed"]);
+        let _ = feel::take();
+        // Each hello brings the same list: nothing new, no buzz.
+        for _ in 0..3 {
+            a.on_json(list(&[refused("This phone has no room for it")]));
+            assert_eq!(feel::take(), Vec::<&str>::new());
+            assert_eq!(states(&drain_json(&rx, &mut mac_s), "S1"), ["failed"]);
+        }
+        // Another reason is news, once.
+        a.on_json(list(&[refused("Your Mac could not build it")]));
+        assert_eq!(feel::take(), ["error"]);
+        assert_eq!(a.staged_offer.as_ref().unwrap().summary, "Your Mac could not build it");
+        a.on_json(list(&[refused("Your Mac could not build it")]));
+        assert_eq!(feel::take(), Vec::<&str>::new());
+        // With no words from the Mac, the card has its own.
+        let (mut b, _rx, _mac_s, _, _, _) = connected_agent();
+        b.on_json(list(&[json!({"offer_id": "S2", "kind": "os_full", "title": "System", "build": "failed"})]));
+        assert_eq!(b.staged_offer.as_ref().unwrap().summary, NOT_BUILT);
+        // A build under way says how far, and only a new percent is news.
+        let building = |pct: u64| json!({"offer_id": "S3", "kind": "os_full", "title": "System", "build": "building", "pct": pct, "message": "Your Mac is building it"});
+        b.on_json(list(&[building(10)]));
+        b.on_json(list(&[building(30)]));
+        assert_eq!(b.offer_pub.as_deref(), Some("os|building|30|System"));
+        feel::record(false);
+    }
+
+    /// A partial file no card names is deleted at start; the card's own stays. And a pushed offer
+    /// that takes the card's place takes what was pulled of it away.
+    #[test]
+    fn a_blob_no_card_pulls_is_not_left_behind() {
+        let (mut a, rx, mut mac_s, _, _, _) = connected_agent();
+        let bytes = data(1000);
+        let (sha, blob) = blob_of(&bytes);
+        a.on_json(list(&[item("A1", "app", Some(blob))]));
+        a.handle_agent_cmd("offer_accept");
+        a.on_record(&piece(&sha, 0, &bytes[..300]));
+        let _ = drain_json(&rx, &mut mac_s);
+        let (own, stray) = (a.pull.files.partial(&sha), a.pull.files.partial(&"9".repeat(64)));
+        std::fs::write(&stray, [0u8; 64]).unwrap();
+        let kept = crate::StagedOffer::from_json(&a.staged_offer.as_ref().unwrap().to_json(), "").unwrap();
+        let files = files_of(&a);
+        drop(a);
+        let mut b = crate::test_agent();
+        b.pull = Pulls::new(files);
+        b.hydrate_offer(Some(kept));
+        assert!(!std::path::Path::new(&stray).exists());
+        assert_eq!(std::fs::metadata(&own).unwrap().len(), 300);
+
+        // An older Mac's `staged_offer` replaces the card: its partial file goes.
+        let (mut c, rx, mut mac_s, _, _, _) = connected_agent();
+        c.pull = std::mem::replace(&mut b.pull, Pulls::new(Files::test()));
+        c.staged_offer = b.staged_offer.take();
+        c.pull_session();
+        assert_eq!(needs(&drain_json(&rx, &mut mac_s)), [(300, 700)]);
+        c.on_json(json!({"t": "staged_offer", "offer_id": "B2", "kind": "app", "target_name": "other", "title": "Other"}));
+        assert_eq!(c.staged_offer.as_ref().unwrap().offer_id, "B2");
+        assert!(!std::path::Path::new(&own).exists());
+        assert!(c.pull.transfer.is_none());
+        c.on_record(&piece(&sha, 300, &bytes[300..]));
+        assert!(!std::path::Path::new(&own).exists());
+    }
+
+    #[test]
+    fn the_files_are_the_agents_own_and_a_kept_card_keeps_both_parts() {
         let files = Files::phone();
         for path in [&files.done, &files.prefix] {
             assert!(path.strip_prefix("/data/").is_some_and(|n| n.starts_with("agent.")), "{path}");
