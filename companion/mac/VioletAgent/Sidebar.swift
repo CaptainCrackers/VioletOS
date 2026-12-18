@@ -583,6 +583,11 @@ struct AgentShell<PhonePage: View>: View {
                         }
                         .padding(16).background(Violet.raised, in: RoundedRectangle(cornerRadius: 16))
                         .frame(maxWidth: Violet.column).padding(.horizontal, 24).padding(.top, 58)
+                    } else if onboarding.record.showsConnectBanner(pairedHandsets: host.saved.phones.filter { !$0.isEmulator }.count) {
+                        ConnectVioletBanner(connect: { tab = .phone }, close: {
+                            withAnimation(Violet.spring) { onboarding.dismissConnectBanner() }
+                        })
+                        .frame(maxWidth: Violet.column).padding(.horizontal, 24).padding(.top, 58)
                     }
                 }
         case .chat(let id):
@@ -970,6 +975,8 @@ struct AgentShell<PhonePage: View>: View {
         place = .current
         tab = .agent
         composerFocusRequest += 1
+        // every new chat has Preview beside it, started if it is not running
+        if FirstPage.newChatOpensPreview(madeUp: PreviewScreen.requested != nil || Snapshot.directory != nil) { showPhone() }
     }
 
     private func deleteCurrent() {
@@ -1511,5 +1518,34 @@ private struct UnpairedEmulatorHintButton: View {
             Button("No phone? Start the emulator", action: action)
                 .buttonStyle(.plain).font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
         }
+    }
+}
+
+/// At the top of the chat after setup: a Violet can be paired from the Violet page. Closed, it stays closed.
+struct ConnectVioletBanner: View {
+    let connect: () -> Void
+    let close: () -> Void
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "iphone").font(.system(size: 16)).foregroundStyle(Violet.ink).frame(width: 22)
+            Text("Have a Violet?").font(Violet.text(15).weight(.medium)).foregroundStyle(Violet.ink)
+            Spacer(minLength: 8)
+            Button("Connect it", action: connect).buttonStyle(Pill(kind: .dark))
+                .accessibilityIdentifier("chat.connect_banner.connect")
+            Button(action: close) {
+                Image(systemName: "xmark").font(.system(size: 12, weight: .semibold)).foregroundStyle(Violet.inkSoft)
+                    .frame(width: 28, height: 28).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Close")
+            .accessibilityLabel("Close")
+            .accessibilityIdentifier("chat.connect_banner.close")
+        }
+        .padding(.leading, 16).padding(.trailing, 10).padding(.vertical, 10)
+        .background(Violet.raised, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Violet.edge, lineWidth: 1))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("chat.connect_banner")
     }
 }

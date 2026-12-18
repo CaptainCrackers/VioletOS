@@ -27,6 +27,8 @@ struct OnboardingRecord: Codable, Equatable {
     var localPaused = false
     /// how much of "the local models are here" the user has seen in the sidebar: 1 installed, 2 chat ready
     var acknowledged = 0
+    /// the owner closed "Have a Violet? Connect it" at the top of the chat: it does not come back
+    var connectBannerDismissed = false
 
     init() {}
 
@@ -37,6 +39,15 @@ struct OnboardingRecord: Codable, Equatable {
         path = (try? c.decodeIfPresent(ModelPath.self, forKey: .path)) ?? nil
         localPaused = try c.decodeIfPresent(Bool.self, forKey: .localPaused) ?? false
         acknowledged = try c.decodeIfPresent(Int.self, forKey: .acknowledged) ?? 0
+        connectBannerDismissed = try c.decodeIfPresent(Bool.self, forKey: .connectBannerDismissed) ?? false
+    }
+
+    /// Where setup ends: a new chat with Preview beside it, never the pairing page (the banner leads there).
+    static let firstPage = FirstPage.newChat
+
+    /// The banner at the top of the chat that leads to pairing: after setup, until a handset is paired or it is closed.
+    func showsConnectBanner(pairedHandsets: Int) -> Bool {
+        done && !connectBannerDismissed && pairedHandsets == 0
     }
 
     /// someone who was here before onboarding: done, nothing chosen, nothing to announce
@@ -46,6 +57,15 @@ struct OnboardingRecord: Codable, Equatable {
         r.acknowledged = 2
         return r
     }
+}
+
+/// The page the app opens on when setup ends.
+enum FirstPage: Equatable {
+    case newChat, violetPage
+
+    /// A new chat (setup ending, the sidebar, the shortcut or the menu) shows Preview and starts the emulator;
+    /// only made-up screens (previews, snapshots) leave it as it is.
+    static func newChatOpensPreview(madeUp: Bool) -> Bool { !madeUp }
 }
 
 /// Reads and writes the record. No file (nil) keeps it in memory only: fixtures and automation write nothing.

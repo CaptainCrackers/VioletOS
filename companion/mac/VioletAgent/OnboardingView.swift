@@ -97,13 +97,18 @@ final class Onboarding: ObservableObject {
     }
 
     /// Setup ends: the choice is kept, the local models start arriving if they were chosen, and the app opens on
-    /// the Violet tab. No path (nil) is "set up later" with nothing to choose from.
+    /// a new chat with Preview beside it (pairing waits behind the banner at the top). No path (nil) is "set up later" with nothing to choose from.
     func complete(_ path: ModelPath?) {
         selectConversationAssistant(path)
         change { $0.path = path; $0.done = true }
         needed = false
-        ShellRouter.shared.pending = .violetTab
+        ShellRouter.shared.pending = OnboardingRecord.firstPage == .newChat ? .emulator : .violetTab
         if path?.wantsLocal == true { startLocalInstall() }
+    }
+
+    /// The owner closed the connect banner: kept for this profile.
+    func dismissConnectBanner() {
+        change { $0.connectBannerDismissed = true }
     }
 
     /// ChatGPT was connected after a local-only choice: both are in use now.

@@ -244,6 +244,28 @@ struct OnboardingHost {
         check(!enough.belowFloor && !enough.chatGPTConnected && enough.memoryGB == LocalSupport.memoryGB, "a Mac at the floor")
         check(LocalModelFailure.Mac.here(chatGPTConnected: false).memoryGB > 0, "this Mac's memory is read")
 
+        // after setup: a new chat (with Preview), and the connect banner until a handset is paired or it is closed
+        check(OnboardingRecord.firstPage == .newChat, "setup ends on a new chat, not the pairing page")
+        check(FirstPage.newChatOpensPreview(madeUp: false), "every new chat opens Preview")
+        check(!FirstPage.newChatOpensPreview(madeUp: true), "made-up screens leave Preview as it is")
+        for path in [ModelPath.local, .chatGPT, .both] {
+            var r = OnboardingRecord(); r.done = true; r.path = path
+            check(r.showsConnectBanner(pairedHandsets: 0), "after setup (\(path)) with no handset: the banner")
+            check(!r.showsConnectBanner(pairedHandsets: 1), "a paired handset (\(path)): no banner")
+        }
+        check(!OnboardingRecord().showsConnectBanner(pairedHandsets: 0), "not during setup")
+        check(!OnboardingRecord.existingUser.showsConnectBanner(pairedHandsets: 1), "an owner updating with a handset: no banner")
+        check(OnboardingRecord.existingUser.showsConnectBanner(pairedHandsets: 0), "an owner updating with none: shown")
+        let bannerDir = FileManager.default.temporaryDirectory.appendingPathComponent("onboarding-banner-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: bannerDir) }
+        let bannerStore = OnboardingStore(file: bannerDir.appendingPathComponent("onboarding.json"))
+        var closed = done; closed.connectBannerDismissed = true
+        bannerStore.save(closed)
+        let reloaded = bannerStore.load()
+        check(reloaded?.connectBannerDismissed == true && reloaded?.showsConnectBanner(pairedHandsets: 0) == false, "closed stays closed after reload")
+        let from139 = try JSONDecoder().decode(OnboardingRecord.self, from: Data(#"{"version":1,"done":true,"acknowledged":2}"#.utf8))
+        check(!from139.connectBannerDismissed, "a record from 1.3.9 reads with the banner not yet closed")
+
         if failures > 0 { print("\(failures) onboarding checks failed"); exit(1) }
         print("onboarding host: ok")
     }
