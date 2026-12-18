@@ -338,9 +338,7 @@ final class AgentModel: ObservableObject {
     @Published private(set) var codexSignIn: CodexSignIn = .checking
     @Published private(set) var codexConnectionMessage: String?
     @Published private(set) var showingCodexBuildOffer = false
-    @Published private(set) var githubSharingDismissed = false
     private let codexBuildOffersKey: String
-    private let githubSharingDismissedKey: String
     private lazy var codexBuildOffers: CodexBuildOffers = {
         guard let data = AgentIsolation.defaults.data(forKey: codexBuildOffersKey),
               let history = try? JSONDecoder().decode(CodexBuildOffers.self, from: data) else {
@@ -639,8 +637,6 @@ final class AgentModel: ObservableObject {
         self.host = host
         let suffix = phone.key == host.legacyWorkspaceOwner ? "" : "." + phone.key
         codexBuildOffersKey = "codexBuildOffers" + suffix
-        githubSharingDismissedKey = "githubSharingDismissed" + suffix
-        githubSharingDismissed = AgentIsolation.defaults.bool(forKey: githubSharingDismissedKey)
         self.phone = phone
         support = directory
         missionStore = MissionBuildStore(directory: directory.appendingPathComponent("mission-builds"))
@@ -2925,10 +2921,6 @@ final class AgentModel: ObservableObject {
         showingCodexBuildOffer = false
     }
 
-    func dismissGitHubSharing() {
-        githubSharingDismissed = true
-        AgentIsolation.defaults.set(true, forKey: githubSharingDismissedKey)
-    }
 
     private static func stripURLs(_ text: String) -> String {
         guard let regex = try? NSRegularExpression(pattern: #"https?://[^\s)\]>]+"#) else { return text }

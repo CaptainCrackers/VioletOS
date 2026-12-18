@@ -451,6 +451,7 @@ struct AgentShell<PhonePage: View>: View {
             UpdateSheet(updater: updater)
                 .preferredColorScheme(appearance.scheme)
         }
+        .githubShareSheet(scheme: appearance.scheme)
     }
 
     @ViewBuilder private func shell(_ current: ConversationState, _ catalog: CoexistingAppsMemo.Value) -> some View {
@@ -632,7 +633,7 @@ struct AgentShell<PhonePage: View>: View {
                             retry: {
                                 _ = retry(rawID)
                             },
-                            share: { draft.add("Share \(b.build.name) to the store"); place = .current },
+                            share: { GitHubShares.shared.ask(b.build) },
                             tell: { tell($0, about: b) },
                             dismiss: { dismiss(b); place = .current })
             }
@@ -1438,6 +1439,10 @@ private struct SettingsPage: View {
             ModelsSectionHeading("ChatGPT account")
                 .frame(minHeight: 22)
             ModelsAccountRow()
+            ModelsSectionHeading("GitHub account")
+                .frame(minHeight: 22)
+                .padding(.top, 10)
+            ModelsGitHubRow()
         }
     }
 

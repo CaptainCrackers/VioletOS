@@ -511,8 +511,6 @@ struct AgentScreen: View {
         hands.mark = { AnyView(replyMark(current: $0)) }
         hands.reveal = { id in withAnimation(Violet.spring) { revealed = id } }
         hands.tryAgain = { tryAgain() }
-        // (under what was being written there, which is kept)
-        hands.share = { title in draft.add("Share \(title) to the store"); focused = true }
         hands.keep = { draft.text = $0 }
         hands.takeOn = takeOn
         hands.focusDraft = { focused = true }
@@ -625,6 +623,8 @@ struct AgentScreen: View {
             sendFeedback = nil
             return
         }
+        // "Share X to the store" for an app built here: the question before it is made public, not a message
+        if files.isEmpty, !state.readOnly, GitHubShares.shared.takes(draft.text, items: state.items) { draft.text = ""; return }
         deliver { sendNow($0, images: images(in: $1)) }
     }
     private func queueIt() {
@@ -688,8 +688,6 @@ private final class RowHands {
     var mark: (Bool) -> AnyView = { _ in AnyView(EmptyView()) }
     var reveal: (String) -> Void = { _ in }
     var tryAgain: () -> Void = {}
-    /// puts "Share … to the store" in the composer
-    var share: (String) -> Void = { _ in }
     /// words that could not go stay in the composer
     var keep: (String) -> Void = { _ in }
     /// goes to the latest
@@ -765,7 +763,7 @@ private struct ItemRow: View, Equatable {
                      stop: { hands.actions.stopBuild(id) },
                      retry: { _ = hands.actions.retryBuild(id) },
                      placeKey: { hands.actions.placeKey(id, $0) },
-                     share: { hands.share(build.name) },
+                     share: { GitHubShares.shared.ask(build) },
                      open: build.appName.map { name in { hands.actions.openApp(name, build.deviceID) } })
                 .padding(.leading, textInset)
                 .transition(.opacity)
@@ -1465,6 +1463,7 @@ private struct BuildRow: View {
             if build.waitsToInstall { WaitingToInstallReason().environment(\.buildHandOff, handOff.about(build)) }
             BuildPanel(build: build,
                        workspace: build.deviceID.flatMap { host.tenants[$0]?.workspace } ?? (build.deviceID == nil ? host.emulatorTenant?.workspace : nil))
+            GitHubShareLine(build: build)
             StudioActions {
                 switch build.status {
                 case .done:
