@@ -30,6 +30,8 @@ enum ModelSelectionHost {
 
     static func main() throws {
         if CommandLine.arguments.contains("app-server") { return FakeCodex.serve() }
+        // the fake Codex: `codex debug models` (CodexDirectTools) answers at once with no catalog
+        if CommandLine.arguments.dropFirst().first == "debug" { exit(1) }
         parsing()
         chatGPTMatrix()
         broMatrix()

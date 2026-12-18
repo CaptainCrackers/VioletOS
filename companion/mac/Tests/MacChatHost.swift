@@ -46,6 +46,8 @@ enum MacChatHost {
 
     static func main() throws {
         if CommandLine.arguments.contains("app-server") { return serve() }
+        // the fake Codex: `codex debug models` (CodexDirectTools) answers at once with no catalog
+        if CommandLine.arguments.dropFirst().first == "debug" { exit(1) }
         signal(SIGPIPE, SIG_IGN)
         let t0 = Date(timeIntervalSince1970: 1000)
         check(!MacChat.proposalHeld(at: t0.addingTimeInterval(60), builds: [(t0, true)]),
