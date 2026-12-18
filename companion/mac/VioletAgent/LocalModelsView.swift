@@ -301,6 +301,9 @@ private struct ModelRowView: View {
         .padding(.horizontal, ModelsLayout.inset)
         .padding(.vertical, 11)
         .frame(minHeight: 56)
+        // The row's height follows the spring while what it discloses is laid out at once where it will
+        // end: cut to the row, the models under Speech come into view as the card grows, never below it.
+        .clipped()
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
         .help(item.tooltip)
@@ -430,6 +433,8 @@ private struct ModelRowView: View {
                     }
                     .font(Violet.text(13))
                     .fixedSize(horizontal: false, vertical: true)
+                    // the words take the width first, so Remove and the spacer never wrap them early
+                    .layoutPriority(1)
                     if let removal { removeKey(removal, id: part.id, pointerHere: hoveredPart == part.id) }
                     Spacer(minLength: 0)
                     if let bytes = part.diskBytes, bytes > 0 {
