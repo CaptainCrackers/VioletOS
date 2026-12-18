@@ -1100,7 +1100,7 @@ fn take_mac_offer(home: &mut bento::Home, s: &mut ui::State, offer: Option<mac_o
         s.offer_sheet = None;
     }
     s.mac_offer = offer;
-    let moved = mac_offer::show(s.mac_offer.as_ref());
+    let moved = mac_offer::show_set(s.mac_offer.as_ref(), &home.fonts);
     if moved {
         home.arrange_for(&s.apps, s);
     }
@@ -1260,7 +1260,7 @@ fn main() {
     };
     status_with_nonvisual(&mut s, false);
     update_card::show(s.update.as_ref());
-    mac_offer::show(s.mac_offer.as_ref());
+    mac_offer::show_set(s.mac_offer.as_ref(), &home.fonts);
     // (one installed before Home started is not announced)
     s.build = s.build.take().filter(|b| b.stage != violet::faceplate::building::Stage::Installed);
     build::show(s.build.as_ref());

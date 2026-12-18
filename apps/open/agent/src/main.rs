@@ -710,7 +710,7 @@ impl Agent {
         self.twin.on_disconnected();
                 self.offer = None;
                 self.stop_direct();
-                self.stop_transfers("Your Mac went away before it finished");
+                self.stop_transfers(LINK_LOST);
                 self.overlay_enroll_poll = None;
                 if had_session && (self.home_session || !self.muted || self.speaking) {
                     self.end_voice_session(false);
@@ -733,7 +733,7 @@ impl Agent {
         self.twin.on_disconnected();
                 self.offer = None;
                 self.stop_direct();
-                self.stop_transfers("Your Mac went away before it finished");
+                self.stop_transfers(LINK_LOST);
                 self.overlay_enroll_poll = None;
                 if had_session && (self.home_session || !self.muted || self.speaking) {
                     self.end_voice_session(false);
@@ -4555,6 +4555,10 @@ fn handshake_device_name(emulator: bool) -> &'static str {
     if emulator { "VioletOS emulator" } else { "Violet phone" }
 }
 
+/// Why an install stopped when the link to the Mac dropped. The phone cannot tell whose side it was (its
+/// own Wi-Fi, the relay, the Mac), so it names none. Home's card shows it (mac_offer.rs) and the Mac is
+/// told it as the failure's message; nothing parses it.
+const LINK_LOST: &str = "The connection was lost before it finished";
 const OFFER_DATA_PATH: &str = "/data/agent.offer.json";
 const OFFER_TMP_PATH: &str = "/tmp/.agent-offer.json";
 /// (/data/agent.*: the only names in /data the Agent may write, system/sentinel `owns_data`)

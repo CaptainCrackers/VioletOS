@@ -16,6 +16,8 @@ use violet::{Canvas, Color, Rect, H, W};
 /// Compact card height (logical pt) when ready/failed vs while showing the 3 pt progress bar.
 pub const HEIGHT: f32 = 76.0;
 pub const HEIGHT_PROGRESS: f32 = 86.0;
+/// What a second line of words under the title adds to the card.
+const SECOND_LINE: f32 = 18.0;
 const RADIUS: f32 = st::ROW_RADIUS;
 const BORDER_W: f32 = 1.5;
 const ICON_X: f32 = 18.0;
@@ -343,8 +345,33 @@ impl Offer {
         }
     }
 
-    /// The subtitle as the card has room for it. A failure's reason is not cut: it stands alone, or
-    /// its first sentence does, and the sheet says more of it.
+    /// The words under the title as the card sets them: one line, or two for a failure whose reason one
+    /// line cannot hold ("Failed · The connection was lost" / "before it finished"). Nothing is cut.
+    fn lines(&self, f: &Typography, w: f32) -> Vec<String> {
+        let fits = |s: &str| f.width(sub_style(), s) <= w;
+        if self.state == OfferState::Failed && !self.summary.is_empty() && self.reason_line(fits).is_none() {
+            let two = parts::wrap(f, sub_style(), &self.subtitle(), w);
+            if two.len() == 2 && two.iter().all(|l| fits(l)) {
+                return two;
+            }
+        }
+        vec![self.line(fits)]
+    }
+
+    /// The card's height with its words set: a failure's reason on two lines makes it that much taller.
+    fn height_set(&self, f: &Typography, w: f32) -> f32 {
+        self.height() + if self.lines(f, w).len() > 1 { SECOND_LINE } else { 0.0 }
+    }
+
+    /// A failure's reason on one line: with "Failed" before it, alone, or its first sentence. None when
+    /// none of them fits.
+    fn reason_line(&self, fits: impl Fn(&str) -> bool) -> Option<String> {
+        let first = self.summary.split(". ").next().unwrap_or_default();
+        [self.subtitle(), self.summary.clone(), format!("Failed \u{00B7} {first}"), first.into()].into_iter().find(|s| fits(s))
+    }
+
+    /// The subtitle as one line has room for it. A failure's reason is not cut: it stands alone, or
+    /// its first sentence does, and the sheet says more of it; a card with no sheet says what a tap does.
     fn line(&self, fits: impl Fn(&str) -> bool) -> String {
         let all = self.subtitle();
         if self.state == OfferState::Ready && !self.summary.is_empty() {
@@ -359,9 +386,7 @@ impl Offer {
         if self.state != OfferState::Failed || self.summary.is_empty() || fits(&all) {
             return all;
         }
-        let first = self.summary.split(". ").next().unwrap_or_default();
-        let shorter = [self.summary.clone(), format!("Failed \u{00B7} {first}"), first.into()].into_iter().find(|s| fits(s));
-        shorter.unwrap_or_else(|| if self.tap() == Tap::Sheet { "Failed \u{00B7} Tap to see why".into() } else { all })
+        self.reason_line(&fits).unwrap_or_else(|| if self.tap() == Tap::Sheet { "Failed \u{00B7} Tap to see why".into() } else { "Failed \u{00B7} Tap to try again".into() })
     }
 }
 
@@ -379,6 +404,14 @@ pub fn shown() -> bool {
 pub fn show(offer: Option<&Offer>) -> bool {
     KEEPS.with(|k| k.set(offer.is_some_and(Offer::keeps)));
     let next = offer.map_or(0.0, Offer::height);
+    let prev = RESERVED.with(|r| r.replace(next));
+    (prev - next).abs() > 0.5
+}
+
+/// `show` with the card's words set in `f`: the room held is the room its lines take.
+pub fn show_set(offer: Option<&Offer>, f: &Typography) -> bool {
+    KEEPS.with(|k| k.set(offer.is_some_and(Offer::keeps)));
+    let next = offer.map_or(0.0, |o| o.height_set(f, words_w(rest(0.0))));
     let prev = RESERVED.with(|r| r.replace(next));
     (prev - next).abs() > 0.5
 }
@@ -546,13 +579,18 @@ pub fn draw(
     let text_w = words_w(r);
     let eyebrow_style = Style { size: 10.5, line: 14.0, tracking_em: 0.06, ..st::text_style() };
     let title_style = title_style();
-    let line = offer.line(|s| f.width(sub_style(), s) <= text_w);
+    // two lines only on a card that was given the room for them (`show_set`)
+    let tall = (r.y1 - r.y0) as f32 / s >= offer.height() + SECOND_LINE - 0.5;
+    let lines = if tall { offer.lines(f, text_w) } else { vec![offer.line(|s| f.width(sub_style(), s) <= text_w)] };
     let hand = crate::hand::words(crate::hand::Card::Mac).filter(|_| matches!(offer.tap(), Tap::Accept | Tap::Sheet));
-    let (title, line) = hand.unwrap_or((offer.title.as_str(), line.as_str()));
+    let (title, line) = hand.unwrap_or((offer.title.as_str(), lines[0].as_str()));
 
     parts::clip(cv, f, eyebrow_style, &offer.eyebrow(), x0 + WORDS_X, y0 + 11.0, text_w, st::SOFT);
     parts::clip(cv, f, title_style, title, x0 + WORDS_X, y0 + 26.0, text_w, st::INK);
     parts::clip(cv, f, sub_style(), line, x0 + WORDS_X, y0 + 46.0, text_w, st::SOFT);
+    if let (None, Some(second)) = (hand, lines.get(1)) {
+        parts::clip(cv, f, sub_style(), second, x0 + WORDS_X, y0 + 46.0 + SECOND_LINE, text_w, st::SOFT);
+    }
 
     // Right-edge 40x40 pt dismiss target, or Keep
     if offer.keeps() {
@@ -925,6 +963,57 @@ mod tests {
                 assert!(line.is_none_or(|l| l == shown), "{shown}");
             }
         }
+    }
+
+    /// An install the link dropped under (the Agent's `LINK_LOST`): the card says why in full, on two
+    /// lines, and is that much taller. An app's card has no sheet to say more.
+    #[test]
+    fn a_lost_connection_is_read_whole_on_the_card() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                let _ = show(None);
+            }
+        }
+        let _reset = Reset;
+        let f = Typography::load();
+        let agent = include_str!("../../agent/src/main.rs");
+        let why = agent.split("const LINK_LOST: &str = \"").nth(1).and_then(|s| s.split('"').next()).unwrap();
+        assert_eq!(why, "The connection was lost before it finished");
+        assert_eq!(agent.matches("stop_transfers(LINK_LOST)").count(), 2, "both ways the link drops say it");
+        assert!(!agent.contains("Your Mac went away"), "the phone's own Wi-Fi may be what dropped");
+
+        let w = words_w(rest(0.0));
+        let fits = |s: &str| f.width(sub_style(), s) <= w;
+        for setting in ["app|failed|0|Timer", "os|failed|0|My~system"] {
+            let mut o = offer(setting, false, false);
+            o.summary = why.into();
+            assert!(!fits(&o.subtitle()) && !fits(why), "one line cannot hold it");
+            let lines = o.lines(&f, w);
+            assert_eq!(lines, ["Failed \u{00B7} The connection was lost", "before it finished"], "{setting}");
+            assert!(lines.iter().all(|l| fits(l) && parts::one_line_text(&f, sub_style(), l, w) == *l), "no line is cut");
+            assert_eq!(o.height_set(&f, w), HEIGHT + SECOND_LINE);
+            // Home holds the room for both lines, and gives it back when the card goes
+            assert!(show_set(Some(&o), &f));
+            assert_eq!((room(), rest(0.0).height() as f32 / fp::SCALE), (HEIGHT + SECOND_LINE + layout::SEAM, HEIGHT + SECOND_LINE));
+            assert!(show_set(None, &f) && room() == 0.0);
+            // on one line (a card not given the room) nothing is cut either: it says what a tap does
+            let one = o.line(fits);
+            assert!(fits(&one) && one.starts_with("Failed \u{00B7} Tap to "), "{one}");
+        }
+        // what fits one line stays on one, and the card stays its usual height
+        let mut short = offer("app|failed|0|Timer", false, false);
+        for (why, line) in [("The build was not allowed", "Failed \u{00B7} The build was not allowed"), ("", "Couldn\u{2019}t install \u{00B7} Tap to retry")] {
+            short.summary = why.into();
+            assert_eq!((short.lines(&f, w), short.height_set(&f, w)), (vec![line.to_string()], HEIGHT));
+        }
+        // a reason that two lines cannot hold either: an app's card says what a tap does, and is not taller
+        short.summary = "The system is too big for your phone: 99.0 MB, and there is room for 95.0 MB, so nothing was installed here".into();
+        assert_eq!((short.lines(&f, w), short.height_set(&f, w)), (vec!["Failed \u{00B7} Tap to try again".to_string()], HEIGHT));
+        // only a failure wraps
+        let mut ready = offer("app|ready|0|Timer", false, false);
+        ready.summary = "Settings with another search text and a longer story".into();
+        assert_eq!(ready.height_set(&f, w), HEIGHT);
     }
 
     #[test]
