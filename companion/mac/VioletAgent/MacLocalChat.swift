@@ -249,6 +249,9 @@ final class LocalChatRequest: NSObject, URLSessionDataDelegate {
     /// Long enough to wait out a server that is still loading its weights (it answers 503 until then), so a
     /// chat sent just after Start recovers by itself instead of saying busy.
     static var busyWaits: [TimeInterval] = [0.4, 0.8, 1.6, 3, 5, 8, 12]
+    /// Waits for one status: 503 (still loading its weights) waits it out; 429 (its one slot is taken by another
+    /// request, a phone's agent or a build) keeps the short few, so the owner hears it soon.
+    static func waits(status: Int) -> [TimeInterval] { status == 503 ? busyWaits : Array(busyWaits.prefix(3)) }
 
     /// `onDelta` gets the whole reply so far each time more of it arrives; `onEnd` comes once, unless `cancel` was called.
     init(port: Int, model: String = ProcessInfo.processInfo.environment["VIOLET_NANO_MODEL"] ?? "flint",
@@ -364,8 +367,9 @@ final class LocalChatRequest: NSObject, URLSessionDataDelegate {
         let detail = streamError ?? Self.detail(errorBody) ?? error?.localizedDescription ?? "status \(status)"
         if status == 429 || status == 503 {
             // one slot, taken: a short wait, a few times, then the owner hears it
-            if busyTries < Self.busyWaits.count {
-                let wait = Self.busyWaits[busyTries]
+            let waits = Self.waits(status: status)
+            if busyTries < waits.count {
+                let wait = waits[busyTries]
                 busyTries += 1
                 session.finishTasksAndInvalidate()
                 DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in self?.start() }
