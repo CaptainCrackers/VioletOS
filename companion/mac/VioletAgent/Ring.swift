@@ -178,27 +178,42 @@ struct AgentRing: View {
     @State private var own = RingEngine()
     @State private var idlePaused = true
     @Environment(\.accessibilityReduceMotion) private var still
+    @ObservedObject private var sight = RingSight.shared
+    /// drawn off screen for a picture (--snapshot): its window is never in view, and the ring moves all the same
+    private static let photographed = Snapshot.directory != nil
+
+    /// How often it is drawn. At rest it settles at 30 frames a second (then stops); at work, 60, and 30 for a small
+    /// ring beside a line of text, where more cannot be seen.
+    static func interval(_ mode: RingEngine.Mode, side: Double) -> Double {
+        mode == .idle || side <= 44 ? 1.0 / 30 : 1.0 / 60
+    }
 
     var body: some View {
         let e = engine ?? own
-        let isPaused = still ? (mode == .idle) : (mode == .idle && idlePaused)
-        // Active modes cap at 60 fps; `.idle` settles smoothly at 30 fps and pauses cleanly at rest (0 fps).
-        TimelineView(.animation(minimumInterval: mode == .idle ? 1.0 / 30 : 1.0 / 60, paused: isPaused)) { timeline in
-            Canvas { g, size in
-                e.mode = mode
-                if let level { e.push(level) }
-                if !isPaused {
-                    e.step(to: timeline.date)
-                    if mode == .idle && e.isSettledIdle && !idlePaused {
-                        DispatchQueue.main.async { idlePaused = true }
+        // nobody can see it (the app is hidden, or its windows are covered or in the Dock): it stands still, as
+        // drawn. A window that is in view keeps its rings turning, also behind a popover or beside another app.
+        let away = !sight.visible && !Self.photographed
+        let isPaused = away || (still ? (mode == .idle) : (mode == .idle && idlePaused))
+        GeometryReader { geo in
+            TimelineView(.animation(minimumInterval: Self.interval(mode, side: min(geo.size.width, geo.size.height)), paused: isPaused)) { timeline in
+                Canvas { g, size in
+                    e.mode = mode
+                    if let level { e.push(level) }
+                    if !isPaused {
+                        e.step(to: timeline.date)
+                        if mode == .idle && e.isSettledIdle && !idlePaused {
+                            DispatchQueue.main.async { idlePaused = true }
+                        }
                     }
+                    // a small ring (beside a line of text) draws its dots a fifth finer, so it reads as light as the text
+                    let side = min(size.width, size.height)
+                    e.draw(&g, centre: CGPoint(x: size.width / 2, y: size.height / 2), size: side, colour: colour,
+                           fine: side <= 44 ? 0.8 : min(1, 0.8 + 0.2 * (side - 44) / 46))
                 }
-                // a small ring (beside a line of text) draws its dots a fifth finer, so it reads as light as the text
-                let side = min(size.width, size.height)
-                e.draw(&g, centre: CGPoint(x: size.width / 2, y: size.height / 2), size: side, colour: colour,
-                       fine: side <= 44 ? 0.8 : min(1, 0.8 + 0.2 * (side - 44) / 46))
             }
         }
+        // back in view: it goes on from now, not from when it was last seen
+        .onChange(of: away) { _, now in if !now { e.resetClock() } }
         .onChange(of: mode) { _, next in
             if next != .idle {
                 e.resetClock()
@@ -220,6 +235,21 @@ struct AgentRing: View {
             }
         }
         .accessibilityHidden(true)
+    }
+}
+
+/// Whether any of the app's windows can be seen, as AppKit reports it: the rings rest while none can.
+final class RingSight: ObservableObject {
+    static let shared = RingSight()
+    @Published private(set) var visible = true
+    private var watch: NSObjectProtocol?
+
+    private init() {
+        watch = NotificationCenter.default.addObserver(forName: NSApplication.didChangeOcclusionStateNotification,
+                                                       object: nil, queue: .main) { [weak self] _ in
+            let seen = NSApp.occlusionState.contains(.visible)
+            if self?.visible != seen { self?.visible = seen }
+        }
     }
 }
 

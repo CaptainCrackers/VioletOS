@@ -11,6 +11,8 @@ enum ChatSendRouterHost {
         try testAllThreeMissionStartersMoreChoicesAndCustomIdea()
         try testSharedNanoServerTransient429Policy()
         try testMacChatProposalSuppressionPolicy()
+        testStreamCoalescer()
+        testChatWindow()
         print("ChatSendRouterHost: all tests passed")
     }
 
@@ -220,5 +222,64 @@ enum ChatSendRouterHost {
         let suppressed = MacChatProposalPolicy.split(withPlanAndBuild, suppressProposal: true)
         precondition(suppressed.text == "Done!")
         precondition(suppressed.proposal == nil)
+    }
+
+    /// Streamed words reach the window once per interval, however many arrive; the whole message drops the flush owed.
+    private static func testStreamCoalescer() {
+        var flush = StreamCoalescer()
+        precondition(!flush.pending)
+        // the first words ask for one flush; the hundred that follow ride on it
+        precondition(flush.changed(), "The first words must schedule a flush")
+        for _ in 0..<100 { precondition(!flush.changed(), "Words arriving before the flush must not schedule another") }
+        precondition(flush.fire(), "The flush has words to publish")
+        precondition(!flush.pending)
+        // a timer left over fires with nothing to publish
+        precondition(!flush.fire(), "A second fire has nothing to publish")
+        // words after a flush schedule the next one
+        precondition(flush.changed())
+        // the message arrived whole and was published at once: the flush still owed publishes nothing
+        flush.finish()
+        precondition(!flush.fire(), "A flush owed for a finished message must not publish stale words")
+        // and the next message streams again
+        precondition(flush.changed())
+        precondition(StreamCoalescer.interval > 0 && StreamCoalescer.interval <= 0.1, "Streaming must stay at ten or more updates a second")
+    }
+
+    /// A long chat is drawn from its latest items, whatever its length; a short one whole.
+    private static func testChatWindow() {
+        // a chat that fits in a page, or runs a few items over, is drawn whole
+        for count in [0, 1, 40, 59] { precondition(ChatWindow.start(count: count, pages: 1) == 0, "\(count) items must be drawn whole") }
+        // a long one from its latest items: never more than a page and a step, never less than a page
+        for count in 60...600 {
+            let drawn = count - ChatWindow.start(count: count, pages: 1)
+            precondition(drawn >= ChatWindow.page && drawn < ChatWindow.page + ChatWindow.step, "\(count) items drew \(drawn)")
+        }
+        // the owner's day: 203 items, 43 of them drawn
+        precondition(ChatWindow.start(count: 203, pages: 1) == 160)
+        // rows leave the top in groups as new items arrive, not one for each
+        precondition(ChatWindow.start(count: 204, pages: 1) == 160 && ChatWindow.start(count: 219, pages: 1) == 160)
+        precondition(ChatWindow.start(count: 220, pages: 1) == 180)
+        // each "Show earlier" draws a page more, down to the first item
+        precondition(ChatWindow.start(count: 203, pages: 2) == 120)
+        precondition(ChatWindow.start(count: 203, pages: 5) == 0 && ChatWindow.start(count: 203, pages: 99) == 0)
+        precondition(ChatWindow.start(count: 203, pages: 0) == 160, "No pages means the first page")
+        // read back up, the first item drawn stays while items arrive: nothing being read leaves
+        precondition(ChatWindow.first(held: nil, count: 79) == 20 && ChatWindow.first(held: nil, count: 80) == 40)
+        precondition(ChatWindow.first(held: 20, count: 80) == 20 && ChatWindow.first(held: 20, count: 400) == 20)
+        // a chat drawn whole when the reader went up stays whole
+        precondition(ChatWindow.first(held: 0, count: 60) == 0)
+        // what is held is never past the latest page (a chat that was cleared and began again)
+        precondition(ChatWindow.first(held: 160, count: 12) == 0 && ChatWindow.first(held: -3, count: 203) == 0)
+        // "Show earlier" draws a page more above what is held, down to the first item
+        precondition(ChatWindow.earlier(than: 160) == 120 && ChatWindow.earlier(than: 20) == 0)
+        // back at the end nothing is held: the latest page again, however far up the reader had gone
+        precondition(ChatWindow.first(held: nil, count: 203) == 160)
+        // going to an earlier chapter draws it and everything after it
+        for index in [0, 1, 39, 100, 159, 160, 202] {
+            let pages = ChatWindow.pages(toShow: index, count: 203)
+            precondition(ChatWindow.start(count: 203, pages: pages) <= index, "Item \(index) must be drawn with \(pages) pages")
+            precondition(pages == 1 || ChatWindow.start(count: 203, pages: pages - 1) > index, "No more pages than needed for \(index)")
+        }
+        precondition(ChatWindow.pages(toShow: 500, count: 203) == 1)
     }
 }

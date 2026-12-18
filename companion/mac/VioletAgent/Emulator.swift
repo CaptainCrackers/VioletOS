@@ -5998,7 +5998,11 @@ struct EmulatorScreen: View {
                     } else {
                         ZStack {
                             if let home = Self.home { Image(nsImage: home).resizable().interpolation(.high).opacity(0.16) }
-                            idle.padding(18)
+                            // the words and the key on a plain patch of the dark screen: Home's own labels do not
+                            // read through them
+                            idle.padding(14)
+                                .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(Color(white: 0.09)))
+                                .padding(8)
                         }
                     }
                 }

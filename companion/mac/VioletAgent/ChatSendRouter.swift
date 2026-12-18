@@ -487,3 +487,60 @@ enum HandsetModelPickerPolicy {
         return nil
     }
 }
+
+/// Words that stream in reach the window at most once every `interval`: the first change asks for one flush, and
+/// the changes that follow ride on it. The caller keeps the latest words itself and publishes them when the flush
+/// fires; a message that completes is published at once and `finish()` drops the flush still owed.
+struct StreamCoalescer {
+    static let interval = 0.08
+    private(set) var pending = false
+
+    /// Words arrived. True when a flush must be scheduled (none is waiting).
+    mutating func changed() -> Bool {
+        if pending { return false }
+        pending = true
+        return true
+    }
+
+    /// A scheduled flush fires. True when there is something to publish.
+    mutating func fire() -> Bool {
+        defer { pending = false }
+        return pending
+    }
+
+    /// The message is whole and was published: a flush still waiting has nothing left to do.
+    mutating func finish() { pending = false }
+}
+
+/// How much of a chat is drawn. Everything drawn is laid out and kept up to date as words arrive, so a chat of a
+/// whole day would cost a whole day's rows for every word; it is drawn from its latest page of items, and a key at
+/// its top (or going to an earlier chapter) draws a page more.
+enum ChatWindow {
+    /// items in a page
+    static let page = 40
+    /// the first item drawn moves in steps of this many, so rows leave the top in groups, not one for each new item
+    static let step = 20
+
+    /// The place of the first item drawn. A chat that fits, or nearly, is drawn whole.
+    static func start(count: Int, pages: Int) -> Int {
+        let over = count - page * max(1, pages)
+        guard over >= step else { return 0 }
+        return over / step * step
+    }
+
+    /// The first item drawn. At the end of the chat (nothing held) that is the latest page's; while the reader is
+    /// away from the end the first item stays the one held, and what arrives is drawn after it.
+    static func first(held: Int?, count: Int) -> Int {
+        max(0, min(held ?? .max, start(count: count, pages: 1)))
+    }
+
+    /// The first item drawn after "Show earlier": a page more.
+    static func earlier(than first: Int) -> Int { max(0, first - page) }
+
+    /// The fewest pages that draw the item at `index` (and all after it).
+    static func pages(toShow index: Int, count: Int) -> Int {
+        var pages = 1
+        while start(count: count, pages: pages) > max(0, index) { pages += 1 }
+        return pages
+    }
+}

@@ -247,7 +247,7 @@ final class AgentModel: ObservableObject {
     private func workerEnded() {
         modelPickerReplyInFlight = false
         answeringRoute = nil
-        replyText = [:]
+        clearReplies()
         abandonedHandsetReplyIDs = []
         tasks = PhoneTasks.ended(tasks)
     }
@@ -337,7 +337,9 @@ final class AgentModel: ObservableObject {
     }()
     @Published var speechState = "Starting Violet…"
     /// Active tasks (app builds and phone tasks), newest last, as reported by the voice bus.
-    @Published var tasks: [Int: [String: Any]] = [:]
+    @Published var tasks: [Int: [String: Any]] = [:] { didSet { tasksRevision &+= 1 } }
+    /// one more for each change of `tasks`: what is made from them (their cards in the chat) is kept until it moves
+    private(set) var tasksRevision = 0
     @Published var workspaceState = "Preparing the app workspace…"
     @Published var activity = "idle"
     enum TextTurnStatus: Equatable {
@@ -386,7 +388,16 @@ final class AgentModel: ObservableObject {
         }
         return .unavailable(deviceID: key)
     }
-    @Published var activeMirrorFrame: NSImage?
+    /// The phone's screen as the mirror last read it. It arrives about twice a second while the mirror is open, so
+    /// it is an object of its own that only the mirror watches (the whole window watches this model).
+    final class MirrorScreen: ObservableObject {
+        @Published var frame: NSImage?
+    }
+    let mirror = MirrorScreen()
+    var activeMirrorFrame: NSImage? {
+        get { mirror.frame }
+        set { mirror.frame = newValue }
+    }
     @Published var activeMirrorPackage: String?
     @Published var activeMirrorStatus = ""
     @Published var activeMirrorError: String?
@@ -474,10 +485,14 @@ final class AgentModel: ObservableObject {
         /// The workspace is ready and the builder has the request.
         var writing = false
         var cancelled = false
+        /// when it last showed a sign of life: a step, a tool it called, or more from the owner
+        var seen = Date()
         var backend: (ok: Bool, text: String, url: String?, revision: Int?)?
         var install: (ok: Bool, text: String, title: String?)?
     }
     var buildingApp: Bool { building != nil }
+    /// The agent's task that is the build under way, if it is one (a mission's build is not a task).
+    var buildingTask: Int? { building.flatMap { $0.mission == nil && !$0.cancelled ? $0.task : nil } }
     private var building: Build?
     private var pendingBuildLink: (label: String, url: String)?
     private var builderReply = ""
@@ -543,7 +558,34 @@ final class AgentModel: ObservableObject {
     /// assistant_turn carries only what the phone reported playing, which a late or
     /// lost play report over the relay cuts short or empties.
     /// Replies being spoken, by turn id, as the voice server streams them (`assistant_partial`).
+    /// Published at most every 80 ms (`replyLatest` has every word): a reply arrives a few characters at a time,
+    /// and the whole window is drawn again for each publish.
     @Published private(set) var replyText: [String: String] = [:]
+    private var replyLatest: [String: String] = [:]
+    private var replyFlush = StreamCoalescer()
+
+    /// More of a reply arrived: kept at once, shown with the next flush.
+    private func replyArrived(_ id: String, _ text: String) {
+        replyLatest[id] = text
+        guard replyFlush.changed() else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + StreamCoalescer.interval) { [weak self] in
+            guard let self, self.replyFlush.fire(), self.replyText != self.replyLatest else { return }
+            self.replyText = self.replyLatest
+        }
+    }
+
+    /// A reply is whole: its every word, taken from what arrived; the streamed copy goes at once.
+    private func takeReply(_ id: String) -> String? {
+        let full = replyLatest.removeValue(forKey: id)
+        if replyText[id] != nil { replyText.removeValue(forKey: id) }
+        return full
+    }
+
+    private func clearReplies() {
+        replyLatest = [:]
+        replyFlush.finish()
+        replyText = [:]
+    }
     /// The reply being written now, for the Mac to show as it arrives.
     var streamingReply: String? { replyText.values.first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } }
     /// The phone takes Violet's speech as µ-law (record 0x24, half the bytes of
@@ -1240,17 +1282,13 @@ final class AgentModel: ObservableObject {
         target.onBuildUpdate = { task, instruction in
             guard let self = current(), self.building?.task == task else { return }
             self.log("build \(task): more from the owner: \(instruction)")
+            self.building?.seen = Date()
             if self.useCodexBuilder && self.building?.running == true { self.builder?.say(instruction) }
             else { self.building?.request += "\n" + instruction }
         }
         target.onBuildCancel = { task in
             guard let self = current(), self.building?.task == task else { return }
-            self.building?.cancelled = true
-            if self.useCodexBuilder, self.builder?.activeTurn != nil { self.builder?.interrupt() }
-            else {
-                self.reapBuilder()
-                self.buildEnded(false)
-            }
+            self.cancelBuilding()
         }
         target.onFailed = { [weak self, weak target] why in
             guard let self, let target, self.started, self.phone != nil, self.agent === target else { return }
@@ -1374,10 +1412,10 @@ final class AgentModel: ObservableObject {
         buildReceiptGeneration = UUID()
         installedTaskApps.removeAll()
         let wasActive = textTurnStatus != .idle
-            || !replyText.isEmpty
+            || !replyLatest.isEmpty
             || !heard.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         heard = ""
-        replyText = [:]
+        clearReplies()
         pendingBuildLink = nil
         textTurnStatus = .idle
         typedChat.newChat()
@@ -1525,7 +1563,7 @@ final class AgentModel: ObservableObject {
         case "assistant_partial":
             if abandoned { break }
             let t = m["text"] as? String ?? ""
-            replyText["\(m["id"] ?? "")"] = t
+            replyArrived("\(m["id"] ?? "")", t)
             sendHandsetTranscript(user: false, text: t, final: false, messageID: handsetMessageID(for: m))
         case "assistant_turn":
             // Bro says by its text status when it is free; a worker is free now
@@ -1534,7 +1572,7 @@ final class AgentModel: ObservableObject {
             answeringRoute = nil
             let beforeFailure = VoiceTurnFailure.words(m)
             let heardText = (beforeFailure ?? m["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let full = (replyText.removeValue(forKey: "\(m["id"] ?? "")") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let full = (takeReply("\(m["id"] ?? "")") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let interrupted = m["interrupted"] as? Bool ?? false
             if interrupted && suppressInterruptedAssistantTurn && beforeFailure == nil {
                 suppressInterruptedAssistantTurn = false
@@ -1740,6 +1778,38 @@ final class AgentModel: ObservableObject {
         refreshLocalModels()
     }
 
+    /// Stop on the card of the agent's build task that is under way: that one build ends as the voice server's own
+    /// cancel ends it. Nothing else is torn down (stopBuilder is for leaving the phone).
+    func cancelBuild(task: Int) {
+        guard let b = building, b.mission == nil, b.task == task else { return }
+        log("build \(task): stopped from the Mac")
+        cancelBuilding()
+    }
+
+    /// The builder's turn is interrupted and ends the build, or there is no turn and it ends here.
+    private func cancelBuilding() {
+        guard let id = building?.id, building?.cancelled == false else { return }
+        building?.cancelled = true
+        // (the card loses its Stop key at once)
+        tasksRevision &+= 1
+        objectWillChange.send()
+        if useCodexBuilder, builder?.activeTurn != nil {
+            builder?.interrupt()
+            // a builder that does not answer the interrupt is let go, so the build still ends
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.interruptGrace) { [weak self] in
+                guard let self, self.building?.id == id else { return }
+                self.reapBuilder()
+                self.buildEnded(false)
+            }
+        } else {
+            reapBuilder()
+            buildEnded(false)
+        }
+    }
+    private static let interruptGrace: TimeInterval = 5
+    /// how long a task's build may show no sign of life before it is taken for hung
+    private static let quietLimit: TimeInterval = 20 * 60
+
     func stopBuilder() {
         accountCheck?.stop()
         accountCheck = nil
@@ -1853,6 +1923,7 @@ final class AgentModel: ObservableObject {
         builder.onProgress = { [weak self, weak builder] p in
             guard let self, let builder, self.builder === builder, let b = self.building else { return }
             self.log("builder: \(p)")
+            self.building?.seen = Date()
             if let m = b.mission {
                 var steps = self.missionSteps[m] ?? []
                 if steps.last != p { steps.append(p) }
@@ -1860,9 +1931,12 @@ final class AgentModel: ObservableObject {
             } else { self.agent.buildProgress(b.task, p) }
         }
         builder.onTool = { [weak self, weak builder] tool, args, done in
-            guard let self, let builder, self.builder === builder, self.building?.running == true else {
+            // (a build that was stopped installs and deploys nothing more while its turn winds down)
+            guard let self, let builder, self.builder === builder, self.building?.running == true,
+                  self.building?.cancelled == false else {
                 return done(["success": false, "contentItems": [["type": "inputText", "text": "The build ended."]]])
             }
+            self.building?.seen = Date()
             if tool == "get_github_app" {
                 let repo = args["repo"] as? String ?? ""
                 if let b = self.building { self.agent.buildProgress(b.task, "Fetching \(repo) from GitHub.") }
@@ -2103,6 +2177,7 @@ final class AgentModel: ObservableObject {
         }
         worker.onProgress = { [weak self, weak worker] detail in
             guard let self, let worker, self.localBuilder === worker, let task = self.building?.task else { return }
+            self.building?.seen = Date()
             self.agent.buildProgress(task, detail)
         }
         worker.onInstall = { [weak self, weak worker] name, title, path in
@@ -2719,6 +2794,8 @@ final class AgentModel: ObservableObject {
                 guard self.building?.id == build.id else { return }
                 self.building?.writing = true
                 self.limit(build.id, minutes: 15, writing: true, "The build reached its time limit.")
+                self.building?.seen = Date()
+                self.watchQuiet(build.id)
                 self.runBuild(build.id)
             }
         }
@@ -2739,6 +2816,23 @@ final class AgentModel: ObservableObject {
             self.builderReply = why
             self.buildEnded(false)
         }
+    }
+
+    /// A task's build has no fixed limit (a long one that keeps working is left to work): it ends when it has shown
+    /// no sign of life for twenty minutes, so one that hangs does not hold up every build behind it. Each step, each
+    /// tool it calls and each word more from the owner moves the limit on.
+    private func watchQuiet(_ id: UUID) {
+        guard let b = building, b.id == id, b.mission == nil else { return }
+        let left = b.seen.addingTimeInterval(Self.quietLimit).timeIntervalSinceNow
+        guard left <= 0 else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + left + 1) { [weak self] in self?.watchQuiet(id) }
+            return
+        }
+        log("build \(b.task): nothing from the builder for \(Int(Self.quietLimit / 60)) minutes")
+        builderReply = "The build stopped responding, so it was ended. Try it again."
+        // (a task's builder is kept for the next build: not one that hung)
+        reapBuilder()
+        if building?.id == id { buildEnded(false) }
     }
 
     private func runBuild(_ id: UUID) {
@@ -3530,7 +3624,7 @@ final class AgentModel: ObservableObject {
                     self.modelPickerReplyInFlight = false
                     self.answeringRoute = nil
                     self.modelNotice = self.modelDecision.notice(final)
-                    let words = (self.replyText.removeValue(forKey: "") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let words = (self.takeReply("") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                     self.lines.append(Line(user: false, text: [words, final].filter { !$0.isEmpty }.joined(separator: "\n\n")))
                     self.handsetHeld = self.typedChat.lastFailure?.holdsQueue == true
                     self.finishHandsetText(turn.id, error: final)
@@ -3924,7 +4018,7 @@ final class AgentModel: ObservableObject {
                     // Replacing the worker also invalidates every queued callback from the old chat.
                     resetVoiceBackend(to: backendKind)
                     heard = ""
-                    replyText = [:]
+                    clearReplies()
                     if backendKind == .bro { startBro() }
                     else { startVoiceModels() }
                 }
@@ -4895,9 +4989,10 @@ final class AgentModel: ObservableObject {
             let dw = obs["displayWidth"] as? Int ?? 720
             let dh = obs["displayHeight"] as? Int ?? 1600
             activeMirrorFrame = img
-            if let pkg { activeMirrorPackage = pkg }
-            activeMirrorError = nil
-            activeMirrorStatus = ""
+            // (said only when they change: each frame would otherwise draw the whole window again)
+            if let pkg, pkg != activeMirrorPackage { activeMirrorPackage = pkg }
+            if activeMirrorError != nil { activeMirrorError = nil }
+            if !activeMirrorStatus.isEmpty { activeMirrorStatus = "" }
             return (img, pkg, dw, dh, nil)
         }
         let err = obs["errorCode"] as? String ?? obs["reason"] as? String ?? "Screen unavailable"

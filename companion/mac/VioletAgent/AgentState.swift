@@ -40,8 +40,6 @@ struct ConversationState {
     var failures = 0
     /// signed in to ChatGPT (nil: not known yet)
     var chatGPT: Bool?
-    /// the phone's screen as it is now (its mirror), when the Mac has it: a build shows it beside its steps
-    var screen: NSImage?
     /// the paired phone's synced or cached app inventory, used to reconcile Your apps across relaunches and chat switches
     var phoneApps: PhoneAppInventory = .unpaired
     /// the paired phone's app workspace, used to find local shareable artifacts for installed apps
@@ -82,8 +80,8 @@ struct LiveRun: Equatable {
 }
 
 
-struct ConversationItem: Identifiable {
-    enum Kind {
+struct ConversationItem: Identifiable, Equatable {
+    enum Kind: Equatable {
         case message(user: Bool, text: String, linkURL: String?, linkLabel: String?)
         case run(seconds: Double, steps: [String], stopped: Bool)
         case build(BuildCardState)
@@ -125,12 +123,52 @@ struct BuildCardState: Equatable {
     var file: URL?
     /// the paired phone key this build belongs to, if scoped to a specific device
     var deviceID: String? = nil
+    /// an app (false: something else the agent did on the phone: it has its card in the chat and no page)
+    var isApp = true
+    /// its name as read with the phone's apps in hand (nil: read from the title alone)
+    var known: BuildName.Named? = nil
+
+    private var naming: BuildName.Named { known ?? BuildNames.of(title) }
+    /// What it is called wherever it is named: the app's name. The title of a build the chat agent handed over is
+    /// the agent's whole brief; the title stays what builds are matched by.
+    var name: String { isApp ? naming.name : (BuildName.isName(title) ? title : BuildName.short(title)) }
+    /// What heads its card and its page, where what was asked is written out underneath: a build with no name to
+    /// be found is not headed with the first words of what follows.
+    var heading: String {
+        guard asked != nil, !isApp || (naming.package == nil && naming.name.hasSuffix("…")) else { return name }
+        return isApp ? "New app" : "Phone task"
+    }
+    /// what was asked for, when the title is that and not a name
+    var asked: String? { (isApp ? naming.asked : !BuildName.isName(title)) ? title : nil }
+    /// which app it is a build of: tries at the same app share it
+    var app: String? { isApp ? BuildName.key(appName: appName, named: naming) : nil }
+    /// it failed or was stopped
+    var needsYou: Bool { status == .failed || status == .stopped }
 
     static func == (a: Self, b: Self) -> Bool {
-        a.title == b.title && a.status == b.status && a.position == b.position && a.detail == b.detail && a.steps == b.steps
+        a.isApp == b.isApp && a.known == b.known && a.title == b.title && a.status == b.status && a.position == b.position && a.detail == b.detail && a.steps == b.steps
             && a.seconds == b.seconds && a.started == b.started && a.canStop == b.canStop && a.retryLabel == b.retryLabel
             && a.code == b.code && a.installed == b.installed && a.appName == b.appName && a.file == b.file
             && a.deviceID == b.deviceID && a.macPlan == b.macPlan
+    }
+}
+
+/// The names read out of builds' titles, kept: a title is a brief of a thousand characters and is asked for its name
+/// every time a row, a card or a tile is drawn.
+enum BuildNames {
+    private static var kept: [String: BuildName.Named] = [:]
+
+    static func of(_ title: String) -> BuildName.Named {
+        if let named = kept[title] { return named }
+        let named = BuildName.of(title)
+        if kept.count > 400 { kept.removeAll() }
+        kept[title] = named
+        return named
+    }
+
+    /// the apps a phone has, for reading a name with them in hand
+    static func known(on tenant: AgentModel) -> [BuildName.Known] {
+        tenant.phoneAppsInventory.installedCustomApps.map { BuildName.Known(package: $0.name, title: PhoneAppCatalog.displayLabel(for: $0)) }
     }
 }
 
@@ -158,6 +196,8 @@ struct ConversationActions {
     /// Opens an app by its name on the phone with this key (nil: the phone shown now).
     var openApp: (String, String?) -> Void = { _, _ in }
     var stopBuild: (String) -> Void = { _ in }
+    /// builds that were dismissed: what this Mac kept on disk for them can go
+    var forgetBuilds: ([String]) -> Void = { _ in }
     /// Returns whether it started. Otherwise it could only be asked for again: that is in the message field.
     var retryBuild: (String) -> Bool = { _ in false }
     var approve: (String, Bool) -> Void = { _, _ in }
@@ -348,6 +388,8 @@ final class UnifiedConversationObserver: ObservableObject {
             mac.$status.sink { [weak self] _ in self?.objectWillChange.send() },
             mac.$settledID.sink { [weak self] _ in self?.objectWillChange.send() },
             Emulator.shared.$state.removeDuplicates().sink { [weak self] _ in self?.objectWillChange.send() },
+            // the source a build is writing was read again (off the main thread) and differs
+            NotificationCenter.default.publisher(for: SourcePeek.changed).sink { [weak self] _ in self?.objectWillChange.send() },
         ]
         hostSub = host.$tenants.sink { [weak self] tenants in
             self?.bindTenants(tenants)
@@ -395,6 +437,34 @@ final class UnifiedConversationObserver: ObservableObject {
     }
 }
 
+/// A phone's tasks as cards in the chat, made again only when its tasks change. The window asks for them every time
+/// it is drawn (each word of a reply, each publish of any model), and making them reads every step of every task and
+/// looks on disk for each installed app's file.
+enum TaskCards {
+    private static var kept: [ObjectIdentifier: (revision: Int, key: String, phone: String?, apps: Int, building: Int?, items: [ConversationItem])] = [:]
+
+    static func of(_ tenant: AgentModel, key: String) -> [ConversationItem] {
+        let id = ObjectIdentifier(tenant), phone = tenant.phone?.key
+        // (a build is named with the phone's apps in hand: when their number changes the names are read again)
+        let apps = tenant.phoneAppsInventory.apps.count
+        // (the task that is the build under way has the Stop key)
+        let building = tenant.buildingTask
+        if let k = kept[id], k.revision == tenant.tasksRevision, k.key == key, k.phone == phone, k.apps == apps,
+           k.building == building { return k.items }
+        let known = BuildNames.known(on: tenant)
+        var items: [ConversationItem] = []
+        for (n, task) in tenant.tasks {
+            guard var card = LiveConversation.card(task, building: tenant.buildingApp, known: known) else { continue }
+            card.deviceID = phone
+            card.canStop = n == building && (card.status == .running || card.status == .queued)
+            let started = (task["started"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date()
+            items.append(ConversationItem(id: BuildCardID.task(key, n), at: started, kind: .build(card)))
+        }
+        kept[id] = (tenant.tasksRevision, key, phone, apps, building, items)
+        return items
+    }
+}
+
 /// The unified conversation across the Mac app, bundled emulator, and paired physical Violet phone(s).
 
 struct LiveConversation: View {
@@ -408,23 +478,24 @@ struct LiveConversation: View {
     @ObservedObject private var host = AppDelegate.shared
 
     let discreet: Bool
-    @Binding var draft: String
+    /// what is being written: held, not observed, so a keystroke does not build the conversation again
+    let draft: DraftStore
     let pair: () -> Void
     @State private var addingModel = false
 
-    init(model: AgentModel, discreet: Bool, draft: Binding<String>, pair: @escaping () -> Void) {
+    init(model: AgentModel, discreet: Bool, draft: DraftStore, pair: @escaping () -> Void) {
         self.model = model
         self.mac = model.typedChat
         self.ledger = ConversationLedger.of(model)
         self.chats = ChatStore.of(model)
         self.observer = UnifiedConversationObserver.of(model.host)
         self.discreet = discreet
-        self._draft = draft
+        self.draft = draft
         self.pair = pair
     }
 
     var body: some View {
-        AgentShell(state: state, actions: actions, chats: chats, draft: $draft, phone: sidebarPhone, pair: pair) {
+        AgentShell(state: state, actions: actions, chats: chats, draft: draft, phone: sidebarPhone, pair: pair) {
             if let phone = model.phone { PhoneDetails(model: model, phone: phone, pair: pair) }
         }
         .sheet(isPresented: $addingModel) { AddModelSheet(model: model, close: { addingModel = false }) }
@@ -511,7 +582,6 @@ struct LiveConversation: View {
         s.queued = ledger.queued
         s.settledID = ledger.settledID
         s.models = models
-        s.screen = model.activeMirrorFrame
         s.phoneApps = model.phoneAppsInventory
         s.appsWorkspace = model.workspace
         let provider = ModelProvider(rawValue: model.backendKind.rawValue) ?? .local
@@ -624,7 +694,9 @@ struct LiveConversation: View {
         a.stopBuild = { id in
             if mac.builds.contains(where: { $0.id == id }) { mac.stopBuild(id) }
             else if let (phone, number) = mission(id) { phone.stopMission(number) }
+            else if let (phone, number) = buildTask(id) { phone.cancelBuild(task: number) }
         }
+        a.forgetBuilds = { mac.discardBuilds($0) }
         a.addModel = { addingModel = true }
         a.pickModel = { id in
             let kind = AgentModelChoices.pickActionBackend(for: id)
@@ -640,13 +712,14 @@ struct LiveConversation: View {
                 } else if b.phoneKey == nil {
                     mac.build(title: b.title, brief: b.brief, phoneKey: targetPhoneKey, install: install)
                 } else {
-                    draft = "Try building \(b.title) again"
+                    draft.add("Try building \(BuildNames.of(b.title).name) again")
                     return false
                 }
             } else if let (phone, number) = mission(id) {
                 phone.retryMission(number)
-            } else if let title = cardTitle(id) {
-                draft = "Try building \(title) again"
+            } else if let name = cardName(id) {
+                // (by the app's name: the title of a build handed over is the agent's whole brief)
+                draft.add("Try building \(name) again")
                 return false
             }
             return true
@@ -663,10 +736,21 @@ struct LiveConversation: View {
         return nil
     }
 
-    private func cardTitle(_ id: String) -> String? {
+    /// The phone and the agent's task a card's button is about.
+    private func buildTask(_ id: String) -> (AgentModel, Int)? {
         for phone in model.host.tenants.values {
             guard let key = phone.phone?.key else { continue }
-            for (n, task) in phone.tasks where BuildCardID.task(key, n) == id { return task["goal"] as? String }
+            for n in phone.tasks.keys where BuildCardID.task(key, n) == id { return (phone, n) }
+        }
+        return nil
+    }
+
+    private func cardName(_ id: String) -> String? {
+        for phone in model.host.tenants.values {
+            guard let key = phone.phone?.key else { continue }
+            for (n, task) in phone.tasks where BuildCardID.task(key, n) == id {
+                return Self.card(task, building: false, known: BuildNames.known(on: phone))?.name
+            }
         }
         return nil
     }
@@ -745,12 +829,7 @@ struct LiveConversation: View {
                     kind: .run(seconds: run.seconds, steps: run.steps, stopped: run.stopped)
                 ))
             }
-            for (id, task) in tenant.tasks {
-                guard var card = Self.card(task, building: tenant.buildingApp) else { continue }
-                card.deviceID = tenant.phone?.key
-                let started = (task["started"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date()
-                items.append(ConversationItem(id: BuildCardID.task(tenantKey, id), at: started, kind: .build(card)))
-            }
+            items.append(contentsOf: TaskCards.of(tenant, key: tenantKey))
             for job in tenant.missionBuilds {
                 var card = Self.card(job)
                 card.deviceID = tenant.phone?.key
@@ -819,7 +898,7 @@ struct LiveConversation: View {
     }
 
     /// A task from the voice server: builds get the stages; phone tasks a shorter card.
-    static func card(_ task: [String: Any], building: Bool) -> BuildCardState? {
+    static func card(_ task: [String: Any], building: Bool, known: [BuildName.Known] = []) -> BuildCardState? {
         let goal = (task["goal"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !goal.isEmpty else { return nil }
         let statusText = task["status"] as? String ?? ""
@@ -830,7 +909,7 @@ struct LiveConversation: View {
             let said = actions.compactMap { ($0["result"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
             return said.last ?? (step["what"] as? String)
-        }
+        }.suffix(StepFold.kept).map { $0 }   // (a builder reports every tool it calls: the latest are enough here)
         let status: BuildCardState.Status
         switch statusText {
         case "running": status = .running
@@ -841,8 +920,11 @@ struct LiveConversation: View {
         }
         let installedApp = InstalledAppReceipt(task: task)
         let ms = task["ms"] as? Double ?? (task["ms"] as? Int).map(Double.init)
-        return BuildCardState(
-            title: installedApp?.title ?? (goal.prefix(1).uppercased() + goal.dropFirst()),
+        let title = installedApp?.title ?? (goal.prefix(1).uppercased() + goal.dropFirst())
+        // the voice server says what kind of task it is: only a build is an app (one that does not say is, as before)
+        let isApp = (task["kind"] as? String).map { $0 == "build" } ?? true
+        var card = BuildCardState(
+            title: title,
             status: status,
             position: status == .done ? 4 : stage(detail + " " + steps.joined(separator: " ")),
             detail: status == .running ? detail : (result.isEmpty ? detail : result),
@@ -854,6 +936,9 @@ struct LiveConversation: View {
             installed: installedApp != nil,
             appName: installedApp?.name,
             file: installedApp?.artifactURL)
+        card.isApp = isApp || installedApp != nil
+        if card.isApp, !known.isEmpty, !BuildName.isName(title) { card.known = BuildName.of(title, known: known) }
+        return card
     }
 
     /// A build handed over by the phone's Missions app.
@@ -894,7 +979,7 @@ struct MacConversation: View {
     @ObservedObject private var chats = ChatStore.forSupport(AppDelegate.shared.support)
     @ObservedObject private var onboarding = AppDelegate.shared.onboarding
     @ObservedObject private var host = AppDelegate.shared
-    @State private var draft = ""
+    @State private var draft = DraftStore()
     let pair: () -> Void
 
     /// Local models alone were chosen at setup: ChatGPT does not answer here, and nothing asks for it. What stands
@@ -909,7 +994,7 @@ struct MacConversation: View {
     }
 
     var body: some View {
-        AgentShell(state: state, actions: actions, chats: chats, draft: $draft, phone: nil, pair: pair) {
+        AgentShell(state: state, actions: actions, chats: chats, draft: draft, phone: nil, pair: pair) {
             Text("No phone paired yet. Until it is, ChatGPT answers from this Mac, on your plan.")
                 .font(Violet.text(13.5)).foregroundStyle(Violet.inkSoft)
         }
@@ -1070,14 +1155,40 @@ struct AddModelSheet: View {
 }
 
 
-/// The newest source file the builder wrote in the phone's app workspace since a build began, read at most once a
-/// second (the view asks for it on every redraw).
+/// The newest source file the builder wrote in the phone's app workspace since a build began. The window asks for it
+/// every time it is drawn: it gets what was last read, at once. The folder is walked off the main thread, at most
+/// once a second, and `changed` is posted when the source differs, so the window is drawn again with it.
 enum SourcePeek {
-    private static var cache: (key: String, at: Date, text: String?)?
+    static let changed = Notification.Name("SourcePeek.changed")
+    /// what was last read, for each folder asked about (two phones can each have a build being written)
+    private static var cache: [String: (at: Date, text: String?)] = [:]
+    /// the folders being walked now
+    private static var reading: Set<String> = []
+    private static let queue = DispatchQueue(label: "violet.source-peek", qos: .utility)
 
+    /// Main thread only.
     static func newest(in folder: URL, since: Date) -> String? {
         let key = folder.path + "\(since.timeIntervalSince1970)"
-        if let c = cache, c.key == key, Date().timeIntervalSince(c.at) < 1 { return c.text }
+        let now = Date()
+        let kept = cache[key]
+        if let kept, now.timeIntervalSince(kept.at) < 1 { return kept.text }
+        if reading.insert(key).inserted {
+            queue.async {
+                let text = read(folder, since: since)
+                DispatchQueue.main.async {
+                    reading.remove(key)
+                    let was = cache[key]?.text
+                    // (a build that ended is asked about no more: what was read for it goes)
+                    cache = cache.filter { Date().timeIntervalSince($0.value.at) < 30 }
+                    cache[key] = (Date(), text)
+                    if text != was { NotificationCenter.default.post(name: changed, object: nil) }
+                }
+            }
+        }
+        return kept?.text
+    }
+
+    private static func read(_ folder: URL, since: Date) -> String? {
         let fm = FileManager.default
         var best: (URL, Date)?
         if let walk = fm.enumerator(at: folder, includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey],
@@ -1090,11 +1201,7 @@ enum SourcePeek {
                 if best == nil || date > best!.1 { best = (url, date) }
             }
         }
-        var text: String?
-        if let (url, _) = best, let source = try? String(contentsOf: url, encoding: .utf8) {
-            text = "// \(url.lastPathComponent)\n" + source
-        }
-        cache = (key, Date(), text)
-        return text
+        guard let (url, _) = best, let source = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        return "// \(url.lastPathComponent)\n" + source
     }
 }

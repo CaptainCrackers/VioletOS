@@ -12,6 +12,8 @@ struct PhoneMirrorView: View {
     @State private var dragCurrent: CGPoint?
     @State private var tapPulse: (point: CGPoint, id: UUID)?
     @State private var streamLoopID = UUID()
+    /// the phone's screen as last read: taken from the model's mirror, which only this view watches
+    @State private var frame: NSImage?
 
     var body: some View {
         VStack(spacing: 10) {
@@ -21,7 +23,7 @@ struct PhoneMirrorView: View {
                     RoundedRectangle(cornerRadius: 24, style: .continuous)
                         .fill(Color(red: 0.08, green: 0.08, blue: 0.09))
 
-                    if let frame = model.activeMirrorFrame {
+                    if let frame {
                         Image(nsImage: frame)
                             .resizable()
                             .interpolation(.high)
@@ -141,7 +143,7 @@ struct PhoneMirrorView: View {
                 .accessibilityIdentifier("phone_mirror.live_toggle")
             }
 
-            if let err = model.activeMirrorError, model.activeMirrorFrame != nil {
+            if let err = model.activeMirrorError, frame != nil {
                 Text(err.contains("not on screen") ? "Phone screen asleep/locked — unlock phone to resume live control." : err)
                     .font(.caption)
                     .foregroundStyle(VioletPalette.vermilion)
@@ -153,6 +155,7 @@ struct PhoneMirrorView: View {
             }
         }
         .environment(\.colorScheme, .light)
+        .onReceive(model.mirror.$frame) { frame = $0 }
         .task(id: "\(targetApp?.name ?? "_screen_")-\(model.online)") {
             await runLoop()
         }

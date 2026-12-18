@@ -25,7 +25,9 @@ final class MacChat: ObservableObject {
                                 workspace: AppDelegate.shared.support.appendingPathComponent("mac-chat"))
 
     /// the current chat's words, kept on disk so quitting the app never loses them
-    @Published private(set) var lines: [Line] = [] { didSet { if lines != oldValue { saveLines(); onConversationChanged?(lines) } } }
+    @Published private(set) var lines: [Line] = [] {
+        didSet { itemsCache = nil; if lines != oldValue { saveLines(); onConversationChanged?(lines) } }
+    }
     var onConversationChanged: (([Line]) -> Void)?
     /// the ChatGPT account this Mac is signed in with (its email), once ChatGPT has started
     @Published private(set) var account: String?
@@ -94,6 +96,9 @@ final class MacChat: ObservableObject {
     /// the last whole message of a reply someone else shows
     private var asked: String?
     private var partial: [String: String] = [:]
+    /// the answer being streamed, and the one flush owed to the window for it
+    private var streamItem: String?
+    private var streamFlush = StreamCoalescer()
     private var turnTools: Set<String> = []
     private var turnLineIDs: [String] = []
     private var signingIn: ChatGPTSignIn?
@@ -250,15 +255,21 @@ final class MacChat: ObservableObject {
         c.onDelta = { [weak self] item, delta in
             guard let self, self.codex === c else { return }
             self.partial[item, default: ""] += delta
-            // the build line is for the app, not for reading: it never shows while the answer streams
-            let shown = Self.split(self.partial[item] ?? "").text
-            if let listener = self.listener { listener(shown, nil, false); return }
-            self.thinking = nil
-            self.streaming = shown
+            self.streamItem = item
+            // the words arrive a few characters at a time: they reach the window at most every 80 ms, as they stand then
+            guard self.streamFlush.changed() else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + StreamCoalescer.interval) { [weak self] in
+                guard let self else { return }
+                // ChatGPT was replaced meanwhile: this flush is void, and the next words ask for their own
+                guard self.codex === c else { self.streamFlush.finish(); return }
+                self.flushStream()
+            }
         }
         c.onMessage = { [weak self] item, text in
             guard let self, self.codex === c else { return }
+            // the whole message is here: it stands at once, and a flush still owed has nothing to add
             self.partial.removeValue(forKey: item)
+            self.streamFlush.finish()
             let suppressProposal = Self.shouldSuppressProposal(forInvokedTools: self.turnTools)
             if self.listener != nil {
                 // the whole answer goes when the turn ends: a message before a tool call is not the last one
@@ -391,10 +402,25 @@ final class MacChat: ObservableObject {
     }
 
     /// The only way a turn ends: its listener hears, what was streamed is kept, and the queue goes on or is held.
+    /// The streamed words as they stand now, shown (the flush `onDelta` asked for).
+    private func flushStream() {
+        guard streamFlush.fire(), let item = streamItem, let words = partial[item] else { return }
+        // the build line is for the app, not for reading: it never shows while the answer streams
+        let shown = Self.split(words).text
+        if let listener { listener(shown, nil, false); return }
+        thinking = nil
+        streaming = shown
+    }
+
     private func endTurn(_ why: ChatTurn.End, saying: String = "", failed: Bool = false) {
         turnTools.removeAll()
         turnLineIDs.removeAll()
-        let words = partial.values.first, left = streaming, heard = listener, whole = asked, began = turn.began
+        // a stream that ends without its message keeps what came, to the last word (not only what was shown)
+        let owed = streamFlush.pending ? streamItem.flatMap { partial[$0] }.map { Self.split($0).text } : nil
+        let words = partial.values.first, left = listener == nil ? owed ?? streaming : streaming
+        let heard = listener, whole = asked, began = turn.began
+        streamFlush.finish()
+        streamItem = nil
         partial = [:]
         asked = nil
         listener = nil
@@ -716,6 +742,8 @@ final class MacChat: ObservableObject {
         let brief: String
         let started: Date
         let folder: URL
+        /// when it last stopped running (done, failed or stopped): how long it took is counted to here
+        var ended: Date? = nil
         var steps: [String] = []
         var detail = "Starting the writer"
         var status: BuildCardState.Status = .running
@@ -732,9 +760,12 @@ final class MacChat: ObservableObject {
         var phoneKey: String? = nil
         /// pre-built binary path so handOff and installMacApp never run MacAppBuild.run twice
         var builtBinary: URL? = nil
+        /// a later build of the same app is done: the folder this one was written in is gone, and it is not put on
+        /// a phone after the newer one
+        var superseded = false
     }
 
-    @Published private(set) var builds: [MacBuild] = []
+    @Published private(set) var builds: [MacBuild] = [] { didSet { itemsCache = nil } }
     private var writers: [String: Codex] = [:]
 
     /// installs a checked app on a paired phone: name, title, the folder it was written in, optional pre-built binary, and callback
@@ -780,6 +811,7 @@ final class MacChat: ObservableObject {
         )
         builds.append(b)
         installers[id] = install
+        made.insert(folder.lastPathComponent)
 
         let template = AppDelegate.shared.workspaceTemplate
         let repo = AppDelegate.shared.repo
@@ -803,6 +835,7 @@ final class MacChat: ObservableObject {
                 }
 
                 // Copy workspaceTemplate and load writer instructions off @MainActor.
+                self.busy.insert(id)
                 let prepared: Result<WriterContext, Error> = await Task.detached(priority: .userInitiated) {
                     do {
                         let fm = FileManager.default
@@ -846,6 +879,7 @@ final class MacChat: ObservableObject {
                         return .failure(error)
                     }
                 }.value
+                self.free(id)
 
                 guard let buildState = self.builds.first(where: { $0.id == id }), buildState.status == .running else {
                     self.finishBuildQueueSlot(id)
@@ -897,10 +931,12 @@ final class MacChat: ObservableObject {
                 \(ctx.example)
                 """, tools: [], sandbox: "read-only", effort: "high", fast: false)
                 c.onActivity = { [weak self] a in
+                    self?.seen[id] = Date()
                     if a == "thinking" { self?.updateBuild(id) { if $0.code.isEmpty { $0.detail = "Thinking it through" } } }
                 }
                 c.onDelta = { [weak self] _, delta in
                     guard let self else { return }
+                    self.seen[id] = Date()
                     self.pendingCode[id, default: ""] += delta
                     guard self.flushing.insert(id).inserted else { return }
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in self?.flushCode(id) }
@@ -941,6 +977,8 @@ final class MacChat: ObservableObject {
                         return
                     }
                     self.updateBuild(id) { $0.detail = "Thinking it through" }
+                    self.seen[id] = Date()
+                    self.watchQuiet(id)
                     c?.say("Write this app: \(title). \(brief)")
                 })
             }
@@ -961,6 +999,10 @@ final class MacChat: ObservableObject {
     private func flushCode(_ id: String) {
         flushing.remove(id)
         guard let more = pendingCode.removeValue(forKey: id), !more.isEmpty else { return }
+        // far more than an app is: only a writer that does not stop reaches it
+        if let b = builds.first(where: { $0.id == id }), b.status == .running, b.code.utf8.count + more.utf8.count > Self.mostCode {
+            return endRunaway(id, "The writer didn’t stop writing, so this was ended. Try again.")
+        }
         updateBuild(id) { b in
             if b.code.isEmpty {
                 b.detail = "Writing main.py"
@@ -997,11 +1039,16 @@ final class MacChat: ObservableObject {
         }.value
         updateBuild(id) { b in
             b.code = source
-            if !b.steps.contains(where: { $0.hasPrefix("Wrote it") }) { b.steps.append("Wrote it: \(lines) lines of Python") }
+            // written again after a fix: the step says what stands now
+            if let i = b.steps.firstIndex(where: { $0.hasPrefix("Wrote it") }) { b.steps[i] = "Wrote it: \(lines) lines of Python" }
+            else { b.steps.append("Wrote it: \(lines) lines of Python") }
             b.detail = "Checking it on this Mac"
             b.position = 3
         }
+        seen[id] = Date()
+        busy.insert(id)
         let built = await MacAppBuild.run(b.name, in: b.folder)
+        free(id)
         guard builds.first(where: { $0.id == id })?.status == .running else {
             finishWriter(id)
             finishBuildQueueSlot(id)
@@ -1011,6 +1058,7 @@ final class MacChat: ObservableObject {
             if b.fixes < 2, let writer = writers[id] {
                 // the error goes back to the writer once or twice: it answers with the whole file again
                 updateBuild(id) { b in b.fixes += 1; b.code = ""; b.steps.append("Fixing what the check found"); b.detail = "Fixing it" }
+                seen[id] = Date()
                 writer.say("The build failed with this. Answer with the corrected main.py only.\n\n\(built.error)")
                 return
             }
@@ -1027,6 +1075,8 @@ final class MacChat: ObservableObject {
         var installBinaryURL = builtURL
         if let key = b.phoneKey ?? AppDelegate.shared.shownPhone?.key,
            let targetWorkspace = AppDelegate.shared.tenants[key]?.workspace {
+            busy.insert(id)
+            defer { free(id) }
             do {
                 let synced = try await AppBuildDeployPipeline.syncBuiltAppToWorkspace(
                     name: b.name,
@@ -1099,13 +1149,13 @@ final class MacChat: ObservableObject {
     }
 
     private var handed: Set<String> = []
-    private var inFlightHandOff: Set<String> = []
+    private var inFlightHandOff: Set<String> = [] { didSet { itemsCache = nil } }
 
     /// Installs the apps checked here before a phone was paired, once each.
     /// Marks `handed` only after install succeeds (Red-Team #12).
     func handOff(_ install: @escaping Installer, phoneKey: String? = nil) {
-        for b in builds where b.status == .done && !b.installed && !handed.contains(b.id) && !inFlightHandOff.contains(b.id)
-            && (b.phoneKey == nil || b.phoneKey == phoneKey) {
+        for b in builds where b.status == .done && !b.installed && !b.superseded && !handed.contains(b.id)
+            && !inFlightHandOff.contains(b.id) && (b.phoneKey == nil || b.phoneKey == phoneKey) {
             inFlightHandOff.insert(b.id)
             let id = b.id
             let builtBinary = b.builtBinary ?? b.folder.appendingPathComponent("target/python/\(b.name)")
@@ -1135,16 +1185,120 @@ final class MacChat: ObservableObject {
     func stopBuild(_ id: String) {
         // Already on its way to the phone, which installs it.
         guard !inFlightHandOff.contains(id) else { return }
+        // Only a build that waits or runs: one that has ended keeps how it ended.
+        guard let b = builds.first(where: { $0.id == id }), b.status == .running || b.status == .queued else { return }
         let writer = writers.removeValue(forKey: id)
         writer?.interrupt()
         writer?.stop()
+        pendingCode[id] = nil
         finishBuildQueueSlot(id)
         updateBuild(id) { $0.status = .stopped; $0.detail = "Stopped." }
     }
 
+    // MARK: a build that hangs, and what a build leaves behind
+
+    /// when each running build last showed a sign of life: the writer thinking or writing, or a check starting
+    private var seen: [String: Date] = [:]
+    /// how long the writer may be silent before the build is taken for hung
+    private static let quietLimit: TimeInterval = 15 * 60
+    /// the most of one app's source that is kept as it streams in
+    private static let mostCode = 400_000
+
+    /// A build has no fixed limit: it ends when its writer has been silent for fifteen minutes, so one that hangs
+    /// does not hold the Mac's one build slot for ever. Not while it is on its way to a phone, which ends it.
+    private func watchQuiet(_ id: String) {
+        guard let b = builds.first(where: { $0.id == id }), b.status == .running, let last = seen[id] else {
+            seen[id] = nil
+            return
+        }
+        let left = last.addingTimeInterval(Self.quietLimit).timeIntervalSinceNow
+        guard left <= 0, !inFlightHandOff.contains(id) else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + (left > 0 ? left + 1 : 30)) { [weak self] in self?.watchQuiet(id) }
+            return
+        }
+        endRunaway(id, "The writer stopped responding, so this was ended. Try again.")
+    }
+
+    /// Ends a build whose writer hung or would not stop, as failed.
+    private func endRunaway(_ id: String, _ why: String) {
+        guard builds.first(where: { $0.id == id })?.status == .running, !inFlightHandOff.contains(id) else { return }
+        let writer = writers.removeValue(forKey: id)
+        writer?.interrupt()
+        writer?.stop()
+        pendingCode[id] = nil
+        seen[id] = nil
+        finishBuildQueueSlot(id)
+        updateBuild(id) { $0.status = .failed; $0.detail = why }
+    }
+
+    /// where each build's folder is made, beside the phone workspaces
+    private var buildsFolder: URL { workspace.deletingLastPathComponent().appendingPathComponent("mac-builds") }
+    /// the folders made there since the app started, by name: the only ones ever deleted
+    private var made: Set<String> = []
+    /// builds with work under way in their folder (the template being copied, the check): a folder is not deleted
+    /// under it, but as that work ends
+    private var busy: Set<String> = []
+    private var leaving: Set<String> = []
+
+    private func free(_ id: String) {
+        busy.remove(id)
+        if leaving.remove(id) != nil, let b = builds.first(where: { $0.id == id }) { discard(b) }
+    }
+
+    /// Deletes the folder a build was written in, once the build has left the lists (dismissed, or passed by a later
+    /// build of the same app). Only a folder this app made for a build since it started, directly under mac-builds;
+    /// never one a build still waits, runs or is being installed from.
+    private func discard(_ b: MacBuild) {
+        guard b.status != .running, b.status != .queued, !inFlightHandOff.contains(b.id) else { return }
+        guard !busy.contains(b.id) else { leaving.insert(b.id); return }
+        let folder = b.folder.standardizedFileURL
+        guard made.contains(folder.lastPathComponent),
+              folder.deletingLastPathComponent().path == buildsFolder.standardizedFileURL.path else { return }
+        // a send to the phone that is still open (waiting, offered, on its way) installs the file from this folder
+        let inside = folder.path + "/"
+        let sending = AppDelegate.shared.promotionService.activePromotions.contains {
+            guard let path = $0.artifactPath else { return false }
+            return URL(fileURLWithPath: path).standardizedFileURL.path.hasPrefix(inside)
+        }
+        guard !sending else { return }
+        made.remove(folder.lastPathComponent)
+        installers[b.id] = nil
+        pendingCode[b.id] = nil
+        seen[b.id] = nil
+        DispatchQueue.global(qos: .utility).async { try? FileManager.default.removeItem(at: folder) }
+    }
+
+    /// The builds you dismissed (their cards stay in the chat, where each can be tried again, which writes it anew):
+    /// the folders they were written in go. Only builds that failed or were stopped.
+    func discardBuilds(_ ids: [String]) {
+        for b in builds where ids.contains(b.id) && (b.status == .failed || b.status == .stopped) { discard(b) }
+    }
+
+    /// A build that is done takes the place of the earlier ones of the same app for the same phone (or for none yet):
+    /// they keep their cards, lose their folders, and are not put on a phone after it.
+    private func supersede(by id: String) {
+        guard let new = builds.first(where: { $0.id == id }), new.status == .done else { return }
+        for i in builds.indices {
+            let b = builds[i]
+            guard b.id != new.id, b.name == new.name, b.phoneKey == nil || b.phoneKey == new.phoneKey,
+                  b.started < new.started, b.status != .running, b.status != .queued, !b.superseded,
+                  !inFlightHandOff.contains(b.id) else { continue }
+            builds[i].superseded = true
+            discard(builds[i])
+        }
+    }
+
     private func updateBuild(_ id: String, _ change: (inout MacBuild) -> Void) {
         guard let i = builds.firstIndex(where: { $0.id == id }) else { return }
-        change(&builds[i])
+        var b = builds[i]
+        change(&b)
+        // it took from its start to the moment it stopped running; taken up again (the hand-over), it runs on
+        let active = b.status == .running || b.status == .queued
+        if active { b.ended = nil } else if b.ended == nil { b.ended = Date() }
+        let finished = b.status == .done && builds[i].status != .done
+        builds[i] = b
+        if !active { seen[id] = nil }
+        if finished { supersede(by: id) }
     }
 
     /// what to say under the composer, if anything
@@ -1163,9 +1317,15 @@ final class MacChat: ObservableObject {
     var items: [ConversationItem] { items(forPhoneKey: nil) }
 
     /// All conversation items across all builds, preserving each build's target `deviceID`.
+    /// The window asks for these every time it draws; they are made again only when the words or a build change
+    /// (making them reads the disk for each finished build and strips the fences from each build's code).
     var unifiedItems: [ConversationItem] {
-        buildItems(from: builds)
+        if let itemsCache { return itemsCache }
+        let made = buildItems(from: builds)
+        itemsCache = made
+        return made
     }
+    private var itemsCache: [ConversationItem]?
 
     /// The conversation's items scoped to a selected paired phone (or unpaired when `phoneKey == nil`).
     func items(forPhoneKey phoneKey: String?) -> [ConversationItem] {
@@ -1194,7 +1354,7 @@ final class MacChat: ObservableObject {
         for b in scopedBuilds {
             let active = b.status == .running || b.status == .queued
             var card = BuildCardState(title: b.title, status: b.status, position: b.position, detail: b.detail, steps: b.steps,
-                                      seconds: active ? nil : Date().timeIntervalSince(b.started),
+                                      seconds: active ? nil : (b.ended ?? Date()).timeIntervalSince(b.started),
                                       started: active ? b.started : nil, canStop: active && !inFlightHandOff.contains(b.id),
                                       retryLabel: b.status == .failed || b.status == .stopped ? "try again" : nil)
             card.code = b.code.isEmpty ? nil : Self.unfenced(b.code)
@@ -1204,7 +1364,9 @@ final class MacChat: ObservableObject {
             card.deviceID = b.phoneKey
             // the checked app, as ./build wrote it (the program with its manifest): one file a friend can install
             let built = b.builtBinary ?? b.folder.appendingPathComponent("target/python/\(b.name)")
-            if b.status == .done, FileManager.default.fileExists(atPath: built.path) { card.file = built }
+            // (a build another took the place of loses its folder: a file in there is going, and is not offered)
+            let going = b.superseded && built.path.hasPrefix(b.folder.path + "/")
+            if b.status == .done, !going, FileManager.default.fileExists(atPath: built.path) { card.file = built }
             out.append(ConversationItem(id: b.id, at: b.started, kind: .build(card)))
         }
         return out.sorted { $0.at < $1.at }

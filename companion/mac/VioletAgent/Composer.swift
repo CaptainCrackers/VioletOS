@@ -9,10 +9,68 @@ import SwiftUI
 /// How far text sits in from the composer's edge; the conversation's text sits the same distance in from the column.
 let textInset: CGFloat = 18
 
+/// What is being written in a composer. It is an object, not a value in the view tree, so a keystroke redraws the
+/// composer (and the home ring, which pulses with it) and nothing else: every other view only holds the reference.
+final class DraftStore: ObservableObject {
+    @Published var text = ""
+
+    /// Puts words in the composer for the owner to read and send. What was already being written there is kept:
+    /// they go on a line of their own under it.
+    func add(_ words: String) {
+        // already waiting there (the key was pressed twice): not said twice
+        guard !text.contains(words) else { return }
+        text = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? words : text + "\n" + words
+    }
+
+    /// for a chat that can only be read: it has no composer, and what is written here is not kept
+    static let unused = DraftStore()
+}
+
+/// One draft for each phone, kept while the window lives, so what you were writing to a phone is still there when
+/// you come back to it.
+final class DraftStores {
+    private var stores: [String: DraftStore] = [:]
+    func of(_ key: String) -> DraftStore {
+        if let store = stores[key] { return store }
+        let store = DraftStore()
+        stores[key] = store
+        return store
+    }
+}
+
+/// The system's own editor of the text field being typed in. A field that is given the focus selects all it holds,
+/// and a key handler only sees the whole text: the caret and the selection are the editor's.
+enum FieldEditor {
+    /// the editor at work on `text`, in whichever of the app's windows has it
+    private static func of(_ text: String) -> NSTextView? {
+        NSApp.windows.lazy.compactMap { $0.firstResponder as? NSTextView }.first { $0.string == text }
+    }
+
+    /// A draft that was given the focus is all selected, so the next key would replace it: the caret goes to its
+    /// end instead. A selection you made yourself (part of the text) is left alone.
+    static func caretToEnd(of text: String) {
+        guard !text.isEmpty else { return }
+        DispatchQueue.main.async {
+            guard let editor = of(text) else { return }
+            let all = (text as NSString).length
+            if editor.selectedRange() == NSRange(location: 0, length: all) {
+                editor.setSelectedRange(NSRange(location: all, length: 0))
+            }
+        }
+    }
+
+    /// A new line where the caret is (over what is selected); false when no editor holds `text`.
+    static func newLine(in text: String) -> Bool {
+        guard let editor = of(text) else { return false }
+        editor.insertText("\n", replacementRange: editor.selectedRange())
+        return true
+    }
+}
+
 struct Composer: View {
     let state: ConversationState
     var acceptsDraftWhileStarting: Bool = true
-    @Binding var draft: String
+    @ObservedObject var draft: DraftStore
     var focused: FocusState<Bool>.Binding
     @ObservedObject var dictation: Dictation
     @ObservedObject var voice: VoiceChat
@@ -24,7 +82,7 @@ struct Composer: View {
     let addModel: () -> Void
     let toggleDictation: () -> Void
 
-    private var empty: Bool { draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && files.isEmpty }
+    private var empty: Bool { draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && files.isEmpty }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -50,7 +108,7 @@ struct Composer: View {
                         .contentShape(Rectangle())
                         .onTapGesture { voice.interrupt() }
                 }
-                TextField("", text: $draft,
+                TextField("", text: $draft.text,
                           prompt: Text(dictation.listening ? "Listening" : "").italic(dictation.listening),
                           axis: .vertical)
                     .textFieldStyle(.plain)
@@ -67,7 +125,8 @@ struct Composer: View {
                     // Cmd-Return queues it for when the agent is done; Shift-Return starts a new line.
                     .onKeyPress(.return, phases: .down) { press in
                         if press.modifiers.contains(.shift) || press.modifiers.contains(.option) {
-                            draft.append("\n")
+                            // where the caret is, not at the end
+                            if !FieldEditor.newLine(in: draft.text) { draft.text.append("\n") }
                         } else if press.modifiers.contains(.command) {
                             queue()
                         } else {
@@ -111,6 +170,10 @@ struct Composer: View {
         .shadow(color: .black.opacity(Look.current == .liquid ? 0.05 : 0), radius: 12)
         .contentShape(Rectangle())
         .onTapGesture { focused.wrappedValue = true }
+        // coming back to a draft (another page and back, Try again): the caret stands at its end, so typing goes
+        // on with it
+        .onChange(of: focused.wrappedValue) { _, now in if now { FieldEditor.caretToEnd(of: draft.text) } }
+        .onAppear { FieldEditor.caretToEnd(of: draft.text) }
         .animation(Violet.spring, value: files)
     }
 

@@ -79,11 +79,15 @@ struct BuilderSummary: Identifiable, Equatable {
     var canOpen: Bool = true
     /// Original un-scoped build/entry ID (for stop/retry on the owning device).
     var rawID: String? = nil
+    /// how many times this app was tried since it last built, when this is a build that failed or was stopped
+    var tries = 1
+    /// the builds it stands for (itself and the earlier tries): dismissing it dismisses them
+    var stands: [String] = []
 
     var stage: String {
         switch build.status {
         case .queued: return "Waiting"
-        case .running: return build.detail.isEmpty ? "Building" : build.detail
+        case .running: return build.detail.isEmpty ? "Building" : StepFold.tidy(build.detail)
         case .done: return build.installed ? "Installed" : "Built"
         case .failed: return "Needs you"
         case .stopped: return "Stopped"
@@ -103,7 +107,7 @@ struct BuilderSummary: Identifiable, Equatable {
 
     static func from(_ items: [ConversationItem]) -> [BuilderSummary] {
         items.compactMap { item in
-            if case .build(let b) = item.kind { return BuilderSummary(id: item.id, build: b) }
+            if case .build(let b) = item.kind, b.isApp { return BuilderSummary(id: item.id, build: b) }
             return nil
         }
         .sorted { ($0.build.status == .running ? 0 : 1) < ($1.build.status == .running ? 0 : 1) }
@@ -118,7 +122,8 @@ struct BuilderSummary: Identifiable, Equatable {
         var byID: [String: BuildCardState] = [:]
         var inputs: [YourAppsCatalog.BuildInput] = []
         for item in items {
-            guard case .build(let card) = item.kind else { continue }
+            // something else the agent did on the phone has its card in the chat; only apps stand here
+            guard case .build(let card) = item.kind, card.isApp else { continue }
             byID[item.id] = card
             let status: YourAppsCatalog.BuildStatus
             switch card.status {
@@ -134,11 +139,13 @@ struct BuilderSummary: Identifiable, Equatable {
                 appName: card.appName,
                 status: status,
                 installed: card.installed,
-                deviceID: card.deviceID
+                deviceID: card.deviceID,
+                app: card.app
             ))
         }
 
         let snapshot = YourAppsCatalog.reconcile(builds: inputs, inventory: inventory, workspace: workspace)
+        let standing = Dictionary(YourAppsCatalog.needsYou(inputs).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         let builders: [BuilderSummary] = snapshot.entries.compactMap { entry in
             switch entry {
             case .build(let id, let matchedApp):
@@ -150,7 +157,8 @@ struct BuilderSummary: Identifiable, Equatable {
                         card.file = YourAppsCatalog.localShareFile(for: matchedApp.name, in: workspace)
                     }
                 }
-                return BuilderSummary(id: id, build: card, isOfflineCached: snapshot.isOfflineCached && matchedApp != nil)
+                return BuilderSummary(id: id, build: card, isOfflineCached: snapshot.isOfflineCached && matchedApp != nil,
+                                      tries: standing[id]?.tries ?? 1, stands: standing[id]?.ids ?? [id])
             case .installed(let app, let file):
                 let card = BuildCardState(
                     title: PhoneAppCatalog.displayLabel(for: app),
@@ -185,11 +193,11 @@ struct BuilderSummary: Identifiable, Equatable {
         physicalInventory: PhoneAppInventory,
         physicalWorkspace: URL?
     ) -> (builders: [BuilderSummary], snapshot: CoexistingAppsCatalog.Snapshot) {
-        func buildInputs(from items: [ConversationItem]) -> (inputs: [YourAppsCatalog.BuildInput], cardsByID: [String: BuildCardState]) {
+        func buildInputs(from items: [ConversationItem]) -> (inputs: [YourAppsCatalog.BuildInput], cardsByID: [String: BuildCardState], standing: [String: YourAppsCatalog.Standing]) {
             var cardsByID: [String: BuildCardState] = [:]
             var inputs: [YourAppsCatalog.BuildInput] = []
             for item in items {
-                guard case .build(let card) = item.kind else { continue }
+                guard case .build(let card) = item.kind, card.isApp else { continue }
                 cardsByID[item.id] = card
                 let status: YourAppsCatalog.BuildStatus
                 switch card.status {
@@ -204,10 +212,11 @@ struct BuilderSummary: Identifiable, Equatable {
                     title: card.title,
                     appName: card.appName,
                     status: status,
-                    installed: card.installed
+                    installed: card.installed,
+                    app: card.app
                 ))
             }
-            return (inputs, cardsByID)
+            return (inputs, cardsByID, Dictionary(YourAppsCatalog.needsYou(inputs).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a }))
         }
 
         let emuParsed = buildInputs(from: emulatorItems)
@@ -236,6 +245,7 @@ struct BuilderSummary: Identifiable, Equatable {
         var builders: [BuilderSummary] = []
         for item in snapshot.items {
             let cardsByID = item.origin.isEmulator ? emuParsed.cardsByID : physParsed.cardsByID
+            let standing = item.origin.isEmulator ? emuParsed.standing : physParsed.standing
             let workspace = item.origin.isEmulator ? emulatorWorkspace : physicalWorkspace
             switch item.entry {
             case .build(let rawID, let matchedApp):
@@ -253,7 +263,9 @@ struct BuilderSummary: Identifiable, Equatable {
                     isOfflineCached: item.isOfflineCached,
                     origin: item.origin,
                     canOpen: item.canOpen,
-                    rawID: rawID
+                    rawID: rawID,
+                    tries: standing[rawID]?.tries ?? 1,
+                    stands: standing[rawID]?.ids ?? [rawID]
                 ))
             case .installed(let app, let file):
                 let card = BuildCardState(

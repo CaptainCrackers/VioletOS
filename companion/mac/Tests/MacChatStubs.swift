@@ -18,6 +18,10 @@ final class AppDelegate {
     struct Tenant { let workspace: URL? }
     final class Onboarding { func connectedChatGPT() {} }
     struct Services { let builds = HostJobQueue() }
+    /// a send to a phone that is still open, and the file it installs
+    struct Promotion { let artifactPath: String? }
+    final class Promotions { var activePromotions: [Promotion] = [] }
+    let promotionService = Promotions()
 
     static let shared = AppDelegate()
     static var home = URL(fileURLWithPath: "/nonexistent")
