@@ -8,6 +8,7 @@
 mod code;
 mod builds;
 mod chat;
+mod chats;
 mod models;
 #[cfg(test)]
 mod chat_adversarial;
@@ -224,6 +225,20 @@ struct OverlayInstall {
 struct Agent {
     composer: faceplate::Composer,
     chat: chat::Chat,
+    /// The Mac's chats as the phone last saw them (chats.rs), shown once the paired Mac says `chats: 1`.
+    chats: chats::Chats,
+    /// The Mac's hello of this session said `chats: 1`: chat messages go to it and are taken from it.
+    chats_session: bool,
+    /// The chat on screen (`lines` holds its lines then): its title, how each line stands, and
+    /// whether `partial` is its reply being written.
+    chat_title: String,
+    chat_marks: Vec<chats::Mark>,
+    chat_partial: bool,
+    /// Settings › Agent › Installing (fp.agentAutoApps, fp.agentAutoSystem): apps install once
+    /// built and checked (on unless turned off); system changes install without a tap (off
+    /// unless turned on). The Mac hears both in every hello and when either changes.
+    auto_apps: bool,
+    auto_system: bool,
     models: models::ModelPicker,
     typed_status_supported: bool,
     typed_retry_at: Option<Instant>,
@@ -364,6 +379,13 @@ pub(crate) fn test_agent() -> Agent {
     Agent {
         composer: faceplate::Composer::new(),
         chat: chat::Chat::new(),
+        chats: chats::Chats::default(),
+        chats_session: false,
+        chat_title: String::new(),
+        chat_marks: Vec::new(),
+        chat_partial: false,
+        auto_apps: true,
+        auto_system: false,
         models: models::ModelPicker::new(),
         typed_status_supported: false,
         typed_retry_at: None,
@@ -705,6 +727,7 @@ impl Agent {
                 let had_session = self.session.is_some();
                 self.phone_epoch.fetch_add(1, Ordering::Relaxed);
                 self.session = None;
+                self.chats_lost();
                 self.invalidate_chat_models();
         self.builds.lost(Instant::now());
         self.twin.on_disconnected();
@@ -728,6 +751,7 @@ impl Agent {
                 self.relay_up = false;
                 self.phone_epoch.fetch_add(1, Ordering::Relaxed);
                 self.session = None;
+                self.chats_lost();
                 self.invalidate_chat_models();
         self.builds.lost(Instant::now());
         self.twin.on_disconnected();
@@ -796,6 +820,9 @@ impl Agent {
             self.saved.save();
             self.chat.path = Some(chat::PATH.into());
             self.persist_chat();
+            // (a new Mac: nothing is known of its chats yet)
+            self.chats = chats::Chats::at(chats::PATH);
+            self.chats_session = false;
             self.builds = Default::default();
             // the screen closes into the conversation; a notice says so (handset.js: 2.4 s)
             self.notice = Some(faceplate::Notice::new(format!("Paired with {}", self.mac_name()), "Say hello", 2400));
@@ -805,6 +832,10 @@ impl Agent {
         }
         self.phone_epoch.fetch_add(1, Ordering::Relaxed);
         self.session = Some(session);
+        self.chats_session = false;
+        self.chats.session_lost();
+        self.auto_apps = auto_apps_on();
+        self.auto_system = auto_system_on();
         self.invalidate_chat_models();
         self.builds.lost(Instant::now());
         self.typed_status_supported = false;
@@ -868,7 +899,11 @@ impl Agent {
             "state_generation": twin_gen,
             "speech_mulaw": true,
             "shield": self.shield_on,
-            "speak_mac_replies": self.speak_mac_replies
+            "speak_mac_replies": self.speak_mac_replies,
+            // the Mac's chats shown here (chats.rs), and where this handset's builds go
+            "chats": 1,
+            "auto_apps": self.auto_apps,
+            "auto_system": self.auto_system
         });
         self.owner_os_hello(&mut hello, slot_sectors);
         self.send_json(hello);
@@ -956,6 +991,18 @@ impl Agent {
         }
     }
 
+    /// Settings › Agent › Installing changed: the Mac hears it (it decides where a build goes by
+    /// what it last heard).
+    fn apply_install_prefs(&mut self, apps: bool, system: bool) {
+        if (apps, system) == (self.auto_apps, self.auto_system) {
+            return;
+        }
+        self.auto_apps = apps;
+        self.auto_system = system;
+        println!("agent: install apps when ready {}, system changes without asking {}", if apps { "on" } else { "off" }, if system { "on" } else { "off" });
+        self.send_json(json!({"t": "install_prefs", "apps": apps, "system": system}));
+    }
+
     fn should_poll_shield(&mut self) -> bool {
         if self.session.is_none() || !self.shield_requested || !self.shield_on {
             return false;
@@ -996,6 +1043,7 @@ impl Agent {
                 self.send_json(json!({"t": "shield", "on": on}));
             }
             self.apply_speak_mac_replies(speak_mac_replies_on());
+            self.apply_install_prefs(auto_apps_on(), auto_system_on());
         }
         if !self.should_poll_shield() {
             return;
@@ -1031,6 +1079,9 @@ impl Agent {
             "hello" => {
                 if let Some(supported) = v["typed_status"].as_bool() { self.typed_status_supported = supported; }
                 self.typed_retry_at = None;
+                // a Mac that keeps the chats shows them here; one from before does not, and the
+                // phone's own conversation is as it was
+                self.chats_hello(v["chats"] == 1);
                 self.flush_pending_send();
                 self.llm.available = v["llm"] == true;
                 self.locomo.set_available(v["locomo"] == true);
@@ -1070,6 +1121,9 @@ impl Agent {
                 }
             }
             "chat_models" => self.receive_chat_models(&v),
+            "chat_list" | "chat_part" | "chat_live" | "chat_said" => self.receive_chats(t, &v),
+            // (the Mac's chats are shown: the phone has no conversation of its own to keep in step)
+            "typed_status" | "conversation_status" | "new_conversation" if self.chats.mac_chats => {}
             "typed_status" => self.receive_typed_status(&v),
             "conversation_status" => self.receive_conversation_status(&v),
             "new_conversation" => self.receive_new_conversation(&v),
@@ -1142,6 +1196,10 @@ impl Agent {
                 if v["final"].as_bool().unwrap_or(true) {
                     if !user {
                         self.partial = None;
+                    }
+                    // (the Mac's chats are shown: what was spoken comes back as lines of its chat)
+                    if self.chats.mac_chats {
+                        return;
                     }
                     if !words.is_empty() {
                         self.lines.push((user, words));
@@ -1437,6 +1495,15 @@ impl Agent {
         self.chat.path = path;
         let _ = std::fs::remove_file(chat::PATH);
         let _ = std::fs::remove_file(format!("{}.next", chat::PATH));
+        if let Some(path) = self.chats.path.take() {
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(format!("{path}.next"));
+        }
+        self.chats = chats::Chats::default();
+        self.chats_session = false;
+        self.chat_title.clear();
+        self.chat_marks.clear();
+        self.chat_partial = false;
         self.built = None;
         self.pending_send = None;
         self.connect();
@@ -2538,6 +2605,17 @@ fn speak_mac_replies_on() -> bool {
     violet::sys("get fp.agentSpeakMac").trim() == "on"
 }
 
+/// Settings › Agent › Install apps when ready (runtime "fp.agentAutoApps"): on unless turned off.
+fn auto_apps_on() -> bool {
+    violet::sys("get fp.agentAutoApps").trim() != "off"
+}
+
+/// Settings › Agent › Install system changes without asking (runtime "fp.agentAutoSystem"): off
+/// unless turned on.
+fn auto_system_on() -> bool {
+    violet::sys("get fp.agentAutoSystem").trim() == "on"
+}
+
 /// The catalog survives reboot and includes packages and a final free-space row.
 fn installed_python_app(catalog: &str, mut is_python: impl FnMut(&str) -> bool) -> bool {
     catalog.lines().any(|line| {
@@ -2743,6 +2821,13 @@ fn main() {
     let mut a = Agent {
         composer: faceplate::Composer::new(),
         chat: chat::Chat::new(),
+        chats: chats::Chats::default(),
+        chats_session: false,
+        chat_title: String::new(),
+        chat_marks: Vec::new(),
+        chat_partial: false,
+        auto_apps: auto_apps_on(),
+        auto_system: auto_system_on(),
         models: models::ModelPicker::new(),
         typed_status_supported: false,
         typed_retry_at: None,
@@ -2838,6 +2923,9 @@ fn main() {
         a.chat = chat;
         a.lines = lines;
         a.composer.message = a.chat.error.clone();
+        // (the Mac's chats as last seen, if the paired Mac shows them: read before it is reached)
+        a.chats = chats::Chats::load(chats::PATH, &pairing);
+        a.sync_chat_view();
     }
     // one edge on a phone whose band Display prints over the app: Display's (display-agent-8)
     a.composer.edge_by_display = status.get("band").is_some_and(|v| v == "over");
