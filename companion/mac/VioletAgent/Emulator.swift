@@ -119,6 +119,9 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
     @Published private(set) var state: State = .off {
         didSet { syncInputChannelAccepting() }
     }
+    /// It runs, but its first set-up with this Mac (its Wi-Fi and the Mac's key) did not finish, so it is not linked
+    /// to this Mac until it is started again. Cleared at each launch.
+    @Published private(set) var setUpFailed = false
     private(set) var frame: CGImage?
     private final class WeakLayer {
         weak var layer: CALayer?
@@ -1597,6 +1600,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
             accelFallbackReason = selection.fallbackReason
             bootMetrics = EmulatorBootMetrics(accel: chosenAccel.rawValue, firstFrameMs: nil, homeStartedMs: nil, bootHealthyMs: nil)
             awaitingProvisioning = needsProvisioning
+            if setUpFailed { setUpFailed = false }
             bootHealthyRecorded = false
             bootStartUptime = .now()
             setBootedOSDigest(launchedOSDigest)
@@ -1764,6 +1768,8 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
                         DispatchQueue.main.async {
                             guard let self, self.currentLaunchGeneration() == gen else { return }
                             self.awaitingProvisioning = false
+                            // said on the build that waits for it and in the panel (BuildHandOff), with the key that restarts it
+                            self.setUpFailed = true
                         }
                     }
                 }

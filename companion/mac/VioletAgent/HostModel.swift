@@ -946,6 +946,84 @@ final class HostModel: ObservableObject {
         tenant.installBuiltFile(name: name, title: title, fileURL: resolvedFile, done)
     }
 
+    // MARK: handing a checked app to Preview (BuildHandOff)
+
+    /// Whether an app checked on this Mac can be installed now, or why not: what the build's card, its page, the
+    /// Preview panel and the sidebar say. Set only by `handOffWaitingBuilds`.
+    @Published private(set) var buildHandOff: BuildHandOff.Decision = .wait(.starting)
+
+    /// What the hand-off is decided from, read as it stands now.
+    var handOffFacts: BuildHandOff.Facts {
+        var facts = BuildHandOff.Facts()
+        facts.keys = pairingKeysAvailable ? .keychain : .unreadable(pairingError)
+        let emulator = Emulator.shared
+        switch emulator.state {
+        case .off: facts.preview = hasEmulatorCapability ? .off : .none
+        case .missing: facts.preview = .none
+        case .starting: facts.preview = .starting
+        case .running: facts.preview = emulator.setUpFailed ? .setUpFailed : .running
+        case .failed(let why): facts.preview = .failed(why)
+        }
+        // the device the window shows: Preview whenever this Mac has one, a phone only on a Mac with no Preview
+        if let phone = shownPhone, let tenant = tenants[phone.key] {
+            facts.target = phone.key
+            facts.targetIsEmulator = phone.isEmulator
+            facts.online = tenant.online
+            facts.helloDone = tenant.phoneHelloDone
+            facts.attached = phone.isEmulator && emulator.ramInspector.isAttached
+        }
+        return facts
+    }
+
+    /// The one place an app that waits is handed over: decides, and when the device is ready has each chat
+    /// install what it holds (each chat installs a build once, and keeps it). It may be called any number of
+    /// times. It is called when something changed (`watchHandOff`) or the owner presses the key, never on a timer.
+    @discardableResult
+    func handOffWaitingBuilds() -> BuildHandOff.Decision {
+        watchTenantsForHandOff()
+        let decision = BuildHandOff.decide(handOffFacts)
+        if decision != buildHandOff { buildHandOff = decision }
+        if case .ready(let key) = decision, let tenant = tenants[key] {
+            let install = tenant.macAppInstaller
+            MacChat.shared.handOff(install, phoneKey: key)
+            tenant.typedChat.handOff(install, phoneKey: key)
+        }
+        return decision
+    }
+
+    private var handOffEvents: AnyCancellable?
+    private var handOffTenants: [String: (tenant: ObjectIdentifier, watch: AnyCancellable)] = [:]
+
+    /// The events a hand-off follows from: a build started waiting; Preview started, stopped or failed; a device
+    /// was added or removed; the keys were read. Each is delivered after the change it announces has been made.
+    private func watchHandOff() {
+        guard handOffEvents == nil else { return }
+        MacChat.shared.onBuildWaiting = { [weak self] in self?.handOffWaitingBuilds() }
+        let emulator = Emulator.shared
+        let events: [AnyPublisher<Void, Never>] = [
+            emulator.$state.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            emulator.$setUpFailed.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            $saved.map { _ in () }.eraseToAnyPublisher(),
+            $tenants.map { _ in () }.eraseToAnyPublisher(),
+            $pairingKeysAvailable.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            $pairingError.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+        ]
+        handOffEvents = Publishers.MergeMany(events).receive(on: DispatchQueue.main)
+            .sink { [weak self] in self?.handOffWaitingBuilds() }
+    }
+
+    /// Each device's link coming up or going: one subscription for each device this Mac holds, dropped with it.
+    private func watchTenantsForHandOff() {
+        handOffTenants = handOffTenants.filter { key, kept in tenants[key].map { ObjectIdentifier($0) == kept.tenant } ?? false }
+        for (key, tenant) in tenants where handOffTenants[key] == nil {
+            let watch = tenant.$online.combineLatest(tenant.$phoneHelloDone)
+                .map { "\($0)\($1)" }.removeDuplicates().dropFirst()
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in self?.handOffWaitingBuilds() }
+            handOffTenants[key] = (ObjectIdentifier(tenant), watch)
+        }
+    }
+
     /// Called by `Emulator` when the in-app emulator boots or stops, so chat targets the emulator
     /// while active and returns to any paired physical phone when stopped.
     func setEmulatorActive(_ active: Bool) {
@@ -1507,6 +1585,7 @@ final class HostModel: ObservableObject {
 
     func start() {
         guard timer == nil else { return }
+        watchHandOff()
         if args.contains("--unpair") {
             // Legacy automation resets its isolated single-phone test profile.
             if saved.phones.count == 1 { saved.forget(saved.phones[0].key); Store.save(saved) }
