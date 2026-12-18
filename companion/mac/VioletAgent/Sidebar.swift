@@ -1204,7 +1204,7 @@ struct Sidebar: View {
                 }
                 .accessibilityIdentifier("sidebar.chat.current")
                 .contextMenu {
-                    Button("Rename…") { newTitle = currentTitle; renaming = .current }
+                    Button("Rename") { newTitle = currentTitle; renaming = .current }
                     Button("Delete chat", role: .destructive) { deleteCurrent() }
                 }
             }
@@ -1220,7 +1220,7 @@ struct Sidebar: View {
                 }
                 .accessibilityIdentifier("sidebar.chat.\(chat.id.uuidString)")
                 .contextMenu {
-                    Button("Rename…") { newTitle = chat.title; renaming = .saved(chat) }
+                    Button("Rename") { newTitle = chat.title; renaming = .saved(chat) }
                     Button("Delete chat", role: .destructive) { delete(chat.id) }
                 }
             }

@@ -99,7 +99,7 @@ struct LocomoView: View {
         Form {
             Section("Locomo Music") {
                 Text(model.locomoStatus)
-                Button("Enable One-Tap Generation…") { LocomoSetup.requestAccessibility() }
+                Button("Enable One-Tap Generation") { LocomoSetup.requestAccessibility() }
                 Button("Remove Plugin", action: remove)
                     .disabled(model.locomoRunning)
             }

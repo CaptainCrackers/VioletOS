@@ -631,6 +631,7 @@ struct MacConversation: View {
             if let b = chat.builds.first(where: { $0.id == id }) {
                 return chat.build(title: b.title, brief: b.brief, asker: b.asker, previewOnly: b.previewOnly, replacing: id)
             }
+            if chat.retryKept(id) { return true }
             if let (phone, number) = DeviceCards.mission(id, in: tenants) {
                 phone.retryMission(number)
                 return true

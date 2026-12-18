@@ -116,7 +116,7 @@ struct AdvancedAgentOptions: View {
                 .font(.callout)
                 .foregroundStyle(.secondary)
             if !model.codexInstalled {
-                Button(installing ? "Installing Codex…" : "Install Codex") { installCodex() }
+                Button(installing ? "Installing Codex" : "Install Codex") { installCodex() }
                     .disabled(installing)
             } else if model.codexSignIn == .inBrowser {
                 Text(ChatGPTSignIn.handoff).font(.callout).foregroundStyle(.secondary)
@@ -125,7 +125,7 @@ struct AdvancedAgentOptions: View {
                     Button("Open the browser again", action: model.signInToCodex)
                 }
             } else if model.codexSignIn == .required {
-                Button(model.codexConnectionMessage.map { $0.hasSuffix("Try again.") } == true ? "Try again" : "Sign in with ChatGPT…",
+                Button(model.codexConnectionMessage.map { $0.hasSuffix("Try again.") } == true ? "Try again" : "Sign in with ChatGPT",
                        action: model.signInToCodex)
             } else if !signedIn {
                 Text(model.codexState).font(.caption).foregroundStyle(.secondary)

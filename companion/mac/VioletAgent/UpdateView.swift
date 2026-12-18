@@ -319,7 +319,7 @@ struct UpdateSettingsSection: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 if updater.availableUpdate != nil {
-                    Button("Update available…", action: onOpenUpdate)
+                    Button("Update available", action: onOpenUpdate)
                         .buttonStyle(Pill(kind: .dark, height: 26))
                 } else if updater.isConfigured {
                     Button("Check now") { updater.checkNowFromSettings() }

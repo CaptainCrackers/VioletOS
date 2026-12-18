@@ -2174,7 +2174,7 @@ final class MacChat: ObservableObject {
         }
         var card = BuildCardState(title: c.title, status: status, position: status == .done ? 4 : 3,
                                   detail: status == .done ? "" : c.words, steps: [], seconds: nil, started: nil,
-                                  canStop: false, retryLabel: nil)
+                                  canStop: false, retryLabel: BuildCardActions.retries(c) ? "try again" : nil)
         card.installed = c.stage == "installed"
         card.appName = c.name.isEmpty ? nil : c.name
         card.deviceID = c.asked == "mac" ? nil : c.asked
@@ -2198,7 +2198,9 @@ final class MacChat: ObservableObject {
     private func buildItems(from scopedBuilds: [MacBuild]) -> [ConversationItem] {
         // only the latest proposal of each app stands in the chat, and none once that app is being built
         let latest = Dictionary(lines.compactMap { l in l.proposal.map { ($0, l.id) } }, uniquingKeysWith: { _, b in b })
-        let building = Set(scopedBuilds.filter { $0.chat == chatID }.map(\.title))
+        // (a card the chat saved counts: after a restart its Try again stands, not the plan's Build it)
+        let building = Set(scopedBuilds.filter { $0.chat == chatID }.map(\.title)
+                           + (store?.newestFirst ?? []).filter { $0.id == chatID }.flatMap(\.cards).map(\.title))
         var out: [ConversationItem] = []
         for l in lines {
             out.append(ConversationItem(id: l.id, at: l.at, kind: .message(user: l.user, text: l.text, linkURL: nil, linkLabel: nil),
@@ -2247,7 +2249,26 @@ final class MacChat: ObservableObject {
         for file in store?.newestFirst ?? [] {
             for c in file.cards where shown.insert(c.id).inserted { out.append(kept(c, chat: file.id)) }
         }
+        // an earlier try of an app above a newer one in the same chat offers nothing of its own
+        let stale = BuildCardActions.stale(out.compactMap { item in
+            guard case .build(let c) = item.kind else { return nil }
+            return BuildCardActions.Entry(id: item.id, title: c.title, chat: c.chat, at: item.at)
+        })
+        for i in out.indices where stale.contains(out[i].id) {
+            if case .build(var c) = out[i].kind, c.retryLabel != nil {
+                c.retryLabel = nil
+                out[i] = ConversationItem(id: out[i].id, at: out[i].at, kind: .build(c))
+            }
+        }
         return out.sorted { $0.at < $1.at }
+    }
+
+    /// Try again on a card the chat saved (an earlier run of the app): what it asked for is asked for again, here.
+    func retryKept(_ id: String) -> Bool {
+        let saved = notes.map(\.card) + (store?.newestFirst ?? []).flatMap(\.cards)
+        guard let c = saved.first(where: { $0.id == id }), BuildCardActions.retries(c) else { return false }
+        return build(title: c.title, brief: c.brief ?? c.title, asker: BuildPlace.Asker(saved: c.asked),
+                     previewOnly: c.mission, replacing: id)
     }
 }
 

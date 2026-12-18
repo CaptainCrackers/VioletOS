@@ -764,7 +764,8 @@ private struct ItemRow: View, Equatable {
                      retry: { _ = hands.actions.retryBuild(id) },
                      placeKey: { hands.actions.placeKey(id, $0) },
                      share: { GitHubShares.shared.ask(build) },
-                     open: build.appName.map { name in { hands.actions.openApp(name, build.deviceID) } })
+                     open: build.appName.map { name in { hands.actions.openApp(name, build.deviceID) } },
+                     change: { hands.focusDraft() })
                 .padding(.leading, textInset)
                 .transition(.opacity)
         case .plan:
@@ -1428,11 +1429,12 @@ private struct BuildRow: View {
     let share: () -> Void
     /// opens the app on the phone, when the Mac knows its name there
     var open: (() -> Void)? = nil
+    /// puts the cursor in this chat's composer, to say what to change (a chat never opens App Studio)
+    var change: () -> Void = {}
     @Environment(\.showPhone) private var showPhone
     /// read when the code is opened, not watched: a card is not drawn again for what the host does
     private var host: HostModel { AppDelegate.shared }
     @State private var sendToVioletNotice: String?
-    @State private var showingStudio = false
 
     var body: some View {
         steps.frame(maxWidth: .infinity, alignment: .leading).padding(.trailing, textInset)
@@ -1492,10 +1494,8 @@ private struct BuildRow: View {
                             )
                         }
                         Menu {
-                            if build.appName != nil {
-                                Button("Edit & Rebuild…") { showingStudio = true }
-                                    .accessibilityIdentifier("chatBuildEditRebuildButton")
-                            }
+                            Button(BuildCardActions.Key.change.rawValue, action: change)
+                                .accessibilityIdentifier("chat.build.\(id).change")
                             Button("Share to the Store", action: share)
                             ShareWithFriend(build: build)
                         } label: { Label("More", systemImage: "ellipsis") }
@@ -1508,17 +1508,17 @@ private struct BuildRow: View {
                         ShowPreviewKey()
                     }
                 case .failed, .stopped:
-                    if let label = build.retryLabel {
-                        Button(label.prefix(1).uppercased() + label.dropFirst(), action: retry).buttonStyle(Pill(kind: .dark, height: 40))
-                            .accessibilityIdentifier("chat.build.\(id).retry")
-                    }
-                    if build.appName != nil {
-                        Button { showingStudio = true } label: {
-                            Label("Edit & Rebuild…", systemImage: "chevron.left.forwardslash.chevron.right")
+                    // Try again, and Say what to change (in this chat); an earlier try above a newer one has neither
+                    ForEach(BuildCardActions.keys(retries: build.retryLabel != nil), id: \.self) { key in
+                        switch key {
+                        case .tryAgain:
+                            let label = build.retryLabel ?? key.rawValue
+                            Button(label.prefix(1).uppercased() + label.dropFirst(), action: retry).buttonStyle(Pill(kind: .dark, height: 40))
+                                .accessibilityIdentifier("chat.build.\(id).retry")
+                        case .change:
+                            Button(key.rawValue, action: change).buttonStyle(Pill(kind: .raised, height: 40))
+                                .accessibilityIdentifier("chat.build.\(id).change")
                         }
-                        .buttonStyle(Pill(kind: .raised, height: 40))
-                        .accessibilityLabel("Edit & Rebuild")
-                        .accessibilityIdentifier("chatBuildEditRebuildButton")
                     }
                 case .running, .queued:
                     ShowPreviewKey()
@@ -1534,14 +1534,6 @@ private struct BuildRow: View {
         }
         // the card moves when a step comes or goes, never for each letter of code that arrives
         .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: motion)
-        .sheet(isPresented: $showingStudio) {
-            AppStudioSheet(
-                initialWorkspace: AppDelegate.shared.emulatorTenant?.studioWorkspaceURL,
-                initialAppName: build.appName,
-                startInNewAppMode: false,
-                close: { showingStudio = false }
-            )
-        }
     }
 
     private var buildDevice: PairedPhone? { device }

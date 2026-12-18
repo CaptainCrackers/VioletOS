@@ -77,7 +77,7 @@ struct BuilderView: View {
                         }
                         Menu {
                             if build.appName != nil {
-                                Button("Edit & Rebuild…") { showingStudio = true }
+                                Button("Edit & Rebuild") { showingStudio = true }
                                     .accessibilityIdentifier("builderEditRebuildButton")
                             }
                             Button("Share to the Store", action: share)
@@ -92,7 +92,7 @@ struct BuilderView: View {
                         }
                         if build.appName != nil {
                             Button { showingStudio = true } label: {
-                                Label("Edit & Rebuild…", systemImage: "chevron.left.forwardslash.chevron.right")
+                                Label("Edit & Rebuild", systemImage: "chevron.left.forwardslash.chevron.right")
                             }
                             .buttonStyle(Pill(kind: .raised, height: 40))
                             .accessibilityLabel("Edit & Rebuild")
@@ -254,7 +254,7 @@ struct AppsPage: View {
                     Button {
                         studioRequest = StudioRequest()
                     } label: {
-                        Label("App Studio…", systemImage: "hammer")
+                        Label("App Studio", systemImage: "hammer")
                     }
                     .buttonStyle(Pill(kind: .raised, height: 34))
                     .accessibilityLabel("App Studio")
@@ -307,12 +307,12 @@ struct AppsPage: View {
                                                 .disabled(!canOpenOnPhone)
                                         }
                                         if b.origin.isEmulator, physicalVioletName != nil {
-                                            Button("Send to phone…") {
+                                            Button("Send to phone") {
                                                 reviewedSend = ReviewedAppSend(appName: pkg, title: b.build.name, fileURL: b.build.file)
                                                 showingSendReview = reviewedSend != nil
                                             }
                                         }
-                                        Button("Edit & Rebuild…") {
+                                        Button("Edit & Rebuild") {
                                             studioRequest = StudioRequest(app: pkg)
                                         }
                                     }
@@ -562,7 +562,7 @@ struct AppStudioSheet: View {
 
                         Spacer()
 
-                        Button("New Rust project…") {
+                        Button("New Rust project") {
                             creatingNewApp.toggle()
                         }
                         .buttonStyle(Pill(kind: .raised, height: 28))
@@ -618,7 +618,7 @@ struct AppStudioSheet: View {
 
                 HStack(spacing: 8) {
                     Button { buildAndInstall() } label: {
-                        Label(busy ? "Building…" : "Build in Preview", systemImage: "hammer.fill")
+                        Label(busy ? "Building" : "Build in Preview", systemImage: "hammer.fill")
                     }
                     .buttonStyle(Pill(kind: .dark, height: 34))
                     .disabled(busy || preparingWorkspace || selectedApp == nil)

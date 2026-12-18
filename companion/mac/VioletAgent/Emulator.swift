@@ -5364,7 +5364,7 @@ struct PhonePanel: View {
             }
             Divider()
             if emulator.state == .running && !phoneTwin.awaitingHandsetMirror && !host.requiresPhysicalPhoneSelection {
-                Button(typing ? "Hide Text Entry" : "Enter Text…") { typing.toggle() }
+                Button(typing ? "Hide Text Entry" : "Enter Text") { typing.toggle() }
                     .accessibilityIdentifier("phone_panel.keyboard")
                 Button(emulator.displayStatus.asleep ? "Wake Screen" : "Lock Screen") { powerKey() }
                     .accessibilityIdentifier("emulator.quick.power")
@@ -5381,10 +5381,10 @@ struct PhonePanel: View {
             .disabled(working)
             .accessibilityIdentifier("emulator.quick.start_stop")
             Divider()
-            Button("Developer Tools…") { showingControls = true }
+            Button("Developer Tools") { showingControls = true }
                 .accessibilityIdentifier("emulator.quick.controls")
             if phoneTwin.status.mode == .mirrored {
-                Button("Reset Preview…", role: .destructive) { confirmation = .reset }
+                Button("Reset Preview", role: .destructive) { confirmation = .reset }
                     .disabled(working || emulator.state != .running)
                     .accessibilityIdentifier("phone_twin.reset_stock")
             }
@@ -5527,7 +5527,7 @@ private struct PromotionStagingPopover: View {
                     } else {
                         Text("Pair your Violet to send apps and updates.")
                             .font(Violet.text(13)).foregroundStyle(.secondary)
-                        Button("Pair a Phone…", action: pair).buttonStyle(Pill(height: 30))
+                        Button("Pair a Phone", action: pair).buttonStyle(Pill(height: 30))
                             .accessibilityIdentifier("promotion.pair")
                     }
                 }
@@ -6184,11 +6184,11 @@ struct EmulatorScreen: View {
                     Text("This checkout has no emulator built. Build it once (a few minutes), or choose a VioletOS folder that has one.")
                         .font(Violet.text(12.5)).foregroundStyle(.white.opacity(0.7)).multilineTextAlignment(.center)
                     Button("Build the emulator") { emulator.build() }.buttonStyle(Pill(kind: .raised, height: 32))
-                    Button("Choose a folder…") { emulator.choose() }.buttonStyle(Pill(height: 32)).environment(\.colorScheme, .dark)
+                    Button("Choose a folder") { emulator.choose() }.buttonStyle(Pill(height: 32)).environment(\.colorScheme, .dark)
                 } else {
                     Text("The optional local emulator needs a VioletOS source folder with the emulator built. Choose that folder, or pair a VioletOS phone.")
                         .font(Violet.text(12.5)).foregroundStyle(.white.opacity(0.7)).multilineTextAlignment(.center)
-                    Button("Choose a folder…") { emulator.choose() }.buttonStyle(Pill(kind: .raised, height: 32))
+                    Button("Choose a folder") { emulator.choose() }.buttonStyle(Pill(kind: .raised, height: 32))
                 }
             case .failed(let why):
                 Text(why).font(Violet.text(12)).foregroundStyle(.white.opacity(0.6)).multilineTextAlignment(.center).lineLimit(5)
