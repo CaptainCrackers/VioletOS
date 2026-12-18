@@ -1147,7 +1147,14 @@ def add_swift_test(
     def do_run() -> tuple[bool, str]:
         if not dag.results[comp_name][0]:
             return False, "skipped due to compile failure"
-        return run_cmd([str(out_bin)], cwd=REPO)
+        ok, out = run_cmd([str(out_bin)], cwd=REPO)
+        # A host test that needs what this machine lacks says so on a line of its own and passes: the
+        # summary line names it, so a run that probed nothing is never read as a pass.
+        skipped = next((line for line in out.splitlines() if line.startswith("SKIPPED:")), None)
+        if ok and skipped:
+            ALL_SKIPPED.append(f"swift:{name}")
+            print(f"SKIP [swift:{name}] {skipped[len('SKIPPED:'):].strip()}", flush=True)
+        return ok, out
 
     dag.add(f"run:swift:{name}", do_run, deps=[comp_name], priority=priority)
 
@@ -1806,6 +1813,8 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
         ("MacLocalModelsHost", [va / "AgentIsolation.swift", va / "ModelInstaller.swift", va / "LocalModelsStatus.swift", va / "LocalModelStartup.swift", va / "MacLocalModels.swift", va / "Onboarding.swift", va / "MacGuidance.swift", va / "MacLocalChat.swift", ts / "MacLocalModelsHost.swift"], REPO / "build/tests/companion-local-models/mac-local", 8),
         ("MacLocalChatHost", [va / "MacLocalChat.swift", ts / "FakeInklingServer.swift", ts / "MacLocalChatHost.swift"], REPO / "build/tests/companion-app-model/mac-local-chat", 8),
         ("ChatLockHost", [va / "AppModel.swift", va / "AppModelCodex.swift", va / "ChatLock.swift", va / "Codex.swift", va / "CodexLogin.swift", ts / "ChatLockFake.swift", ts / "ChatLockHost.swift"], REPO / "build/tests/companion-chat-lock/host", 8),
+        # Real commands under the chat's lock, run by the Codex the app ships; without that binary (CI) it skips itself.
+        ("ChatLockProbeHost", [va / "ChatLock.swift", ts / "ChatLockProbeHost.swift"], REPO / "build/tests/companion-chat-lock/probe", 8),
         ("ChatSendRouterHost", [va / "ChatSendRouter.swift", ts / "ChatSendRouterHost.swift"], REPO / "build/tests/companion-store/chat-send-router", 12),
         ("HandsetTextQueueAdversarialHost", [va / "ChatSendRouter.swift", ts / "HandsetTextQueueAdversarialHost.swift"], REPO / "build/tests/companion-store/handset-text-queue", 12),
         ("ChatModelSelectionAdversarialHost", [va / "ChatSendRouter.swift", ts / "ChatModelSelectionAdversarialHost.swift"], REPO / "build/tests/companion-store/chat-model-selection", 12),
