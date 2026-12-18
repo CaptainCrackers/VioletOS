@@ -2913,7 +2913,7 @@ final class AgentModel: ObservableObject {
     /// way is work, however long it takes (`BuilderLife`).
     private func watchQuiet(_ id: UUID) {
         guard let b = building, b.id == id, b.mission == nil else { return }
-        let left = builder?.life.left(of: Self.quietLimit, other: b.seen) ?? b.seen.addingTimeInterval(Self.quietLimit).timeIntervalSinceNow
+        let left = BuilderLife.left(builder?.life, of: Self.quietLimit, seen: b.seen)
         guard left <= 0 else {
             DispatchQueue.main.asyncAfter(deadline: .now() + left + 1) { [weak self] in self?.watchQuiet(id) }
             return

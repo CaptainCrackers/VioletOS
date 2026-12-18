@@ -66,6 +66,7 @@ enum MacChatHost {
         spoken()
         streamedWords()
         builderLife()
+        quietWriter()
         buildFolders()
         print("MacChatHost: ok")
     }
@@ -430,6 +431,15 @@ enum MacChatHost {
         life.note("turn/completed", [:], at: at(421))
         check(!life.working && life.left(of: limit, now: at(442)) < 0, "nothing outlives its turn")
         check(life.left(of: limit, other: at(440), now: at(442)) > 0, "the owner said more")
+        // what a build's watcher asks: the builder's life when there is one, else only when the build was last seen
+        life.note("item/started", ["item": ["type": "commandExecution", "id": "c2"]], at: at(450))
+        check(BuilderLife.left(life, of: limit, seen: at(450), now: at(600)) > 0, "the watcher leaves a command under way alone")
+        life.note("item/completed", ["item": ["type": "commandExecution", "id": "c2"]], at: at(600))
+        check(BuilderLife.left(life, of: limit, seen: at(450), now: at(619)) > 0 && BuilderLife.left(life, of: limit, seen: at(450), now: at(621)) < 0,
+              "and counts from its end, not from when the build was last seen")
+        check(BuilderLife.left(life, of: limit, seen: at(610), now: at(625)) > 0, "or from a later word of the owner's")
+        check(BuilderLife.left(nil, of: limit, seen: at(600), now: at(619)) > 0 && BuilderLife.left(nil, of: limit, seen: at(600), now: at(621)) < 0,
+              "with no builder yet, from when the build was last seen")
 
         // as Codex hears it from the app server
         let probe = Codex("probe", workspace: home, instructions: "", tools: [])
@@ -443,7 +453,42 @@ enum MacChatHost {
         check(probe.life.heard > before && probe.life.left(of: 0.001) > 0, "heard, and at work")
         wait("the turn ends") { ended }
         check(!probe.life.working && probe.life.left(of: 0.001, now: Date().addingTimeInterval(1)) < 0, "then only its silence counts")
+        // a tool this app runs for it is work until this app answers
+        var answer: (([String: Any]) -> Void)?
+        probe.onTool = { _, _, done in answer = done }
+        ended = false
+        probe.say("TOOL look")
+        wait("it calls a tool") { answer != nil }
+        check(probe.life.working && probe.life.left(of: 0.001, now: Date().addingTimeInterval(60)) > 0, "a tool call this app has not answered is work")
+        answer?(["success": true, "contentItems": []])
+        check(!probe.life.working, "answered, it is not")
+        wait("the turn ends") { ended }
+        // word that is not about its thread (the account, another thread) is no sign of life
+        var aside = false
+        probe.onReroute = { _, _ in aside = true }
+        probe.say("ASIDE now")
+        wait("its turn starts") { probe.activeTurn != nil }
+        let heard = probe.life.heard
+        wait("the other word comes") { aside }
+        same(probe.life.heard, heard, "only its own thread moves the limit on")
         probe.stop()
+        clear()
+    }
+
+    /// The watcher of a build in the chat ends it only when its writer is silent with nothing under way.
+    private static func quietWriter() {
+        let c = chat("quiet")
+        let limit = MacChat.quietLimit
+        MacChat.quietLimit = 0.2
+        defer { MacChat.quietLimit = limit }
+        c.build(title: "Quiet one", brief: "a small app")
+        func now() -> MacChat.MacBuild? { c.builds.first }
+        wait("the writer starts") { now()?.detail == "Thinking it through" }
+        // (it looks again 1.2 s on: the writer's command, begun at once, runs for 1.8 s and says nothing)
+        RunLoop.main.run(until: Date().addingTimeInterval(1.5))
+        same(now()?.status, .running, "a command under way for longer than the limit is not a hang")
+        wait("it ends once the command is over and nothing follows") { now()?.status == .failed }
+        same(now()?.detail, "The writer stopped responding, so this was ended. Try again.", "and says why")
         clear()
     }
 
@@ -534,6 +579,11 @@ enum MacChatHost {
         }
         while let line = readLine() {
             guard let q = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any], let id = q["id"] else { continue }
+            // (the app's answer to a tool call: the turn goes on to its end)
+            if q["method"] == nil {
+                if (id as? String)?.hasPrefix("tool") == true { item("looked"); end("completed") }
+                continue
+            }
             let p = q["params"] as? [String: Any] ?? [:]
             let whole = (p["input"] as? [[String: Any]])?.first?["text"] as? String ?? ""
             let text = whole.components(separatedBy: "\n\nNow: ").last!
@@ -554,6 +604,13 @@ enum MacChatHost {
                 if text.hasPrefix("DIE") { exit(1) }
                 if text.hasPrefix("AUTH") { end("failed", "unauthorized"); continue }
                 // the writer of an app: the whole file as one message (or an answer that is no app)
+                // a writer that runs one long command, then says nothing more
+                if text.hasPrefix("Write this app: Quiet") {
+                    note("item/started", ["item": ["type": "commandExecution", "id": "c\(n)", "command": "sleep"]])
+                    usleep(1_800_000)
+                    note("item/completed", ["item": ["type": "commandExecution", "id": "c\(n)"]])
+                    continue
+                }
                 if text.hasPrefix("Write this app: ") {
                     item(text.contains("Bad") ? "I would rather not." : "import violet\n# app \(n)")
                     end("completed")
@@ -580,6 +637,18 @@ enum MacChatHost {
                     note("item/completed", ["item": ["type": "commandExecution", "id": "c\(n)"]])
                     item("built")
                     end("completed")
+                    continue
+                }
+                // a tool call the app answers; and word of other things while the turn runs
+                if text.hasPrefix("TOOL") {
+                    send(["id": "tool\(n)", "method": "item/tool/call", "params": ["threadId": "t", "tool": "look", "arguments": [:] as [String: Any]]])
+                    continue
+                }
+                if text.hasPrefix("ASIDE") {
+                    usleep(300_000)
+                    send(["method": "model/rerouted", "params": ["fromModel": "a", "toModel": "b"]])
+                    note("item/started", ["item": ["type": "commandExecution", "id": "x\(n)"], "threadId": "another"])
+                    send(["method": "model/rerouted", "params": ["fromModel": "a", "toModel": "b"]])
                     continue
                 }
                 note("item/agentMessage/delta", ["itemId": "i\(getpid())-\(n)", "delta": "writing"])

@@ -1045,7 +1045,9 @@ final class PromotionService: ObservableObject {
     }
 
     /// One `offer_list` item: what `staged_offer` says, with the Mac's part.
-    static func offerListItem(for promo: StagedPromotion, baseVersion: Int, phoneTries: Bool) -> [String: Any] {
+    /// `overlayKey`: this Mac's overlay key, which an overlay carries from its first list on, so the phone can
+    /// ask its owner about the key when they tap Install and not minutes later, when the build ends.
+    static func offerListItem(for promo: StagedPromotion, baseVersion: Int, phoneTries: Bool, overlayKey: String? = nil) -> [String: Any] {
         var item = makeStagedOfferPayload(for: promo, macName: "", baseVersion: baseVersion, phoneTries: phoneTries)
         for key in ["t", "mac_name", "state", "pct"] { item.removeValue(forKey: key) }
         let build = promo.build ?? .ready
@@ -1054,14 +1056,19 @@ final class PromotionService: ObservableObject {
         item["message"] = build.message
         item["gen"] = promo.gen ?? 0
         if build.state == "ready", promo.kind != .osFull, let blob = promo.blob { item["blob"] = blob.json }
+        if promo.kind == .osOverlay, let key = promo.blob?.pubkey ?? overlayKey { item["pubkey"] = key }
         return item
     }
+
+    /// This Mac's overlay key as an `offer_list` item carries it (made the first time it is wanted).
+    private lazy var overlayKey: String? = (try? LocalMacOverlaySigner(supportDirectory: supportDirectory))?.publicKeyHex
 
     /// Tells the phone the whole of what this Mac publishes to it. One that is away hears it at its hello.
     @discardableResult
     func sendOfferList(to phoneKey: String) -> Bool {
         let (item, hello) = stateLock.withLock { (lockedItems.first { $0.publishedTo == phoneKey }, pullHellos[phoneKey]) }
-        let items = item.map { [Self.offerListItem(for: $0, baseVersion: hello?.baseVersion ?? 0, phoneTries: hello?.phoneTries ?? false)] }
+        let key = item?.kind == .osOverlay ? stateLock.withLock { overlayKey } : nil
+        let items = item.map { [Self.offerListItem(for: $0, baseVersion: hello?.baseVersion ?? 0, phoneTries: hello?.phoneTries ?? false, overlayKey: key)] }
         return sendPhoneJSON?(phoneKey, ["t": "offer_list", "mac_name": macName, "items": items ?? []]) ?? false
     }
 

@@ -2016,6 +2016,32 @@ mod tests {
         assert!(b.card() == "approving" && b.a.next_offer.is_none() && b.a.os_install.is_some());
     }
 
+    /// Sent again on the Mac (a higher gen in its list) while this send is on its way to the slot,
+    /// or waits for its restart: the card does not start over, and what is in the slot stays.
+    #[test]
+    fn a_system_sent_again_does_not_start_over_one_on_its_way_or_waiting_for_its_restart() {
+        let list = |gen: u64| json!({"t": "offer_list", "mac_name": "Studio Mac", "items": [{"offer_id": "o1", "kind": "os_full", "title": "My system", "build": "ready", "gen": gen}]});
+        let mut b = Bench::new();
+        b.a.on_json(list(1));
+        b.a.handle_agent_cmd("offer_accept");
+        b.phone.lock().unwrap().answer = "allowed".into();
+        let image = image(300);
+        b.a.on_json(message("o1", &image));
+        assert!(b.a.os_install.is_some());
+        let before = b.card();
+        assert_ne!(before, "ready");
+        b.a.on_json(list(2));
+        let cur = b.a.staged_offer.as_ref().unwrap();
+        assert_eq!((cur.state.as_str(), cur.accepted, cur.listed), (before.as_str(), true, Some(2)), "on its way");
+        assert!(b.a.os_install.is_some());
+        b.said();
+        assert_eq!(b.run(&image, 20).last().map(String::as_str), Some("restart_ready"));
+        b.a.on_json(list(3));
+        let cur = b.a.staged_offer.as_ref().unwrap();
+        assert_eq!((cur.state.as_str(), cur.accepted, cur.listed), ("restart_ready", true, Some(3)), "waiting for its restart");
+        assert!(b.a.os_restart_waits());
+    }
+
     #[test]
     fn unpairing_ends_what_the_mac_was_sending() {
         let mut b = Bench::new();

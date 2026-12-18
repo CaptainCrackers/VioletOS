@@ -1200,7 +1200,7 @@ final class MacChat: ObservableObject {
     /// when each running build last showed a sign of life: the writer thinking or writing, or a check starting
     private var seen: [String: Date] = [:]
     /// how long the writer may be silent before the build is taken for hung
-    private static let quietLimit: TimeInterval = 15 * 60
+    static var quietLimit: TimeInterval = 15 * 60 // (a test shortens it)
     /// the most of one app's source that is kept as it streams in
     private static let mostCode = 400_000
 
@@ -1212,7 +1212,7 @@ final class MacChat: ObservableObject {
             return
         }
         // (anything the writer's app server says of it counts, its thinking too: `BuilderLife`)
-        let left = writers[id]?.life.left(of: Self.quietLimit, other: last) ?? last.addingTimeInterval(Self.quietLimit).timeIntervalSinceNow
+        let left = BuilderLife.left(writers[id]?.life, of: Self.quietLimit, seen: last)
         guard left <= 0, !inFlightHandOff.contains(id) else {
             DispatchQueue.main.asyncAfter(deadline: .now() + (left > 0 ? left + 1 : 30)) { [weak self] in self?.watchQuiet(id) }
             return

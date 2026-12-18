@@ -1133,9 +1133,14 @@ private func pullOffers() throws {
     let building = try publish(home)
     try check(building.state == .offered && building.build?.state == "building" && builds == [home], "Building")
     try check(lists().last?.first?["build"] as? String == "building" && lists().last?.first?["blob"] == nil, "Building, no blob yet")
+    // Its key is on the item from this first list, so the phone can ask about it at the owner's tap on Install.
+    let earlyKey = lists().last?.first?["pubkey"] as? String ?? ""
+    try check(earlyKey.count == 130 && earlyKey.allSatisfy(\.isHexDigit)
+              && earlyKey == (try LocalMacOverlaySigner(supportDirectory: dir)).publicKeyHex, "A building overlay carries this Mac's key: \(earlyKey)")
     let elf = Data((0..<3000).map { UInt8($0 % 251) })
     svc.overlayBuilt(id: home, elf: elf, arch: "arm64")
     let signed = try unwrap(lists().last?.first?["blob"] as? [String: Any], "Published again with its blob")
+    try check(lists().last?.first?["pubkey"] as? String == earlyKey && signed["pubkey"] as? String == earlyKey, "The same key, built")
     let elfSha = LocalMacOverlaySigner.sha256Data(of: elf)
     func verifies(_ blob: [String: Any], _ base: String) -> Bool {
         LocalMacOverlaySigner.verifyOverlaySignature(
@@ -1498,6 +1503,8 @@ private func pullHandOvers() throws {
     _ = try send(os)
     says(["t": "accept_offer", "offer_id": os, "kind": "os_full"])
     try check(executed == [os] && svc.promotion(id: os)?.state == .promoting && svc.promotion(id: os)?.publishedTo == "p", "Building the system")
+    // (a system this Mac builds or sends is under way here, though it is on the phone's list: nothing goes over it)
+    try check(svc.promotion(id: os)?.pulled == false && svc.promotion(id: os)?.holdsSends == true, "A system under way holds the other drafts")
     relaunch()
     heard = []
     var lost = svc.promotion(id: os)
@@ -1619,6 +1626,69 @@ private func pullHandOvers() throws {
     }
     try check(svc.expireUnanswered(now: Date().addingTimeInterval(600)).isEmpty && svc.promotion(id: kept)?.state == .offered, "Nothing is timed")
     end(home, kept)
+
+    // 5a. Two phones: one's hello takes up only what was offered to it. The other's offer, made the old way,
+    // stays as it is, with its card.
+    pulls = ["p2"]
+    let theirs = app("theirs")
+    _ = try send(theirs)
+    heard = []
+    svc.pullHello(phoneKey: "p2", macName: "Mac", baseVersion: 7)
+    let untouched = svc.promotion(id: theirs)
+    try check(untouched?.state == .offered && untouched?.publishedTo == nil && untouched?.targetPhoneKey == "p" && listed("p2") == [],
+              "Another phone's offer is not this phone's: \(String(describing: untouched))")
+    end(theirs)
+    pulls = ["p", "p2"]
+
+    // 5b. A phone that was downloading a pulled app says hello without pulling (it went back to a system from
+    // before): nothing here sends it, so it is offered the old way, once.
+    let half = app("half")
+    _ = try send(half)
+    status(half, "downloading")
+    try check(svc.promotion(id: half)?.state == .promoting && svc.promotion(id: half)?.pulled == true, "The phone pulls it")
+    pulls = ["p2"]
+    heard = []
+    svc.flushQueuedOffers(forPhoneKey: "p", macName: "Mac", baseVersion: 7)
+    let again = svc.promotion(id: half)
+    try check(again?.state == .offered && again?.publishedTo == nil && again?.holdsSends == false,
+              "Not left under way with nothing sending it: \(String(describing: again?.state))")
+    try check(heard.map { $0.o["t"] as? String } == ["staged_offer"] && heard[0].o["offer_id"] as? String == half, "Offered the old way, once: \(heard.map(\.o))")
+    end(half)
+
+    // 5c. A system that went with a hello the old way, to a phone whose next hello says it pulls: it is published,
+    // and the phone's yes, said again after that hello, counts (it is not taken for one from before a new send).
+    pulls = ["p2"]
+    let sys = svc.stage(kind: .osFull, targetName: "violetos", title: "VioletOS", summary: "").id
+    _ = try send(sys, online: false)
+    svc.flushQueuedOffers(forPhoneKey: "p", macName: "Mac", baseVersion: 7)
+    try check(svc.promotion(id: sys)?.state == .offered && svc.promotion(id: sys)?.publishedTo == nil, "Sent with the hello, the old way")
+    pulls = ["p", "p2"]
+    svc.pullHello(phoneKey: "p", macName: "Mac", baseVersion: 7)
+    try check(svc.promotion(id: sys)?.publishedTo == "p" && listed() == [sys], "Published at the hello that pulls")
+    executed = []
+    says(["t": "accept_offer", "offer_id": sys, "kind": "os_full", "again": true])
+    try check(executed == [sys] && svc.promotion(id: sys)?.state == .promoting, "Its repeated yes runs: \(executed)")
+    svc.markFailed(id: sys, error: "Stopped")
+    end(sys)
+
+    // 5d. A hello the old way that waited for a tried system to end, then a hello that pulls (the system tried
+    // is one that pulls): what waited is published, and nothing is pushed when the trial ends.
+    pulls = ["p2"]
+    let tried = svc.stage(kind: .osFull, targetName: "violetos", title: "VioletOS", summary: "", canTry: true).id
+    _ = try svc.offerToPhone(id: tried, phoneKey: "p", macName: "Mac", baseVersion: 7, isPhoneOnline: true, phoneTries: true)
+    says(["t": "accept_offer", "offer_id": tried, "kind": "os_full", "try": 1])
+    status(tried, "restart_ready")
+    let clock = app("clock")
+    _ = try send(clock, online: false)
+    svc.flushQueuedOffers(forPhoneKey: "p", macName: "Mac", baseVersion: 7, phoneTries: true)
+    try check(svc.promotion(id: clock)?.state == .queued, "It waits for the trial: \(String(describing: svc.promotion(id: clock)?.state))")
+    pulls = ["p", "p2"]
+    svc.pullHello(phoneKey: "p", macName: "Mac", baseVersion: 8, phoneTries: true)
+    status(tried, "trying")
+    heard = []
+    status(tried, "installed")
+    try check(said("staged_offer").isEmpty, "Nothing is pushed to a phone that pulls: \(heard.map(\.o))")
+    end(tried, clock)
 
     // 6. How a system fared, for one this Mac no longer lists: answered, as to a phone that does not pull.
     heard = []

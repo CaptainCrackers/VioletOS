@@ -47,6 +47,11 @@ struct BuilderLife {
     func left(of limit: TimeInterval, other: Date = .distantPast, now: Date = Date()) -> TimeInterval {
         working ? limit : max(heard, other).addingTimeInterval(limit).timeIntervalSince(now)
     }
+
+    /// The same for whoever watches a build: its builder's life, or with no builder yet, `seen` alone.
+    static func left(_ life: BuilderLife?, of limit: TimeInterval, seen: Date, now: Date = Date()) -> TimeInterval {
+        life?.left(of: limit, other: seen, now: now) ?? seen.addingTimeInterval(limit).timeIntervalSince(now)
+    }
 }
 
 final class Codex {
