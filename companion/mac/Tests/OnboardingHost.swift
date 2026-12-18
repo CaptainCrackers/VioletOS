@@ -345,6 +345,18 @@ struct OnboardingHost {
             let executor = LiveModelInstallExecutor(config: .init(repo: root.appendingPathComponent("repo"), support: support,
                 voiceEnvironmentTarget: env, inklingAssetsDirectory: inkling, environment: [:]))
             check(!executor.verifyInstalled(unit: .speechStack), "environment only: Speech not installed, Install offered")
+            check(!InklingInstalled.counts(weights: true, environment: false) && InklingInstalled.counts(weights: true, environment: true),
+                  "Inkling weights shared, no environment in this profile: not installed, so the environment installs")
+            try Data("{}".utf8).write(to: inkling.appendingPathComponent("checkpoint/config.json"))
+            let runtime = inkling.appendingPathComponent(InklingAssetProbe.runtimeDirectoryName)
+            try fm.createDirectory(at: runtime.appendingPathComponent("tools"), withIntermediateDirectories: true)
+            try Data().write(to: runtime.appendingPathComponent("tools/inkling_adapter.py"))
+            try Data("#!/bin/sh\n".utf8).write(to: runtime.appendingPathComponent("nano"))
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: runtime.appendingPathComponent("nano").path)
+            check(executor.verifyInstalled(unit: .inkling), "weights and environment (an owner from 1.3.9): Inkling installed")
+            let noEnv = LiveModelInstallExecutor(config: .init(repo: root.appendingPathComponent("repo"), support: support,
+                voiceEnvironmentTarget: root.appendingPathComponent("none"), inklingAssetsDirectory: inkling, environment: [:]))
+            check(!noEnv.verifyInstalled(unit: .inkling), "weights here, environment missing: Inkling not installed")
             let list = root.appendingPathComponent("speech_models.json")
             try Data(#"{"models":[]}"#.utf8).write(to: list)
             let remover = ModelAssetRemover(support: support, inklingAssets: inkling, voiceEnvironment: env,

@@ -1411,7 +1411,7 @@ final class HostModel: ObservableObject {
         let anyBroSelected = !tenants.isEmpty && tenants.values.allSatisfy { $0.backendKind == .bro }
 
         modelInstaller.reconcileRuntime(ModelInstallRuntimeState(
-            inklingInstalled: probe.checkpointInstalled && probe.runtimeInstalled,
+            inklingInstalled: inklingHere(probe),
             inklingReady: inklingSnap.ready,
             inklingStarting: inklingSnap.starting,
             speechInstalled: downloaded,
@@ -1424,7 +1424,7 @@ final class HostModel: ObservableObject {
         ))
         // the line under "On this Mac" is taken down when what it says has passed
         let stillSaid = MacLocalModels.stillSaid(modelActionMessage, here: MacLocalModels.Here(
-            inklingInstalled: probe.checkpointInstalled && probe.runtimeInstalled, speechInstalled: downloaded,
+            inklingInstalled: inklingHere(probe), speechInstalled: downloaded,
             inklingActive: inklingSnap.ready || inklingSnap.starting, speechActive: anyVoiceReady || anyVoiceStarting))
         if stillSaid != modelActionMessage { modelActionMessage = stillSaid }
 
@@ -1445,7 +1445,7 @@ final class HostModel: ObservableObject {
             shieldResourcesDirectory: Bundle.main.resourceURL,
             environment: env,
             ttsRepo: env["VIOLET_TTS"] ?? LocalModelInventory.defaultTTSRepo,
-            inklingInstalled: probe.checkpointInstalled && probe.runtimeInstalled,
+            inklingInstalled: inklingHere(probe),
             inklingRunning: inklingSnap.ready || inklingSnap.starting,
             inklingPID: NanoServer.liveProcessID(port: inklingSnap.port),
             speechInstalled: downloaded,
@@ -1588,7 +1588,14 @@ final class HostModel: ObservableObject {
         let speech = VoiceAgent.environment(repo: repo, support: support).map {
             FileManager.default.fileExists(atPath: $0.appendingPathComponent(".violet-voice-models-ready").path)
         } ?? false
-        return (probe.checkpointInstalled && probe.runtimeInstalled, speech)
+        return (inklingHere(probe), speech)
+    }
+
+    /// Inkling counts as here only with its weights and the Python environment it starts from: weights shared from
+    /// another profile with no environment in this one install the environment alone.
+    private func inklingHere(_ probe: InklingAssetProbe.Inspection) -> Bool {
+        InklingInstalled.counts(weights: probe.checkpointInstalled && probe.runtimeInstalled,
+                                environment: VoiceAgent.environment(repo: repo, support: support) != nil)
     }
 
     /// The setup choice asks for the local models on this Mac, and this Mac and this run can have them.
@@ -1756,7 +1763,7 @@ final class HostModel: ObservableObject {
         let probe = InklingAssetProbe.inspect()
         return ModelRemovalCopy.Facts(
             buildInProgress: tenants.values.contains { ModelRemovalStops.phone(unit, $0.removalState).contains(.build) },
-            inklingInstalled: probe.checkpointInstalled && probe.runtimeInstalled,
+            inklingInstalled: inklingHere(probe),
             voiceCarriesOn: !tenants.isEmpty && tenants.values.allSatisfy { $0.backendKind == .bro }
         )
     }
