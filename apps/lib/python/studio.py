@@ -25,6 +25,8 @@ Clear, Delete) ask once. A long screen scrolls with a drag. TextField opens a ke
 phone, whatever violet.py the phone has: it uses only the violet calls every phone with Python has
 had (Screen drawing, events, save and load, home, log).
 """
+import copy
+
 import violet
 
 W, H = 720, 1600
@@ -53,8 +55,8 @@ KEY_D = 200                      # the round key's diameter
 TEXT_MAX = 60                    # typed text kept short: an app keeps 4 KiB
 
 # The phone's font draws ASCII and these; anything else would draw "?".
-_DRAWN = set("‹›…•°×÷–—‘’“”←→↑↓€£¥±·")
-_SWAP = {"✓": "", "✔": "", "✗": "x", "✘": "x", "○": "", "●": "•", "◯": "", "−": "-", "★": "*", "☆": "*",
+_DRAWN = set("‹›…•°×÷–—‘’“”↑↓€£¥±·")
+_SWAP = {"←": "‹", "→": "›", "✓": "", "✔": "", "✗": "x", "✘": "x", "○": "", "●": "•", "◯": "", "−": "-", "★": "*", "☆": "*",
          "⏸": "", "▶": "", "⏹": "", "\u00a0": " ", "é": "e", "è": "e", "ê": "e", "á": "a", "à": "a",
          "ñ": "n", "ö": "o", "ü": "u", "ä": "a", "ç": "c", "≤": "<=", "≥": ">="}
 _DESTRUCTIVE = ("reset", "clear", "delete", "remove", "erase", "start over", "new game")
@@ -302,7 +304,15 @@ def _arity(fn):
     try:
         code = fn.__code__
     except AttributeError:
-        return 0
+        # a builtin (list.append), functools.partial or callable object: ask its signature
+        try:
+            import inspect
+            ps = inspect.signature(fn).parameters.values()
+        except (TypeError, ValueError, ImportError):
+            return 9
+        if any(p.kind == p.VAR_POSITIONAL for p in ps):
+            return 9
+        return sum(1 for p in ps if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) and p.default is p.empty)
     n = code.co_argcount - (1 if hasattr(fn, "__self__") else 0)
     if code.co_flags & 0x04:
         return 9
@@ -361,14 +371,17 @@ def _tidy(w, title, found):
         if not found:
             found.append(w)
             return None
+        w = copy.copy(w)
         w.primary = False
         return w
     if isinstance(w, Page):
+        w = copy.copy(w)
         w.child = _tidy(w.child, w.title or title, found) or Column()
         return w
     kids = getattr(w, "children", None)
     if kids is None:
         return w
+    w = copy.copy(w)                 # the app may build its widgets once: change only copies
     kept = []
     for c in kids:
         c = _tidy(c, title, found)
@@ -379,6 +392,7 @@ def _tidy(w, title, found):
         if isinstance(c, BigNumber) and kept and isinstance(kept[-1], Label) and kept[-1].text:
             lead = kept[-1].text
             if c.text.lower().startswith(lead.lower() + " ") and len(c.text) > len(lead) + 1:
+                c = copy.copy(c)
                 c.text = c.text[len(lead) + 1:].lstrip(": ")
         kept.append(c)
     w.children = kept
@@ -404,6 +418,7 @@ def _dock(root, key):
 class _Hit:
     def __init__(self, x, y, w, h, fn, round_=False, widget=None):
         self.x, self.y, self.w, self.h, self.fn, self.round, self.widget = x, y, w, h, fn, round_, widget
+        self.at = (x, y)            # where its widget was drawn, before any clipping
 
     @property
     def label(self):
@@ -500,6 +515,7 @@ class _Runner:
         root = _tidy(root, title, found)
         key = found[0] if found else None
         if key is not None and not _key_fits(key.label):
+            key = copy.copy(key)
             key.primary = False          # too long for the round key: a plain tile in its place
             body = root.child if isinstance(root, Page) else root
             body.children.append(key)
@@ -526,7 +542,13 @@ class _Runner:
             # what scrolled under the title or past the end is covered again, and a thin mark says where you are
             s.rect(0, 0, W, TOP - 8, GROUND)
             s.rect(0, bottom + 8, W, H - bottom - 8, GROUND)
-            self.hits = [h for h in self.hits if h.y + h.h > TOP - 8 and h.y < bottom + 8]
+            shown = []
+            for h in self.hits:      # only the part of a row that shows takes a tap
+                y0, y1 = max(h.y, TOP - 8), min(h.y + h.h, bottom + 8)
+                if y1 > y0:
+                    h.y, h.h = y0, y1 - y0
+                    shown.append(h)
+            self.hits = shown
             knob = max(60, area * area // max(1, content_h))
             ky = TOP + (area - knob) * self.scroll // max(1, self.max_scroll)
             s.rect(W - 16, ky, 6, knob, TILE_DOWN, radius=3)
@@ -563,7 +585,7 @@ class _Runner:
         s.rect(cx - KEY_D // 2, cy - KEY_D // 2, KEY_D, KEY_D, GROUND)
         s.circle(cx, cy, r, KEY)
         label = key.label
-        if _same(self.armed, key):
+        if _same(self.armed, key, cx - KEY_D // 2, cy - KEY_D // 2):
             label = "Sure?"
         sz, text = _fit(label, 2 * r - 28, 64)
         s.text_center(cx - r, cy - s.line_height(sz) // 2, 2 * r, text, size=sz, color=GROUND, bg=KEY)
@@ -590,6 +612,9 @@ class _Runner:
                 self.pressed = next((h for h in reversed(self.hits) if h.inside(e.x, e.y)), None)
                 if self.pressed is not None:
                     self.draw()
+                elif self.armed is not None:
+                    self.armed = None       # a tap somewhere else: it does not ask any more
+                    self.draw()
             elif e.kind == "move" and self.drag is not None:
                 dy = e.y - self.drag[0]
                 if self.max_scroll and self.kb is None and (self.dragging or abs(dy) > 24):
@@ -609,8 +634,8 @@ class _Runner:
         if isinstance(target, Button):
             b = target
             asks = b.confirm is not False and (b.confirm or b.label.lower().startswith(_DESTRUCTIVE))
-            if asks and self.armed is not b and not _same(self.armed, b):
-                self.armed = b
+            if asks and not _same(self.armed, b, *hit.at):
+                self.armed = (b.label,) + hit.at
                 return
             self.armed = None
             _call(b.on_tap)
@@ -625,8 +650,9 @@ class _Runner:
         _call(target)
 
 
-def _same(a, b):
-    return a is not None and b is not None and a.label == b.label
+def _same(armed, b, x, y):
+    """Is this button, at this place, the one waiting for a second tap?"""
+    return armed is not None and b is not None and armed == (b.label, x, y)
 
 
 def _key_fits(label):
@@ -672,7 +698,7 @@ def _render(s, w, x, y, width, bg, hits, run):
         fill = TILE_DOWN if down else base
         h = _square(w, width) or w.height
         s.rect(x, y, width, h, fill, radius=38)
-        label = ("Tap again to " + w.label.lower()) if _same(run.armed, w) else w.label
+        label = ("Tap again to " + w.label.lower()) if _same(run.armed, w, x, y) else w.label
         big = 64 if h > w.height else 40
         sz, text = _fit(label, width - 32, big if label == w.label else 32)
         s.text_center(x, y + (h - s.line_height(sz)) // 2, width, text, size=sz, color=INK, bg=fill)
@@ -807,6 +833,9 @@ class _Keyboard:
     def back(self):
         self.text = self.text[:-1]
 
+    def _sign(self):
+        self.text = self.text[1:] if self.text.startswith("-") else "-" + self.text
+
     def draw(self, s, hits, pressed):
         s.fill(GROUND)
         down = pressed.widget if pressed is not None else None
@@ -843,7 +872,9 @@ class _Keyboard:
                         key(box, "Delete", self.back, "del", size=32)
                     else:
                         key(box, ch, (lambda ch=ch: self.type(ch)), "k" + ch, size=48)
-            key((EDGE, 440 + 4 * (kh + gap) + 24, W - 2 * EDGE, 126), "Done", lambda: self.finish(True), "done", dark=True)
+            yd = 440 + 4 * (kh + gap) + 24
+            key((EDGE, yd, kw, 126), "+/-", self._sign, "sign", size=40)
+            key((EDGE + kw + gap, yd, W - 2 * EDGE - kw - gap, 126), "Done", lambda: self.finish(True), "done", dark=True)
             return
         rows = _SYMBOLS if self.symbols else _LETTERS
         kw, kh, gap = 60, 120, 4

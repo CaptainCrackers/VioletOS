@@ -131,6 +131,42 @@ class Studio(unittest.TestCase):
         _, data = self.run_app(COUNTER, ";".join([RESET, RESET]))   # kept from the run before: 2, then cleared
         self.assertEqual(self.kept(data, "counter"), {"n": 0})
 
+    def test_review_cases(self):
+        """Each Delete asks for itself; widgets built once survive; any callable works as on_submit; arrows."""
+        probe = textwrap.dedent('''\
+            import violet, studio
+            from studio import ui, Journal
+            items, n, got = ["a", "b", "c"], [0], []
+            CONTROLS = ui.Row(ui.Button("Add", on_tap=lambda: n.__setitem__(0, n[0] + 1), primary=True),
+                              ui.Button("Undo", on_tap=lambda: None))
+            def view(s):
+                return ui.Column([ui.Row(ui.Item(t), ui.Button("Delete", on_tap=lambda i=i: items.pop(i)))
+                                  for i, t in enumerate(items)], ui.TextField("Add", on_submit=got.append), CONTROLS)
+            run = studio._Runner("Rows", {}, view, None)
+            def hits(label):
+                run.draw()
+                return [h for h in run.hits if h.label == label]
+            dels = hits("Delete")
+            run.fire(dels[0], None)                  # arms row a only
+            run.fire(hits("Delete")[1], None)        # row b asks for itself: nothing deleted yet
+            assert items == ["a", "b", "c"], items
+            run.fire(hits("Delete")[1], None)
+            assert items == ["a", "c"], items
+            for _ in range(2):                       # module-level widgets: the key is there every draw
+                assert hits("Add") and hits("Undo"), [h.label for h in run.hits]
+                run.fire([h for h in run.hits if h.round][0], None)
+            assert n[0] == 2, n
+            studio._call(got.append, "x")            # a builtin as on_submit
+            assert got == ["x"], got
+            assert studio.plain("Next \u2192") == "Next \u203a"
+        ''')
+        app = self.dir / "probe.py"
+        app.write_text(probe)
+        env = dict(os.environ, VIOLET_FAKE="1", VIOLET_FAKE_EVENTS="", VIOLET_FAKE_DATA=str(self.dir),
+                   PYTHONPATH=str(HERE), PYTHONDONTWRITEBYTECODE="1")
+        r = subprocess.run([sys.executable, str(app)], cwd=self.dir, env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
     def test_typing(self):
         # the field, then H (shifted), i, and Done on the keyboard
         _, data = self.run_app(TASKS, "360,246;424,636;520,500;590,911")
@@ -143,8 +179,19 @@ class Studio(unittest.TestCase):
     def test_built_app_carries_studio_for_old_phones(self):
         build = load("agent_build", ROOT / "tools/agent_build.py")
         built = build.with_studio("#!/bin/python3\n" + COUNTER)
-        self.assertEqual(len(built.splitlines()), len(COUNTER.splitlines()) + 1)  # the app's line numbers stay
+        self.assertEqual(len(built.splitlines()), len(COUNTER.splitlines()) + 2)  # one loader line
         self.assertEqual(build.with_studio("import violet\n"), "import violet\n")
+        # however the app imports studio, the loader runs first (a docstring or future import keeps its place)
+        for src in ("def main():\n    from studio import ui\n    return ui\nmain()\n",
+                    "import violet, studio\nstudio.ui\n",
+                    "try:\n    from studio import ui\nexcept ImportError:\n    ui = None\nassert ui\n",
+                    '"""Doc # not a comment."""\nfrom __future__ import annotations  # c\nfrom studio import ui\nassert ui\n',
+                    "@staticmethod\ndef f(): pass\nfrom studio import ui\n"):
+            out = build.with_studio(src)
+            self.assertIn("_vs.modules['studio']", out)
+            compile(out, "main.py", "exec")
+            if "__future__" in src:
+                self.assertEqual(len(out.splitlines()), len(src.splitlines()))
         # A phone imaged before 2 December: violet without ui or Journal, and no studio beside it.
         old = self.dir / "oldlib"
         old.mkdir()

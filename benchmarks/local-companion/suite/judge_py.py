@@ -20,7 +20,8 @@ class _InjectedCrash(BaseException):
 def _check_ui(spec: AppSpec, frame: tuple[list[tuple[str, int, int, int, int]], dict[str, tuple[int, int, int, int]]], expected: str) -> None:
     labels, boxes = frame
     words = [lbl[0] for lbl in labels]
-    if expected not in words:
+    # studio shows "Count" over "0" for Label("Count") + BigNumber("Count 0"): two labels in a row count too
+    if expected not in words and not any(f"{a} {b}" == expected for a, b in zip(words, words[1:])):
         raise AssertionError(f"expected status {expected!r}; visible={words}")
     if "‹ Home" in boxes or "< Home" in boxes:
         raise AssertionError("an old '< Home' button: apps go home with the swipe up (DESIGN.md)")

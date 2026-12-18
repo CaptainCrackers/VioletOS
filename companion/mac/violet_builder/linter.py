@@ -92,7 +92,7 @@ def lint_and_fix_python(code: str, caps: list[str]) -> tuple[str, list[str], str
         header += "from studio import ui, Journal\n"
     if header:
         fixed = re.sub(r"^#!/bin/python3\s*\n", "", fixed)
-        fixed = header + "\n" + fixed
+        fixed = _after_preamble(fixed, header)
 
     if not fixed.startswith("#!/bin/python3"):
         fixed = "#!/bin/python3\n" + fixed
@@ -106,7 +106,7 @@ def lint_and_fix_python(code: str, caps: list[str]) -> tuple[str, list[str], str
 
     # 3. Fast AST syntax validation
     try:
-        ast.parse(fixed, "main.py")
+        compile(fixed, "main.py", "exec")   # also catches a misplaced `from __future__`
     except SyntaxError as exc:
         return fixed, caps_out, f"SyntaxError at line {exc.lineno}: {exc.msg}"
 
@@ -117,20 +117,48 @@ _STUDIO_NAMES = {"ui", "Journal", "GROUND", "TILE", "TILE_DOWN", "INK", "SOFT", 
                  "PANEL", "MUTED", "ACCENT", "GREEN", "RED", "BLACK", "WHITE", "rgb"}
 
 
+def _after_preamble(code: str, header: str) -> str:
+    """Put header lines after a module docstring and `from __future__` imports, which must come first."""
+    try:
+        body = ast.parse(code).body
+    except SyntaxError:
+        return header + "\n" + code
+    i = 0
+    if body and isinstance(body[0], ast.Expr) and isinstance(getattr(body[0], "value", None), ast.Constant) \
+            and isinstance(body[0].value.value, str):
+        i = 1
+    while i < len(body) and isinstance(body[i], ast.ImportFrom) and body[i].module == "__future__":
+        i += 1
+    if i == 0:
+        return header + "\n" + code
+    lines = code.splitlines(keepends=True)
+    end = body[i - 1].end_lineno
+    return "".join(lines[:end]) + header + "".join(lines[end:])
+
+
 def _onto_studio(code: str) -> str:
     """Rewrite violet.ui code to the studio module: the same widgets in Violet's look."""
-    def split(m: re.Match) -> str:
-        names = [n.strip() for n in m.group(1).replace("(", "").replace(")", "").split(",") if n.strip()]
-        ours = [n for n in names if n.split(" as ")[0].strip() in _STUDIO_NAMES]
-        rest = [n for n in names if n not in ours]
-        if not any(n.split(" as ")[0].strip() in ("ui", "Journal") for n in ours):
-            return m.group(0)
-        lines = []
-        if rest:
-            lines.append("from violet import " + ", ".join(rest))
-        lines.append("from studio import " + ", ".join(ours))
-        return "\n".join(lines)
-    code = re.sub(r"(?m)^from\s+violet\s+import\s+([^\n]+)$", split, code)
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        tree = None
+    if tree is not None:
+        lines = code.splitlines(keepends=True)
+        # whole statements, however many lines they take; from the end so line numbers hold
+        for node in sorted((n for n in tree.body if isinstance(n, ast.ImportFrom) and n.module == "violet"
+                            and not n.level), key=lambda n: -n.lineno):
+            names = [a.name + (f" as {a.asname}" if a.asname else "") for a in node.names]
+            ours = [n for n in names if n.split(" as ")[0] in _STUDIO_NAMES]
+            rest = [n for n in names if n not in ours]
+            if not any(n.split(" as ")[0] in ("ui", "Journal") for n in ours):
+                continue
+            first, last = node.lineno - 1, node.end_lineno - 1
+            if node.col_offset != 0 or lines[first][:node.col_offset].strip() or \
+                    lines[last].rstrip("\r\n")[node.end_col_offset:].strip(" ;"):
+                continue            # shares a line with other code: leave it
+            new = ([f"from violet import {', '.join(rest)}\n"] if rest else []) + [f"from studio import {', '.join(ours)}\n"]
+            lines[first:last + 1] = new
+        code = "".join(lines)
     if re.search(r"\bviolet\.(ui|Journal)\b", code):
         code = re.sub(r"\bviolet\.(ui|Journal)\b", r"\1", code)
         if not re.search(r"(?m)^\s*from\s+studio\s+import\b", code):

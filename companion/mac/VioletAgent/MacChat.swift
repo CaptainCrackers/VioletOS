@@ -1471,8 +1471,12 @@ final class MacChat: ObservableObject {
 
                         let agents = (try? String(contentsOf: folder.appendingPathComponent("AGENTS.md"), encoding: .utf8))
                             ?? (try? String(contentsOf: repo.appendingPathComponent("tools/agent-workspace/AGENTS.md"), encoding: .utf8)) ?? ""
-                        let recipe = agents.range(of: "## Python recipe").map { String(agents[$0.lowerBound...].prefix(2500)) } ?? ""
-                        let guide = agents.range(of: "### The phone, from Python").map { String(agents[$0.lowerBound...].prefix(3500)) } ?? ""
+                        // the recipe up to the guide (the guide follows whole); the guide through "## For both"
+                        let recipe = agents.range(of: "## Python recipe").map { r -> String in
+                            let rest = agents[r.lowerBound...]
+                            return String(rest[..<(rest.range(of: "### The phone, from Python")?.lowerBound ?? rest.endIndex)].prefix(2500))
+                        } ?? ""
+                        let guide = agents.range(of: "### The phone, from Python").map { String(agents[$0.lowerBound...].prefix(6000)) } ?? ""
                         let example = (try? String(contentsOf: folder.appendingPathComponent("python/tally/main.py"), encoding: .utf8))
                             ?? (try? String(contentsOf: repo.appendingPathComponent("tools/agent-workspace/pyexample/main.py"), encoding: .utf8)) ?? ""
                         let design = (try? String(contentsOf: folder.appendingPathComponent("DESIGN.md"), encoding: .utf8))

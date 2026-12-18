@@ -28,6 +28,7 @@ A folder python/NAME with main.py is a Python app: `build` checks it with this M
 Python 3.12, runs it once against a fake screen with taps across it (errors
 fail the build), and writes it as one #!/bin/python3 file.
 """
+import ast
 import fcntl
 import json
 import os
@@ -397,19 +398,52 @@ def first_screen(script, data, env, png):
         shutil.rmtree(data, ignore_errors=True)
 
 
-STUDIO_IMPORT = re.compile(r"^(?:from\s+studio\s+import\b|import\s+studio\b)", re.M)
+def _imports_studio(tree):
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import) and any(a.name.split(".")[0] == "studio" for a in node.names):
+            return True
+        if isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] == "studio" and not node.level:
+            return True
+    return False
 
 
 def with_studio(source):
-    """An app written with the studio module carries it: the phone's violet.py may predate it. The import
-    line becomes a one-line loader followed by the import itself, so the app's own line numbers stay."""
-    m = STUDIO_IMPORT.search(source)
-    if not m:
+    """An app written with the studio module carries it: phones have no studio.py, and the phone's
+    violet.py may predate it. A one-line loader goes before the app's first statement (after a
+    docstring and `from __future__` imports), wherever and however the app imports studio."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return source
+    if not _imports_studio(tree):
         return source
     studio = (ROOT / "apps/lib/python/studio.py").read_text()
     loader = ("import sys as _vs, types as _vt; _vm = _vt.ModuleType('studio'); _vm.__file__ = 'studio.py'; "
-              f"exec(compile({studio!r}, 'studio.py', 'exec'), _vm.__dict__); _vs.modules['studio'] = _vm; ")
-    return source[:m.start()] + loader + source[m.start():]
+              f"exec(compile({studio!r}, 'studio.py', 'exec'), _vm.__dict__); _vs.modules['studio'] = _vm")
+    body = list(tree.body)
+    i = 0
+    if body and isinstance(body[0], ast.Expr) and isinstance(getattr(body[0], "value", None), ast.Constant) \
+            and isinstance(body[0].value.value, str):
+        i = 1
+    while i < len(body) and isinstance(body[i], ast.ImportFrom) and body[i].module == "__future__":
+        i += 1
+    lines = source.splitlines(keepends=True)
+    if i > 0:
+        # on the end of the docstring's or last future import's line: the app's line numbers stay
+        end = body[i - 1].end_lineno - 1
+        line = lines[end].rstrip("\r\n")
+        nl = lines[end][len(line):] or "\n"
+        code, hash_, comment = line.partition("#") if not isinstance(body[i - 1], ast.Expr) else (line, "", "")
+        lines[end] = code.rstrip() + "; " + loader + ("  " + hash_ + comment if hash_ else "") + nl
+        return "".join(lines)
+    first = body[0] if body else None
+    at = 0
+    if first is not None:
+        at = min([first.lineno] + [d.lineno for d in getattr(first, "decorator_list", [])]) - 1
+    if lines and lines[0].startswith("#!") and at == 0:
+        at = 1
+    lines.insert(at, loader + "\n")
+    return "".join(lines)
 
 
 def with_manifest(app, program):
