@@ -274,7 +274,9 @@ struct OnboardingHost {
         var plan = SetupPlan.defaults(mac: big, chatGPT: .signedOut)
         check(plan.voiceOn && plan.inklingOn && plan.installs == [.speechStack, .inkling] && plan.path == .local
               && plan.totalLine == "Total download: 21.2 GB" && plan.canContinue
-              && plan.chatGPTTitle == "Add ChatGPT for harder tasks",
+              && plan.chatGPTTitle == "Add more brain power" && plan.chatGPTButtonTitle == "Connect ChatGPT"
+              && plan.fitProblem(plan.voiceFit) == nil && plan.fitProblem(plan.inklingFit) == nil
+              && SetupPlan.subtitle == "Applies to your Violet phone and the Violet Mac app.",
               "a big Mac: Voice and Inkling on, both download, Continue open")
         plan.chatGPT = .signedIn("me@example.com")
         check(plan.path == .both && plan.installs == [.speechStack, .inkling], "Inkling and ChatGPT: both answer")
@@ -287,15 +289,15 @@ struct OnboardingHost {
         plan.chatGPT = .signedOut
         check(!plan.canContinue && plan.path == nil, "no brain: Continue waits")
         plan.inkling = true
-        check(plan.voiceLocked && plan.voiceOn && plan.installs == [.speechStack, .inkling] && plan.voiceLine.hasSuffix("Inkling needs it."),
+        check(plan.voiceLocked && plan.voiceOn && plan.installs == [.speechStack, .inkling] && SetupPlan.voiceLockedWhy.hasPrefix("Inkling needs Voice"),
               "Inkling brings the speech models it runs on")
         plan.chatGPT = .waiting
         check(!plan.canContinue && plan.chatGPTButton == .cancel, "while signing in, Continue waits")
 
         var cant = SetupPlan.defaults(mac: mac16, chatGPT: .signedOut)
         check(!cant.inklingOn && cant.voiceOn && cant.installs == [.speechStack] && !cant.canContinue
-              && cant.fitLine(cant.inklingFit) == "Needs 32 GB of memory. This Mac has 16 GB."
-              && cant.chatGPTTitle == "You can still use your ChatGPT account" && cant.chatGPTButton == .signIn,
+              && cant.fitProblem(cant.inklingFit) == "Needs 32 GB of memory. This Mac has 16 GB."
+              && cant.chatGPTTitle == "You can still use ChatGPT" && cant.chatGPTButton == .signIn,
               "16 GB: Inkling off with the reason, ChatGPT offered, Continue waits")
         cant.inkling = true
         check(!cant.inklingOn && cant.path == nil, "Inkling cannot be ticked on where it does not fit")

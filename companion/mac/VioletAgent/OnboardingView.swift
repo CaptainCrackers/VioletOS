@@ -169,6 +169,8 @@ struct OnboardingView: View {
     @AppStorage("theme") private var theme: Theme = .aluminium
     /// the user asked to connect ChatGPT: setup ends when it is signed in
     @State private var connecting = false
+    /// the owner tried to untick Voice while Inkling is ticked: say why, until Inkling is touched
+    @State private var lockSaid = false
 
     private var chatGPT: ChatGPTState {
         if !MacChat.available { return .unavailable }
@@ -200,14 +202,29 @@ struct OnboardingView: View {
             .frame(maxWidth: .infinity)
             HStack(alignment: .top, spacing: 12) {
                 column("Voice") {
-                    option(title: "Voice", size: SetupPlan.voiceSize, line: plan.voiceLine, what: SetupPlan.voiceWhat,
-                           on: plan.voiceOn, enabled: plan.voiceFit.ok && !plan.voiceLocked && plan.chatGPT != .waiting,
-                           problem: !plan.voiceFit.ok) { onboarding.voiceTick = !plan.voiceOn }
+                    option(title: SetupPlan.voiceTitle, size: SetupPlan.voiceSize,
+                           line: plan.fitProblem(plan.voiceFit) ?? (lockSaid && plan.voiceLocked ? SetupPlan.voiceLockedWhy : nil),
+                           what: SetupPlan.voiceWhat,
+                           on: plan.voiceOn, enabled: plan.voiceFit.ok && plan.chatGPT != .waiting,
+                           problem: !plan.voiceFit.ok) {
+                        if plan.voiceLocked { lockSaid = true } else { onboarding.voiceTick = !plan.voiceOn }
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(SetupPlan.speechModels, id: \.name) { model in
+                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                Text("•").foregroundStyle(Violet.inkFaint)
+                                (Text(model.name).foregroundStyle(Violet.ink) + Text(" – " + model.does).foregroundStyle(Violet.inkSoft))
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .font(Violet.text(12))
+                        }
+                    }
+                    .padding(.horizontal, 4)
                 }
                 column("Brain") {
-                    option(title: "Inkling", size: SetupPlan.inklingSize, line: plan.fitLine(plan.inklingFit), what: SetupPlan.inklingWhat,
+                    option(title: "Inkling", size: SetupPlan.inklingSize, line: plan.fitProblem(plan.inklingFit), what: SetupPlan.inklingWhat,
                            on: plan.inklingOn, enabled: plan.inklingFit.ok && plan.chatGPT != .waiting,
-                           problem: !plan.inklingFit.ok) { onboarding.inklingTick = !plan.inklingOn }
+                           problem: !plan.inklingFit.ok) { lockSaid = false; onboarding.inklingTick = !plan.inklingOn }
                     chatGPTOption(plan)
                 }
             }
@@ -267,14 +284,14 @@ struct OnboardingView: View {
 
     private func column<Content: View>(_ heading: String, @ViewBuilder _ content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(heading).font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkFaint)
+            Text(heading).font(Violet.display(22)).foregroundStyle(Violet.ink)
                 .accessibilityAddTraits(.isHeader)
             content()
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)
     }
 
-    private func option(title: String, size: String, line: String, what: String, on: Bool, enabled: Bool, problem: Bool,
+    private func option(title: String, size: String, line: String?, what: String, on: Bool, enabled: Bool, problem: Bool,
                         toggle: @escaping () -> Void) -> some View {
         Button {
             var swap = Transaction()
@@ -293,9 +310,11 @@ struct OnboardingView: View {
                     }
                     Text(what).font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text(line).font(Violet.text(12))
-                        .foregroundStyle(problem ? Violet.problemInk : Violet.inkFaint)
-                        .fixedSize(horizontal: false, vertical: true)
+                    if let line {
+                        Text(line).font(Violet.text(12))
+                            .foregroundStyle(problem ? Violet.problemInk : Violet.inkFaint)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 Spacer(minLength: 0)
             }
@@ -307,8 +326,16 @@ struct OnboardingView: View {
         .buttonStyle(PressScale())
         .disabled(!enabled)
         .opacity(problem ? 0.6 : 1)
-        .accessibilityLabel("\(title), \(size). \(what) \(line)")
+        .accessibilityLabel("\(title), \(size). \(what) \(line ?? "")")
         .accessibilityAddTraits(on ? .isSelected : [])
+    }
+
+    /// a line under "Add more brain power" only when there is news: signed in, waiting, or not available
+    private func chatGPTNote(_ plan: SetupPlan) -> String? {
+        switch plan.chatGPT {
+        case .signedOut, .unknown: return nil
+        default: return plan.chatGPTLine
+        }
     }
 
     private func chatGPTOption(_ plan: SetupPlan) -> some View {
@@ -317,17 +344,18 @@ struct OnboardingView: View {
             else if plan.chatGPT.signedIn { Image(systemName: "checkmark.square.fill").foregroundStyle(Violet.live) }
             VStack(alignment: .leading, spacing: 3) {
                 Text(plan.chatGPTTitle).font(Violet.text(13.5).weight(.medium)).foregroundStyle(Violet.ink)
-                Text(chat.signInProblem.flatMap { plan.chatGPT == .didNotFinish ? $0 : nil } ?? plan.chatGPTLine)
-                    .font(Violet.text(12))
-                    .foregroundStyle(plan.chatGPT == .didNotFinish ? Violet.problemInk : Violet.inkFaint)
-                    .fixedSize(horizontal: false, vertical: true)
+                if let note = chat.signInProblem.flatMap({ plan.chatGPT == .didNotFinish ? $0 : nil }) ?? chatGPTNote(plan) {
+                    Text(note).font(Violet.text(12))
+                        .foregroundStyle(plan.chatGPT == .didNotFinish ? Violet.problemInk : Violet.inkFaint)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             Spacer(minLength: 4)
             switch plan.chatGPTButton {
-            case .signIn: Button(plan.chatGPTButtonTitle) { signIn() }.buttonStyle(Pill(kind: .raised, height: 28))
+            case .signIn: Button(plan.chatGPTButtonTitle) { signIn() }.buttonStyle(Pill(kind: .dark, height: 34))
             case .cancel:
                 Button(plan.chatGPTButtonTitle) { connecting = false; chat.cancelSignIn() }
-                    .buttonStyle(Pill(kind: .plain, height: 28)).keyboardShortcut(.cancelAction)
+                    .buttonStyle(Pill(height: 34)).keyboardShortcut(.cancelAction)
             case .none: EmptyView()
             }
         }

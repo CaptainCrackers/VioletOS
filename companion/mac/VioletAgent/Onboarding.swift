@@ -430,9 +430,26 @@ struct SetupPlan: Equatable {
 
     // the screen's words
     static let title = "Set up your Violet"
-    static let subtitle = "This sets up your Violet phone and the Mac app."
-    static let voiceWhat = "Fast, real-time voice on this Mac."
-    static let inklingWhat = "Answers on this Mac. Private, no account."
+    static let subtitle = "Applies to your Violet phone and the Violet Mac app."
+    static let voiceTitle = "Local"
+    static let voiceWhat = "Fast, local, real-time voice."
+    static let inklingWhat = "Answers on this Mac, private, no account."
+    /// the speech models Voice downloads, and what each does
+    static let speechModels: [(name: String, does: String)] = [
+        ("Silero VAD", "hears when you speak"),
+        ("Nemotron Streaming ASR", "writes down what you say as you say it"),
+        ("Parakeet TDT", "checks the whole sentence when you finish"),
+        ("Smart-Turn", "knows when you stop talking"),
+        ("Phonon TTS", "speaks the answer"),
+    ]
+    /// said only when the owner tries to untick Voice while Inkling is ticked
+    static let voiceLockedWhy = "Inkling needs Voice. Untick Inkling first."
+
+    /// Said only when something is wrong: why it doesn't fit (nil when it fits or is already here).
+    func fitProblem(_ fit: Fit) -> String? {
+        if case .no(let why) = fit { return why }
+        return nil
+    }
 
     func fitLine(_ fit: Fit) -> String {
         switch fit {
@@ -442,12 +459,10 @@ struct SetupPlan: Equatable {
         }
     }
 
-    var voiceLine: String { voiceLocked && voiceFit.ok ? fitLine(voiceFit) + " Inkling needs it." : fitLine(voiceFit) }
-
-    /// The ChatGPT option under Inkling.
+    /// The ChatGPT row under Inkling.
     var chatGPTTitle: String {
         if chatGPT == .unavailable { return "ChatGPT" }
-        return inklingFit.ok ? "Add ChatGPT for harder tasks" : "You can still use your ChatGPT account"
+        return inklingFit.ok ? "Add more brain power" : "You can still use ChatGPT"
     }
 
     var chatGPTLine: String {
@@ -468,7 +483,8 @@ struct SetupPlan: Equatable {
         case .signedOut, .didNotFinish: return .signIn
         }
     }
-    var chatGPTButtonTitle: String { chatGPTButton == .cancel ? "Cancel" : "Sign in" }
+    /// the same words as the ChatGPT button in Settings → Models
+    var chatGPTButtonTitle: String { chatGPTButton == .cancel ? "Cancel" : chatGPT == .didNotFinish ? "Try again" : "Connect ChatGPT" }
 }
 
 // MARK: the sidebar's word on the local models
