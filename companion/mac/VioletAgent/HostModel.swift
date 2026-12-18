@@ -2129,7 +2129,11 @@ final class HostModel: ObservableObject {
         let madeUp = madeUpRun
         if LocalWait.resumes(record: onboarding.record, snapshot: modelInstallSnapshot, support: onboarding.support,
                              fixture: madeUp) {
-            modelInstaller.installAllLocalVoice()
+            switch SetupPlan.installRequest(LocalWait.resumeUnits(record: onboarding.record, snapshot: modelInstallSnapshot)) {
+            case .both: modelInstaller.installAllLocalVoice()
+            case .one(let id): modelInstaller.install(modelID: id)
+            case .none: break
+            }
         } else if !madeUp, !onboarding.record.localPaused,
                   // someone uses the local models here: a phone on them, or this Mac by the setup choice
                   tenants.values.contains(where: { $0.backendKind == .local && $0.speechEnabled })

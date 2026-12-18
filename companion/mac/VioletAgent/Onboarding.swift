@@ -671,8 +671,14 @@ enum LocalWait {
         // says so itself when the rest does not fit
         case .supported, .needsSpace: break
         }
-        let group = snapshot.localVoiceGroup
-        return !group.phase.isTerminalReady && snapshot.activeUnit == nil && snapshot.queuedUnits.isEmpty
+        return !resumeUnits(record: record, snapshot: snapshot).isEmpty
+            && snapshot.activeUnit == nil && snapshot.queuedUnits.isEmpty
+    }
+
+    /// What a resume carries on with: only what setup asked for (Voice unticked: Inkling alone), and not here yet.
+    static func resumeUnits(record: OnboardingRecord, snapshot: ModelInstallSnapshot) -> Set<ModelInstallUnit> {
+        let wanted: Set<ModelInstallUnit> = record.voice == false ? [.inkling] : Set(ModelInstallUnit.allCases)
+        return wanted.filter { unit in !unit.modelIDs.allSatisfy { snapshot.byModelID[$0]?.phase.isTerminalReady == true } }
     }
 }
 
