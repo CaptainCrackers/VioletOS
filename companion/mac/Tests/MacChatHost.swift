@@ -1359,6 +1359,41 @@ enum MacChatHost {
         voice.unanswered()
         check(!voice.on, "until the message fails")
         same(back.count, 1, "and the words stand in the chat")
+        liveVoice()
+    }
+
+    /// The live voice belongs to the window, not the page: a first line on New chat makes the chat and a new page,
+    /// and the talk goes on. It reports its level and words, and ends (with no fault) when it says so.
+    private final class FakeLive: LiveVoice {
+        var onPhase: (VoiceChat.Phase) -> Void = { _ in }
+        var onHeard: (String) -> Void = { _ in }
+        var onSpoken: () -> Void = {}
+        var onFailed: (String) -> Void = { _ in }
+        var onLevel: (Double) -> Void = { _ in }
+        var onEnded: () -> Void = {}
+        var ended = false
+        func start() -> Bool { true }
+        func end() { ended = true }
+        func setMuted(_ on: Bool) {}
+        func interrupt() {}
+    }
+
+    private static func liveVoice() {
+        let live = FakeLive()
+        let before = VoiceChat.makeLive
+        VoiceChat.makeLive = { live }
+        defer { VoiceChat.makeLive = before }
+        check(VoiceChat.shared === VoiceChat.shared, "one voice chat for the window")
+        let voice = VoiceChat.shared
+        voice.start()
+        check(voice.on, "the waveform key starts the live voice")
+        live.onLevel(0.5)
+        live.onHeard("hello there")
+        same(voice.level, 0.5, "the ring shows the live microphone")
+        same(voice.said, "hello there", "and the words it hears")
+        live.onEnded()
+        check(!voice.on && live.ended, "another chat or sleep ends it")
+        check(voice.problem == nil, "with no fault shown")
     }
 
     /// Words that stream in reach the window a few times a second, not once a word, and none is lost for it.

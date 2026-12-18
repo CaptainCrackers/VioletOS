@@ -7,6 +7,8 @@ import Combine
 import SwiftUI
 
 final class VoiceChat: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
+    /// the window's voice chat (AgentView): it outlives the page, which a new chat replaces
+    static let shared = VoiceChat()
     enum Phase: Equatable { case off, listening, thinking, speaking }
 
     @Published private(set) var phase: Phase = .off {

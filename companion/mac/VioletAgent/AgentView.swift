@@ -36,7 +36,9 @@ struct AgentScreen: View {
     @State private var sendFeedback: String?
     @State private var revealed: String?
     @StateObject private var dictation = Dictation()
-    @StateObject private var voice = VoiceChat()
+    /// one voice chat for the window: a first line said on New chat makes the chat, and the page that shows it is a
+    /// new view (`.id(chats.since)`); a voice chat of the view's own would be left behind with the old page
+    @ObservedObject private var voice = VoiceChat.shared
     /// the agent's one ring: thinking, speaking and resting are the same ring
     @State private var presence = RingEngine()
     @State private var dictationBase = ""
