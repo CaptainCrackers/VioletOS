@@ -943,6 +943,8 @@ struct AgentShell<PhonePage: View>: View {
         let resume = { resumeChat(record) }
         // (Try again on a card in an earlier chat says so when it cannot start, as in the current one)
         a.retryBuild = { id in resume(); return retry(id) }
+        // live voice started here talks in this chat, not in the one the engine last held
+        a.takeUp = resume
         // a file added here is copied into this chat's own folder, when this chat's model reads files
         let attachNow = actions.attachNow
         let local = host.answersLocally(chatsModel: chats.file(record.id.uuidString.lowercased())?.model)

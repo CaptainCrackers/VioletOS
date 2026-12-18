@@ -570,7 +570,7 @@ struct AgentScreen: View {
                              dictation.start()
                          }
                      }
-                 }, stop: actions.stop, fileNote: actions.attach == nil ? nil : ChatLock.hint)
+                 }, stop: actions.stop, fileNote: actions.attach == nil ? nil : ChatLock.hint, takeUp: actions.takeUp)
             .matchedGeometryEffect(id: "composer", in: space)
     }
 

@@ -223,6 +223,8 @@ struct ConversationActions {
     var removeQueued: (UUID) -> Void = { _ in }
     /// takes up an earlier chat: it becomes the current one (nil: earlier chats can only be read)
     var reopen: ((UUID) -> Void)? = nil
+    /// set on an earlier chat's page: makes that chat the current one before a key that talks to it (live voice)
+    var takeUp: (() -> Void)? = nil
     /// puts lines in the current chat that nobody typed (the mission list that was asked for, and its question)
     var addLines: (([(id: String, user: Bool, text: String)]) -> Void)? = nil
     /// a key under a card's place sentence was pressed: the card's id, and the key ("Once", "Always", "Try again")
