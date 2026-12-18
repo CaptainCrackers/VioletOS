@@ -133,6 +133,7 @@ final class HostLocalModels {
 
     private func failSpeech(_ kind: LocalModelFailure.Kind, why: String) {
         log("speech models did not load on this Mac: \(why)")
+        SpeechInstalled.forgetIfWeightsMissing(environment: VoiceAgent.environment(repo: repo, support: support), loadError: why)
         speech = .failed(kind)
         // a process that failed to load may hold half of it: the next Start gets a fresh one, unless a phone is
         // talking through this one

@@ -17,6 +17,8 @@ enum ChatLockHost {
 
     static func main() throws {
         if CommandLine.arguments.dropFirst().first == "app-server" { return FakeCodex.serve() }
+        // the fake Codex: `codex debug models` (CodexDirectTools) answers at once with no catalog
+        if CommandLine.arguments.dropFirst().first == "debug" { exit(1) }
         let fm = FileManager.default
         let base = URL(fileURLWithPath: ChatLock.real(fm.temporaryDirectory)).appendingPathComponent("violet-chat-lock-\(UUID().uuidString)")
         try fm.createDirectory(at: base, withIntermediateDirectories: true)

@@ -23,7 +23,7 @@ SPARKLE_STAGE="${VIOLET_SPARKLE_STAGE:-$REPO_ROOT/build/sparkle}"
 CLI_ARCHIVES="${VIOLET_CLI_ARCHIVES:-$REPO_ROOT/build/cli-archives}"
 SHIELD_STAGE="${VIOLET_SHIELD_STAGE:-$REPO_ROOT/build/shield}"
 EMULATOR_CACHE="${VIOLET_EMULATOR_CACHE:-$REPO_ROOT/build/emulator-cache}"
-EMULATOR_IMAGE_DIR="${VIOLET_EMULATOR_IMAGE_DIR:-$REPO_ROOT/build/sel4/mac-emulator}"
+EMULATOR_IMAGE_DIR="${VIOLET_EMULATOR_IMAGE_DIR:-$REPO_ROOT/build/sel4/qemu-aarch64}"
 BUNDLE_TOOLCHAIN="${VIOLET_BUNDLE_TOOLCHAIN:-1}"
 TOOLCHAIN_CACHE="${VIOLET_TOOLCHAIN_CACHE:-$REPO_ROOT/build/toolchain/staged}"
 SPARKLE_PUBLIC_ED_KEY="${VIOLET_SPARKLE_PUBLIC_ED_KEY:-V7WLxh8CtcT3P/8WCpCcBxxtrWmK/6rLcwagxslgPcg=}"
@@ -52,7 +52,12 @@ done
 
 if [[ ! -f "$EMULATOR_IMAGE_DIR/qemu64.json" ]]; then
   echo "ERROR: VioletOS emulator image not found at $EMULATOR_IMAGE_DIR/qemu64.json" >&2
-  echo "Run 'make mac-emulator-image' or pass --image-dir <path>" >&2
+  echo "Run 'make qemu-image' or pass --image-dir <path>" >&2
+  exit 1
+fi
+if ! cpio -it < "$EMULATOR_IMAGE_DIR/initfs.cpio" 2>/dev/null | grep -qx "bin/python3"; then
+  echo "ERROR: $EMULATOR_IMAGE_DIR/initfs.cpio has no bin/python3: the Preview phone could not run Python apps." >&2
+  echo "Build Python first (VIOLET_ARCH=aarch64 python3 tools/build_python.py python), then make qemu-image." >&2
   exit 1
 fi
 if [[ "$BUNDLE_TOOLCHAIN" != "0" && ! -e "$TOOLCHAIN_CACHE" ]]; then

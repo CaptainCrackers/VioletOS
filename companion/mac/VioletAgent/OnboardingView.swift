@@ -140,15 +140,10 @@ final class Onboarding: ObservableObject {
     /// A local install was asked for (at setup, or in Settings → Models). On a Mac that cannot run the local
     /// models, an install from Settings leaves a ChatGPT choice as it is, so the chat keeps asking ChatGPT.
     /// Speech alone (Voice with ChatGPT as the brain) leaves the choice as it is.
-    func requestedLocal(_ units: Set<ModelInstallUnit> = Set(ModelInstallUnit.allCases)) {
+    func requestedLocal(_ units: Set<ModelInstallUnit>) {
         guard record.done, record.path != nil else { return }
-        let runs = !tooSmallForLocal && units.contains(.inkling)
-        change {
-            if $0.path == .chatGPT, runs { $0.path = .both }
-            $0.localPaused = false
-            // Speech installed from Settings later: Voice is wanted now
-            if units.contains(.speechStack) { $0.voice = true }
-        }
+        let tooSmall = tooSmallForLocal
+        change { $0.requestedLocal(units, tooSmall: tooSmall) }
     }
 
     /// The user cancelled the local install: a launch does not take it up again.

@@ -46,7 +46,17 @@ enum MacChatHost {
 
     static func main() throws {
         if CommandLine.arguments.contains("app-server") { return serve() }
+        // the fake Codex: `codex debug models` (CodexDirectTools) answers at once with no catalog
+        if CommandLine.arguments.dropFirst().first == "debug" { exit(1) }
         signal(SIGPIPE, SIG_IGN)
+        let t0 = Date(timeIntervalSince1970: 1000)
+        check(!MacChat.proposalHeld(at: t0.addingTimeInterval(60), builds: [(t0, true)]),
+              "Tic Tac Toe built, then 'change the colors': the new proposal offers Build again")
+        check(MacChat.proposalHeld(at: t0.addingTimeInterval(-5), builds: [(t0, true)]), "the proposal the build came from stays down")
+        check(MacChat.proposalHeld(at: t0.addingTimeInterval(60), builds: [(t0, false)]), "while it builds, no second Build")
+        check(!MacChat.proposalHeld(at: t0.addingTimeInterval(60), builds: [(t0, true), (t0.addingTimeInterval(-300), true)]),
+              "after a restart, saved cards date the last build: a later change proposal still offers Build")
+        check(!MacChat.proposalHeld(at: t0, builds: []), "an app never built: its proposal stands")
         AppDelegate.home = FileManager.default.temporaryDirectory.appendingPathComponent("violet-macchat-\(getpid())")
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         defer {

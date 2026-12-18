@@ -266,7 +266,9 @@ struct MacLocalChatHost {
         wait("it is told") { stuck.result != nil }
         check(stuck.failure == .busy, "still busy: said so (got \(String(describing: stuck.result)))")
         let asks = server.calls.count
-        check(asks == LocalChatRequest.busyWaits.count + 1, "a fixed few tries (\(asks))")
+        check(asks == LocalChatRequest.waits(status: 429).count + 1, "a fixed few tries (\(asks))")
+        check(LocalChatRequest.waits(status: 429).count == 3 && LocalChatRequest.waits(status: 503).count == LocalChatRequest.busyWaits.count,
+              "429 (slot taken) keeps the short waits; 503 (still loading) waits it out")
         RunLoop.main.run(until: Date().addingTimeInterval(0.3))
         check(server.calls.count == asks, "and then no more")
     }

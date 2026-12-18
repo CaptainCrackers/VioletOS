@@ -32,6 +32,8 @@ func part(_ id: UInt32, _ index: UInt8, _ offset: UInt32, _ bytes: Data) -> Data
 enum AppModelHost {
     static func main() throws {
         if CommandLine.arguments.dropFirst().first == "app-server" { return AppModelCodexHost.serve() }
+        // the fake Codex: `codex debug models` (CodexDirectTools) answers at once with no catalog
+        if CommandLine.arguments.dropFirst().first == "debug" { exit(1) }
         try AppModelCodexHost.run()
         // JSON in a reply, and the schema check.
         let macros: [String: Any] = ["type": "object", "required": ["kcal", "protein_g"], "additionalProperties": false,

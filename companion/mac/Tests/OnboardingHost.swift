@@ -173,6 +173,10 @@ struct OnboardingHost {
         check(LocalWait.downloadsForPhone(record: local, setupEnabled: true, bro: false), "a phone's missing speech models download")
         check(LocalWait.downloadsForPhone(record: nil, setupEnabled: true, bro: false), "with no setup record too")
         var voiceOff = local; voiceOff.voice = false
+        var retried = voiceOff; retried.requestedLocal([.inkling], tooSmall: false)
+        check(retried.voice == false, "Retry on a failed Inkling download with Voice off keeps Voice off")
+        retried.requestedLocal([.speechStack], tooSmall: false)
+        check(retried.voice == true, "installing Speech from Settings turns Voice on")
         check(!LocalWait.downloadsForPhone(record: voiceOff, setupEnabled: true, bro: false),
               "Voice off at setup: the emulator's local backend does not download Speech at launch")
         check(!LocalWait.startsLocalVoice(record: voiceOff, chatGPTVoice: false) && LocalWait.startsLocalVoice(record: local, chatGPTVoice: false),
@@ -347,6 +351,20 @@ struct OnboardingHost {
             let executor = LiveModelInstallExecutor(config: .init(repo: root.appendingPathComponent("repo"), support: support,
                 voiceEnvironmentTarget: env, inklingAssetsDirectory: inkling, environment: [:]))
             check(!executor.verifyInstalled(unit: .speechStack), "environment only: Speech not installed, Install offered")
+            let realRepo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../..").standardizedFileURL
+            let hub = root.appendingPathComponent("hub")
+            try Data().write(to: env.appendingPathComponent(ModelAssetRemover.speechMarker))
+            check(!SpeechInstalled.here(environment: env, repo: realRepo, env: ["HF_HUB_CACHE": hub.path]),
+                  "marker there, shared speech weights deleted: Speech not installed, Install offered")
+            for download in try SpeechModelDownloads.load(SpeechModelDownloads.listFile(repo: realRepo)) {
+                try fm.createDirectory(at: hub.appendingPathComponent(download.cacheFolderName).appendingPathComponent("snapshots/abc"),
+                                       withIntermediateDirectories: true)
+            }
+            check(SpeechInstalled.here(environment: env, repo: realRepo, env: ["HF_HUB_CACHE": hub.path]),
+                  "marker and every speech weight cached: Speech installed")
+            SpeechInstalled.forgetIfWeightsMissing(environment: env, loadError: "Cannot find an appropriate cached snapshot folder (HF_HUB_OFFLINE)")
+            check(!fm.fileExists(atPath: env.appendingPathComponent(ModelAssetRemover.speechMarker).path),
+                  "a load that found no cached weights clears the marker")
             check(!InklingInstalled.counts(weights: true, environment: false) && InklingInstalled.counts(weights: true, environment: true),
                   "Inkling weights shared, no environment in this profile: not installed, so the environment installs")
             try Data("{}".utf8).write(to: inkling.appendingPathComponent("checkpoint/config.json"))
