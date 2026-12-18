@@ -65,6 +65,7 @@ enum MacChatHost {
         setenv("PIXEL_CODEX_BIN", URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path, 1)
         account("ada")
         turnHandoff()
+        voiceBuilds()
         missionWriter()
         retryOneApp()
         missionPlan()
@@ -958,6 +959,41 @@ enum MacChatHost {
         same(c.lines.last?.text, "I’ll check file access first.", "no control lines in the answer")
         c.newChat()
         clear()
+    }
+
+    private static func voiceBuilds() {
+        for local in [false, true] {
+            let p = Places()
+            p.workspace = home.appendingPathComponent("testVoiceWorkspace")
+            p.alsoHandset = true
+            let c = placed("voice-build-\(local)", p)
+            if local { c.local = MacChat.LocalRoute(answers: { true }, port: { 1 }) }
+            var results = [String]()
+            let bridge = MacVoiceBuild(chat: c, progress: { _, _ in }, finish: { _, status, _ in results.append(status) })
+            let request = local ? "Build a tic-tac-toe app" : "Build a sample chopper app"
+            c.appendHeard(user: true, text: request, from: nil)
+            bridge.start(7, request: request)
+            bridge.start(7, request: request)
+            same(c.builds.count, 1, "one card per spoken request")
+            same(c.lines.count, 1, "speech is recorded only once")
+            check(c.builds[0].previewOnly && c.builds[0].local == local, "current model, Preview only")
+            bridge.cancel(8)
+            if local {
+                wait("local voice writer") { p.local.count == 1 }
+                let file = home.appendingPathComponent("voice-program")
+                try! Data("program".utf8).write(to: file)
+                p.local[0].events.installed("tictactoe", "Tic Tac Toe", file.path)
+                wait("voice install") { !p.preview.asked.isEmpty }
+                p.preview.answer(true)
+                wait("voice completed") { results == ["done"] }
+                check(p.handset.asked.isEmpty, "no physical install")
+            } else {
+                wait("ChatGPT voice writer") { c.builds.first?.code.contains("import violet") == true }
+                bridge.cancel(7)
+                wait("cancelled") { results == ["cancelled"] }
+            }
+            clear()
+        }
     }
 
     private static func missionWriter() {
