@@ -1135,14 +1135,26 @@ final class HostModel: ObservableObject {
             self.macBuilder = nil
             self.macBuilderEvents?.done(false, "Inkling’s builder stopped. Try again.")
         }
-        builder.start { [weak self, weak builder] error in
+        // the workspace first: a fresh profile (no phone, Voice off) has none until a build makes it
+        Task { @MainActor [weak self, weak builder] in
             guard let self, let builder, self.macBuilder?.builder === builder else { return }
-            if let error {
-                self.log("Mac chat local builder: \(error)")
-                self.macBuilderEvents?.done(false, "Inkling’s builder couldn’t start on this Mac. Try again.")
-                return
+            if MacLocalBuildSteps.needsWorkspace(exists: FileManager.default.fileExists(atPath: workspace.path)) {
+                events.progress("Preparing the app workspace…")
+                guard await tenant.workspaceForBuild() else {
+                    self.log("Mac chat local builder: the app workspace could not be prepared")
+                    self.macBuilderEvents?.done(false, "The app workspace could not be prepared on this Mac. Try again.")
+                    return
+                }
             }
-            ask(builder)
+            builder.start { [weak self, weak builder] error in
+                guard let self, let builder, self.macBuilder?.builder === builder else { return }
+                if let error {
+                    self.log("Mac chat local builder: \(error)")
+                    self.macBuilderEvents?.done(false, "Inkling’s builder couldn’t start on this Mac. Try again.")
+                    return
+                }
+                ask(builder)
+            }
         }
         return MacChat.LocalWriter(cancel: { [weak builder] in builder?.cancel() })
     }

@@ -892,6 +892,10 @@ final class AgentModel: ObservableObject {
     private var preparingWorkspace: Task<Bool, Never>?
 
     /// One at a time: after a stop the next build starts at once, and waits for a copy still being made.
+    /// The app workspace a build writes in, made from the template when it is not here yet (a fresh profile with
+    /// no phone and no voice never made it). The Mac's chat builds in it too.
+    @MainActor func workspaceForBuild() async -> Bool { await ensureWorkspace() }
+
     @MainActor private func ensureWorkspace() async -> Bool {
         if let preparingWorkspace { return await preparingWorkspace.value }
         let task = Task { await prepareWorkspace() }

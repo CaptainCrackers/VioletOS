@@ -26,6 +26,11 @@ enum MacLocalChatRule {
     }
 }
 
+/// A build asked for in the Mac's chat: the workspace is made first when it is not here.
+enum MacLocalBuildSteps {
+    static func needsWorkspace(exists: Bool) -> Bool { !exists }
+}
+
 /// What the owner reads. A phone is named nowhere here: none is needed to chat.
 enum MacLocalChatCopy {
     static let answersHere = "Inkling answers from this Mac."
