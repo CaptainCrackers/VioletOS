@@ -63,6 +63,7 @@ final class MacLiveVoice: LiveVoice {
     private var smoothed: Float = 0
 
     private let voice = VoiceAgent()
+    private var voiceBuild: MacVoiceBuild?
     private var link = MacAudioLink()
     private var engine = AVAudioEngine()
     private var player = AVAudioPlayerNode()
@@ -168,6 +169,7 @@ final class MacLiveVoice: LiveVoice {
         booted = false
         serverReady = false
         voice.phone(online: false)
+        voiceBuild = nil
         voice.terminate()
     }
 
@@ -180,6 +182,23 @@ final class MacLiveVoice: LiveVoice {
         voice.onBus = { [weak self] m in self?.bus(m) }
         voice.onControl = { [weak self] m in self?.control(m) }
         voice.onPCM = { [weak self] seg, pcm in self?.play(seg, pcm) }
+        // Both conductors emit build_app separately from device RPCs. Only pass the
+        // brief to the Mac writer. No phone access, model-supplied paths or shell.
+        voiceBuild = MacVoiceBuild(chat: .shared, progress: { [weak self] task, detail in
+            self?.voice.buildProgress(task, detail)
+        }, finish: { [weak self] task, status, result in
+            self?.voice.buildDone(task, status: status, result: result)
+        })
+        voice.onBuild = { [weak self] task, request in
+            guard let self, self.running else { return }
+            self.checkChat()
+            guard self.running, self.bootedLocal == MacChat.shared.answersLocally else {
+                self.voice.buildDone(task, status: "failed", result: "The active chat changed. Ask again in the new chat.")
+                return
+            }
+            self.voiceBuild?.start(task, request: request)
+        }
+        voice.onBuildCancel = { [weak self] task in self?.voiceBuild?.cancel(task) }
         voice.onCall = { [weak self] id, _, _ in
             self?.voice.answer(id, ["ok": false, "error": "No phone is connected to this voice chat."])
         }

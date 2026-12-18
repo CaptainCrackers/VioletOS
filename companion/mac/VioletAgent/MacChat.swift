@@ -2407,3 +2407,70 @@ enum ChatGPTBrowser {
         }
     }
 }
+
+/// One live Mac conversation owns a voice task, but the chat owns its card and writer.
+/// Ending the call detaches announcements without cancelling the owner's build.
+final class MacVoiceBuild {
+    private let chat: MacChat
+    private let progress: (Int, String) -> Void
+    private let finish: (Int, String, String) -> Void
+    private var watch: AnyCancellable?
+    private var active: (task: Int, id: String)?
+
+    init(chat: MacChat, progress: @escaping (Int, String) -> Void,
+         finish: @escaping (Int, String, String) -> Void) {
+        self.chat = chat
+        self.progress = progress
+        self.finish = finish
+    }
+
+    func start(_ task: Int, request: String) {
+        let brief = request.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard task > 0, !brief.isEmpty else { return finish(task, "failed", "Please describe the app to build.") }
+        if let active {
+            if task != active.task { finish(task, "failed", "Another voice build is still running.") }
+            return
+        }
+        let title = LocalBuildAsk.proposal(in: brief)?.title ?? BuildName.of(brief).name
+        guard chat.build(title: title, brief: brief, asker: .mac, previewOnly: true),
+              let card = chat.builds.last else {
+            return finish(task, "failed", "The build couldn’t start. Check the Mac chat for an active build or a sign-in error.")
+        }
+        active = (task, card.id)
+        watch = chat.$builds.map { cards in cards.first { $0.id == card.id } }
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] current in
+                guard let self, self.active?.id == card.id else { return }
+                guard let current else { return self.end("cancelled", "Build removed.") }
+                switch current.status {
+                case .queued, .running:
+                    guard !current.detail.isEmpty, current.detail != self.lastDetail else { return }
+                    self.lastDetail = current.detail
+                    self.progress(task, current.detail)
+                case .failed: self.end("failed", "The build failed. See the build card in Mac chat.")
+                case .stopped: self.end("cancelled", "Build stopped.")
+                case .done:
+                    switch current.preview {
+                    case .installed: self.end("done", "The app is installed in Preview.")
+                    case .failed: self.end("failed", "The app built, but couldn’t install in Preview.")
+                    case .installing: break
+                    default: self.end("done", "The app built and is waiting for Preview to be ready.")
+                    }
+                }
+            }
+    }
+
+    private var lastDetail = ""
+    private func end(_ status: String, _ result: String) {
+        guard let active else { return }
+        watch = nil
+        self.active = nil
+        lastDetail = ""
+        finish(active.task, status, result)
+    }
+
+    func cancel(_ task: Int) {
+        guard let active, active.task == task else { return }
+        chat.stopBuild(active.id)
+    }
+}
