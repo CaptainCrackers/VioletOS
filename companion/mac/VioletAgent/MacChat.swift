@@ -401,7 +401,6 @@ final class MacChat: ObservableObject {
         queued.takeBack(texts)
     }
 
-    /// The only way a turn ends: its listener hears, what was streamed is kept, and the queue goes on or is held.
     /// The streamed words as they stand now, shown (the flush `onDelta` asked for).
     private func flushStream() {
         guard streamFlush.fire(), let item = streamItem, let words = partial[item] else { return }
@@ -412,6 +411,7 @@ final class MacChat: ObservableObject {
         streaming = shown
     }
 
+    /// The only way a turn ends: its listener hears, what was streamed is kept, and the queue goes on or is held.
     private func endTurn(_ why: ChatTurn.End, saying: String = "", failed: Bool = false) {
         turnTools.removeAll()
         turnLineIDs.removeAll()
@@ -1211,7 +1211,8 @@ final class MacChat: ObservableObject {
             seen[id] = nil
             return
         }
-        let left = last.addingTimeInterval(Self.quietLimit).timeIntervalSinceNow
+        // (anything the writer's app server says of it counts, its thinking too: `BuilderLife`)
+        let left = writers[id]?.life.left(of: Self.quietLimit, other: last) ?? last.addingTimeInterval(Self.quietLimit).timeIntervalSinceNow
         guard left <= 0, !inFlightHandOff.contains(id) else {
             DispatchQueue.main.asyncAfter(deadline: .now() + (left > 0 ? left + 1 : 30)) { [weak self] in self?.watchQuiet(id) }
             return

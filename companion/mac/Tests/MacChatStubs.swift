@@ -75,7 +75,9 @@ enum ChatGPTFixture { case signedOut, signedIn, succeeds, cancels, fails, missin
 }
 enum MacAppBuild {
     struct Built { var ok = false; var path: String?; var error = "" }
-    static func run(_ name: String, in folder: URL) async -> Built { Built() }
+    /// what the check on this Mac says of an app (nothing passes until a test says so)
+    static var result: (_ name: String, _ folder: URL) -> Built = { _, _ in Built() }
+    static func run(_ name: String, in folder: URL) async -> Built { result(name, folder) }
 }
 enum AppBuildDeployPipeline {
     struct Synced { let binaryURL: URL }

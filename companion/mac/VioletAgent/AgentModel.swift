@@ -2908,11 +2908,12 @@ final class AgentModel: ObservableObject {
     }
 
     /// A task's build has no fixed limit (a long one that keeps working is left to work): it ends when it has shown
-    /// no sign of life for twenty minutes, so one that hangs does not hold up every build behind it. Each step, each
-    /// tool it calls and each word more from the owner moves the limit on.
+    /// no sign of life for twenty minutes, so one that hangs does not hold up every build behind it. Anything the
+    /// builder says and each word more from the owner moves the limit on, and a command or tool call still under
+    /// way is work, however long it takes (`BuilderLife`).
     private func watchQuiet(_ id: UUID) {
         guard let b = building, b.id == id, b.mission == nil else { return }
-        let left = b.seen.addingTimeInterval(Self.quietLimit).timeIntervalSinceNow
+        let left = builder?.life.left(of: Self.quietLimit, other: b.seen) ?? b.seen.addingTimeInterval(Self.quietLimit).timeIntervalSinceNow
         guard left <= 0 else {
             DispatchQueue.main.asyncAfter(deadline: .now() + left + 1) { [weak self] in self?.watchQuiet(id) }
             return

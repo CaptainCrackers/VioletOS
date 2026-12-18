@@ -172,11 +172,25 @@ new item, an item removed, an overlay finishing its build, a build failing, or a
 
   An item that is not published any more takes only `installed` (it happened). Nothing else changes it.
   There are no timers, no `unanswered`, no `replaced()` and no `phoneLeft` for these phones.
+
+  A published app or overlay is never under way on the Mac, whatever the phone last said (`pulled`): it does
+  not hold other sends, and Remove works while the phone downloads it or is away.
+- **`offer_status` for an id the Mac no longer lists**, with `installed`, `rolled_back` or `went_back`, is
+  answered with `os_ack`, as for a phone that does not pull.
 - **`blob_need`** is served from `<support>/blobs/<sha256>` as `0x36` pieces on the bulk queue. If the
   blob is missing, the Mac sends `blob_missing`.
 - **At hello.** The Mac sends `offer_list`. If a published overlay's `base` is not the phone's
   `overlay_base`, it signs again and the list carries the new `base` and `sig`.
-- **At launch.** Blobs that no published item names are deleted. A published item keeps its state, with
-  no repair, because the phone's next report settles it.
+- **At launch.** Blobs that no published item names are deleted. A published app or overlay keeps its
+  state, with no repair, because the phone's next report settles it. A published whole system that was being
+  built or sent is the Mac's own state, lost with the app: it goes back to `.offered`. The phone repeats
+  `accept_offer` with `again` at its hello, which starts the build anew; a transfer that can go on takes it up
+  before that (`OwnerOSInstaller.restore`).
+- **Between the two paths.** Capability is per hello, so an item can be out on one path when the phone's next
+  hello names the other (the Mac's app or the phone was updated, or the phone went back to an older system).
+  - A hello with `offers_pull`: items offered to that phone by `staged_offer` (`.offered`, not published) are
+    published like queued ones. The newest becomes the card and the rest go back to Send.
+  - A hello without it: what was published to that phone is unpublished and offered by `staged_offer`
+    (`flushQueuedOffers`). A system under way goes on as it is.
 - **Whole systems.** `accept_offer` for `os_full` runs today's `executeAcceptedOffer`. Its other
   messages (`os_*`) are unchanged.
