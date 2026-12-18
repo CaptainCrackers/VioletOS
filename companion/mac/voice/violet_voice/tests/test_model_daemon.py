@@ -188,7 +188,11 @@ class ModelDaemonTests(unittest.TestCase):
 
         for words in ("yes", "Yeah.", "ok", "Sure, share it", "do it", "go ahead", "please", "Yes please publish it"):
             self.assertTrue(share_question.said_yes(words), words)
-        for words in ("", "no", "No thanks", "don\u2019t", "wait", "not now", "what does public mean?", "cancel", "yes... no"):
+        for words in ("", "no", "No thanks", "don\u2019t", "wait", "not now", "what does public mean?", "cancel", "yes... no",
+                      # ordinary follow-up questions are not a yes, however polite
+                      "What do you mean?", "What do you mean", "Tell me more first, please", "do you think it's ready",
+                      "is that right", "fine print", "go back", "Yes, but what does public mean",
+                      "share it with my friend only after I check the code first"):
             self.assertFalse(share_question.said_yes(words), words)
 
     def test_share_says_to_connect_github_when_it_is_not(self):

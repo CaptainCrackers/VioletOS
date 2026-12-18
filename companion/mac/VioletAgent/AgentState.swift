@@ -210,8 +210,12 @@ struct ConversationActions {
     var retryImages: (String) -> [String] = { _ in [] }
     var queueImages: ((String, [String]) -> Void)?
     /// Copies the files added to a message into the chat's own folder, all it can read of them (nil: this chat
-    /// is sent the files where they lie); `discard` takes the copies back when the message did not go.
-    var attach: (([URL]) -> Result<[URL], ChatFiles.Failure>)?
+    /// is sent the files where they lie); `discard` takes the copies back when the message did not go. It answers
+    /// nil when, at the moment it is asked, the chat is sent the files where they lie after all (Inkling answers).
+    var attach: (([URL]) -> Result<[URL], ChatFiles.Failure>?)?
+    /// the same for whichever chat the engine holds when it is asked, set on every page (an earlier chat's page
+    /// takes its chat up first, then asks this)
+    var attachNow: ([URL]) -> Result<[URL], ChatFiles.Failure>? = { _ in nil }
     var discard: ([URL]) -> Void = { _ in }
     /// Cmd-Return: wait for the agent to finish, then send
     var queue: (String) -> Void = { _ in }
@@ -593,7 +597,9 @@ struct MacConversation: View {
         a.sendImages = { chat.send($0, images: $1) }
         a.retryImages = { chat.retryImages(for: $0) }
         a.queueImages = { chat.queue($0, images: $1) }
-        a.attach = chat.attachFiles
+        // (asked when the message goes, so it is the chat's model and folder at that moment)
+        a.attachNow = { chat.attachFiles?($0) }
+        if chat.attachFiles != nil { a.attach = a.attachNow }
         a.discard = { chat.discard($0) }
         a.queue = { chat.queue($0) }
         a.sendNow = { chat.sendNow($0) }

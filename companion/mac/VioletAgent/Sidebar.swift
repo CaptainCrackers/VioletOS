@@ -894,11 +894,22 @@ struct AgentShell<PhonePage: View>: View {
         s.readOnly = false
         s.canCompose = true
         s.chatGPT = current.chatGPT
-        // a message sent here takes the chat up again, and is answered by whoever answers now: the key says who
-        // (with no models it read a greyed "Violet")
-        s.models = state.models
-        s.modelOptions = state.modelOptions
-        s.thinking = state.thinking
+        // a message sent here takes the chat up again, and is answered by this chat's own model: the key says
+        // which (with no models it read a greyed "Violet")
+        let local = host.answersLocally(chatsModel: chats.file(record.id.uuidString.lowercased())?.model)
+        var models = state.models.map { m -> ModelChoice in
+            var m = m
+            m.selected = (m.id == "local") == local
+            return m
+        }
+        if local, !models.contains(where: { $0.id == "local" }) {
+            models.append(ModelChoice(id: "local", name: "Inkling", line: "On this Mac", selected: true))
+        }
+        s.models = models
+        // (Inkling answers it: ChatGPT's models and thinking are not this chat's)
+        s.modelOptions = local ? nil : state.modelOptions
+        s.thinking = local ? nil : state.thinking
+        if local { s.chatGPT = nil }
         return s
     }
 
@@ -920,11 +931,20 @@ struct AgentShell<PhonePage: View>: View {
         place = .current
     }
 
+    /// Every key of an earlier chat's page that acts on the chat takes it up first, so it acts on this chat: its
+    /// folder, its model, its cards (not the chat that was current).
     private func takingUp(_ record: ChatRecord) -> ConversationActions {
         var a = actions
-        // (Try again on a card in an earlier chat says so when it cannot start, as in the current one)
-        a.retryBuild = retry
         let resume = { resumeChat(record) }
+        // (Try again on a card in an earlier chat says so when it cannot start, as in the current one)
+        a.retryBuild = { id in resume(); return retry(id) }
+        // a file added here is copied into this chat's own folder, when this chat's model reads files
+        let attachNow = actions.attachNow
+        let local = host.answersLocally(chatsModel: chats.file(record.id.uuidString.lowercased())?.model)
+        a.attach = local ? nil : { urls in resume(); return attachNow(urls) }
+        // a model picked here is this chat's
+        let pick = actions.pickModel
+        a.pickModel = { id in resume(); pick(id) }
         a.send = { text in resume(); return actions.send(text) }
         a.queue = { text in resume(); actions.queue(text) }
         if let sendImages = actions.sendImages {

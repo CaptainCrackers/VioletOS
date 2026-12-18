@@ -70,6 +70,9 @@ enum MacChatHost {
         builtByTools()
         writtenByInkling()
         eachChatItsOwn()
+        eachChatItsModel()
+        droppedPhoneLines()
+        tryAgainInItsChat()
         decisions()
         steerRefused()
         steersRefusedInOrder()
@@ -672,6 +675,105 @@ enum MacChatHost {
         same(H.panelNotice(.wait(.starting), previewRunning: true), nil, "nor one that is starting")
         same(H.panelNotice(.wait(.keysUnreadable(nil)), previewRunning: false), nil, "nor a Preview that is off")
         same(H.panelNotice(.ready(key), previewRunning: true), nil, "nor one that is ready")
+    }
+
+    /// A chat's model: one nobody picked is fixed by its first line, so connecting or losing ChatGPT later never
+    /// moves its words to the other; only the owner's pick changes a chat's model or what a new chat starts on, never
+    /// a chat taken up again putting its own model back in the picker.
+    private static func eachChatItsModel() {
+        clear()
+        let folder = home.appendingPathComponent("models")
+        let store = ChatStore(folder: folder)
+        let c = MacChat(codexHome: home, workspace: folder.appendingPathComponent("mac-chat"), store: store)
+        // who answers, as HostModel asks it: the chat's own model, else the setup choice (here: ChatGPT until it
+        // is "connected" away)
+        var setupSaysLocal = false
+        c.local = MacChat.LocalRoute(answers: { store.currentModel.map(\.isLocal) ?? setupSaysLocal }, port: { 1 })
+        choices.choose(.codex, model: sol, path: .typedChat)
+        // the picker reaches the engine as HostModel wires it
+        choices.onPick = { provider in if provider == .codex { c.modelPicked() } }
+        defer { choices.onPick = { _ in } }
+        c.start()
+        wait("ChatGPT is ready") { c.status == .ready }
+        say("private words", to: c)
+        guard let first = c.chatID else { return check(false, "a chat was made") }
+        same(store.file(first)?.model?.kind, "chatgpt", "nobody picked: who answered the first line is the chat's model")
+        same(store.file(first)?.model?.model, sol, "with its model")
+        same(store.modelForNewChat?.model, sol, "and a new chat starts on it")
+        setupSaysLocal = true
+        check(!c.answersLocally, "what would answer a chat nobody picked for now does not move this one")
+
+        // the owner picks Terra in this chat; a second chat is moved to Inkling
+        choices.choose(.codex, model: terra, path: .typedChat)
+        same(store.file(first)?.model?.model, terra, "the owner's pick is this chat's")
+        c.newChat()
+        same(store.currentModel?.model, terra, "a new chat starts on the model picked last")
+        store.setModel(.local)
+        same(store.modelForNewChat, .local, "Inkling, picked last")
+        // the first chat taken up again puts Terra back in the picker (it holds Sol now)
+        choices.onPick = { _ in }
+        choices.choose(.codex, model: sol, path: .typedChat)
+        choices.onPick = { provider in if provider == .codex { c.modelPicked() } }
+        c.open(first)
+        same(choices.route(.typedChat).model, terra, "the chat taken up again answers on its own model")
+        same(store.modelForNewChat, .local, "which the owner did not pick: a new chat still starts on Inkling")
+        same(store.file(first)?.model?.model, terra, "and it stays the chat's")
+        c.newChat()
+        same(store.currentModel, .local, "New chat starts on Inkling")
+        setupSaysLocal = false
+        choices.onPick = { _ in }
+        choices.choose(.codex, model: sol, path: .typedChat)
+        clear()
+    }
+
+    /// A phone's line that waits on the Mac behind a reply is not dropped without a word when the Mac moves to
+    /// another chat: the phone is told, and can send it again.
+    private static func droppedPhoneLines() {
+        clear()
+        let server = FakeInkling()
+        defer { server.stop() }
+        let go = DispatchSemaphore(value: 0)
+        server.on { call in
+            call.head()
+            call.piece("Thinking")
+            go.wait()
+            call.chunk("data: [DONE]\n\n")
+            call.end()
+        }
+        let c = keptChat("dropped")
+        c.local = MacChat.LocalRoute(answers: { true }, port: { server.port })
+        var told: [(String, String)] = []
+        c.onDropped = { chat, message in told.append((chat, message.mid ?? "")) }
+        check(c.send("first", via: "phone", from: "h", mid: String(repeating: "a", count: 32)), "the phone's first line goes")
+        let chat = c.chatID ?? ""
+        check(c.send("second", via: "phone", from: "h", mid: String(repeating: "b", count: 32)), "its second waits behind the reply")
+        check(c.send("from the Mac"), "and one typed here")
+        same(c.queued.count, 2, "both wait")
+        c.newChat()
+        go.signal()
+        same(told.map(\.0), [chat], "the phone is told of its line that waited, in the chat it was typed into")
+        same(told.map(\.1), [String(repeating: "b", count: 32)], "by its own id (not of the one that went, nor the Mac's)")
+        c.newChat()
+    }
+
+    /// Try again on a card of an earlier chat builds in that chat, on its model: it is taken up again first.
+    private static func tryAgainInItsChat() {
+        clear()
+        let c = keptChat("again")
+        c.start()
+        wait("ChatGPT is ready") { c.status == .ready }
+        say("make me a timer", to: c)
+        guard let first = c.chatID else { return check(false, "a chat") }
+        let id = built("Timer", in: c)
+        same(build(id, in: c).chat, first, "the build is the first chat's")
+        c.newChat()
+        wait("ChatGPT is ready") { c.status == .ready }
+        say("something else", to: c)
+        check(c.chatID != first, "another chat is current")
+        let again = built("Timer", in: c, replacing: id)
+        same(c.chatID, first, "Try again took the card's chat up again")
+        same(build(again, in: c).chat, first, "and its new card is that chat's")
+        c.newChat()
     }
 
     /// The chat with no phone, answered by Inkling on this Mac: the same chat and the same kept words, a reply that

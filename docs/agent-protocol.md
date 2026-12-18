@@ -190,10 +190,10 @@ From the Mac:
 From the phone:
 
 - `{"t": "chat_need", "id": "…", "from": 10}`: the lines from `from`. An id the Mac does not hold is answered with a new `chat_list`.
-- `{"t": "chat_say", "id": "…", "mid": "<32 lowercase hex>", "text": "…", "new": true}`. `text` is 1 to 4,096 bytes. `new` only for a chat the phone made, with an id it made (a lowercase UUID).
+- `{"t": "chat_say", "id": "…", "mid": "<32 lowercase hex>", "text": "…", "new": true}`. `text` is 1 to 4,096 bytes. `new` only for a chat the phone made, with an id it made (a lowercase UUID): every line of that chat carries it until the Mac lists the chat.
 - `{"t": "chat_stop", "id": "…"}`: stop the reply in that chat if it is the one being written.
 
-The Mac checks a `chat_say` in this order: text empty or too long ("Message is too long."); a `mid` already among that chat's last 64 typed lines (`ok` again, nothing else); an unknown id without `new` ("This chat is no longer on your Mac."); the chat's model cannot answer now (the Mac's own sentence); another chat is being answered or has messages waiting ("Your Mac is answering in another chat. Try again in a moment."). Otherwise that chat becomes the current one (made, on the model picked last, when `new`), the line is sent as a line typed on that phone, and the answer is `ok`. An app asked for in a line typed on a phone goes on that phone. Spoken lines come back as lines of the current chat.
+The Mac checks a `chat_say` in this order: text empty or too long ("Message is too long."); a `mid` already among that chat's last 64 typed lines (`ok` again, nothing else); an unknown id without `new` ("This chat is no longer on your Mac."); the chat's model cannot answer now (the Mac's own sentence); another chat is being answered or has messages waiting ("Your Mac is answering in another chat. Try again in a moment."). Otherwise that chat becomes the current one (made, on the model picked last, when `new`), the line is sent as a line typed on that phone, and the answer is `ok`. An app asked for in a line typed on a phone goes on that phone. Spoken lines come back as lines of the current chat. A line the Mac said `ok` to while it waited behind a reply, and that it then does not send because the Mac moved to another chat, is answered again with `"status": "error"` ("Not sent: your Mac moved to another chat."), so the phone marks it and it can be sent again.
 
 ## Choosing the chat model on the phone
 

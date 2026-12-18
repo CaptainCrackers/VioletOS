@@ -615,12 +615,9 @@ final class HostModel: ObservableObject {
     private func modelPicked(_ provider: ModelProvider) {
         for tenant in tenants.values { tenant.modelChoiceChanged(provider) }
         if provider == .codex {
-            // the model and thinking picked are this chat's from now on, and the next new chat's
-            if !macChatAnswersLocally {
-                let route = modelChoices.route(.typedChat)
-                chatStore.setModel(ChatModelPick(kind: "chatgpt", model: route.model, effort: route.effort))
-            }
-            MacChat.shared.choiceChanged()
+            // the model and thinking picked are this chat's from now on, and the next new chat's (not when a chat
+            // taken up again put its own back in the picker)
+            MacChat.shared.modelPicked()
         }
     }
 
@@ -695,7 +692,10 @@ final class HostModel: ObservableObject {
 
     /// An earlier chat is taken up again.
     @MainActor func reopenChat(_ id: UUID) {
-        MacChat.shared.open(id.uuidString.lowercased())
+        let id = id.uuidString.lowercased()
+        // (asked again by each key of an earlier chat's page that takes it up: only a change is told)
+        guard MacChat.shared.chatID != id || chatStore.currentID != id else { return }
+        MacChat.shared.open(id)
         currentChatChanged()
     }
 
@@ -1148,6 +1148,11 @@ final class HostModel: ObservableObject {
 
     private func watchChats() {
         chatStore.onChanged = { [weak self] in self?.publishChats() }
+        // a phone's line that waited and will not go after all is marked there, with Tap to send again
+        MacChat.shared.onDropped = { [weak self] chat, message in
+            guard let key = message.from, let mid = message.mid, let phone = self?.tenants[key], phone.peer.chats, phone.online else { return }
+            phone.sendChat(PhoneChats.said(id: chat, mid: mid, error: PhoneChats.notSent))
+        }
         // the reply being written, at the pace the window shows it, and not more often than every 300 ms
         chatLiveWatch = MacChat.shared.objectWillChange
             .throttle(for: .milliseconds(300), scheduler: DispatchQueue.main, latest: true)
@@ -2090,6 +2095,8 @@ final class HostModel: ObservableObject {
             port: { [weak self] in self?.macModels.port ?? NanoServer.defaultPort })
         wirePlaces()
         watchChats()
+        // the apps that waited for Preview in the version before this one wait again (looked for once)
+        MacChat.shared.takeEarlierBuilds(previewKey: saved.phones.first(where: \.isEmulator)?.key)
         // what waited when the app last quit is offered with the places as they are now (cards that ask about the
         // handset ask only while one is paired)
         handOffWaitingBuilds()
@@ -2530,12 +2537,15 @@ final class HostModel: ObservableObject {
         return (gate.canCompose, gate.hint)
     }
 
-    /// Whether Inkling on this Mac answers the current chat: the chat's own model once the owner picked one, and
-    /// until then the setup choice and whether ChatGPT can.
-    var macChatAnswersLocally: Bool {
+    /// Whether Inkling on this Mac answers the current chat: the chat's own model (picked by the owner, or fixed by
+    /// its first line), and in a chat where nothing was said yet the setup choice and whether ChatGPT can.
+    var macChatAnswersLocally: Bool { answersLocally(chatsModel: chatStore.currentModel) }
+
+    /// Whether Inkling answers a chat with this model (nil: nobody picked, and nothing was said in it yet).
+    func answersLocally(chatsModel model: ChatModelPick?) -> Bool {
         let path = onboarding.record.path
         return MacLocalChatRule.localAnswers(
-            picked: chatStore.currentModel.map(\.isLocal),
+            picked: model.map(\.isLocal),
             wantsLocal: path?.wantsLocal == true, wantsChatGPT: path?.wantsChatGPT != false,
             chatGPTConnected: !MacChat.shared.chatGPTNotConnected,
             localInstalled: modelInstallSnapshot.localVoiceGroup.phase.isTerminalReady)

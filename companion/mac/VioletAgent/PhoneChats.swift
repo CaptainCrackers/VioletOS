@@ -13,6 +13,8 @@ enum PhoneChats {
     static let mostSay = 4_096
     static let busyElsewhere = "Your Mac is answering in another chat. Try again in a moment."
     static let gone = "This chat is no longer on your Mac."
+    /// a line that waited on the Mac, which moved to another chat before sending it
+    static let notSent = "Not sent: your Mac moved to another chat."
     static let tooLong = "Message is too long."
     static let unidentified = "The message could not be identified."
 

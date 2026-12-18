@@ -648,8 +648,8 @@ struct AgentScreen: View {
                                              canCompose: state.canCompose, composeHint: state.composeHint)
         // a chat that reads only its own folder is sent copies there, and the message names the copies
         var sent = files, copied = false
-        if case .send = decision, !files.isEmpty, let attach = actions.attach {
-            switch attach(files) {
+        if case .send = decision, !files.isEmpty, let attach = actions.attach, let made = attach(files) {
+            switch made {
             case .failure(let why):
                 withAnimation(Violet.spring) { sendFeedback = why.sentence }
                 return

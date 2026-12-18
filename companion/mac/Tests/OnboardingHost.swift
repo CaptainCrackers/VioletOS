@@ -210,8 +210,26 @@ struct OnboardingHost {
             check(OnboardingLaunch.decide(record: nil, signals: signals([name: old]), arguments: [], fresh: false) == .migrate,
                   "an owner with only \(name) of an earlier version is an existing owner")
         }
-        check(OnboardingLaunch.decide(record: nil, signals: signals(["chats/state.json": #"{"version":1}"#]), arguments: [], fresh: false) == .migrate,
+        check(OnboardingLaunch.decide(record: nil, signals: signals(["chats/0a0a0a0a-0000-4000-8000-000000000001.json": #"{"version":1}"#]),
+                                      arguments: [], fresh: false) == .migrate,
               "an owner with only this version's chats is an existing owner")
+        check(OnboardingLaunch.decide(record: nil, signals: signals(["chats/state.json": #"{"version":1}"#]), arguments: [], fresh: false) == .show,
+              "which chat is current, with no chat, is nobody")
+        // a new Mac: the chats are read (the app does this before setup looks) and setup is still shown
+        do {
+            let support = FileManager.default.temporaryDirectory.appendingPathComponent("violet-fresh-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: support) }
+            try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+            let store = ChatStore(folder: support)
+            store.takeEarlierBuilds(previewKey: nil)
+            let signals = ExistingSignals.gather(support: support, codexHome: support.appendingPathComponent("codex"), savedPhones: 0)
+            check(!signals.macChat && OnboardingLaunch.decide(record: nil, signals: signals, arguments: [], fresh: false) == .show,
+                  "reading the chats of a new Mac does not make its owner an existing one")
+            let id = store.newChat()
+            store.setLines([ChatFile.Line(id: "1", user: true, text: "hello", at: Date())], chat: id)
+            check(ExistingSignals.gather(support: support, codexHome: support.appendingPathComponent("codex"), savedPhones: 0).macChat,
+                  "a chat with words in it does")
+        }
         check(OnboardingLaunch.decide(record: nil, signals: signals(["chats.json": "[]", "chats/.DS_Store": ""]), arguments: [], fresh: false) == .show,
               "an empty list and a hidden file are nobody")
 

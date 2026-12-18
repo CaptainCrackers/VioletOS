@@ -65,6 +65,44 @@ final class MacChat: ObservableObject {
         if chatID == nil, !lines.isEmpty { _ = ensureChat() }
         if let chatID { store.setLines(lines.map(\.kept), chat: chatID) }
     }
+
+    /// Who answers the next message here, as a chat keeps it.
+    private var answering: ChatModelPick {
+        if answersLocally { return .local }
+        let route = choices.route(.typedChat)
+        return ChatModelPick(kind: "chatgpt", model: route.model, effort: route.effort)
+    }
+
+    /// A line is about to be added: a chat nobody picked a model for keeps the one that answers it (ChatStore.fix).
+    private func fixModel() {
+        guard let store, let id = ensureChat(), store.file(id)?.model == nil else { return }
+        store.fix(answering, chat: id)
+    }
+
+    /// The picker's ChatGPT model or thinking changed. Picked by the owner, it is this chat's from now on and a new
+    /// chat's; put back in the picker for a chat taken up again (`applyModel`), it changes no chat's and not what a
+    /// new chat starts on.
+    func modelPicked() {
+        if !applyingModel, !answersLocally, let store { store.setModel(answering) }
+        choiceChanged()
+    }
+    /// a chat taken up again is putting its own model back in the picker
+    private(set) var applyingModel = false
+
+    /// A phone's line that waited here and will not be sent after all (the chat it was typed into is no longer the
+    /// engine's): that phone is told, so its line is marked and can be sent again. `chat`: the chat it was for.
+    var onDropped: ((_ chat: String, _ message: QueuedMessage) -> Void)?
+
+    private func dropped(_ messages: [QueuedMessage]) {
+        guard let chatID else { return }
+        for message in messages where message.mid != nil && message.via == "phone" { onDropped?(chatID, message) }
+    }
+
+    /// The apps that waited in the version before this one wait again, in a chat of their own (ChatStore).
+    func takeEarlierBuilds(previewKey: String?) {
+        guard let store, store.takeEarlierBuilds(previewKey: previewKey) else { return }
+        restoreWaitingBuilds()
+    }
     /// the ChatGPT account this Mac is signed in with (its email), once ChatGPT has started
     @Published private(set) var account: String?
     /// what was said in this chat, for a Codex that has not heard it: an earlier chat taken up again, or this one
@@ -718,6 +756,7 @@ final class MacChat: ObservableObject {
         // always after what stands (a chat taken up again is dated from the moment it was)
         let at = max(Date(), (lines.last?.at ?? .distantPast).addingTimeInterval(0.001))
         let line = Line(id: UUID().uuidString, user: true, text: text, at: at, via: message.via, from: message.from, mid: message.mid)
+        fixModel()
         lastImages = images.isEmpty ? nil : (line.id, images)
         turnAsker = asker(of: message)
         lines.append(line)
@@ -757,6 +796,7 @@ final class MacChat: ObservableObject {
         if let ask {
             if case .mac = turnAsker { line.proposal = ask.title; line.brief = ask.brief }
         }
+        fixModel()
         lines.append(line)
         if let ask, case .handset = turnAsker { build(title: ask.title, brief: ask.brief, asker: turnAsker) }
         transcript.append(SavedLine(user: true, text: text, at: at))
@@ -893,6 +933,7 @@ final class MacChat: ObservableObject {
     }
 
     func remove(_ id: UUID) {
+        dropped(queued.filter { $0.id == id })
         let gone = queued.filter { $0.id == id }.map(\.text)
         queued.removeAll { $0.id == id }
         // the copies of the files added to it go with it, but for those another message names
@@ -948,6 +989,8 @@ final class MacChat: ObservableObject {
     /// `local`, which reads the same pick; a ChatGPT model and thinking go to the picker's own store.
     private func applyModel() {
         guard let pick = store?.currentModel, !pick.isLocal, let model = pick.model else { return }
+        applyingModel = true
+        defer { applyingModel = false }
         if choices.route(.typedChat).model != model { choices.choose(.codex, model: model, path: .typedChat) }
         if let effort = pick.effort, choices.route(.typedChat).effort != effort { choices.choose(.codex, effort: effort, path: .typedChat) }
     }
@@ -968,6 +1011,8 @@ final class MacChat: ObservableObject {
         previous?.stop()
         // a new chat does not sign anyone in: signed out stays signed out, with its Sign in button
         if status != .signIn { status = .off }
+        // (what waited is not this chat's to send any more: a phone that typed some of it is told)
+        dropped(queued)
         waiting = []
         queued = []
         // a chat's files stay in its own folder as long as the chat is (the store deletes them with it); the
@@ -1027,6 +1072,7 @@ final class MacChat: ObservableObject {
         guard !text.isEmpty else { return }
         let at = max(Date(), (lines.last?.at ?? .distantPast).addingTimeInterval(0.001))
         let line = Line(id: UUID().uuidString, user: user, text: text, at: at, via: "voice", from: key)
+        fixModel()
         transcript.append(line.saved)
         lines.append(line)
     }
@@ -1319,6 +1365,11 @@ final class MacChat: ObservableObject {
     func build(title: String, brief: String, asker: BuildPlace.Asker = .mac,
                previewOnly: Bool = false, missionRequest: String? = nil, replacing: String? = nil, once: Bool = false) -> Bool {
         // a mission's app is ChatGPT's to write: with Inkling answering nothing is written (and no request is put in the chat)
+        // Try again on a card is asked in the chat the card is in, with that chat's model: the chat is taken up again
+        if let replacing, let store, let theirs = builds.first(where: { $0.id == replacing })?.chat, theirs != chatID,
+           store.file(theirs) != nil {
+            open(theirs)
+        }
         if missionRequest != nil, answersLocally { problem = MacLocalChatCopy.needsChatGPT; return false }
         let name = Self.normalizedAppSlug(from: title)
         // Red-Team #9: dedupe active builds by normalized package slug and who asked.
@@ -1333,6 +1384,7 @@ final class MacChat: ObservableObject {
         }
         if let missionRequest {
             let line = Line(id: UUID().uuidString, user: true, text: missionRequest, at: Date())
+            fixModel()
             lines.append(line)
             transcript.append(line.saved)
         }
