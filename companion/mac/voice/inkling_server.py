@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -41,6 +42,98 @@ def _patch_quantized_knobs(inkling_adapter) -> None:
     inkling_adapter.native_command = patched_native_command
 
 
+METAL_OOM_MESSAGE = "Inkling ran out of GPU memory (Metal: Insufficient Memory)."
+
+
+def _patch_worker_diagnostics(adapter) -> None:
+    """Preserve a confirmed GPU failure before NativeSession closes its tempfile."""
+    session = adapter.NativeSession
+    original_request = session.request
+    original_get = adapter.base.Handler.do_GET
+    state = {"error": None, "code": None}
+
+    # Drain native stderr continuously into a bounded tail. The upstream
+    # tempfile otherwise grows for the lifetime of a resident worker.
+    original_enter = getattr(session, "__enter__", None)
+    original_close = getattr(session, "close", None)
+
+    def enter(self):
+        self._diagnostic_tail = bytearray()
+        self._diagnostic_oom = False
+        popen = self.popen
+
+        def spawn(*args, **kwargs):
+            kwargs["stderr"] = subprocess.PIPE
+            process = popen(*args, **kwargs)
+
+            def drain():
+                while True:
+                    chunk = os.read(process.stderr.fileno(), 8192)
+                    if not chunk:
+                        break
+                    self._diagnostic_tail.extend(chunk)
+                    del self._diagnostic_tail[:-65536]
+                    if (b"kIOGPUCommandBufferCallbackErrorOutOfMemory" in self._diagnostic_tail
+                            or b"Metal: Insufficient Memory" in self._diagnostic_tail):
+                        self._diagnostic_oom = True
+
+            self._diagnostic_thread = threading.Thread(target=drain, daemon=True)
+            self._diagnostic_thread.start()
+            self._diagnostic_pipe = process.stderr
+            return process
+
+        self.popen = spawn
+        try:
+            return original_enter(self)
+        finally:
+            self.popen = popen
+
+    def close(self, *args, **kwargs):
+        try:
+            return original_close(self, *args, **kwargs)
+        finally:
+            thread = getattr(self, "_diagnostic_thread", None)
+            if thread is not None:
+                thread.join(timeout=1)
+            pipe = getattr(self, "_diagnostic_pipe", None)
+            if pipe is not None:
+                pipe.close()
+
+    def request(self, payload):
+        try:
+            result = original_request(self, payload)
+        except Exception:
+            thread = getattr(self, "_diagnostic_thread", None)
+            if thread is not None and self.process is not None and self.process.poll() is not None:
+                thread.join(timeout=1)
+            diagnostic = bytes(getattr(self, "_diagnostic_tail", b""))
+            if thread is None and self.stderr is not None:
+                # pread does not move the file offset shared with the native child.
+                size = os.fstat(self.stderr.fileno()).st_size
+                diagnostic = os.pread(self.stderr.fileno(), min(size, 65536), max(0, size - 65536))
+            if (getattr(self, "_diagnostic_oom", False)
+                    or b"kIOGPUCommandBufferCallbackErrorOutOfMemory" in diagnostic
+                    or b"Metal: Insufficient Memory" in diagnostic):
+                state.update(error=METAL_OOM_MESSAGE, code="metal_out_of_memory")
+                print(json.dumps(dict(event="runtime_error", **state)), flush=True)
+                raise adapter.AdapterError(METAL_OOM_MESSAGE, 502) from None
+            raise
+        state.update(error=None, code=None)
+        return result
+
+    def do_get(self):
+        if self.path == "/violet/runtime-error" and self.authenticated():
+            self.json_response(200, dict(state))
+        else:
+            original_get(self)
+
+    if original_enter is not None and original_close is not None:
+        session.__enter__ = enter
+        session.close = close
+    session.request = request
+    adapter.base.Handler.do_GET = do_get
+
+
 def stop_with_parent(parent: int) -> None:
     while os.getppid() == parent:
         time.sleep(0.5)
@@ -54,6 +147,7 @@ def main() -> None:
     import inkling_adapter
 
     _patch_quantized_knobs(inkling_adapter)
+    _patch_worker_diagnostics(inkling_adapter)
 
     # A quick restart must be able to bind while prior connections are in TIME_WAIT.
     inkling_adapter.AdapterServer.allow_reuse_address = True

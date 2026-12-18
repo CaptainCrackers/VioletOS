@@ -397,6 +397,35 @@ struct LocalModelsInput: Equatable, Sendable {
 
 // MARK: - Disk & Metadata Probes
 
+/// Classify runtime failures conservatively: a generic load failure is not evidence of low memory.
+enum LocalModelFailure {
+    enum Kind: Equatable { case memory, disk, other }
+
+    static func kind(_ raw: String) -> Kind {
+        let text = raw.lowercased()
+        if ["out of disk space", "no space left on device", "disk full", "not enough disk", "insufficient disk", "enospc"].contains(where: text.contains) {
+            return .disk
+        }
+        if ["out of memory", "out of gpu memory", "insufficient memory", "not enough memory", "memory allocation failed", "failed to allocate memory"].contains(where: text.contains) {
+            return .memory
+        }
+        return .other
+    }
+
+    static func message(_ raw: String, modelName: String, alongside: String? = nil) -> String {
+        switch kind(raw) {
+        case .memory:
+            let reason = alongside.map { "\(modelName) ran out of memory while \($0) was running." }
+                ?? "There wasn’t enough memory to run \(modelName)."
+            return reason + " Local chat and voice need both models. Quit other apps and retry, or use ChatGPT for text chat."
+        case .disk:
+            return "\(modelName) needs more free disk space. Free space on this Mac, then retry."
+        case .other:
+            return raw
+        }
+    }
+}
+
 enum InklingAssetProbe {
     struct ConfigMetadata: Equatable, Sendable {
         var nameOrPath: String?
@@ -806,14 +835,14 @@ enum LocalModelInventory {
             state = .starting
             isLoaded = false
             detail = "Starting on 127.0.0.1:\(nano.port)…"
+        } else if let err = nano.lastError, !err.isEmpty, !broActive {
+            state = .unavailable
+            isLoaded = false
+            detail = LocalModelFailure.message(err, modelName: "Inkling", alongside: speech.daemonRunning ? "Speech" : nil)
         } else if !speech.speechEnabled && !broActive {
             state = .paused
             isLoaded = false
             detail = nano.checkpointInstalled ? "Local inference paused" : "Checkpoint not installed"
-        } else if let err = nano.lastError ?? speech.startupError, !err.isEmpty, !broActive {
-            state = .unavailable
-            isLoaded = false
-            detail = err
         } else if broActive {
             state = .off
             isLoaded = false
@@ -911,8 +940,8 @@ enum LocalModelInventory {
                 }
                 return (.starting, false, nil, s.startupDetail ?? "Starting…")
             }
-            if let err = s.setupError ?? s.startupError, !err.isEmpty {
-                return (.unavailable, false, nil, err)
+            if let err = [s.setupError, s.startupError].compactMap({ $0 }).first(where: { !$0.isEmpty }) {
+                return (.unavailable, false, nil, LocalModelFailure.message(err, modelName: "Speech", alongside: input.inkling.ready ? "Inkling" : nil))
             }
             if !s.speechEnabled {
                 return (.paused, false, nil, s.modelsDownloaded ? "Downloaded · inference paused" : "Model setup paused")
@@ -965,7 +994,7 @@ enum LocalModelInventory {
         let speechAction: LocalModelAction?
         if broActive || s.downloading || s.voiceReady || s.voiceStarting {
             speechAction = nil
-        } else if (!s.modelsDownloaded || s.setupError != nil) && s.modelSetupEnabled {
+        } else if !s.modelsDownloaded && s.modelSetupEnabled {
             speechAction = .installVoiceModels
         } else if s.modelsDownloaded && s.speechEnabled {
             speechAction = .startVoiceModels

@@ -217,11 +217,11 @@ class VioletConductor(CodexConductor):
                               text="Violet is busy. Try again shortly.")
                 self.bus.emit("status", state="listening")
             return
-        except InklingUnavailable:
+        except InklingUnavailable as exc:
             if said["utterance"] is not None:
                 said["utterance"].cancel()
             if not s.cancelled.is_set():
-                self.bus.emit("inkling_unavailable")
+                self.bus.emit("inkling_unavailable", message=str(exc))
             return
         if reply is None:
             if said["utterance"] is not None:

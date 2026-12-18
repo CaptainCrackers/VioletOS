@@ -2,6 +2,64 @@
 // cancellation/resume handling, Install All scope reconciliation, and injectable
 // executors for offline tests and dev previews.
 import Foundation
+import Darwin
+
+// Removal deliberately never traverses the shared Hugging Face cache or imported sources.
+enum ModelRemovalError: LocalizedError {
+    case busy, unsafePath(String)
+    var errorDescription: String? {
+        switch self {
+        case .busy: return "Wait for model installation or removal to finish, then try again."
+        case .unsafePath(let path): return "Violet cannot safely remove this model folder: \(path)"
+        }
+    }
+}
+
+struct ModelAssetRemover {
+    let inklingAssets: URL
+    let voiceEnvironments: [URL]
+
+    func remove(_ unit: ModelInstallUnit) throws {
+        let fm = FileManager.default
+        switch unit {
+        case .inkling:
+            guard fm.fileExists(atPath: inklingAssets.path) else { return }
+            try requireUnlinkedDirectory(inklingAssets)
+            let lockPath = inklingAssets.appendingPathComponent(".install-lock").path
+            let fd = open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW, mode_t(0o600))
+            guard fd >= 0 else { throw ModelRemovalError.unsafePath(lockPath) }
+            defer { close(fd) }
+            guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw ModelRemovalError.busy }
+            defer { flock(fd, LOCK_UN) }
+            // Preserve root and lock inode so concurrent installers cannot bypass the lock.
+            for name in ["checkpoint", ".checkpoint-download", InklingAssetProbe.runtimeDirectoryName, "draft"] {
+                try removeIfPresent(inklingAssets.appendingPathComponent(name))
+            }
+        case .speechStack:
+            // Validate every target before deleting any. Python environments are Violet-owned;
+            // actual downloaded weights may be shared with other apps and stay cached.
+            for url in voiceEnvironments where fm.fileExists(atPath: url.path) {
+                try requireUnlinkedDirectory(url)
+            }
+            for url in voiceEnvironments { try removeIfPresent(url) }
+        }
+    }
+
+    private func requireUnlinkedDirectory(_ url: URL) throws {
+        let standardized = url.standardizedFileURL
+        guard standardized.resolvingSymlinksInPath().path == standardized.path,
+              (try url.resourceValues(forKeys: [.isDirectoryKey])).isDirectory == true else {
+            throw ModelRemovalError.unsafePath(url.path)
+        }
+    }
+
+    private func removeIfPresent(_ url: URL) throws {
+        // A dangling symlink is an entry too. removeItem unlinks it without following it.
+        if (try? FileManager.default.attributesOfItem(atPath: url.path)) != nil {
+            try FileManager.default.removeItem(at: url)
+        }
+    }
+}
 
 // MARK: - Public Contract Types
 
@@ -630,7 +688,7 @@ final class LiveModelInstallExecutor: ModelInstallExecutor, @unchecked Sendable 
 
         let executablePath: String
         let arguments: [String]
-        let overrides: [String: String]
+        var overrides: [String: String]
         switch unit {
         case .inkling:
             let script = config.repo.appendingPathComponent("companion/mac/voice/install_inkling.py")
@@ -657,6 +715,9 @@ final class LiveModelInstallExecutor: ModelInstallExecutor, @unchecked Sendable 
                 "VOICE_ENV": config.voiceEnvironmentTarget.path,
                 "VOICE_PYTHON": python,
             ]
+            if config.voiceEnvironmentTarget.standardizedFileURL.path == config.support.appendingPathComponent("voice-env").standardizedFileURL.path {
+                overrides.merge(AgentIsolation.speechCache(config.voiceEnvironmentTarget, installing: true)) { _, new in new }
+            }
         }
 
         let runResult = runProcess(
@@ -1016,6 +1077,26 @@ final class ModelInstallCoordinator {
     ) {
         self.executor = executor
         self.dispatchToMain = dispatchToMain
+        rebuildSnapshot()
+    }
+
+    /// Run synchronously on the coordinator's main-thread owner. Reject cancellation-in-flight too.
+    func removeInstalledUnit(_ unit: ModelInstallUnit, remove: () throws -> Void) throws {
+        guard activeUnit == nil, queuedUnits.isEmpty else { throw ModelRemovalError.busy }
+        try remove()
+        units[unit] = UnitState()
+        switch unit {
+        case .inkling:
+            runtime.inklingInstalled = false
+            runtime.inklingReady = false
+            runtime.inklingStarting = false
+            runtime.inklingHasPartialDownload = false
+        case .speechStack:
+            runtime.speechInstalled = false
+            runtime.speechReady = false
+            runtime.speechStarting = false
+            runtime.speechHasPartialDownload = false
+        }
         rebuildSnapshot()
     }
 

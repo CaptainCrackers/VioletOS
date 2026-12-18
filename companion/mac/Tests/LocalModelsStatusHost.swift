@@ -4,6 +4,7 @@ import Foundation
 @main
 enum LocalModelsStatusHost {
     static func main() throws {
+        testResourceFailures()
         try testFullLocalStackRunning()
         try testVoiceDownloadAndStartupStages()
         try testBroModeAndConditionalVisibility()
@@ -13,6 +14,39 @@ enum LocalModelsStatusHost {
         try testHostMergeAndSummary()
         try testPurposeGrouping()
         print("LocalModelsStatus inventory, probes and state mappings passed")
+    }
+
+    private static func testResourceFailures() {
+        let memory = "Inkling ran out of GPU memory (Metal: Insufficient Memory)."
+        precondition(LocalModelFailure.kind(memory) == .memory)
+        precondition(LocalModelFailure.kind("No space left on device") == .disk)
+        precondition(LocalModelFailure.kind("model failed to load") == .other)
+        precondition(LocalModelFailure.message("connection refused", modelName: "Inkling") == "connection refused")
+        var input = LocalModelsInput()
+        input.inkling.checkpointInstalled = true
+        input.inkling.runtimeInstalled = true
+        input.inkling.lastError = memory
+        input.speech.speechEnabled = false
+        let failed = entry("inkling-llm", in: LocalModelInventory.build(input))
+        precondition(failed.state == .unavailable, "A crash must remain visible after inference disables itself")
+        precondition(failed.detail?.contains("Quit other apps") == true)
+        precondition(failed.detail?.contains("ChatGPT") == true)
+        input.speech.daemonRunning = true
+        precondition(entry("inkling-llm", in: LocalModelInventory.build(input)).detail?.contains("while Speech was running") == true)
+        precondition(entry("voice-vad", in: LocalModelInventory.build(input)).detail?.contains("ran out") != true)
+        precondition(failed.detail?.lowercased().contains("chat only") == false)
+        input.inkling.ready = true
+        precondition(entry("inkling-llm", in: LocalModelInventory.build(input)).state == .running,
+                     "A recovered server takes priority over its previous error")
+        input.speech.modelsDownloaded = true
+        input.speech.speechEnabled = true
+        input.speech.setupError = "No space left on device"
+        precondition(entry("voice-vad", in: LocalModelInventory.build(input)).action == .startVoiceModels)
+        input.speech.setupError = ""
+        input.speech.startupError = "No space left on device"
+        let speech = entry("voice-vad", in: LocalModelInventory.build(input))
+        precondition(speech.state == .unavailable)
+        precondition(speech.detail?.contains("free disk space") == true, "An empty setup error must not hide startup failure")
     }
 
     private static func entry(_ id: String, in entries: [LocalModelEntry]) -> LocalModelEntry {

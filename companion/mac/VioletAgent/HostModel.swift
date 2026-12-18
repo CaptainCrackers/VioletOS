@@ -250,7 +250,7 @@ final class HostModel: ObservableObject {
         let locomoDir = base.appendingPathComponent("com.locomomusic.mac/runtime-cpp-q8", isDirectory: true)
         resourceMonitor = ModelResourceMonitor(context: ModelResourceContext(
             inklingAssetsDirectory: InklingAssetProbe.assetsDirectory(),
-            huggingFaceHubCache: ModelResourceContext.defaultHuggingFaceHubCache(environment: env),
+            huggingFaceHubCache: ModelResourceContext.defaultHuggingFaceHubCache(environment: env.merging(AgentIsolation.speechCache(voiceEnvironmentTarget)) { _, new in new }),
             locomoRuntimeDirectory: locomoDir,
             shieldResourcesDirectory: Bundle.main.resourceURL,
             environment: env,
@@ -980,7 +980,7 @@ final class HostModel: ObservableObject {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         resourceMonitor.updateContext(ModelResourceContext(
             inklingAssetsDirectory: InklingAssetProbe.assetsDirectory(),
-            huggingFaceHubCache: ModelResourceContext.defaultHuggingFaceHubCache(environment: env),
+            huggingFaceHubCache: ModelResourceContext.defaultHuggingFaceHubCache(environment: env.merging(AgentIsolation.speechCache(voiceEnvironmentTarget)) { _, new in new }),
             locomoRuntimeDirectory: appSupport.appendingPathComponent("com.locomomusic.mac/runtime-cpp-q8", isDirectory: true),
             shieldResourcesDirectory: Bundle.main.resourceURL,
             environment: env,
@@ -1132,6 +1132,21 @@ final class HostModel: ObservableObject {
             enabled: true,
             backend: inklingReady ? .localChat(port: 8080) : .none
         )
+        #if DEBUG
+        if mode == .stopped && AgentIsolation.isIsolated {
+            switch ProcessInfo.processInfo.environment["VIOLET_MODEL_FAILURE_FIXTURE"] {
+            case "combined":
+                input.speech.daemonRunning = true
+                input.inkling.lastError = "Inkling ran out of GPU memory (Metal: Insufficient Memory)."
+            case "speech":
+                input.inkling.ready = true
+                input.speech.startupError = "Speech ran out of memory"
+            case "disk":
+                input.speech.setupError = "No space left on device"
+            default: break
+            }
+        }
+        #endif
         input.locomo = LocomoRuntimeSnapshot(appInstalled: false)
         input.dictation = DictationRuntimeSnapshot(authorized: true, available: true, supportsOnDevice: true)
         return input
@@ -1165,6 +1180,55 @@ final class HostModel: ObservableObject {
     func refreshModelResources(forceDiskRescan: Bool = false) {
         guard activeFixtureMode == nil else { return }
         resourceMonitor.refresh(forceDiskRescan: forceDiskRescan)
+    }
+
+    func removalExplanation(id: String) -> String {
+        if ModelInstallUnit.unit(for: id) == .speechStack {
+            return "This removes all five speech models together. Local chat and voice need them. Files in shared caches stay on disk."
+        }
+        return "This stops local chat and local app builds. Violet removes Inkling and partial downloads. Original imported folders stay intact."
+    }
+
+    func canRemoveModel(id: String) -> Bool {
+        guard id == "inkling-llm" || ModelInstallUnit.speechStack.modelIDs.contains(id),
+              activeFixtureMode == nil, !importingInkling, !hostDownloadingVoiceModels,
+              modelInstallSnapshot.activeUnit == nil, modelInstallSnapshot.queuedUnits.isEmpty,
+              let unit = ModelInstallUnit.unit(for: id) else { return false }
+        if unit == .speechStack {
+            // Developer checkout environments are intentionally not owned by Settings.
+            guard voiceEnvironmentTarget.standardizedFileURL == support.appendingPathComponent("voice-env").standardizedFileURL else { return false }
+            return FileManager.default.fileExists(atPath: voiceEnvironmentTarget.path)
+        }
+        let root = InklingAssetProbe.assetsDirectory()
+        return ["checkpoint", ".checkpoint-download", InklingAssetProbe.runtimeDirectoryName, "draft"].contains {
+            FileManager.default.fileExists(atPath: root.appendingPathComponent($0).path)
+        }
+    }
+
+    func removeModel(id: String) {
+        guard canRemoveModel(id: id), let unit = ModelInstallUnit.unit(for: id) else {
+            modelActionMessage = "This model cannot be removed while installation is active or from an unmanaged folder."
+            return
+        }
+        setup?.pausedLocal()
+        do {
+            try modelInstaller.removeInstalledUnit(unit) {
+                for tenant in tenants.values { tenant.prepareForModelRemoval(unit) }
+                if unit == .speechStack { VoiceAgent.stopSharedModels() }
+                try ModelAssetRemover(
+                    inklingAssets: InklingAssetProbe.assetsDirectory(),
+                    voiceEnvironments: [support.appendingPathComponent("voice-env", isDirectory: true)]
+                ).remove(unit)
+            }
+            for tenant in tenants.values { tenant.modelRemoved(unit) }
+            modelActionMessage = unit == .speechStack
+                ? "Local voice models removed. Shared model caches were kept."
+                : "Inkling removed. You can install it again."
+        } catch {
+            modelActionMessage = error.localizedDescription
+        }
+        refreshLocalModels(forceProbe: true)
+        refreshModelResources(forceDiskRescan: true)
     }
 
     func installInkling() {

@@ -9,7 +9,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 from urllib.error import HTTPError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -225,7 +225,7 @@ class TestLocalChatAvailability(unittest.TestCase):
                 with patch("violet_voice.local_inkling._chat_stream", side_effect=recovered):
                     self.assertEqual(chat.turn("Two plus two", lambda _: None, lambda: False), "Four.")
             else:
-                conductor.bus.emit.assert_called_with("inkling_unavailable")
+                conductor.bus.emit.assert_called_with("inkling_unavailable", message=ANY)
 
     def test_inkling_connection_failure_does_not_submit_to_codex(self):
         conductor = VioletConductor(phone=Mock(), bus=Mock(), speaker=None,
@@ -237,12 +237,12 @@ class TestLocalChatAvailability(unittest.TestCase):
 
         with patch.object(CodexConductor, "_submit") as cloud_submit:
             conductor._submit(session, "Hello")
-            conductor.bus.emit.assert_called_with("inkling_unavailable")
+            conductor.bus.emit.assert_called_with("inkling_unavailable", message=ANY)
 
             chat.ready.set()
             with patch("violet_voice.local_inkling._chat_stream", side_effect=ConnectionRefusedError):
                 conductor._submit(session, "Hello again")
-            conductor.bus.emit.assert_called_with("inkling_unavailable")
+            conductor.bus.emit.assert_called_with("inkling_unavailable", message=ANY)
             self.assertFalse(chat.ready.is_set())
             cloud_submit.assert_not_called()
 
@@ -528,3 +528,26 @@ class TestTextNormAndLocalUpdates(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestMetalFailureDetail(unittest.TestCase):
+    def test_startup_oom_is_specific_and_not_retried(self):
+        import io
+        message = "Inkling ran out of GPU memory (Metal: Insufficient Memory)."
+        error = HTTPError("http://localhost", 502, "Bad Gateway", {},
+                          io.BytesIO(json.dumps({"error": {"message": message}}).encode()))
+        chat = LocalInklingChat(lambda: "")
+        with patch("violet_voice.local_inkling._chat_completion", side_effect=error) as request:
+            with self.assertRaisesRegex(InklingUnavailable, "Metal: Insufficient Memory"):
+                chat.start()
+        self.assertEqual(request.call_count, 1)
+        self.assertFalse(chat.ready.is_set())
+
+    def test_runtime_stream_failure_preserves_detail(self):
+        chat = LocalInklingChat(lambda: "")
+        chat.ready.set()
+        with patch("violet_voice.local_inkling._chat_stream", side_effect=RuntimeError(
+                "Inkling ran out of GPU memory (Metal: Insufficient Memory).")):
+            with self.assertRaisesRegex(InklingUnavailable, "Metal: Insufficient Memory"):
+                chat.turn("hello", lambda _: None, lambda: False)
+        self.assertFalse(chat.ready.is_set())

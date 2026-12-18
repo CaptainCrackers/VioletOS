@@ -51,6 +51,9 @@ struct LocalModelsViewActions {
     var onRetryInstall: (String) -> Void
     var onStartModel: (String) -> Void
     var onRefresh: () -> Void
+    var onRemoveModel: (String) -> Void = { _ in }
+    var canRemoveModel: (String) -> Bool = { _ in false }
+    var removalExplanation: (String) -> String = { _ in "You can install this model again later." }
 }
 
 // MARK: - Inline Progress Bar
@@ -335,7 +338,7 @@ extension ModelRowItem {
     }
 
     func face(_ actions: LocalModelsViewActions) -> ModelRowFace {
-        if let waitingDetail, state != .ready && state != .running {
+        if let waitingDetail, state != .ready && state != .running && state != .unavailable {
             return ModelRowFace(line: waitingDetail, word: "Waiting", spoken: "Waiting")
         }
         if externallyInstalling {
@@ -357,7 +360,8 @@ extension ModelRowItem {
         case .cancelling:
             return ModelRowFace(line: "Cancelling…", spoken: "Cancelling", button: cancelButton(actions, disabled: true))
         case .failed(let reason):
-            let said = [install?.errorMessage, reason].compactMap { $0 }.first { !$0.isEmpty } ?? "The installation failed."
+            let cause = [install?.errorMessage, reason].compactMap { $0 }.first { !$0.isEmpty } ?? "The installation failed."
+            let said = LocalModelFailure.message(cause, modelName: name)
             let kept = install?.hasResumableData == true
             return ModelRowFace(
                 line: kept ? "\(said) The download so far is kept." : said, lineIsProblem: true, spoken: "Failed",
@@ -457,6 +461,10 @@ extension ModelRowItem {
             case .installInkling, .installVoiceModels:
                 return install?.canResume == true ? pausedFace(actions) : missingFace(actions)
             case .startVoiceModels:
+                if state == .unavailable, let detail = nonEmptyDetail {
+                    return ModelRowFace(line: detail, lineIsProblem: true, spoken: "Did not start",
+                                        button: startButton(actions, title: "Retry"))
+                }
                 return ModelRowFace(line: purpose, spoken: "Installed, not running", button: startButton(actions))
             case .retryInkling:
                 if state == .off {
@@ -494,6 +502,7 @@ private struct ModelRowView: View {
     let compact: Bool
     let actions: LocalModelsViewActions
     @Binding var partsShown: Bool
+    @State private var confirmingRemoval = false
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -506,7 +515,27 @@ private struct ModelRowView: View {
                 if !compact, !item.resourceTexts.isEmpty {
                     resources
                 }
-                slot(face)
+                VStack(alignment: .trailing, spacing: 7) {
+                    slot(face)
+                    if actions.canRemoveModel(item.targetID) {
+                        Button("Remove…") { confirmingRemoval = true }
+                            .buttonStyle(.borderless)
+                            .font(Violet.text(12))
+                            .foregroundStyle(Violet.inkSoft)
+                            .accessibilityLabel("Remove \(item.name)")
+                            .accessibilityHint("Asks for confirmation before deleting the downloaded files")
+                            .accessibilityIdentifier("remove-model-\(item.id)")
+                    }
+                }
+                .fixedSize(horizontal: true, vertical: false)
+            }
+            if face.lineIsProblem, let line = face.line {
+                Text(line)
+                    .font(Violet.text(13))
+                    .foregroundStyle(Violet.problemInk)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .accessibilityLabel("\(item.name): \(line)")
             }
             if face.bar {
                 LocalModelProgressBar(progress: item.install?.progress, indeterminate: face.indeterminate,
@@ -521,6 +550,12 @@ private struct ModelRowView: View {
         .frame(minHeight: 56)
         .contentShape(Rectangle())
         .help(item.tooltip)
+        .alert("Remove \(item.name)?", isPresented: $confirmingRemoval) {
+            Button("Cancel", role: .cancel) {}
+            Button("Remove", role: .destructive) { actions.onRemoveModel(item.targetID) }
+        } message: {
+            Text(actions.removalExplanation(item.targetID))
+        }
     }
 
     // the name, the line under it and, in a narrow window, Disk and RAM under that
@@ -549,7 +584,7 @@ private struct ModelRowView: View {
                 .accessibilityValue("\(value), \(partsShown ? "models shown" : "models hidden")")
                 .accessibilityHint("Shows or hides the \(item.parts.count) models it is made of")
             }
-            if let line = face.line {
+            if let line = face.line, !face.lineIsProblem {
                 Text(line)
                     .font(Violet.text(13))
                     .foregroundStyle(face.lineIsProblem ? Violet.problemInk : Violet.inkSoft)
@@ -694,8 +729,6 @@ struct LocalModelsListView: View {
     /// What a start, an import or the Locomo plugin has to say, when no row is saying it already.
     private var message: String? {
         guard let msg = actionMessage, !msg.isEmpty else { return nil }
-        if installSnapshot.localVoiceGroup.phase.isActive { return nil }
-        if case .failed = installSnapshot.localVoiceGroup.phase { return nil }
         return msg
     }
 
@@ -724,6 +757,7 @@ struct LocalModelsListView: View {
                     .font(Violet.text(12.5))
                     .foregroundStyle(Violet.inkSoft)
                     .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
                     .padding(.bottom, 2)
             }
 
@@ -959,7 +993,10 @@ struct AgentModelDetailsView: View {
                 onResumeInstall: model.resumeInstall,
                 onRetryInstall: model.retryInstall,
                 onStartModel: model.startModel,
-                onRefresh: { model.refreshLocalModels(forceProbe: true) }
+                onRefresh: { model.refreshLocalModels(forceProbe: true) },
+                onRemoveModel: model.removeModel,
+                canRemoveModel: model.canRemoveModel,
+                removalExplanation: model.removalExplanation
             )
         )
         .onAppear {
@@ -996,7 +1033,10 @@ struct HostLocalModelsView: View {
                 onResumeInstall: host.resumeInstall,
                 onRetryInstall: host.retryInstall,
                 onStartModel: host.startModel,
-                onRefresh: { host.refreshLocalModels(forceProbe: true) }
+                onRefresh: { host.refreshLocalModels(forceProbe: true) },
+                onRemoveModel: host.removeModel,
+                canRemoveModel: host.canRemoveModel,
+                removalExplanation: host.removalExplanation
             ),
             scrolls: scrolls,
             heading: heading

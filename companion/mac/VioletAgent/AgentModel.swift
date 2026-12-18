@@ -423,9 +423,9 @@ final class AgentModel: ObservableObject {
     let modelSetupEnabled = !CommandLine.arguments.contains("--no-speech")
     var speechEnabled: Bool { modelSetupEnabled && !CommandLine.arguments.contains("--no-inference") }
     var voiceStartupError: String? {
-        if let inklingStartupError { return inklingStartupError }
+        if inklingStartupError != nil { return nil }
         let text = speechState
-        return text.localizedCaseInsensitiveContains("failed") ||
+        return LocalModelFailure.kind(text) != .other || text.localizedCaseInsensitiveContains("failed") ||
             text.localizedCaseInsensitiveContains("could not") ||
             text.localizedCaseInsensitiveContains("stopped") ? text : nil
     }
@@ -623,7 +623,8 @@ final class AgentModel: ObservableObject {
             probe = fresh
         }
 
-        let inklingSnap = nanoServer?.snapshot(probe: probe) ?? NanoServer.liveSnapshot(probe: probe)
+        var inklingSnap = nanoServer?.snapshot(probe: probe) ?? NanoServer.liveSnapshot(probe: probe)
+        if let inklingStartupError { inklingSnap.lastError = inklingStartupError }
         let voiceAgent = agent as? VoiceAgent
         let broAgent = agent as? BroAgent
 
@@ -933,6 +934,33 @@ final class AgentModel: ObservableObject {
         }
     }
 
+    func canRemoveModel(id: String) -> Bool { host.canRemoveModel(id: id) }
+    func removalExplanation(id: String) -> String { host.removalExplanation(id: id) }
+    func removeModel(id: String) { host.removeModel(id: id) }
+
+    func prepareForModelRemoval(_ unit: ModelInstallUnit) {
+        if backendKind == .local || (unit == .speechStack && backendKind != .bro) {
+            resetVoiceBackend(to: backendKind)
+            modelStartupDetail = nil
+        }
+        if unit == .inkling {
+            localBuilder?.stop()
+            localBuilder = nil
+            if !useCodexBuilder { setAppBackend(nil, label: "") }
+            nanoServer?.stop()
+            nanoServer = nil
+        }
+    }
+
+    func modelRemoved(_ unit: ModelInstallUnit) {
+        if unit == .speechStack {
+            voiceModelsDownloaded = false
+            modelSetupMessage = nil
+        }
+        cachedInklingProbe = nil
+        refreshLocalModels(forceProbe: true, notifyHost: false)
+    }
+
     func syncHostInstallSnapshot(_ snapshot: ModelInstallSnapshot) {
         modelInstallSnapshot = snapshot
         if let hint = localSetupHint, !voiceReady {
@@ -1026,7 +1054,7 @@ final class AgentModel: ObservableObject {
                                                "VIOLET_MODEL_PROGRESS_PATH": progress.path,
                                                "VOICE_ENV": host.voiceEnvironmentTarget.path,
                                                "VOICE_PYTHON": python,
-                                           ]) else {
+                                           ].merging(AgentIsolation.speechCache(host.voiceEnvironmentTarget, installing: true)) { _, new in new }) else {
                 modelSetupMessage = "Model setup failed. See model-setup.log."
                 return
             }
@@ -1584,7 +1612,7 @@ final class AgentModel: ObservableObject {
         case "inkling_unavailable":
             modelPickerReplyInFlight = false
             failHandsetTexts("The local model is unavailable. Check Violet on your Mac.")
-            inklingUnavailable()
+            inklingUnavailable(m["message"] as? String)
         case "error":
             let failure = VoiceTurnFailure(bus: m)
             if voiceReady, let failure {
@@ -2020,13 +2048,16 @@ final class AgentModel: ObservableObject {
         refreshLocalModels()
     }
 
-    private func inklingUnavailable() {
+    private func inklingUnavailable(_ reason: String? = nil) {
         guard speechEnabled, backendKind == .local else { return }
         if localSetupHint != nil {
             _ = waitForLocalSetupIfNeeded()
             return
         }
-        let message = "Inkling 2 Mini is unavailable. Start the local model server, then retry."
+        let failure = nanoServer?.snapshot(probe: cachedInklingProbe?.value ?? InklingAssetProbe.inspect()).lastError
+        let causes = [failure, reason, inklingStartupError].compactMap { $0 }
+        let message = causes.first { LocalModelFailure.kind($0) != .other }
+            ?? causes.first ?? "Inkling 2 Mini is unavailable. Try starting it again."
         agent.terminate()
         agent = VoiceAgent()
         nanoServer?.stop()

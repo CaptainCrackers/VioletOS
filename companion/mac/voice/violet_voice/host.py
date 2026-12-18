@@ -355,9 +355,9 @@ class VoiceServer:
             seconds = round(time.monotonic() - t0, 1)
             print(f"[violet] voice server ready in {seconds} s", flush=True)
             self.bus.emit("ready", seconds=seconds, load_s=dict(self._load_s))
-        except InklingUnavailable:
+        except InklingUnavailable as exc:
             traceback.print_exc()
-            self.bus.emit("inkling_unavailable")
+            self.bus.emit("inkling_unavailable", message=str(exc))
         except Exception as exc:
             traceback.print_exc()
             msg = startup_failure(exc, local_only=self.local_only, assistant=self.assistant)

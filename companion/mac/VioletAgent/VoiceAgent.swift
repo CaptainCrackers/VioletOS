@@ -18,6 +18,14 @@ private final class SpeechDaemon {
     }
     var isRunning: Bool { process?.isRunning == true }
 
+    func shutdown() {
+        lifetime?.fileHandleForWriting.closeFile()
+        lifetime = nil
+        if let process, process.isRunning { process.terminate() }
+        process = nil
+        socket = nil
+    }
+
     func endpoint(repo: URL, python: URL) throws -> URL {
         if process?.isRunning == true, let socket { return socket }
         // Darwin's sockaddr_un.sun_path is 104 bytes, shorter than many
@@ -34,6 +42,7 @@ private final class SpeechDaemon {
         var environment = ProcessInfo.processInfo.environment
         environment["HF_HUB_OFFLINE"] = "1"
         environment["PYTHONDONTWRITEBYTECODE"] = "1"
+        environment.merge(AgentIsolation.speechCache(python.deletingLastPathComponent().deletingLastPathComponent())) { _, new in new }
         child.environment = environment
         child.standardInput = parentPipe
         child.standardOutput = FileHandle.nullDevice
@@ -73,6 +82,7 @@ final class VoiceAgent: VoiceBackend {
     var onFailed: (String) -> Void = { _ in }
     var onStateChange: () -> Void = {}
 
+    static func stopSharedModels() { SpeechDaemon.shared.shutdown() }
     static var speechDaemonPID: pid_t? { SpeechDaemon.shared.processID }
     static var speechDaemonRunning: Bool { SpeechDaemon.shared.isRunning }
     var isRunning: Bool { process?.isRunning == true }
@@ -83,6 +93,8 @@ final class VoiceAgent: VoiceBackend {
     private(set) var hearingSpeech = false
 
     private var process: Process?
+    private var voiceLog: URL?
+    private var reportedSpeechMemoryFailure = false
     private var input: FileHandle?
     private var buffer = Data()
     private let queue = DispatchQueue(label: "violet-voice-in")
@@ -99,6 +111,9 @@ final class VoiceAgent: VoiceBackend {
         }
         if let support {
             candidates.append(support.appendingPathComponent("voice-env"))
+        }
+        if AgentIsolation.isIsolated {
+            return candidates.first { FileManager.default.isExecutableFile(atPath: $0.appendingPathComponent("bin/python").path) }
         }
         if let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
             candidates.append(appSupport.appendingPathComponent("Violet Agent/voice-env"))
@@ -126,6 +141,8 @@ final class VoiceAgent: VoiceBackend {
             onFailed("Download voice models to run Violet on this Mac.")
             return false
         }
+        voiceLog = log
+        reportedSpeechMemoryFailure = false
         let p = Process()
         p.executableURL = env.appendingPathComponent("bin/python")
         let socket: URL
@@ -170,6 +187,7 @@ final class VoiceAgent: VoiceBackend {
         environment["HF_HUB_OFFLINE"] = "1"
         environment["PYTHONDONTWRITEBYTECODE"] = "1"
         environment["VIOLET_WORKSPACE"] = workspace.path
+        environment.merge(AgentIsolation.speechCache(env)) { _, new in new }
         p.environment = environment
 
         let inPipe = Pipe(), outPipe = Pipe()
@@ -183,10 +201,13 @@ final class VoiceAgent: VoiceBackend {
         }
         p.terminationHandler = { [weak self] proc in
             DispatchQueue.main.async {
-                self?.ready = false
-                self?.hearingSpeech = false
-                self?.onStateChange()
-                self?.onFailed("Voice server stopped (status \(proc.terminationStatus)); see voice.log")
+                guard let self, self.process === proc else { return }
+                self.ready = false
+                self.hearingSpeech = false
+                self.onStateChange()
+                if !self.reportSpeechMemoryFailure("") {
+                    self.onFailed("Voice server stopped (status \(proc.terminationStatus)); see voice.log")
+                }
             }
         }
         do { try p.run() } catch {
@@ -290,6 +311,40 @@ final class VoiceAgent: VoiceBackend {
         }
     }
 
+    /// Only explicit allocator/GPU evidence warrants a memory diagnosis.
+    static func isSpeechMemoryFailure(_ detail: String) -> Bool {
+        let text = detail.lowercased()
+        guard !text.contains("inkling ran out of gpu memory") else { return false }
+        return text.contains("kiogpucommandbuffercallbackerroroutofmemory")
+            || text.contains("metal: insufficient memory")
+            || text.contains("out of memory")
+            || text.contains("[malloc] failed to allocate")
+    }
+
+    @discardableResult
+    private func reportSpeechMemoryFailure(_ detail: String) -> Bool {
+        var evidence = detail
+        if !Self.isSpeechMemoryFailure(evidence), let voiceLog,
+           let handle = try? FileHandle(forReadingFrom: voiceLog) {
+            defer { try? handle.close() }
+            if let size = try? handle.seekToEnd() {
+                try? handle.seek(toOffset: size > 65536 ? size - 65536 : 0)
+                if let data = try? handle.readToEnd() {
+                    evidence = String(decoding: data, as: UTF8.self)
+                }
+            }
+        }
+        guard Self.isSpeechMemoryFailure(evidence) else { return false }
+        if !reportedSpeechMemoryFailure {
+            reportedSpeechMemoryFailure = true
+            ready = false
+            hearingSpeech = false
+            onStateChange()
+            onFailed("Voice models ran out of memory on this Mac. Free memory, then retry.")
+        }
+        return true
+    }
+
     private func event(_ e: [String: Any]) {
         switch e["ev"] as? String {
         case "bus":
@@ -313,6 +368,8 @@ final class VoiceAgent: VoiceBackend {
                     startupDetail = detail
                     onStateChange()
                 }
+            case "error":
+                _ = reportSpeechMemoryFailure(m["message"] as? String ?? "")
             case "voice":
                 if let voice = m["voice"] as? String, !voice.isEmpty {
                     activeVoice = voice

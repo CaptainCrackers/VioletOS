@@ -1777,6 +1777,7 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
         ("ModelResourceUsageHost", [va / "AgentIsolation.swift", va / "LocalModelsStatus.swift", va / "ModelInstaller.swift", va / "ModelResourceUsage.swift", ts / "ModelResourceUsageHost.swift"], REPO / "build/tests/companion-local-models/resource-usage", 8),
         ("LocalModelStartupHost", [va / "AgentIsolation.swift", va / "LocalModelsStatus.swift", va / "ModelInstaller.swift", va / "LocalModelStartup.swift", ts / "LocalModelStartupHost.swift"], REPO / "build/tests/companion-local-models/startup", 5),
         ("ModelInstallerHost", [va / "AgentIsolation.swift", va / "LocalModelsStatus.swift", va / "ModelInstaller.swift", ts / "ModelInstallerHost.swift"], REPO / "build/tests/companion-local-models/installer", 10),
+        ("ModelRemovalHost", [va / "AgentIsolation.swift", va / "LocalModelsStatus.swift", va / "ModelInstaller.swift", ts / "ModelRemovalHost.swift"], REPO / "build/tests/companion-local-models/removal", 10),
         ("BuyVioletHost", [va / "AgentIsolation.swift", va / "Secure.swift", va / "Store.swift", va / "PhoneApps.swift", va / "BuyViolet.swift", ts / "BuyVioletHost.swift"], REPO / "build/tests/companion-store/buy-violet", 10),
         ("CodexLoginHost", [va / "CodexLogin.swift", ts / "CodexLoginHost.swift"], REPO / "build/tests/companion-app-model/codex-login", 0),
         ("AppManifestTest", [va / "AppManifest.swift", ts / "AppManifestTest.swift"], REPO / "build/tests/companion-store/app-manifest", 12),
