@@ -26,8 +26,8 @@ final class MacLiveVoice: LiveVoice {
 
     private let voice = VoiceAgent()
     private var link = MacAudioLink()
-    private let engine = AVAudioEngine()
-    private let player = AVAudioPlayerNode()
+    private var engine = AVAudioEngine()
+    private var player = AVAudioPlayerNode()
     private let playFormat = AVAudioFormat(standardFormatWithSampleRate: MacAudioLink.playRate, channels: 1)!
     /// player samples since the last stop, as scheduled buffers complete (main queue)
     private var playedSamples = 0
@@ -93,8 +93,11 @@ final class MacLiveVoice: LiveVoice {
         switch link.turn(m) {
         case .ready:
             do { try startAudio() } catch {
+                host.log("live voice: microphone did not start: \(error)")
                 end()
-                onFailed("This Mac’s microphone could not start. Check Privacy & Security → Microphone.")
+                onFailed(AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+                    ? "This Mac’s microphone could not start. Try again, or pick another input in Sound settings."
+                    : "This Mac’s microphone could not start. Check Privacy & Security → Microphone.")
                 return
             }
             onPhase(.listening)
@@ -112,10 +115,27 @@ final class MacLiveVoice: LiveVoice {
         }
     }
 
+    /// With echo cancellation first; if voice-processing IO will not start (another app holding it, an odd device),
+    /// plain input without it rather than no voice chat.
     private func startAudio() throws {
+        do { try startAudio(echoCancel: true) } catch {
+            host.log("live voice: voice processing did not start (\(error)); using the plain microphone")
+            engine.inputNode.removeTap(onBus: 0)
+            engine.stop()
+            engine = AVAudioEngine()
+            player = AVAudioPlayerNode()
+            try startAudio(echoCancel: false)
+        }
+    }
+
+    private func startAudio(echoCancel: Bool) throws {
+        // The output side must exist before voice processing is switched on, or the output unit fails to
+        // initialize at start (-10875).
+        _ = engine.mainMixerNode
+        _ = engine.outputNode
         let input = engine.inputNode
         // echo cancellation: what the speakers play is taken out of what the microphone hears
-        try? input.setVoiceProcessingEnabled(true)
+        if echoCancel { try input.setVoiceProcessingEnabled(true) }
         engine.attach(player)
         engine.connect(player, to: engine.mainMixerNode, format: playFormat)
         let format = input.outputFormat(forBus: 0)
