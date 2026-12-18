@@ -207,6 +207,15 @@ enum LocalSupport: Equatable {
     }
 }
 
+extension LocalModelFailure.Mac {
+    /// This Mac, for the advice in a failure message: its memory as LocalSupport counts it, against the
+    /// floor LocalSupport already knows. Below that floor "quit other apps" cannot help and is not said.
+    static func here(chatGPTConnected: Bool, memoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory) -> Self {
+        Self(memoryGB: Int((Double(memoryBytes) / Double(1 << 30)).rounded()), floorGB: LocalSupport.memoryGB,
+             chatGPTConnected: chatGPTConnected)
+    }
+}
+
 // MARK: the screen
 
 /// ChatGPT as the choice screen sees it.

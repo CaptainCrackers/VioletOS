@@ -183,6 +183,14 @@ struct OnboardingHost {
         check(ChatGPTFixture.from(["VIOLET_CHATGPT_FIXTURE": "succeeds"]) == .succeeds && ChatGPTFixture.from([:]) == nil, "the ChatGPT fixture")
         check(OnboardingFixture.from(["VIOLET_ONBOARDING": "fresh", "VIOLET_ONBOARDING_PICK": "local"]) == OnboardingFixture(fresh: true, pick: .local), "the first-run fixture")
 
+        // A failure message's memory advice is judged against the same floor, and the same count of this Mac's memory.
+        let small = LocalModelFailure.Mac.here(chatGPTConnected: true, memoryBytes: 16 * gb)
+        check(small == LocalModelFailure.Mac(memoryGB: 16, floorGB: LocalSupport.memoryGB, chatGPTConnected: true), "the floor is LocalSupport's")
+        check(small.belowFloor && LocalSupport.check(MacFacts(memoryBytes: 16 * gb)) == .needsMemory(haveGB: 16), "a Mac below it, both ways")
+        let enough = LocalModelFailure.Mac.here(chatGPTConnected: false, memoryBytes: UInt64(LocalSupport.memoryGB) * gb)
+        check(!enough.belowFloor && !enough.chatGPTConnected && enough.memoryGB == LocalSupport.memoryGB, "a Mac at the floor")
+        check(LocalModelFailure.Mac.here(chatGPTConnected: false).memoryGB > 0, "this Mac's memory is read")
+
         if failures > 0 { print("\(failures) onboarding checks failed"); exit(1) }
         print("onboarding host: ok")
     }

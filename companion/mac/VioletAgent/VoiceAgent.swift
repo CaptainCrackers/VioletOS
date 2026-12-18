@@ -26,7 +26,9 @@ private final class SpeechDaemon {
         socket = nil
     }
 
-    func endpoint(repo: URL, python: URL) throws -> URL {
+    /// `log` takes the daemon's stderr, started afresh with each daemon: a model that runs out of memory
+    /// says so there, and nowhere the voice server can see.
+    func endpoint(repo: URL, python: URL, log: URL? = nil) throws -> URL {
         if process?.isRunning == true, let socket { return socket }
         // Darwin's sockaddr_un.sun_path is 104 bytes, shorter than many
         // Application Support and TMPDIR paths. Use a private directory.
@@ -46,6 +48,10 @@ private final class SpeechDaemon {
         child.environment = environment
         child.standardInput = parentPipe
         child.standardOutput = FileHandle.nullDevice
+        if let log {
+            FileManager.default.createFile(atPath: log.path, contents: nil)
+            child.standardError = (try? FileHandle(forWritingTo: log)) ?? FileHandle.nullDevice
+        }
         child.terminationHandler = { [weak self] process in
             DispatchQueue.main.async {
                 if self?.process === process {
@@ -79,8 +85,15 @@ final class VoiceAgent: VoiceBackend {
     var onBuild: (Int, String) -> Void = { _, _ in }
     var onBuildUpdate: (Int, String) -> Void = { _, _ in }
     var onBuildCancel: (Int) -> Void = { _ in }
+    /// What the owner reads: one plain sentence. The cause goes to `onDiagnostic`.
     var onFailed: (String) -> Void = { _ in }
+    /// Technical detail (a status code, the system's error), for the log only.
+    var onDiagnostic: (String) -> Void = { _ in }
     var onStateChange: () -> Void = {}
+
+    static let ranOutOfMemory = "Speech ran out of memory."
+    static let stoppedUnexpectedly = "Speech stopped unexpectedly. Try starting it again."
+    static let couldNotStart = "Speech could not start. Try again."
 
     static func stopSharedModels() { SpeechDaemon.shared.shutdown() }
     static var speechDaemonPID: pid_t? { SpeechDaemon.shared.processID }
@@ -93,7 +106,11 @@ final class VoiceAgent: VoiceBackend {
     private(set) var hearingSpeech = false
 
     private var process: Process?
-    private var voiceLog: URL?
+    /// the voice server's stderr, started afresh with each start
+    var voiceLog: URL?
+    /// the speech daemon's stderr, and how much of it was already there when this voice server started
+    var daemonLog: URL?
+    var daemonLogStart: UInt64 = 0
     private var reportedSpeechMemoryFailure = false
     private var input: FileHandle?
     private var buffer = Data()
@@ -146,11 +163,16 @@ final class VoiceAgent: VoiceBackend {
         let p = Process()
         p.executableURL = env.appendingPathComponent("bin/python")
         let socket: URL
-        do { socket = try SpeechDaemon.shared.endpoint(repo: repo, python: env.appendingPathComponent("bin/python")) }
+        let modelsLog = support?.appendingPathComponent("speech-models.log")
+        do { socket = try SpeechDaemon.shared.endpoint(repo: repo, python: env.appendingPathComponent("bin/python"), log: modelsLog) }
         catch {
-            onFailed("Could not start shared voice models: \(error.localizedDescription)")
+            onDiagnostic("could not start the shared speech models: \(error.localizedDescription)")
+            onFailed(Self.couldNotStart)
             return false
         }
+        // Only what the daemon says from here on is evidence about this start.
+        daemonLog = modelsLog
+        daemonLogStart = modelsLog.flatMap { (try? FileManager.default.attributesOfItem(atPath: $0.path)[.size] as? NSNumber)?.uint64Value } ?? 0
         var args = [
             repo.appendingPathComponent("companion/mac/voice/violet_voice/host.py").path,
             "--profile", profile.path,
@@ -202,16 +224,12 @@ final class VoiceAgent: VoiceBackend {
         p.terminationHandler = { [weak self] proc in
             DispatchQueue.main.async {
                 guard let self, self.process === proc else { return }
-                self.ready = false
-                self.hearingSpeech = false
-                self.onStateChange()
-                if !self.reportSpeechMemoryFailure("") {
-                    self.onFailed("Voice server stopped (status \(proc.terminationStatus)); see voice.log")
-                }
+                self.ended(status: proc.terminationStatus)
             }
         }
         do { try p.run() } catch {
-            onFailed("Could not start voice server: \(error.localizedDescription)")
+            onDiagnostic("could not start the voice server: \(error.localizedDescription)")
+            onFailed(Self.couldNotStart)
             return false
         }
         process = p
@@ -311,41 +329,34 @@ final class VoiceAgent: VoiceBackend {
         }
     }
 
-    /// Only explicit allocator/GPU evidence warrants a memory diagnosis.
-    static func isSpeechMemoryFailure(_ detail: String) -> Bool {
-        let text = detail.lowercased()
-        guard !text.contains("inkling ran out of gpu memory") else { return false }
-        return text.contains("kiogpucommandbuffercallbackerroroutofmemory")
-            || text.contains("metal: insufficient memory")
-            || text.contains("out of memory")
-            || text.contains("[malloc] failed to allocate")
-    }
-
-    @discardableResult
-    private func reportSpeechMemoryFailure(_ detail: String) -> Bool {
-        var evidence = detail
-        if !Self.isSpeechMemoryFailure(evidence), let voiceLog,
-           let handle = try? FileHandle(forReadingFrom: voiceLog) {
-            defer { try? handle.close() }
-            if let size = try? handle.seekToEnd() {
-                try? handle.seek(toOffset: size > 65536 ? size - 65536 : 0)
-                if let data = try? handle.readToEnd() {
-                    evidence = String(decoding: data, as: UTF8.self)
-                }
-            }
-        }
-        guard Self.isSpeechMemoryFailure(evidence) else { return false }
-        if !reportedSpeechMemoryFailure {
+    /// The voice server exited. Its log and the speech daemon's are read here, once, and nowhere else:
+    /// a line in a log says nothing about a later, unrelated error while the server is still running.
+    func ended(status: Int32) {
+        ready = false
+        hearingSpeech = false
+        onStateChange()
+        onDiagnostic("voice server stopped (status \(status))")
+        guard !reportedSpeechMemoryFailure else { return }  // it already said why
+        let evidence = [voiceLog.map { Self.tail(of: $0) }, daemonLog.map { Self.tail(of: $0, from: daemonLogStart) }].compactMap { $0 }
+        if evidence.contains(where: LocalModelFailure.speechMemoryEvidence) {
             reportedSpeechMemoryFailure = true
-            ready = false
-            hearingSpeech = false
-            onStateChange()
-            onFailed("Voice models ran out of memory on this Mac. Free memory, then retry.")
+            onFailed(Self.ranOutOfMemory)
+        } else {
+            onFailed(Self.stoppedUnexpectedly)
         }
-        return true
     }
 
-    private func event(_ e: [String: Any]) {
+    /// The last 64 KB of a log, no earlier than `start`.
+    static func tail(of log: URL, from start: UInt64 = 0) -> String {
+        guard let handle = try? FileHandle(forReadingFrom: log) else { return "" }
+        defer { try? handle.close() }
+        guard let size = try? handle.seekToEnd(), size > start else { return "" }
+        try? handle.seek(toOffset: max(start, size > 65536 ? size - 65536 : 0))
+        return String(decoding: (try? handle.readToEnd()) ?? Data(), as: UTF8.self)
+    }
+
+    /// One event from the voice server.
+    func event(_ e: [String: Any]) {
         switch e["ev"] as? String {
         case "bus":
             guard let m = e["msg"] as? [String: Any] else { return }
@@ -369,7 +380,19 @@ final class VoiceAgent: VoiceBackend {
                     onStateChange()
                 }
             case "error":
-                _ = reportSpeechMemoryFailure(m["message"] as? String ?? "")
+                // Judged by the event's own words only. While starting, a memory failure is reported once
+                // and the event goes no further, so no general "could not start" replaces it. Once ready,
+                // an error is an ordinary failed turn and nothing is torn down.
+                if !ready, LocalModelFailure.speechMemoryEvidence(m["message"] as? String ?? "") {
+                    onDiagnostic("speech models out of memory: \(m["message"] ?? "")")
+                    if !reportedSpeechMemoryFailure {
+                        reportedSpeechMemoryFailure = true
+                        hearingSpeech = false
+                        onStateChange()
+                        onFailed(Self.ranOutOfMemory)
+                    }
+                    return
+                }
             case "voice":
                 if let voice = m["voice"] as? String, !voice.isEmpty {
                     activeVoice = voice

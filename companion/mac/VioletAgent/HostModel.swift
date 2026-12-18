@@ -1060,7 +1060,8 @@ final class HostModel: ObservableObject {
                     generating: locomoStation != nil,
                     queuedJobs: locomoQueued,
                     activeStation: locomoStation
-                )
+                ),
+                mac: macForFailureAdvice
             )
             inventories.append(LocalModelInventory.build(input))
         } else if emuShield.modelState != "off" {
@@ -1093,8 +1094,15 @@ final class HostModel: ObservableObject {
         }
     }
 
+    /// What a failure message's advice has to be true for: this Mac's memory, and whether ChatGPT is connected.
+    private var macForFailureAdvice: LocalModelFailure.Mac {
+        .here(chatGPTConnected: tenants.values.contains { $0.codexSignIn == .signedIn }
+            || (MacChat.shared.account != nil && MacChat.shared.status != .signIn))
+    }
+
     private func fixtureLocalModelsInput(for mode: ModelInstallFixtureMode) -> LocalModelsInput {
         var input = LocalModelsInput()
+        input.mac = macForFailureAdvice
         let snap = modelInstallSnapshot
         let inklingInstalled = snap.state(for: "inkling-llm")?.phase.isTerminalReady == true
         let inklingReady = snap.state(for: "inkling-llm")?.phase == .readyToUse
