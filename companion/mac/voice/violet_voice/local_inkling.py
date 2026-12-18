@@ -345,8 +345,17 @@ class InklingBusy(RuntimeError):
     """The single inference slot is occupied, but the worker is healthy."""
 
 
+def _is_memory_failure(detail: str) -> bool:
+    text = detail.lower()
+    return "insufficient memory" in text or "out of memory" in text or "out of gpu memory" in text
+
+
 class InklingUnavailable(RuntimeError):
-    pass
+    """Inkling cannot answer. ``code`` is all the Mac app is told; the detail is for the log."""
+
+    def __init__(self, detail: str = "", code: str | None = None):
+        super().__init__(detail)
+        self.code = code or ("out_of_memory" if _is_memory_failure(detail) else "unavailable")
 
 
 class LocalInklingChat:
@@ -397,7 +406,7 @@ class LocalInklingChat:
                 if exc.code in (429, 503) and _models_healthy(self.port, self.model):
                     failure = _runtime_failure(self.port)
                     if failure:
-                        raise InklingUnavailable(failure) from exc
+                        raise InklingUnavailable(failure, code="out_of_memory") from exc
                     # Shared single-slot Inkling server is alive and busy serving another tenant.
                     self.log(f"[violet] Inkling on port {self.port} is busy (HTTP {exc.code}) but healthy; marking ready")
                     self.ready.set()
@@ -406,12 +415,14 @@ class LocalInklingChat:
                     raise
                 detail = _failure_detail(exc)
                 if "Metal: Insufficient Memory" in detail:
-                    raise InklingUnavailable(detail) from exc
+                    raise InklingUnavailable(detail, code="out_of_memory") from exc
                 # The adapter discards the failed native session. Try once with a fresh worker.
                 self.log("[violet] Inkling startup check failed; retrying with a fresh worker")
                 response = _chat_completion(self.port, startup_prompt, timeout=45.0)
             if not isinstance(response["choices"][0]["message"], dict):
                 raise ValueError("Inkling returned an invalid chat response")
+        except InklingUnavailable:
+            raise
         except Exception as exc:
             raise InklingUnavailable(_failure_detail(exc) or "Inkling 2 Mini did not respond to its startup check") from exc
         self.ready.set()
@@ -536,7 +547,7 @@ class LocalInklingChat:
                             failure = _runtime_failure(self.port)
                             if failure:
                                 self.ready.clear()
-                                raise InklingUnavailable(failure) from exc
+                                raise InklingUnavailable(failure, code="out_of_memory") from exc
                             raise InklingBusy from exc
                     self.ready.clear()
                     raise InklingUnavailable(_failure_detail(exc) or "Inkling 2 Mini could not complete the turn") from exc

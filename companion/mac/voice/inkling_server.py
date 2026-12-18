@@ -58,13 +58,19 @@ def _patch_worker_diagnostics(adapter) -> None:
     original_close = getattr(session, "close", None)
 
     def enter(self):
+        popen = getattr(self, "popen", None)
+        if not callable(popen):
+            # A session that starts its worker some other way: leave it alone. request() then
+            # reads the session's own stderr file, when it has one.
+            return original_enter(self)
         self._diagnostic_tail = bytearray()
         self._diagnostic_oom = False
-        popen = self.popen
 
         def spawn(*args, **kwargs):
             kwargs["stderr"] = subprocess.PIPE
             process = popen(*args, **kwargs)
+            if getattr(process, "stderr", None) is None:
+                return process
 
             def drain():
                 while True:
@@ -104,13 +110,18 @@ def _patch_worker_diagnostics(adapter) -> None:
             result = original_request(self, payload)
         except Exception:
             thread = getattr(self, "_diagnostic_thread", None)
-            if thread is not None and self.process is not None and self.process.poll() is not None:
+            process = getattr(self, "process", None)
+            if thread is not None and process is not None and process.poll() is not None:
                 thread.join(timeout=1)
             diagnostic = bytes(getattr(self, "_diagnostic_tail", b""))
-            if thread is None and self.stderr is not None:
-                # pread does not move the file offset shared with the native child.
-                size = os.fstat(self.stderr.fileno()).st_size
-                diagnostic = os.pread(self.stderr.fileno(), min(size, 65536), max(0, size - 65536))
+            stderr = getattr(self, "stderr", None)
+            if thread is None and stderr is not None:
+                try:
+                    # pread does not move the file offset shared with the native child.
+                    size = os.fstat(stderr.fileno()).st_size
+                    diagnostic = os.pread(stderr.fileno(), min(size, 65536), max(0, size - 65536))
+                except (OSError, ValueError, AttributeError):
+                    diagnostic = b""
             if (getattr(self, "_diagnostic_oom", False)
                     or b"kIOGPUCommandBufferCallbackErrorOutOfMemory" in diagnostic
                     or b"Metal: Insufficient Memory" in diagnostic):

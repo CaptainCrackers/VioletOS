@@ -1182,8 +1182,22 @@ ONLY_SKIPS = re.compile(r"^OK \(skipped=(\d+)\)\s*$", re.M)
 UNITTEST_SOURCE = re.compile(r"^\s*class\s+\w+\s*\([^)]*TestCase\b|^\s+def test_\w+\(\s*self\b", re.M)
 
 
+# The block that runs the file's tests when it is run as a script, written at column 0.
+MAIN_BLOCK = re.compile(r"""^if\s+__name__\s*==\s*["']__main__["']\s*:.*$""", re.M)
+
+
+def tests_after_main(source: str) -> bool:
+    """Whether a test class or method is defined below the file's last `if __name__ == "__main__":`
+    block: unittest.main() exits there, so such a test is never defined, however many others ran."""
+    blocks = list(MAIN_BLOCK.finditer(source))
+    return bool(blocks and UNITTEST_SOURCE.search(source, blocks[-1].end()))
+
+
 def python_test_guard(source: str, out: str) -> str | None:
-    """Why a test file that exited 0 still ran no test, or None. Judged by what it printed."""
+    """Why a test file that exited 0 still ran no test, or left some out, or None. Judged by what it printed
+    and by where its tests stand."""
+    if tests_after_main(source):
+        return 'defines tests after unittest.main(); they never run: move the `if __name__ == "__main__":` block to the end'
     ran = [int(n) for n in RAN_TESTS.findall(out)]
     if ran:  # unittest ran, however the file is written: it must have run a test, or skipped (setUpClass, setUpModule)
         if not any(ran) and not ONLY_SKIPS.search(out):

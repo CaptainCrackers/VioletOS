@@ -675,7 +675,7 @@ class HostCommandTests(unittest.TestCase):
         edges("listener.Listener", "runtime.Runtime", "speaker.Speaker", "model_daemon.Engine", "model_daemon.Session",
               "model_daemon.SpeechModels", "life_world.WorldLife", "life_world.WorldStore", "host.traceback")
         for code, said in (("chatgpt_login_required", ["chatgpt_login_required"]), ("model_unavailable", ["model_unavailable"]),
-                           ("voice_isolation_unavailable", ["turn_failed", None])):
+                           ("voice_isolation_unavailable", ["turn_failed", "startup_failed"])):
             with self.subTest(code=code):
                 server, errors = self.server(), []
                 server.bus.subscribe(lambda m: m["kind"] == "error" and errors.append(m.get("code")))
@@ -721,19 +721,75 @@ class StartupFailureTests(unittest.TestCase):
                 for blame in ("login", "ChatGPT", "Codex", "FileNotFoundError"):
                     self.assertNotIn(blame, message)
 
-    def test_another_missing_file_is_not_called_node_and_other_failures_read_as_before(self):
+    COULD_NOT_START = "The voice models could not start. Try again."
+    OUT_OF_MEMORY = "The voice models ran out of memory."
+    SIGN_IN = "Sign in to ChatGPT again on your Mac."
+
+    def test_every_other_failure_is_one_plain_sentence_and_only_a_sign_in_failure_names_chatgpt(self):
         # A missing model or config file, even one named node, is not the bundled Node: no advice to reinstall.
-        for missing in ("/models/inkling/config.json", "/models/node"):
-            for local_only in (True, False):
-                self.assertEqual(
-                    startup_failure(FileNotFoundError(2, "No such file", missing), local_only=local_only, assistant="codex"),
-                    "Local Inkling voice startup failed: FileNotFoundError. See voice.log.")
-        self.assertEqual(startup_failure(RuntimeError("x"), local_only=False, assistant="codex"),
-                         "startup failed: RuntimeError; check Codex ChatGPT login")
-        self.assertEqual(startup_failure(RuntimeError("x"), local_only=False, assistant="hybrid"),
-                         "startup failed: RuntimeError; check Codex ChatGPT login and Terra Fast availability")
-        self.assertEqual(startup_failure(RuntimeError("x"), local_only=True, assistant="hybrid"),
-                         "Local Inkling voice startup failed: RuntimeError. See voice.log.")
+        cases = [
+            (FileNotFoundError(2, "No such file", "/models/inkling/config.json"), self.COULD_NOT_START),
+            (FileNotFoundError(2, "No such file", "/models/node"), self.COULD_NOT_START),
+            (RuntimeError("x"), self.COULD_NOT_START),
+            (RuntimeError("Active conversation context was not supplied"), self.COULD_NOT_START),
+            (TimeoutError("timed out"), self.COULD_NOT_START),
+            (ConnectionResetError(54, "Connection reset by peer"), self.COULD_NOT_START),
+            (MemoryError(), self.OUT_OF_MEMORY),
+            (RuntimeError("[METAL] Command buffer execution failed: Insufficient Memory "
+                          "(00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)"), self.OUT_OF_MEMORY),
+            (RuntimeError("std::bad_alloc: out of memory"), self.OUT_OF_MEMORY),
+            (RuntimeError("chatgpt_login_required"), self.SIGN_IN),
+        ]
+        for exc, expected in cases:
+            for local_only, assistant in ((True, "local"), (False, "codex"), (False, "hybrid")):
+                message = startup_failure(exc, local_only=local_only, assistant=assistant)
+                self.assertEqual(message, expected, (exc, assistant))
+                for jargon in (type(exc).__name__, "log", "Codex", "Terra", "Errno", "/models", "startup failed"):
+                    self.assertNotIn(jargon, message, (exc, assistant))
+                self.assertEqual("ChatGPT" in message, expected == self.SIGN_IN, (exc, assistant))
+
+    def setUp(self):
+        transport = patch("violet_voice.transport.PhoneTransport", autospec=True)
+        transport.start()
+        self.addCleanup(transport.stop)
+
+    def load_failure(self, exc):
+        """What _load puts on the bus when the speech models fail to load with ``exc``."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        server = VoiceServer(Path(tmp.name), voice=None, local_only=False, nano_port=1234, phone_control=False,
+                             bridge=_FakeBridge(), model_socket="/nonexistent/violet.sock", assistant="codex")
+        self.addCleanup(server.transcripts.close)
+        events = []
+        server.bus.subscribe(events.append)
+        with patch("violet_voice.model_daemon.WorkerConnection.connect", side_effect=exc), \
+                patch("violet_voice.host.traceback") as logged:
+            server._load()
+        logged.print_exc.assert_called_once()  # the class and the text are in voice.log
+        return [{k: v for k, v in e.items() if k in ("kind", "message", "code", "state", "detail")}
+                for e in events if e["kind"] in ("error", "status", "inkling_unavailable")]
+
+    def test_a_failed_load_reports_the_plain_sentence_with_its_code(self):
+        self.assertEqual(self.load_failure(RuntimeError("boom")), [
+            {"kind": "error", "message": self.COULD_NOT_START, "code": "startup_failed"},
+            {"kind": "status", "state": "loading", "detail": self.COULD_NOT_START},
+        ])
+        self.assertEqual(self.load_failure(MemoryError()), [
+            {"kind": "error", "message": self.OUT_OF_MEMORY, "code": "startup_failed"},
+            {"kind": "status", "state": "loading", "detail": self.OUT_OF_MEMORY},
+        ])
+
+    def test_a_failure_the_conductor_already_named_is_not_reported_twice(self):
+        self.assertEqual(self.load_failure(RuntimeError("chatgpt_login_required")),
+                         [{"kind": "status", "state": "loading", "detail": self.SIGN_IN}])
+
+    def test_an_unavailable_inkling_reports_its_code_and_no_text(self):
+        from violet_voice.local_inkling import InklingUnavailable
+
+        self.assertEqual(self.load_failure(InklingUnavailable("Metal: Insufficient Memory")),
+                         [{"kind": "inkling_unavailable", "code": "out_of_memory"}])
+        self.assertEqual(self.load_failure(InklingUnavailable("[Errno 61] Connection refused")),
+                         [{"kind": "inkling_unavailable", "code": "unavailable"}])
 
 
 if __name__ == "__main__":

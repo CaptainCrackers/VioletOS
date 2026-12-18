@@ -58,6 +58,27 @@ class RunnerRules(unittest.TestCase):
                 # Python 3.12 and later fail such a file themselves ("NO TESTS RAN", exit 5); before that the runner does, naming the file.
                 self.assertTrue("test_scratch.py" in out or "NO TESTS RAN" in out, out)
 
+    def test_a_test_defined_below_unittest_main_fails_the_file(self):
+        # unittest.main() exits before the second class exists: "Ran 1 test ... OK" while two are written.
+        late_class = CASE + MAIN + "\n\nclass Late(unittest.TestCase):\n    def test_two(self):\n        self.assertTrue(False)\n"
+        late_method = CASE + MAIN + "\n\nclass Late(Base):\n    def test_two(self):\n        pass\n"
+        for what, source in (("a class", late_class), ("a method on some base", late_method)):
+            with self.subTest(what):
+                ok, out = self.run_file(source)
+                self.assertFalse(ok, out)
+                self.assertIn("test_scratch.py defines tests after unittest.main(); they never run", out)
+                self.assertIn("Ran 1 test", out)
+        moved = late_class.replace(MAIN, "") + MAIN
+        ok, out = self.run_file(moved)
+        self.assertFalse(ok)  # now it runs, and fails as written
+        self.assertIn("Ran 2 tests", out)
+        self.assertIn("FAILED (failures=1)", out)
+        # Not tests: helpers below the block, an indented check for __main__, and a block that is not the last.
+        for source in (CASE + MAIN + "\n\ndef helper():\n    return 1\n",
+                       CASE.replace("        self.assertTrue(True)\n", '        if __name__ == "__main__":\n            pass\n') + MAIN,
+                       'if __name__ == "__main__":\n    import sys\n' + CASE + MAIN):
+            self.assertIsNone(runner.python_test_guard(source, "Ran 1 test in 0.001s\n\nOK\n"), source)
+
     def test_unittest_saying_it_ran_nothing_fails(self):
         for out in ("Ran 0 tests in 0.000s\n\nOK\n", "Ran 0 tests in 0.000s\n\nNO TESTS RAN\n", ""):
             self.assertIsNotNone(runner.python_test_guard(CASE + MAIN, out), out)
