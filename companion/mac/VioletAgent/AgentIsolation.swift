@@ -6,6 +6,13 @@ import Darwin
 import Foundation
 
 enum AgentIsolation {
+    /// Where apps written on this Mac are built and checked: one folder for the whole app, beside `phones/` and
+    /// never inside a phone's own folder (the check refuses every folder under `phones/` that is not the active
+    /// phone's workspace: CapabilityPathValidator.validateWorkspacePath). A device's own chat builds here too.
+    static func macBuildsDirectory(support: URL) -> URL {
+        support.appendingPathComponent("mac-builds", isDirectory: true)
+    }
+
     /// Where the speech models are read from. They are downloaded to the shared Hugging Face cache, as
     /// they always were. One unreleased build put them inside the voice environment instead: a Mac that
     /// installed with it still reads them from there, until Speech is removed or installed again.

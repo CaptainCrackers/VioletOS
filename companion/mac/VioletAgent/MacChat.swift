@@ -222,9 +222,20 @@ final class MacChat: ObservableObject {
         return steps.isEmpty ? nil : steps
     }
 
-    init(codexHome: URL, workspace: URL) {
+    /// A device's own chat (a paired phone's, or Preview's): its words and its ChatGPT thread are kept in the
+    /// device's folder, and the apps it writes are built where every app written on this Mac is
+    /// (AgentIsolation.macBuildsDirectory), because the check refuses a folder inside `phones/`.
+    static func forDevice(codexHome: URL, deviceSupport: URL, appSupport: URL) -> MacChat {
+        MacChat(codexHome: codexHome, workspace: deviceSupport.appendingPathComponent("typed-chat"),
+                builds: AgentIsolation.macBuildsDirectory(support: appSupport))
+    }
+
+    /// `builds`: where each build's folder is made (nil: `mac-builds` beside the workspace, which is the app's own
+    /// when the workspace lies directly in the app's folder).
+    init(codexHome: URL, workspace: URL, builds: URL? = nil) {
         self.codexHome = codexHome
         self.workspace = workspace
+        self.buildsFolder = builds ?? AgentIsolation.macBuildsDirectory(support: workspace.deletingLastPathComponent())
         // the chat that was open when the app last quit: its words again, and ChatGPT hears them with the next message
         if let data = try? Data(contentsOf: linesFile), let saved = try? JSONDecoder().decode([Line].self, from: data), !saved.isEmpty {
             lines = saved
@@ -1040,6 +1051,9 @@ final class MacChat: ObservableObject {
     /// installs a checked app on a paired phone: name, title, the folder it was written in, optional pre-built binary, and callback
     typealias Installer = (_ name: String, _ title: String, _ folder: URL, _ builtBinary: URL?, _ done: @escaping (Bool, String) -> Void) -> Void
 
+    /// what a build says when the check on this Mac could not run at all (not: the app failed it)
+    static let checkCouldNotRun = "Violet couldn’t check this app on your Mac. Try again."
+
     private static func normalizedAppSlug(from title: String) -> String {
         let ascii = title.lowercased().unicodeScalars.filter {
             ($0.value >= 97 && $0.value <= 122)
@@ -1079,7 +1093,7 @@ final class MacChat: ObservableObject {
         }
         let id = UUID().uuidString
         let jobID = UUID()
-        let folder = workspace.deletingLastPathComponent().appendingPathComponent("mac-builds/\(name)-\(id.prefix(6))")
+        let folder = buildsFolder.appendingPathComponent("\(name)-\(id.prefix(6))")
         let b = MacBuild(
             id: id,
             jobID: jobID,
@@ -1342,6 +1356,14 @@ final class MacChat: ObservableObject {
             return
         }
         guard built.ok, let builtPath = built.path else {
+            // the check never ran (its folder was refused, or the build tool did not start): nothing the writer
+            // wrote is at fault, so it is not asked to fix it, and the owner reads a plain line; the reason is logged
+            if built.couldNotRun {
+                AppDelegate.shared.log("Mac check could not run for \(b.name) in \(b.folder.path): \(built.error)")
+                finishWriter(id)
+                finishBuildQueueSlot(id)
+                return updateBuild(id) { $0.status = .failed; $0.detail = Self.checkCouldNotRun }
+            }
             if b.fixes < 2, let writer = writers[id] {
                 // the error goes back to the writer once or twice: it answers with the whole file again
                 updateBuild(id) { b in b.fixes += 1; b.code = ""; b.position = 2; b.steps.append("Fixing what the check found"); b.detail = "Fixing it" }
@@ -1606,8 +1628,8 @@ final class MacChat: ObservableObject {
         updateBuild(id) { $0.status = .failed; $0.detail = why }
     }
 
-    /// where each build's folder is made, beside the phone workspaces
-    private var buildsFolder: URL { workspace.deletingLastPathComponent().appendingPathComponent("mac-builds") }
+    /// where each build's folder is made: the app's `mac-builds`, beside `phones/` (never inside a phone's folder)
+    private let buildsFolder: URL
     /// the folders made there since the app started, by name: the only ones ever deleted
     private var made: Set<String> = []
     /// builds with work under way in their folder (the template being copied, the check): a folder is not deleted

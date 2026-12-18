@@ -156,6 +156,21 @@ enum CapabilityRuntimeHost {
             activePhoneKey: "emu_key"
         )
 
+        // The check of an app written on this Mac (MacAppBuild.run) names no phone and no workspace. The folder a
+        // chat builds in passes it, whichever chat: the app's own mac-builds (AgentIsolation.macBuildsDirectory),
+        // which is also where a device's own chat builds (MacChat.forDevice). A folder inside the device's own
+        // folder, where such a chat once built, is refused.
+        let macCheck = CapabilityPathValidator.Context(supportDirectory: support, activeWorkspace: nil, activePhoneKey: nil)
+        let chatBuild = AgentIsolation.macBuildsDirectory(support: support).appendingPathComponent("pixelstudio-440c75", isDirectory: true)
+        let inPhone = support.appendingPathComponent("phones/emu_key/mac-builds/pixelstudio-440c75", isDirectory: true)
+        try FileManager.default.createDirectory(at: chatBuild, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: inPhone, withIntermediateDirectories: true)
+        let passed = try CapabilityPathValidator.validateWorkspacePath(chatBuild.path, context: macCheck)
+        try check(passed.lastPathComponent == "pixelstudio-440c75", "a build folder in the app's mac-builds passes the Mac's check")
+        var refusedInPhone = ""
+        do { _ = try CapabilityPathValidator.validateWorkspacePath(inPhone.path, context: macCheck) } catch { refusedInPhone = error.localizedDescription }
+        try check(refusedInPhone.contains("paired phone directories"), "a build folder inside a phone's folder is refused, got '\(refusedInPhone)'")
+
         // Valid app names vs invalid.
         try check(CapabilityPathValidator.validateAppName("hello_1-a") == "hello_1-a", "Valid app name rejected")
         for bad in ["", "too_long_app_name", "BadCase", "../evil", "a/b", ".", ".."] {

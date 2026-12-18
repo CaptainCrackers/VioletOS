@@ -23,7 +23,7 @@ final class AgentModel: ObservableObject {
     /// Cloud typing remains available without local speech downloads. Each device
     /// owns a separate thread, workspace and transcript rather than the Mac singleton.
     lazy var typedChat: MacChat = {
-        let chat = MacChat(codexHome: codexHome, workspace: support.appendingPathComponent("typed-chat"))
+        let chat = MacChat.forDevice(codexHome: codexHome, deviceSupport: support, appSupport: host.support)
         chat.onConversationChanged = { [weak self] lines in self?.syncTypedChat(lines) }
         // a turn typed on the Mac kept the phone's waiting: they go now
         chat.onTurnEnded = { [weak self] in DispatchQueue.main.async { self?.drainHandsetTexts() } }

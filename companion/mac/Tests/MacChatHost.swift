@@ -67,6 +67,7 @@ enum MacChatHost {
         handOverFollowsTheDecision()
         anotherDevicesBuildStays()
         madeForPreviewAlone()
+        checkedInTheDevicesChat()
         onlyTheNewerIsInstalled()
         listedBeforePreviewConnects()
         waitingIsKept()
@@ -307,6 +308,75 @@ enum MacChatHost {
         same(installs.asked.filter { $0 == "abacus" }.count, 1, "one chat given twice installs once")
         installs.answer(true)
         settle()
+    }
+
+    /// A mission's app started in a device's own chat (the window shows Preview, which is registered as a phone:
+    /// AgentModel.typedChat) is written and checked like one started with no device. The check here answers as the
+    /// real one does for a folder (MacAppBuild.run asks CapabilityPathValidator.validateWorkspacePath with no phone
+    /// named: only the app's `mac-builds` passes, and nothing under `phones/`); CapabilityRuntimeHost holds the
+    /// real validator to the same folder rule. And a check that cannot run says a plain sentence, at once.
+    private static func checkedInTheDevicesChat() {
+        let fm = FileManager.default
+        let key = String(repeating: "df", count: 32)
+        let support = AppDelegate.shared.support
+        let device = support.appendingPathComponent("phones/\(key)")
+        try! fm.createDirectory(at: device, withIntermediateDirectories: true)
+        let refusal = "Access to paired phone directories is forbidden for workspacePath."
+        var checked: [URL] = []
+        MacAppBuild.result = { name, folder in
+            checked.append(folder)
+            let path = folder.standardizedFileURL.path
+            guard path.hasPrefix(AgentIsolation.macBuildsDirectory(support: support).standardizedFileURL.path + "/"),
+                  !path.hasPrefix(support.appendingPathComponent("phones").standardizedFileURL.path + "/") else {
+                return MacAppBuild.Built(ok: false, error: refusal, couldNotRun: true)
+            }
+            let built = folder.appendingPathComponent("target/python/\(name)")
+            try? fm.createDirectory(at: built.deletingLastPathComponent(), withIntermediateDirectories: true)
+            fm.createFile(atPath: built.path, contents: Data("built".utf8))
+            return MacAppBuild.Built(ok: true, path: built.path)
+        }
+        defer { MacAppBuild.result = { _, _ in MacAppBuild.next } }
+        func ended(_ c: MacChat, line: UInt = #line) -> MacChat.MacBuild {
+            wait("the build ends", line: line) { c.builds.last.map { $0.status != .running && $0.status != .queued } == true }
+            return c.builds.last!
+        }
+
+        // the device's chat, made as AgentModel makes it, with Preview there to take the app (not ready yet)
+        let c = MacChat.forDevice(codexHome: home, deviceSupport: device, appSupport: support), installs = Installs()
+        c.start()
+        wait("ChatGPT is ready") { c.status == .ready }
+        clear()
+        check(c.build(title: "Pixel Studio", brief: "Draw with pixels.", phoneKey: key, install: installs.installer,
+                      ready: { false }, previewOnly: true, missionRequest: "Build Pixel Studio in Preview (mission #188)."),
+              "the mission starts in the device's chat")
+        let done = ended(c)
+        same(checked.map { $0.deletingLastPathComponent().path },
+             [AgentIsolation.macBuildsDirectory(support: support).path], "it is checked in the app's mac-builds, not in the phone's folder")
+        same(done.status, .done, "it passes its check")
+        check(card(done.id, in: c.unifiedItems)?.waitsToInstall == true, "and waits for Preview")
+        same(asked().filter { $0.contains("The build failed with this") }.count, 0, "the writer is not asked to fix anything")
+        MacChat.handOver(.ready(key), shared: c, isPreview: true) { _ in (c, installs.installer) }
+        same(installs.asked, ["pixelstudio"], "Preview gets it")
+        installs.answer(true)
+        wait("it is installed in Preview") { c.builds.last?.installed == true }
+
+        // a check that cannot run (here: a folder it refuses) is not the app's fault: the writer is not sent the
+        // refusal to fix, and the owner reads a plain sentence, never the refusal's own words
+        clear()
+        checked = []
+        let wrong = MacChat(codexHome: home, workspace: device.appendingPathComponent("typed-chat"))
+        wrong.start()
+        wait("ChatGPT is ready") { wrong.status == .ready }
+        clear()
+        check(wrong.build(title: "Pixel Studio", brief: "Draw with pixels.", previewOnly: true), "it starts")
+        let failed = ended(wrong)
+        same(checked.count, 1, "it is checked once")
+        same(failed.status, .failed, "it could not be checked")
+        same(failed.detail, MacChat.checkCouldNotRun, "it says so plainly")
+        same(failed.detail, "Violet couldn’t check this app on your Mac. Try again.", "in these words")
+        check(!(card(failed.id, in: wrong.unifiedItems)?.detail.contains("workspacePath") ?? true), "the refusal's words are not shown")
+        same(asked().filter { $0.contains("The build failed with this") }.count, 0, "and the writer is not asked to fix it")
+        same(failed.fixes, 0, "no fix was tried")
     }
 
     /// An app made for Preview alone (a mission's) is handed to Preview, never to a phone, and stays so when the
