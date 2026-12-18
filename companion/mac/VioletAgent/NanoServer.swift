@@ -3,7 +3,8 @@
 import AppKit
 import Foundation
 
-/// Per-phone subscription to a single local inference process on this port.
+/// One user's place at the single local inference process on this port: the Mac itself holds one
+/// (HostLocalModels), and so does each phone's agent. The process ends when its last user leaves.
 final class NanoServer {
     private static var hosts: [Int: NanoProcess] = [:]
     let port: Int
