@@ -750,6 +750,12 @@ enum ModelRemovalCopy {
 
 // MARK: - Public Contract Types
 
+/// Inkling is installed when its weights and the Python environment it starts from are both here. Weights alone
+/// (shared from another profile) make an Inkling install that only adds the environment.
+enum InklingInstalled {
+    static func counts(weights: Bool, environment: Bool) -> Bool { weights && environment }
+}
+
 enum ModelInstallUnit: String, CaseIterable, Codable, Sendable {
     case speechStack
     case inkling
@@ -1304,7 +1310,8 @@ final class LiveModelInstallExecutor: ModelInstallExecutor, @unchecked Sendable 
             let checkpointURL = URL(fileURLWithPath: checkpointPath, isDirectory: true)
             let configOK = fm.isReadableFile(atPath: checkpointURL.appendingPathComponent("config.json").path)
             let runtimeOK = fm.isReadableFile(atPath: adapterPath) && fm.isExecutableFile(atPath: binaryPath)
-            return configOK && runtimeOK
+            let environmentOK = fm.isExecutableFile(atPath: config.voiceEnvironmentTarget.appendingPathComponent("bin/python").path)
+            return InklingInstalled.counts(weights: configOK && runtimeOK, environment: environmentOK)
         case .speechStack:
             let candidates = [
                 config.voiceEnvironmentTarget,

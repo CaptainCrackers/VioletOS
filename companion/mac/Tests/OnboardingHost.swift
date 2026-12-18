@@ -172,6 +172,11 @@ struct OnboardingHost {
         // a phone on the local backend with no speech models (every launch asks)
         check(LocalWait.downloadsForPhone(record: local, setupEnabled: true, bro: false), "a phone's missing speech models download")
         check(LocalWait.downloadsForPhone(record: nil, setupEnabled: true, bro: false), "with no setup record too")
+        var voiceOff = local; voiceOff.voice = false
+        check(!LocalWait.downloadsForPhone(record: voiceOff, setupEnabled: true, bro: false),
+              "Voice off at setup: the emulator's local backend does not download Speech at launch")
+        check(!LocalWait.startsLocalVoice(record: voiceOff, chatGPTVoice: false) && LocalWait.startsLocalVoice(record: local, chatGPTVoice: false),
+              "Voice off: Inkling starts without a voice server or speech daemon")
         check(!LocalWait.downloadsForPhone(record: paused, setupEnabled: true, bro: false),
               "not after the user stopped the download or removed Speech: the next launch downloads nothing")
         check(!LocalWait.downloadsForPhone(record: cloud, setupEnabled: true, bro: false), "not when ChatGPT alone was chosen")
@@ -313,6 +318,8 @@ struct OnboardingHost {
             inklingHere.byModelID["inkling-llm"] = ModelInstallState(modelID: "inkling-llm", phase: .readyToStart)
             check(!LocalWait.resumes(record: inklingOnly, snapshot: inklingHere, support: .supported, fixture: false),
                   "Inkling here, Voice off: nothing resumes")
+            check(LocalModelsBadge.from(snapshot: inklingHere, record: inklingOnly, hasPhone: true, localChatRunning: true) == .ready,
+                  "Voice off, Inkling running: the sidebar says ready, not paused")
         }
         plan.voice = true
         check(plan.voiceOn && plan.installs == [.speechStack, .inkling] && plan.totalLine == "Total download: 21.2 GB",
@@ -340,6 +347,18 @@ struct OnboardingHost {
             let executor = LiveModelInstallExecutor(config: .init(repo: root.appendingPathComponent("repo"), support: support,
                 voiceEnvironmentTarget: env, inklingAssetsDirectory: inkling, environment: [:]))
             check(!executor.verifyInstalled(unit: .speechStack), "environment only: Speech not installed, Install offered")
+            check(!InklingInstalled.counts(weights: true, environment: false) && InklingInstalled.counts(weights: true, environment: true),
+                  "Inkling weights shared, no environment in this profile: not installed, so the environment installs")
+            try Data("{}".utf8).write(to: inkling.appendingPathComponent("checkpoint/config.json"))
+            let runtime = inkling.appendingPathComponent(InklingAssetProbe.runtimeDirectoryName)
+            try fm.createDirectory(at: runtime.appendingPathComponent("tools"), withIntermediateDirectories: true)
+            try Data().write(to: runtime.appendingPathComponent("tools/inkling_adapter.py"))
+            try Data("#!/bin/sh\n".utf8).write(to: runtime.appendingPathComponent("nano"))
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: runtime.appendingPathComponent("nano").path)
+            check(executor.verifyInstalled(unit: .inkling), "weights and environment (an owner from 1.3.9): Inkling installed")
+            let noEnv = LiveModelInstallExecutor(config: .init(repo: root.appendingPathComponent("repo"), support: support,
+                voiceEnvironmentTarget: root.appendingPathComponent("none"), inklingAssetsDirectory: inkling, environment: [:]))
+            check(!noEnv.verifyInstalled(unit: .inkling), "weights here, environment missing: Inkling not installed")
             let list = root.appendingPathComponent("speech_models.json")
             try Data(#"{"models":[]}"#.utf8).write(to: list)
             let remover = ModelAssetRemover(support: support, inklingAssets: inkling, voiceEnvironment: env,

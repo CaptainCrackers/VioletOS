@@ -72,17 +72,17 @@ enum BuildPlaceHost {
             return c
         }
         let rows: [(C, String, [BuildPlace.Key])] = [
-            (card { $0.preview = .installed; $0.handsetPaired = true }, "Ready in Preview. Install on your handset?", [.once, .always]),
+            (card { $0.preview = .installed; $0.handsetPaired = true }, "Ready in Preview. Install on your Violet?", [.once, .always]),
             (card { $0.preview = .installed }, "Ready in Preview.", []),
             (card { $0.preview = .installed; $0.handsetPaired = true; $0.mission = true }, "Ready in Preview.", []),
-            (card { $0.preview = .installed; $0.handset = .installing; $0.handsetPaired = true }, "In Preview. Installing on your handset…", []),
-            (card { $0.preview = .installed; $0.handset = .installed; $0.handsetPaired = true }, "In Preview and on your handset.", []),
-            (card { $0.preview = .installed; $0.handset = .sent; $0.handsetPaired = true }, "In Preview. Sent to your handset: tap Install there.", []),
-            (card { $0.preview = .installed; $0.handset = .waiting; $0.handsetPaired = true }, "In Preview. Waits for your handset.", []),
-            (card { $0.asked = .handset("h"); $0.handset = .installing }, "Installing on your handset…", []),
-            (card { $0.asked = .handset("h"); $0.handset = .installed }, "On your handset.", []),
-            (card { $0.asked = .handset("h"); $0.handset = .sent }, "Ready. Tap Install on your handset.", []),
-            (card { $0.preview = .installed; $0.handset = .failed; $0.reason = "It is away." }, "Couldn't install on your handset: It is away.", [.tryAgain]),
+            (card { $0.preview = .installed; $0.handset = .installing; $0.handsetPaired = true }, "In Preview. Installing on your Violet…", []),
+            (card { $0.preview = .installed; $0.handset = .installed; $0.handsetPaired = true }, "In Preview and on your Violet.", []),
+            (card { $0.preview = .installed; $0.handset = .sent; $0.handsetPaired = true }, "In Preview. Sent to your Violet: tap Install there.", []),
+            (card { $0.preview = .installed; $0.handset = .waiting; $0.handsetPaired = true }, "In Preview. Waits for your Violet.", []),
+            (card { $0.asked = .handset("h"); $0.handset = .installing }, "Installing on your Violet…", []),
+            (card { $0.asked = .handset("h"); $0.handset = .installed }, "On your Violet.", []),
+            (card { $0.asked = .handset("h"); $0.handset = .sent }, "Ready. Tap Install on your Violet.", []),
+            (card { $0.preview = .installed; $0.handset = .failed; $0.reason = "It is away." }, "Couldn't install on your Violet: It is away.", [.tryAgain]),
             (card { $0.preview = .waiting; $0.previewWait = "Preview isn't set up on this Mac yet." }, "Preview isn't set up on this Mac yet.", []),
             (card { _ in }, "", []),
         ]

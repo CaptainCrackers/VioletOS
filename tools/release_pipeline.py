@@ -148,7 +148,7 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
     cli_archives = build_dir / "cli-archives"
     shield_stage = build_dir / "shield"
     emulator_cache = build_dir / "emulator-cache"
-    emulator_image_dir = build_dir / "sel4" / "qemu-aarch64"
+    emulator_image_dir = build_dir / "sel4" / "mac-emulator"
 
     if args.cold:
         shutil.rmtree(derived_data, ignore_errors=True)
@@ -236,7 +236,7 @@ def run_pipeline(args: argparse.Namespace) -> dict[str, Any]:
         return _run_step("unit-tests", ["make", "test-unit"], env=_toolchain_env())
 
     def _job_qemu_image() -> dict[str, Any]:
-        return _run_step("qemu-image", ["make", "qemu-image"], env=_toolchain_env())
+        return _run_step("qemu-image", ["make", "mac-emulator-image"], env=_toolchain_env())
 
     # Stage 1: Execute independent preparation & build jobs concurrently
     stage1_t0 = time.monotonic()

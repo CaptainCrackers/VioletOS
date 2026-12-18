@@ -306,6 +306,13 @@ struct MacLocalChatHost {
 
     static func gate() {
         typealias Gate = MacLocalChatGate
+        check(MacLocalBuildSteps.needsWorkspace(exists: false) && !MacLocalBuildSteps.needsWorkspace(exists: true),
+              "fresh Inkling-only profile with no phone: the Mac chat's build makes the workspace before the builder starts")
+        check(Gate.inkling(macReady: false, macStarting: false, serverReady: true, serverStarting: false) == .ready,
+              "the Mac's own start failed but the server came up since (the emulator's agent): the chat answers")
+        check(Gate.inkling(macReady: false, macStarting: false, serverReady: false, serverStarting: true) == .starting, "server starting")
+        check(Gate.inkling(macReady: false, macStarting: false, serverReady: false, serverStarting: false) == .off, "nothing running")
+        check(!Gate.waitsForInstall(inklingInstalled: true), "Voice off, Speech not here: the chat does not wait for it")
         check(Gate.composer(install: nil, inkling: .ready) == Gate.Answer(canCompose: true, chatReady: true, hint: "", fix: nil), "Inkling running: it answers")
         let starting = Gate.composer(install: nil, inkling: .starting)
         check(!starting.canCompose && starting.fix == nil && starting.hint == MacLocalChatCopy.starting, "starting: it says so and asks nothing")

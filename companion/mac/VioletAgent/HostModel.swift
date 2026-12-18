@@ -1138,14 +1138,26 @@ final class HostModel: ObservableObject {
             self.macBuilder = nil
             self.macBuilderEvents?.done(false, "Inkling’s builder stopped. Try again.")
         }
-        builder.start { [weak self, weak builder] error in
+        // the workspace first: a fresh profile (no phone, Voice off) has none until a build makes it
+        Task { @MainActor [weak self, weak builder] in
             guard let self, let builder, self.macBuilder?.builder === builder else { return }
-            if let error {
-                self.log("Mac chat local builder: \(error)")
-                self.macBuilderEvents?.done(false, "Inkling’s builder couldn’t start on this Mac. Try again.")
-                return
+            if MacLocalBuildSteps.needsWorkspace(exists: FileManager.default.fileExists(atPath: workspace.path)) {
+                events.progress("Preparing the app workspace…")
+                guard await tenant.workspaceForBuild() else {
+                    self.log("Mac chat local builder: the app workspace could not be prepared")
+                    self.macBuilderEvents?.done(false, "The app workspace could not be prepared on this Mac. Try again.")
+                    return
+                }
             }
-            ask(builder)
+            builder.start { [weak self, weak builder] error in
+                guard let self, let builder, self.macBuilder?.builder === builder else { return }
+                if let error {
+                    self.log("Mac chat local builder: \(error)")
+                    self.macBuilderEvents?.done(false, "Inkling’s builder couldn’t start on this Mac. Try again.")
+                    return
+                }
+                ask(builder)
+            }
         }
         return MacChat.LocalWriter(cancel: { [weak builder] in builder?.cancel() })
     }
@@ -1414,7 +1426,7 @@ final class HostModel: ObservableObject {
         let anyBroSelected = !tenants.isEmpty && tenants.values.allSatisfy { $0.backendKind == .bro }
 
         modelInstaller.reconcileRuntime(ModelInstallRuntimeState(
-            inklingInstalled: probe.checkpointInstalled && probe.runtimeInstalled,
+            inklingInstalled: inklingHere(probe),
             inklingReady: inklingSnap.ready,
             inklingStarting: inklingSnap.starting,
             speechInstalled: downloaded,
@@ -1427,7 +1439,7 @@ final class HostModel: ObservableObject {
         ))
         // the line under "On this Mac" is taken down when what it says has passed
         let stillSaid = MacLocalModels.stillSaid(modelActionMessage, here: MacLocalModels.Here(
-            inklingInstalled: probe.checkpointInstalled && probe.runtimeInstalled, speechInstalled: downloaded,
+            inklingInstalled: inklingHere(probe), speechInstalled: downloaded,
             inklingActive: inklingSnap.ready || inklingSnap.starting, speechActive: anyVoiceReady || anyVoiceStarting))
         if stillSaid != modelActionMessage { modelActionMessage = stillSaid }
 
@@ -1448,7 +1460,7 @@ final class HostModel: ObservableObject {
             shieldResourcesDirectory: Bundle.main.resourceURL,
             environment: env,
             ttsRepo: env["VIOLET_TTS"] ?? LocalModelInventory.defaultTTSRepo,
-            inklingInstalled: probe.checkpointInstalled && probe.runtimeInstalled,
+            inklingInstalled: inklingHere(probe),
             inklingRunning: inklingSnap.ready || inklingSnap.starting,
             inklingPID: NanoServer.liveProcessID(port: inklingSnap.port),
             speechInstalled: downloaded,
@@ -1591,7 +1603,14 @@ final class HostModel: ObservableObject {
         let speech = VoiceAgent.environment(repo: repo, support: support).map {
             FileManager.default.fileExists(atPath: $0.appendingPathComponent(".violet-voice-models-ready").path)
         } ?? false
-        return (probe.checkpointInstalled && probe.runtimeInstalled, speech)
+        return (inklingHere(probe), speech)
+    }
+
+    /// Inkling counts as here only with its weights and the Python environment it starts from: weights shared from
+    /// another profile with no environment in this one install the environment alone.
+    private func inklingHere(_ probe: InklingAssetProbe.Inspection) -> Bool {
+        InklingInstalled.counts(weights: probe.checkpointInstalled && probe.runtimeInstalled,
+                                environment: VoiceAgent.environment(repo: repo, support: support) != nil)
     }
 
     /// The setup choice asks for the local models on this Mac, and this Mac and this run can have them.
@@ -1759,7 +1778,7 @@ final class HostModel: ObservableObject {
         let probe = InklingAssetProbe.inspect()
         return ModelRemovalCopy.Facts(
             buildInProgress: tenants.values.contains { ModelRemovalStops.phone(unit, $0.removalState).contains(.build) },
-            inklingInstalled: probe.checkpointInstalled && probe.runtimeInstalled,
+            inklingInstalled: inklingHere(probe),
             voiceCarriesOn: !tenants.isEmpty && tenants.values.allSatisfy { $0.backendKind == .bro }
         )
     }
@@ -2565,19 +2584,22 @@ final class HostModel: ObservableObject {
             picked: model.map(\.isLocal),
             wantsLocal: path?.wantsLocal == true, wantsChatGPT: path?.wantsChatGPT != false,
             chatGPTConnected: !MacChat.shared.chatGPTNotConnected,
-            localInstalled: modelInstallSnapshot.localVoiceGroup.phase.isTerminalReady)
+            localInstalled: modelInstallSnapshot.state(for: "inkling-llm")?.phase.isTerminalReady == true)
     }
 
     /// The local chat's composer: the download first, then Inkling itself, as this Mac holds it.
     var macLocalChatGate: MacLocalChatGate.Answer {
         let snapshot = modelInstallSnapshot
-        let wait = snapshot.localVoiceGroup.phase.isTerminalReady ? nil : Optional(LocalWait.waiting(snapshot))
+        let inklingHere = snapshot.state(for: "inkling-llm")?.phase.isTerminalReady == true
+        let wait = MacLocalChatGate.waitsForInstall(inklingInstalled: inklingHere) ? Optional(LocalWait.waiting(snapshot)) : nil
         let inkling: MacLocalChatGate.Inkling
         if activeFixtureMode != nil {
             // a made-up Models page: Inkling is as it says
             inkling = snapshot.state(for: "inkling-llm")?.phase == .readyToUse ? .ready : .off
         } else {
-            inkling = macModels.inklingReady ? .ready : macModels.inklingStarting ? .starting : .off
+            let server = NanoServer.liveSnapshot(probe: InklingAssetProbe.inspect())
+            inkling = MacLocalChatGate.inkling(macReady: macModels.inklingReady, macStarting: macModels.inklingStarting,
+                                               serverReady: server.ready, serverStarting: server.starting)
         }
         return MacLocalChatGate.composer(install: wait, inkling: inkling)
     }

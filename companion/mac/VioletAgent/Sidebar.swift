@@ -1059,11 +1059,6 @@ struct Sidebar: View {
                 }
             }
             .accessibilityIdentifier("sidebar.nav.apps")
-            row(selected: true, destination: .phone, action: {}) {
-                Image(systemName: "iphone").font(.system(size: 13)).frame(width: 16)
-                Text("Violet")
-            }
-            .accessibilityIdentifier("sidebar.nav.violet_tab")
             // Reserve space for history even on a short window with a long build queue.
             GeometryReader { space in
                 VStack(alignment: .leading, spacing: 0) {
@@ -1099,10 +1094,15 @@ struct Sidebar: View {
             SidebarUpdateItem(updater: updater)
             // the local models while they arrive, and once when local chat is ready; it opens Settings → Models
             SidebarModelsItem(host: AppDelegate.shared, onboarding: AppDelegate.shared.onboarding, open: openModels)
+            row(selected: true, destination: .phone, action: {}) {
+                Image(systemName: "iphone").font(.system(size: 13)).frame(width: 16)
+                Text("Violet")
+            }
+            .accessibilityIdentifier("sidebar.nav.violet_tab")
             if showBuyViolet {
                 row(selected: place == .buyViolet, action: { place = .buyViolet }) {
                     Image(systemName: "bag").font(.system(size: 13)).frame(width: 16)
-                    Text("Shop Violet")
+                    Text("Shop")
                 }
                 .transition(.opacity)
             }

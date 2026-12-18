@@ -892,6 +892,10 @@ final class AgentModel: ObservableObject {
     private var preparingWorkspace: Task<Bool, Never>?
 
     /// One at a time: after a stop the next build starts at once, and waits for a copy still being made.
+    /// The app workspace a build writes in, made from the template when it is not here yet (a fresh profile with
+    /// no phone and no voice never made it). The Mac's chat builds in it too.
+    @MainActor func workspaceForBuild() async -> Bool { await ensureWorkspace() }
+
     @MainActor private func ensureWorkspace() async -> Bool {
         if let preparingWorkspace { return await preparingWorkspace.value }
         let task = Task { await prepareWorkspace() }
@@ -2201,7 +2205,10 @@ final class AgentModel: ObservableObject {
                 self.setAppBackend(.chat(port: server.port), label: "Inkling 2 Mini (local)")
                 self.codexState = "Local Inkling 2 Mini ready"
             }
-            self.startVoice(login: login, nanoPort: server.port)
+            // Voice unticked at setup: Inkling answers text, and no local voice server or speech daemon starts
+            if LocalWait.startsLocalVoice(record: self.host.onboarding.record, chatGPTVoice: login != nil) {
+                self.startVoice(login: login, nanoPort: server.port)
+            }
             self.runQueuedMission()
         }
     }
@@ -4360,12 +4367,12 @@ final class AgentModel: ObservableObject {
         case "running": stage = "building"; words = detail
         case "done":
             stage = "installed"
-            // (in Preview: the handset too when the Mac's "Also on handset" switch says so; a card of this kind has
+            // (in Preview: the handset too when the Mac's "Auto install on Violet" switch says so; a card of this kind has
             // no keys, so it does not ask)
-            words = cardSent.contains(id) ? "Ready. Tap Install on your handset."
+            words = cardSent.contains(id) ? "Ready. Tap Install on your Violet."
                 : phone?.isEmulator == true
                 ? BuildPlace.words(BuildPlace.Card(preview: .installed, handset: alsoSent[id] ?? .none, reason: alsoFailed[id] ?? ""))
-                : "On your handset."
+                : "On your Violet."
         case "cancelled": stage = "stopped"; words = "Stopped."
         case "failed": stage = "failed"; words = result.isEmpty ? detail : result
         default: stage = "queued"; words = ""
@@ -4392,7 +4399,7 @@ final class AgentModel: ObservableObject {
                                                      artifactPath: path.isEmpty ? nil : path, workspacePath: workspace.path)
             if let task = building?.task { cardSent.insert(task) }
             host.promoteDraftToPhysicalPhone(id: staged.id) { ok, text in
-                done(ok, ok ? "Ready. Tap Install on your handset." : text)
+                done(ok, ok ? "Ready. Tap Install on your Violet." : text)
             }
             return
         }
