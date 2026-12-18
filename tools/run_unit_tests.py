@@ -1797,6 +1797,7 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
         ("AppManifestTest", [va / "AppManifest.swift", ts / "AppManifestTest.swift"], REPO / "build/tests/companion-store/app-manifest", 12),
         ("WhatsNewHost", [va / "WhatsNew.swift", va / "WhatsNewController.swift", ts / "WhatsNewHost.swift"], REPO / "build/tests/companion-store/whats-new", 12),
         ("AppUpdaterHost", [va / "UpdaterPolicy.swift", ts / "AppUpdaterHost.swift"], REPO / "build/tests/companion-store/app-updater", 12),
+        ("ScrollTouchHost", [va / "ScrollTouch.swift", ts / "ScrollTouchHost.swift"], REPO / "build/tests/companion-emulator/scroll-touch", 12),
         ("MacChatHost", [*(va / f"{n}.swift" for n in (
             "AgentIsolation", "ModelSelection", "AppModel", "AppModelCodex", "Codex", "CodexLogin", "ChatSendRouter", "UnifiedChatStore",
             "Secure", "Store", "PhoneApps", "YourAppsCatalog", "BuyViolet", "DeviceCoexistence", "HostJobQueue", "MacChat", "VoiceChat")),

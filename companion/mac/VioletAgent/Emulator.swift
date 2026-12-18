@@ -5652,6 +5652,8 @@ private struct EmulatorSurfaceView: NSViewRepresentable {
         private var windowObservers: [NSObjectProtocol] = []
         private var hasInitialSyncPresent = false
         private var isDetached = false
+        /// two-finger and wheel scrolling over the screen, as one finger dragging it
+        private var scrollInput: ScrollTouchInput?
 
         init(emulator: Emulator) {
             self.emulator = emulator
@@ -5688,6 +5690,15 @@ private struct EmulatorSurfaceView: NSViewRepresentable {
             super.viewDidMoveToWindow()
             removeWindowObservers()
             invalidateDisplayLink()
+            if scrollInput == nil, window != nil {
+                scrollInput = ScrollTouchInput(view: self, width: Emulator.width, height: Emulator.height) { [weak self] out in
+                    switch out {
+                    case .down(let x, let y), .move(let x, let y): self?.emulator?.touchPixel(x: x, y: y, down: true)
+                    case .up(let x, let y): self?.emulator?.touchPixel(x: x, y: y, down: false)
+                    }
+                }
+            }
+            scrollInput?.windowChanged(window)
 
             let scale = currentBackingScale()
             layer?.contentsScale = scale
@@ -5818,6 +5829,7 @@ private struct EmulatorSurfaceView: NSViewRepresentable {
             isDetached = true
             removeWindowObservers()
             invalidateDisplayLink()
+            scrollInput?.release()
             if let layer {
                 emulator?.detachSurface(layer)
             }
