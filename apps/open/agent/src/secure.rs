@@ -19,6 +19,20 @@ pub fn sha256(parts: &[&[u8]]) -> [u8; 32] {
     c.finish().as_ref().try_into().unwrap()
 }
 
+/// The SHA-256 of a file, read a piece at a time: an overlay is up to 16 MiB, and is never held whole.
+pub fn sha256_file(path: &str) -> std::io::Result<[u8; 32]> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut c = digest::Context::new(&digest::SHA256);
+    let mut piece = vec![0u8; 64 << 10];
+    loop {
+        match f.read(&mut piece)? {
+            0 => return Ok(c.finish().as_ref().try_into().unwrap()),
+            n => c.update(&piece[..n]),
+        }
+    }
+}
+
 pub fn random<const N: usize>() -> [u8; N] {
     let mut b = [0u8; N];
     rand::SecureRandom::fill(&rand::SystemRandom::new(), &mut b).expect("no randomness");

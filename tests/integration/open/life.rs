@@ -97,15 +97,23 @@ impl Runtime {
         self.keep_agent(now);
     }
     /// mod.rs `keep_agent`: the paired agent, started again behind Home
-    /// when it has ended (lifecycle.rs `Keeper`).
+    /// when it has ended (lifecycle.rs `Keeper`). The decision is the shipped
+    /// one (`lifecycle::agent_wanted`); this phone has no hot swap, overlay,
+    /// runtime heap or store check to stand in the way, and Home is up.
     fn keep_agent(&mut self, now: u64) {
         let running = self.apps.iter().flatten().any(|a| a.path == INSTALLER);
         let mut keep = core::mem::take(&mut self.life.agent);
         let said = keep.tick(now, running, super::contain::STATE.recovered(), || {
-            super::trusted_ui::opened()
-                && self.life.pressure == Pressure::Normal
-                && self.fs.stat(INSTALLER).is_some()
-                && self.fs.contents("/data/agent").is_some_and(|d| d.split(|&b| b == b'\n').any(|l| l.starts_with(b"peer ")))
+            lifecycle::agent_wanted(&lifecycle::AgentFacts {
+                home_tried: true,
+                ui_opened: super::trusted_ui::opened(),
+                swapping: false,
+                pressure: self.life.pressure,
+                heap_free: true,
+                checking: false,
+                installed: self.fs.stat(INSTALLER).is_some(),
+                paired: self.fs.contents("/data/agent").is_some_and(|d| d.split(|&b| b == b'\n').any(|l| l.starts_with(b"peer "))),
+            })
         });
         self.life.agent = keep;
         match said {

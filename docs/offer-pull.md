@@ -45,6 +45,9 @@ new item, an item removed, an overlay finishing its build, a build failing, or a
     - `bytes` and `raw_sha256`: the inflated length and its sha256, as today's `bytes` and `sha256`.
   - For an overlay: `name`, `arch`, `base`, `seq`, `sig` (as `overlay_install`) and `pubkey`, the
     Mac's overlay key, 130 hex characters, used when the phone has not enrolled it.
+- An overlay item may also carry `"pubkey"` itself, from the first list on (while it is `building`).
+  The phone then asks the owner about the key when they tap Install, not minutes later when the
+  build ends. Without it the phone asks when the blob arrives.
 
 ### Phone → Mac
 
@@ -83,6 +86,10 @@ new item, an item removed, an overlay finishing its build, a build failing, or a
   - **An id in the done list:** the card is never put back (see below), unless the list's `gen` is
     higher. This holds for `os_full` cards too.
 
+  - **An `os_full` card and a higher `gen`:** the card starts over as a new offer of it does (`ready`,
+    not accepted), unless that system is on its way or waits for its restart. An `os_full` item with
+    `build: failed` is shown failed from the first list.
+
   After reconciling, the phone sends `offer_status` for its card.
 - **Done list.** `/data/agent.offer-done.json` holds `[{offer_id, state, message}]` for items that
   ended on the phone: installed, dismissed, or failed and then dismissed.
@@ -104,7 +111,11 @@ new item, an item removed, an overlay finishing its build, a build failing, or a
   - If the build is not ready yet, the phone waits for the list that brings the blob.
   - For an overlay, if `overlay status` says this Mac's key is not enrolled, the phone runs
     `overlay enroll <pubkey> <mac_name>` first, through the Trusted UI consent the phone uses today. If
-    that is refused, the item fails with "Not approved on this phone".
+    that is refused (the owner does not approve within 30 s of being asked, or the key is not one),
+    the item fails with "Not approved on this phone".
+    - A phone that cannot ask now (locked, asleep, or showing another question) has not refused. The
+      card stays accepted and says "Unlock to approve your Mac", and the phone asks again
+      every few seconds until it can.
 - **Pull** (new `pull.rs`, kept small):
   - The partial file is `/data/agent.pull.<sha256[0..16]>`, and the bytes held are its length.
   - The phone asks for the next window, `blob_need` from `have` with `len` = min(256 KiB, rest).
@@ -139,7 +150,12 @@ new item, an item removed, an overlay finishing its build, a build failing, or a
   any partial file.
 - The hello adds `"offers_pull": 1`.
 - The old handlers (`staged_offer`, `install`, `overlay_install`, `0x30`) stay for Macs that don't
-  publish lists.
+  publish lists. For those Macs:
+  - A link lost while bytes were coming in fails the card. A pushed overlay the owner accepted whose
+    bytes had not begun stays as it is, because the Mac may still be building it. The same holds when
+    the Agent restarts.
+  - At each hello the phone sends `accept_offer` with `"again": true` for such a card, in case the
+    first one was lost with the link. The Mac counts one that already reached it once.
 
 ## Mac (companion/mac/VioletAgent)
 
@@ -172,11 +188,25 @@ new item, an item removed, an overlay finishing its build, a build failing, or a
 
   An item that is not published any more takes only `installed` (it happened). Nothing else changes it.
   There are no timers, no `unanswered`, no `replaced()` and no `phoneLeft` for these phones.
+
+  A published app or overlay is never under way on the Mac, whatever the phone last said (`pulled`): it does
+  not hold other sends, and Remove works while the phone downloads it or is away.
+- **`offer_status` for an id the Mac no longer lists**, with `installed`, `rolled_back` or `went_back`, is
+  answered with `os_ack`, as for a phone that does not pull.
 - **`blob_need`** is served from `<support>/blobs/<sha256>` as `0x36` pieces on the bulk queue. If the
   blob is missing, the Mac sends `blob_missing`.
 - **At hello.** The Mac sends `offer_list`. If a published overlay's `base` is not the phone's
   `overlay_base`, it signs again and the list carries the new `base` and `sig`.
-- **At launch.** Blobs that no published item names are deleted. A published item keeps its state, with
-  no repair, because the phone's next report settles it.
+- **At launch.** Blobs that no published item names are deleted. A published app or overlay keeps its
+  state, with no repair, because the phone's next report settles it. A published whole system that was being
+  built or sent is the Mac's own state, lost with the app: it goes back to `.offered`. The phone repeats
+  `accept_offer` with `again` at its hello, which starts the build anew; a transfer that can go on takes it up
+  before that (`OwnerOSInstaller.restore`).
+- **Between the two paths.** Capability is per hello, so an item can be out on one path when the phone's next
+  hello names the other (the Mac's app or the phone was updated, or the phone went back to an older system).
+  - A hello with `offers_pull`: items offered to that phone by `staged_offer` (`.offered`, not published) are
+    published like queued ones. The newest becomes the card and the rest go back to Send.
+  - A hello without it: what was published to that phone is unpublished and offered by `staged_offer`
+    (`flushQueuedOffers`). A system under way goes on as it is.
 - **Whole systems.** `accept_offer` for `os_full` runs today's `executeAcceptedOffer`. Its other
   messages (`os_*`) are unchanged.

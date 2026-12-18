@@ -452,6 +452,45 @@ private func endsWhileAway() throws {
     try check(b.state(id) == .promoting && b.phone.told("os_cancel").count == 1 && b.phone.told("os_install").count == 2, "A transfer goes on")
 }
 
+/// A phone that pulls (docs/offer-pull.md): this app ended while it built the system. After the restart the draft is
+/// offered as before, the phone's card stays, and the phone's yes, said again at its hello, starts the build anew.
+private func pullsAcrossRestart() throws {
+    let b = try Bench()
+    func pulls() { b.promotions.phoneOffersPull = { _ in true } }
+    func hello() {
+        b.phone.online = true
+        b.promotions.pullHello(phoneKey: Phone.key, macName: "Mac")
+        b.installer.phoneReady(Phone.key)
+    }
+    pulls()
+    try b.mode("wait")
+    let id = try b.offered()
+    try check(b.promotions.published(to: Phone.key)?.id == id && b.phone.told("offer_list").count == 1, "Published to it")
+    b.accept(id)
+    let pid = try b.buildRuns(id)
+    b.installer.appEnds()
+    try wait("the build to end") { kill(pid, 0) != 0 }
+    b.restartApp()
+    pulls()
+    try check(b.state(id) == .offered && b.promotions.published(to: Phone.key)?.id == id, "Offered as before, not under way for good: \(String(describing: b.state(id)))")
+    b.phone.heard = []
+    hello()
+    let listed = (b.phone.told("offer_list").last?["items"] as? [[String: Any]])?.compactMap { $0["offer_id"] as? String }
+    try check(listed == [id] && b.phone.told("os_cancel").isEmpty, "Its card stays: \(b.phone.heard)")
+    b.phone.says(["t": "accept_offer", "offer_id": id, "kind": "os_full", "again": true])
+    _ = try b.buildRuns(id)
+    try check(b.state(id) == .promoting, "Built anew")
+    // One that was being sent goes on after a restart, still published.
+    try Data().write(to: b.checkout.appendingPathComponent("go"))
+    try wait("approval") { b.promotions.progress[id]?.stage == "approving" }
+    b.installer.appEnds()
+    b.restartApp()
+    pulls()
+    hello()
+    try check(b.state(id) == .promoting && b.promotions.published(to: Phone.key)?.id == id && b.phone.told("os_cancel").isEmpty
+              && b.phone.told("os_install").count == 2, "A transfer goes on: \(String(describing: b.state(id)))")
+}
+
 /// What the phone starts next is still followed when something newer is tried in Preview.
 private func newerWhileWaiting() throws {
     let b = try Bench()
@@ -565,7 +604,8 @@ private func inTime() throws {
 struct OwnerOSInstallHost {
     static func main() {
         for (name, test) in [("builds", builds), ("wholeWay", wholeWay), ("rollsBack", rollsBack), ("linkLost", linkLost),
-                             ("failures", failures), ("stops", stops), ("endsWhileAway", endsWhileAway), ("newerWhileWaiting", newerWhileWaiting), ("inTime", inTime)] {
+                             ("failures", failures), ("stops", stops), ("endsWhileAway", endsWhileAway), ("pullsAcrossRestart", pullsAcrossRestart),
+                             ("newerWhileWaiting", newerWhileWaiting), ("inTime", inTime)] {
             do { try test() } catch {
                 print("FAIL \(name): \(error)")
                 exit(1)

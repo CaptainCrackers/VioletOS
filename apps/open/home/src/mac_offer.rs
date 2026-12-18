@@ -87,6 +87,10 @@ pub struct Offer {
     pub can_try: bool,
     /// The owner asked for that.
     pub as_try: bool,
+    /// An app or overlay the phone pulls from the Mac's list (the Agent's pull.rs): while it
+    /// installs, its summary is only what it waits for ("Waiting for your Mac…", "Unlock to
+    /// approve your Mac"), not what the item is.
+    pub pulled: bool,
 }
 
 /// What a tap on the card does.
@@ -215,6 +219,7 @@ impl Offer {
             accepted: false,
             can_try: false,
             as_try: false,
+            pulled: false,
         })
     }
 
@@ -248,6 +253,7 @@ impl Offer {
         self.accepted = v["accepted"] == true;
         self.can_try = self.whole && v["can_try"] == true;
         self.as_try = v["try"] == true;
+        self.pulled = v["pull"].is_object();
         self
     }
 
@@ -303,7 +309,7 @@ impl Offer {
                 }
             }
             OfferState::Installing(pct) => {
-                if self.whole && !self.summary.is_empty() {
+                if (self.whole || self.pulled) && !self.summary.is_empty() {
                     self.summary.clone()
                 } else if pct > 0 {
                     format!("Installing\u{2026} {pct}%")
@@ -1020,6 +1026,32 @@ mod tests {
             assert_eq!(sheet.under(&f, room).join(" "), sheet.words().1);
         }
         assert!(!offer("os|ready|0|My~system", true, false).merge_tmp_json(r#"{"raw_kind":"os_overlay","can_try":true}"#).can_try, "only a whole system");
+    }
+
+    /// An app or overlay the phone pulls says what it waits for while it installs; one a Mac
+    /// pushed keeps its percent, as its summary is what the item is.
+    #[test]
+    fn a_pulled_item_that_waits_says_what_for() {
+        let f = Typography::load();
+        let card = |pull: bool, summary: &str| {
+            let mut v = serde_json::json!({"offer_id": "o1", "mac_name": "Studio Mac", "raw_kind": "os_overlay", "accepted": true, "summary": summary});
+            if pull {
+                v["pull"] = serde_json::json!({"phase": "accepted"});
+            }
+            let o = Offer::parse_setting("os|installing|40|Miniatures").unwrap().merge_tmp_json(&v.to_string());
+            show(Some(&o));
+            let r = rest(40.0);
+            let line = o.subtitle();
+            assert!(f.width(sub_style(), &line) <= words_w(r), "{line}");
+            line
+        };
+        // (the Agent's pull.rs `WAITING` and `UNLOCK`)
+        for waits in ["Waiting for your Mac\u{2026}", "Unlock to approve your Mac"] {
+            assert_eq!(card(true, waits), waits);
+        }
+        assert_eq!(card(true, ""), "Installing\u{2026} 40%");
+        assert_eq!(card(false, "Little figures on the lock screen"), "Installing\u{2026} 40%");
+        let _ = show(None);
     }
 
     #[test]

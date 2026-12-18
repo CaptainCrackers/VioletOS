@@ -3284,14 +3284,16 @@ impl Runtime {
                 || self.hotswap.probation.contains_key(appstore::INSTALLER)
                 || self.overlay.pending.as_ref().is_some_and(|p| p.path == appstore::INSTALLER)
                 || self.overlay.probation.as_ref().is_some_and(|p| p.path == appstore::INSTALLER);
-            self.home_tried
-                && trusted_ui::opened()
-                && !swapping
-                && self.life.pressure == lifecycle::Pressure::Normal
-                && heap::HEAP.stats().1 >= heap::LOW_BYTES
-                && self.store.checking("agent").is_none()
-                && self.fs.stat(appstore::INSTALLER).is_some()
-                && self.agent_paired()
+            lifecycle::agent_wanted(&lifecycle::AgentFacts {
+                home_tried: self.home_tried,
+                ui_opened: trusted_ui::opened(),
+                swapping,
+                pressure: self.life.pressure,
+                heap_free: heap::HEAP.stats().1 >= heap::LOW_BYTES,
+                checking: self.store.checking("agent").is_some(),
+                installed: self.fs.stat(appstore::INSTALLER).is_some(),
+                paired: self.agent_paired(),
+            })
         });
         self.life.agent = keep;
         match said {

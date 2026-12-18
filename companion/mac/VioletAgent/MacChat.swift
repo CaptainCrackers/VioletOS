@@ -477,7 +477,6 @@ final class MacChat: ObservableObject {
         queued.insert(contentsOf: unsent, at: queued.prefix(while: \.takenBack).count)
     }
 
-    /// The only way a turn ends: its listener hears, what was streamed is kept, and the queue goes on or is held.
     /// The streamed words as they stand now, shown (the flush `onDelta` asked for).
     private func flushStream() {
         guard streamFlush.fire(), let item = streamItem, let words = partial[item] else { return }
@@ -489,6 +488,7 @@ final class MacChat: ObservableObject {
         streaming = shown
     }
 
+    /// The only way a turn ends: its listener hears, what was streamed is kept, and the queue goes on or is held.
     private func endTurn(_ why: ChatTurn.End, saying: String = "", failed: Bool = false) {
         // Keep the live plan after settlement even if the model omitted its final PLAN line.
         if planningMission, !activePlan.isEmpty, let id = turnLineIDs.last,
@@ -1567,7 +1567,7 @@ final class MacChat: ObservableObject {
     /// when each running build last showed a sign of life: the writer thinking or writing, or a check starting
     private var seen: [String: Date] = [:]
     /// how long the writer may be silent before the build is taken for hung
-    private static let quietLimit: TimeInterval = 15 * 60
+    static var quietLimit: TimeInterval = 15 * 60 // (a test shortens it)
     /// the most of one app's source that is kept as it streams in
     private static let mostCode = 400_000
 
@@ -1578,7 +1578,8 @@ final class MacChat: ObservableObject {
             seen[id] = nil
             return
         }
-        let left = last.addingTimeInterval(Self.quietLimit).timeIntervalSinceNow
+        // (anything the writer's app server says of it counts, its thinking too: `BuilderLife`)
+        let left = BuilderLife.left(writers[id]?.life, of: Self.quietLimit, seen: last)
         guard left <= 0, !inFlightHandOff.contains(id) else {
             DispatchQueue.main.asyncAfter(deadline: .now() + (left > 0 ? left + 1 : 30)) { [weak self] in self?.watchQuiet(id) }
             return

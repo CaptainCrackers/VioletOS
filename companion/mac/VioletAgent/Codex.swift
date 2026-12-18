@@ -3,6 +3,57 @@
 // builds apps there with the workspace-write sandbox and no approvals.
 import Foundation
 
+/// Whether a builder or writer still works, from what its app server says. Anything it says about the thread is a
+/// sign of life: a step that starts or ends, a command's output, the words of its answer or of its thinking. A
+/// command or tool call that has started and not ended is work under way, however long it says nothing (a
+/// first `cargo build` can take half an hour): only silence with nothing under way is a hang.
+struct BuilderLife {
+    /// when the app server last said anything about the thread
+    private(set) var heard = Date()
+    private var steps: Set<String> = []
+    private var calls = 0
+
+    /// a command, an edit or a tool call has started and not ended
+    var working: Bool { !steps.isEmpty || calls > 0 }
+
+    /// A notification about the thread.
+    mutating func note(_ method: String, _ params: [String: Any], at now: Date = Date()) {
+        heard = now
+        let item = params["item"] as? [String: Any]
+        switch method {
+        case "item/started":
+            if let id = item?["id"] as? String,
+               ["commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall"].contains(item?["type"] as? String ?? "") {
+                steps.insert(id)
+            }
+        case "item/completed":
+            if let id = item?["id"] as? String { steps.remove(id) }
+        case "turn/completed":
+            steps.removeAll()
+            calls = 0
+        default:
+            break
+        }
+    }
+
+    /// A tool call this app answers began, or was answered.
+    mutating func call(began: Bool, at now: Date = Date()) {
+        heard = now
+        calls = max(0, calls + (began ? 1 : -1))
+    }
+
+    /// How long until it may be taken for hung: `limit` after the last sign of life (`other` is one from
+    /// elsewhere, such as a word from the owner). With a step under way, a whole `limit` from now.
+    func left(of limit: TimeInterval, other: Date = .distantPast, now: Date = Date()) -> TimeInterval {
+        working ? limit : max(heard, other).addingTimeInterval(limit).timeIntervalSince(now)
+    }
+
+    /// The same for whoever watches a build: its builder's life, or with no builder yet, `seen` alone.
+    static func left(_ life: BuilderLife?, of limit: TimeInterval, seen: Date, now: Date = Date()) -> TimeInterval {
+        life?.left(of: limit, other: seen, now: now) ?? seen.addingTimeInterval(limit).timeIntervalSince(now)
+    }
+}
+
 final class Codex {
     var onDelta: (String, String) -> Void = { _, _ in }       // item id, text
     var onMessage: (String, String) -> Void = { _, _ in }     // item id, full text
@@ -25,6 +76,8 @@ final class Codex {
         }
     }
     var onPlan: ([PlanItem]) -> Void = { _ in }
+    /// The signs of life of the thread, for whoever ends a build that hangs.
+    private(set) var life = BuilderLife()
     /// A turn ended (true when it completed rather than failed or was interrupted).
     var onTurnEnd: (Bool) -> Void = { _ in }
     /// OpenAI answered with another model than the one asked: from, to.
@@ -461,7 +514,9 @@ final class Codex {
         if let id = e["id"] {
             // A request from the server: tool calls are ours; anything else is refused.
             if !isAppAnswerer, method == "item/tool/call", let tool = p["tool"] as? String {
+                life.call(began: true)
                 onTool(tool, p["arguments"] as? [String: Any] ?? [:]) { [weak self] result in
+                    self?.life.call(began: false)
                     self?.write(["id": id, "result": result])
                 }
             } else {
@@ -472,6 +527,8 @@ final class Codex {
         if isAppAnswerer {
             guard asking != nil, let thread, p["threadId"] as? String == thread else { return }
         } else if let t = p["threadId"] as? String, t != thread { return }
+        // (only what names this thread: word of the account or of a server starting says nothing about its work)
+        if let method, let thread, p["threadId"] as? String == thread { life.note(method, p) }
         switch method {
         case "turn/plan/updated":
             guard let plan = p["plan"] as? [[String: Any]],

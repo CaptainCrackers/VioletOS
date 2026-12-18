@@ -82,6 +82,10 @@ enum MacChatHost {
         anotherAccount()
         spoken()
         answeredByInkling()
+        streamedWords()
+        builderLife()
+        quietWriter()
+        buildFolders()
         print("MacChatHost: ok")
     }
 
@@ -1032,6 +1036,183 @@ enum MacChatHost {
         same(back.count, 1, "and the words stand in the chat")
     }
 
+    /// Words that stream in reach the window a few times a second, not once a word, and none is lost for it.
+    private static func streamedWords() {
+        let c = started("stream")
+        choices.newChat() // (the test before ended as another account)
+        var changes = 0
+        let watching = c.objectWillChange.sink { changes += 1 }
+        defer { watching.cancel() }
+        say("plain", to: c)
+        settle()
+        let plain = changes
+        changes = 0
+        say("MANY words", to: c)
+        settle()
+        same(c.lines.last?.text, "many words", "the whole message stands")
+        same(c.streaming, nil, "and no flush left over shows the streamed words again")
+        check(changes < plain + 10, "sixty pieces of a reply redraw the window a few times, not sixty: \(changes) against \(plain)")
+        // a reply that ends without its whole message, sooner than the window was next due: every word is kept
+        say("BURST now", to: c)
+        same(c.lines.last?.text, "one two three", "to the last word")
+        settle()
+        same(c.streaming, nil, "and nothing streams on")
+        // slower than that, the words show as they come
+        c.send("SLOW reply")
+        wait("the words show") { c.streaming == "writing" }
+        c.newChat()
+    }
+
+    /// A build is taken for hung only when its builder says nothing and has nothing under way.
+    private static func builderLife() {
+        let limit: TimeInterval = 20 * 60, t0 = Date(timeIntervalSince1970: 1_000_000)
+        func at(_ minutes: Double) -> Date { t0.addingTimeInterval(minutes * 60) }
+        var life = BuilderLife()
+        life.note("turn/started", [:], at: t0)
+        check(life.left(of: limit, now: at(21)) < 0, "twenty minutes of nothing is a hang")
+        // words of its answer, a command's output: it lives, though no step started
+        life.note("item/agentMessage/delta", ["delta": "x"], at: at(15))
+        life.note("item/commandExecution/outputDelta", ["delta": "Compiling"], at: at(30))
+        check(life.left(of: limit, now: at(45)) > 0 && life.left(of: limit, now: at(51)) < 0, "anything it says moves the limit on")
+        // one command that takes hours and says nothing is work
+        life.note("item/started", ["item": ["type": "commandExecution", "id": "c1", "command": "cargo build --release"]], at: at(60))
+        check(life.working && life.left(of: limit, now: at(240)) > 0, "a command under way is not a hang")
+        life.note("item/completed", ["item": ["type": "commandExecution", "id": "c1"]], at: at(240))
+        check(!life.working && life.left(of: limit, now: at(250)) > 0 && life.left(of: limit, now: at(261)) < 0, "the limit counts from its end")
+        // a tool this app runs for it, too
+        life.call(began: true, at: at(300))
+        check(life.working, "a tool call under way")
+        life.call(began: false, at: at(400))
+        check(!life.working && life.left(of: limit, now: at(419)) > 0, "until it is answered")
+        // a turn that ended leaves nothing under way, and a word from the owner counts like one from the builder
+        life.note("item/started", ["item": ["type": "mcpToolCall", "id": "m1"]], at: at(420))
+        life.note("turn/completed", [:], at: at(421))
+        check(!life.working && life.left(of: limit, now: at(442)) < 0, "nothing outlives its turn")
+        check(life.left(of: limit, other: at(440), now: at(442)) > 0, "the owner said more")
+        // what a build's watcher asks: the builder's life when there is one, else only when the build was last seen
+        life.note("item/started", ["item": ["type": "commandExecution", "id": "c2"]], at: at(450))
+        check(BuilderLife.left(life, of: limit, seen: at(450), now: at(600)) > 0, "the watcher leaves a command under way alone")
+        life.note("item/completed", ["item": ["type": "commandExecution", "id": "c2"]], at: at(600))
+        check(BuilderLife.left(life, of: limit, seen: at(450), now: at(619)) > 0 && BuilderLife.left(life, of: limit, seen: at(450), now: at(621)) < 0,
+              "and counts from its end, not from when the build was last seen")
+        check(BuilderLife.left(life, of: limit, seen: at(610), now: at(625)) > 0, "or from a later word of the owner's")
+        check(BuilderLife.left(nil, of: limit, seen: at(600), now: at(619)) > 0 && BuilderLife.left(nil, of: limit, seen: at(600), now: at(621)) < 0,
+              "with no builder yet, from when the build was last seen")
+
+        // as Codex hears it from the app server
+        let probe = Codex("probe", workspace: home, instructions: "", tools: [])
+        var ready = false, ended = false
+        probe.onTurnEnd = { _ in ended = true }
+        probe.start(login: CodexLogin(home: home, binary: CommandLine.arguments[0]), account: { _ in }, ready: { _ in ready = true })
+        wait("the probe is ready") { ready }
+        let before = probe.life.heard
+        probe.say("STEP one")
+        wait("a command is under way") { probe.life.working }
+        check(probe.life.heard > before && probe.life.left(of: 0.001) > 0, "heard, and at work")
+        wait("the turn ends") { ended }
+        check(!probe.life.working && probe.life.left(of: 0.001, now: Date().addingTimeInterval(1)) < 0, "then only its silence counts")
+        // a tool this app runs for it is work until this app answers
+        var answer: (([String: Any]) -> Void)?
+        probe.onTool = { _, _, done in answer = done }
+        ended = false
+        probe.say("TOOL look")
+        wait("it calls a tool") { answer != nil }
+        check(probe.life.working && probe.life.left(of: 0.001, now: Date().addingTimeInterval(60)) > 0, "a tool call this app has not answered is work")
+        answer?(["success": true, "contentItems": []])
+        check(!probe.life.working, "answered, it is not")
+        wait("the turn ends") { ended }
+        // word that is not about its thread (the account, another thread) is no sign of life
+        var aside = false
+        probe.onReroute = { _, _ in aside = true }
+        probe.say("ASIDE now")
+        wait("its turn starts") { probe.activeTurn != nil }
+        let heard = probe.life.heard
+        wait("the other word comes") { aside }
+        same(probe.life.heard, heard, "only its own thread moves the limit on")
+        probe.stop()
+        clear()
+    }
+
+    /// The watcher of a build in the chat ends it only when its writer is silent with nothing under way.
+    private static func quietWriter() {
+        let c = chat("quiet")
+        let limit = MacChat.quietLimit
+        MacChat.quietLimit = 0.2
+        defer { MacChat.quietLimit = limit }
+        c.build(title: "Quiet one", brief: "a small app")
+        func now() -> MacChat.MacBuild? { c.builds.first }
+        wait("the writer starts") { now()?.detail == "Thinking it through" }
+        // (it looks again 1.2 s on: the writer's command, begun at once, runs for 1.8 s and says nothing)
+        RunLoop.main.run(until: Date().addingTimeInterval(1.5))
+        same(now()?.status, .running, "a command under way for longer than the limit is not a hang")
+        wait("it ends once the command is over and nothing follows") { now()?.status == .failed }
+        same(now()?.detail, "The writer stopped responding, so this was ended. Try again.", "and says why")
+        clear()
+    }
+
+    /// What a build leaves on this Mac: its folder goes when the build is put away or passed by a newer one, and
+    /// never a folder this app did not make, or one a send to the phone still installs from.
+    private static func buildFolders() {
+        let fm = FileManager.default
+        let c = chat("made")
+        let promotions = AppDelegate.shared.promotionService
+        MacAppBuild.result = { name, folder in
+            let built = folder.appendingPathComponent("target/python/\(name)")
+            try? fm.createDirectory(at: built.deletingLastPathComponent(), withIntermediateDirectories: true)
+            fm.createFile(atPath: built.path, contents: Data("built".utf8))
+            return MacAppBuild.Built(ok: true, path: built.path)
+        }
+        defer { MacAppBuild.result = { _, _ in MacAppBuild.Built() }; promotions.activePromotions = [] }
+        func build(_ title: String, line: UInt = #line) -> MacChat.MacBuild {
+            let known = Set(c.builds.map(\.id))
+            c.build(title: title, brief: "a small app")
+            guard let id = c.builds.first(where: { !known.contains($0.id) })?.id else { check(false, "it begins", line: line); exit(1) }
+            func now() -> MacChat.MacBuild { c.builds.first { $0.id == id }! }
+            wait("the build of \(title) ends", line: line) { now().status != .running && now().status != .queued }
+            return now()
+        }
+        func here(_ b: MacChat.MacBuild) -> Bool { fm.fileExists(atPath: b.folder.path) }
+
+        // a build that failed, put away: its folder goes
+        let bad = build("Bad one")
+        same(bad.status, .failed, "the answer was no app")
+        check(here(bad) && bad.folder.deletingLastPathComponent().lastPathComponent == "mac-builds", "written beside the workspace")
+        c.discardBuilds([bad.id])
+        wait("its folder goes") { !here(bad) }
+        // a folder of that name that this app did not make stays
+        try! fm.createDirectory(at: bad.folder, withIntermediateDirectories: true)
+        c.discardBuilds([bad.id])
+        settle()
+        check(here(bad), "only a folder made for a build is ever deleted")
+        try! fm.removeItem(at: bad.folder)
+
+        // a send to the phone that still installs from the folder keeps it
+        let sent = build("Bad two")
+        promotions.activePromotions = [.init(artifactPath: sent.folder.appendingPathComponent("target/python/bad").path)]
+        c.discardBuilds([sent.id])
+        settle()
+        check(here(sent), "the phone may still pull the app from it")
+        promotions.activePromotions = []
+        c.discardBuilds([sent.id])
+        wait("then it goes") { !here(sent) }
+
+        // a build that is done keeps its folder when its card is put away: the app is installed from it
+        let first = build("Tally")
+        same(first.status, .done, "checked on this Mac")
+        c.discardBuilds([first.id])
+        settle()
+        check(here(first), "a finished app is not deleted")
+        // until a later build of the same app is done: that one is the app now
+        let second = build("Tally")
+        wait("the earlier one's folder goes") { !here(first) }
+        check(here(second) && c.builds.first { $0.id == first.id }?.superseded == true, "the later one stays")
+        var handed: [String] = []
+        c.handOff({ _, _, folder, _, done in handed.append(folder.lastPathComponent); done(true, "") }, phoneKey: "k")
+        wait("it is on the phone") { c.builds.first { $0.id == second.id }?.installed == true }
+        same(handed, [second.folder.lastPathComponent], "only the later one is put on a phone")
+        clear()
+    }
+
     // MARK: the fake app server
 
     private static func serve() {
@@ -1056,6 +1237,11 @@ enum MacChatHost {
         }
         while let line = readLine() {
             guard let q = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any], let id = q["id"] else { continue }
+            // (the app's answer to a tool call: the turn goes on to its end)
+            if q["method"] == nil {
+                if (id as? String)?.hasPrefix("tool") == true { item("looked"); end("completed") }
+                continue
+            }
             let p = q["params"] as? [String: Any] ?? [:]
             let whole = (p["input"] as? [[String: Any]])?.first?["text"] as? String ?? ""
             let text = whole.components(separatedBy: "\n\nNow: ").last!
@@ -1107,10 +1293,53 @@ enum MacChatHost {
                 }
                 if text.hasPrefix("DIE") { exit(1) }
                 if text.hasPrefix("AUTH") { end("failed", "unauthorized"); continue }
-                // the writer of an app (MacChat.build): a small source that passes for one
+                // a writer that runs one long command, then says nothing more
+                if text.hasPrefix("Write this app: Quiet") {
+                    note("item/started", ["item": ["type": "commandExecution", "id": "c\(n)", "command": "sleep"]])
+                    usleep(1_800_000)
+                    note("item/completed", ["item": ["type": "commandExecution", "id": "c\(n)"]])
+                    continue
+                }
+                // the writer of an app (MacChat.build): a small source that passes for one, the whole file as one
+                // message (or an answer that is no app)
                 if text.hasPrefix("Write this app:") {
-                    item("# a test app\nimport violet\nviolet.run()\n")
+                    item(text.contains("Bad") ? "I would rather not." : "# a test app\nimport violet\n# app \(n)\nviolet.run()\n")
                     end("completed")
+                    continue
+                }
+                // a reply in many small pieces, all at once; and one that ends without its whole message
+                if text.hasPrefix("MANY") {
+                    for _ in 0..<60 { note("item/agentMessage/delta", ["itemId": "i\(getpid())-\(n)", "delta": "w "]) }
+                    item("many words")
+                    end("completed")
+                    continue
+                }
+                if text.hasPrefix("BURST") {
+                    for word in ["one ", "two ", "three"] { note("item/agentMessage/delta", ["itemId": "i\(getpid())-\(n)", "delta": word]) }
+                    end("completed")
+                    continue
+                }
+                // a command that runs for a while, with output, before the answer
+                if text.hasPrefix("STEP") {
+                    note("item/started", ["item": ["type": "commandExecution", "id": "c\(n)", "command": "cargo build"]])
+                    usleep(300_000)
+                    note("item/commandExecution/outputDelta", ["itemId": "c\(n)", "delta": "Compiling"])
+                    usleep(100_000)
+                    note("item/completed", ["item": ["type": "commandExecution", "id": "c\(n)"]])
+                    item("built")
+                    end("completed")
+                    continue
+                }
+                // a tool call the app answers; and word of other things while the turn runs
+                if text.hasPrefix("TOOL") {
+                    send(["id": "tool\(n)", "method": "item/tool/call", "params": ["threadId": "t", "tool": "look", "arguments": [:] as [String: Any]]])
+                    continue
+                }
+                if text.hasPrefix("ASIDE") {
+                    usleep(300_000)
+                    send(["method": "model/rerouted", "params": ["fromModel": "a", "toModel": "b"]])
+                    note("item/started", ["item": ["type": "commandExecution", "id": "x\(n)"], "threadId": "another"])
+                    send(["method": "model/rerouted", "params": ["fromModel": "a", "toModel": "b"]])
                     continue
                 }
                 note("item/agentMessage/delta", ["itemId": "i\(getpid())-\(n)", "delta": "writing"])

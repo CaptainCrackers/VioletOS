@@ -78,7 +78,9 @@ enum MacAppBuild {
     struct Built { var ok = false; var path: String?; var error = "" }
     /// what the check on this Mac answers next
     static var next = Built()
-    static func run(_ name: String, in folder: URL) async -> Built { next }
+    /// what the check on this Mac says of an app (what was set to come next, until a test says otherwise)
+    static var result: (_ name: String, _ folder: URL) -> Built = { _, _ in next }
+    static func run(_ name: String, in folder: URL) async -> Built { result(name, folder) }
 }
 enum AppBuildDeployPipeline {
     struct Synced { let binaryURL: URL }
