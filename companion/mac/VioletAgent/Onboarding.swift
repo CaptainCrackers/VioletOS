@@ -85,12 +85,13 @@ struct ExistingSignals: Equatable {
             return ((attributes?[.size] as? NSNumber)?.intValue ?? 0) > 2   // more than an empty JSON list
         }
         let phones = (try? fm.contentsOfDirectory(atPath: support.appendingPathComponent("phones").path)) ?? []
-        // the chats of this version, in `chats/`; and the files earlier versions kept theirs in, which are no longer
-        // read as chats but still say that someone was here
+        // the chats of this version, one `chats/<id>.json` each (not `chats/state.json`, which says only which chat
+        // is current and may be written before anyone said anything); and the files earlier versions kept theirs
+        // in, which are no longer read as chats but still say that someone was here
         let chats = (try? fm.contentsOfDirectory(atPath: support.appendingPathComponent("chats").path)) ?? []
         return ExistingSignals(
             savedPhones: savedPhones,
-            macChat: chats.contains { !$0.hasPrefix(".") }
+            macChat: chats.contains { !$0.hasPrefix(".") && $0.hasSuffix(".json") && $0 != "state.json" }
                 || holdsSomething("chats.json")
                 || holdsSomething("mac-chat/current-chat.json")
                 || holdsSomething("mac-chat/chats.json"),

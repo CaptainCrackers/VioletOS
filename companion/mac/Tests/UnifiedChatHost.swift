@@ -144,25 +144,56 @@ enum UnifiedChatHost {
             var id: String, title: String, brief: String, name: String, started: Date, ended: Date?
             var folder: String, built: String, steps: [String], phoneKey: String?, previewOnly: Bool?
         }
+        let preview = "a1b2c3", handset = "d4e5f6"
         let waiting = [
             Waiting(id: "w1", title: "Timer", brief: "A timer", name: "timer", started: Date(timeIntervalSince1970: 1_750_000_000), ended: nil,
                     folder: support.appendingPathComponent("mac-builds/timer-ab12cd").path, built: built.path, steps: [], phoneKey: nil, previewOnly: nil),
             Waiting(id: "w2", title: "Gone", brief: "", name: "gone", started: Date(), ended: nil, folder: "/nowhere", built: "/nowhere/gone",
                     steps: [], phoneKey: nil, previewOnly: true),
+            // on its way to a handset when the app quit: the handset's, never Preview's
+            Waiting(id: "w3", title: "Handset's", brief: "", name: "timer", started: Date(), ended: nil,
+                    folder: support.appendingPathComponent("mac-builds/timer-ab12cd").path, built: built.path, steps: [], phoneKey: handset, previewOnly: nil),
         ]
+        // in 1.3.9 the window showed Preview's own chat whenever Preview was paired: most waiting apps are there
+        let inPreview = [
+            Waiting(id: "p1", title: "Notes", brief: "Notes", name: "notes", started: Date(timeIntervalSince1970: 1_750_000_050), ended: nil,
+                    folder: support.appendingPathComponent("mac-builds/timer-ab12cd").path, built: built.path, steps: [], phoneKey: preview, previewOnly: nil),
+        ]
+        let previewFile = support.appendingPathComponent("phones/\(preview)/typed-chat/waiting-builds.json")
+        try FileManager.default.createDirectory(at: previewFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(inPreview).write(to: previewFile)
+        let handsetFile = support.appendingPathComponent("phones/\(handset)/typed-chat/waiting-builds.json")
+        try FileManager.default.createDirectory(at: handsetFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode([Waiting(id: "h1", title: "Phone's", brief: "", name: "timer", started: Date(), ended: nil,
+                                          folder: "/x", built: built.path, steps: [], phoneKey: handset, previewOnly: nil)]).write(to: handsetFile)
         let file = support.appendingPathComponent("mac-chat/waiting-builds.json")
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         try JSONEncoder().encode(waiting).write(to: file)   // as the version before this one wrote it
         let before = try Data(contentsOf: file)
 
         let store = ChatStore(folder: support)
-        let chat = store.current
-        try check(chat?.title == "Earlier builds" && chat?.cards.map(\.id) == ["w1"], "each that can still be installed is a card in a first chat")
+        try check(store.newestFirst.isEmpty && !FileManager.default.fileExists(atPath: support.appendingPathComponent("chats/state.json").path),
+                  "reading the chats writes nothing")
+        // with Preview's key not known (its keys unread), only the Mac's own chat is read, and Preview's waits
+        try check(store.takeEarlierBuilds(previewKey: nil), "the Mac's own are taken")
+        try check(store.newestFirst.first?.cards.map(\.id) == ["w1"], "only what was for Preview")
+        let relaunched = ChatStore(folder: support)
+        try check(relaunched.takeEarlierBuilds(previewKey: preview), "Preview's own are taken when its key is known")
+        try check(relaunched.newestFirst.flatMap { $0.cards.map(\.id) }.sorted() == ["p1", "w1"], "each once, and none of a handset's")
+        try check(relaunched.currentID == nil, "the chat they are in is not made the current one")
+        try check(!ChatStore(folder: support).takeEarlierBuilds(previewKey: preview), "and they are looked for once")
+        for file in relaunched.newestFirst { relaunched.delete(UUID(uuidString: file.id)!) }
+        try check(ChatStore(folder: support).newestFirst.isEmpty, "deleted, they do not come back")
+        // a fresh look on a Mac where they were read: the chat is the same card again
+        try FileManager.default.removeItem(at: support.appendingPathComponent("chats"))
+        let fresh = ChatStore(folder: support)
+        fresh.takeEarlierBuilds(previewKey: nil)
+        let chat = fresh.newestFirst.first
+        try check(chat?.title == "Earlier builds" && chat?.cards.map(\.id) == ["w1"], "each that can still be installed is a card in a chat")
         try check(chat?.cards.first?.stage == "waiting" && chat?.cards.first?.preview == .waiting && chat?.cards.first?.built == built.path,
                   "and it waits, with its checked file")
         try check((try? Data(contentsOf: file)) == before, "the old file is left")
-        if let id = chat?.id { store.delete(UUID(uuidString: id)!) }
-        try check(ChatStore(folder: support).newestFirst.isEmpty, "and is read once only")
+        try check((try? Data(contentsOf: previewFile)) != nil && (try? Data(contentsOf: handsetFile)) != nil, "and so are the devices'")
     }
 
     // MARK: - 3. A model for each chat
@@ -191,6 +222,22 @@ enum UnifiedChatHost {
         let again = ChatStore(folder: support)
         try check(again.file(first)?.model == .local && again.file(second)?.model == chatGPT && again.modelForNewChat == .local,
                   "kept across a relaunch, and the next new chat starts on the last pick")
+
+        // nothing picked: the model that answered its first line is the chat's, and a later sign-in moves nothing
+        let fresh = try makeTempDir(tag: "model-pinned")
+        defer { try? FileManager.default.removeItem(at: fresh) }
+        let unpicked = ChatStore(folder: fresh)
+        let chat = unpicked.newChat()
+        try check(unpicked.currentModel == nil, "a chat nobody picked for")
+        unpicked.fix(.local, chat: chat)
+        unpicked.setLines([line("1", "private words")], chat: chat)
+        try check(unpicked.file(chat)?.model == .local && unpicked.currentModel == .local, "its first line fixes it on who answered")
+        unpicked.fix(chatGPT, chat: chat)
+        try check(unpicked.file(chat)?.model == .local, "and it is not changed by what would answer now")
+        try check(unpicked.modelForNewChat == .local, "a new chat starts on it, until the owner picks")
+        try check(ChatStore(folder: fresh).file(chat)?.model == .local, "kept on disk")
+        let next = unpicked.newChat()
+        try check(unpicked.file(next)?.model == .local, "the next chat starts on it")
     }
 
     // MARK: - 4. A folder for each chat
@@ -231,7 +278,10 @@ enum UnifiedChatHost {
         let support = try makeTempDir(tag: "rename")
         defer { try? FileManager.default.removeItem(at: support) }
         let store = ChatStore(folder: support)
+        var told = 0
+        store.onChanged = { told += 1 }
         let first = store.newChat()
+        try check(told == 1, "a phone that follows the current chat is told of a new one")
         store.setLines([line("1", "First thread")], chat: first)
         store.renameCurrent(to: "Pinned Notes")
         let second = store.newChat()

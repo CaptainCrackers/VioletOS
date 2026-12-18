@@ -6,7 +6,8 @@
 //   chats/<id>.json    one chat (ChatFile), written whole on each change
 //   chats/<id>/        that chat's own files (ChatFolders: what was added to its messages, its screenshots, its
 //                      temporary files), kept as long as the chat is; its ChatGPT reads this folder and no other's
-//   chats/state.json   which chat is the current one, and the model the last new chat was started on
+//   chats/state.json   which chat is the current one, and the model the last new chat was started on (written
+//                      with the first change, never by reading: a Mac where nothing was said has none)
 // The list is made at launch by reading chats/*.json. A file that does not decode is skipped and left alone.
 //
 // One owner per state: this store owns the records; MacChat.shared (the one engine) tells it each change of the
@@ -143,7 +144,10 @@ final class ChatStore: ObservableObject {
         var version = 1
         var current: String?
         var lastModel: ChatModelPick?
+        /// the apps that waited in the version before this one were looked for (once)
+        var earlier: Bool?
     }
+    private var earlierTaken = false
 
     private static var supportStores: [String: ChatStore] = [:]
 
@@ -169,7 +173,7 @@ final class ChatStore: ObservableObject {
     /// `folder`: the app's support folder (nil: kept in memory).
     init(folder support: URL?) {
         folder = support?.appendingPathComponent("chats", isDirectory: true)
-        guard let support, let folder else { return }
+        guard support != nil, let folder else { return }
         let fm = FileManager.default
         let (_, decoder) = Self.coder()
         for name in (try? fm.contentsOfDirectory(atPath: folder.path)) ?? [] where name.hasSuffix(".json") && name != "state.json" {
@@ -181,16 +185,15 @@ final class ChatStore: ObservableObject {
         let stateFile = folder.appendingPathComponent("state.json")
         if let data = try? Data(contentsOf: stateFile), let state = try? decoder.decode(State.self, from: data) {
             lastModel = state.lastModel
+            earlierTaken = state.earlier == true
             if let id = state.current, Self.validID(id) {
                 // (a chat in which nothing was said yet has no file, but may have a folder: it is the same chat)
                 if files[id] == nil { files[id] = ChatFile(id: id, started: Date(), updated: Date(), model: lastModel) }
                 currentID = id
             }
-        } else if !fm.fileExists(atPath: stateFile.path) {
-            // the first launch of this build: the apps that waited to be installed wait again, once
-            takeEarlierBuilds(support.appendingPathComponent("mac-chat/waiting-builds.json"))
-            saveState()
         }
+        // (nothing is written here: reading the chats leaves a Mac where nothing was said as it was, which is how
+        // setup knows a first launch)
         since = Date()
         publish()
     }
@@ -295,6 +298,8 @@ final class ChatStore: ObservableObject {
         // (written with its first words, a card or a mission: an empty chat leaves no file)
         saveState()
         publish()
+        // a phone that follows the current chat shows the new one
+        onChanged?()
         return made.id
     }
 
@@ -369,6 +374,18 @@ final class ChatStore: ObservableObject {
         onChanged?()
     }
 
+    /// A chat nobody picked a model for keeps the one that answers its first line: a later sign-in or sign-out never
+    /// moves its words to the other model; only the owner's pick changes it. The first such model is also the one a
+    /// new chat starts on, until the owner picks.
+    func fix(_ model: ChatModelPick, chat id: String) {
+        guard var file = files[id], file.model == nil else { return }
+        file.model = model
+        files[id] = file
+        // (an empty chat is written with its first line)
+        if !file.empty { write(file) }
+        if lastModel == nil { lastModel = model; saveState() }
+    }
+
     /// The owner picked who answers the current chat: it is this chat's from now on, and a new chat starts on it.
     func setModel(_ pick: ChatModelPick) {
         lastModel = pick
@@ -430,7 +447,7 @@ final class ChatStore: ObservableObject {
     private func saveState() {
         guard let folder else { return }
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        try? Self.coder().0.encode(State(current: currentID, lastModel: lastModel))
+        try? Self.coder().0.encode(State(current: currentID, lastModel: lastModel, earlier: earlierTaken ? true : nil))
             .write(to: folder.appendingPathComponent("state.json"), options: .atomic)
     }
 
@@ -440,24 +457,59 @@ final class ChatStore: ObservableObject {
         var started: Date
         var folder: String, built: String
         var previewOnly: Bool?
+        /// the device it was for (nil: none was paired)
+        var phoneKey: String?
     }
 
-    /// Read once, when this build first runs: each app whose checked file is still there waits again, as a card in
-    /// a first chat. The old file is left where it is, and is not read again (`state.json` now exists).
-    private func takeEarlierBuilds(_ old: URL) {
-        guard let data = try? Data(contentsOf: old),
-              let waiting = try? JSONDecoder().decode([EarlierWaiting].self, from: data) else { return }
-        let cards = waiting.filter { FileManager.default.fileExists(atPath: $0.built) }.map {
-            ChatFile.Card(id: $0.id, title: $0.title, name: $0.name, stage: "waiting", mission: $0.previewOnly == true,
-                          preview: .waiting, at: $0.started, folder: $0.folder, built: $0.built, brief: $0.brief)
+    /// Looked for once, when this build first runs with Preview's key known: each app that waited for Preview in
+    /// the version before this one (in the Mac's own chat, or in Preview's, which the window showed whenever
+    /// Preview was paired) and whose checked file is still there waits again, as a card in a chat of its own. One
+    /// that was for a handset is not put into Preview. The old files are left where they are. True when such a
+    /// chat was made.
+    /// `previewKey`: Preview's key (nil: not known now; then only the Mac's own chat is read, and it is looked for
+    /// again at the next launch if Preview's chat may hold some).
+    @discardableResult
+    func takeEarlierBuilds(previewKey: String?) -> Bool {
+        guard let folder, !earlierTaken else { return false }
+        let support = folder.deletingLastPathComponent()
+        let fm = FileManager.default
+        var sources = [support.appendingPathComponent("mac-chat/waiting-builds.json")]
+        let previewFile = previewKey.flatMap { key -> URL? in
+            guard !key.isEmpty, !key.contains("/"), !key.hasPrefix(".") else { return nil }
+            return support.appendingPathComponent("phones/\(key)/typed-chat/waiting-builds.json")
         }
-        guard !cards.isEmpty else { return }
+        if let previewFile { sources.append(previewFile) }
+        let phones = (try? fm.contentsOfDirectory(atPath: support.appendingPathComponent("phones").path)) ?? []
+        let unread = previewKey == nil && phones.contains {
+            fm.fileExists(atPath: support.appendingPathComponent("phones/\($0)/typed-chat/waiting-builds.json").path)
+        }
+        let known = Set(files.values.flatMap { $0.cards.map(\.id) })
+        var seen = Set<String>()
+        var cards: [ChatFile.Card] = []
+        for source in sources {
+            guard let data = try? Data(contentsOf: source),
+                  let waiting = try? JSONDecoder().decode([EarlierWaiting].self, from: data) else { continue }
+            for w in waiting where (w.phoneKey == nil || w.phoneKey == previewKey) && fm.fileExists(atPath: w.built)
+                && !known.contains(w.id) && seen.insert(w.id).inserted {
+                cards.append(ChatFile.Card(id: w.id, title: w.title, name: w.name, stage: "waiting", mission: w.previewOnly == true,
+                                           preview: .waiting, at: w.started, folder: w.folder, built: w.built, brief: w.brief))
+            }
+        }
+        if !unread { earlierTaken = true }
+        guard !cards.isEmpty else {
+            // (a Mac with no such file has nothing to remember: it is looked for again, and nothing is written)
+            if earlierTaken, sources.contains(where: { fm.fileExists(atPath: $0.path) }) { saveState() }
+            return false
+        }
         let now = Date()
         var file = ChatFile(id: Self.newID(), title: "Earlier builds", titled: true, started: now, updated: now)
         file.cards = cards
         file.cardsRev = 1
         files[file.id] = file
-        currentID = file.id
         write(file)
+        saveState()
+        publish()
+        onChanged?()
+        return true
     }
 }
