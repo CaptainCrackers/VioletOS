@@ -46,6 +46,9 @@ class AppLifeExecutor:
         self.life,self.engine=life,conductor
         self._lock=threading.RLock();self._run=None
         self.available,self.reason=True,''
+        from .codex_conductor import CHATGPT
+        if conductor._memory_for(CHATGPT) is None:  # a wake is a ChatGPT session that reads the journal: none runs
+            self.available,self.reason=False,'memory_stays_on_mac'
 
     def owned(self,wake_id):
         return [s for s in list(self.engine.sessions.values())

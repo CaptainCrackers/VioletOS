@@ -340,8 +340,11 @@ class FailureTests(ConductorCase):
         self.assertEqual(self.c.life.replies, [("Half an answer", True)], "handset text reached the journal")
 
 
-class AccountJournalTests(ConductorCase):
-    """One phone's journal across two ChatGPT accounts, told apart by the bridge's hash."""
+CANARY = "canary-violet-remembers-lavender"
+
+
+class JournalStaysOnMacTests(ConductorCase):
+    """What Violet remembers stays on the Mac: no request to ChatGPT carries the journal (the owner's rule)."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -351,117 +354,92 @@ class AccountJournalTests(ConductorCase):
         machine.start()
         self.addCleanup(machine.stop)
 
-    def worker(self, account, assistant="codex", local=None, since=None):
-        """A fresh voice worker on the same profile, as after a new chat or a relaunch."""
+    def worker(self, account=A, assistant="codex", local=None, since=None, plant=True):
+        """A voice worker on a profile whose journal holds the canary from an earlier conversation."""
         if getattr(self, "c", None):
             self.c.stop()
         life = WorldLife(WorldStore(self.dir, account_since=since))
         self.addCleanup(life.diary.release)
+        if plant:
+            life.record_user(f"earlier chat: {CANARY} words")
+            life.record_assistant(f"earlier reply: {CANARY}")
+            c = life.context()
+            life.diary.remember({"changes": {"persona": {"likes": CANARY}},
+                                 "events": [{"kind": "fictional", "occurred_at": 1, "body": f"{CANARY} outing",
+                                             "observations": []}]}, c["meta"]["revision"])
         client = type("Client", (FakeCodexClient,), {"account": property(lambda _: account, lambda *_: None)})
         with patch(f"{__name__}.FakeLife", lambda: life), patch(f"{__name__}.FakeCodexClient", client):
             self.conductor(assistant, local=local)
         return life
 
-    def prompt(self, n=-1):
-        return json.loads(self.codex.ops("submit", "conversation")[n][1]["text"])["committed_character_context"]
+    def sent_to_chatgpt(self):
+        return json.dumps([p for _, _, p in self.codex.requests] + self.codex.sent, default=str)
 
     def said(self, context):
         return [r["text"] for r in context["world"]["directions"] + context["world"]["continuity"]]
 
-    def talk(self, text, reply):
-        self.codex.text = reply
-        self.say(text, SOL)
-        self.assertTrue(_wait_for(lambda: reply in self.said(self.c.life.context())))
+    def test_a_chatgpt_turn_carries_no_journal_and_no_journal_tool(self):
+        life = self.worker()
+        self.say("what do I like", SOL)
+        (_, submit), = self.codex.ops("submit", "conversation")
+        self.assertEqual(submit["text"], "what do I like")
+        (_, opened), = self.codex.ops("open", "conversation")
+        self.assertNotIn("journal", [t["name"] for t in opened["tools"]])
+        self.assertNotIn("journal memory", opened["instructions"])
+        self.assertNotIn("committed world memory", opened["instructions"])
+        self.assertNotIn(CANARY, self.sent_to_chatgpt())
+        self.assertNotIn("committed_character_context", self.sent_to_chatgpt())
+        # what was said is still recorded, on the Mac
+        self.assertTrue(_wait_for(lambda: "Done." in self.said(life.context())))
+        self.assertIn("what do I like", self.said(life.context()))
 
-    def account_a(self):
-        life = self.worker(A)
-        self.talk("A asks", "A is told")
-        c = life.context()
-        life.diary.remember({"changes": {"directions": ["A undated"], "continuity": [{"text": "A future", "at": time.time() + 3600}],
-                                         "persona": {"likes": "tea"}},
-                             "events": [{"kind": k, "occurred_at": 1, "body": f"A {k}", "observations": []}
-                                        for k in ("conversation", "fictional")]}, c["meta"]["revision"])
-        self.say("A again", SOL)
-        self.assertEqual(self.said(self.prompt())[:2], ["A asks", "A undated"], "one account lost its own memory")
-        self.assertTrue(_wait_for(lambda: len(life.context()["world"]["continuity"]) == 3))
-
-    def test_another_account_gets_the_character_but_not_the_old_ones_words(self):
-        self.account_a()
-        self.worker(B)
-        self.talk("B asks", "B is told")
-        context = self.prompt()
-        self.assertEqual(self.said(context), ["B asks"])
-        self.assertEqual([e["body"] for e in context["events"]], ["A fictional"])
-        self.assertEqual(context["world"]["persona"]["likes"], "tea")
-        self.worker(B)  # a later worker on the same account keeps what was said since
-        self.say("B again", SOL)
-        self.assertEqual(self.said(self.prompt()), ["B asks", "B again", "B is told"])
-
-    def test_the_journal_tool_withholds_them_from_chatgpt_and_not_from_the_local_model(self):
-        self.account_a()
-        self.worker(B)
-        self.codex.hold.add("conversation")
-        self.c.inject_text_turn("B asks", origin="mac_text", route=SOL)
-        self.assertTrue(_wait_for(lambda: self.c.sessions["conversation"].turn == "turn-1"))
-        self.call("journal", SOL, action="memory", query="A ")
-        told = self.result()
-        self.assertEqual(self.said(told["world_context"]), ["B asks"])
-        self.assertEqual([e["body"] for e in told["retrieved"]["events"]], ["A fictional"])
-        here, _ = self.c._conversation_tool("journal", {"action": "memory", "query": "A "})  # as Inkling calls it
-        self.assertLessEqual({"A asks", "A is told", "A undated", "A future", "B asks"}, set(self.said(here["world_context"])))
-        self.assertEqual(len(here["retrieved"]["events"]), 2)
-
-    def test_a_delegated_turn_withholds_them_too(self):
-        self.account_a()
+    def test_a_hand_over_from_inkling_carries_no_journal(self):
         local = Mock()
-        local.turn.return_value = None
-        self.worker(B, "hybrid", local=local)
-        self.say("B asks", None)
-        self.assertEqual(self.said(self.prompt()), ["B asks"])
+        local.turn.return_value = None  # Inkling routes the turn to ChatGPT
+        self.worker(assistant="hybrid", local=local)
+        self.say("what did we talk about last week", None)
+        (_, submit), = self.codex.ops("submit", "conversation")
+        self.assertEqual(submit["text"], "what did we talk about last week")
+        self.assertNotIn(CANARY, self.sent_to_chatgpt())
 
-    def test_a_wake_withholds_them(self):
-        self.account_a()
-        life = self.worker(B)
+    def test_the_journal_tool_refuses_chatgpt_and_still_serves_the_mac(self):
+        self.worker()
+        self.codex.hold.add("conversation")
+        self.c.inject_text_turn("remember?", origin="mac_text", route=SOL)
+        self.assertTrue(_wait_for(lambda: self.c.sessions["conversation"].turn == "turn-1"))
+        self.call("journal", SOL, action="memory", query=CANARY)
+        told = self.result()
+        self.assertEqual((told["ok"], told["reason"]), (False, "memory_stays_on_mac"))
+        self.assertNotIn(CANARY, self.sent_to_chatgpt())
+        here, _ = self.c._conversation_tool("journal", {"action": "memory", "query": CANARY})  # as Inkling calls it
+        self.assertIn(CANARY, json.dumps(here))
+
+    def test_no_wake_runs_on_chatgpt_and_app_work_reads_no_memory(self):
+        life = self.worker()
         life.diary.settings(enabled=True)
-        real = self.codex.request
-
-        def request(op, session, _timeout=100, **params):
-            if session.startswith("wake-"):
-                self.codex.hold.add(session)
-            result = real(op, session, _timeout, **params)
-            return {"stopped": True} if op == "close" else result
-        self.codex.request = request
-        self.assertTrue(life.tick(manual="test"))
-        wake = lambda op: [(s, p) for s, p in self.codex.ops(op) if s.startswith("wake-")]
-        self.assertTrue(_wait_for(lambda: wake("submit")))
-        name, sent = wake("submit")[0]
-        self.assertEqual(self.said(json.loads(sent["text"])["context"]), [])
-        for n, (tool, arguments) in enumerate((("memory", {}), ("retrieve", {"query": "A "})), 1):
-            self.codex.event(name, "tool", callId=str(n), params={"tool": tool, "arguments": arguments})
-            told = self.result(n)
-            self.assertEqual([e["body"] for e in (told.get("context") or told)["events"]], ["A fictional"])
-            if tool == "memory":
-                self.assertEqual(self.said(told["context"]), [])
+        self.assertFalse(life.tick(manual="test"))
+        self.assertFalse([s for _, s, _ in self.codex.requests if s.startswith("wake-")])
+        self.assertEqual(life.status()["execution_reason"], "memory_stays_on_mac")
         self.c.phone.resolve_app = lambda _app: ("maps", "Maps")
         self.c.phone.apps = lambda: [{"packageName": "maps"}]
+        life.diary.action_state = lambda *_: None
         self.codex.hold.add("app-1")
-        for n, (tool, arguments) in enumerate((("intention", {"text": "look"}), ("app_work", {"app": "Maps", "goal": "look"})), 3):
-            self.codex.event(name, "tool", callId=str(n), params={"tool": tool, "arguments": arguments})
-            self.assertTrue(self.result(n)["ok"])
-        self.assertTrue(_wait_for(lambda: self.c.sessions["app-1"].turn))
-        self.assertEqual(self.codex.ops("open", "app-1")[0][1]["sameAccountAs"], self.codex.threads[name])
-        self.codex.event("app-1", "tool", callId="5", params={"turnId": self.codex.running["app-1"], "callId": "5",
-                                                              "tool": "life_memory", "arguments": {"query": "A "}})
-        told = self.result(5)
-        self.assertEqual((self.said(told), [e["body"] for e in told["retrieved"]["events"]]), ([], ["A fictional"]))
+        task = self.c.start_phone("Maps", "look around", origin="autonomous", wake_id="w", action_id="a")
+        s = self.c.sessions[f"app-{task.id}"]
+        self.assertTrue(_wait_for(lambda: s.turn))
+        self.codex.event("app-1", "tool", callId="1", params={"turnId": self.codex.running["app-1"], "callId": "1",
+                                                              "tool": "life_memory", "arguments": {"query": CANARY}})
+        self.assertEqual(self.result(1)["reason"], "memory_stays_on_mac")
+        self.assertNotIn(CANARY, self.sent_to_chatgpt())
 
     def test_only_the_hash_and_the_date_are_kept_and_neither_is_reported(self):
-        self.account_a()
+        self.worker(A, plant=False)
+        self.say("A asks", SOL)
         record = self.dir / "account.json"
         self.assertEqual(json.loads(record.read_text()), {"account": A, "since": 0})
         before = time.time()
-        self.worker(B)
-        self.talk("B asks", "B is told")
+        self.worker(B, plant=False)
+        self.say("B asks", SOL)
         saved = json.loads(record.read_text())
         self.assertEqual((set(saved), saved["account"]), ({"account", "since"}, B))
         self.assertTrue(before <= saved["since"] <= time.time())
@@ -470,32 +448,6 @@ class AccountJournalTests(ConductorCase):
         self.assertNotIn("hash-", told)
         record.write_text("{")  # it could have been anyone's
         self.assertGreater(self.c.life.diary.account_since(B), saved["since"])
-
-    def test_one_account_keeps_its_words_when_codex_names_its_workspace_only_at_times(self):
-        unnamed = A[:2] + [None]
-        for n, account in enumerate((unnamed, A, unnamed, A)):
-            self.worker(account)
-            self.talk(f"words {n}", f"reply {n}")
-        self.assertEqual(self.said(self.prompt())[:4], [f"words {n}" for n in range(4)])
-        self.worker(A[:2] + ["hash-other-workspace"])  # once a workspace was named, another one is another account
-        self.talk("from another workspace", "noted")
-        self.assertEqual(self.said(self.prompt()), ["from another workspace"])
-        self.worker([None, None, None])  # and one Codex names in no way may be anyone's
-        self.talk("from someone", "heard")
-        self.assertEqual(self.said(self.prompt()), ["from someone"])
-
-    def test_a_journal_from_before_accounts_were_recorded_goes_by_what_the_mac_saw(self):
-        for seen, told in ((False, ["A, before the update", "B asks"]), (True, ["B asks"])):
-            with self.subTest(seen=seen), tempfile.TemporaryDirectory() as directory:
-                self.dir = Path(directory)
-                old = WorldLife(WorldStore(self.dir))
-                old.record_user("A, before the update")
-                old.diary.release()
-                self.worker(B, since=time.time() if seen else None)
-                self.talk("B asks", "B is told")
-                self.assertEqual(self.said(self.prompt()), told)
-                self.c.stop()
-                self.c.life.diary.release()
 
 
 class PhoneTaskRouteTests(ConductorCase):
