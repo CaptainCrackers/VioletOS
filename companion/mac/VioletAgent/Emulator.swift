@@ -4604,11 +4604,24 @@ extension Emulator {
     ) async throws -> Data {
         let cleanName = try CapabilityPathValidator.validateAppName(input.name)
         let rawWS = input.workspacePath?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let candidateWS: String? = (rawWS?.isEmpty == false)
-            ? rawWS
-            : (context.activeWorkspace?.path ?? snapshotHostMetadata().workspace?.path)
-        guard let candidateWS, !candidateWS.isEmpty else {
-            throw CapabilityError.unavailable("No managed emulator workspace is available.")
+        let candidateWS: String
+        if let rawWS, !rawWS.isEmpty {
+            candidateWS = rawWS
+        } else {
+            let snapshot = snapshotHostMetadata()
+            let active = context.activeWorkspace ?? (context.activePhoneKey == nil || context.activePhoneKey == snapshot.phoneKey ? snapshot.workspace : nil)
+            guard let folder = MacLocalBuildSteps.previewFolder(support: context.supportDirectory,
+                active: active, phoneKey: context.activePhoneKey, macChat: context.caller == .macChat) else {
+                throw CapabilityError.unavailable("Open Preview to finish setting up the app workspace.")
+            }
+            if !MacLocalBuildSteps.ready(folder) {
+                let host = await MainActor.run { AppDelegate.shared }
+                guard await host.buildServices.preparePreview(host: host, folder: folder),
+                      MacLocalBuildSteps.ready(folder) else {
+                    throw CapabilityError.unavailable("Preview couldn’t prepare the app workspace. Reopen Preview and retry the build.")
+                }
+            }
+            candidateWS = folder.path
         }
 
         let validatedWS = try CapabilityPathValidator.validateWorkspacePath(

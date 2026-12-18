@@ -308,8 +308,23 @@ struct MacLocalChatHost {
 
     static func gate() {
         typealias Gate = MacLocalChatGate
-        check(MacLocalBuildSteps.needsWorkspace(exists: false) && !MacLocalBuildSteps.needsWorkspace(exists: true),
-              "fresh Inkling-only profile with no phone: the Mac chat's build makes the workspace before the builder starts")
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let ws = root.appendingPathComponent("mac-builds/preview", isDirectory: true)
+        check(MacLocalBuildSteps.previewFolder(support: root, active: nil, phoneKey: nil, macChat: true) == ws,
+              "no-device chat gets its own managed Preview folder")
+        check(MacLocalBuildSteps.previewFolder(support: root, active: nil, phoneKey: "paired", macChat: true) == nil,
+              "a missing phone must not switch to the Mac's folder")
+        check(MacLocalBuildSteps.previewFolder(support: root, active: nil, phoneKey: nil, macChat: false) == nil,
+              "no implicit workspace for external callers")
+        let active = root.appendingPathComponent("device")
+        check(MacLocalBuildSteps.previewFolder(support: root, active: active, phoneKey: "paired", macChat: true) == active,
+              "keep the existing device's workspace")
+        check(!MacLocalBuildSteps.ready(ws), "fresh user needs workspace setup")
+        try! FileManager.default.createDirectory(at: ws.appendingPathComponent("pylib"), withIntermediateDirectories: true)
+        check(!MacLocalBuildSteps.ready(ws), "an empty folder is not an SDK")
+        for name in ["build", "pylib/violet.py", "Cargo.toml"] { try! Data("sdk".utf8).write(to: ws.appendingPathComponent(name)) }
+        check(MacLocalBuildSteps.ready(ws), "reuse a prepared workspace")
         check(Gate.inkling(macReady: false, macStarting: false, serverReady: true, serverStarting: false) == .ready,
               "the Mac's own start failed but the server came up since (the emulator's agent): the chat answers")
         check(Gate.inkling(macReady: false, macStarting: false, serverReady: false, serverStarting: true) == .starting, "server starting")

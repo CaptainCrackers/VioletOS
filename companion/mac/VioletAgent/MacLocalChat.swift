@@ -28,7 +28,21 @@ enum MacLocalChatRule {
 
 /// A build asked for in the Mac's chat: the workspace is made first when it is not here.
 enum MacLocalBuildSteps {
-    static func needsWorkspace(exists: Bool) -> Bool { !exists }
+    // A directory alone can be left by chat or an interrupted setup.
+    static func ready(_ folder: URL) -> Bool {
+        let fm = FileManager.default
+        return ["build", "pylib/violet.py", "Cargo.toml"].allSatisfy {
+            fm.isReadableFile(atPath: folder.appendingPathComponent($0).path)
+        }
+    }
+
+    // A session without a paired device gets an app-owned workspace. Never
+    // create a folder chosen by a model, or redirect an existing device session.
+    static func previewFolder(support: URL, active: URL?, phoneKey: String?, macChat: Bool) -> URL? {
+        if let active { return active }
+        guard macChat, phoneKey == nil else { return nil }
+        return support.appendingPathComponent("mac-builds/preview", isDirectory: true)
+    }
 }
 
 /// What the owner reads. A phone is named nowhere here: none is needed to chat.

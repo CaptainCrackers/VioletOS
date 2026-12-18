@@ -1141,9 +1141,9 @@ final class HostModel: ObservableObject {
         // the workspace first: a fresh profile (no phone, Voice off) has none until a build makes it
         Task { @MainActor [weak self, weak builder] in
             guard let self, let builder, self.macBuilder?.builder === builder else { return }
-            if MacLocalBuildSteps.needsWorkspace(exists: FileManager.default.fileExists(atPath: workspace.path)) {
+            if !MacLocalBuildSteps.ready(workspace) {
                 events.progress("Preparing the app workspace…")
-                guard await tenant.workspaceForBuild() else {
+                guard await tenant.workspaceForBuild(), MacLocalBuildSteps.ready(workspace) else {
                     self.log("Mac chat local builder: the app workspace could not be prepared")
                     self.macBuilderEvents?.done(false, "The app workspace could not be prepared on this Mac. Try again.")
                     return

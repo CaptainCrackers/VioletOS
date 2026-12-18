@@ -29,4 +29,32 @@ final class HostBuildServices: ObservableObject {
         if !ok { warming = nil }
         return ok
     }
+
+    private var preparingPreview: Task<Bool, Never>?
+
+    @MainActor func preparePreview(host: HostModel, folder: URL) async -> Bool {
+        if let tenant = host.tenants.values.first(where: { $0.workspace.standardizedFileURL == folder.standardizedFileURL }) {
+            return await tenant.workspaceForBuild()
+        }
+        let root = AgentIsolation.macBuildsDirectory(support: host.support)
+        guard folder.standardizedFileURL == root.appendingPathComponent("preview", isDirectory: true).standardizedFileURL,
+              root.resolvingSymlinksInPath().path == host.support.resolvingSymlinksInPath().appendingPathComponent("mac-builds").path,
+              (try? FileManager.default.destinationOfSymbolicLink(atPath: folder.path)) == nil
+        else { return false }
+        if let preparingPreview { return await preparingPreview.value }
+        let task = Task {
+            guard await self.warm(repo: host.repo, template: host.workspaceTemplate,
+                                  log: host.support.appendingPathComponent("workspace-setup.log")) else { return false }
+            let tc = HermeticToolchain.shared
+            guard let python = tc.python(fallbackRepo: host.repo) else { return false }
+            let env = tc.buildEnvironment(base: AgentSetupTool.withoutChariot(ProcessInfo.processInfo.environment),
+                                          workspace: folder, support: host.support)
+            return await AgentSetupTool.run(python, [host.repo.appendingPathComponent("tools/agent_build.py").path,
+                "clone", host.workspaceTemplate.path, folder.path],
+                log: host.support.appendingPathComponent("preview-workspace.log"), environment: env)
+        }
+        preparingPreview = task
+        defer { preparingPreview = nil }
+        return await task.value
+    }
 }
