@@ -31,6 +31,9 @@ struct OnboardingRecord: Codable, Equatable {
     var connectBannerDismissed = false
     /// Voice was ticked at setup: the speech models were asked for, whatever the brain (nil: set up before Voice was a choice)
     var voice: Bool?
+    /// the setup screen's ticks before Continue, so a quit and relaunch keeps them
+    var draftVoice: Bool?
+    var draftBrain: SetupPlan.Brain?
 
     init() {}
 
@@ -43,6 +46,8 @@ struct OnboardingRecord: Codable, Equatable {
         acknowledged = try c.decodeIfPresent(Int.self, forKey: .acknowledged) ?? 0
         connectBannerDismissed = try c.decodeIfPresent(Bool.self, forKey: .connectBannerDismissed) ?? false
         voice = try c.decodeIfPresent(Bool.self, forKey: .voice)
+        draftVoice = try? c.decodeIfPresent(Bool.self, forKey: .draftVoice)
+        draftBrain = try? c.decodeIfPresent(SetupPlan.Brain.self, forKey: .draftBrain)
     }
 
     /// Where setup ends: a new chat with Preview beside it, never the pairing page (the banner leads there).
@@ -356,7 +361,7 @@ struct SetupPlan: Equatable {
     var chatGPTPicked: Bool = false
 
     /// The Brain column: a straight choice of three.
-    enum Brain: Equatable, CaseIterable { case inkling, chatGPT, both }
+    enum Brain: String, Codable, Equatable, CaseIterable { case inkling, chatGPT, both }
     var brain: Brain { inklingOn ? (chatGPTPicked ? .both : .inkling) : .chatGPT }
     mutating func pick(_ choice: Brain) {
         inkling = choice != .chatGPT
@@ -452,8 +457,9 @@ struct SetupPlan: Equatable {
         }
     }
 
-    /// Continue: Inkling picked, or ChatGPT/Both picked and signed in.
-    var canContinue: Bool { chatGPT != .waiting && (brain == .inkling || chatGPT.signedIn) }
+    /// Continue: Inkling picked, or ChatGPT/Both picked and signed in. Where ChatGPT cannot be had at all, the
+    /// owner goes on with no brain and the app explains: setup is never a dead end.
+    var canContinue: Bool { chatGPT != .waiting && (brain == .inkling || chatGPT.signedIn || chatGPT == .unavailable) }
 
     // the screen's words
     static let title = "Set up your Violet"
@@ -500,9 +506,9 @@ struct SetupPlan: Equatable {
     enum ChatGPTButton: Equatable { case signIn, cancel, none }
     var chatGPTButton: ChatGPTButton {
         switch chatGPT {
-        case .unavailable, .signedIn, .unknown: return .none
+        case .unavailable, .signedIn: return .none
         case .waiting: return .cancel
-        case .signedOut, .didNotFinish: return .signIn
+        case .signedOut, .didNotFinish, .unknown: return .signIn
         }
     }
     /// the same words as the ChatGPT button in Settings → Models

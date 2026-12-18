@@ -298,6 +298,15 @@ struct OnboardingHost {
               "Voice unticked, Inkling kept: only Inkling is asked for, never the speech queue")
         check(SetupPlan.installRequest([.speechStack, .inkling]) == .both && SetupPlan.installRequest([.speechStack]) == .one("voice-vad")
               && SetupPlan.installRequest([]) == .none, "both: one queue; Voice alone: Speech; ChatGPT alone: nothing")
+        do {
+            var draft = OnboardingRecord(); draft.draftVoice = false; draft.draftBrain = .both
+            let back = try? JSONDecoder().decode(OnboardingRecord.self, from: JSONEncoder().encode(draft))
+            check(back?.draftVoice == false && back?.draftBrain == .both, "setup ticks survive a quit and relaunch")
+            var small = SetupPlan.defaults(mac: MacFacts(appleSilicon: true, memoryBytes: 16 * gb, freeBytes: 400_000_000_000), chatGPT: .unknown)
+            check(small.chatGPTButton == .signIn, "ChatGPT not yet known: sign-in still offered")
+            small.chatGPT = .unavailable
+            check(small.canContinue && small.path == nil, "no Inkling and no ChatGPT: continue with no brain, never a dead end")
+        }
         plan.voice = true
         check(plan.voiceOn && plan.installs == [.speechStack, .inkling] && plan.totalLine == "Total download: 21.2 GB",
               "Voice and Inkling: the environment counted once")
