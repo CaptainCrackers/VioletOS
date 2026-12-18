@@ -373,7 +373,8 @@ struct SetupPlan: Equatable {
 
     /// Speech alone: its files and the installer's reserve.
     static let speechRoomBytes = ModelInstallCatalog.estimatedSpeechBytes + MacGuidance.reserveBytes
-    static let voiceSize = MacGuidance.size(ModelInstallCatalog.estimatedSpeechBytes)
+    /// each card's own weights; the Python environment both start from is counted once, in the total
+    static let voiceSize = MacGuidance.size(ModelInstallCatalog.estimatedSpeechWeightsBytes)
     static let inklingSize = MacGuidance.size(ModelInstallCatalog.estimatedInklingBytes)
 
     private static func gb(_ bytes: Int64) -> Int { Int(bytes / 1_000_000_000) }
@@ -408,9 +409,7 @@ struct SetupPlan: Equatable {
 
     /// Inkling as it stands: ticked and possible here.
     var inklingOn: Bool { inkling && inklingFit.ok }
-    /// Inkling runs on the speech models' tools, so with Inkling on Voice is on and cannot be unticked.
-    var voiceLocked: Bool { inklingOn }
-    var voiceOn: Bool { voiceLocked || (voice && voiceFit.ok) }
+    var voiceOn: Bool { voice && voiceFit.ok }
 
     /// What Continue downloads. Nothing of Voice when it is unticked; nothing already on this Mac.
     var installs: Set<ModelInstallUnit> {
@@ -421,7 +420,13 @@ struct SetupPlan: Equatable {
         return units
     }
 
-    var totalBytes: Int64 { installs.reduce(0) { $0 + MacGuidance.bytes($1) } }
+    /// The weights of each pick, and the Python environment once when either is picked.
+    var totalBytes: Int64 {
+        guard !installs.isEmpty else { return 0 }
+        return ModelInstallCatalog.estimatedEnvironmentBytes
+            + (installs.contains(.speechStack) ? ModelInstallCatalog.estimatedSpeechWeightsBytes : 0)
+            + (installs.contains(.inkling) ? ModelInstallCatalog.estimatedInklingBytes : 0)
+    }
     var totalLine: String {
         installs.isEmpty ? "Nothing to download" : "Total download: \(MacGuidance.size(totalBytes))"
     }
@@ -440,10 +445,10 @@ struct SetupPlan: Equatable {
 
     // the screen's words
     static let title = "Set up your Violet"
-    static let subtitle = "Applies to your Violet phone and the Violet Mac app."
+    static let subtitle = "Violet uses your Mac to power its voice and chat."
     static let voiceTitle = "Local"
     static let voiceWhat = "Fast, local, real-time voice."
-    static let inklingWhat = "Answers on this Mac, private, no account."
+    static let inklingWhat = "Local voice and text."
     /// the speech models Voice downloads, and what each does
     static let speechModels: [(name: String, does: String)] = [
         ("Silero VAD", "hears when you speak"),
@@ -452,8 +457,6 @@ struct SetupPlan: Equatable {
         ("Smart-Turn", "knows when you stop talking"),
         ("Phonon TTS", "speaks the answer"),
     ]
-    /// said only when the owner tries to untick Voice while Inkling is ticked
-    static let voiceLockedWhy = "Inkling runs on the setup Voice installs, so Voice stays on with Inkling. Pick ChatGPT to leave it off."
 
     /// Said only when something is wrong: why it doesn't fit (nil when it fits or is already here).
     func fitProblem(_ fit: Fit) -> String? {
@@ -469,8 +472,8 @@ struct SetupPlan: Equatable {
         }
     }
 
-    static let chatGPTWhat = "Your ChatGPT account."
-    static let bothWhat = "Inkling on this Mac, ChatGPT for harder tasks."
+    static let chatGPTWhat = "ChatGPT voice and text."
+    static let bothWhat = "Local Inkling by default, ChatGPT for harder tasks."
 
     var chatGPTLine: String {
         switch chatGPT {

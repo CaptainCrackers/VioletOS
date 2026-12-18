@@ -59,8 +59,8 @@ enum MacLocalModels {
         guard speechEnabled else { return .refuse(switchedOff) }
         switch unit {
         case .inkling:
+            // Inkling runs on the Python environment, not on the speech weights.
             if !inklingInstalled { return .refuse(installInkling) }
-            if !speechInstalled { return .refuse(installSpeech) }
             return .start(startingInkling)
         case .speechStack:
             return speechInstalled ? .start(startingSpeech) : .refuse(installSpeech)

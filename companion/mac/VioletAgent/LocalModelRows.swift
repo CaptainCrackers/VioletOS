@@ -157,8 +157,8 @@ extension ModelRowItem {
     /// row holds Install.
     func face(_ actions: LocalModelsViewActions) -> ModelRowFace {
         let face = plainFace(actions)
-        guard needsSpeech, face.button?.starts == true else { return face }
-        return ModelRowFace(line: purpose, word: Self.needsSpeechWord, spoken: Self.needsSpeechWord)
+        // Inkling runs on the Python environment, not the speech weights: nothing holds its Start back.
+        return face
     }
 
     static let needsSpeechWord = "Needs Speech"
@@ -367,7 +367,6 @@ struct ModelRows {
                              locomoInstalling: locomoInstalling, speechDependencyWait: speechDependencyWait)
         let speech = entries.filter { Self.isSpeechPart($0) }
         let speechUnit = rows.speechItem(speech)
-        let speechMissing = speechUnit.map(Self.notInstalled) ?? false
         var out: [ModelRowItem] = []
         var speechPlaced = false
         for entry in entries {
@@ -377,7 +376,6 @@ struct ModelRows {
                 speechPlaced = true
             } else {
                 var item = rows.item(for: entry)
-                item.needsSpeech = speechMissing && entry.id == "inkling-llm"
                 out.append(item)
             }
         }

@@ -299,7 +299,7 @@ struct PairingGuide: View {
             switch mode {
             case .showCode:
                 PairingCode(host: host, preview: preview)
-                Text("On your Violet, open Agent and choose Scan the Mac’s code. Or use the Mac camera to scan the code on your phone.")
+                Text("On your Violet, open Agent and choose Scan the Mac’s code. Or use the Mac camera to scan the code on your phone. The code works once.")
                     .font(Violet.text(13.5)).foregroundStyle(Violet.inkSoft)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
@@ -343,12 +343,6 @@ private struct PairingCode: View {
             }
             .frame(width: 236, height: 236)
             .animation(.easeOut(duration: 0.25), value: code)
-
-            if code != nil && !relayDown && host.pairingError == nil {
-                Text("On your phone, open Agent and tap Scan the Mac’s code. The code works once.")
-                    .font(Violet.text(13)).foregroundStyle(Violet.inkSoft)
-                    .multilineTextAlignment(.center).frame(maxWidth: 320)
-            }
 
             if let error = host.pairingError {
                 Text(error).font(Violet.text(13)).foregroundStyle(Violet.ink)

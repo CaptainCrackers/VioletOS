@@ -170,7 +170,6 @@ struct OnboardingView: View {
     /// the user asked to connect ChatGPT: setup ends when it is signed in
     @State private var connecting = false
     /// the owner tried to untick Voice while Inkling is ticked: say why, until Inkling is touched
-    @State private var lockSaid = false
 
     private var chatGPT: ChatGPTState {
         if !MacChat.available { return .unavailable }
@@ -203,11 +202,11 @@ struct OnboardingView: View {
             HStack(alignment: .top, spacing: 12) {
                 column("Voice") {
                     option(title: SetupPlan.voiceTitle, size: SetupPlan.voiceSize,
-                           line: plan.fitProblem(plan.voiceFit) ?? (lockSaid && plan.voiceLocked ? SetupPlan.voiceLockedWhy : nil),
+                           line: plan.fitProblem(plan.voiceFit),
                            what: SetupPlan.voiceWhat,
                            on: plan.voiceOn, enabled: plan.voiceFit.ok && plan.chatGPT != .waiting,
                            problem: !plan.voiceFit.ok) {
-                        if plan.voiceLocked { lockSaid = true } else { onboarding.voiceTick = !plan.voiceOn }
+                        onboarding.voiceTick = !plan.voiceOn
                     }
                     VStack(alignment: .leading, spacing: 4) {
                         ForEach(SetupPlan.speechModels, id: \.name) { model in
@@ -354,7 +353,7 @@ struct OnboardingView: View {
             Button {
                 var swap = Transaction()
                 swap.disablesAnimations = true
-                withTransaction(swap) { lockSaid = false; onboarding.brainPick = choice }
+                withTransaction(swap) { onboarding.brainPick = choice }
             } label: {
                 HStack(alignment: .top, spacing: 10) {
                     Image(systemName: picked ? "largecircle.fill.circle" : "circle")

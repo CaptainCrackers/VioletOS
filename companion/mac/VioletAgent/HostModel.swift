@@ -1601,11 +1601,12 @@ final class HostModel: ObservableObject {
     func startLocalModelsIfWanted() {
         guard !madeUpRun else { return }
         let here = localInstalled
-        guard macWantsLocalModels(canStart: LocalModelStartup.canStart(
-            snapshot: modelInstallSnapshot, speechInstalled: here.speech, inklingInstalled: here.inkling)) else { return }
+        // Inkling starts from the Python environment, not from the speech weights: each starts when it is here.
+        guard (here.inkling || here.speech), !LocalModelStartup.hasPendingInstall(modelInstallSnapshot),
+              macWantsLocalModels(canStart: true) else { return }
         // a start that failed is not tried again by itself: the row says why, and Start is the owner's
-        if MacLocalModels.startsByItself(wanted: true, lastStartFailed: macModels.inklingFailure != nil) { macModels.startInkling() }
-        if MacLocalModels.startsByItself(wanted: true, lastStartFailed: macModels.speechFailed) { macModels.startSpeech() }
+        if here.inkling, MacLocalModels.startsByItself(wanted: true, lastStartFailed: macModels.inklingFailure != nil) { macModels.startInkling() }
+        if here.speech, MacLocalModels.startsByItself(wanted: true, lastStartFailed: macModels.speechFailed) { macModels.startSpeech() }
     }
 
     /// The Start button, on this Mac: what it answers, and the start itself when it may.
