@@ -60,6 +60,11 @@ enum ChatSendRouterHost {
         precondition(MissionPage(id: page.id("key")) == page)
         precondition(MissionPage(id: "catalog/os/key")?.page == 0)
         precondition(MissionPage(id: "catalog/") == nil)
+        // the keys under a page lead somewhere or are not there
+        precondition(MissionPage.keys(page: 0, of: 1) == (false, nil), "one page: no keys")
+        precondition(MissionPage.keys(page: 0, of: 3) == (false, "More missions"), "the first page has no way back")
+        precondition(MissionPage.keys(page: 1, of: 3) == (true, "More missions"))
+        precondition(MissionPage.keys(page: 2, of: 3) == (true, "Back to first"), "the last page leads to the first, and says so")
         precondition(MissionPage(id: "catalog/apps/key/-1") == nil)
         precondition(MissionPage(id: "catalog/apps/key/9999999999999999999999") == nil)
         precondition(MissionQuery.parse("Give me some app missions") == .apps)

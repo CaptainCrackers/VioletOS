@@ -799,5 +799,11 @@ struct MissionPage: Equatable {
     }
 
     static func pageCount(_ count: Int) -> Int { max(1, (count + size - 1) / size) }
+
+    /// The keys under a page of choices, each there only when it leads somewhere: back when a page comes before
+    /// this one, and on when there is more than one page (from the last page it leads to the first, and says so).
+    static func keys(page: Int, of pages: Int) -> (back: Bool, on: String?) {
+        (pages > 1 && page > 0, pages > 1 ? (page + 1 < pages ? "More missions" : "Back to first") : nil)
+    }
     func offset(in count: Int) -> Int { (page % Self.pageCount(count)) * Self.size }
 }

@@ -697,13 +697,17 @@ struct MissionChoices: View {
     }
 
     @ViewBuilder private func controls(page: Int, count: Int) -> some View {
-        if count > 1 {
+        // (a key is there only when it leads somewhere: no way back on the first page, none at all with one page)
+        let keys = MissionPage.keys(page: page, of: count)
+        if let on = keys.on {
             HStack(spacing: 8) {
-                Button { browsing = page - 1 } label: { Image(systemName: "chevron.left") }
-                    .buttonStyle(RoundKey(dark: false, size: 30)).disabled(page == 0)
-                    .accessibilityLabel("Previous missions")
+                if keys.back {
+                    Button { browsing = page - 1 } label: { Image(systemName: "chevron.left") }
+                        .buttonStyle(RoundKey(dark: false, size: 30))
+                        .accessibilityLabel("Previous missions")
+                }
                 Text("\(page + 1) of \(count)").font(Violet.text(12).monospacedDigit()).foregroundStyle(Violet.inkSoft)
-                Button(page + 1 < count ? "More missions" : "Back to first") { browsing = (page + 1) % count }
+                Button(on) { browsing = (page + 1) % count }
                     .buttonStyle(Pill(height: 32))
             }.fixedSize()
         }
