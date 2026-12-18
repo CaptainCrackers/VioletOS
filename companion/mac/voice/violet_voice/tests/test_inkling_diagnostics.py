@@ -178,6 +178,9 @@ class SpokenReplyTests(unittest.TestCase):
                 return "".join(chr(t) for t in ids)
 
         class Handler:
+            def do_GET(self):
+                pass
+
             def do_POST(self):
                 pass
 
@@ -190,6 +193,8 @@ class SpokenReplyTests(unittest.TestCase):
                 return dict(text=self.tokenizer.apply_chat_template([]))
 
             def execute(self, plan):
+                if hasattr(self, "run"):
+                    return self.run(plan)
                 return "buffered"
 
         def sse_events(result, include_usage=True):
@@ -200,8 +205,49 @@ class SpokenReplyTests(unittest.TestCase):
         base = SimpleNamespace(parse_completion=lambda text, tools, **kw: dict(content=text, finish_reason="stop"), Handler=Handler,
                                sse_events=sse_events, MODEL_ID="flint", NATIVE_CHUNK=65536, AdapterError=RuntimeError)
         adapter = SimpleNamespace(InklingBackend=InklingBackend, base=base)
+        class Session:
+            def request(self, payload):
+                raise RuntimeError("worker failed")
+        adapter.NativeSession = Session
+        adapter.AdapterError = RuntimeError
+        _patch_worker_diagnostics(adapter)
         _patch_spoken_replies(adapter)
         return adapter, InklingBackend(), seen, ANSWER
+
+    def test_batch_retry(self):
+        for mode in ("success", "twice", "partial", "other", "cancel"):
+            with self.subTest(mode=mode):
+                adapter, backend, seen, _ = self.adapter()
+                backend.command = ["nano", "--context", "32768", "--knob", "batch=1024"]
+                backend.closed = False
+                calls = []
+
+                def run(plan):
+                    calls.append(backend.command[-1])
+                    self.assertIsNone(adapter.violet_diagnostics["code"])
+                    self.assertEqual(plan["violet_payload"]["messages"], ["full prompt"])
+                    if len(calls) == 2 and mode == "success":
+                        return "ok"
+                    if mode == "other":
+                        raise RuntimeError("unrelated")
+                    plan["violet_sent"] = mode == "partial"
+                    backend.closed = mode == "cancel"
+                    worker = adapter.NativeSession()
+                    worker._diagnostic_tail = OOM_LINE.encode()
+                    worker.request({})
+
+                backend.run = run
+                plan = backend.prepare({"messages": ["full prompt"]})
+                if mode == "success":
+                    self.assertEqual(backend.execute(plan), "ok")
+                    self.assertEqual(backend.command, ["nano", "--context", "32768", "--knob", "batch=512"])
+                else:
+                    with self.assertRaises(RuntimeError):
+                        backend.execute(plan)
+                twice = mode in ("success", "twice")
+                self.assertEqual(calls, ["batch=1024", "batch=512"] if twice else ["batch=1024"])
+                error = None if mode in ("success", "other") else "metal_out_of_memory"
+                self.assertEqual(adapter.violet_diagnostics["code"], error)
 
     def test_none_prefills_the_answer_and_the_parser_gets_it_back(self):
         adapter, backend, seen, answer = self.adapter()

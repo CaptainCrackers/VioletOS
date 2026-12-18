@@ -43,7 +43,17 @@ def _patch_quantized_knobs(inkling_adapter) -> None:
     inkling_adapter.native_command = patched_native_command
 
 
+# The pinned adapter passes CHUNK to nano as its native prefill batch.
+# This leaves both the context window and generation budget intact.
+DEFAULT_BATCH = 1024
+FALLBACK_BATCH = 512
 METAL_OOM_MESSAGE = "Inkling ran out of GPU memory (Metal: Insufficient Memory)."
+
+
+def _report_oom(adapter):
+    state = adapter.violet_diagnostics
+    state.update(error=METAL_OOM_MESSAGE, code="metal_out_of_memory")
+    print(json.dumps(dict(event="runtime_error", **state)), flush=True)
 
 
 def _patch_worker_diagnostics(adapter) -> None:
@@ -52,6 +62,8 @@ def _patch_worker_diagnostics(adapter) -> None:
     original_request = session.request
     original_get = adapter.base.Handler.do_GET
     state = {"error": None, "code": None}
+    adapter.violet_diagnostics = state
+    adapter.violet_request = threading.local()
 
     # Drain native stderr continuously into a bounded tail. The upstream
     # tempfile otherwise grows for the lifetime of a resident worker.
@@ -133,8 +145,12 @@ def _patch_worker_diagnostics(adapter) -> None:
             if (getattr(self, "_diagnostic_oom", False)
                     or b"kIOGPUCommandBufferCallbackErrorOutOfMemory" in diagnostic
                     or b"Metal: Insufficient Memory" in diagnostic):
-                state.update(error=METAL_OOM_MESSAGE, code="metal_out_of_memory")
-                print(json.dumps(dict(event="runtime_error", **state)), flush=True)
+                # The Mac polls this state even during generation. Don't report a
+                # terminal failure while execute() can still recover the request.
+                if getattr(adapter.violet_request, "active", False):
+                    adapter.violet_request.oom = True
+                else:
+                    _report_oom(adapter)
                 raise adapter.AdapterError(METAL_OOM_MESSAGE, 502) from None
             raise
         state.update(error=None, code=None)
@@ -221,22 +237,38 @@ def _patch_spoken_replies(adapter) -> None:
         handler.wfile.flush()
 
     def execute(self, plan):
-        """A native worker left idle for a minute or so answers its next forward with NonFiniteLogits and ends
-        (clients got a 502, e.g. the voice server's "Inkling startup check failed; retrying with a fresh
-        worker"). The request is run once more on a fresh worker here, so no client sees that failure."""
+        # Retry only before any output reaches the user. The failed worker
+        # has already been aborted, so prepare must rebuild the full prefix.
+        request = adapter.violet_request
         adapter.violet_stale_worker = False
+        request.active, request.oom = True, False
         try:
-            return execute_once(self, plan)
-        except BaseException:
-            if not getattr(adapter, "violet_stale_worker", False) or plan.get("violet_retried") \
-                    or not isinstance(plan.get("violet_payload"), dict) or self.closed:
-                raise
-            print(json.dumps(dict(event="stale_worker_retry")), flush=True)
-            again = prepare(self, dict(plan["violet_payload"]))
-            again["violet_retried"] = True
-            if plan.get("violet_stream") is not None:
-                again["violet_stream"] = plan["violet_stream"]
-            return execute_once(self, again)
+            try:
+                return execute_once(self, plan)
+            except Exception:
+                if self.closed or plan.get("violet_sent") or not isinstance(plan.get("violet_payload"), dict):
+                    raise
+                if request.oom:
+                    knob = f"batch={DEFAULT_BATCH}"
+                    if knob not in self.command:
+                        raise
+                    self.command = [f"batch={FALLBACK_BATCH}" if arg == knob else arg for arg in self.command]
+                    print(json.dumps(dict(event="inkling_batch_retry", batch=FALLBACK_BATCH)), flush=True)
+                elif adapter.violet_stale_worker:
+                    print(json.dumps(dict(event="stale_worker_retry")), flush=True)
+                else:
+                    raise
+                request.oom = False
+                again = prepare(self, dict(plan["violet_payload"]))
+                if plan.get("violet_stream") is not None:
+                    again["violet_stream"] = plan["violet_stream"]
+                return execute_once(self, again)
+        except Exception:
+            if request.oom:
+                _report_oom(adapter)
+            raise
+        finally:
+            request.active = False
 
     def execute_once(self, plan):
         handler = plan.get("violet_stream")
@@ -282,6 +314,7 @@ def _patch_spoken_replies(adapter) -> None:
                 text = self.tokenizer.decode(visible, skip_special_tokens=False, clean_up_tokenization_spaces=False)
                 ready = text.rstrip("\ufffd")  # a character still split across tokens waits
                 if len(ready) > len(sent):
+                    plan["violet_sent"] = True
                     send(handler, result_id, ready[len(sent):])
                     sent = ready
                 if eos or len(generated) >= budget:
@@ -374,6 +407,7 @@ def main() -> None:
     sys.path.insert(0, str(adapter_path.parent))
     import inkling_adapter
 
+    inkling_adapter.CHUNK = DEFAULT_BATCH
     _patch_quantized_knobs(inkling_adapter)
     _patch_worker_diagnostics(inkling_adapter)
     _patch_spoken_replies(inkling_adapter)
