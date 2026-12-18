@@ -89,12 +89,12 @@ struct ModelsGitHubRow: View {
                         } message: {
                             Text(GitHubWords.disconnectDetail)
                         }
+                } else if let button = card.button {
+                    // on the right, where Disconnect sits, so the key does not jump when the state changes
+                    Button(button, action: account.press).buttonStyle(Pill(kind: .dark, height: 34)).fixedSize()
+                        .disabled(preview)
+                        .accessibilityIdentifier("models.connect_github")
                 }
-            }
-            if let button = card.button, button != GitHubWords.disconnect {
-                Button(button, action: account.press).buttonStyle(Pill(kind: .dark, height: 34))
-                    .disabled(preview)
-                    .accessibilityIdentifier("models.connect_github")
             }
         }
         .padding(.horizontal, ModelsLayout.inset)
