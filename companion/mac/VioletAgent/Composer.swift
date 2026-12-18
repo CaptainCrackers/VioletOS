@@ -134,6 +134,8 @@ struct Composer: View {
     var stop: (() -> Void)? = nil
     /// said beside the files added to a message (a chat that reads only what is added to it)
     var fileNote: String? = nil
+    /// an earlier chat's page: live voice takes this chat up first, so what is said lands in it
+    var takeUp: (() -> Void)? = nil
 
     private var empty: Bool { draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && files.isEmpty }
 
@@ -300,7 +302,7 @@ struct Composer: View {
             // voice chat while the composer is empty; send as soon as there is something to send
             Button {
                 VoiceChat.log("key: empty=\(empty) stop=\(stop != nil) canCompose=\(state.canCompose) dictating=\(dictation.listening)")
-                if empty, let stop { stop() } else if empty { voice.start() } else { send() }
+                if empty, let stop { stop() } else if empty { takeUp?(); voice.start() } else { send() }
             } label: {
                 // voice chat wears the same five bars as dictation; send is an arrow; a reply being written, a square
                 if empty, stop != nil { Image(systemName: "stop.fill").transition(.opacity) }

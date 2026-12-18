@@ -424,6 +424,15 @@ struct AgentShell<PhonePage: View>: View {
         }
         .onChange(of: router.pending) { _, request in go(request) }
         .onChange(of: phonePanel) { _, now in router.panel = now }
+        // talking, you open an earlier chat: the talk goes with you, so what you say lands in the chat on screen
+        .onChange(of: place) { _, now in
+            guard case .chat(let id) = now, VoiceChat.shared.on, actions.reopen != nil,
+                  let record = chats.chats.first(where: { $0.id == id }) else { return }
+            VoiceChat.log("live: follows the opened chat \(id.uuidString.prefix(8))")
+            VoiceChat.shared.end()
+            resumeChat(record)
+            VoiceChat.shared.start()
+        }
         .onChange(of: state.canCompose) { _, ready in
             if ready && !firstTurnFailed { sendFirstTurn() }
         }
@@ -943,6 +952,8 @@ struct AgentShell<PhonePage: View>: View {
         let resume = { resumeChat(record) }
         // (Try again on a card in an earlier chat says so when it cannot start, as in the current one)
         a.retryBuild = { id in resume(); return retry(id) }
+        // live voice started here talks in this chat, not in the one the engine last held
+        a.takeUp = resume
         // a file added here is copied into this chat's own folder, when this chat's model reads files
         let attachNow = actions.attachNow
         let local = host.answersLocally(chatsModel: chats.file(record.id.uuidString.lowercased())?.model)
