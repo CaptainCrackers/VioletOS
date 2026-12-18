@@ -143,7 +143,7 @@ struct AgentScreen: View {
                     HomeRing(draft: draft, voiceMode: voice.on ? ringMode : nil,
                              listening: dictation.listening || !state.heard.isEmpty,
                              pulse: state.heard.count + voice.spoken,
-                             level: voice.on && voice.phase == .listening ? voice.ears.level : (dictation.listening ? dictation.level : nil),
+                             level: voice.on && voice.phase == .listening ? voice.level : (dictation.listening ? dictation.level : nil),
                              engine: presence)
                         .frame(width: 112, height: 112)
                     // O(1) width breakpoint instead of ViewThatFits re-measuring 4 font sizes on every glide frame
@@ -382,7 +382,7 @@ struct AgentScreen: View {
                     if voice.on {
                         // it grows where it stands (Codex's orb: from 12% on a spring), it does not fly in
                         AgentRing(mode: ringMode, pulse: (state.streaming?.count ?? 0) + voice.spoken,
-                                  level: voice.phase == .listening ? voice.ears.level : nil, engine: presence)
+                                  level: voice.phase == .listening ? voice.level : nil, engine: presence)
                             .frame(width: 112, height: 112)
                             .frame(maxWidth: .infinity)
                             .transition(.scale(scale: 0.12).combined(with: .opacity)
@@ -519,7 +519,7 @@ struct AgentScreen: View {
     }
 
     /// what you are saying in voice chat, before it is sent
-    private var saying: String { voice.on ? voice.ears.text.trimmingCharacters(in: .whitespaces) : "" }
+    private var saying: String { voice.on ? voice.said.trimmingCharacters(in: .whitespaces) : "" }
 
     private func replyMark(current: Bool) -> some View {
         ReplyMark(current: current, mode: ringMode, pulse: (state.streaming?.count ?? 0) + voice.spoken,

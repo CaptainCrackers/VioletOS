@@ -238,6 +238,8 @@ final class HostModel: ObservableObject {
             if self.modelActionMessage == MacLocalModels.startingSpeech, self.macModels.speech != .starting { self.modelActionMessage = nil }
             self.refreshLocalModels()
             self.objectWillChange.send()
+            // the waveform key's voice server waits, started, so a press listens at once
+            MacLiveVoice.prewarm(self)
         }
         modelInstaller.onChange = { [weak self] snapshot in
             guard let self else { return }

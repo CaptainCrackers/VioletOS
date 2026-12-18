@@ -61,6 +61,10 @@ final class VoiceChat: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     @Published private(set) var liveHeard = ""
     /// what you are saying, as whichever ears are on hear it
     var said: String { live != nil ? liveHeard : ears.text }
+    /// the live microphone's loudness, 0…1
+    @Published private(set) var liveLevel: Double = 0
+    /// how loud you are, as whichever ears are on hear it
+    var level: Double { live != nil ? liveLevel : ears.level }
 
     func start() {
         guard phase == .off else { return }
@@ -81,6 +85,14 @@ final class VoiceChat: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
             self.phase = p == .off ? .listening : p
         }
         voice.onHeard = { [weak self] t in self?.liveHeard = t }
+        voice.onLevel = { [weak self, weak voice] l in
+            guard let self, let voice, self.live === voice else { return }
+            self.liveLevel = l
+        }
+        voice.onEnded = { [weak self, weak voice] in
+            guard let self, let voice, self.live === voice else { return }
+            self.end()
+        }
         voice.onSpoken = { [weak self] in self?.spoken += 1 }
         voice.onFailed = { [weak self, weak voice] why in
             guard let self, let voice, self.live === voice else { return }
@@ -98,6 +110,7 @@ final class VoiceChat: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         live?.end()
         live = nil
         liveHeard = ""
+        liveLevel = 0
         phase = .off
         pause?.cancel()
         waiting?.cancel()
@@ -220,6 +233,10 @@ protocol LiveVoice: AnyObject {
     var onHeard: (String) -> Void { get set }
     var onSpoken: () -> Void { get set }
     var onFailed: (String) -> Void { get set }
+    /// the microphone's loudness, 0…1, while it listens
+    var onLevel: (Double) -> Void { get set }
+    /// the talk ended without a fault (another chat, another brain, the Mac went to sleep)
+    var onEnded: () -> Void { get set }
     func start() -> Bool
     func end()
     func setMuted(_ on: Bool)
