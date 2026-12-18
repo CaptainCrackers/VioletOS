@@ -175,10 +175,11 @@ struct MacGuidance: Equatable {
         let memory = memoryGB > 0 ? "This Mac has \(memoryGB) GB of memory: " : ""
         // close to the limit whether or not the disk has room
         let runs = memoryGB == LocalSupport.memoryGB ? "\(memory)Inkling 2 Mini and Speech run here, close to the limit."
-                                   : "\(memory)Inkling 2 Mini and Speech both run here."
-        if let space { return "\(runs) \(space.sentence)" }
+                                   : memoryGB > 0 ? "This Mac has \(memoryGB) GB of memory." : ""
+        let lead = runs.isEmpty ? "" : runs + " "
+        if let space { return lead + space.sentence }
         if case .no(.disk(let free, let room)) = local {
-            return "\(runs) Local models need \(room) GB of free disk space. This Mac has \(free) GB free."
+            return lead + "Local models need \(room) GB of free disk space. This Mac has \(free) GB free."
         }
         return runs
     }

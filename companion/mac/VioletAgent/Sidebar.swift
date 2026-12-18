@@ -1059,6 +1059,11 @@ struct Sidebar: View {
                 }
             }
             .accessibilityIdentifier("sidebar.nav.apps")
+            row(selected: true, destination: .phone, action: {}) {
+                Image(systemName: "iphone").font(.system(size: 13)).frame(width: 16)
+                Text("Violet")
+            }
+            .accessibilityIdentifier("sidebar.nav.violet_tab")
             // Reserve space for history even on a short window with a long build queue.
             GeometryReader { space in
                 VStack(alignment: .leading, spacing: 0) {
@@ -1097,15 +1102,10 @@ struct Sidebar: View {
             if showBuyViolet {
                 row(selected: place == .buyViolet, action: { place = .buyViolet }) {
                     Image(systemName: "bag").font(.system(size: 13)).frame(width: 16)
-                    Text("Buy Violet")
+                    Text("Shop Violet")
                 }
                 .transition(.opacity)
             }
-            row(selected: true, destination: .phone, action: {}) {
-                Image(systemName: "iphone").font(.system(size: 13)).frame(width: 16)
-                Text("Violet")
-            }
-            .accessibilityIdentifier("sidebar.nav.violet_tab")
             row(selected: place == .settings, action: { place = .settings }) {
                 Image(systemName: "gearshape").font(.system(size: 13)).frame(width: 16)
                 Text("Settings")

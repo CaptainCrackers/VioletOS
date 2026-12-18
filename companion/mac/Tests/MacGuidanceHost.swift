@@ -208,7 +208,7 @@ struct MacGuidanceHost {
                 + row.instead("ChatGPT answers instead.")
         } else {
             let runs = row.memory == 32 ? "This Mac has 32 GB of memory: Inkling 2 Mini and Speech run here, close to the limit."
-                                        : "This Mac has \(row.memory) GB of memory: Inkling 2 Mini and Speech both run here."
+                                        : "This Mac has \(row.memory) GB of memory."
             pageWant = row.diskShort ? "\(runs) Local models need 24 GB of free disk space. This Mac has 9 GB free." : runs
         }
         same(page, pageWant, "\(row.name): Settings → Models")
@@ -274,7 +274,7 @@ struct MacGuidanceHost {
         same(big.tileLine(.local), "Needs 24 GB of free disk space. This Mac has 15 GB free.", "512 GB Mac, low disk: Local tile")
         same(big.summary(for: .chatGPT), "You get text and voice chat, answered by ChatGPT. Free some disk space to add the local models.",
              "512 GB Mac, low disk: the line under the tiles")
-        same(big.modelsPageLine(), "This Mac has 512 GB of memory: Inkling 2 Mini and Speech both run here. "
+        same(big.modelsPageLine(), "This Mac has 512 GB of memory. "
              + "Local models need 24 GB of free disk space. This Mac has 15 GB free.", "512 GB Mac, low disk: Settings → Models")
 
         let small = MacGuidance.check(MacFacts(appleSilicon: true, memoryBytes: 16 * gb, freeBytes: 400_000_000_000), chatGPT: .signedOut)
@@ -314,7 +314,7 @@ struct MacGuidanceHost {
         // a Mac with unusual memory is counted as it is sold
         check(MacGuidance.gigabytes(memory: 34_359_738_368) == 32 && MacGuidance.gigabytes(memory: 18 * gb) == 18, "memory in GB")
         let unknown = MacGuidance(support: .supported, chatGPT: .signedOut)
-        same(unknown.modelsPageLine(), "Inkling 2 Mini and Speech both run here.", "memory not known: nothing made up")
+        same(unknown.modelsPageLine(), "", "memory not known: nothing made up")
     }
 
     // MARK: room on the disk before a download starts
@@ -403,7 +403,7 @@ struct MacGuidanceHost {
         // the Models page line with what is still to install
         let mac = MacGuidance(support: .supported, memoryGB: 64, chatGPT: .signedOut)
         let short = MacGuidance.spaceRefusal(installing: [.inkling], snapshot: snapshot(.resumable), freeBytes: 9_000_000_000)
-        same(mac.modelsPageLine(space: short), "This Mac has 64 GB of memory: Inkling 2 Mini and Speech both run here. "
+        same(mac.modelsPageLine(space: short), "This Mac has 64 GB of memory. "
              + "Inkling 2 Mini needs 14 GB of free disk space. This Mac has 9 GB free.", "Settings → Models with a download that does not fit")
         check(figuresAreNamed(mac.modelsPageLine(space: short)), "and every figure there is named")
         check(!figuresAreNamed("Local models need 24 GB free. This Mac has 16 GB.") && !figuresAreNamed("Needs 32 GB. This Mac has 16 GB of memory."),

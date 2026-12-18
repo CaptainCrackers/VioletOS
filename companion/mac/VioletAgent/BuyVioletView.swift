@@ -42,7 +42,7 @@ struct BuyVioletPage: View {
     private var header: some View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("Buy Violet")
+                Text("Shop Violet")
                     .font(Violet.text(14).weight(.medium))
                     .foregroundStyle(Violet.ink)
                 Text(subtitle)
