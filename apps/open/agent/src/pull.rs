@@ -364,8 +364,25 @@ impl crate::Agent {
             }
             None => self.unlisted_card(),
         }
+        self.auto_accept_system();
         self.step_pull(Instant::now());
         self.say_card();
+    }
+
+    /// Settings › Agent › "Install system changes without asking" (off unless turned on): a
+    /// change to the running system the Mac lists is taken as if Install had been tapped, also
+    /// while the Mac still builds it. The owner is still asked about the Mac's key the first time
+    /// (`pull_enrolled`). One that failed is not taken again by itself, and a whole system
+    /// (`os_full`, which has no pulled card) always asks.
+    fn auto_accept_system(&mut self) {
+        if !self.auto_system {
+            return;
+        }
+        let ready = self.staged_offer.as_ref().is_some_and(|o| o.raw_kind == "os_overlay" && o.pull.as_ref().is_some_and(|c| c.phase == "ready"));
+        if ready {
+            println!("agent: a system change installs without asking (Settings)");
+            self.accept_pull();
+        }
     }
 
     /// The card's item again: the Mac's part is taken, the phone's stays.
@@ -1973,5 +1990,46 @@ mod tests {
         assert!(overlay_runs("enrolled=1 active=dots:3,home:7 rollbacks=0", "home", 7));
         assert!(!overlay_runs("enrolled=1 active=home:70 rollbacks=0", "home", 7));
         assert!(!overlay_runs("enrolled=1 active=none rollbacks=0", "home", 7));
+    }
+    /// Settings › Agent › "Install system changes without asking": off unless turned on.
+    #[test]
+    fn a_system_change_is_taken_without_a_tap_only_with_the_setting_on_and_a_whole_system_never() {
+        let accepts = |said: &[Value]| said.iter().filter(|m| m["t"] == "accept_offer").cloned().collect::<Vec<_>>();
+        // off, as it is unless the owner turned it on: the card waits for Install
+        let (mut a, rx, mut mac_s, ..) = connected_agent();
+        assert!(!a.auto_system);
+        a.on_json(list(&[item("O1", "os_overlay", None)]));
+        assert!(!a.staged_offer.as_ref().unwrap().accepted);
+        assert!(accepts(&drain_json(&rx, &mut mac_s)).is_empty());
+        assert_eq!(card(&a).phase, "ready");
+
+        // on: taken as if Install had been tapped, once
+        let (mut b, rx, mut mac_s, ..) = connected_agent();
+        b.auto_system = true;
+        b.on_json(list(&[item("O1", "os_overlay", None)]));
+        assert_eq!(accepts(&drain_json(&rx, &mut mac_s)), [json!({"t": "accept_offer", "offer_id": "O1", "kind": "os_overlay", "target_name": "dots"})]);
+        assert!(b.staged_offer.as_ref().unwrap().accepted);
+        assert_eq!(card(&b).phase, "accepted");
+        b.on_json(list(&[item("O1", "os_overlay", None)]));
+        assert!(accepts(&drain_json(&rx, &mut mac_s)).is_empty(), "the same list again asks for nothing more");
+
+        // an app's card is not a system change, and a whole system always asks
+        for listed in [item("A1", "app", None), json!({"offer_id": "S1", "kind": "os_full", "title": "System", "build": "ready"})] {
+            let (mut c, rx, mut mac_s, ..) = connected_agent();
+            c.auto_system = true;
+            c.on_json(list(&[listed]));
+            assert!(!c.staged_offer.as_ref().unwrap().accepted);
+            assert!(accepts(&drain_json(&rx, &mut mac_s)).is_empty());
+        }
+
+        // one that failed is not taken again by itself
+        let (mut d, rx, mut mac_s, ..) = connected_agent();
+        d.auto_system = true;
+        let mut failed = item("O2", "os_overlay", None);
+        failed["build"] = "failed".into();
+        d.on_json(list(&[failed.clone()]));
+        d.on_json(list(&[failed]));
+        assert!(accepts(&drain_json(&rx, &mut mac_s)).is_empty());
+        assert_eq!(card(&d).phase, "failed");
     }
 }

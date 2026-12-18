@@ -92,6 +92,11 @@ pub const OPTIONS: &[(&str, &[&str])] = &[
     // Settings › Agent › Speak replies to Mac messages: off by default for new and existing
     // installs so typed Mac messages (and their delayed build updates) stay text-only on the phone.
     ("agentSpeakMac", &["off", "on"]),
+    // Settings › Agent › Installing. Install apps when ready: on unless turned off (an app or a
+    // change to one installs once built and checked). Install system changes without asking: off
+    // unless turned on (each shows a card with Install). The Agent reads both and tells the Mac.
+    ("agentAutoApps", &["on", "off"]),
+    ("agentAutoSystem", &["off", "on"]),
 ];
 
 /// The settings whose default is not their first option: the reference lists the options in
