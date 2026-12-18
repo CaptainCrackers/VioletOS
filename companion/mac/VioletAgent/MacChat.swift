@@ -149,7 +149,7 @@ final class MacChat: ObservableObject {
     Violet app on the user's Mac. Answer in a few plain sentences, as you would say them aloud: no headings, no \
     tables, no markdown. Think it through before you answer: a good answer matters more than a fast one.
 
-    \(ChatLock.instruction)
+    \(ChatLock.instruction) \(ChatLock.commands)
 
     For a new app conversation, start by asking what the user would like to make. Ask one question at a time. \
     Work out the title together, choose a project folder automatically, and only propose a build once the idea is clear. \
@@ -276,7 +276,7 @@ final class MacChat: ObservableObject {
             }
             return
         }
-        guard let binary = Codex.cloudBinary() else {
+        guard let binary = Codex.lockedBinary() else {
             let why = "Codex isn’t on this Mac, so ChatGPT can’t answer here."
             stopped = false
             status = .failed(why)
@@ -291,7 +291,9 @@ final class MacChat: ObservableObject {
         // ChatGPT reads only its own folder here and the files added to a message (ChatLock.swift): the VioletOS
         // source it works on, or with none a folder of its own, never the saved chats beside it
         let folders = ChatFolders(chat: workspace, work: localRepo)
-        guard (try? folders.prepare()) != nil else {
+        // the app's own folder and the sign-in stay closed to it, wherever a developer keeps them
+        let closed = [Emulator.shared.supportDirectory, codexHome]
+        guard (try? folders.prepare()) != nil, ChatLock.separable(folders, closed: closed) else {
             stopped = false
             status = .failed(ChatLock.failure)
             giveBackWaiting()
@@ -301,7 +303,7 @@ final class MacChat: ObservableObject {
         // the model and thinking level of the picker go with every turn (`say`), on the standard tier: a real answer,
         // not an instant one
         let first = route
-        let c = Codex("chat", workspace: folders.work, instructions: Self.instructions, tools: CapabilityCatalog.codexTools(for: .macChat), effort: first.effort, fast: false, lock: .chat(folders))
+        let c = Codex("chat", workspace: folders.work, instructions: Self.instructions, tools: CapabilityCatalog.codexTools(for: .macChat), effort: first.effort, fast: false, lock: .chat(folders, closed: closed))
         c.onLog = { AppDelegate.shared.log($0) }
         c.onActivity = { [weak self, weak c] event in
             guard let self, self.codex === c else { return }
@@ -1105,7 +1107,7 @@ final class MacChat: ObservableObject {
         guard !builds.contains(where: {
             $0.name == name && $0.phoneKey == phoneKey && ($0.status == .running || $0.status == .queued)
         }) else { return false }
-        guard let binary = Codex.cloudBinary() else {
+        guard let binary = Codex.lockedBinary() else {
             status = .failed("Codex isn’t on this Mac, so nothing can be written here.")
             return false
         }

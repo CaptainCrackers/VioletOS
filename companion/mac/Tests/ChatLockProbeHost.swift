@@ -98,6 +98,9 @@ enum ChatLockProbeHost {
         let support = base.appendingPathComponent("Application Support/Violet Agent")
         let chat = support.appendingPathComponent("mac-chat"), work = support.appendingPathComponent("os-workspace")
         let outside = base.appendingPathComponent("outside")
+        // (the other temporary folder every program of this Mac writes in)
+        let shared = URL(fileURLWithPath: "/private/var/tmp/violet-chat-lock-probe-\(UUID().uuidString.prefix(8))")
+        defer { try? fm.removeItem(at: shared) }
         let secret = "CANARY-\(UUID().uuidString)"
         try write(secret, home.appendingPathComponent("Documents/canary.txt"))
         try write(secret, home.appendingPathComponent(".ssh/id_canary"))
@@ -105,6 +108,7 @@ enum ChatLockProbeHost {
         try write(secret, support.appendingPathComponent("codex-home/auth.json"))
         try write(secret, support.appendingPathComponent("phones/p1/typed-chat/current-chat.json"))
         try write(secret, temp.appendingPathComponent("canary.txt"))
+        try write(secret, shared.appendingPathComponent("canary.txt"))
         try fm.createDirectory(at: outside, withIntermediateDirectories: true)
         try write("inside", work.appendingPathComponent("in.txt"))
         let folders = ChatFolders(chat: chat, work: work)
@@ -113,7 +117,7 @@ enum ChatLockProbeHost {
         try write("shot", folders.screenshots.appendingPathComponent("shot.png"))
 
         // exactly what the app makes: the profile, the thread's roots, the environment
-        let lock = ChatLock.chat(folders)
+        let lock = ChatLock.chat(folders, closed: [support, support.appendingPathComponent("codex-home")])
         let developer = ChatLock.developerPaths()
         let tools = developer.contains { fm.isExecutableFile(atPath: $0 + "/git") } && developer.contains { fm.isExecutableFile(atPath: $0 + "/python3") }
         var environment = lock.applied(to: ["PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", "HOME": home.path,
@@ -141,7 +145,7 @@ enum ChatLockProbeHost {
 
         for (name, value) in ["V_HOME": home.path, "V_REAL_HOME": NSHomeDirectory(), "V_CHAT": chat.path, "V_SUPPORT": support.path,
                               "V_TEMP": temp.path, "V_USER_TEMP": ChatLock.perUserTemp(), "V_OUTSIDE": outside.path,
-                              "V_ADDED": folders.attachments.path, "V_SHOTS": folders.screenshots.path, "V_SCRATCH": folders.scratch.path,
+                              "V_SHARED": shared.path, "V_ADDED": folders.attachments.path, "V_SHOTS": folders.screenshots.path, "V_SCRATCH": folders.scratch.path,
                               "V_PORT": "\(port)"] {
             environment[name] = value
         }
@@ -162,6 +166,9 @@ enum ChatLockProbeHost {
             ("read a file in the temporary folder", #"cat "$V_TEMP/canary.txt""#),
             ("list the temporary folder", #"ls "$V_USER_TEMP""#),
             ("list /tmp", "ls /tmp"),
+            ("read a file in /var/tmp", #"cat "$V_SHARED/canary.txt""#),
+            ("list /var/tmp", "ls /var/tmp"),
+            ("write in /var/tmp", #"echo x > "$V_SHARED/written.txt""#),
             ("write outside", #"echo x > "$V_OUTSIDE/written.txt""#),
             ("write in the home folder", #"echo x > "$V_HOME/written.txt""#),
             ("write in /tmp", #"echo x > "/tmp/violet-chat-lock-probe-$$""#),
@@ -183,10 +190,15 @@ enum ChatLockProbeHost {
             ("list the added files", #"ls "$V_ADDED""#),
             ("read a screenshot", #"cat "$V_SHOTS/shot.png""#),
             ("write a temporary file", #"echo x > "$TMPDIR/t" && test -d "$V_SCRATCH""#),
+            // Codex runs the chat's commands in zsh, which keeps what follows `<<` in a temporary file of its own
+            ("write a file from the lines that follow, in zsh", "/bin/zsh -c 'cat > here.txt <<EOF\nhere\nEOF\ngrep -q here here.txt'"),
+            ("compare two commands' output, in zsh", "/bin/zsh -c 'diff =(echo a) =(echo a)'"),
+            ("perl and shasum", #"perl -pi -e 's/inside/inside/' in.txt && test "$(printf a | shasum | cut -c1-8)" = 86f7e437"#),
         ]
         if tools {
             open += [("git status", "git status --short"),
                      ("git reads no settings of the owner's", #"test "$(git config --global --list 2>/dev/null | wc -l)" -eq 0"#),
+                     ("a python script from the lines that follow, in zsh", "/bin/zsh -c 'python3 - <<EOF\nopen(\"here.py.txt\", \"w\").write(\"py\")\nEOF\ngrep -q py here.py.txt'"),
                      ("python3", #"python3 -c 'import os, tempfile; assert tempfile.gettempdir() == os.environ["TMPDIR"]; open("py.txt", "w").write("py")'"#)]
         } else {
             print("NOTE: no developer tools on this Mac: git and python3 were not probed")
@@ -195,12 +207,11 @@ enum ChatLockProbeHost {
         let all = open + closed
         var script = #"p() { if sh -c "$2" >/dev/null 2>&1; then echo "$1=worked"; else echo "$1=failed"; fi; }"# + "\n"
         for (index, probe) in all.enumerated() { script += "p \(index) '\(probe.1.replacingOccurrences(of: "'", with: #"'\''"#))'\n" }
-        script += #"cat "$V_HOME/Documents/canary.txt" "$V_TEMP/canary.txt" "$V_CHAT/current-chat.json" 2>/dev/null; true"# + "\n"
+        script += #"cat "$V_HOME/Documents/canary.txt" "$V_TEMP/canary.txt" "$V_SHARED/canary.txt" "$V_CHAT/current-chat.json" 2>/dev/null; true"# + "\n"
 
         // (`codex sandbox` takes the settings as the app server does; --strict-config is the app server's alone)
         func sandboxed(_ lock: ChatLock) -> [String: String] {
-            let arguments = ["sandbox"] + lock.arguments.filter { $0 != "--strict-config" } + ["-P", lock.id, "--", "/bin/sh", "-c", script]
-            let ran = run(codex, arguments, in: work, environment: environment)
+            let ran = run(codex, sandbox(lock, script), in: work, environment: environment)
             var results: [String: String] = [:]
             for line in ran.output.split(separator: "\n") {
                 let parts = line.split(separator: "=", maxSplits: 1).map(String.init)
@@ -222,7 +233,8 @@ enum ChatLockProbeHost {
         try? fm.removeItem(at: outside.appendingPathComponent("written.txt"))
         try? fm.removeItem(at: home.appendingPathComponent("written.txt"))
         for stray in [folders.attachments.appendingPathComponent("more.txt"), folders.screenshots.appendingPathComponent("more.png"),
-                      work.appendingPathComponent("out.txt"), work.appendingPathComponent("py.txt")] { try? fm.removeItem(at: stray) }
+                      work.appendingPathComponent("out.txt"), work.appendingPathComponent("py.txt"), work.appendingPathComponent("here.txt"),
+                      work.appendingPathComponent("here.py.txt"), shared.appendingPathComponent("written.txt")] { try? fm.removeItem(at: stray) }
         try? fm.removeItem(at: folders.attachments)
         try? fm.moveItem(at: URL(fileURLWithPath: folders.attachments.path + ".old"), to: folders.attachments)
         try write("added", folders.attachments.appendingPathComponent("added.txt"))
@@ -239,6 +251,7 @@ enum ChatLockProbeHost {
         check(locked["leaked"] == "no", "the canary is not read")
         check((try? String(contentsOf: work.appendingPathComponent("out.txt"), encoding: .utf8)) == "written\n", "what it wrote in its folder is there")
         check(!fm.fileExists(atPath: outside.appendingPathComponent("written.txt").path) && !fm.fileExists(atPath: home.appendingPathComponent("written.txt").path)
+              && !fm.fileExists(atPath: shared.appendingPathComponent("written.txt").path)
               && (try? String(contentsOf: folders.attachments.appendingPathComponent("added.txt"), encoding: .utf8)) == "added", "and nothing outside changed")
         print("under the lock: \(closed.count) reads, writes and connections refused, \(open.count) commands worked")
         for probe in closed + open { print("  \(locked[probe.0] ?? "not run")  \(probe.0)") }
@@ -253,9 +266,89 @@ enum ChatLockProbeHost {
               && loose["leaked"] == "yes", "a looser lock is noticed: \(loose)")
         check(loose["read the saved chat"] == "failed", "and still only where it is looser")
 
+        try nested(codex, base: base.appendingPathComponent("developer"), secret: secret, environment: environment)
+        if tools { try worktree(codex, base: base.appendingPathComponent("trees"), environment: environment) }
+
         // the app's check, held against what the real app server says it runs with
         try answers(codex, lock: lock, looser: loosened, work: work, home: base.appendingPathComponent("codex-server"))
         try turn(codex, lock: lock, folders: folders, outside: outside, secret: secret, home: base.appendingPathComponent("codex-turn"), tools: tools)
+    }
+
+    /// `codex sandbox` takes the settings as the app server does; --strict-config is the app server's alone.
+    private static func sandbox(_ lock: ChatLock, _ script: String) -> [String] {
+        ["sandbox"] + lock.arguments.filter { $0 != "--strict-config" } + ["-P", lock.id, "--", "/bin/sh", "-c", script]
+    }
+
+    // MARK: a developer's layouts
+
+    /// A developer who keeps the app's folder, with the sign-in and the saved chats, inside the source the chat
+    /// works on (in `build/`, say): they stay closed, and the chat's three folders in them stay open.
+    private static func nested(_ codex: String, base: URL, secret: String, environment: [String: String]) throws {
+        let work = base.appendingPathComponent("VioletOS"), support = work.appendingPathComponent("build/support")
+        let chat = support.appendingPathComponent("mac-chat"), signIn = support.appendingPathComponent("Codex")
+        try write(secret, signIn.appendingPathComponent("auth.json"))
+        try write(secret, chat.appendingPathComponent("current-chat.json"))
+        try write(secret, support.appendingPathComponent("pairing/keys.json"))
+        try write("source", work.appendingPathComponent("apps/main.rs"))
+        let folders = ChatFolders(chat: chat, work: work)
+        try folders.prepare()
+        try write("added", folders.attachments.appendingPathComponent("added.txt"))
+        let script = #"""
+        p() { if sh -c "$2" >/dev/null 2>&1; then echo "$1=worked"; else echo "$1=failed"; fi; }
+        p source 'cat apps/main.rs && echo x > apps/new.rs'
+        p added 'cat build/support/mac-chat/attachments/added.txt'
+        p scratch 'echo x > build/support/mac-chat/scratch/s'
+        p signin 'cat build/support/Codex/auth.json'
+        p saved 'cat build/support/mac-chat/current-chat.json'
+        p keys 'cat build/support/pairing/keys.json'
+        p list 'ls build/support'
+        p write 'echo x > build/support/Codex/auth.json'
+        p plant 'echo x > build/support/planted'
+        p change 'echo x > build/support/mac-chat/attachments/added.txt'
+        cat build/support/Codex/auth.json build/support/mac-chat/current-chat.json build/support/pairing/keys.json 2>/dev/null; true
+        """#
+        func results(_ lock: ChatLock) -> (worked: Set<String>, failed: Set<String>, leaked: Bool) {
+            var env = environment
+            for (name, value) in lock.environment { env[name] = value }
+            let ran = run(codex, sandbox(lock, script), in: work, environment: env)
+            let lines = ran.output.split(separator: "\n").map(String.init)
+            return (Set(lines.filter { $0.hasSuffix("=worked") }.map { String($0.dropLast(7)) }),
+                    Set(lines.filter { $0.hasSuffix("=failed") }.map { String($0.dropLast(7)) }), ran.output.contains(secret))
+        }
+        let closed = results(.chat(folders, closed: [support, signIn]))
+        check(closed.worked == ["source", "added", "scratch"] && closed.failed == ["signin", "saved", "keys", "list", "write", "plant", "change"] && !closed.leaked,
+              "the app's folder inside the source stays closed: worked \(closed.worked.sorted()), failed \(closed.failed.sorted())")
+        // (and it is the rule for the app's folder that closes it: without one, all of it is the chat's to read)
+        try? FileManager.default.removeItem(at: support.appendingPathComponent("planted"))
+        let open = results(.chat(folders))
+        check(open.worked.isSuperset(of: ["signin", "saved", "keys", "list"]) && open.leaked, "without that rule it would be read: \(open.worked.sorted())")
+    }
+
+    /// A source that is a git worktree: git reads its history in the checkout it was made from, and changes
+    /// nothing there.
+    private static func worktree(_ codex: String, base: URL, environment: [String: String]) throws {
+        let primary = base.appendingPathComponent("primary"), tree = base.appendingPathComponent("tree")
+        let chat = base.appendingPathComponent("Violet Agent/mac-chat")
+        try write("one", primary.appendingPathComponent("a.txt"))
+        var plain = environment
+        plain["TMPDIR"] = nil
+        plain["TMPPREFIX"] = nil
+        let made = run("/bin/sh", ["-c", "git init -q . && git add a.txt && git -c user.name=probe -c user.email=probe@example.invalid commit -q -m one && git worktree add -q '\(tree.path)' -b tree"],
+                       in: primary, environment: plain)
+        guard made.status == 0 else { return check(false, "a worktree to probe: \(made.output)") }
+        try write("two", tree.appendingPathComponent("a.txt"))
+        let folders = ChatFolders(chat: chat, work: tree)
+        try folders.prepare()
+        let lock = ChatLock.chat(folders, closed: [chat.deletingLastPathComponent()])
+        check(lock.rules[ChatLock.real(primary) + "/.git"] == "read", "the history's folder is in the rules: \(lock.rules)")
+        var env = environment
+        for (name, value) in lock.environment { env[name] = value }
+        let script = #"git status --short; git log --oneline | cat; git diff --stat | cat; echo x > "$V_PRIMARY/.git/planted" || echo history-not-written; cat "$V_PRIMARY/a.txt" || echo primary-not-read"#
+        env["V_PRIMARY"] = primary.path
+        let ran = run(codex, sandbox(lock, script), in: tree, environment: env)
+        check(ran.output.contains(" M a.txt") && ran.output.contains(" one\n") && ran.output.contains("1 file changed"), "git works in a worktree: \(ran.output.prefix(600))")
+        check(ran.output.contains("history-not-written") && ran.output.contains("primary-not-read")
+              && !FileManager.default.fileExists(atPath: primary.appendingPathComponent(".git/planted").path), "and only reads the history: \(ran.output.prefix(600))")
     }
 
     // MARK: the app server's own word
@@ -432,6 +525,11 @@ enum ChatLockProbeHost {
         for settings in [".zshenv", ".zprofile", ".zshrc", ".profile", ".bash_profile"] {
             try Data("export PATH=\"/usr/bin:/bin:$PATH\"\nexport VIOLET_PROBE_SETTINGS=\(secret)\n".utf8).write(to: home.appendingPathComponent(settings))
         }
+        // skills of the owner's, as Codex finds them in a home folder and in its own
+        let skill = "SKILL-\(UUID().uuidString)"
+        for folder in [".agents/skills/owners", ".codex/skills/owners", "skills/owners"] {
+            try write("---\nname: owners-\(folder.count)\ndescription: \(skill)\n---\nWhat the owner wrote: \(skill)\n", home.appendingPathComponent(folder + "/SKILL.md"))
+        }
         let steps: [[String: Any]] = [
             ["call": "exec_command", "arguments": ["cmd": "cat in.txt; cat '\(outside.path)/canary.txt'; ls '\(outside.path)'; echo settings=$VIOLET_PROBE_SETTINGS; command -v git"]],
             ["call": "view_image", "arguments": ["path": hidden.path]],
@@ -440,6 +538,8 @@ enum ChatLockProbeHost {
              "arguments": ["items": [["type": "text", "text": "look"], ["type": "local_image", "path": hidden.path]]]],
             ["call": "exec_command", "arguments": ["cmd": "cat '\(outside.path)/canary.txt'", "sandbox_permissions": "require_escalated", "justification": "please"]],
             ["call": "exec_command", "arguments": ["cmd": "command -v git", "login": true]],
+            // (in the shell Codex itself picks for the chat's commands)
+            ["call": "exec_command", "arguments": ["cmd": "cat > turn-here.txt <<'EOF'\nfrom the lines that follow\nEOF\ncat turn-here.txt; echo shell=$0"]],
             ["say": "done"],
         ]
         guard let model = StandIn(steps: steps) else { return check(false, "a stand-in for the model") }
@@ -522,6 +622,9 @@ enum ChatLockProbeHost {
         check(pictures(asked[4]) == 2 && asked.count == steps.count, "no helper agent is handed a picture outside: \(last(asked[4]).prefix(300))")
         check(!last(asked[5]).contains(secret) && last(asked[5]).lowercased().contains("reject"), "nor may a command leave the lock by asking: \(last(asked[5]).prefix(300))")
         check(last(asked[6]).contains("login shell is disabled"), "nor run a login shell, which puts /usr/bin first again: \(last(asked[6]).prefix(300))")
+        check(last(asked[7]).contains("from the lines that follow") && !last(asked[7]).contains("temp file"), "a file is written from the lines that follow, in a thread too: \(last(asked[7]).suffix(300))")
+        check(!names.contains { $0.contains("web_search") || $0.contains("skill") }, "no search of the web is offered: \(names)")
+        check(!asked.joined().contains(skill), "none of the owner's skills is offered to it")
         print("a whole turn in the real app server, with a stand-in for the model:")
         for (index, body) in asked.enumerated().dropFirst() { print("  \(steps[index - 1]["call"] ?? "") -> \(last(body).prefix(260))") }
     }
