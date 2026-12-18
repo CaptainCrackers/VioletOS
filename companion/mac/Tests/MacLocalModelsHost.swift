@@ -98,6 +98,32 @@ struct MacLocalModelsHost {
         check(MacLocalModels.saidAfterStart(answer(.speechStack), startingNow: true) == "Loading the voice models on this Mac…", "Speech began loading: said")
         check(MacLocalModels.saidAfterStart(answer(.inkling, inkling: false), startingNow: false) == "Install Inkling 2 Mini to start it.", "a refusal is always said")
 
+        // the line under "On this Mac" is taken down when what it says has passed
+        typealias Here = MacLocalModels.Here
+        func still(_ said: String?, _ here: Here) -> String? { MacLocalModels.stillSaid(said, here: here) }
+        let both = Here(inklingInstalled: true, speechInstalled: true)
+        let running = Here(inklingInstalled: true, speechInstalled: true, inklingActive: true, speechActive: true)
+        check(still(MacLocalModels.installSpeech, Here(inklingInstalled: true)) == MacLocalModels.installSpeech, "Speech still missing: still said")
+        check(still(MacLocalModels.installSpeech, both) == nil, "Speech installed: \"Install the voice models\" is taken down")
+        check(still(MacLocalModels.installInkling, Here()) == MacLocalModels.installInkling
+              && still(MacLocalModels.installInkling, both) == nil, "the same for Inkling")
+        check(MacLocalModels.inklingInstalledSaid == "Inkling 2 Mini installed." && MacLocalModels.speechInstalledSaid == "Local voice models installed.",
+              "what is said when an install finishes")
+        check(still(MacLocalModels.inklingInstalledSaid, both) == MacLocalModels.inklingInstalledSaid, "just installed, not started: still said")
+        check(still(MacLocalModels.inklingInstalledSaid, running) == nil, "Inkling runs: its row says Ready, the line goes")
+        check(still(MacLocalModels.inklingInstalledSaid, Here()) == nil, "Inkling removed since: the line goes")
+        check(still(MacLocalModels.speechInstalledSaid, both) == MacLocalModels.speechInstalledSaid
+              && still(MacLocalModels.speechInstalledSaid, running) == nil && still(MacLocalModels.speechInstalledSaid, Here()) == nil,
+              "the same for Speech")
+        let removed = ModelRemovalCopy.result(unit: .speechStack, outcome: .removed(freedBytes: 3_940_000_000))
+        check(still(removed, Here(inklingInstalled: true)) == removed, "Speech removed and still gone: said")
+        check(still(removed, both) == nil, "installed again: \"removed\" is taken down")
+        let inklingRemoved = ModelRemovalCopy.result(unit: .inkling, outcome: .removed(freedBytes: 0))
+        check(still(inklingRemoved, Here(speechInstalled: true)) == inklingRemoved && still(inklingRemoved, both) == nil, "the same for Inkling")
+        check(still("Importing Inkling assets from Downloads…", running) != nil && still(MacLocalModels.switchedOff, running) != nil,
+              "anything else stays until something else is said")
+        check(still(nil, running) == nil, "nothing said, nothing shown")
+
         // a failed start: the Mac leaves the server so its last user's leaving ends it
         check(MacLocalModels.afterInklingReport(ready: true) == .keep, "ready: the Mac keeps its place")
         check(MacLocalModels.afterInklingReport(ready: false) == .release, "not ready (did not start, or out of memory later): the Mac leaves")

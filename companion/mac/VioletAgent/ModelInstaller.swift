@@ -13,7 +13,9 @@ import Darwin
 //   - named folders inside the app's own Inkling folder and its own voice environment;
 //   - in the Hugging Face cache, which other apps share, only the repositories the app's own download
 //     list names (voice/violet_voice/speech_models.json): never the cache itself, another model, or
-//     anything reached through a symlink.
+//     anything reached through a symlink. Where the cache keeps every repository's large files together
+//     in its own blobs folder, the files those repositories link to go too, unless another repository in
+//     the cache links to the same file. Nothing outside the cache is deleted.
 // The cache is touched only on a Mac where this app installed Speech: the environment's marker says so,
 // or the record the app writes when a speech download starts and when a removal of it starts. Another
 // tool's copy of the same models, on a Mac that never installed Speech here, is not the app's to delete.
@@ -105,6 +107,8 @@ struct ModelRemovalTarget: Equatable, Sendable {
     let bytes: Int64
     /// in the Hugging Face cache other apps can use, not in a folder of the app's own
     let shared: Bool
+    /// a file in the cache's own blobs folder that only the listed repositories link to
+    var blob = false
 }
 
 /// A removal that was checked and measured; nothing is deleted yet. While it lives it holds the Inkling
@@ -116,20 +120,26 @@ final class ModelRemovalPlan {
     let removesEnvironment: Bool
     /// entries left alone because they are symlinks (for the log)
     let skipped: [URL]
+    /// checked without measuring, only to ask whether anything is there: it is never deleted from
+    let measured: Bool
     /// Remove Speech leaves the environment for Inkling: the record to write there once the models are gone
     fileprivate let keptForInkling: URL?
+    /// for the shared files: the cache's real path and the listed repositories, to look again before deleting
+    fileprivate let cache: (hub: String, repositories: [URL])?
     private let lock: Int32
 
     var bytes: Int64 { targets.reduce(0) { $0 + $1.bytes } }
     var sharedBytes: Int64 { targets.filter(\.shared).reduce(0) { $0 + $1.bytes } }
 
     fileprivate init(unit: ModelInstallUnit, targets: [ModelRemovalTarget], removesEnvironment: Bool, skipped: [URL],
-                     keptForInkling: URL?, lock: Int32) {
+                     measured: Bool, keptForInkling: URL?, cache: (hub: String, repositories: [URL])?, lock: Int32) {
+        self.measured = measured
         self.unit = unit
         self.targets = targets
         self.removesEnvironment = removesEnvironment
         self.skipped = skipped
         self.keptForInkling = keptForInkling
+        self.cache = cache
         self.lock = lock
     }
 
@@ -180,7 +190,8 @@ struct ModelAssetRemover {
     /// Checks every path and measures what would go. Deletes nothing and stops nothing.
     /// `holdingLock`: take the Inkling installer's lock and keep it while the plan lives (the real removal);
     /// without it nothing is created on disk (the confirmation's size).
-    /// `measuring`: false leaves every size 0, for asking only whether there is anything to remove.
+    /// `measuring`: false leaves every size 0 and does not look for the cache's shared files, for asking only
+    /// whether there is anything to remove; `delete` refuses such a plan.
     func plan(_ unit: ModelInstallUnit, holdingLock: Bool = true, measuring: Bool = true) throws -> ModelRemovalPlan {
         var seen = Set<FileIdentity>()
         var targets: [ModelRemovalTarget] = []
@@ -188,8 +199,10 @@ struct ModelAssetRemover {
         var lock: Int32 = -1
         var removesEnvironment = false
         var keptForInkling: URL?
-        func add(_ url: URL, shared: Bool = false) {
-            targets.append(ModelRemovalTarget(url: url, bytes: measuring ? Self.measure(url, seen: &seen) : 0, shared: shared))
+        var cache: (hub: String, repositories: [URL])?
+        func add(_ url: URL, shared: Bool = false, blob: Bool = false) {
+            targets.append(ModelRemovalTarget(url: url, bytes: measuring ? Self.measure(url, seen: &seen) : 0, shared: shared,
+                                              blob: blob))
         }
 
         // The folders of the unit being removed must be the app's own, or nothing is removed. The other
@@ -246,18 +259,28 @@ struct ModelAssetRemover {
                 let root = URL(fileURLWithPath: hub, isDirectory: true)
                 let shared = managedRoot.map { !(hub + "/").hasPrefix($0 + "/") } ?? true
                 let locks = root.appendingPathComponent(".locks", isDirectory: true)
+                var folders: [URL] = [], repositories: [URL] = []
                 for download in downloads where installedHere || !shared {
                     // Exactly the repository's own folder, and its lock folder: a real directory directly
                     // inside the cache. A symlink there is someone's arrangement and is left in place.
                     for (parent, parentIsReal) in [(root, true), (locks, Self.kind(locks) == .directory)] where parentIsReal {
                         let url = parent.appendingPathComponent(download.cacheFolderName, isDirectory: true)
                         switch Self.kind(url) {
-                        case .directory where Self.realPath(url) == parent.path + "/" + download.cacheFolderName: add(url, shared: shared)
+                        case .directory where Self.realPath(url) == parent.path + "/" + download.cacheFolderName:
+                            folders.append(url)
+                            if parent == root { repositories.append(url) }
                         case nil: break
                         default: skipped.append(url)
                         }
                     }
                 }
+                // The large files first, then the repositories that name them: a file that will not go
+                // keeps its repository, so Remove can find it again.
+                if measuring {
+                    for blob in Self.blobsOnly(repositories, link: hub) { add(blob, shared: shared, blob: true) }
+                    cache = (hub, repositories)
+                }
+                for url in folders { add(url, shared: shared) }
             }
             if let environment {
                 if inklingInstalled {
@@ -272,7 +295,7 @@ struct ModelAssetRemover {
             }
         }
         return ModelRemovalPlan(unit: unit, targets: targets, removesEnvironment: removesEnvironment, skipped: skipped,
-                                keptForInkling: keptForInkling, lock: lock)
+                                measured: measuring, keptForInkling: keptForInkling, cache: cache, lock: lock)
     }
 
     // MARK: delete
@@ -280,16 +303,53 @@ struct ModelAssetRemover {
     /// Deletes the plan's targets in order and goes on past one that cannot be deleted.
     func delete(_ plan: ModelRemovalPlan) -> ModelRemovalResult {
         var result = ModelRemovalResult()
+        guard plan.measured else { return ModelRemovalResult(failed: plan.targets.map(\.url)) }
+        var blobLeft = false
         // Before the marker goes: if a file will not go, the record is what lets Remove finish the job later.
         if plan.unit == .speechStack, plan.targets.contains(where: \.shared) { Self.noteSpeechDownload(support: support) }
+        // The plan is older than the servers' stopping: another tool may have linked a new repository to a
+        // shared file since. Each file's lock is taken (the one huggingface_hub links and collects under),
+        // the cache is read again, and a file that is linked from elsewhere now, or cannot be vouched for, stays.
+        let blobs = Set(plan.targets.filter(\.blob).map(\.url.path))
+        var locks: [Int32] = []
+        defer {
+            for fd in locks {
+                flock(fd, LOCK_UN)
+                close(fd)
+            }
+        }
+        var free = Set<String>()
+        if let cache = plan.cache, !blobs.isEmpty, Self.isSharedStore(cache.hub + "/blobs") {
+            for path in blobs where Self.isStoreEntry(path, store: cache.hub + "/blobs") {
+                guard let fd = Self.lockStoreEntry(path) else { continue }
+                locks.append(fd)
+                free.insert(path)
+            }
+            if let others = Self.storeLinks(inCache: cache.hub, outside: cache.repositories) { free.subtract(others) } else { free = [] }
+        }
         for target in plan.targets {
-            guard Self.kind(target.url) != nil else { continue }  // gone with a folder deleted before it
+            guard let kind = Self.kind(target.url) else { continue }  // gone with a folder deleted before it
+            // Not a failure: the file is someone else's now, or nobody can say, and the repositories still go.
+            if target.blob && !free.contains(target.url.path) { continue }
+            // A shared file that would not go: the repositories that link to it stay, so Remove can find it again.
+            if (target.blob && kind != .file) || (blobLeft && target.shared && !target.blob) {
+                result.failed.append(target.url)
+                continue
+            }
             do {
                 // removeItem unlinks a symlink and never follows one, at the target or inside it.
                 try FileManager.default.removeItem(at: target.url)
                 result.freedBytes += target.bytes
+                if target.blob {
+                    // Its list of references goes with it, as huggingface_hub's own collector does it. The lock
+                    // file stays, as it does there: unlinked, two tools could each hold "the" lock for this file.
+                    let refs = URL(fileURLWithPath: target.url.path + ".refs")
+                    if Self.kind(refs) == .file { try? FileManager.default.removeItem(at: refs) }
+                    rmdir(target.url.deletingLastPathComponent().path)  // only if nothing is left in it
+                }
             } catch {
                 result.failed.append(target.url)
+                if target.blob { blobLeft = true }
             }
         }
         if plan.unit == .speechStack {
@@ -332,6 +392,94 @@ struct ModelAssetRemover {
         guard let resolved = realpath(url.path, nil) else { return nil }
         defer { free(resolved) }
         return String(cString: resolved)
+    }
+
+    /// The cache's shared files that only `repositories` use. A newer huggingface_hub keeps large files once,
+    /// in the cache's own blobs folder, and each repository links to them; deleting the repository alone frees
+    /// almost nothing. A file goes when a listed repository links to it and nothing else in the cache does.
+    /// `hub` is the cache's real path. Only what huggingface_hub itself calls a store entry is returned, and
+    /// nothing at all when any other part of the cache cannot be read: a file is left behind rather than
+    /// taken from a repository that could not be asked.
+    private static func blobsOnly(_ repositories: [URL], link hub: String) -> [URL] {
+        let store = hub + "/blobs"
+        guard !repositories.isEmpty, isSharedStore(store) else { return [] }
+        var only = Set<String>()
+        for repository in repositories {
+            // A listed repository that cannot be read through only names fewer files.
+            only.formUnion(storeLinks(from: repository, store: store).found.filter { isStoreEntry($0, store: store) })
+        }
+        guard !only.isEmpty, let others = storeLinks(inCache: hub, outside: repositories) else { return [] }
+        return only.subtracting(others).sorted().map { URL(fileURLWithPath: $0) }
+    }
+
+    /// The store huggingface_hub made and marked: a real folder with its marker, in the layout this code knows.
+    private static func isSharedStore(_ store: String) -> Bool {
+        let marker = URL(fileURLWithPath: store + "/.huggingface-shared-blobs")
+        guard kind(URL(fileURLWithPath: store)) == .directory, kind(marker) == .file else { return false }
+        return (try? Data(contentsOf: marker)) == Data("1\n".utf8)
+    }
+
+    /// `<two hex>/<64 hex>` directly inside the store, a regular file: the marker, a list of references, a
+    /// lock or anything a stranger filed there is not one.
+    private static func isStoreEntry(_ path: String, store: String) -> Bool {
+        guard path.hasPrefix(store + "/") else { return false }
+        let parts = path.dropFirst(store.count + 1).split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2, parts[1].utf8.count == 64, parts[1].hasPrefix(parts[0]), parts[0].utf8.count == 2,
+              parts[1].utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return false }
+        return kind(URL(fileURLWithPath: path)) == .file
+    }
+
+    /// The lock huggingface_hub holds while it links a repository to a store file or collects one: flock on
+    /// `<file>.lock`, made if absent as it makes it. nil when someone holds it or it is not a plain file.
+    private static func lockStoreEntry(_ path: String) -> Int32? {
+        let fd = open(path + ".lock", O_WRONLY | O_CREAT | O_NOFOLLOW, mode_t(0o666))
+        guard fd >= 0 else { return nil }
+        var st = stat()
+        guard fstat(fd, &st) == 0, st.st_mode & S_IFMT == S_IFREG, flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            close(fd)
+            return nil
+        }
+        fchmod(fd, 0o666)  // other users of a shared cache take the same lock
+        return fd
+    }
+
+    /// The real paths inside `store` that the symlinks under `folder` lead to. `complete` is false when part
+    /// of the folder could not be read, so there may be more.
+    private static func storeLinks(from folder: URL, store: String) -> (found: Set<String>, complete: Bool) {
+        var found = Set<String>(), complete = access(folder.path, R_OK | X_OK) == 0
+        // The enumerator lists a symlink and does not descend through it.
+        guard let files = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: nil, options: [],
+                                                         errorHandler: { _, _ in complete = false; return true })
+        else { return (found, false) }
+        for case let file as URL in files where kind(file) == .symlink {
+            if let real = realPath(file) {
+                if real.hasPrefix(store + "/") { found.insert(real) }
+            } else if ![ENOENT, ENOTDIR, ELOOP].contains(errno) {
+                complete = false  // a link that leads nowhere links to nothing; any other failure might hide one
+            }
+        }
+        return (found, complete)
+    }
+
+    /// Every store file something in the cache other than `repositories` links to, a repository reached
+    /// through a link included. nil: some of the cache could not be read, so nobody can say.
+    private static func storeLinks(inCache hub: String, outside repositories: [URL]) -> Set<String>? {
+        let store = hub + "/blobs", going = Set(repositories.map(\.path))
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: hub) else { return nil }
+        var out = Set<String>()
+        for name in names where name != "blobs" {
+            let entry = URL(fileURLWithPath: hub + "/" + name)
+            guard !going.contains(entry.path), let entryKind = kind(entry), entryKind != .file else { continue }
+            guard let real = realPath(entry) else {
+                if [ENOENT, ENOTDIR, ELOOP].contains(errno) { continue }
+                return nil
+            }
+            guard kind(URL(fileURLWithPath: real)) == .directory else { continue }
+            let links = storeLinks(from: URL(fileURLWithPath: real, isDirectory: true), store: store)
+            guard links.complete else { return nil }
+            out.formUnion(links.found)
+        }
+        return out
     }
 
     /// A folder of the app's own: inside the app's support folder, a real directory, with no symlink
@@ -500,12 +648,10 @@ enum ModelRemovalCopy {
     struct Facts: Equatable {
         /// an app is being built with Inkling right now, and this removal stops it
         var buildInProgress = false
-        /// Violet is running with this model now, and this removal stops it
-        var running = false
         /// for Speech: Inkling is installed, and stays
         var inklingInstalled = false
-        /// for Speech: a ChatGPT account is connected
-        var chatGPTConnected = false
+        /// for Speech: every phone's voice is OpenAI's, which carries on without it
+        var voiceCarriesOn = false
     }
 
     static func name(_ unit: ModelInstallUnit) -> String { unit == .inkling ? "Inkling" : "Speech" }
@@ -524,41 +670,36 @@ enum ModelRemovalCopy {
         return mb >= 1 ? "\(Int(mb.rounded())) MB" : "\(max(1, Int((Double(bytes) / 1_000).rounded()))) KB"
     }
 
+    /// Three short sentences: what goes and the space it frees, what stops, and that it can come back.
+    /// Only what is true is said: chat in text through ChatGPT needs no local model and carries on.
     static func confirmation(unit: ModelInstallUnit, plan: ModelRemovalPlan?, facts: Facts) -> String {
-        let measured = plan.flatMap { size($0.bytes) }.map { " (\($0))" } ?? ""
-        var out: [String]
+        let freed = plan.flatMap { size($0.bytes) }
+        let first = "This removes \(name(unit))" + (freed.map { " and frees \($0)." } ?? " from this Mac.")
+        let stops: String
         switch unit {
         case .speechStack:
-            let what = plan?.removesEnvironment == true ? "the five speech models and the tools that run them" : "the five speech models"
-            out = ["This removes \(what)\(measured) from this Mac.",
-                   "Violet cannot hear you, speak or chat until you install Speech again."]
-            if facts.chatGPTConnected { out.append("That includes chat through ChatGPT.") }
-            if facts.inklingInstalled {
-                // With ChatGPT connected, app builds and phone apps' questions go there and carry on.
-                out.append(facts.chatGPTConnected
-                    ? "Inkling stays installed, but it does not run without Speech."
-                    : "Inkling stays installed, but it does not run without Speech, so local app builds and answers for phone apps stop too.")
-            }
-            if (plan?.sharedBytes ?? 0) > 0 {
-                out.append("The files are in a folder other apps can share. An app that uses the same models would download them again.")
-            }
+            // Inkling starts only beside Speech (MacLocalModels.startAnswer).
+            let voice = facts.voiceCarriesOn ? "Local voice will not run" : "Violet will not hear you or speak"
+            stops = facts.buildInProgress ? voice + ", and the app Inkling is building stops."
+                : facts.inklingInstalled ? (facts.voiceCarriesOn ? "Local voice and Inkling will not run."
+                                                                  : voice + ", and Inkling will not run.")
+                : voice + "."
         case .inkling:
-            out = ["This removes Inkling\(measured) and any partial download of it from this Mac.",
-                   "Local chat and local app builds stop until you install it again.",
-                   "A folder you imported it from stays as it is."]
-            if plan?.removesEnvironment == true { out.insert("The tools that run it, kept when Speech was removed, go too.", at: 1) }
+            stops = facts.buildInProgress ? "Local chat stops, and so does the app being built now."
+                : "Local chat and local app builds stop."
         }
-        if facts.buildInProgress { out.append("An app is being built right now. Removing \(name(unit)) stops it.") }
-        if facts.running { out.append("Violet is running with it now and will stop.") }
-        return out.joined(separator: " ")
+        return [first, stops, "You can install it again."].joined(separator: " ")
     }
+
+    /// how the line after a removal begins
+    static func removed(_ unit: ModelInstallUnit) -> String { "\(name(unit)) removed." }
 
     static func result(unit: ModelInstallUnit, outcome: ModelRemoval.Outcome) -> String {
         switch outcome {
         case .refused(let error):
             return error.errorDescription ?? "Nothing was removed."
         case .removed(let freed):
-            return (["\(name(unit)) removed."] + (size(freed).map { ["\($0) freed."] } ?? []) + ["You can install it again."]).joined(separator: " ")
+            return ([removed(unit)] + (size(freed).map { ["\($0) freed."] } ?? []) + ["You can install it again."]).joined(separator: " ")
         case .partial:
             return "\(name(unit)) was stopped, but some of its files could not be removed. Try Remove again."
         }

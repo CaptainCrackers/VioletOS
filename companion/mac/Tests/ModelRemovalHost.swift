@@ -114,6 +114,49 @@ private struct Mac {
         if hub == nil { try file(lock(id).appendingPathComponent("abc.lock"), bytes: 0) }
     }
 
+    /// the folder a newer huggingface_hub keeps every repository's large files in
+    var store: URL { hub.appendingPathComponent("blobs") }
+
+    /// the name the store files `name` under: 64 hex digits that begin with its first two letters
+    static func hash(_ name: String) -> String {
+        let hex = name.prefix(2) + name.dropFirst(2).utf8.map { String(format: "%02x", $0) }.joined()
+        return hex + String(repeating: "0", count: 64 - hex.count)
+    }
+
+    /// a large file in the store, filed under its first two letters
+    func stored(_ name: String) -> URL {
+        store.appendingPathComponent(String(name.prefix(2))).appendingPathComponent(Mac.hash(name))
+    }
+
+    /// what the store keeps beside a large file: its lock, and the list of the repository files that link to it
+    func sidecar(_ name: String, _ suffix: String) -> URL { URL(fileURLWithPath: stored(name).path + suffix) }
+
+    /// A repository as a newer huggingface_hub lays it out: the large file is in the cache's own blobs folder,
+    /// the repository's blob is a link to it, and the snapshot links to that. A small file stays in the repository.
+    func downloadShared(_ id: String, large: [(name: String, bytes: Int)], small: Int = 10) throws {
+        let dir = repo(id)
+        try folder(store)
+        try Data("1\n".utf8).write(to: store.appendingPathComponent(".huggingface-shared-blobs"))
+        try folder(dir.appendingPathComponent("snapshots/main"))
+        for (index, blob) in large.enumerated() {
+            if !exists(stored(blob.name)) {
+                try file(stored(blob.name), bytes: blob.bytes)
+                try file(sidecar(blob.name, ".lock"), bytes: 0)
+            }
+            let refs = (try? String(contentsOf: sidecar(blob.name, ".refs"), encoding: .utf8)) ?? ""
+            try Data((refs + "\(dir.lastPathComponent)/blobs/x\(index)\n").utf8).write(to: sidecar(blob.name, ".refs"))
+            try folder(dir.appendingPathComponent("blobs"))
+            try fm.createSymbolicLink(atPath: dir.appendingPathComponent("blobs/x\(index)").path,
+                                      withDestinationPath: "../../blobs/\(blob.name.prefix(2))/\(Mac.hash(blob.name))")
+            try fm.createSymbolicLink(atPath: dir.appendingPathComponent("snapshots/main/model\(index).safetensors").path,
+                                      withDestinationPath: "../../blobs/x\(index)")
+        }
+        try file(dir.appendingPathComponent("blobs/small"), bytes: small)
+        try fm.createSymbolicLink(atPath: dir.appendingPathComponent("snapshots/main/config.json").path,
+                                  withDestinationPath: "../../blobs/small")
+        try file(lock(id).appendingPathComponent("abc.lock"), bytes: 0)
+    }
+
     /// Speech as 1.3.9 and this build install it: the environment, its marker, and six repositories in the shared cache.
     func installSpeech(bytesEach: Int = 1000) throws {
         try file(env.appendingPathComponent("bin/python"), bytes: 300)
@@ -147,6 +190,11 @@ private struct Mac {
 
         try order(root)
         try speechFreesItsSpace(root)
+        try sharedBlobs(root)
+        try sharedBlobsNobodyCanVouchFor(root)
+        try sharedBlobLinkedSinceThePlan(root)
+        try onlyStoreEntries(root)
+        try sharedBlobThatWillNotGo(root)
         try speechKeepsInklingWorking(root)
         try neverInstalledHere(root)
         try inkling(root)
@@ -249,6 +297,181 @@ private struct Mac {
         try file(mac.env.appendingPathComponent("bin/python"))
         let leftAlone = try developer.plan(.inkling, holdingLock: false)
         check(!leftAlone.removesEnvironment && leftAlone.targets.isEmpty, "an environment that is not Settings' is left alone")
+    }
+
+    /// A newer huggingface_hub keeps the large files in the cache's own blobs folder and each repository links
+    /// to them. Removing the repositories alone would free almost nothing: the files they link to go too,
+    /// unless another repository in the cache links to the same one.
+    private static func sharedBlobs(_ root: URL) throws {
+        let mac = try Mac("shared-blobs", in: root)
+        try file(mac.env.appendingPathComponent("bin/python"), bytes: 300)
+        try file(mac.marker, bytes: 0)
+        // one file two listed repositories share, and one a listed repository shares with another app's model
+        for (index, id) in Mac.repos.enumerated() {
+            let more = [[("bbtwice", 700), ("cccommon", 500)], [("bbtwice", 700)]]
+            try mac.downloadShared(id, large: [("a\(index)own", 1000)] + (index < more.count ? more[index] : []))
+        }
+        try mac.downloadShared("someone/other-model", large: [("cccommon", 500), ("eetheirs", 9000)])
+        // a file nothing links to, and a listed repository's link that leaves the cache
+        try file(mac.stored("fforphan"), bytes: 4000)
+        let outside = root.appendingPathComponent("shared-blobs-outside/big")
+        try file(outside, bytes: 8000)
+        try fm.createSymbolicLink(atPath: mac.repo(Mac.repos[2]).appendingPathComponent("snapshots/main/extra").path,
+                                  withDestinationPath: outside.path)
+
+        let plan = try mac.remover.plan(.speechStack, holdingLock: false)
+        same(plan.bytes, 6 * 1000 + 700 + 6 * 10 + 300,
+             "the size said: each large file once, the small files and the environment; not the file another model uses")
+        same(plan.targets.filter(\.blob).map(\.url.lastPathComponent),
+             ["a0own", "a1own", "a2own", "a3own", "a4own", "a5own", "bbtwice"].map(Mac.hash),
+             "exactly the files only the listed repositories link to")
+        check(plan.targets.allSatisfy { ($0.url.path + "/").hasPrefix(mac.support.path + "/") || $0.url.path.contains("/cache/huggingface/hub/") },
+              "nothing outside the cache and the app's own folder")
+        // asked only whether anything is there: such a plan is never deleted from
+        let glance = try mac.remover.plan(.speechStack, holdingLock: false, measuring: false)
+        check(!mac.remover.delete(glance).failed.isEmpty && exists(mac.marker) && exists(mac.repo(Mac.repos[0])), "a glance deletes nothing")
+
+        same(mac.remove(.speechStack).0, .removed(freedBytes: 7060), "the size freed is the size said")
+        for (index, id) in Mac.repos.enumerated() {
+            check(!exists(mac.repo(id)) && !exists(mac.lock(id)), "\(id) is deleted")
+            check(!exists(mac.stored("a\(index)own")), "and the large file it linked to")
+            check(!exists(mac.sidecar("a\(index)own", ".refs")), "and its list of references")
+            // huggingface_hub's own collector leaves the lock too: unlinked, two tools could each hold "the" lock
+            check(exists(mac.sidecar("a\(index)own", ".lock")), "its lock file stays")
+        }
+        check(!exists(mac.stored("bbtwice")), "a file two listed repositories shared is deleted, once")
+        check(exists(mac.stored("cccommon")) && exists(mac.sidecar("cccommon", ".refs")), "a file another model links to stays")
+        same(try Data(contentsOf: mac.repo("someone/other-model").appendingPathComponent("snapshots/main/model0.safetensors")).count, 500,
+             "and that model still reads it")
+        check(exists(mac.stored("eetheirs")) && exists(mac.repo("someone/other-model")), "another app's model stays")
+        check(exists(mac.stored("fforphan")), "a file nothing links to is not this app's to delete")
+        check(exists(outside), "a file outside the cache stays")
+        check(exists(mac.store.appendingPathComponent(".huggingface-shared-blobs")) && exists(mac.hub), "the cache itself stays")
+        check(!mac.remover.hasAnything(of: .speechStack), "nothing is left to remove")
+
+        // The cache's blobs folder is a link to somewhere else: what is there is not in the cache, and stays.
+        let linked = try Mac("shared-blobs-linked", in: root)
+        try file(linked.marker, bytes: 0)
+        let elsewhere = root.appendingPathComponent("shared-blobs-elsewhere")
+        try file(elsewhere.appendingPathComponent("a0/a0own"), bytes: 1000)
+        try folder(linked.hub)
+        try fm.createSymbolicLink(atPath: linked.store.path, withDestinationPath: elsewhere.path)
+        let dir = linked.repo(Mac.repos[0])
+        try folder(dir.appendingPathComponent("snapshots/main"))
+        try fm.createSymbolicLink(atPath: dir.appendingPathComponent("snapshots/main/model.safetensors").path,
+                                  withDestinationPath: "../../../blobs/a0/a0own")
+        same(try linked.remover.plan(.speechStack, holdingLock: false).bytes, 0, "nothing elsewhere is counted")
+        same(linked.remove(.speechStack).0, .removed(freedBytes: 0), "the repository goes")
+        check(!exists(dir) && exists(elsewhere.appendingPathComponent("a0/a0own")), "and the file elsewhere stays")
+    }
+
+    /// Another repository that cannot be read might link to the same file. Nobody can say, so no shared file
+    /// goes: one is left behind rather than taken from under a model that could not be asked.
+    private static func sharedBlobsNobodyCanVouchFor(_ root: URL) throws {
+        guard getuid() != 0 else { return }  // root reads everything
+        for (name, closed) in [("whole", [""]), ("inside", ["blobs", "snapshots"])] {
+            let mac = try Mac("shared-unreadable-\(name)", in: root)
+            try file(mac.marker, bytes: 0)
+            for (index, id) in Mac.repos.enumerated() { try mac.downloadShared(id, large: [("a\(index)own", 1000), ("cccommon", 500)]) }
+            try mac.downloadShared("someone/other-model", large: [("cccommon", 500)])
+            let other = mac.repo("someone/other-model")
+            let shut = closed.map { $0.isEmpty ? other.path : other.appendingPathComponent($0).path }
+            for path in shut { chmod(path, 0) }
+            defer { for path in shut { chmod(path, 0o755) } }
+
+            let plan = try mac.remover.plan(.speechStack, holdingLock: false)
+            check(plan.targets.filter(\.blob).isEmpty, "\(name): no shared file is planned while another repository cannot be read")
+            same(plan.bytes, 6 * 10, "\(name): and none is counted")
+            same(mac.remove(.speechStack).0, .removed(freedBytes: 60), "\(name): the repositories go")
+            check(exists(mac.stored("cccommon")) && exists(mac.stored("a0own")), "\(name): every shared file stays")
+            check(!exists(mac.repo(Mac.repos[0])) && exists(other), "\(name): the other repository is untouched")
+        }
+    }
+
+    /// The servers take seconds to stop after the plan is made. A repository another tool links to a shared file
+    /// in that time keeps it, and so does a file whose lock that tool holds right now.
+    private static func sharedBlobLinkedSinceThePlan(_ root: URL) throws {
+        let mac = try Mac("shared-linked-since", in: root)
+        try file(mac.marker, bytes: 0)
+        for (index, id) in Mac.repos.enumerated() { try mac.downloadShared(id, large: [("a\(index)own", 1000)]) }
+        let plan = try mac.remover.plan(.speechStack)
+        same(plan.targets.filter(\.blob).count, 6, "all six were the listed repositories' alone")
+
+        try mac.downloadShared("late/arrival", large: [("a1own", 1000)])
+        let held = open(mac.sidecar("a3own", ".lock").path, O_WRONLY)
+        check(held >= 0 && flock(held, LOCK_EX | LOCK_NB) == 0, "the test holds a file's lock")
+        defer { close(held) }
+
+        let result = mac.remover.delete(plan)
+        check(result.failed.isEmpty, "a file left to its new user is not a failure: \(result.failed.map(\.lastPathComponent))")
+        same(result.freedBytes, 4 * 1000 + 6 * 10, "only what was deleted is called freed")
+        same(try Data(contentsOf: mac.repo("late/arrival").appendingPathComponent("snapshots/main/model0.safetensors")).count, 1000,
+             "the repository linked since the plan still reads its file")
+        check(exists(mac.sidecar("a1own", ".refs")), "with its list of references")
+        check(exists(mac.stored("a3own")), "a file someone is linking right now stays")
+        for index in [0, 2, 4, 5] { check(!exists(mac.stored("a\(index)own")), "a\(index)own is deleted") }
+        check(!exists(mac.repo(Mac.repos[1])) && !exists(mac.repo(Mac.repos[3])), "the listed repositories go all the same")
+    }
+
+    /// Only what huggingface_hub calls a store entry is taken: `<two hex>/<64 hex>` in a store it marked. Its
+    /// marker, a file's list of references and a stranger's file there are not, whatever links to them.
+    private static func onlyStoreEntries(_ root: URL) throws {
+        let mac = try Mac("shared-shape", in: root)
+        try file(mac.marker, bytes: 0)
+        for (index, id) in Mac.repos.enumerated() { try mac.downloadShared(id, large: [("a\(index)own", 1000)]) }
+        try mac.downloadShared("someone/other-model", large: [("eetheirs", 9000)])
+        let stranger = mac.store.appendingPathComponent("someone-elses/notes.bin")
+        try file(stranger, bytes: 3000)
+        let short = mac.store.appendingPathComponent("ab/abcdef")
+        try file(short, bytes: 3000)
+        let misfiled = mac.store.appendingPathComponent("ab").appendingPathComponent(Mac.hash("cdwrong"))
+        try file(misfiled, bytes: 3000)
+        let marker = mac.store.appendingPathComponent(".huggingface-shared-blobs")
+        let odd = [marker, mac.sidecar("eetheirs", ".refs"), mac.sidecar("eetheirs", ".lock"), stranger, short, misfiled]
+        for (index, target) in odd.enumerated() {
+            try fm.createSymbolicLink(atPath: mac.repo(Mac.repos[0]).appendingPathComponent("snapshots/main/odd\(index)").path,
+                                      withDestinationPath: target.path)
+        }
+        let plan = try mac.remover.plan(.speechStack, holdingLock: false)
+        same(plan.targets.filter(\.blob).map(\.url.lastPathComponent), (0..<6).map { Mac.hash("a\($0)own") }, "exactly the store's own files")
+        same(mac.remove(.speechStack).0, .removed(freedBytes: 6060), "they go")
+        for target in odd { check(exists(target), "\(target.lastPathComponent) stays") }
+        check(exists(mac.stored("eetheirs")), "and so does another model's file")
+
+        // A blobs folder nobody marked, or marked for a layout this code does not know, is not the store.
+        for (name, mark) in [("unmarked", nil), ("newer", "2\n")] as [(String, String?)] {
+            let mac = try Mac("shared-\(name)", in: root)
+            try file(mac.marker, bytes: 0)
+            for (index, id) in Mac.repos.enumerated() { try mac.downloadShared(id, large: [("a\(index)own", 1000)]) }
+            let marker = mac.store.appendingPathComponent(".huggingface-shared-blobs")
+            try fm.removeItem(at: marker)
+            if let mark { try Data(mark.utf8).write(to: marker) }
+            same(try mac.remover.plan(.speechStack, holdingLock: false).bytes, 60, "\(name): nothing in it is counted")
+            same(mac.remove(.speechStack).0, .removed(freedBytes: 60), "\(name): the repositories go")
+            check(exists(mac.stored("a0own")), "\(name): and what is in it stays")
+        }
+    }
+
+    /// A shared file that cannot be deleted keeps the repositories that link to it, so Remove finds it again.
+    private static func sharedBlobThatWillNotGo(_ root: URL) throws {
+        let mac = try Mac("shared-blob-stuck", in: root)
+        try file(mac.marker, bytes: 0)
+        for (index, id) in Mac.repos.enumerated() { try mac.downloadShared(id, large: [("a\(index)own", 1000)]) }
+        let stuck = mac.stored("a2own")
+        check(chflags(stuck.path, UInt32(UF_IMMUTABLE)) == 0, "the test locks a file")
+        defer { chflags(stuck.path, 0) }
+
+        let (outcome, steps) = mac.remove(.speechStack)
+        same(outcome, .partial(freedBytes: 5000), "only what was deleted is called freed")
+        check(steps.result.failed.first?.lastPathComponent == Mac.hash("a2own") && exists(stuck), "the one that would not go")
+        check(steps.result.failed.count == 13, "and every repository, with its lock folder, waits for it: \(steps.result.failed.count)")
+        check(exists(mac.repo(Mac.repos[2])), "its repository stays, so the file can be found again")
+        check(!exists(mac.marker) && exists(mac.record), "the app says not installed, and keeps its record")
+
+        chflags(stuck.path, 0)
+        same(mac.remove(.speechStack).0, .removed(freedBytes: 1060), "Remove again finishes the job")
+        check(!exists(stuck) && !exists(mac.repo(Mac.repos[2])) && !exists(mac.record), "with nothing left")
+        check(exists(mac.store), "and the cache's own folder still there")
     }
 
     /// Inkling starts from the voice environment. Removing Speech keeps it while Inkling is installed.
@@ -769,42 +992,43 @@ private struct Mac {
         same(ModelRemovalCopy.bytes(420_400_000), "420 MB", "megabytes")
         same(ModelRemovalCopy.bytes(900), "1 KB", "something small")
 
-        var said = ModelRemovalCopy.confirmation(unit: .speechStack, plan: plan(.speechStack, bytes: 3_000_000, shared: 2_000_000),
-                                                 facts: .init(inklingInstalled: true))
-        same(said, "This removes the five speech models (3 MB) from this Mac. "
-            + "Violet cannot hear you, speak or chat until you install Speech again. "
-            + "Inkling stays installed, but it does not run without Speech, so local app builds and answers for phone apps stop too. "
-            + "The files are in a folder other apps can share. An app that uses the same models would download them again.",
-             "Speech, with Inkling installed: everything that stops is named")
-        said = ModelRemovalCopy.confirmation(unit: .speechStack, plan: plan(.speechStack, bytes: 2_000_000, environment: true),
-                                             facts: .init(running: true))
-        same(said, "This removes the five speech models and the tools that run them (2 MB) from this Mac. "
-            + "Violet cannot hear you, speak or chat until you install Speech again. "
-            + "Violet is running with it now and will stop.", "Speech alone, while Violet runs")
-        check(!said.contains("ChatGPT") && !said.contains("Inkling"), "ChatGPT and Inkling are named only when they are there")
-        said = ModelRemovalCopy.confirmation(unit: .speechStack, plan: plan(.speechStack, bytes: 2_000_000),
-                                             facts: .init(buildInProgress: true, inklingInstalled: true, chatGPTConnected: true))
-        same(said, "This removes the five speech models (2 MB) from this Mac. "
-            + "Violet cannot hear you, speak or chat until you install Speech again. "
-            + "That includes chat through ChatGPT. "
-            + "Inkling stays installed, but it does not run without Speech. "
-            + "An app is being built right now. Removing Speech stops it.", "Speech, with ChatGPT connected and a build running")
-        said = ModelRemovalCopy.confirmation(unit: .inkling, plan: plan(.inkling, bytes: 17_400_000, kept: true), facts: .init())
-        same(said, "This removes Inkling (17 MB) and any partial download of it from this Mac. "
-            + "The tools that run it, kept when Speech was removed, go too. "
-            + "Local chat and local app builds stop until you install it again. "
-            + "A folder you imported it from stays as it is.", "Inkling, with the environment kept for it")
-        said = ModelRemovalCopy.confirmation(unit: .inkling, plan: plan(.inkling, bytes: 17_400_000),
-                                             facts: .init(buildInProgress: true))
-        same(said, "This removes Inkling (17 MB) and any partial download of it from this Mac. "
-            + "Local chat and local app builds stop until you install it again. "
-            + "A folder you imported it from stays as it is. "
-            + "An app is being built right now. Removing Inkling stops it.", "Inkling, during a build")
+        var confirmations: [String] = []
+        func confirm(_ unit: ModelInstallUnit, _ plan: ModelRemovalPlan?, _ facts: ModelRemovalCopy.Facts = .init()) -> String {
+            let said = ModelRemovalCopy.confirmation(unit: unit, plan: plan, facts: facts)
+            confirmations.append(said)
+            return said
+        }
+        same(confirm(.speechStack, plan(.speechStack, bytes: 3_000_000, shared: 2_000_000), .init(inklingInstalled: true)),
+             "This removes Speech and frees 3 MB. Violet will not hear you or speak, and Inkling will not run. You can install it again.",
+             "Speech, with Inkling installed")
+        same(confirm(.speechStack, plan(.speechStack, bytes: 2_000_000, environment: true)),
+             "This removes Speech and frees 2 MB. Violet will not hear you or speak. You can install it again.", "Speech alone")
+        same(confirm(.speechStack, plan(.speechStack, bytes: 2_000_000), .init(buildInProgress: true, inklingInstalled: true)),
+             "This removes Speech and frees 2 MB. Violet will not hear you or speak, and the app Inkling is building stops. "
+             + "You can install it again.", "Speech, during a build")
+        // Every phone's voice is OpenAI's: it carries on, so it is not said to stop.
+        same(confirm(.speechStack, plan(.speechStack, bytes: 2_000_000), .init(inklingInstalled: true, voiceCarriesOn: true)),
+             "This removes Speech and frees 2 MB. Local voice and Inkling will not run. You can install it again.",
+             "Speech, with OpenAI voice on the phone")
+        same(confirm(.speechStack, plan(.speechStack, bytes: 2_000_000, environment: true), .init(voiceCarriesOn: true)),
+             "This removes Speech and frees 2 MB. Local voice will not run. You can install it again.",
+             "Speech alone, with OpenAI voice on the phone")
+        for text in confirmations.suffix(2) { check(!text.contains("hear"), "voice that carries on is not said to stop: \(text)") }
+        same(confirm(.inkling, plan(.inkling, bytes: 17_400_000, kept: true)),
+             "This removes Inkling and frees 17 MB. Local chat and local app builds stop. You can install it again.", "Inkling")
+        same(confirm(.inkling, plan(.inkling, bytes: 17_400_000), .init(buildInProgress: true)),
+             "This removes Inkling and frees 17 MB. Local chat stops, and so does the app being built now. You can install it again.",
+             "Inkling, during a build")
         // Nothing could be measured: no figure is made up.
-        same(ModelRemovalCopy.confirmation(unit: .inkling, plan: nil, facts: .init()),
-             "This removes Inkling and any partial download of it from this Mac. "
-             + "Local chat and local app builds stop until you install it again. A folder you imported it from stays as it is.",
+        same(confirm(.inkling, nil), "This removes Inkling from this Mac. Local chat and local app builds stop. You can install it again.",
              "no plan, no figure")
+        let said = confirmations[2]
+        for text in confirmations {
+            same(text.components(separatedBy: ". ").count, 3, "three short sentences: \(text)")
+            check(text.count <= 140, "short (\(text.count) characters): \(text)")
+            // no count of models, and nothing said to stop that carries on (chat in text through ChatGPT)
+            for word in ["five", "six", "ChatGPT", "folder", "tools"] { check(!text.contains(word), "\"\(word)\" in: \(text)") }
+        }
 
         same(ModelRemovalCopy.result(unit: .speechStack, outcome: .removed(freedBytes: 3_940_000_000)),
              "Speech removed. 3.9 GB freed. You can install it again.", "removed")
@@ -823,9 +1047,9 @@ private struct Mac {
         }
         for unit in [ModelInstallUnit.inkling, .speechStack] {
             all.append(ModelRemovalCopy.result(unit: unit, outcome: .partial(freedBytes: 1)))
-            all.append(ModelRemovalCopy.confirmation(unit: unit, plan: nil, facts: .init(buildInProgress: true, running: true, inklingInstalled: true)))
+            all.append(ModelRemovalCopy.confirmation(unit: unit, plan: nil, facts: .init(buildInProgress: true, inklingInstalled: true)))
             all.append(ModelRemovalCopy.confirmation(unit: unit, plan: plan(unit, bytes: 2_000_000, shared: 1_000_000, kept: true),
-                                                     facts: .init(buildInProgress: true, running: true, inklingInstalled: true, chatGPTConnected: true)))
+                                                     facts: .init(buildInProgress: true, inklingInstalled: true)))
         }
         for text in all {
             for word in ["/", "voice-env", ".json", "huggingface", "cache", "symlink", "lock", "Error", "errno"] {

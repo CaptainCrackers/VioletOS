@@ -251,10 +251,10 @@ final class HostModel: ObservableObject {
             guard let self else { return }
             switch unit {
             case .inkling:
-                self.modelActionMessage = "Inkling 2 Mini installed."
+                self.modelActionMessage = MacLocalModels.inklingInstalledSaid
                 for tenant in self.tenants.values { tenant.localModelInstalled(.inkling) }
             case .speechStack:
-                self.modelActionMessage = "Local voice models installed."
+                self.modelActionMessage = MacLocalModels.speechInstalledSaid
                 for tenant in self.tenants.values { tenant.localModelInstalled(.speechStack) }
             }
             self.refreshLocalModels()
@@ -1192,6 +1192,11 @@ final class HostModel: ObservableObject {
             voiceBackendIsBro: anyBroSelected,
             inklingHasPartialDownload: hasInklingPartialDownload()
         ))
+        // the line under "On this Mac" is taken down when what it says has passed
+        let stillSaid = MacLocalModels.stillSaid(modelActionMessage, here: MacLocalModels.Here(
+            inklingInstalled: probe.checkpointInstalled && probe.runtimeInstalled, speechInstalled: downloaded,
+            inklingActive: inklingSnap.ready || inklingSnap.starting, speechActive: anyVoiceReady || anyVoiceStarting))
+        if stillSaid != modelActionMessage { modelActionMessage = stillSaid }
 
         let locomoInstalledNow = FileManager.default.fileExists(atPath: support.appendingPathComponent("locomo-plugin").path)
             || tenants.values.contains(where: { $0.locomoApp != nil })
@@ -1520,11 +1525,8 @@ final class HostModel: ObservableObject {
         let probe = InklingAssetProbe.inspect()
         return ModelRemovalCopy.Facts(
             buildInProgress: tenants.values.contains { ModelRemovalStops.phone(unit, $0.removalState).contains(.build) },
-            // Removing Speech stops the Mac's Inkling too (ModelRemovalStops.host)
-            running: tenants.values.contains { $0.stopsForRemoval(of: unit) } || macModels.running(unit)
-                || (unit == .speechStack && macModels.running(.inkling)),
             inklingInstalled: probe.checkpointInstalled && probe.runtimeInstalled,
-            chatGPTConnected: tenants.values.contains { $0.chatGPTConnected }
+            voiceCarriesOn: !tenants.isEmpty && tenants.values.allSatisfy { $0.backendKind == .bro }
         )
     }
 
