@@ -110,6 +110,9 @@ struct CapabilityExecutionContext: Sendable {
     let isEmulatorTarget: Bool
     /// A caller that reads only its own folder (the typed chat): every screenshot it asks for is saved here.
     let screenshotDirectory: URL?
+    /// The chat's own folders besides the source it works on: a file it names to a tool must lie in one of them,
+    /// in that source, or in a workspace where the app builds.
+    let ownFolders: [URL]
 
     init(
         caller: CapabilityAudience,
@@ -118,8 +121,10 @@ struct CapabilityExecutionContext: Sendable {
         localRepo: URL? = nil,
         activePhoneKey: String? = nil,
         isEmulatorTarget: Bool = true,
-        screenshotDirectory: URL? = nil
+        screenshotDirectory: URL? = nil,
+        ownFolders: [URL] = []
     ) {
+        self.ownFolders = ownFolders.map(\.standardizedFileURL)
         self.screenshotDirectory = screenshotDirectory?.standardizedFileURL
         self.caller = caller
         self.supportDirectory = supportDirectory.standardizedFileURL
@@ -134,8 +139,18 @@ struct CapabilityExecutionContext: Sendable {
             supportDirectory: supportDirectory,
             activeWorkspace: activeWorkspace,
             activePhoneKey: activePhoneKey,
-            screenshotDirectory: screenshotDirectory
+            screenshotDirectory: screenshotDirectory,
+            readRoots: readRoots
         )
+    }
+
+    /// The chat (typed or spoken) names files to the tools by path, and the app reads them with its own rights:
+    /// only its own folders, the source it works on and the workspaces where the app builds for it are read.
+    /// The other callers are the app itself and the builder.
+    var readRoots: [URL]? {
+        guard caller == .macChat else { return nil }
+        let builds = supportDirectory.appendingPathComponent("mac-builds", isDirectory: true)
+        return [localRepo, activeWorkspace, builds].compactMap { $0 } + ownFolders + [screenshotDirectory].compactMap { $0 }
     }
 }
 

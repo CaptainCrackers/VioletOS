@@ -4540,29 +4540,62 @@ extension Emulator {
             args.append("--offline")
         }
 
+        // The chat wrote what is built here, and can have written the build's own scripts: its builds run under
+        // its lock (ChatLock.lockedBuild), and name a result in their own folders.
+        let locked = try Self.lockedBuild(for: context, command: [pythonPath] + args, python: hermeticPython,
+                                          source: localRepo, own: true, outputs: [], environment: env)
         let res = try await Self.runSubprocess(
-            executableURL: URL(fileURLWithPath: pythonPath),
-            arguments: args,
+            executableURL: URL(fileURLWithPath: locked?.executable ?? pythonPath),
+            arguments: locked?.arguments ?? args,
             currentDirectoryURL: localRepo,
-            environment: env
+            environment: locked?.environment ?? env
         )
-        let parsed = Self.parseLastJSONLine(from: res.stdout)
+        var parsed = Self.parseLastJSONLine(from: res.stdout)
         guard res.exitCode == 0,
-              let parsed,
-              (parsed["ok"] as? Bool) != false,
-              let builtPath = parsed["path"] as? String,
+              (parsed?["ok"] as? Bool) != false,
+              var builtPath = parsed?["path"] as? String,
               !builtPath.isEmpty else {
             let tail = Self.tailSummary(res.stderr.isEmpty ? res.stdout : res.stderr)
             throw CapabilityError.internalError(
                 "Building built-in OS app '\(cleanName)' failed (exit \(res.exitCode))\(tail.isEmpty ? "." : ": \(tail)")"
             )
         }
+        if let locked {
+            guard let produced = locked.lock.produced(builtPath) else { throw CapabilityError.forbidden(ChatLock.buildOutside) }
+            builtPath = produced
+            parsed?["path"] = produced
+        }
+        guard let parsed else { throw CapabilityError.internalError("Building built-in OS app '\(cleanName)' gave no result.") }
 
-        let builtData = try Data(contentsOf: URL(fileURLWithPath: builtPath), options: .mappedIfSafe)
+        // (for the chat, read as any file it names is: not through a link put there after the check)
+        let builtData = locked == nil
+            ? try Data(contentsOf: URL(fileURLWithPath: builtPath), options: .mappedIfSafe)
+            : try CapabilityPathValidator.readValidatedFile(at: builtPath, maxBytes: 128 * 1024 * 1024,
+                                                            context: context.pathValidatorContext, label: "built app")
         if arch == "aarch64" {
             try EmulatorCPIO.validateAArch64ELF(builtData)
         }
         return try Self.encodeCapabilityJSONObject(parsed)
+    }
+
+    /// A build the chat asked for (typed or spoken), as it is started under the chat's lock; nil for the app's own
+    /// builds and the builder's, which run as before. Without the app's own toolchain and Codex there is no
+    /// locked build, and the chat's build is not run at all.
+    private static func lockedBuild(for context: CapabilityExecutionContext, command: [String], python: String?, source: URL, own: Bool,
+                                    outputs: [URL], sources: [URL] = [], environment: [String: String]) throws -> ChatLock.LockedBuild? {
+        guard context.caller == .macChat else { return nil }
+        guard python != nil, let toolchain = HermeticToolchain.shared.discover(support: context.supportDirectory),
+              let codex = Codex.lockedBinary() else {
+            throw CapabilityError.unavailable(ChatLock.buildUnavailable)
+        }
+        do {
+            return try ChatLock.lockedBuild(codex: codex, command: command, source: source, own: own, outputs: outputs, sources: sources,
+                                            toolchain: toolchain.url,
+                                            support: context.supportDirectory, signIn: AgentIsolation.codexHome(support: context.supportDirectory),
+                                            environment: environment)
+        } catch {
+            throw CapabilityError.unavailable(ChatLock.buildUnavailable)
+        }
     }
 
     private func executeAppsBuild(
@@ -4613,22 +4646,33 @@ extension Emulator {
         // out of the Preview panel while building, without altering the emulator or logs.
         await MainActor.run { self.previewBuilds += 1 }
         defer { Task { @MainActor in self.previewBuilds -= 1 } }
+        // (as for a built-in app: the chat's builds run under its lock. The scripts are the chat's to write only
+        // when they are in the source it works on)
+        let buildArguments = [agentBuildScript.path, "build", cleanName, validatedWS.path]
+        let ownSource = context.localRepo.map { $0.standardizedFileURL == localRepo.standardizedFileURL } ?? false
+        let locked = try Self.lockedBuild(for: context, command: [pythonPath] + buildArguments, python: hermeticPython,
+                                          source: localRepo, own: ownSource, outputs: [validatedWS],
+                                          sources: repoCandidates.compactMap { $0 }, environment: env)
         let res = try await Self.runSubprocess(
-            executableURL: URL(fileURLWithPath: pythonPath),
-            arguments: [agentBuildScript.path, "build", cleanName, validatedWS.path],
-            currentDirectoryURL: localRepo,
-            environment: env
+            executableURL: URL(fileURLWithPath: locked?.executable ?? pythonPath),
+            arguments: locked?.arguments ?? buildArguments,
+            currentDirectoryURL: locked?.folder ?? localRepo,
+            environment: locked?.environment ?? env
         )
         let parsed = Self.parseLastJSONLine(from: res.stdout)
         guard res.exitCode == 0,
               let parsed,
               (parsed["ok"] as? Bool) == true,
-              let builtPath = parsed["path"] as? String,
+              var builtPath = parsed["path"] as? String,
               !builtPath.isEmpty else {
             let tail = Self.tailSummary(res.stderr.isEmpty ? res.stdout : res.stderr)
             throw CapabilityError.internalError(
                 "Building app '\(cleanName)' failed (exit \(res.exitCode))\(tail.isEmpty ? "." : ": \(tail)")"
             )
+        }
+        if let locked {
+            guard let produced = locked.lock.produced(builtPath) else { throw CapabilityError.forbidden(ChatLock.buildOutside) }
+            builtPath = produced
         }
 
         let explicitTitle = input.title?.trimmingCharacters(in: .whitespacesAndNewlines)

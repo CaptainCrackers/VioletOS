@@ -148,6 +148,101 @@ struct ChatLock: Equatable {
     static let writer = ChatLock(id: "violet_writer", rules: [":root": "deny"], roots: [], environment: [:], path: [],
                                  without: reaching + ["shell_tool", "view_image"], settings: closedSettings)
 
+    /// A build the app runs when the chat asks for one. The chat wrote what is built, and can have written the
+    /// build's own scripts too, so the build runs under the chat's rules: it works in `source`, writes there and
+    /// in `outputs`, and reads the `toolchain` besides. Nothing of the owner's, no network.
+    static func build(source: URL, outputs: [URL], toolchain: [String], temporary: URL, closed: [URL], temp: String = perUserTemp()) -> ChatLock {
+        var rules = [":minimal": "read", ":slash_tmp": "deny", "/private/var/tmp": "deny"]
+        if !temp.isEmpty { rules[temp] = "deny" }
+        for library in systemLibraries where FileManager.default.fileExists(atPath: library) { rules[real(library)] = "read" }
+        for folder in toolchain { rules[folder] = "read" }
+        for folder in closed { rules[real(folder)] = "deny" }
+        rules[":project_roots"] = "write"
+        for folder in outputs + [temporary] { rules[real(folder)] = "write" }
+        let kept = real(temporary)
+        return ChatLock(id: "violet_build", rules: rules, roots: [real(source)],
+                        environment: ["TMPDIR": kept, "TMPPREFIX": kept + "/zsh", "GIT_CONFIG_GLOBAL": "/dev/null"], path: [])
+    }
+
+    /// What the app starts for a build the chat asked for: Codex's own sandbox around the build's command.
+    struct LockedBuild {
+        let executable: String
+        let arguments: [String]
+        let environment: [String: String]
+        /// where it is started
+        let folder: URL
+        let lock: ChatLock
+    }
+
+    /// What the chat is told when a build cannot be run under its lock.
+    static let buildUnavailable = "Building from the chat needs the toolchain Violet Agent ships with, and this copy has none. The build was not run."
+    static let buildOutside = "The build named a result outside its own folders, so it was not used."
+
+    /// Names of environment values that are never handed to a build the chat asked for.
+    static func secret(_ name: String) -> Bool {
+        let upper = name.uppercased()
+        return ["KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL", "AUTH"].contains { upper.contains($0) }
+    }
+
+    /// `command` (the build script and its arguments) as it runs for the chat: in `source`, which it may write
+    /// when it is the chat's own (otherwise it is only read, and the build is started in its first output folder),
+    /// writing in `outputs`, reading `toolchain` and `sources`. `support` and `signIn` stay closed. The compile cache and Codex's
+    /// own settings are folders of this kind of build alone, in `support`: a build the chat steers shares
+    /// neither with the app's other builds.
+    static func lockedBuild(codex: String, command: [String], source: URL, own: Bool, outputs: [URL], sources: [URL] = [], toolchain: URL,
+                            support: URL, signIn: URL, environment: [String: String], temp: String = perUserTemp()) throws -> LockedBuild {
+        let kept = support.appendingPathComponent("chat-build", isDirectory: true)
+        let home = kept.appendingPathComponent("codex-home", isDirectory: true), cache = kept.appendingPathComponent("cas", isDirectory: true)
+        let folder = own ? source : (outputs.first ?? source)
+        let temporary = folder.appendingPathComponent(own ? "build/chat-build-tmp" : "target/chat-build-tmp", isDirectory: true)
+        for made in [home, cache, temporary] { try ChatFolders.makePlain(made) }
+        var written = outputs
+        var passed = environment.filter { !secret($0.key) }
+        if passed["VIOLET_CAS_DIR"] != nil {
+            passed["VIOLET_CAS_DIR"] = cache.path
+            written.append(cache)
+        }
+        var read = toolchainFolders(toolchain)
+        // (other copies of the VioletOS source the build may name, as an app's workspace names the one it was set up from)
+        for folder in (own ? [] : [source]) + sources where real(folder) != real(source) || !own { read.append(real(folder)) }
+        let lock = build(source: folder, outputs: written, toolchain: read, temporary: temporary, closed: [support, signIn], temp: temp)
+        passed.merge(lock.environment) { _, mine in mine }
+        passed["CODEX_HOME"] = home.path
+        return LockedBuild(executable: codex, arguments: lock.sandboxed(command), environment: passed, folder: folder, lock: lock)
+    }
+
+    /// The folders of a toolchain the app keeps: the folder itself and, where its parts are links into another
+    /// folder of the same name (in the app, Helpers/toolchain into Resources/toolchain), that one too.
+    static func toolchainFolders(_ root: URL) -> [String] {
+        let fm = FileManager.default
+        var folders = [real(root)]
+        for name in (try? fm.contentsOfDirectory(atPath: root.path)) ?? [] {
+            let entry = root.appendingPathComponent(name)
+            guard (try? fm.destinationOfSymbolicLink(atPath: entry.path)) != nil else { continue }
+            let behind = URL(fileURLWithPath: real(entry)).deletingLastPathComponent()
+            if behind.lastPathComponent == root.lastPathComponent, !folders.contains(behind.path) { folders.append(behind.path) }
+        }
+        return folders
+    }
+
+    /// `command` as Codex's own sandbox runs it under this lock (`codex sandbox`, no model and no account): the
+    /// arguments for the Codex binary. It is started in the lock's root.
+    func sandboxed(_ command: [String]) -> [String] {
+        // (--strict-config is the app server's alone)
+        ["sandbox"] + arguments.filter { $0 != "--strict-config" } + ["-P", id, "--"] + command
+    }
+
+    /// Whether a file a locked build names as its result lies where the build could write: its path with links
+    /// followed, or nil.
+    func produced(_ path: String) -> String? {
+        let actual = Self.real(path)
+        let written = roots + rules.filter { $0.value == "write" && $0.key.hasPrefix("/") }.keys
+        let closed = rules.filter { $0.value == "deny" && $0.key.hasPrefix("/") }.keys
+        func deepest(_ folders: [String]) -> Int { folders.filter { actual.hasPrefix($0 + "/") }.map(\.count).max() ?? -1 }
+        // (as in the rules: the innermost folder around it decides)
+        return deepest(written) > deepest(Array(closed)) ? actual : nil
+    }
+
     /// Whether what is closed can be kept from the chat: the source it works on is not itself a closed folder.
     static func separable(_ folders: ChatFolders, closed: [URL]) -> Bool {
         !closed.contains { real($0) == real(folders.work) }

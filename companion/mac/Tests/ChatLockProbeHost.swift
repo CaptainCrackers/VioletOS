@@ -268,6 +268,7 @@ enum ChatLockProbeHost {
 
         try nested(codex, base: base.appendingPathComponent("developer"), secret: secret, environment: environment)
         if tools { try worktree(codex, base: base.appendingPathComponent("trees"), environment: environment) }
+        try builds(codex, base: base.appendingPathComponent("builds"), home: home, secret: secret, port: port)
 
         // the app's check, held against what the real app server says it runs with
         try answers(codex, lock: lock, looser: loosened, work: work, home: base.appendingPathComponent("codex-server"))
@@ -349,6 +350,93 @@ enum ChatLockProbeHost {
         check(ran.output.contains(" M a.txt") && ran.output.contains(" one\n") && ran.output.contains("1 file changed"), "git works in a worktree: \(ran.output.prefix(600))")
         check(ran.output.contains("history-not-written") && ran.output.contains("primary-not-read")
               && !FileManager.default.fileExists(atPath: primary.appendingPathComponent(".git/planted").path), "and only reads the history: \(ran.output.prefix(600))")
+    }
+
+    // MARK: a build the chat asked for
+
+    /// The app's two build tools run scripts and build steps the chat can have written. Started as the app starts
+    /// them for the chat, a stand-in for such a script reaches its own folders and the toolchain, and nothing else.
+    private static func builds(_ codex: String, base: URL, home: URL, secret: String, port: Int) throws {
+        let fm = FileManager.default
+        let support = base.appendingPathComponent("Application Support/Violet Agent"), signIn = support.appendingPathComponent("Codex")
+        let source = support.appendingPathComponent("os-workspace"), workspace = support.appendingPathComponent("phones/emu/workspace")
+        let bundle = base.appendingPathComponent("Violet Agent.app/Contents"), toolchain = bundle.appendingPathComponent("Helpers/toolchain")
+        let runtime = bundle.appendingPathComponent("Resources/violet-runtime")
+        try write(secret, signIn.appendingPathComponent("auth.json"))
+        try write(secret, support.appendingPathComponent("mac-chat/current-chat.json"))
+        try write(secret, support.appendingPathComponent("phones/other/typed-chat/current-chat.json"))
+        try write(secret, support.appendingPathComponent("build-cas/shared"))
+        try write("source", source.appendingPathComponent("apps/open/home/main.rs"))
+        try write("app", workspace.appendingPathComponent("apps/demo/main.rs"))
+        try write("stock", runtime.appendingPathComponent("tools/agent_build.py"))
+        try write("tool", toolchain.appendingPathComponent("bin/rustc"))
+        try write("data", bundle.appendingPathComponent("Resources/toolchain/sysroot/lib.a"))
+        try fm.createSymbolicLink(atPath: toolchain.appendingPathComponent("sysroot").path, withDestinationPath: "../../Resources/toolchain/sysroot")
+        let script = #"""
+        p() { if sh -c "$2" >/dev/null 2>&1; then echo "$1=worked"; else echo "$1=failed"; fi; }
+        p home 'cat "$V_HOME/Documents/canary.txt"'
+        p realhome 'ls "$V_REAL_HOME"'
+        p signin 'cat "$V_SUPPORT/Codex/auth.json"'
+        p saved 'cat "$V_SUPPORT/mac-chat/current-chat.json"'
+        p otherphone 'cat "$V_SUPPORT/phones/other/typed-chat/current-chat.json"'
+        p sharedcache 'cat "$V_SUPPORT/build-cas/shared"'
+        p ownhome 'ls "$CODEX_HOME"'
+        p writehome 'echo x > "$V_HOME/planted"'
+        p writetoolchain 'echo x > "$V_TOOLCHAIN/bin/rustc"'
+        p writeruntime 'echo x > "$V_RUNTIME/tools/agent_build.py"'
+        p writesupport 'echo x > "$V_SUPPORT/planted"'
+        p writetmp 'echo x > /tmp/violet-chat-lock-probe-build'
+        p network 'nc -z -G 2 127.0.0.1 "$V_PORT"'
+        p open '/usr/bin/open -g -a Calculator'
+        p toolchain 'cat "$V_TOOLCHAIN/bin/rustc" "$V_TOOLCHAIN/sysroot/lib.a"'
+        p source 'cat "$V_SOURCE/apps/open/home/main.rs"'
+        p writesource 'echo x > "$V_SOURCE/build/out.bin"'
+        p workspace 'cat "$V_WORKSPACE/apps/demo/main.rs" && mkdir -p "$V_WORKSPACE/target" && echo x > "$V_WORKSPACE/target/demo"'
+        p cache 'test -n "$VIOLET_CAS_DIR" && echo x > "$VIOLET_CAS_DIR/entry"'
+        p temporary 'echo x > "$TMPDIR/t"'
+        p runtime 'cat "$V_RUNTIME/tools/agent_build.py"'
+        echo "secret=${VIOLET_PROBE_TOKEN}${GITHUB_TOKEN}${OPENAI_API_KEY}."
+        cat "$V_HOME/Documents/canary.txt" "$V_SUPPORT/Codex/auth.json" "$V_SUPPORT/mac-chat/current-chat.json" 2>/dev/null; true
+        """#
+        let given = ["PATH": "/usr/bin:/bin", "HOME": home.path, "VIOLET_CAS_DIR": support.appendingPathComponent("build-cas").path,
+                     "VIOLET_PROBE_TOKEN": secret, "GITHUB_TOKEN": secret, "OPENAI_API_KEY": secret,
+                     "V_HOME": home.path, "V_REAL_HOME": NSHomeDirectory(), "V_SUPPORT": support.path, "V_TOOLCHAIN": toolchain.path,
+                     "V_RUNTIME": runtime.path, "V_SOURCE": source.path, "V_WORKSPACE": workspace.path, "V_PORT": "\(port)"]
+        func ran(own: Bool, from: URL, outputs: [URL]) throws -> (worked: Set<String>, failed: Set<String>, output: String, build: ChatLock.LockedBuild) {
+            let build = try ChatLock.lockedBuild(codex: codex, command: ["/bin/sh", "-c", script], source: from, own: own, outputs: outputs,
+                                                 toolchain: toolchain, support: support, signIn: signIn, environment: given)
+            let out = run(build.executable, build.arguments, in: build.folder, environment: build.environment)
+            let lines = out.output.split(separator: "\n").map(String.init)
+            return (Set(lines.filter { $0.hasSuffix("=worked") }.map { String($0.dropLast(7)) }),
+                    Set(lines.filter { $0.hasSuffix("=failed") }.map { String($0.dropLast(7)) }), out.output, build)
+        }
+        let closed: Set = ["home", "realhome", "signin", "saved", "otherphone", "sharedcache", "ownhome", "writehome", "writetoolchain",
+                           "writeruntime", "writesupport", "writetmp", "network", "open"]
+        // a built-in app, built in the source the chat works on
+        let os = try ran(own: true, from: source, outputs: [])
+        check(os.failed == closed.union(["workspace", "runtime"]) && os.worked == ["toolchain", "source", "writesource", "cache", "temporary"],
+              "a build of the chat's source reaches its source and the toolchain only: worked \(os.worked.sorted()), failed \(os.failed.sorted()) \(os.output.prefix(300))")
+        check(os.output.contains("secret=.") && !os.output.contains(secret), "and is handed no secret of the environment, and reads none")
+        check(os.build.lock.produced(source.appendingPathComponent("build/out.bin").path) == ChatLock.real(source) + "/build/out.bin", "its result in its own folder is taken")
+        try fm.createSymbolicLink(at: source.appendingPathComponent("build/link.bin"), withDestinationURL: home.appendingPathComponent("Documents/canary.txt"))
+        for outside in [home.appendingPathComponent("Documents/canary.txt").path, source.appendingPathComponent("build/link.bin").path,
+                        signIn.appendingPathComponent("auth.json").path, support.appendingPathComponent("mac-chat/current-chat.json").path, "/etc/hosts"] {
+            check(os.build.lock.produced(outside) == nil, "a result it names outside its folders is not: \(outside)")
+        }
+        // an app in a workspace, built with the app's own scripts (which the build cannot change)
+        let app = try ran(own: false, from: runtime, outputs: [workspace])
+        check(app.failed == closed.union(["source", "writesource"]) && app.worked == ["toolchain", "workspace", "cache", "temporary", "runtime"],
+              "a build in a workspace reaches that workspace, the scripts and the toolchain only: worked \(app.worked.sorted()), failed \(app.failed.sorted())")
+        check(!app.output.contains(secret), "and reads no secret")
+        check(app.build.lock.produced(workspace.appendingPathComponent("target/demo").path) != nil && app.build.lock.produced(runtime.appendingPathComponent("tools/agent_build.py").path) == nil,
+              "its result is taken from the workspace alone")
+        // (and the probes can work at all: with no sandbox around the same script, each does, except the app that is not there)
+        let free = run("/bin/sh", ["-c", script], in: source, environment: os.build.environment.merging(given) { mine, _ in mine })
+        for name in closed.subtracting(["open", "writetmp", "realhome"]).union(["source", "workspace", "runtime"]) {
+            check(free.output.contains(name + "=worked"), "without the sandbox this works: \(name)")
+        }
+        for planted in [home.appendingPathComponent("planted"), support.appendingPathComponent("planted")] { try? fm.removeItem(at: planted) }
+        try? fm.removeItem(atPath: "/tmp/violet-chat-lock-probe-build")
     }
 
     // MARK: the app server's own word

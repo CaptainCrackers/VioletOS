@@ -332,7 +332,8 @@ final class MacChat: ObservableObject {
                         activePhoneKey: host.emulatorPhone?.key,
                         isEmulatorTarget: true,
                         // where this chat can look at them
-                        screenshotDirectory: folders.screenshots
+                        screenshotDirectory: folders.screenshots,
+                        ownFolders: [folders.work, folders.attachments, folders.scratch]
                     )
                 }
                 let result = await Emulator.shared.coordinator.executeCodexTool(

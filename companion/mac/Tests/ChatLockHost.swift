@@ -270,6 +270,43 @@ enum ChatLockHost {
         check(ChatLock.separable(folders, closed: [support, signIn]) && !ChatLock.separable(ChatFolders(chat: chat, work: support), closed: [support, signIn]),
               "the app's own folder is never the source")
 
+        // a build the chat asked for runs under its rules: its source and outputs written, the toolchain read, the
+        // app's folder and the sign-in closed, no secret of the environment, a compile cache and settings of its own
+        let appSupport = base.appendingPathComponent("builds/Violet Agent"), toolchain = base.appendingPathComponent("builds/app/Helpers/toolchain")
+        let resources = base.appendingPathComponent("builds/app/Resources/toolchain")
+        let source = appSupport.appendingPathComponent("os-workspace"), output = appSupport.appendingPathComponent("phones/emu/workspace")
+        for folder in [source, output, toolchain.appendingPathComponent("bin"), resources.appendingPathComponent("sdk")] {
+            try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        try fm.createSymbolicLink(atPath: toolchain.appendingPathComponent("sdk").path, withDestinationPath: "../../Resources/toolchain/sdk")
+        try fm.createSymbolicLink(atPath: toolchain.appendingPathComponent("elsewhere").path, withDestinationPath: NSHomeDirectory())
+        check(ChatLock.toolchainFolders(toolchain) == [toolchain.path, resources.path], "the toolchain's two folders, and nothing a link in it names besides: \(ChatLock.toolchainFolders(toolchain))")
+        let built = try ChatLock.lockedBuild(codex: "/app/codex", command: ["/tc/python3", "tools/violet_emu.py", "build-app", "home"], source: source, own: true,
+                                             outputs: [output], toolchain: toolchain, support: appSupport, signIn: signIn,
+                                             environment: ["PATH": "/tc/bin", "VIOLET_CAS_DIR": appSupport.appendingPathComponent("build-cas").path,
+                                                           "GITHUB_TOKEN": "t", "OPENAI_API_KEY": "k", "AWS_SECRET_ACCESS_KEY": "s", "RUSTC": "/tc/bin/rustc"],
+                                             temp: "/var/folders/xx/T")
+        let cache = appSupport.appendingPathComponent("chat-build/cas"), buildTemp = source.appendingPathComponent("build/chat-build-tmp")
+        var buildRules = [":minimal": "read", ":project_roots": "write", ":slash_tmp": "deny", "/var/folders/xx/T": "deny", "/private/var/tmp": "deny",
+                          appSupport.path: "deny", signIn.path: "deny", toolchain.path: "read", resources.path: "read",
+                          output.path: "write", cache.path: "write", buildTemp.path: "write"]
+        for library in ["/System/Library/Perl", "/System/Library/Frameworks/Ruby.framework", "/Library/Ruby"] where fm.fileExists(atPath: library) { buildRules[library] = "read" }
+        check(built.lock.rules == buildRules && built.lock.roots == [source.path] && built.lock.id == "violet_build", "the build's rules: \(built.lock.rules)")
+        check(built.executable == "/app/codex" && built.arguments.first == "sandbox" && Array(built.arguments.suffix(7)) == ["-P", "violet_build", "--", "/tc/python3", "tools/violet_emu.py", "build-app", "home"]
+              && !built.arguments.contains("--strict-config") && built.folder == source, "it is started in Codex's own sandbox, in its source: \(built.arguments.suffix(7))")
+        check(built.arguments.contains { $0.hasPrefix("permissions.violet_build={ filesystem = { ") && $0.hasSuffix(" }, network = { enabled = false } }") }, "with no network")
+        check(built.environment == ["PATH": "/tc/bin", "RUSTC": "/tc/bin/rustc", "VIOLET_CAS_DIR": cache.path, "CODEX_HOME": appSupport.appendingPathComponent("chat-build/codex-home").path,
+                                    "TMPDIR": buildTemp.path, "TMPPREFIX": buildTemp.path + "/zsh", "GIT_CONFIG_GLOBAL": "/dev/null"], "what it is handed: \(built.environment)")
+        check(fm.fileExists(atPath: cache.path) && fm.fileExists(atPath: buildTemp.path), "its folders are made")
+        let stock = base.appendingPathComponent("builds/app/Resources/violet-runtime")
+        try fm.createDirectory(at: stock, withIntermediateDirectories: true)
+        let other = try ChatLock.lockedBuild(codex: "/app/codex", command: ["x"], source: stock, own: false, outputs: [output], toolchain: toolchain,
+                                             support: appSupport, signIn: signIn, environment: [:], temp: "/t")
+        check(other.lock.rules[stock.path] == "read" && other.lock.roots == [output.path] && other.folder == output && other.environment["VIOLET_CAS_DIR"] == nil,
+              "scripts that are not the chat's are only read, and the build starts in its output folder")
+        for name in ["GITHUB_TOKEN", "OPENAI_API_KEY", "aws_secret_access_key", "NPM_AUTH", "DB_PASSWORD", "APP_CREDENTIALS"] { check(ChatLock.secret(name), "\(name) is not handed on") }
+        for name in ["PATH", "RUSTC", "CARGO", "VIOLET_TOOLCHAIN_DIR", "CC_aarch64_unknown_linux_musl", "SDKROOT"] { check(!ChatLock.secret(name), "\(name) is") }
+
         // what the owner reads
         check(ChatLock.rule == "Violet can only read its own folder and the files you add to a message.", "the rule")
         check(ChatLock.hint == "Violet can read only the files you add here.", "the line by the added files")
