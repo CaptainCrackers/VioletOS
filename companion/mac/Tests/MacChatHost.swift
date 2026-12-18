@@ -138,7 +138,7 @@ enum MacChatHost {
     }
 
     /// The devices of this Mac as HostModel gives them to the engine: Preview, at most one handset, the Mac's
-    /// "Also on handset" switch, and Inkling's builder. Each answers as the test sets it.
+    /// "Auto install on Violet" switch, and Inkling's builder. Each answers as the test sets it.
     private final class Places {
         let preview = Installs(), handset = Installs(), cards = Installs()
         var previewReady = true, handsetHere = true
@@ -286,7 +286,7 @@ enum MacChatHost {
         p.preview.answer(true)
         wait("in Preview") { build(first, in: c).preview == .installed }
         var shown = card(first, in: c.unifiedItems)
-        same(shown?.place, "Ready in Preview. Install on your handset?", "the card asks")
+        same(shown?.place, "Ready in Preview. Install on your Violet?", "the card asks")
         same(shown?.placeKeys, ["Once", "Always"], "with Once and Always")
         c.alsoOnHandset(first, always: false)
         same(p.handset.asked, ["metronome"], "Once: this one goes on the handset")
@@ -294,7 +294,7 @@ enum MacChatHost {
         p.handset.answer(true)
         wait("on the handset") { build(first, in: c).handset == .installed }
         shown = card(first, in: c.unifiedItems)
-        check(shown?.place == "In Preview and on your handset." && shown?.placeKeys == [], "both, and nothing more to ask")
+        check(shown?.place == "In Preview and on your Violet." && shown?.placeKeys == [], "both, and nothing more to ask")
         check(!p.alsoHandset, "Once leaves the switch as it was")
         // the same app again, built in Preview again: still asks (it being on the handset changes nothing)
         let again = built("Metronome", in: c) { p.preview.asked.count == 2 }
@@ -312,14 +312,14 @@ enum MacChatHost {
         p.preview.answer(true)
         p.handset.answer(true)
         wait("in both") { build(next, in: c).preview == .installed && build(next, in: c).handset == .installed }
-        same(card(next, in: c.unifiedItems)?.place, "In Preview and on your handset.", "and says where it is installed")
+        same(card(next, in: c.unifiedItems)?.place, "In Preview and on your Violet.", "and says where it is installed")
         // a handset that does not install by itself gets a card with Install
         p.autoApps = false
         let carded = built("Ledger", in: c) { p.cards.asked == ["ledger"] }
         p.preview.answer(true)
         p.cards.answer(true)
         wait("sent") { build(carded, in: c).handset == .sent }
-        same(card(carded, in: c.unifiedItems)?.place, "In Preview. Sent to your handset: tap Install there.", "it says so")
+        same(card(carded, in: c.unifiedItems)?.place, "In Preview. Sent to your Violet: tap Install there.", "it says so")
         p.autoApps = true
         // a handset install that fails says why and offers to try again; Preview keeps it
         p.alsoHandset = false
@@ -330,7 +330,7 @@ enum MacChatHost {
         p.handset.answer(false, "It is away.")
         wait("it failed there") { build(failing, in: c).handset == .failed }
         shown = card(failing, in: c.unifiedItems)
-        check(shown?.place == "Couldn't install on your handset: It is away." && shown?.placeKeys == ["Try again"], "with the reason and Try again")
+        check(shown?.place == "Couldn't install on your Violet: It is away." && shown?.placeKeys == ["Try again"], "with the reason and Try again")
         same(build(failing, in: c).status, .done, "it is still done: Preview has it")
         // no handset (or two): no question and no switch
         p.handsetKey = nil
@@ -358,7 +358,7 @@ enum MacChatHost {
         p.handset.answer(true)
         wait("it is on the handset") { build(id, in: c).handset == .installed }
         same(build(id, in: c).phoneKey, "h", "the handset that asked")
-        same(card(id, in: c.unifiedItems)?.place, "On your handset.", "its card says where")
+        same(card(id, in: c.unifiedItems)?.place, "On your Violet.", "its card says where")
         // a mission: Preview alone, also with the switch on and the handset here
         let mission = built("Compass", in: c, previewOnly: true) { p.preview.asked == ["compass-a"] }
         p.preview.answer(true)
@@ -437,7 +437,7 @@ enum MacChatHost {
     }
 
     /// An app that waits is still there after the app is quit and opened again, in its chat, and is installed once.
-    /// A card that still asks "Install on your handset?" keeps its keys after a relaunch.
+    /// A card that still asks "Install on your Violet?" keeps its keys after a relaunch.
     private static func waitingIsKept() {
         let installs = Installs()
         let before = keptChat("kept")

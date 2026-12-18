@@ -1780,7 +1780,7 @@ final class MacChat: ObservableObject {
             if spot == .preview { $0.preview = .installing } else { $0.handset = .installing }
             $0.status = .running
             $0.position = 3.6
-            $0.detail = spot == .preview ? "Putting it in Preview" : "Putting it on your handset"
+            $0.detail = spot == .preview ? "Putting it in Preview" : "Putting it on your Violet"
         }
         let folder = b.installFolder ?? b.folder
         let built: URL? = b.fromTools ? nil : (b.builtBinary ?? b.folder.appendingPathComponent("target/python/\(b.name)"))
@@ -2061,7 +2061,7 @@ final class MacChat: ObservableObject {
         return b
     }
 
-    /// A card of an earlier run of the app that still asks "Install on your handset?" is a build again, so its keys
+    /// A card of an earlier run of the app that still asks "Install on your Violet?" is a build again, so its keys
     /// work after a relaunch too.
     private func revive(_ id: String) -> Bool {
         guard !builds.contains(where: { $0.id == id }), let store else { return builds.contains { $0.id == id } }

@@ -2,7 +2,7 @@
 //
 // - Asked on the handset (typed in its Agent app, or spoken to it): it goes on that handset. The handset's own
 //   setting says whether it installs by itself or shows a card with Install.
-// - Asked on the Mac: Preview. The handset too only when the Mac's "Also on handset" switch is on or "Once" was
+// - Asked on the Mac: Preview. The handset too only when the Mac's "Auto install on Violet" switch is on or "Once" was
 //   pressed on the card (an app that is already on the handset is no exception: its card asks). With no Preview
 //   on this Mac it has nowhere else to go, so it goes on the handset.
 // - A mission asked on the Mac stays in Preview. A system change never installs on a handset from the Mac's side
@@ -80,18 +80,18 @@ enum BuildPlace {
     /// The keys a card shows on the Mac.
     enum Key: String, Equatable { case once = "Once", always = "Always", tryAgain = "Try again" }
 
-    static let askHandset = "Ready in Preview. Install on your handset?"
+    static let askHandset = "Ready in Preview. Install on your Violet?"
 
     /// The one sentence a card shows about where it is. Empty while it is still being built.
     static func words(_ c: Card) -> String {
-        if c.handset == .failed { return "Couldn't install on your handset: " + c.reason }
+        if c.handset == .failed { return "Couldn't install on your Violet: " + c.reason }
         let onlyHandset: Bool = { if case .handset = c.asked { return true } else { return c.preview == .none } }()
         if onlyHandset {
             switch c.handset {
-            case .installing: return "Installing on your handset…"
-            case .installed: return "On your handset."
-            case .sent: return "Ready. Tap Install on your handset."
-            case .waiting: return "Waits for your handset."
+            case .installing: return "Installing on your Violet…"
+            case .installed: return "On your Violet."
+            case .sent: return "Ready. Tap Install on your Violet."
+            case .waiting: return "Waits for your Violet."
             case .none, .failed: return ""
             }
         }
@@ -102,10 +102,10 @@ enum BuildPlace {
         }
         switch c.handset {
         case .none: return c.handsetPaired && !c.mission ? askHandset : "Ready in Preview."
-        case .installing: return "In Preview. Installing on your handset…"
-        case .installed: return "In Preview and on your handset."
-        case .sent: return "In Preview. Sent to your handset: tap Install there."
-        case .waiting: return "In Preview. Waits for your handset."
+        case .installing: return "In Preview. Installing on your Violet…"
+        case .installed: return "In Preview and on your Violet."
+        case .sent: return "In Preview. Sent to your Violet: tap Install there."
+        case .waiting: return "In Preview. Waits for your Violet."
         case .failed: return ""
         }
     }

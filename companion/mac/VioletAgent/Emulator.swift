@@ -5282,11 +5282,11 @@ struct PhonePanel: View {
 
             // where builds asked for on this Mac go besides Preview (BuildPlace): shown with exactly one handset paired
             if host.physicalPhone != nil {
-                Toggle("Also on handset", isOn: $host.alsoHandset)
+                Toggle("Auto install on Violet", isOn: $host.alsoHandset)
                     .toggleStyle(.switch).controlSize(.small)
                     .font(Violet.text(13)).foregroundStyle(Violet.ink)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .help("Builds also install on your handset")
+                    .help("Builds also install on your Violet")
                     .accessibilityIdentifier("phone_panel.also_handset")
                     .padding(.bottom, 6)
             }

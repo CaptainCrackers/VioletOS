@@ -196,7 +196,7 @@ enum ChatSendRouterHost {
             MissionStarterItem(id: "os-bt", name: "Bluetooth on Violet", text: "Headphones and keyboards.", brief: "Mission: Bluetooth on Violet", points: 650, kind: .os),
             MissionStarterItem(id: "os-phones", name: "Violet on more phones", text: "Bring it to more handsets.", brief: "Mission: Violet on more phones", points: 500, kind: .os),
             // .security (3)
-            MissionStarterItem(id: "sec-vboot", name: "Verified boot on the handset", text: "Start only signed software.", brief: "Mission: Verified boot on the handset", points: 600, kind: .security),
+            MissionStarterItem(id: "sec-vboot", name: "Verified boot on the phone", text: "Start only signed software.", brief: "Mission: Verified boot on the phone", points: 600, kind: .security),
             MissionStarterItem(id: "sec-crypt", name: "Encrypted storage", text: "Encrypted with your key.", brief: "Mission: Encrypted storage", points: 550, kind: .security),
             MissionStarterItem(id: "sec-policy", name: "Rules for what an app may do", text: "Checked by the system.", brief: "Mission: Rules for what an app may do", points: 450, kind: .security),
         ]

@@ -4363,12 +4363,12 @@ final class AgentModel: ObservableObject {
         case "running": stage = "building"; words = detail
         case "done":
             stage = "installed"
-            // (in Preview: the handset too when the Mac's "Also on handset" switch says so; a card of this kind has
+            // (in Preview: the handset too when the Mac's "Auto install on Violet" switch says so; a card of this kind has
             // no keys, so it does not ask)
-            words = cardSent.contains(id) ? "Ready. Tap Install on your handset."
+            words = cardSent.contains(id) ? "Ready. Tap Install on your Violet."
                 : phone?.isEmulator == true
                 ? BuildPlace.words(BuildPlace.Card(preview: .installed, handset: alsoSent[id] ?? .none, reason: alsoFailed[id] ?? ""))
-                : "On your handset."
+                : "On your Violet."
         case "cancelled": stage = "stopped"; words = "Stopped."
         case "failed": stage = "failed"; words = result.isEmpty ? detail : result
         default: stage = "queued"; words = ""
@@ -4395,7 +4395,7 @@ final class AgentModel: ObservableObject {
                                                      artifactPath: path.isEmpty ? nil : path, workspacePath: workspace.path)
             if let task = building?.task { cardSent.insert(task) }
             host.promoteDraftToPhysicalPhone(id: staged.id) { ok, text in
-                done(ok, ok ? "Ready. Tap Install on your handset." : text)
+                done(ok, ok ? "Ready. Tap Install on your Violet." : text)
             }
             return
         }
