@@ -318,6 +318,8 @@ struct OnboardingHost {
             inklingHere.byModelID["inkling-llm"] = ModelInstallState(modelID: "inkling-llm", phase: .readyToStart)
             check(!LocalWait.resumes(record: inklingOnly, snapshot: inklingHere, support: .supported, fixture: false),
                   "Inkling here, Voice off: nothing resumes")
+            check(LocalModelsBadge.from(snapshot: inklingHere, record: inklingOnly, hasPhone: true, localChatRunning: true) == .ready,
+                  "Voice off, Inkling running: the sidebar says ready, not paused")
         }
         plan.voice = true
         check(plan.voiceOn && plan.installs == [.speechStack, .inkling] && plan.totalLine == "Total download: 21.2 GB",

@@ -578,14 +578,16 @@ enum LocalModelsBadge: Equatable {
             let percent = group.phase == .downloading ? overall(snapshot).map { Int(($0 * 100).rounded()) } : nil
             return .working(percent: percent, step: step)
         }
-        if case .failed = group.phase { return .failed }
-        if group.phase == .cancelled { return .paused }
+        // Voice unticked at setup: Speech not being here is not a pause, only Inkling counts
+        let phase = record.voice == false ? (snapshot.state(for: "inkling-llm")?.phase ?? .idle) : group.phase
+        if case .failed = phase { return .failed }
+        if phase == .cancelled { return .paused }
         // the rest is only for someone who chose the local models at setup
         guard record.done, record.path?.wantsLocal == true else { return .hidden }
-        guard group.phase.isTerminalReady else { return .paused }
+        guard phase.isTerminalReady else { return .paused }
         // ready is said only when something can be said to it: a phone's agent, or Inkling running on this Mac
         // (the caller counts this Mac's own Inkling, running or loading, as one, so `hasPhone` is then true as well)
-        if hasPhone, localChatRunning || group.phase == .readyToUse { return record.acknowledged >= 2 ? .hidden : .ready }
+        if hasPhone, localChatRunning || phase == .readyToUse { return record.acknowledged >= 2 ? .hidden : .ready }
         if hasPhone { return record.acknowledged >= 2 ? .hidden : .starting }
         return record.acknowledged >= 1 ? .hidden : .installed
     }
