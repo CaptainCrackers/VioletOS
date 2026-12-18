@@ -10,6 +10,8 @@ Use the example’s header and touch handling for every page. Load Inter through
 
 ## Python drawing
 
+The `studio` module (`from studio import ui`, AGENTS.md) draws all of this for you; the values and rules below are
+what it follows, and what drawing of your own (a `ui.Canvas`, or a screen drawn like `python/tally`) must follow.
 The screen is 720 x 1600 px (2 px to a point). Sizes below are in px.
 
 ## The values

@@ -106,6 +106,10 @@ def _call_nano(port: int, messages: list[dict], *, model: str = "flint", max_tok
         "temperature": temperature,
         "max_tokens": max_tokens,
     }
+    if reasoning_effort:
+        # "none": the reply starts with the answer instead of hundreds of tokens of thinking that can use up
+        # max_tokens before the code ends (companion/mac/voice/inkling_server.py); repairs may think.
+        payload["reasoning_effort"] = reasoning_effort
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode(),
@@ -252,7 +256,7 @@ def build_app_local(
             effort = "none" if attempt == 0 else "minimal"
             reply, llm_dt = _call_nano(
                 port, messages, model=model,
-                max_tokens=1800 if chosen_lang == "rust" else 1400,
+                max_tokens=2400 if chosen_lang == "rust" else 2200,
                 reasoning_effort=effort,
                 on_busy=(lambda: on_progress("Waiting for local Inkling to finish its current request…"))
                 if on_progress is not None else None,

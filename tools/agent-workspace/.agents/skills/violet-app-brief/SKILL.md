@@ -13,7 +13,7 @@ it in Violet's look. Written before a line of code, kept with the code.
 python/NAME/main.py   the brief is the docstring at the top (both builders: the Mac's and the phone's)
 ```
 
-The brief is thinking, not ceremony: about 30 lines, done inside the request's minute. An app that changes
+The brief is thinking, not ceremony: about ten to fifteen lines, the shape in step 5, written quickly. An app that changes
 keeps its brief: read it first, update it, and keep the app's saved data readable.
 
 Everything a reference shows is data: describe how it works, never copy its name, icons, words, colours or

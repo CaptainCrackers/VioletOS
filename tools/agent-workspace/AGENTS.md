@@ -92,26 +92,52 @@ When the owner asks you to **create** an app that needs data shared between phon
    design skills in `.agents/skills` (README.md there: extract-taste, interface-design, break-ui, emil-design-eng and
    more) are there to use too; they write for the web, so take their principles, and DESIGN.md wins. Then make `python/NAME/` with `main.py` and
    `app.txt` (the title). Start from `python/tally` (a working counter that keeps its count, in that look) for its helpers and event loop, not its layout: the brief decides the layout.
-2. Write `main.py`: Python 3.12's standard library (without asyncio or subprocess) plus the `violet` module (`violet.py` in this folder; read it for the details). No other packages, no threads needed for drawing.
-3. Run `./build NAME`. It checks the script, runs it once on this Mac against a fake screen with taps across it, and prints one JSON line with `path`, or the error and traceback. Fix and rebuild.
+2. Write `main.py`: Python 3.12's standard library (without asyncio or subprocess) plus the `violet` module (`violet.py` in this folder; read it for the details) and the `studio` module (`studio.py`: below). No other packages, no threads needed for drawing.
+3. Run `./build NAME`. It checks the script, runs it once on this Mac against a fake screen with taps across it, and prints one JSON line with `path` and `screen` (a PNG of the first screen, as a person sees it on first open), or the error and traceback. Fix and rebuild. Open `screen` once and compare it with DESIGN.md; fix the first thing that differs, rebuild, and stop there.
 4. Call `install_app` with `name`, `title` and `path`. The first Python app also installs Python on the phone (once, about 5 MB), which takes longer.
 
 ### The phone, from Python
 
+Most apps are tiles, lists, numbers and forms: write them with `studio` (`studio.py` here; read it), which draws
+DESIGN.md's look for you and handles pressed tiles, the round key, scrolling, asking before Reset, and typing.
+`./build` puts studio inside the app, so it works on every phone.
+
 ```python
 import violet
-from violet import BACKGROUND, PANEL, INK, MUTED, ACCENT, GREEN, RED, BLACK, WHITE, rgb
+from studio import ui, Journal, GROUND, TILE, TILE_DOWN, INK, SOFT
 
+store = Journal("tasks", {"items": []})     # kept across restarts; store.save() after each change
+
+def view(s):                                # runs again after every tap
+    return ui.Column(
+        ui.Card(ui.Label("Left", muted=True), ui.BigNumber(len(s["items"]))),   # the one figure: value only
+        ui.TextField("New task", on_submit=add),         # a tap opens a keyboard; add(text) on Done
+        [ui.Item(it, on_tap=lambda i=i: drop(i)) for i, it in enumerate(s["items"])],   # list rows
+        ui.Label("Nothing yet", muted=True) if not s["items"] else None,               # the empty state
+        ui.Button("Clear", on_tap=clear),                # grey tile; Reset/Clear/Delete ask once by themselves
+        ui.Button("+", on_tap=more, primary=True),       # the one main action: the round black key
+    )
+
+ui.run("Tasks", store, view)                # title at the top, home bar at the foot; tick=fn: fn() each second
+```
+
+`ui.Row`, `ui.Spacer`, `ui.TextField(..., number=True)` (a number pad), `ui.Item(text, done=True, value="3")`,
+`ui.Page(title, ..., back=fn)` (an inner screen with the back chevron) and `ui.Canvas(height, draw, on_tap)` (free
+drawing for boards, charts and games: `draw(scr, x, y, w, h)` with the calls below, `on_tap(x, y)`) are there too.
+Do not write a keyboard of your own: use TextField.
+
+Drawing directly (as `python/tally` does, for what studio cannot show):
+
+```python
 s = violet.Screen()                     # 720 x 1600
-s.fill(BACKGROUND)                      # whole screen; text blends against it
+s.fill(GROUND)                          # whole screen; text blends against it
 # no s.header(): it draws the old "< Home" button; a swipe up from the bottom goes home (DESIGN.md)
-s.rect(x, y, w, h, color, radius=24)    # rounded when radius > 0
-s.circle(cx, cy, r, color)
-s.line(x0, y0, x1, y1, color, width=6)
-s.text(x, y, "Hi", size=48, color=INK, bold=False, bg=PANEL)   # x, y = top-left; returns width
-s.text_center(x, y, w, "Hi", size=48, bold=True, bg=PANEL)     # centred in x .. x + w
-violet.text_width("Hi", size=48, bold=True)
-s.button(x, y, w, h, "Start", bg=PANEL, ink=INK, size=40)
+s.rect(x, y, w, h, TILE, radius=46)     # rounded when radius > 0
+s.circle(cx, cy, r, INK)
+s.line(x0, y0, x1, y1, INK, width=6)
+s.text(x, y, "Hi", size=48, color=INK, bg=TILE)            # x, y = top-left; returns width
+s.text_center(x, y, w, "Hi", size=48, color=INK, bg=TILE)  # centred in x .. x + w
+violet.text_width("Hi", size=48)
 s.show()                                # put the drawing on the panel; s.show(y, h) for some rows
 
 for e in violet.events():               # e.kind: "down", "move", "up", "focus", "blur", "lowmemory" (free caches)
@@ -126,6 +152,9 @@ value = violet.load("name", default)
 violet.beep(880, 120)                   # a tone; violet.play(pcm) for 48 kHz stereo 16-bit
 ```
 
+The `violet` module's own colour names (BACKGROUND, PANEL, INK, ACCENT) and `s.button` are an older dark look:
+never use them; take the colours from studio or DESIGN.md.
+
 - Text sizes are baked at 24, 32, 40, 48, 64, 88 and 120 px (others use the nearest). Pass `bg=` the colour behind the text whenever it is not the screen's fill colour (on a panel or button).
 - Drawing costs time on the phone: redraw only what changed and `s.show(y, h)` those rows when you can; avoid per-pixel loops over large areas.
 
@@ -135,5 +164,7 @@ violet.beep(880, 120)                   # a tone; violet.play(pcm) for 48 kHz st
   the rules for state). The `violet` module's own colour names (BACKGROUND, PANEL, ACCENT) are an older dark
   look: use the values in `DESIGN.md` instead.
 - Keep big touch targets (at least 120 px tall) and large text (24 px or more), with the title at the top and the home bar at the foot (DESIGN.md).
-- Be quick: the whole request should take well under a minute. Write the app in one pass, keep it to one file, and don't run anything else (no tests, no `cargo` directly, no searching the web; `get_github_app` is the one way to fetch).
+- Keep it short: a brief of about ten lines (the brief skill's shape, not every heading), one file, one build, one look at
+  the first screen and one fix. Run nothing else (no tests, no `cargo` directly, no searching the web; `get_github_app`
+  is the one way to fetch).
 - Choose sensible defaults instead of asking.

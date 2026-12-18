@@ -379,6 +379,7 @@ class AgentBuildAndEmuTests(unittest.TestCase):
             shutil.copytree(ROOT / "tools/agent-workspace", repo / "tools/agent-workspace")
             (repo / "apps/lib/python").mkdir(parents=True)
             (repo / "apps/lib/python/violet.py").write_text("# stub\n")
+            (repo / "apps/lib/python/studio.py").write_text("# stub\n")
             (repo / "apps/lib/violet").mkdir(parents=True)
             (repo / "apps/Cargo.lock").write_text("# lock\n")
             (repo / "tools/agent-example/stopwatch/src").mkdir(parents=True)
