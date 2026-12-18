@@ -60,6 +60,12 @@ enum ChatSendRouterHost {
         precondition(MissionPage(id: page.id("key")) == page)
         precondition(MissionPage(id: "catalog/os/key")?.page == 0)
         precondition(MissionPage(id: "catalog/") == nil)
+        // New app pressed again with nothing said since leads back to the chat it started
+        precondition(NewAppChat.untouched(said: [NewAppChat.ask], made: false))
+        precondition(!NewAppChat.untouched(said: [], made: false), "an empty chat is not one New app started")
+        precondition(!NewAppChat.untouched(said: [NewAppChat.ask, "A timer"], made: false), "the owner answered: it is theirs")
+        precondition(!NewAppChat.untouched(said: ["Hello", NewAppChat.ask], made: false))
+        precondition(!NewAppChat.untouched(said: [NewAppChat.ask], made: true), "something was made in it")
         // the keys under a page lead somewhere or are not there
         precondition(MissionPage.keys(page: 0, of: 1) == (false, nil), "one page: no keys")
         precondition(MissionPage.keys(page: 0, of: 3) == (false, "More missions"), "the first page has no way back")

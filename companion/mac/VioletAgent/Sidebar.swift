@@ -849,7 +849,30 @@ struct AgentShell<PhonePage: View>: View {
         begin(.mission(m))
     }
 
+    /// New app was pressed before, and the chat it started holds nothing of the owner's own yet.
+    private var newAppChatUntouched: Bool {
+        if case .newApp? = waitingForAgent { return true }
+        guard chats.mission == nil else { return false }
+        var said: [String] = [], made = false
+        for item in current.items {
+            switch item.kind {
+            case .message(let user, let text, _, _): if user { said.append(text) }
+            case .build, .proposal, .approval: made = true
+            default: break
+            }
+        }
+        return NewAppChat.untouched(said: said, made: made)
+    }
+
     private func begin(_ turn: FirstTurn) {
+        if case .newApp = turn, newAppChatUntouched {
+            // pressed again with nothing said since: that chat is the one to write in, not another with the same name
+            place = .current
+            tab = .agent
+            composerFocusRequest += 1
+            sendFirstTurn()
+            return
+        }
         newChat()
         if case .mission(let m) = turn { chats.takeOn(m.id, missionTitle: m.name) }
         waitingForAgent = turn
@@ -862,7 +885,7 @@ struct AgentShell<PhonePage: View>: View {
         let started: Bool
         switch turn {
         case .newApp:
-            started = actions.send("Help me create a new app. Ask me one question at a time.")
+            started = actions.send(NewAppChat.ask)
         case .mission(let m):
             if m.kind == .apps, !m.openEnded, let launch = actions.startAppMission {
                 started = launch(m)

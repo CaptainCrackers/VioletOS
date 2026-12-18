@@ -622,6 +622,15 @@ enum AgentActivity {
 }
 
 /// Stable build stages, in the same order on the build page and in conversation.
+/// The chat that the New app key starts: it opens with one canned ask. Pressed again while the owner has said
+/// nothing else there, the key leads back to that chat, not to another one like it.
+enum NewAppChat {
+    static let ask = "Help me create a new app. Ask me one question at a time."
+    /// `said`: the owner's own messages in the current chat, in order. `made`: it holds a build, a proposal or an
+    /// approval, which is more than the key's own question.
+    static func untouched(said: [String], made: Bool) -> Bool { !made && said == [ask] }
+}
+
 enum AppBuildProgress {
     static func stage(position: Double, detail: String, mac: Bool, hasCode: Bool) -> Int {
         if position >= 3.5 { return 3 }
