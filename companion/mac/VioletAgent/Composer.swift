@@ -144,6 +144,8 @@ struct Composer: View {
     let toggleDictation: () -> Void
     /// stops the reply being written; with an empty composer the send key becomes Stop
     var stop: (() -> Void)? = nil
+    /// said beside the files added to a message (a chat that reads only what is added to it)
+    var fileNote: String? = nil
 
     private var empty: Bool { draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && files.isEmpty }
 
@@ -167,6 +169,11 @@ struct Composer: View {
                 }
                 .scrollIndicators(.never)
                 .transition(.resolve)
+                if let fileNote {
+                    Text(fileNote).font(Violet.text(11)).foregroundStyle(Violet.inkSoft)
+                        .padding(.horizontal, textInset).transition(.resolve)
+                        .accessibilityIdentifier("composer.file_note")
+                }
             }
             ZStack(alignment: .topLeading) {
                 if voice.on {

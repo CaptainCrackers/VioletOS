@@ -108,6 +108,8 @@ struct CapabilityExecutionContext: Sendable {
     let localRepo: URL?
     let activePhoneKey: String?
     let isEmulatorTarget: Bool
+    /// A caller that reads only its own folder (the typed chat): every screenshot it asks for is saved here.
+    let screenshotDirectory: URL?
 
     init(
         caller: CapabilityAudience,
@@ -115,8 +117,10 @@ struct CapabilityExecutionContext: Sendable {
         activeWorkspace: URL? = nil,
         localRepo: URL? = nil,
         activePhoneKey: String? = nil,
-        isEmulatorTarget: Bool = true
+        isEmulatorTarget: Bool = true,
+        screenshotDirectory: URL? = nil
     ) {
+        self.screenshotDirectory = screenshotDirectory?.standardizedFileURL
         self.caller = caller
         self.supportDirectory = supportDirectory.standardizedFileURL
         self.activeWorkspace = activeWorkspace?.standardizedFileURL
@@ -129,7 +133,8 @@ struct CapabilityExecutionContext: Sendable {
         CapabilityPathValidator.Context(
             supportDirectory: supportDirectory,
             activeWorkspace: activeWorkspace,
-            activePhoneKey: activePhoneKey
+            activePhoneKey: activePhoneKey,
+            screenshotDirectory: screenshotDirectory
         )
     }
 }
@@ -486,13 +491,8 @@ final class CapabilityCoordinator: @unchecked Sendable {
         }
         do {
             var normalizedArgs = arguments
-            if spec.id == .screenshot && normalizedArgs["format"] == nil {
-                normalizedArgs["format"] = "json"
-                if normalizedArgs["outputPath"] == nil {
-                    normalizedArgs["outputPath"] = FileManager.default.temporaryDirectory
-                        .appendingPathComponent("violet-emu-shot-\(UUID().uuidString.prefix(8)).png")
-                        .path
-                }
+            if spec.id == .screenshot {
+                normalizedArgs = Self.screenshotArguments(arguments, saveIn: context.screenshotDirectory)
             }
             let argsData = normalizedArgs.isEmpty
                 ? Data()
@@ -523,6 +523,23 @@ final class CapabilityCoordinator: @unchecked Sendable {
         } catch {
             return CapabilityError.from(error).aiToolPayload()
         }
+    }
+
+    /// Where a screenshot asked for as a tool is saved. A caller with a folder of its own for them gets every
+    /// one there, whatever path it named: it can look nowhere else.
+    static func screenshotArguments(_ arguments: [String: Any], saveIn folder: URL?) -> [String: Any] {
+        var out = arguments
+        let name = "\(UUID().uuidString.prefix(8)).png"
+        if let folder {
+            out["format"] = "json"
+            out["outputPath"] = folder.appendingPathComponent(name).path
+        } else if out["format"] == nil {
+            out["format"] = "json"
+            if out["outputPath"] == nil {
+                out["outputPath"] = FileManager.default.temporaryDirectory.appendingPathComponent("violet-emu-shot-" + name).path
+            }
+        }
+        return out
     }
 
     // MARK: - Fast Read Handlers

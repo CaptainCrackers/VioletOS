@@ -149,6 +149,8 @@ final class MacChat: ObservableObject {
     Violet app on the user's Mac. Answer in a few plain sentences, as you would say them aloud: no headings, no \
     tables, no markdown. Think it through before you answer: a good answer matters more than a fast one.
 
+    \(ChatLock.instruction)
+
     For a new app conversation, start by asking what the user would like to make. Ask one question at a time. \
     Work out the title together, choose a project folder automatically, and only propose a build once the idea is clear. \
     For a selected mission, stay with the chosen issue and start working here. Never offer a second catalog, \
@@ -246,6 +248,15 @@ final class MacChat: ObservableObject {
 
     private var linesFile: URL { workspace.appendingPathComponent("current-chat.json") }
 
+    /// The files added to this chat's messages, as copies in its own folder: all its ChatGPT can read of them.
+    private var files: ChatFiles { ChatFiles(folder: ChatFolders(chat: workspace, work: nil).attachments) }
+
+    /// Copies what the owner added to a message into the chat's folder: the message names the copies.
+    func attach(_ urls: [URL]) -> Result<[URL], ChatFiles.Failure> { files.add(urls) }
+
+    /// The message did not go after all: its copies are not kept.
+    func discard(_ copies: [URL]) { files.remove(copies) }
+
     private func saveLines() {
         try? FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
         try? JSONEncoder().encode(lines).write(to: linesFile, options: .atomic)
@@ -277,12 +288,20 @@ final class MacChat: ObservableObject {
         try? login.prepare()
         try? FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
         let localRepo: URL? = AppDelegate.shared.effectiveLocalRepo ?? Emulator.shared.osWorkspaceURL
-        let chatWorkspace = localRepo ?? workspace
-        let chatSandbox = localRepo != nil ? "workspace-write" : "read-only"
+        // ChatGPT reads only its own folder here and the files added to a message (ChatLock.swift): the VioletOS
+        // source it works on, or with none a folder of its own, never the saved chats beside it
+        let folders = ChatFolders(chat: workspace, work: localRepo)
+        guard (try? folders.prepare()) != nil else {
+            stopped = false
+            status = .failed(ChatLock.failure)
+            giveBackWaiting()
+            endTurn(.startFailed, saying: ChatLock.failure, failed: true)
+            return
+        }
         // the model and thinking level of the picker go with every turn (`say`), on the standard tier: a real answer,
         // not an instant one
         let first = route
-        let c = Codex("chat", workspace: chatWorkspace, instructions: Self.instructions, tools: CapabilityCatalog.codexTools(for: .macChat), sandbox: chatSandbox, effort: first.effort, fast: false)
+        let c = Codex("chat", workspace: folders.work, instructions: Self.instructions, tools: CapabilityCatalog.codexTools(for: .macChat), effort: first.effort, fast: false, lock: .chat(folders))
         c.onLog = { AppDelegate.shared.log($0) }
         c.onActivity = { [weak self, weak c] event in
             guard let self, self.codex === c else { return }
@@ -309,7 +328,9 @@ final class MacChat: ObservableObject {
                         activeWorkspace: host.emulatorTenant?.workspace,
                         localRepo: host.effectiveLocalRepo ?? localRepo,
                         activePhoneKey: host.emulatorPhone?.key,
-                        isEmulatorTarget: true
+                        isEmulatorTarget: true,
+                        // where this chat can look at them
+                        screenshotDirectory: folders.screenshots
                     )
                 }
                 let result = await Emulator.shared.coordinator.executeCodexTool(
@@ -404,7 +425,7 @@ final class MacChat: ObservableObject {
                     self.codex = nil
                     c.stop()
                     self.endTurn(.startFailed, saying: self.status == .signIn ? "Sign in to ChatGPT first: the model menu has Sign in."
-                                 : "ChatGPT couldn’t start here: \(error)", failed: true)
+                                 : error == ChatLock.failure ? error : "ChatGPT couldn’t start here: \(error)", failed: true)
                     return
                 }
                 self.status = .ready
@@ -811,6 +832,8 @@ final class MacChat: ObservableObject {
         if status != .signIn { status = .off }
         waiting = []
         queued = []
+        // the files added to the chat that ended, its screenshots and its temporary files go with it
+        ChatFolders(chat: workspace, work: nil).clear()
         endTurn(.newChat, saying: "A new chat was started.", failed: true)
         turn = ChatTurn()
         lines = []
@@ -1229,7 +1252,7 @@ final class MacChat: ObservableObject {
 
                 The working example, python/tally/main.py:
                 \(ctx.example)
-                """, tools: [], sandbox: "read-only", effort: "high", fast: false)
+                """, tools: [], sandbox: "read-only", effort: "high", fast: false, lock: .writer)
                 c.onActivity = { [weak self] a in
                     self?.seen[id] = Date()
                     if a == "thinking" { self?.updateBuild(id) { if $0.code.isEmpty { $0.detail = "Thinking it through" } } }

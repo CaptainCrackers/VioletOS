@@ -17,13 +17,15 @@ enum ChatSendRouter {
     static func decide(
         draft: String,
         filePaths: [String] = [],
+        /// the paths are copies in the chat's own folder (ChatLock.swift), not the files where they lie
+        added: Bool = false,
         canCompose: Bool,
         composeHint: String
     ) -> ChatSendDecision {
         var text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         if !filePaths.isEmpty {
             let listing = filePaths.map { "- " + $0 }.joined(separator: "\n")
-            text += (text.isEmpty ? "" : "\n\n") + "Files on this Mac:\n" + listing
+            text += (text.isEmpty ? "" : "\n\n") + (added ? "Files added to this chat:\n" : "Files on this Mac:\n") + listing
         }
         guard !text.isEmpty else { return .ignoreEmpty }
         guard canCompose else {

@@ -146,6 +146,10 @@ enum ChatSendRouterHost {
             composeHint: ""
         )
         precondition(withFile == .send(text: "Check this\n\nFiles on this Mac:\n- /tmp/spec.txt"))
+        // a chat that reads only its own folder is sent copies there, and is told that they were added to it
+        let added = ChatSendRouter.decide(draft: " ", filePaths: ["/chat/attachments/spec.txt", "/chat/attachments/spec 2.txt"],
+                                          added: true, canCompose: true, composeHint: "")
+        precondition(added == .send(text: "Files added to this chat:\n- /chat/attachments/spec.txt\n- /chat/attachments/spec 2.txt"))
 
         // Unavailable/unconfigured provider: visibly explains what is needed AND preserves user's exact draft.
         let originalDraft = "Build an offline timer with lap splits"

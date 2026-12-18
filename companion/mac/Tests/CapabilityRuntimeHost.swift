@@ -247,6 +247,27 @@ enum CapabilityRuntimeHost {
             try check(threwOutside, "Screenshot outside allowed directories must be rejected: \(outsideShot.path)")
         }
 
+        // A caller that reads only its own folder (the typed chat): its screenshots are saved there, whatever path
+        // it asked for, and nobody else's context allows that folder.
+        let ownShots = root.appendingPathComponent("mac-chat/screenshots", isDirectory: true)
+        try FileManager.default.createDirectory(at: ownShots, withIntermediateDirectories: true)
+        for asked: [String: Any] in [[:], ["outputPath": "/tmp/elsewhere.png", "format": "png"], ["outputPath": NSHomeDirectory() + "/Desktop/x.png"]] {
+            let args = CapabilityCoordinator.screenshotArguments(asked, saveIn: ownShots)
+            let path = args["outputPath"] as? String ?? ""
+            try check(URL(fileURLWithPath: path).deletingLastPathComponent().path == ownShots.path && path.hasSuffix(".png")
+                      && args["format"] as? String == "json", "A chat's screenshot goes to its own folder, got \(path)")
+        }
+        let kept = CapabilityCoordinator.screenshotArguments(["outputPath": "/tmp/asked.png", "format": "png"], saveIn: nil)
+        try check(kept["outputPath"] as? String == "/tmp/asked.png" && kept["format"] as? String == "png", "Other callers keep the path they asked for")
+        let byDefault = CapabilityCoordinator.screenshotArguments([:], saveIn: nil)
+        try check((byDefault["outputPath"] as? String ?? "").contains("violet-emu-shot-") && byDefault["format"] as? String == "json",
+                  "Other callers keep the temporary folder by default")
+        let ownCtx = CapabilityPathValidator.Context(supportDirectory: ctx.supportDirectory, activeWorkspace: ctx.activeWorkspace,
+                                                     activePhoneKey: ctx.activePhoneKey, screenshotDirectory: ownShots)
+        let ownShot = URL(fileURLWithPath: CapabilityCoordinator.screenshotArguments([:], saveIn: ownShots)["outputPath"] as! String)
+        let writtenOwn = try CapabilityPathValidator.writeScreenshotPNG(Data([0x89, 0x50, 0x4E, 0x47]), to: ownShot, context: ownCtx)
+        try check(FileManager.default.fileExists(atPath: writtenOwn.path), "The chat's own screenshot must be created")
+
         // Workspace validation.
         _ = try CapabilityPathValidator.validateWorkspacePath(activeWS.path, context: ctx)
         _ = try CapabilityPathValidator.validateWorkspacePath(macBuildsWS.path, context: ctx)

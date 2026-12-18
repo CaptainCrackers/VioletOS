@@ -570,7 +570,7 @@ struct AgentScreen: View {
                              dictation.start()
                          }
                      }
-                 }, stop: actions.stop)
+                 }, stop: actions.stop, fileNote: actions.attach == nil ? nil : ChatLock.hint)
             .matchedGeometryEffect(id: "composer", in: space)
     }
 
@@ -593,7 +593,7 @@ struct AgentScreen: View {
         }
     }
 
-    private var selectedImages: [String] {
+    private func images(in files: [URL]) -> [String] {
         files.compactMap { url in
             guard let type = try? url.resourceValues(forKeys: [.contentTypeKey]).contentType,
                   type.conforms(to: .image) else { return nil }
@@ -625,12 +625,11 @@ struct AgentScreen: View {
             sendFeedback = nil
             return
         }
-        let images = selectedImages
-        deliver { sendNow($0, images: images) }
+        deliver { sendNow($0, images: images(in: $1)) }
     }
     private func queueIt() {
-        let images = selectedImages
-        deliver { text in
+        deliver { text, sent in
+            let images = images(in: sent)
             if !images.isEmpty, let queueImages = actions.queueImages { queueImages(text, images) }
             else { actions.queue(text) }
             return true
@@ -642,14 +641,25 @@ struct AgentScreen: View {
         SendRefusal.says(fresh: actions.whyNot(), notice: state.notice, canCompose: state.canCompose, hint: state.composeHint)
     }
 
-    /// `go`: false when the message could not go after all, so it stays in the composer.
-    private func deliver(_ go: (String) -> Bool) {
-        switch ChatSendRouter.decide(
-            draft: draft.text,
-            filePaths: files.map(\.path),
-            canCompose: state.canCompose,
-            composeHint: state.composeHint
-        ) {
+    /// `go`: the words and the files as they are sent; false when the message could not go after all, so it stays
+    /// in the composer.
+    private func deliver(_ go: (String, [URL]) -> Bool) {
+        var decision = ChatSendRouter.decide(draft: draft.text, filePaths: files.map(\.path),
+                                             canCompose: state.canCompose, composeHint: state.composeHint)
+        // a chat that reads only its own folder is sent copies there, and the message names the copies
+        var sent = files, copied = false
+        if case .send = decision, !files.isEmpty, let attach = actions.attach {
+            switch attach(files) {
+            case .failure(let why):
+                withAnimation(Violet.spring) { sendFeedback = why.sentence }
+                return
+            case .success(let copies):
+                (sent, copied) = (copies, true)
+                decision = ChatSendRouter.decide(draft: draft.text, filePaths: copies.map(\.path), added: true,
+                                                 canCompose: state.canCompose, composeHint: state.composeHint)
+            }
+        }
+        switch decision {
         case .ignoreEmpty:
             return
         case .blocked(let reason, _):
@@ -661,7 +671,8 @@ struct AgentScreen: View {
             let kept = (draft.text, files)
             withAnimation(Violet.lift) { draft.text = ""; files = [] }
             dictationBase = ""
-            if !go(text) {
+            if !go(text, sent) {
+                if copied { actions.discard(sent) }
                 (draft.text, files) = kept
                 withAnimation(Violet.spring) { sendFeedback = refusal }
             }

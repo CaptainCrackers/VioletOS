@@ -1,0 +1,281 @@
+// What the typed chat's Codex may read on this Mac: its own folder and the files the owner adds to a message.
+// Foundation only, so Tests/ChatLockHost.swift checks it directly and Tests/ChatLockProbeHost.swift runs real
+// commands under exactly the settings made here.
+import Foundation
+
+/// The folders of one typed chat. The chat works in `work` (the VioletOS source the app keeps for it, or a
+/// developer's checkout) and reads what the app puts in `attachments` and `screenshots`; it writes its temporary
+/// files in `scratch`. Nothing else of the chat's folder is its to read: not the saved words, not the builds.
+struct ChatFolders: Equatable {
+    /// where the chat runs its commands: it reads and writes here
+    let work: URL
+    /// the files the owner added to a message, copied here by the app: the chat reads them
+    let attachments: URL
+    /// the pictures of Preview the chat asked for, saved here by the app: the chat reads them
+    let screenshots: URL
+    /// the chat's temporary files
+    let scratch: URL
+
+    /// `chat`: the chat's own folder in the app's. `work`: the source it works on (nil: it works in `scratch`).
+    init(chat: URL, work: URL?) {
+        let chat = chat.standardizedFileURL
+        attachments = chat.appendingPathComponent("attachments", isDirectory: true)
+        screenshots = chat.appendingPathComponent("screenshots", isDirectory: true)
+        scratch = chat.appendingPathComponent("scratch", isDirectory: true)
+        self.work = work?.standardizedFileURL ?? scratch
+    }
+
+    var temporary: URL { scratch.appendingPathComponent(".tmp", isDirectory: true) }
+
+    /// Makes the folders the app owns. One that is not a plain folder (a link put in its place) is removed first.
+    func prepare() throws {
+        for folder in [attachments, screenshots, scratch, temporary] { try Self.makePlain(folder) }
+    }
+
+    /// What the app kept for the chat that ended: the added files, the screenshots, the temporary files.
+    func clear() {
+        for folder in [attachments, screenshots, scratch] { try? FileManager.default.removeItem(at: folder) }
+    }
+
+    static func makePlain(_ folder: URL) throws {
+        let fm = FileManager.default
+        if let type = try? fm.attributesOfItem(atPath: folder.path)[.type] as? FileAttributeType, type != .typeDirectory {
+            try fm.removeItem(at: folder)
+        }
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    }
+}
+
+/// The permission profile a typed chat's Codex runs under, and the check that it is in force.
+struct ChatLock: Equatable {
+    /// What the owner is told when the lock is not in force: the chat does not answer.
+    static let failure = "Violet couldn’t limit this chat to its own folder, so it won’t answer here. Quit Violet Agent and open it again."
+    /// The rule, as the owner reads it.
+    static let rule = "Violet can only read its own folder and the files you add to a message."
+    /// Beside the files added to a message.
+    static let hint = "Violet can read only the files you add here."
+    /// What the chat is told, so that it asks for a file instead of failing to read it.
+    static let instruction = "You can read only your own folder. If you need another file, ask the owner to add it with the + button."
+
+    let id: String
+    /// what a rule names, and what it grants: "read", "write" or "deny"
+    let rules: [String: String]
+    /// the thread's workspace roots (`:project_roots` in the rules)
+    let roots: [String]
+    /// set for every command the thread runs
+    let environment: [String: String]
+    /// put before the rest of PATH
+    let path: [String]
+    /// features of Codex's that are turned off
+    var without: [String] = []
+    /// other settings of Codex's, each as `key=value`
+    var settings: [String] = []
+
+    /// Tools Codex itself runs, outside the profile, on what the model names: a helper agent is handed any
+    /// picture on this Mac by its path, and apps, plugins, a browser or the screen reach further still. A
+    /// locked thread has none of them.
+    static let reaching = ["multi_agent", "apps", "plugins", "browser_use", "computer_use", "image_generation", "code_mode"]
+
+    /// The typed chat: its own folders, the system files a command needs to start, no network. `temp` is this
+    /// user's temporary folder, which stays closed to it.
+    static func chat(_ folders: ChatFolders, temp: String = perUserTemp(), developer: [String] = developerPaths()) -> ChatLock {
+        let work = real(folders.work)
+        var rules = [
+            ":minimal": "read",
+            ":project_roots": "write",
+            real(folders.attachments): "read",
+            real(folders.screenshots): "read",
+            real(folders.scratch): "write",
+            ":slash_tmp": "deny",
+        ]
+        if !temp.isEmpty { rules[temp] = "deny" }
+        return ChatLock(id: "violet_chat", rules: rules, roots: [work],
+                        // git reads no settings of the owner's, and temporary files stay in the chat's folder
+                        environment: ["TMPDIR": real(folders.temporary), "GIT_CONFIG_GLOBAL": "/dev/null"],
+                        // /usr/bin/git and python3 only forward to the developer tools, and need the temporary
+                        // folder to do it: the tools themselves come first
+                        path: developer,
+                        without: reaching,
+                        // a login shell would put /usr/bin first again, and has no settings of the owner's to
+                        // read here anyway
+                        settings: ["allow_login_shell=false"])
+    }
+
+    /// The app writer answers with one file as text and reads nothing.
+    static let writer = ChatLock(id: "violet_writer", rules: [":root": "deny"], roots: [], environment: [:], path: [],
+                                 without: reaching + ["shell_tool", "view_image"])
+
+    /// Added to `codex app-server`. The profile is named as the default too: a Codex whose settings hold
+    /// profiles starts only with one.
+    var arguments: [String] {
+        let listed = rules.keys.sorted().map { "\(Self.quoted($0)) = \(Self.quoted(rules[$0]!))" }.joined(separator: ", ")
+        return ["--strict-config", "-c", "default_permissions=\(Self.quoted(id))",
+                "-c", "permissions.\(id)={ filesystem = { \(listed) }, network = { enabled = false } }"]
+            + without.flatMap { ["-c", "features.\($0)=false"] } + settings.flatMap { ["-c", $0] }
+    }
+
+    /// Added to `thread/start` and `turn/start`, in place of a sandbox mode.
+    var thread: [String: Any] { ["permissions": id, "runtimeWorkspaceRoots": roots] }
+
+    /// The process environment with what commands need under the lock.
+    func applied(to environment: [String: String]) -> [String: String] {
+        var out = environment.merging(self.environment) { _, mine in mine }
+        if !path.isEmpty {
+            out["PATH"] = (path + [environment["PATH"] ?? ""]).filter { !$0.isEmpty }.joined(separator: ":")
+        }
+        return out
+    }
+
+    /// Whether Codex runs with this profile and no other: `config` as `config/read` gives it, `started` as
+    /// `thread/start` answers.
+    func verified(config: [String: Any]?, started: [String: Any]?) -> Bool {
+        func set(_ value: Any?) -> [String: Any] { ((value as? [String: Any]) ?? [:]).filter { !($0.value is NSNull) } }
+        let fields = set(config)
+        let profile = set(set(fields["permissions"])[id])
+        let active = set(started?["activePermissionProfile"])
+        let features = set(fields["features"])
+        let actualRoots = (started?["runtimeWorkspaceRoots"] as? [String]) ?? ["?"]
+        return fields["default_permissions"] as? String == id
+            && fields["sandbox_mode"] == nil && fields["sandbox_workspace_write"] == nil && fields["profile"] == nil
+            && Set(profile.keys) == ["filesystem", "network"]
+            && set(profile["filesystem"]) as? [String: String] == rules
+            && set(profile["network"]) as? [String: Bool] == ["enabled": false]
+            && without.allSatisfy { features[$0] as? Bool == false }
+            // (a server of tools set up in Codex's own settings would run outside the profile)
+            && set(fields["mcp_servers"]).values.allSatisfy { set($0)["enabled"] as? Bool == false }
+            && active["id"] as? String == id && active["extends"] == nil
+            && Set(actualRoots.map(Self.real)) == Set(roots)
+    }
+
+    private static func quoted(_ value: String) -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        return String(decoding: (try? encoder.encode(value)) ?? Data("\"\"".utf8), as: UTF8.self)
+    }
+
+    /// The path with its links followed, as the system names it (a folder that is not there yet keeps its name).
+    static func real(_ url: URL) -> String { real(url.standardizedFileURL.path) }
+    static func real(_ path: String) -> String {
+        guard let resolved = realpath(path, nil) else { return path }
+        defer { free(resolved) }
+        return String(cString: resolved)
+    }
+
+    /// This user's temporary folder, whatever TMPDIR says.
+    static func perUserTemp() -> String {
+        var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
+        guard confstr(_CS_DARWIN_USER_TEMP_DIR, &buffer, buffer.count) > 0 else { return "" }
+        var path = String(cString: buffer)
+        while path.count > 1, path.hasSuffix("/") { path.removeLast() }
+        return path
+    }
+
+    /// Where the developer tools this Mac has chosen keep git and python3 themselves.
+    static func developerPaths() -> [String] {
+        let fm = FileManager.default
+        let chosen = (try? fm.destinationOfSymbolicLink(atPath: "/var/db/xcode_select_link")) ?? "/Library/Developer/CommandLineTools"
+        return [chosen + "/usr/bin", chosen + "/Toolchains/XcodeDefault.xctoolchain/usr/bin"].filter {
+            var folder: ObjCBool = false
+            return fm.fileExists(atPath: $0, isDirectory: &folder) && folder.boolValue
+        }
+    }
+}
+
+/// The files the owner adds to a message, copied into the chat's own folder: the message names the copy.
+struct ChatFiles {
+    enum Failure: Error, Equatable {
+        case unreadable(String)
+        case tooLarge(String)
+        case folder
+
+        /// What the owner reads under the composer.
+        var sentence: String {
+            switch self {
+            case .unreadable(let name): return "“\(name)” couldn’t be added. Choose a file this Mac can read."
+            case .tooLarge(let name): return "“\(name)” is too large to add. Files up to 500 MB can be added."
+            case .folder: return "Violet couldn’t add files to this chat. Start a new chat and try again."
+            }
+        }
+    }
+
+    static let limit: Int64 = 500 * 1024 * 1024
+
+    let folder: URL
+
+    /// Copies each file into the folder under its own name (a second file of the same name gets a number) and
+    /// answers with the copies, in order. All of them, or none.
+    func add(_ urls: [URL], limit: Int64 = ChatFiles.limit) -> Result<[URL], Failure> {
+        let fm = FileManager.default
+        do { try ChatFolders.makePlain(folder) } catch { return .failure(.folder) }
+        let home = ChatLock.real(folder)
+        var copies: [URL] = [], made: [URL] = []
+        for url in urls {
+            let name = url.lastPathComponent
+            let source = URL(fileURLWithPath: ChatLock.real(url))
+            // a file added before is already here: the message names it again
+            if source.deletingLastPathComponent().path == home, fm.isReadableFile(atPath: source.path) {
+                copies.append(source)
+                continue
+            }
+            let failure: Failure?
+            if let values = try? source.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+               values.isRegularFile == true, fm.isReadableFile(atPath: source.path) {
+                failure = Int64(values.fileSize ?? 0) > limit ? .tooLarge(name) : nil
+            } else {
+                failure = .unreadable(name)
+            }
+            let target = failure == nil ? unused(Self.safeName(name), in: home) : nil
+            if let target, (try? fm.copyItem(at: source, to: target)) != nil {
+                try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
+                copies.append(target)
+                made.append(target)
+                continue
+            }
+            for copy in made { try? fm.removeItem(at: copy) }
+            return .failure(failure ?? .unreadable(name))
+        }
+        return .success(copies)
+    }
+
+    /// Takes back copies whose message did not go. Only what lies in the folder is removed.
+    func remove(_ urls: [URL]) {
+        let home = ChatLock.real(folder)
+        for url in urls where ChatLock.real(url.deletingLastPathComponent()) == home {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    /// The chat was cleared or deleted: its copies go.
+    func clear() { try? FileManager.default.removeItem(at: folder) }
+
+    /// A name no file in the folder has yet, directly in the folder.
+    private func unused(_ name: String, in home: String) -> URL? {
+        let base = (name as NSString).deletingPathExtension, ext = (name as NSString).pathExtension
+        for n in 1...10_000 {
+            let candidate = n == 1 ? name : base + " \(n)" + (ext.isEmpty ? "" : "." + ext)
+            // (one component, directly in the folder)
+            guard !candidate.contains("/"), candidate != ".", candidate != ".." else { return nil }
+            let url = URL(fileURLWithPath: home + "/" + candidate)
+            // (a link that leads nowhere is a name taken too)
+            if (try? FileManager.default.attributesOfItem(atPath: url.path)) == nil { return url }
+        }
+        return nil
+    }
+
+    /// The file's own name as one plain path component: no folder in it, not hidden, not `..`, not too long.
+    static func safeName(_ name: String) -> String {
+        var clean = String(name.unicodeScalars.map { scalar -> Character in
+            scalar == "/" || scalar == ":" || scalar == "\\" || scalar.value < 0x20 || scalar.value == 0x7f ? "-" : Character(scalar)
+        })
+        clean = clean.trimmingCharacters(in: .whitespacesAndNewlines)
+        while clean.hasPrefix(".") { clean.removeFirst() }
+        clean = clean.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.isEmpty { return "File" }
+        let ext = (clean as NSString).pathExtension
+        var base = ext.isEmpty ? clean : (clean as NSString).deletingPathExtension
+        if base.isEmpty { base = "File" }
+        // (a numbered copy and the extension still fit in a file name of 255 bytes)
+        while base.utf8.count > 180 { base.removeLast() }
+        return ext.isEmpty || ext.utf8.count > 40 ? base : base + "." + ext
+    }
+}

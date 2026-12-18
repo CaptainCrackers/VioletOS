@@ -1764,8 +1764,11 @@ enum CapabilityPathValidator {
         let supportDirectory: URL
         let activeWorkspace: URL?
         let activePhoneKey: String?
+        /// the caller's own folder for screenshots, when it has one
+        let screenshotDirectory: URL?
 
-        init(supportDirectory: URL, activeWorkspace: URL? = nil, activePhoneKey: String? = nil) {
+        init(supportDirectory: URL, activeWorkspace: URL? = nil, activePhoneKey: String? = nil, screenshotDirectory: URL? = nil) {
+            self.screenshotDirectory = screenshotDirectory?.standardizedFileURL
             self.supportDirectory = supportDirectory.standardizedFileURL
             self.activeWorkspace = activeWorkspace?.standardizedFileURL
             self.activePhoneKey = activePhoneKey?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1892,7 +1895,7 @@ enum CapabilityPathValidator {
         let allowed = allowedRoots.contains { matchesPrefix(lowerTarget, rootLower: $0) }
         guard allowed else {
             throw CapabilityPathError.forbidden(
-                "Screenshot outputPath must be inside temporaryDirectory, supportDir/screenshots/, or activeWorkspace/screenshots/."
+                "Screenshot outputPath must be inside temporaryDirectory, supportDir/screenshots/, activeWorkspace/screenshots/, or the caller's own screenshots folder."
             )
         }
         return URL(fileURLWithPath: canonicalTarget)
@@ -2067,6 +2070,9 @@ enum CapabilityPathValidator {
         ]
         if let ws = context.activeWorkspace {
             roots.append(canonicalizeRootPath(ws.appendingPathComponent("screenshots", isDirectory: true).path))
+        }
+        if let own = context.screenshotDirectory {
+            roots.append(canonicalizeRootPath(own.path))
         }
         return roots
     }

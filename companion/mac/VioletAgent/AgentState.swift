@@ -204,6 +204,10 @@ struct ConversationActions {
     var sendImages: ((String, [String]) -> Bool)?
     var retryImages: (String) -> [String] = { _ in [] }
     var queueImages: ((String, [String]) -> Void)?
+    /// Copies the files added to a message into the chat's own folder, all it can read of them (nil: this chat
+    /// is sent the files where they lie); `discard` takes the copies back when the message did not go.
+    var attach: (([URL]) -> Result<[URL], ChatFiles.Failure>)?
+    var discard: ([URL]) -> Void = { _ in }
     /// Cmd-Return: wait for the agent to finish, then send
     var queue: (String) -> Void = { _ in }
     var sendNow: (UUID) -> Void = { _ in }
@@ -675,6 +679,8 @@ struct LiveConversation: View {
             a.sendImages = { mac.send($0, images: $1) }
             a.retryImages = { mac.retryImages(for: $0) }
             a.queueImages = { mac.queue($0, images: $1) }
+            a.attach = { mac.attach($0) }
+            a.discard = { mac.discard($0) }
             a.queue = { mac.queue($0) }
             a.sendNow = { mac.sendNow($0) }
             a.removeQueued = { mac.remove($0) }
@@ -1147,6 +1153,8 @@ struct MacConversation: View {
         a.sendImages = { chat.send($0, images: $1) }
         a.retryImages = { chat.retryImages(for: $0) }
         a.queueImages = { chat.queue($0, images: $1) }
+        a.attach = { chat.attach($0) }
+        a.discard = { chat.discard($0) }
         a.queue = { chat.queue($0) }
         a.sendNow = { chat.sendNow($0) }
         a.removeQueued = { chat.remove($0) }

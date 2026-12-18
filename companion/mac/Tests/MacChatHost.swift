@@ -1323,7 +1323,8 @@ enum MacChatHost {
             case "account/read":
                 reply(["account": who == "none" ? NSNull() : ["type": "chatgpt", "email": "\(who)@example.invalid"] as [String: Any]])
             case "model/list": reply(["data": [model(terra), model(sol)]])
-            case "thread/start": reply(["thread": ["id": "t"]])
+            case "config/read": reply(["config": FakeLockedCodex.config()])
+            case "thread/start": reply(FakeLockedCodex.started(p).merging(["thread": ["id": "t"]]) { $1 })
             case "turn/start":
                 n += 1
                 record("\(p["model"] ?? "") \(whole)")

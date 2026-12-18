@@ -53,6 +53,7 @@ struct CapabilityExecutionContext {
     var localRepo: URL?
     var activePhoneKey: String?
     var isEmulatorTarget: Bool
+    var screenshotDirectory: URL?
 }
 final class Emulator {
     final class Coordinator {
