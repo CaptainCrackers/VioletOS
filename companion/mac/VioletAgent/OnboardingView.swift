@@ -48,7 +48,7 @@ final class Onboarding: ObservableObject {
     var startInstall: (Set<ModelInstallUnit>) -> Void = { _ in }
     /// the owner's ticks on the setup screen (nil: as SetupPlan.defaults has it)
     @Published var voiceTick: Bool?
-    @Published var inklingTick: Bool?
+    @Published var brainPick: SetupPlan.Brain?
     var selectConversationAssistant: (ModelPath?) -> Void = { _ in }
     private let store: OnboardingStore
     private let facts: () -> MacFacts
@@ -115,7 +115,7 @@ final class Onboarding: ObservableObject {
     func plan(chatGPT: ChatGPTState) -> SetupPlan {
         var plan = SetupPlan.defaults(mac: mac, chatGPT: chatGPT)
         if let voiceTick { plan.voice = voiceTick }
-        if let inklingTick { plan.inkling = inklingTick }
+        if let brainPick { plan.pick(brainPick) }
         return plan
     }
 
@@ -222,10 +222,7 @@ struct OnboardingView: View {
                     .padding(.horizontal, 4)
                 }
                 column("Brain") {
-                    option(title: "Inkling", size: SetupPlan.inklingSize, line: plan.fitProblem(plan.inklingFit), what: SetupPlan.inklingWhat,
-                           on: plan.inklingOn, enabled: plan.inklingFit.ok && plan.chatGPT != .waiting,
-                           problem: !plan.inklingFit.ok) { lockSaid = false; onboarding.inklingTick = !plan.inklingOn }
-                    chatGPTOption(plan)
+                    ForEach(SetupPlan.Brain.allCases, id: \.self) { brainCard(plan, $0) }
                 }
             }
             .padding(.top, 24)
@@ -330,39 +327,90 @@ struct OnboardingView: View {
         .accessibilityAddTraits(on ? .isSelected : [])
     }
 
-    /// a line under "Add more brain power" only when there is news: signed in, waiting, or not available
+    /// a line under a ChatGPT card only when there is news: signed in, waiting, didn't finish, or not available
     private func chatGPTNote(_ plan: SetupPlan) -> String? {
+        if plan.chatGPT == .didNotFinish, let problem = chat.signInProblem { return problem }
         switch plan.chatGPT {
         case .signedOut, .unknown: return nil
         default: return plan.chatGPTLine
         }
     }
 
-    private func chatGPTOption(_ plan: SetupPlan) -> some View {
-        HStack(alignment: .center, spacing: 10) {
-            if plan.chatGPT == .waiting { AgentRing(mode: .load).frame(width: 15, height: 15) }
-            else if plan.chatGPT.signedIn { Image(systemName: "checkmark.square.fill").foregroundStyle(Violet.live) }
-            VStack(alignment: .leading, spacing: 3) {
-                Text(plan.chatGPTTitle).font(Violet.text(13.5).weight(.medium)).foregroundStyle(Violet.ink)
-                if let note = chat.signInProblem.flatMap({ plan.chatGPT == .didNotFinish ? $0 : nil }) ?? chatGPTNote(plan) {
-                    Text(note).font(Violet.text(12))
-                        .foregroundStyle(plan.chatGPT == .didNotFinish ? Violet.problemInk : Violet.inkFaint)
-                        .fixedSize(horizontal: false, vertical: true)
+    /// One of the Brain column's three cards: Inkling, ChatGPT or Both. The picked ChatGPT card carries the
+    /// app's Connect ChatGPT button.
+    private func brainCard(_ plan: SetupPlan, _ choice: SetupPlan.Brain) -> some View {
+        let picked = plan.brain == choice
+        let needsInkling = choice != .chatGPT
+        let problem = needsInkling ? plan.fitProblem(plan.inklingFit) : nil
+        let usesChatGPT = choice != .inkling
+        let title: String = switch choice { case .inkling: "Inkling"; case .chatGPT: "ChatGPT"; case .both: "Both" }
+        let what: String = switch choice {
+        case .inkling: SetupPlan.inklingWhat
+        case .chatGPT: SetupPlan.chatGPTWhat
+        case .both: SetupPlan.bothWhat
+        }
+        let enabled = problem == nil && plan.chatGPT != .waiting && !(usesChatGPT && plan.chatGPT == .unavailable)
+        return VStack(alignment: .leading, spacing: 10) {
+            Button {
+                var swap = Transaction()
+                swap.disablesAnimations = true
+                withTransaction(swap) { lockSaid = false; onboarding.brainPick = choice }
+            } label: {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: picked ? "largecircle.fill.circle" : "circle")
+                        .font(.system(size: 16, weight: .light))
+                        .foregroundStyle(picked ? Violet.live : Violet.inkFaint)
+                        .padding(.top, 1)
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(title).font(Violet.text(15).weight(.medium)).foregroundStyle(Violet.ink)
+                            if needsInkling {
+                                Text(SetupPlan.inklingSize).font(Violet.text(12).monospacedDigit()).foregroundStyle(Violet.inkSoft)
+                            }
+                        }
+                        Text(what).font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if let problem {
+                            Text(problem).font(Violet.text(12)).foregroundStyle(Violet.problemInk)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    Spacer(minLength: 0)
                 }
+                .contentShape(Rectangle())
             }
-            Spacer(minLength: 4)
-            switch plan.chatGPTButton {
-            case .signIn: Button(plan.chatGPTButtonTitle) { signIn() }.buttonStyle(Pill(kind: .dark, height: 34))
-            case .cancel:
-                Button(plan.chatGPTButtonTitle) { connecting = false; chat.cancelSignIn() }
-                    .buttonStyle(Pill(height: 34)).keyboardShortcut(.cancelAction)
-            case .none: EmptyView()
+            .buttonStyle(PressScale())
+            .disabled(!enabled)
+            if picked && usesChatGPT {
+                HStack(spacing: 10) {
+                    if plan.chatGPT == .waiting { AgentRing(mode: .load).frame(width: 15, height: 15) }
+                    else if plan.chatGPT.signedIn { Image(systemName: "checkmark.circle.fill").foregroundStyle(Violet.live) }
+                    if let note = chatGPTNote(plan) {
+                        Text(note).font(Violet.text(12))
+                            .foregroundStyle(plan.chatGPT == .didNotFinish ? Violet.problemInk : Violet.inkFaint)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 4)
+                    switch plan.chatGPTButton {
+                    case .signIn: Button(plan.chatGPTButtonTitle) { signIn() }.buttonStyle(Pill(kind: .dark, height: 34))
+                    case .cancel:
+                        Button(plan.chatGPTButtonTitle) { connecting = false; chat.cancelSignIn() }
+                            .buttonStyle(Pill(height: 34)).keyboardShortcut(.cancelAction)
+                    case .none: EmptyView()
+                    }
+                }
+                .padding(.leading, 26)
             }
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).strokeBorder(Violet.inkFaint.opacity(0.35), lineWidth: 1))
-        .opacity(plan.chatGPT == .unavailable ? 0.5 : 1)
+        .background(RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(Violet.raised))
+        .overlay(RoundedRectangle(cornerRadius: Violet.tile, style: .continuous)
+            .strokeBorder(picked ? Violet.live.opacity(0.6) : .clear, lineWidth: 1))
+        .opacity(enabled || picked ? 1 : 0.6)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("\(title). \(what) \(problem ?? "")")
+        .accessibilityAddTraits(picked ? .isSelected : [])
     }
 }
 

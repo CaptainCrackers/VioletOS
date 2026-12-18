@@ -352,6 +352,16 @@ struct SetupPlan: Equatable {
     /// the owner's ticks; `defaults(for:)` gives the first ones
     var voice: Bool
     var inkling: Bool
+    /// ChatGPT or Both picked in the Brain column
+    var chatGPTPicked: Bool = false
+
+    /// The Brain column: a straight choice of three.
+    enum Brain: Equatable, CaseIterable { case inkling, chatGPT, both }
+    var brain: Brain { inklingOn ? (chatGPTPicked ? .both : .inkling) : .chatGPT }
+    mutating func pick(_ choice: Brain) {
+        inkling = choice != .chatGPT
+        chatGPTPicked = choice != .inkling
+    }
 
     enum Fit: Equatable {
         case fits
@@ -392,6 +402,7 @@ struct SetupPlan: Equatable {
         var plan = SetupPlan(mac: mac, chatGPT: chatGPT, voice: false, inkling: false)
         plan.voice = plan.voiceFit.ok
         plan.inkling = plan.inklingFit.ok
+        plan.chatGPTPicked = !plan.inkling
         return plan
     }
 
@@ -417,16 +428,15 @@ struct SetupPlan: Equatable {
 
     /// What answers: kept as the record's path, which the rest of the app reads.
     var path: ModelPath? {
-        switch (inklingOn, chatGPT.signedIn) {
-        case (true, true): return .both
-        case (true, false): return .local
-        case (false, true): return .chatGPT
-        case (false, false): return nil
+        switch brain {
+        case .inkling: return .local
+        case .chatGPT: return chatGPT.signedIn ? .chatGPT : nil
+        case .both: return chatGPT.signedIn ? .both : nil
         }
     }
 
-    /// Continue waits for a brain: Inkling ticked, or ChatGPT signed in.
-    var canContinue: Bool { chatGPT != .waiting && (inklingOn || chatGPT.signedIn) }
+    /// Continue: Inkling picked, or ChatGPT/Both picked and signed in.
+    var canContinue: Bool { chatGPT != .waiting && (brain == .inkling || chatGPT.signedIn) }
 
     // the screen's words
     static let title = "Set up your Violet"
@@ -443,7 +453,7 @@ struct SetupPlan: Equatable {
         ("Phonon TTS", "speaks the answer"),
     ]
     /// said only when the owner tries to untick Voice while Inkling is ticked
-    static let voiceLockedWhy = "Inkling needs Voice. Untick Inkling first."
+    static let voiceLockedWhy = "Inkling runs on the setup Voice installs, so Voice stays on with Inkling. Pick ChatGPT to leave it off."
 
     /// Said only when something is wrong: why it doesn't fit (nil when it fits or is already here).
     func fitProblem(_ fit: Fit) -> String? {
@@ -459,11 +469,8 @@ struct SetupPlan: Equatable {
         }
     }
 
-    /// The ChatGPT row under Inkling.
-    var chatGPTTitle: String {
-        if chatGPT == .unavailable { return "ChatGPT" }
-        return inklingFit.ok ? "Add more brain power" : "You can still use ChatGPT"
-    }
+    static let chatGPTWhat = "Your ChatGPT account."
+    static let bothWhat = "Inkling on this Mac, ChatGPT for harder tasks."
 
     var chatGPTLine: String {
         switch chatGPT {
@@ -471,7 +478,7 @@ struct SetupPlan: Equatable {
         case .signedIn(let who): return who.map { "Connected as \($0)." } ?? "Connected."
         case .waiting: return "Finish signing in in your browser."
         case .didNotFinish: return "Sign-in didn’t finish. Try again."
-        case .unknown, .signedOut: return inklingFit.ok ? "Optional. Uses your ChatGPT plan." : "Uses your ChatGPT plan."
+        case .unknown, .signedOut: return "Uses your ChatGPT plan."
         }
     }
 
