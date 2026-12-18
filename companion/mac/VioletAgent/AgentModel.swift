@@ -651,7 +651,7 @@ final class AgentModel: ObservableObject {
         link = PhoneLink(identity: host.identity) { [weak self] e in self?.on(e) }
         let fm = FileManager.default
         if let environment = VoiceAgent.environment(repo: repo, support: host.support) {
-            voiceModelsDownloaded = fm.fileExists(atPath: environment.appendingPathComponent(".violet-voice-models-ready").path)
+            voiceModelsDownloaded = SpeechInstalled.here(environment: environment, repo: repo)
         }
         modelInstallSnapshot = host.modelInstallSnapshot
         modelResourceSnapshot = host.modelResourceSnapshot

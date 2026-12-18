@@ -1413,7 +1413,7 @@ final class HostModel: ObservableObject {
         let inklingSnap = NanoServer.liveSnapshot(probe: probe)
         let voiceEnv = VoiceAgent.environment(repo: repo, support: support)
         let downloaded = voiceEnv.map {
-            FileManager.default.fileExists(atPath: $0.appendingPathComponent(".violet-voice-models-ready").path)
+            SpeechInstalled.here(environment: $0, repo: repo)
         } ?? false
         let speechEnabled = !CommandLine.arguments.contains("--no-speech") && !CommandLine.arguments.contains("--no-inference")
         let modelSetupEnabled = !CommandLine.arguments.contains("--no-speech")
@@ -1598,7 +1598,7 @@ final class HostModel: ObservableObject {
     private var localInstalled: (inkling: Bool, speech: Bool) {
         let probe = InklingAssetProbe.inspect()
         let speech = VoiceAgent.environment(repo: repo, support: support).map {
-            FileManager.default.fileExists(atPath: $0.appendingPathComponent(".violet-voice-models-ready").path)
+            SpeechInstalled.here(environment: $0, repo: repo)
         } ?? false
         return (inklingHere(probe), speech)
     }

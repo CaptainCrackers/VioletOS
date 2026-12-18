@@ -750,6 +750,42 @@ enum ModelRemovalCopy {
 
 // MARK: - Public Contract Types
 
+/// Speech is installed when its environment's marker is there AND each of the speech repositories in
+/// speech_models.json has a snapshot in the Hugging Face cache the speech process reads (shared weights can be
+/// deleted under a marker). An unreadable list leaves the marker alone to decide.
+enum SpeechInstalled {
+    static func hubCache(environment folder: URL, env: [String: String] = ProcessInfo.processInfo.environment,
+                         home: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL {
+        let merged = env.merging(AgentIsolation.speechCache(folder)) { _, new in new }
+        if let hub = merged["HF_HUB_CACHE"], !hub.isEmpty { return URL(fileURLWithPath: hub, isDirectory: true) }
+        if let hfHome = merged["HF_HOME"], !hfHome.isEmpty {
+            return URL(fileURLWithPath: hfHome, isDirectory: true).appendingPathComponent("hub", isDirectory: true)
+        }
+        return home.appendingPathComponent(".cache/huggingface/hub", isDirectory: true)
+    }
+
+    static func weightsCached(list: URL, hub: URL) -> Bool {
+        guard let downloads = try? SpeechModelDownloads.load(list) else { return true }
+        let fm = FileManager.default
+        return downloads.allSatisfy { download in
+            let snapshots = hub.appendingPathComponent(download.cacheFolderName).appendingPathComponent("snapshots")
+            return ((try? fm.contentsOfDirectory(atPath: snapshots.path)) ?? []).contains { !$0.hasPrefix(".") }
+        }
+    }
+
+    static func here(environment folder: URL?, repo: URL, env: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
+        guard let folder, FileManager.default.fileExists(atPath: folder.appendingPathComponent(ModelAssetRemover.speechMarker).path)
+        else { return false }
+        return weightsCached(list: SpeechModelDownloads.listFile(repo: repo), hub: hubCache(environment: folder, env: env))
+    }
+
+    /// A load that found no cached snapshot: the marker goes, so Settings offers Install again.
+    static func forgetIfWeightsMissing(environment folder: URL?, loadError: String) {
+        guard let folder, loadError.contains("cached snapshot") || loadError.contains("HF_HUB_OFFLINE") else { return }
+        try? FileManager.default.removeItem(at: folder.appendingPathComponent(ModelAssetRemover.speechMarker))
+    }
+}
+
 /// Inkling is installed when its weights and the Python environment it starts from are both here. Weights alone
 /// (shared from another profile) make an Inkling install that only adds the environment.
 enum InklingInstalled {
@@ -1320,7 +1356,7 @@ final class LiveModelInstallExecutor: ModelInstallExecutor, @unchecked Sendable 
             ]
             for envDir in candidates {
                 let pythonOK = fm.isExecutableFile(atPath: envDir.appendingPathComponent("bin/python").path)
-                let markerOK = fm.fileExists(atPath: envDir.appendingPathComponent(".violet-voice-models-ready").path)
+                let markerOK = SpeechInstalled.here(environment: envDir, repo: config.repo, env: config.environment)
                 if pythonOK && markerOK {
                     return true
                 }
