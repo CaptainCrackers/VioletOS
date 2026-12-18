@@ -1559,6 +1559,8 @@ private struct BuildRow: View {
             // the work as one plan: what is done, what it is on, what comes; the code opens inside its step
             PlanCard(steps: plan, open: $codeOpen, fold: fold) { CodeBlock(code: build.code ?? "", live: running) }
                 .padding(.top, 4)
+            // checked and not installed yet: why, in a sentence (nothing when it is about to be)
+            if build.waitsToInstall { WaitingToInstallReason().padding(.top, 2) }
             // what went wrong is said once, in a sentence (without a Mac plan the last step above is that sentence);
             // the rest of what the build said is folded under Details
             if build.needsYou, !build.detail.isEmpty {
@@ -1600,8 +1602,11 @@ private struct BuildRow: View {
                         .menuStyle(.borderlessButton)
                         .fixedSize()
                         .accessibilityIdentifier("chat.build.\(id).more")
-                    } else if build.isApp {
-                        Button(action: showPhone) { Label("Connect the emulator", systemImage: "iphone") }.buttonStyle(Pill(kind: .dark, height: 40))
+                    } else if build.waitsToInstall {
+                        // installs it, or changes what stands in the way; no key when neither can be done
+                        WaitingToInstallKey()
+                    } else if build.isApp, !build.superseded {
+                        ShowPreviewKey()
                     }
                 case .failed, .stopped:
                     if let label = build.retryLabel {
@@ -1617,7 +1622,7 @@ private struct BuildRow: View {
                         .accessibilityIdentifier("chatBuildEditRebuildButton")
                     }
                 case .running, .queued:
-                    Button(action: showPhone) { Label("Show Preview", systemImage: "play.rectangle") }.buttonStyle(Pill(kind: .dark, height: 40))
+                    ShowPreviewKey()
                     if build.canStop { Button("Stop", action: stop).buttonStyle(Pill(kind: .raised, height: 40)) }
                 }
 
@@ -1696,11 +1701,12 @@ private struct BuildRow: View {
                           state: state(done: wrote != nil && !fixing, now: wrote == nil || fixing), opens: build.code != nil),
             PlanStep(id: 1, text: checked ? "Checked it on this Mac" : fixing ? "Fixing what the check found" : "Check it on this Mac",
                           state: state(done: checked, now: wrote != nil && !checked && !fixing)),
-            PlanStep(id: 2, text: onPhone ? installedLabel : build.status == .done ? "Waiting to install in Preview" : "Install in Preview",
+            PlanStep(id: 2, text: onPhone ? installedLabel : build.superseded ? "A newer build took its place"
+                          : build.status == .done ? "Waiting for Preview" : "Install in Preview",
                           state: state(done: onPhone, now: checked && !onPhone && running)),
         ]
     }
-    private var motion: String { "\(build.status)|\(build.steps.count)|\(build.installed)|\(codeOpen)|\(build.code == nil)|\(allSteps)" }
+    private var motion: String { "\(build.status)|\(build.steps.count)|\(build.installed)|\(build.waitsToInstall)|\(codeOpen)|\(build.code == nil)|\(allSteps)" }
     private static func writes(_ step: String) -> Bool { step.lowercased().hasPrefix("wrote") || step.lowercased().hasPrefix("writ") }
 
     /// A step that writes code is one tile that opens: closed it says what it is doing, open it holds the code,

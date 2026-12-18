@@ -119,11 +119,12 @@ enum BuildHandOff {
         }
     }
 
-    /// Preview is on, and this is why it is not linked to this Mac (nil: nothing to say in its panel).
+    /// Preview is on and will not link to this Mac by itself: why, for its panel (nil: nothing to say there).
+    /// A link that is only still coming up is not a notice: it would flash at every start.
     static func panelNotice(_ decision: Decision, previewRunning: Bool) -> Wait? {
         guard previewRunning, let wait = decision.wait else { return nil }
         switch wait {
-        case .keysUnreadable, .previewSetUpFailed, .connecting: return wait
+        case .keysUnreadable, .previewSetUpFailed: return wait
         default: return nil
         }
     }

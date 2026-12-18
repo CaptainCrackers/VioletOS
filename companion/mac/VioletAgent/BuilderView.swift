@@ -157,7 +157,9 @@ struct BuilderView: View {
                              done: true)
                 } else {
                     // written with nowhere to put it yet: that step still waits (as its card in the chat says)
-                    StepPill(text: "Waiting to install in Preview", done: false, working: false)
+                    StepPill(text: build.superseded ? "A newer build took its place" : "Waiting for Preview", done: false, working: false)
+                    // why it waits, in a sentence (the key below does what can be done about it)
+                    if build.waitsToInstall { WaitingToInstallReason(size: 13.5).frame(maxWidth: Self.measure, alignment: .leading) }
                 }
             }
         }
@@ -211,8 +213,10 @@ struct BuilderView: View {
                 .disabled(!canOpenOnPhone)
                 .accessibilityIdentifier("builder.open_on_phone")
                 .help("Open on \(originLabel)")
-            } else {
-                Button(action: showPhone) { Label("Show Preview", systemImage: "play.rectangle") }.buttonStyle(Pill(kind: .dark, height: 40))
+            } else if build.waitsToInstall {
+                WaitingToInstallKey()
+            } else if !build.superseded {
+                ShowPreviewKey()
             }
         case .failed, .stopped:
             // the one key with a tile here: beside it Dismiss is bare words, so in every look this is the first
@@ -222,7 +226,7 @@ struct BuilderView: View {
                     .accessibilityIdentifier("builder.retry")
             }
         case .running, .queued:
-            Button(action: showPhone) { Label("Show Preview", systemImage: "play.rectangle") }.buttonStyle(Pill(kind: .dark, height: 40))
+            ShowPreviewKey()
         }
     }
 

@@ -991,6 +991,17 @@ final class HostModel: ObservableObject {
         return decision
     }
 
+    /// The owner asked to read this Mac's keys again (macOS may ask them to allow it). When they can be read and
+    /// Preview runs without a set-up made with them, Preview is started again: its launch sets it up and registers
+    /// it, and the hand-off follows from that.
+    func retryKeys() {
+        _ = preparePairing(allowInteraction: true)
+        guard pairingKeysAvailable else { return }
+        let emulator = Emulator.shared
+        let known = emulatorTenant != nil && emulator.isSetUp(forMacKey: identity.publicKey.rawRepresentation.hex)
+        if emulator.on, !known { Task { try? await emulator.reboot() } }
+    }
+
     private var handOffEvents: AnyCancellable?
     private var handOffTenants: [String: (tenant: ObjectIdentifier, watch: AnyCancellable)] = [:]
 

@@ -241,8 +241,10 @@ enum MacChatHost {
             check(!H.sentence(wait).isEmpty, "every wait has its sentence")
         }
         // Preview's panel speaks up only when it runs and is not linked
-        same(H.panelNotice(.wait(.connecting), previewRunning: true), .connecting, "on and not connected")
-        same(H.panelNotice(.wait(.starting), previewRunning: true), nil, "starting needs no notice")
+        same(H.panelNotice(.wait(.previewSetUpFailed), previewRunning: true), .previewSetUpFailed, "on and never linked")
+        same(H.panelNotice(.wait(.keysUnreadable(nil)), previewRunning: true), .keysUnreadable(nil), "or not allowed to")
+        same(H.panelNotice(.wait(.connecting), previewRunning: true), nil, "a link that is coming up needs no notice")
+        same(H.panelNotice(.wait(.starting), previewRunning: true), nil, "nor one that is starting")
         same(H.panelNotice(.wait(.keysUnreadable(nil)), previewRunning: false), nil, "nor a Preview that is off")
         same(H.panelNotice(.ready(key), previewRunning: true), nil, "nor one that is ready")
     }

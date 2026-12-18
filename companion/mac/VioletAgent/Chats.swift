@@ -88,7 +88,7 @@ struct BuilderSummary: Identifiable, Equatable {
         switch build.status {
         case .queued: return "Waiting"
         case .running: return build.detail.isEmpty ? "Building" : StepFold.tidy(build.detail)
-        case .done: return build.installed ? "Installed" : "Built"
+        case .done: return build.installed ? "Installed" : build.waitsToInstall ? "Waiting for Preview" : "Built"
         case .failed: return "Needs you"
         case .stopped: return "Stopped"
         }
@@ -152,7 +152,8 @@ struct BuilderSummary: Identifiable, Equatable {
                 guard var card = byID[id] else { return nil }
                 if let matchedApp {
                     card.appName = matchedApp.name
-                    if card.status == .done { card.installed = true }
+                    // (a new version that still waits to be installed is not the copy that is on the device)
+                    if card.status == .done, !card.waitsToInstall { card.installed = true }
                     if card.file == nil {
                         card.file = YourAppsCatalog.localShareFile(for: matchedApp.name, in: workspace)
                     }
@@ -252,7 +253,7 @@ struct BuilderSummary: Identifiable, Equatable {
                 guard var card = cardsByID[rawID] else { continue }
                 if let matchedApp {
                     card.appName = matchedApp.name
-                    card.installed = true
+                    if !card.waitsToInstall { card.installed = true }
                     if card.file == nil {
                         card.file = YourAppsCatalog.localShareFile(for: matchedApp.name, in: workspace)
                     }

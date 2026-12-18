@@ -160,9 +160,42 @@ struct AgentShell<PhonePage: View>: View {
     }
 
     private func showPhone() {
+        openPhonePanel()
+        if !Emulator.shared.on && Snapshot.directory == nil { Emulator.shared.start() }
+    }
+
+    private func openPhonePanel() {
         router.panel = true
         withAnimation(Violet.glide) { phonePanel = true }
-        if !Emulator.shared.on && Snapshot.directory == nil { Emulator.shared.start() }
+    }
+
+    /// The hand-off as the build cards, the build pages and the Preview panel read it (nothing in a made-up window).
+    private var handOff: BuildHandOffContext {
+        let made = PreviewScreen.requested != nil || Snapshot.directory != nil
+        return BuildHandOffContext(decision: made ? nil : host.buildHandOff, panelOpen: panelShown,
+                                   onPhone: host.shownPhone?.isEmulator == false, act: installWaiting)
+    }
+
+    /// The key under a build that waits to be installed. It asks for the hand-off (which installs when Preview is
+    /// ready), and otherwise changes the one thing that stands in the way. Nothing here waits or tries again:
+    /// the install follows from Preview becoming ready (HostModel.handOffWaitingBuilds).
+    private func installWaiting() {
+        let decision = host.handOffWaitingBuilds()
+        switch BuildHandOff.remedy(decision, panelOpen: panelShown) {
+        case .install:
+            if host.shownPhone?.isEmulator != false { openPhonePanel() }
+        case .startPreview, .showPreview:
+            showPhone()
+        case .restartPreview:
+            openPhonePanel()
+            Task { try? await Emulator.shared.reboot() }
+        case .retryKeys:
+            // (asks macOS for the keys again; Preview is started, or started again, to take them up)
+            host.retryKeys()
+            openPhonePanel()
+        case .none:
+            break
+        }
     }
 
     private func hidePhone() {
@@ -322,6 +355,7 @@ struct AgentShell<PhonePage: View>: View {
         .preferredColorScheme(appearance.scheme)
         .environment(\.ringPlace, ringPlace)
         .environment(\.showPhone, showPhone)
+        .environment(\.buildHandOff, handOff)
         // when your agent starts building, the phone opens on the right to watch it arrive
         .onChange(of: runningBuild(catalog.builders)?.id) { _, id in if id != nil { showPhone() } }
         .onAppear {
@@ -825,6 +859,8 @@ struct Sidebar: View {
                         if b.build.status == .running || b.build.status == .queued {
                             BuildProgress(position: b.build.position)
                             Text(b.stage).font(Violet.text(11.5)).lineLimit(1).foregroundStyle(Violet.inkFaint)
+                        } else if b.build.waitsToInstall {
+                            Text(b.stage).font(Violet.text(11.5)).lineLimit(1).foregroundStyle(Violet.inkFaint)
                         } else if b.tries > 1 {
                             Text("\(b.tries) tries").font(Violet.text(11.5)).foregroundStyle(Violet.inkFaint)
                         }
@@ -951,11 +987,18 @@ struct Sidebar: View {
         }
     }
 
-    /// The builds with a row of their own: the ones waiting or running, then the apps that need you, newest first.
-    /// (A build you stopped yourself waits on its page, not here.)
+    /// The builds with a row of their own: the ones waiting or running, the ones checked and waiting for Preview,
+    /// then the apps that need you, newest first. (A build you stopped yourself waits on its page, not here.)
     private var standing: [BuilderSummary] {
-        builders.filter { $0.build.status == .running || $0.build.status == .queued }
-            + builders.filter { $0.build.status == .failed }.reversed()
+        YourAppsCatalog.pinned(builders, status: {
+            switch $0.build.status {
+            case .queued: return .queued
+            case .running: return .running
+            case .done: return .done
+            case .failed: return .failed
+            case .stopped: return .stopped
+            }
+        }, waits: { $0.build.waitsToInstall })
     }
 
     /// A row; the chosen one carries a fill that slides from row to row.

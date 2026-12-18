@@ -328,6 +328,15 @@ enum YourAppsCatalog {
         return (new.first(where: \.active) ?? new.first)?.id
     }
 
+    /// The builds with a row of their own in the sidebar: the ones waiting or running as they stand, then the ones
+    /// checked and waiting to be installed, then the ones that failed, newest first. A waiting one leaves when it is
+    /// installed or a later build takes its place. (A build you stopped yourself waits on its page, not here.)
+    static func pinned<T>(_ rows: [T], status: (T) -> BuildStatus, waits: (T) -> Bool) -> [T] {
+        rows.filter { status($0).isActive }
+            + rows.filter { status($0) == .done && waits($0) }
+            + rows.filter { status($0) == .failed }.reversed()
+    }
+
     /// The sidebar's rows under Your apps: at most `limit` of the builds given (newest first), and how many more
     /// there are behind "+N more".
     static func sidebarRows<T>(_ rows: [T], limit: Int = 3) -> (shown: [T], more: Int) {
