@@ -90,6 +90,13 @@ class FakeGitHub:
 
 class ShareTest(unittest.TestCase):
     def setUp(self):
+        # The developer-tools check (xcode-select) is faked as installed: the host running the tests may have none.
+        from scripts import share
+        real = share.find_git
+        tools_installed = lambda args, **kw: SimpleNamespace(returncode=0)
+        fake = patch("scripts.share.find_git", lambda path=None, run=None: real(path, run=run or tools_installed))
+        fake.start()
+        self.addCleanup(fake.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.ws = Path(self.tmp.name)
         app = self.ws / "python" / "wifispeed"

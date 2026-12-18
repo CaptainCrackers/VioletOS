@@ -324,7 +324,8 @@ private struct Mac {
                                   withDestinationPath: outside.path)
 
         let plan = try mac.remover.plan(.speechStack, holdingLock: false)
-        same(plan.bytes, 6 * 1000 + 700 + 6 * 10 + 300,
+        let ownLarge: Int64 = 6 * 1000, shared: Int64 = 700, small: Int64 = 6 * 10, environment: Int64 = 300
+        same(plan.bytes, ownLarge + shared + small + environment,
              "the size said: each large file once, the small files and the environment; not the file another model uses")
         same(plan.targets.filter(\.blob).map(\.url.lastPathComponent),
              ["a0own", "a1own", "a2own", "a3own", "a4own", "a5own", "bbtwice"].map(Mac.hash),
