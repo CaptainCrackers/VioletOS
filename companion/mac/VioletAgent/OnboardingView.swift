@@ -281,13 +281,15 @@ struct OnboardingView: View {
                     Text(screen.line(for: path)).font(Violet.text(12.5))
                         .foregroundStyle(chosen ? Violet.onChosenTile.opacity(0.7) : Violet.inkSoft)
                         .fixedSize(horizontal: false, vertical: true)
-                    // what choosing Local or Both downloads, with sizes, before anything is installed
+                    // what choosing Local or Both downloads, with sizes, before anything is installed: always
+                    // there, fainter while ChatGPT alone is chosen, so no tile changes height with the choice
                     if path == .local, !screen.installList.isEmpty {
                         VStack(alignment: .leading, spacing: 2) {
                             ForEach(screen.installList, id: \.self) { Text($0) }
                         }
                         .font(Violet.text(11.5).monospacedDigit())
                         .foregroundStyle(chosen ? Violet.onChosenTile.opacity(0.7) : Violet.inkSoft)
+                        .opacity(screen.downloadsList ? 1 : 0.45)
                         .padding(.top, 5)
                     }
                 }
@@ -309,8 +311,8 @@ struct OnboardingView: View {
         .accessibilityAddTraits(chosen ? .isSelected : [])
     }
 
-    /// The one line under the choices: what you get with the choice that stands. Its room is kept for a short
-    /// sentence as for a longer one, so the button does not move as the choice changes.
+    /// The one line under the choices: what you get with the choice that stands. It is never longer than two
+    /// lines (MacGuidance.summaryLimit) and two lines' room is always kept, so the button does not move.
     private func message(_ message: OnboardingScreen.Message) -> some View {
         HStack(alignment: .top, spacing: 8) {
             if message.busy { AgentRing(mode: .load).frame(width: 15, height: 15).padding(.top, 1) }

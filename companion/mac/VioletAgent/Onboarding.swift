@@ -180,7 +180,7 @@ enum LocalSupport: Equatable {
     /// Inkling 2 Mini alone takes about 21 GB of memory while it runs; with the voice models and the system beside
     /// it, 32 GB is the least that works.
     static let memoryGB = 32
-    /// About 21.3 decimal GB of model downloads, plus runtime and installer reserve.
+    /// About 21.2 decimal GB of model downloads, plus runtime and installer reserve.
     static let spaceGB = 24
     static let downloadSize = ModelInstallCatalog.downloadSize
 
@@ -269,8 +269,10 @@ struct OnboardingScreen: Equatable {
     /// a tile's second line: its verdict for this Mac
     func line(for path: ModelPath) -> String { guidance.tileLine(path) }
 
-    /// under the Local choice: what the choice that stands will download, with sizes
-    var installList: [String] { guidance.installList(for: pick) }
+    /// under the Local choice: what Local or Both downloads, with sizes (there whatever is chosen, so nothing moves)
+    var installList: [String] { guidance.installList }
+    /// the choice that stands downloads it
+    var downloadsList: Bool { guidance.downloads(for: pick) }
 
     var primary: Primary {
         if chatGPT == .waiting { return .cancel }

@@ -65,7 +65,15 @@ struct MacGuidanceHost {
         }
         var diskShort: Bool { silicon && memory >= 32 && localReason != nil }
         var hasChatGPT: Bool { chatGPT != .unavailable }
-        var tight: String { memory == 32 ? " Close big apps if 32 GB of memory runs short." : "" }
+        var tight: String { memory == 32 ? " Close big apps if memory runs short." : "" }
+        /// Settings → Models on a Mac the local models cannot run on: what ChatGPT does there
+        func instead(_ answers: String) -> String {
+            switch chatGPT {
+            case .unavailable: return ""
+            case .signedIn: return " " + answers
+            default: return " Connect ChatGPT to chat here."
+            }
+        }
     }
 
     static func main() {
@@ -111,7 +119,7 @@ struct MacGuidanceHost {
         // each tile's second line
         let local = guidance.tileLine(.local), cloud = guidance.tileLine(.chatGPT), both = guidance.tileLine(.both)
         same(local, reason?.tile ?? (row.installed ? "Works on this Mac. Already installed."
-                                                   : "Works on this Mac. Private, no account. A 21.3 GB download."),
+                                                   : "Works on this Mac. Private, no account. A 21.2 GB download."),
              "\(row.name): Local tile")
         let cloudWant: String
         switch row.chatGPT {
@@ -134,11 +142,20 @@ struct MacGuidanceHost {
 
         // the list under the Local choice
         let list = ["Inkling 2 Mini · 17.3 GB · answers", "Speech · 3.9 GB · hears and speaks"]
+        let listed = reason == nil && !row.installed
+        same(guidance.installList, listed ? list : [], "\(row.name): the list is there exactly when Local can be installed")
         for pick in [ModelPath.local, .both] {
-            same(guidance.installList(for: pick), reason == nil && !row.installed ? list : [], "\(row.name): the list when \(pick) is chosen")
+            check(guidance.downloads(for: pick) == listed, "\(row.name): \(pick) downloads what is listed")
         }
-        same(guidance.installList(for: .chatGPT), [], "\(row.name): ChatGPT alone downloads nothing")
-        same(guidance.installList(for: nil), [], "\(row.name): nothing chosen, nothing listed")
+        check(!guidance.downloads(for: .chatGPT) && !guidance.downloads(for: nil), "\(row.name): ChatGPT alone, or nothing, downloads nothing")
+        // the list is the same whatever is chosen, so no tile changes height with the choice
+        for pick in [ModelPath.local, .chatGPT, .both, nil] as [ModelPath?] {
+            let drawn = OnboardingScreen(support: support, chatGPT: row.chatGPT, pick: pick, localInstalled: row.installed, memoryGB: row.memory)
+            same(drawn.installList, guidance.installList, "\(row.name): the list does not come and go with the choice")
+            for path in ModelPath.allCases {
+                same(drawn.line(for: path), guidance.tileLine(path), "\(row.name): nor does a tile's line")
+            }
+        }
         said += list
 
         // the line under the tiles, for every choice that can be made here
@@ -148,7 +165,7 @@ struct MacGuidanceHost {
             said.append(localLine)
             if row.hasChatGPT {
                 let bothLine = guidance.summary(for: .both)
-                same(bothLine, (row.installed ? "You get text and voice chat. ChatGPT takes the harder turns, the local models the rest."
+                same(bothLine, (row.installed ? "You get text and voice chat. ChatGPT takes the harder turns, local the rest."
                                               : "You get text and voice chat. ChatGPT answers until the local models arrive.") + row.tight,
                      "\(row.name): Both chosen")
                 said.append(bothLine)
@@ -156,33 +173,39 @@ struct MacGuidanceHost {
         }
         if row.hasChatGPT {
             let cloudLine = guidance.summary(for: .chatGPT)
-            if let reason {
-                same(cloudLine, reason.whole + (row.diskShort ? " Free some space, or use ChatGPT."
-                                                              : " ChatGPT answers here: text and voice chat both work."),
-                     "\(row.name): ChatGPT chosen because local cannot be")
-            } else {
-                same(cloudLine, "You get text and voice chat on this Mac, answered by ChatGPT.", "\(row.name): ChatGPT chosen")
-            }
+            same(cloudLine, "You get text and voice chat, answered by ChatGPT."
+                 + (row.diskShort ? " Free some disk space to add the local models." : ""), "\(row.name): ChatGPT chosen")
             said.append(cloudLine)
         }
         if stands == nil {
             let nothing = guidance.summary(for: nil)
-            same(nothing, "Nothing can answer on this Mac yet. \(reason!.whole) \(noChatGPT)", "\(row.name): nothing can be chosen")
+            same(nothing, "Nothing can answer on this Mac yet."
+                 + (row.diskShort ? " Free some disk space to add the local models." : " You can still open the app and pair a phone."),
+                 "\(row.name): nothing can be chosen")
             check(screen.primaryTitle == "Continue anyway", "\(row.name): the app still opens")
             said.append(nothing)
         }
         // the screen always has its line, and it is the guidance's
         same(screen.message.text, guidance.summary(for: stands), "\(row.name): the line under the tiles is always filled")
         check(!screen.message.text.isEmpty, "\(row.name): never an empty line")
+        // it says what you get, in two lines at most, and never repeats why a greyed tile cannot be chosen
+        for pick in [ModelPath.local, .chatGPT, .both, nil] as [ModelPath?] {
+            let line = guidance.summary(for: pick)
+            check(line.count <= MacGuidance.summaryLimit, "\(row.name): the line under the tiles fits its room (\(line.count)): \(line)")
+            check(line.hasPrefix("You get ") || line.hasPrefix("Nothing can answer on this Mac yet."), "\(row.name): it says what you get: \(line)")
+            check(!line.contains(" GB") && !line.contains("Apple silicon") && !line.contains("can’t connect"),
+                  "\(row.name): the tiles carry the reason, the line does not say it again: \(line)")
+            check(!line.contains("or use ChatGPT"), "\(row.name): never \"or use ChatGPT\": \(line)")
+        }
 
         // the line at the top of Settings → Models
         let page = guidance.modelsPageLine()
         let pageWant: String
         if !row.silicon {
-            pageWant = "Local models need a Mac with Apple silicon." + (row.hasChatGPT ? " ChatGPT answers on this one." : "")
+            pageWant = "Local models need a Mac with Apple silicon." + row.instead("ChatGPT answers on this one.")
         } else if row.memory < 32 {
             pageWant = "This Mac has \(row.memory) GB of memory. Local models need 32 GB of memory and will not run here."
-                + (row.hasChatGPT ? " ChatGPT answers instead." : "")
+                + row.instead("ChatGPT answers instead.")
         } else {
             let runs = row.memory == 32 ? "This Mac has 32 GB of memory: Inkling 2 Mini and Speech run here, close to the limit."
                                         : "This Mac has \(row.memory) GB of memory: Inkling 2 Mini and Speech both run here."
@@ -190,6 +213,27 @@ struct MacGuidanceHost {
         }
         same(page, pageWant, "\(row.name): Settings → Models")
         said.append(page)
+        check(page.contains("ChatGPT answers") == (row.chatGPT.signedIn && (!row.silicon || row.memory < 32)),
+              "\(row.name): ChatGPT is said to answer only when it is connected: \(page)")
+
+        // Settings → Models does not start a download this Mac cannot run: today's rule, in setup's words
+        let everything: Set<ModelInstallUnit> = [.inkling, .speechStack]
+        for units in [everything, [.inkling], [.speechStack]] as [Set<ModelInstallUnit>] {
+            let refused = guidance.installRefusal(units, snapshot: snapshot(.idle), freeBytes: 400_000_000_000)
+            if !row.silicon {
+                check(refused == "Local models need a Mac with Apple silicon.", "\(row.name): Install refused for the chip (got \(refused ?? "nil"))")
+            } else if row.memory < 32 {
+                check(refused == "Local models need 32 GB of memory. This Mac has \(row.memory) GB of memory.",
+                      "\(row.name): Install refused for memory (got \(refused ?? "nil"))")
+            } else if !row.diskShort {
+                check(refused == nil, "\(row.name): a Mac that runs them, with room, installs (got \(refused ?? "nil"))")
+            }
+            if let refused { said.append(refused) }
+        }
+        // a Mac that cannot run them is refused whatever its disk; one that can is refused only for room
+        let cannotRun = !row.silicon || row.memory < 32
+        check((guidance.installRefusal(everything, snapshot: snapshot(.resumable), freeBytes: nil) != nil) == cannotRun,
+              "\(row.name): Resume and Retry are refused exactly where the local models cannot run")
 
         // no sentence lets a memory figure be read as disk, or the reverse
         for sentence in said {
@@ -200,16 +244,19 @@ struct MacGuidanceHost {
             }
         }
         if row.diskShort {
-            for sentence in [local, both, guidance.summary(for: stands), page] {
+            for sentence in [local, both, page] {
                 check(sentence.contains("24 GB of free disk space") && sentence.contains("This Mac has 9 GB free"),
                       "\(row.name): low disk says free space twice: \(sentence)")
             }
             for sentence in [local, both, guidance.summary(for: stands)] {
                 check(!sentence.contains("memory"), "\(row.name): low disk does not speak of memory: \(sentence)")
             }
+            check(guidance.summary(for: stands).contains("Free some disk space"), "\(row.name): the line says what to free")
         }
         if row.silicon, row.memory < 32 {
-            for sentence in [local, both, guidance.summary(for: stands), page] {
+            check(!guidance.summary(for: stands).contains("free") && !guidance.summary(for: stands).contains("Free"),
+                  "\(row.name): low memory is not something to free space for")
+            for sentence in [local, both, page] {
                 check(sentence.contains("32 GB of memory") && sentence.contains("\(row.memory) GB of memory") && !sentence.contains("free"),
                       "\(row.name): low memory says memory twice and nothing of free space: \(sentence)")
             }
@@ -222,7 +269,7 @@ struct MacGuidanceHost {
         // 512 GB of memory and 15.9 GB free, as seen: the sentence that read as memory
         let big = MacGuidance.check(MacFacts(appleSilicon: true, memoryBytes: 512 * gb, freeBytes: 15_900_000_000), chatGPT: .signedOut)
         same(big.tileLine(.local), "Needs 24 GB of free disk space. This Mac has 15 GB free.", "512 GB Mac, low disk: Local tile")
-        same(big.summary(for: .chatGPT), "Local models need 24 GB of free disk space. This Mac has 15 GB free. Free some space, or use ChatGPT.",
+        same(big.summary(for: .chatGPT), "You get text and voice chat, answered by ChatGPT. Free some disk space to add the local models.",
              "512 GB Mac, low disk: the line under the tiles")
         same(big.modelsPageLine(), "This Mac has 512 GB of memory: Inkling 2 Mini and Speech both run here. "
              + "Local models need 24 GB of free disk space. This Mac has 15 GB free.", "512 GB Mac, low disk: Settings → Models")
@@ -230,22 +277,36 @@ struct MacGuidanceHost {
         let small = MacGuidance.check(MacFacts(appleSilicon: true, memoryBytes: 16 * gb, freeBytes: 400_000_000_000), chatGPT: .signedOut)
         same(small.tileLine(.local), "Needs 32 GB of memory. This Mac has 16 GB of memory.", "16 GB Mac: Local tile")
         same(small.tileLine(.chatGPT), "Works on this Mac. Uses your ChatGPT plan.", "16 GB Mac: ChatGPT tile")
-        same(small.summary(for: .chatGPT), "Local models need 32 GB of memory. This Mac has 16 GB of memory. "
-             + "ChatGPT answers here: text and voice chat both work.", "16 GB Mac: the line under the tiles")
+        same(small.summary(for: .chatGPT), "You get text and voice chat, answered by ChatGPT.", "16 GB Mac: the line under the tiles")
+        same(small.modelsPageLine(), "This Mac has 16 GB of memory. Local models need 32 GB of memory and will not run here. "
+             + "Connect ChatGPT to chat here.", "16 GB Mac, ChatGPT not connected: Settings → Models")
+        let connected = MacGuidance.check(MacFacts(appleSilicon: true, memoryBytes: 16 * gb, freeBytes: 400_000_000_000), chatGPT: .signedIn(nil))
+        same(connected.modelsPageLine(), "This Mac has 16 GB of memory. Local models need 32 GB of memory and will not run here. "
+             + "ChatGPT answers instead.", "16 GB Mac, ChatGPT connected: Settings → Models")
+        same(small.installRefusal([.inkling, .speechStack], snapshot: snapshot(.idle), freeBytes: 400_000_000_000) ?? "nil",
+             "Local models need 32 GB of memory. This Mac has 16 GB of memory.", "16 GB Mac: Install all downloads nothing")
+        let nothing = MacGuidance.check(MacFacts(appleSilicon: true, memoryBytes: 16 * gb, freeBytes: 400_000_000_000), chatGPT: .unavailable)
+        same(nothing.summary(for: nil), "Nothing can answer on this Mac yet. You can still open the app and pair a phone.", "16 GB Mac, no ChatGPT")
 
         let floor = MacGuidance.check(MacFacts(appleSilicon: true, memoryBytes: 32 * gb, freeBytes: 400_000_000_000), chatGPT: .signedOut)
         same(floor.summary(for: .both), "You get text and voice chat. ChatGPT answers until the local models arrive. "
-             + "Close big apps if 32 GB of memory runs short.", "32 GB Mac: Both chosen")
+             + "Close big apps if memory runs short.", "32 GB Mac: Both chosen")
 
         let roomy = MacGuidance.check(MacFacts(appleSilicon: true, memoryBytes: 64 * gb, freeBytes: 400_000_000_000), chatGPT: .signedOut)
-        same(roomy.tileLine(.local), "Works on this Mac. Private, no account. A 21.3 GB download.", "64 GB Mac: Local tile")
-        same(roomy.installList(for: .local), ["Inkling 2 Mini · 17.3 GB · answers", "Speech · 3.9 GB · hears and speaks"], "64 GB Mac: the list")
+        same(roomy.tileLine(.local), "Works on this Mac. Private, no account. A 21.2 GB download.", "64 GB Mac: Local tile")
+        same(roomy.installList, ["Inkling 2 Mini · 17.3 GB · answers", "Speech · 3.9 GB · hears and speaks"], "64 GB Mac: the list")
         same(roomy.summary(for: .local), "You get text and voice chat, answered here by Inkling 2 Mini.", "64 GB Mac: Local chosen")
 
         // the sizes are the installer's own numbers
         same(MacGuidance.downloads.map(\.size), ["17.3 GB", "3.9 GB"], "sizes come from ModelInstallCatalog")
         check(MacGuidance.size(ModelInstallCatalog.estimatedInklingBytes) == "17.3 GB"
               && MacGuidance.size(ModelInstallCatalog.estimatedSpeechBytes) == "3.9 GB", "and are written in decimal GB")
+
+        // the tile's total is the list's two sizes added up, as the owner would add them
+        let tenths = MacGuidance.downloads.map { Int((Double($0.size.dropLast(3))! * 10).rounded()) }.reduce(0, +)
+        same(MacGuidance.totalSize, String(format: "%.1f GB", Double(tenths) / 10), "the total is the sum of the two lines under it")
+        check(roomy.tileLine(.local).contains("A \(MacGuidance.totalSize) download.") && MacGuidance.totalSize == ModelInstallCatalog.downloadSize,
+              "the tile and Settings → Models say that total")
 
         // a Mac with unusual memory is counted as it is sold
         check(MacGuidance.gigabytes(memory: 34_359_738_368) == 32 && MacGuidance.gigabytes(memory: 18 * gb) == 18, "memory in GB")
@@ -319,6 +380,12 @@ struct MacGuidanceHost {
         partial.byModelID["inkling-llm"] = ModelInstallState(modelID: "inkling-llm", phase: .cancelled, hasResumableData: true)
         check(MacGuidance.spaceRefusal(installing: [.inkling], snapshot: partial, freeBytes: 1_000_000_000) == nil,
               "a part download whose size is not known is not refused here")
+
+        // on a Mac that runs them, the entry points' refusal is the disk's
+        let runs = MacGuidance(support: .supported, memoryGB: 64, chatGPT: .signedOut)
+        check(runs.installRefusal(both, snapshot: snapshot(.idle), freeBytes: 15_900_000_000)
+              == "Local models need 24 GB of free disk space. This Mac has 15 GB free. Free some space, then try again."
+              && runs.installRefusal(both, snapshot: snapshot(.idle), freeBytes: 24_000_000_000) == nil, "Install all: refused for room only")
 
         // the Models page line with what is still to install
         let mac = MacGuidance(support: .supported, memoryGB: 64, chatGPT: .signedOut)

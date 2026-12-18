@@ -76,11 +76,19 @@ struct MacGuidance: Equatable {
         Download(name: "Speech", size: size(ModelInstallCatalog.estimatedSpeechBytes), purpose: "hears and speaks"),
     ]
 
-    /// Under the Local choice while Local or Both is chosen: what will be downloaded. Nothing when nothing will be.
-    func installList(for pick: ModelPath?) -> [String] {
-        guard pick?.wantsLocal == true, local.ok, !installed else { return [] }
+    /// The tile's total: the same bytes as the list, so the two lines under it add up to it.
+    static let totalSize = size(ModelInstallCatalog.estimatedInklingBytes + ModelInstallCatalog.estimatedSpeechBytes)
+
+    /// Under the Local choice: what Local or Both downloads. It is there whenever the local models can be installed
+    /// here, so the screen does not move as the choice changes; `downloads(for:)` says whether it applies to the
+    /// choice that stands (it is drawn fainter when it does not). Nothing when nothing would be downloaded.
+    var installList: [String] {
+        guard local.ok, !installed else { return [] }
         return Self.downloads.map(\.line)
     }
+
+    /// the choice that stands downloads what the list names
+    func downloads(for pick: ModelPath?) -> Bool { pick?.wantsLocal == true && !installList.isEmpty }
 
     // MARK: setup
 
@@ -106,7 +114,7 @@ struct MacGuidance: Equatable {
         switch path {
         case .local:
             return installed ? "\(Self.works) Already installed."
-                             : "\(Self.works) Private, no account. A \(LocalSupport.downloadSize) download."
+                             : "\(Self.works) Private, no account. A \(Self.totalSize) download."
         case .chatGPT:
             if signedIn { return account.map { "\(Self.works) Connected as \($0)." } ?? "\(Self.works) Connected." }
             return "\(Self.works) Uses your ChatGPT plan."
@@ -118,42 +126,50 @@ struct MacGuidance: Equatable {
 
     /// said only with exactly the least memory the local models run in
     private var tightNote: String {
-        local == .tight ? " Close big apps if \(memoryGB) GB of memory runs short." : ""
+        local == .tight ? " Close big apps if memory runs short." : ""
     }
 
-    /// The line under the tiles: what you get with the choice that stands (nil: nothing can be chosen).
+    /// The longest the line under the tiles may be: two lines of the setup column, whose room is always kept.
+    static let summaryLimit = 120
+
+    /// The line under the tiles: what you get with the choice that stands. Why a greyed tile cannot be chosen is
+    /// on the tile and is not said again here; only what the owner can do about it is (free some space).
     func summary(for pick: ModelPath?) -> String {
+        var canFree = false
+        if case .no(.disk) = local { canFree = true }
+        let free = canFree ? " Free some disk space to add the local models." : ""
         switch pick {
         case .local?:
             return "You get text and voice chat, answered here by Inkling 2 Mini." + tightNote
         case .both?:
-            return (installed ? "You get text and voice chat. ChatGPT takes the harder turns, the local models the rest."
+            return (installed ? "You get text and voice chat. ChatGPT takes the harder turns, local the rest."
                               : "You get text and voice chat. ChatGPT answers until the local models arrive.")
                 + tightNote
         case .chatGPT?:
-            guard case .no(let reason) = local else { return "You get text and voice chat on this Mac, answered by ChatGPT." }
-            let why = localReason(tile: false) ?? ""
-            // room on the disk is the one limit the owner can lift
-            if case .disk = reason { return "\(why) Free some space, or use ChatGPT." }
-            return "\(why) ChatGPT answers here: text and voice chat both work."
+            return "You get text and voice chat, answered by ChatGPT." + free
         case nil:
-            let why = localReason(tile: false).map { " " + $0 } ?? ""
-            return "Nothing can answer on this Mac yet.\(why)\(chatGPT.ok ? "" : " " + Self.noChatGPT)"
+            return "Nothing can answer on this Mac yet." + (canFree ? free : " You can still open the app and pair a phone.")
         }
     }
 
     // MARK: Settings → Models
 
+    /// what ChatGPT does on a Mac the local models cannot run on: it answers when it is connected, and is
+    /// offered when it is not (nothing when this copy cannot connect at all)
+    private func instead(_ answers: String) -> String {
+        guard chatGPT.ok else { return "" }
+        return signedIn ? " " + answers : " Connect ChatGPT to chat here."
+    }
+
     /// The line at the top of Settings → Models, always shown. `space` is what `spaceRefusal` said about what is
     /// still to install there (nil: it fits, or nothing is missing).
     func modelsPageLine(space: SpaceRefusal? = nil) -> String {
-        let instead = chatGPT.ok
         switch local {
         case .no(.chip):
-            return "Local models need a Mac with Apple silicon." + (instead ? " ChatGPT answers on this one." : "")
+            return "Local models need a Mac with Apple silicon." + instead("ChatGPT answers on this one.")
         case .no(.memory(let have, let floor)):
             return "This Mac has \(have) GB of memory. Local models need \(floor) GB of memory and will not run here."
-                + (instead ? " ChatGPT answers instead." : "")
+                + instead("ChatGPT answers instead.")
         default: break
         }
         let memory = memoryGB > 0 ? "This Mac has \(memoryGB) GB of memory: " : ""
@@ -165,6 +181,16 @@ struct MacGuidance: Equatable {
             return "\(runs) Local models need \(room) GB of free disk space. This Mac has \(free) GB free."
         }
         return runs
+    }
+
+    /// Said in place of starting a download in Settings → Models (Install, Install all, Resume, Retry), or nil when
+    /// it may start. A Mac whose chip or memory rules the local models out downloads none of them: the same rule
+    /// as setup, in the same words. Otherwise only room on the disk can stand in the way.
+    func installRefusal(_ units: Set<ModelInstallUnit>, snapshot: ModelInstallSnapshot, freeBytes: Int64?) -> String? {
+        switch local {
+        case .no(.chip), .no(.memory): return localReason(tile: false)
+        default: return Self.spaceRefusal(installing: units, snapshot: snapshot, freeBytes: freeBytes)?.message
+        }
     }
 
     // MARK: room on the disk, before a download starts

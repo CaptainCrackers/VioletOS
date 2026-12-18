@@ -609,6 +609,8 @@ struct LocalModelsListView: View {
 /// (MacGuidance.modelsPageLine, the same rules and words as setup).
 struct ModelsGuidanceLine: View {
     @ObservedObject var host: HostModel
+    /// the line says whether ChatGPT is connected: it follows the sign-in
+    @ObservedObject private var chat = MacChat.shared
 
     var body: some View {
         Text(host.modelsGuidanceLine)
