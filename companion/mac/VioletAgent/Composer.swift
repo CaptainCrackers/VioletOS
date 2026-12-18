@@ -29,18 +29,6 @@ final class DraftStore: ObservableObject {
     static let unused = DraftStore()
 }
 
-/// One draft for each phone, kept while the window lives, so what you were writing to a phone is still there when
-/// you come back to it.
-final class DraftStores {
-    private var stores: [String: DraftStore] = [:]
-    func of(_ key: String) -> DraftStore {
-        if let store = stores[key] { return store }
-        let store = DraftStore()
-        stores[key] = store
-        return store
-    }
-}
-
 /// The system's own editor of the text field being typed in. A field that is given the focus selects all it holds,
 /// and a key handler only sees the whole text: the caret and the selection are the editor's.
 enum FieldEditor {

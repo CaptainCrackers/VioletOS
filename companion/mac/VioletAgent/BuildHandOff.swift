@@ -1,12 +1,13 @@
-// An app written on this Mac is put in Preview (or on the phone shown) once, when that is ready. This file is the
-// one place that decides "ready, or why not": the card, the build's page, the Preview panel and the sidebar all
-// read the same decision, and HostModel acts on it. Pure Foundation, so a host test can call it.
+// An app written on this Mac is put in Preview once, when Preview is ready. This file is the one place that decides
+// "ready, or why not": the card, the build's page, the Preview panel and the sidebar all read the same decision,
+// and HostModel acts on it. (Whether it goes to Preview, a handset or both is BuildPlace's decision.) Pure
+// Foundation, so a host test can call it.
 //
 // Who owns what (docs/offer-pull.md: one owner per state, no timers, nothing sent again by itself):
-// - a build belongs for its whole life to the MacChat it was started on, which also owns "installed once";
+// - a build belongs for its whole life to the one chat engine (MacChat.shared), which also owns "installed once";
 // - HostModel.handOffWaitingBuilds is the one place a waiting build is handed over, and it runs only when
 //   something changed (a build started waiting, Preview or its link changed, the keys were read) or a key is pressed.
-//   What it does with the decision is MacChat.handOver, which a host test calls with chats of its own.
+//   What it does with the decision is MacChat.handOff, which a host test calls with a chat of its own.
 import Foundation
 
 enum BuildHandOff {
@@ -168,16 +169,6 @@ enum BuildHandOff {
         switch wait {
         case .keysUnreadable, .previewSetUpFailed, .linkNotSaved, .previewSetUpDamaged: return wait
         default: return nil
-        }
-    }
-
-    /// The device's window shows its own conversation, and from the chat that ran before any device was here only
-    /// the builds: their cards stay where they were when the window changes (the words come from the chat store).
-    static func deviceWindowItems(own: [ConversationItem], shared: [ConversationItem]) -> [ConversationItem] {
-        let mine = Set(own.map(\.id))
-        return own + shared.filter {
-            guard case .build = $0.kind else { return false }
-            return !mine.contains($0.id)
         }
     }
 

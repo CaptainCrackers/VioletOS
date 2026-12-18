@@ -135,7 +135,8 @@ struct AgentShell<PhonePage: View>: View {
     @State private var waitingForAgent: FirstTurn?
     @State private var firstTurnFailed = false
     @State private var retryProblem = false
-    @State private var missionTurns: [UnifiedChatSourceLine] = []
+    /// the mission list asked for in a made-up window, which has no chat to keep it
+    @State private var missionTurns: [ConversationItem] = []
     @State private var place = AgentPlace.current
     @State private var tab = ShellTab.agent
     @AppStorage("sidebar") private var sidebar = true
@@ -204,7 +205,7 @@ struct AgentShell<PhonePage: View>: View {
     private var handOff: BuildHandOffContext {
         let made = PreviewScreen.requested != nil || Snapshot.directory != nil
         return BuildHandOffContext(decision: made ? nil : host.buildHandOff, panelOpen: panelShown,
-                                   onPhone: host.shownPhone?.isEmulator == false, act: { installWaiting() },
+                                   onPhone: false, act: { installWaiting() },
                                    previewOnlyDecision: made ? nil : host.previewOnlyHandOff,
                                    previewOnlyAct: { installWaiting(previewOnly: true) })
     }
@@ -218,7 +219,7 @@ struct AgentShell<PhonePage: View>: View {
         let decision = previewOnly ? host.previewOnlyHandOff : shown
         switch BuildHandOff.remedy(decision, panelOpen: panelShown) {
         case .install:
-            if host.shownPhone?.isEmulator != false { revealPhonePanel() }
+            revealPhonePanel()
         case .startPreview, .showPreview:
             showPhone()
         case .restartPreview:
@@ -239,16 +240,18 @@ struct AgentShell<PhonePage: View>: View {
         withAnimation(Violet.glide) { phonePanel = false }
     }
 
-    /// the current chat: what was said since the last New chat
+    /// the current chat: its words, and the builds that belong to it (a build names its chat; one that names none
+    /// is the current chat's)
     private var current: ConversationState {
         var s = state
-        s.items = state.items.filter { $0.at >= chats.since }
+        let id = chats.currentID
+        s.items = state.items.filter { item in
+            guard case .build(let card) = item.kind, let chat = card.chat else { return true }
+            return chat == id
+        }
         if !missionTurns.isEmpty {
             let present = Set(s.items.map(\.id))
-            for line in missionTurns where line.at >= chats.since && !present.contains(line.id) {
-                s.items.append(ConversationItem(id: line.id, at: line.at,
-                    kind: .message(user: line.user, text: line.text, linkURL: nil, linkLabel: nil)))
-            }
+            s.items.append(contentsOf: missionTurns.filter { !present.contains($0.id) })
             s.items.sort { $0.at < $1.at }
         }
         s.mission = chats.mission.flatMap(Mission.named)
@@ -409,38 +412,18 @@ struct AgentShell<PhonePage: View>: View {
         // when your agent starts building, the phone opens on the right to watch it arrive
         .onChange(of: runningBuild(catalog.builders)?.id) { _, id in if id != nil && !phonePanel { preparePreview() } }
         .onAppear {
-            let carried = router.carry
-            router.carry = false
-            if carried {
-                // pairing swapped the conversation under the user: they stay where they were
-                if router.panel || Emulator.shared.on { phonePanel = true }
-                if let last = router.last {
-                    tab = last.tab
-                    switch last.place {
-                    case .chat, .builder, .buyViolet: place = .current   // the other conversation's own chats and builds
-                    default: place = last.place
-                    }
-                } else {
-                    place = start
-                    tab = startTab
-                }
-            } else {
-                place = start
-                tab = startTab
-                if start == .current, startTab == .agent, router.pending == nil,
-                   PreviewScreen.requested == nil, Snapshot.directory == nil,
-                   !onboarding.fixture.fresh {
-                    preparePreview()
-                }
+            place = start
+            tab = startTab
+            if start == .current, startTab == .agent, router.pending == nil,
+               PreviewScreen.requested == nil, Snapshot.directory == nil,
+               !onboarding.fixture.fresh {
+                preparePreview()
             }
             if CommandLine.arguments.contains("--emulator") { phonePanel = true }
             go(router.pending)
-            greetNewPhone()
         }
         .onChange(of: router.pending) { _, request in go(request) }
         .onChange(of: phonePanel) { _, now in router.panel = now }
-        .onChange(of: place) { _, now in router.last = (now, tab); greetNewPhone() }
-        .onChange(of: tab) { _, now in router.last = (place, now); greetNewPhone() }
         .onChange(of: state.canCompose) { _, ready in
             if ready && !firstTurnFailed { sendFirstTurn() }
         }
@@ -450,9 +433,6 @@ struct AgentShell<PhonePage: View>: View {
         .alert("Couldn’t start this build again", isPresented: $retryProblem) {
             Button("OK", role: .cancel) {}
         } message: { Text("Check the original device and agent connection, then try again.") }
-        .onChange(of: state.chatReady) { _, _ in greetNewPhone() }
-        .onChange(of: state.live == nil && state.streaming == nil) { _, _ in greetNewPhone() }
-        .onChange(of: onboarding.record.pendingChat) { _, _ in greetNewPhone() }
         .onReceive(NotificationCenter.default.publisher(for: Snapshot.show)) { note in
             guard onboarding.fixture.fresh, let scene = (note.object as? String).flatMap(OnboardingFixture.Scene.init),
                   let request = ShellRequest(scene: scene) else { return }
@@ -606,7 +586,7 @@ struct AgentShell<PhonePage: View>: View {
                 }
         case .chat(let id):
             if let record = chats.chats.first(where: { $0.id == id }) {
-                if actions.resume != nil {
+                if actions.reopen != nil {
                     // an earlier chat you can write in: your message takes it up again, where it left off
                     AgentScreen(state: writable(record), actions: takingUp(record), draft: draft, newChat: newChat,
                                 takeOn: takeOn, phones: host.saved.phones, requestMissions: { question, category in
@@ -798,25 +778,6 @@ struct AgentShell<PhonePage: View>: View {
         }
     }
 
-    /// A newly paired phone's one new chat: started when the chat can answer, and opened only if that does not take
-    /// the user from what they are reading.
-    private func greetNewPhone() {
-        guard waitingForAgent == nil else { return }
-        let spot: ShellSpot = tab == .phone ? .violetTab : (place == .current ? .chatHome : .elsewhere)
-        switch NewChatRule.step(pending: onboarding.record.pendingChat, shown: phone == nil ? nil : AppDelegate.shared.shownPhone?.key, chatReady: state.chatReady,
-                                busy: state.live != nil || state.streaming != nil, spot: spot) {
-        case .nothing, .wait: return
-        case .create(let open):
-            onboarding.clearPendingChat()
-            // something already waits in an empty chat (a mission taken on, words being typed): that is the new chat
-            if current.items.isEmpty && chats.live == nil, !draft.text.isEmpty || chats.mission != nil { return }
-            if !current.items.isEmpty || chats.live != nil { chats.newChat(from: current.items) }
-            actions.newChat()
-            draft.text = ""
-            if open { withAnimation(.easeOut(duration: 0.18)) { place = .current; tab = .agent } }
-        }
-    }
-
     private func showMissions(_ question: String, _ category: MissionQuery) {
         showMissions(question, category, after: current.items.last.flatMap { MissionPage(id: $0.id) })
     }
@@ -829,11 +790,17 @@ struct AgentShell<PhonePage: View>: View {
         let page = previous.flatMap { $0.category == category ? $0.page + 1 : nil } ?? 0
         let result = MissionPage(category: category, page: page % MissionPage.pageCount(choices.count))
         let names = choices.dropFirst(result.offset(in: choices.count)).prefix(MissionPage.size).map { "\($0.name) · \($0.points) pt" }
-        missionTurns.removeAll { $0.at < chats.since }
-        missionTurns.append(UnifiedChatSourceLine(id: "catalog-question/" + key, user: true, text: question, at: now, sourceKey: "catalog"))
-        missionTurns.append(UnifiedChatSourceLine(id: result.id(key), user: false,
-            text: (["Open missions"] + names).joined(separator: "\n"), at: now.addingTimeInterval(0.0001), sourceKey: "catalog"))
-        chats.syncSource(key: "catalog", lines: missionTurns) { Mission.named($0)?.name }
+        let lines = [(id: "catalog-question/" + key, user: true, text: question),
+                     (id: result.id(key), user: false, text: (["Open missions"] + names).joined(separator: "\n"))]
+        if let add = actions.addLines {
+            // lines of the current chat: kept with it, and told to the model with the next message
+            add(lines)
+        } else {
+            for (i, line) in lines.enumerated() {
+                missionTurns.append(ConversationItem(id: line.id, at: now.addingTimeInterval(Double(i) * 0.0001),
+                                                     kind: .message(user: line.user, text: line.text, linkURL: nil, linkLabel: nil)))
+            }
+        }
     }
 
     private var currentActions: ConversationActions {
@@ -934,34 +901,21 @@ struct AgentShell<PhonePage: View>: View {
         return s
     }
 
-    /// An earlier chat as it was kept (its words), with the apps written on this Mac while it was the current chat:
-    /// a chat is kept without its cards, and without them a mission's chat read "Starting" over an empty page
-    /// while Your apps showed the app built.
+    /// An earlier chat as it was kept: its words, and its builds (each card names its chat).
     private func earlier(_ record: ChatRecord) -> ConversationState {
         var s = record.state
-        let builds = state.items.filter { if case .build = $0.kind { return true } else { return false } }
-        let places = EarlierChat.places(said: record.lines.map(\.at), made: builds.map(\.at),
-                                        started: record.started, ended: record.ended)
-        guard places.contains(where: { $0 != nil }) else { return s }
-        // (the kept lines are dated a second apart from the chat's start: a card takes a moment between two of them)
-        var out: [ConversationItem] = []
-        for i in 0...s.items.count {
-            for (build, place) in zip(builds, places) where place == i {
-                out.append(ConversationItem(id: build.id, at: (out.last?.at ?? record.started).addingTimeInterval(0.01), kind: build.kind))
-            }
-            if i < s.items.count { out.append(s.items[i]) }
-        }
-        s.items = out
+        let id = record.id.uuidString.lowercased()
+        let builds = state.items.filter { if case .build(let card) = $0.kind { return card.chat == id } else { return false } }
+        guard !builds.isEmpty else { return s }
+        s.items = (s.items + builds).sorted { $0.at < $1.at }
         return s
     }
 
+    /// An earlier chat becomes the current one: the engine holds its words, and its model answers.
     private func resumeChat(_ record: ChatRecord) {
-        if !current.items.isEmpty || chats.live != nil { chats.newChat(from: current.items); actions.newChat() }
         waitingForAgent = nil
         missionTurns.removeAll()
-        if let r = chats.reopen(record.id, missionTitle: record.mission.flatMap(Mission.named)?.name) {
-            actions.resume?(r.lines)
-        }
+        actions.reopen?(record.id)
         place = .current
     }
 
@@ -988,9 +942,8 @@ struct AgentShell<PhonePage: View>: View {
     private func newChat() {
         waitingForAgent = nil
         firstTurnFailed = false
-        // Always reset the page identity, including a blank chat with only attachments or an unsent draft.
-        chats.newChat(from: current.items)
         missionTurns.removeAll()
+        // (the engine ends its reply and tells the store: the chat that was current is kept there)
         actions.newChat()
         draft.text = ""
         place = .current

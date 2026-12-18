@@ -94,6 +94,7 @@ struct BuildCardState {
     var code: String?, installed = true, appName: String?, file: URL?, deviceID: String?
     var macPlan = false, waitsToInstall = false, superseded = false, previewOnly = false
     var earlier: [String] = []
+    var chat: String?, place = "", placeKeys: [String] = []
 }
 struct ConversationItem {
     enum Kind {

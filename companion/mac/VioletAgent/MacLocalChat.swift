@@ -1,11 +1,19 @@
-// The chat with no phone, answered by Inkling on this Mac: who answers, what is sent, how the reply streams in,
-// and what is said when it cannot. It talks to the Inkling server's own loopback endpoint
+// A chat answered by Inkling on this Mac: who answers, what is sent, how the reply streams in, what is said when
+// it cannot, and which message asks for an app to be written. It talks to the Inkling server's own loopback endpoint
 // (127.0.0.1:<port>/v1/chat/completions), the one a phone's agent and phone apps use. Foundation only, so
 // Tests/MacLocalChatHost.swift runs it against a made-up server. MacChat.swift keeps the words; this only answers.
 import Foundation
 
-/// Who answers in the window with no phone.
+/// Who answers a chat on this Mac.
 enum MacLocalChatRule {
+    /// The chat's own model decides once the owner has picked one (`picked`: true for Inkling, false for ChatGPT).
+    /// Until then it is answered as this Mac was set up.
+    static func localAnswers(picked: Bool?, wantsLocal: Bool, wantsChatGPT: Bool, chatGPTConnected: Bool, localInstalled: Bool) -> Bool {
+        picked ?? localAnswers(wantsLocal: wantsLocal, wantsChatGPT: wantsChatGPT, chatGPTConnected: chatGPTConnected,
+                               localInstalled: localInstalled)
+    }
+
+
     /// Inkling answers when the owner chose Local, or chose Both and ChatGPT is not connected while the local models
     /// are here. Someone who chose ChatGPT alone, or was here before the choice existed, keeps ChatGPT.
     static func localAnswers(wantsLocal: Bool, wantsChatGPT: Bool, chatGPTConnected: Bool, localInstalled: Bool) -> Bool {
@@ -17,8 +25,8 @@ enum MacLocalChatRule {
 
 /// What the owner reads. A phone is named nowhere here: none is needed to chat.
 enum MacLocalChatCopy {
-    static let answersHere = "No phone paired yet. Inkling answers from this Mac."
-    static let chatGPTAnswersHere = "No phone paired yet. Until it is, ChatGPT answers from this Mac, on your plan."
+    static let answersHere = "Inkling answers from this Mac."
+    static let chatGPTAnswersHere = "ChatGPT answers from this Mac, on your plan."
     static func under(local: Bool) -> String { local ? answersHere : chatGPTAnswersHere }
 
     static let notStarted = "Inkling 2 Mini is not running on this Mac."
@@ -34,8 +42,8 @@ enum MacLocalChatCopy {
     static let tooLong = "That message is too long for Inkling. Send a shorter one."
     static let pictureLeftOut = "Inkling on this Mac reads words, not pictures. The picture was left out."
     static let wordsOnly = "Inkling on this Mac reads words, not pictures. Take the picture out and send again."
-    /// a mission, or an app to write: Inkling here only talks, so neither is started with it
-    static let needsChatGPT = "Missions and writing apps need ChatGPT. Inkling on this Mac only talks."
+    /// a mission's plan is ChatGPT's to make (an app is written by Inkling too)
+    static let needsChatGPT = "Missions need ChatGPT. Pick ChatGPT in the model menu to start one."
 
     static func sentence(_ failure: LocalChatRequest.Failure, macTooSmall: Bool = false) -> String {
         switch failure {
@@ -51,9 +59,15 @@ enum MacLocalChatCopy {
     static let instructions = """
     You are Violet, the agent of the Violet phone (VioletOS, an open phone system). You are talking in the Violet \
     app on the user's Mac, and you run on this Mac itself, with no account and no network. Answer in a few plain \
-    sentences, as you would say them aloud: no headings, no tables, no markdown. Be warm and direct. In this chat \
-    you only talk: you cannot build apps, open apps or reach a phone from here. If asked for that, say that it \
-    needs a paired Violet or the emulator, in one sentence, and help with the rest.
+    sentences, as you would say them aloud: no headings, no tables, no markdown. Be warm and direct.
+
+    Building apps: the app shows a card with a Build button only for a line of exactly this form, as the last line \
+    of your answer: BUILD: <short app name> | <one sentence: what it does and how it is used>. Without that line \
+    there is no button, so never say "tap Build" or offer to build without it. Write it ONLY when you are proposing \
+    an app that has not been built yet: when you propose a new app for their phone (one screen, what a tap does), \
+    when they change what an app you proposed should be (with the new description), or when they ask you to build \
+    one. Do not write it in answers that only discuss, ask or chat, and never explain the line. The app is written \
+    on this Mac and opens in Preview, so never say you cannot build.
     """
 }
 
@@ -395,5 +409,27 @@ final class LocalChatRequest: NSObject, URLSessionDataDelegate {
     static func saysTooLong(_ text: String) -> Bool {
         let lower = text.lowercased()
         return lower.contains("context") || lower.contains("too long") || lower.contains("too many tokens")
+    }
+}
+
+/// A message that plainly asks for an app to be written: its card stands under it whatever Inkling answers.
+enum LocalBuildAsk {
+    /// "make me a tip calculator app" gives ("Tip Calculator", the whole message). The message begins (after
+    /// "please" or "can you") with build, make, create or write, then "me" if it likes, then "a" or "an", and
+    /// names an "app"; the title is the words before "app", four at most.
+    static func proposal(in message: String) -> (title: String, brief: String)? {
+        let brief = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        var words = brief.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "'" && $0 != "-" }).map(String.init)
+        if words.first == "please" { words.removeFirst() }
+        if words.count >= 2, words[0] == "can", words[1] == "you" { words.removeFirst(2) }
+        if words.first == "please" { words.removeFirst() }
+        guard let verb = words.first, ["build", "make", "create", "write"].contains(verb) else { return nil }
+        words.removeFirst()
+        if words.first == "me" { words.removeFirst() }
+        guard let article = words.first, article == "a" || article == "an" else { return nil }
+        words.removeFirst()
+        guard let app = words.firstIndex(of: "app"), app > 0 else { return nil }
+        let title = words[..<app].suffix(4).map { $0.prefix(1).uppercased() + $0.dropFirst() }.joined(separator: " ")
+        return title.isEmpty ? nil : (title, brief)
     }
 }

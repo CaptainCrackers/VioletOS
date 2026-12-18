@@ -5231,6 +5231,17 @@ struct PhonePanel: View {
             }
             .frame(minHeight: 56)
 
+            // where builds asked for on this Mac go besides Preview (BuildPlace): shown with exactly one handset paired
+            if host.physicalPhone != nil {
+                Toggle("Also on handset", isOn: $host.alsoHandset)
+                    .toggleStyle(.switch).controlSize(.small)
+                    .font(Violet.text(13)).foregroundStyle(Violet.ink)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .help("Builds also install on your handset")
+                    .accessibilityIdentifier("phone_panel.also_handset")
+                    .padding(.bottom, 6)
+            }
+
             if let fallback = emulator.osStatus.bootState.lastFallbackReason, !emulator.watchdogBannerDismissed {
                 EmulatorFallbackBanner(reason: fallback) { emulator.watchdogBannerDismissed = true }
                     .padding(.bottom, 6)

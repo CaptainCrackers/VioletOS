@@ -27,10 +27,6 @@ struct OnboardingRecord: Codable, Equatable {
     var localPaused = false
     /// how much of "the local models are here" the user has seen in the sidebar: 1 installed, 2 chat ready
     var acknowledged = 0
-    /// a newly paired phone that is still owed its one new chat
-    var pendingChat: String?
-    /// phones that already had theirs
-    var greeted: [String] = []
 
     init() {}
 
@@ -41,8 +37,6 @@ struct OnboardingRecord: Codable, Equatable {
         path = (try? c.decodeIfPresent(ModelPath.self, forKey: .path)) ?? nil
         localPaused = try c.decodeIfPresent(Bool.self, forKey: .localPaused) ?? false
         acknowledged = try c.decodeIfPresent(Int.self, forKey: .acknowledged) ?? 0
-        pendingChat = try c.decodeIfPresent(String.self, forKey: .pendingChat)
-        greeted = try c.decodeIfPresent([String].self, forKey: .greeted) ?? []
     }
 
     /// someone who was here before onboarding: done, nothing chosen, nothing to announce
@@ -91,9 +85,13 @@ struct ExistingSignals: Equatable {
             return ((attributes?[.size] as? NSNumber)?.intValue ?? 0) > 2   // more than an empty JSON list
         }
         let phones = (try? fm.contentsOfDirectory(atPath: support.appendingPathComponent("phones").path)) ?? []
+        // the chats of this version, in `chats/`; and the files earlier versions kept theirs in, which are no longer
+        // read as chats but still say that someone was here
+        let chats = (try? fm.contentsOfDirectory(atPath: support.appendingPathComponent("chats").path)) ?? []
         return ExistingSignals(
             savedPhones: savedPhones,
-            macChat: holdsSomething("chats.json")
+            macChat: chats.contains { !$0.hasPrefix(".") }
+                || holdsSomething("chats.json")
                 || holdsSomething("mac-chat/current-chat.json")
                 || holdsSomething("mac-chat/chats.json"),
             phoneFolders: phones.contains { $0 != "emulator-socks" && !$0.hasPrefix(".") },
@@ -478,33 +476,6 @@ enum LocalWait {
         }
         let group = snapshot.localVoiceGroup
         return !group.phase.isTerminalReady && snapshot.activeUnit == nil && snapshot.queuedUnits.isEmpty
-    }
-}
-
-// MARK: a newly paired phone's one chat
-
-/// Where the user is when the chat becomes ready.
-enum ShellSpot: Equatable { case violetTab, chatHome, elsewhere }
-
-enum NewChatRule {
-    enum Step: Equatable {
-        case nothing
-        /// the chat cannot answer yet (or the agent is in the middle of something): the phone keeps its claim
-        case wait
-        /// start the new chat; open it only where that does not take the user from what they are reading
-        case create(open: Bool)
-    }
-
-    /// A phone gets its one new chat when its key was never saved before, it is a phone in the hand (the emulator
-    /// pairs itself in the middle of a build), and it has not had one.
-    static func owes(known: [String], greeted: [String], incoming: String, emulator: Bool) -> Bool {
-        !emulator && !known.contains(incoming) && !greeted.contains(incoming)
-    }
-
-    static func step(pending: String?, shown: String?, chatReady: Bool, busy: Bool, spot: ShellSpot) -> Step {
-        guard let pending, pending == shown else { return .nothing }
-        guard chatReady, !busy else { return .wait }
-        return .create(open: spot != .elsewhere)
     }
 }
 

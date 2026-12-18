@@ -764,6 +764,7 @@ private struct ItemRow: View, Equatable {
             BuildRow(id: id, build: build, device: device,
                      stop: { hands.actions.stopBuild(id) },
                      retry: { _ = hands.actions.retryBuild(id) },
+                     placeKey: { hands.actions.placeKey(id, $0) },
                      share: { hands.share(build.name) },
                      open: build.appName.map { name in { hands.actions.openApp(name, build.deviceID) } })
                 .padding(.leading, textInset)
@@ -1424,6 +1425,8 @@ private struct BuildRow: View {
     var device: PairedPhone? = nil
     let stop: () -> Void
     let retry: () -> Void
+    /// a key under the sentence that says where the app is ("Once", "Always", "Try again")
+    var placeKey: (String) -> Void = { _ in }
     let share: () -> Void
     /// opens the app on the phone, when the Mac knows its name there
     var open: (() -> Void)? = nil
@@ -1465,6 +1468,12 @@ private struct BuildRow: View {
             StudioActions {
                 switch build.status {
                 case .done:
+                    // "Install on your handset?": once, or from now on
+                    ForEach(build.placeKeys, id: \.self) { key in
+                        Button(key) { placeKey(key) }
+                            .buttonStyle(Pill(kind: key == build.placeKeys.first ? .dark : .raised, height: 40))
+                            .accessibilityIdentifier("chat.build.\(id).place.\(key)")
+                    }
                     if build.installed {
                         Button {
                             // (the panel is the emulator's: opening on a phone must not start it)
@@ -1496,7 +1505,7 @@ private struct BuildRow: View {
                     } else if build.waitsToInstall {
                         // installs it, or changes what stands in the way; no key when neither can be done
                         WaitingToInstallKey().environment(\.buildHandOff, handOff.about(build))
-                    } else if build.isApp, !build.superseded {
+                    } else if build.isApp, !build.superseded, build.place.isEmpty {
                         ShowPreviewKey()
                     }
                 case .failed, .stopped:
@@ -1553,13 +1562,15 @@ private struct BuildRow: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// ready to be installed, or why not: the words for a build that waits come from this one decision
     @Environment(\.buildHandOff) private var handOff
-    private var motion: String { "\(build.status)|\(build.steps.count)|\(build.installed)|\(build.waitsToInstall)|\(build.code == nil)" }
+    private var motion: String { "\(build.status)|\(build.steps.count)|\(build.installed)|\(build.waitsToInstall)|\(build.code == nil)|\(build.place)" }
     private var label: String {
         switch build.status {
         case .queued: return "Waiting"
         case .running: return build.activity
         // (something else the agent did on the phone has nothing to install)
         case .done:
+            // where it is, in the one sentence BuildPlace wrote for it
+            if !build.place.isEmpty { return build.place }
             return !build.isApp ? "Done" : build.installed ? installedLabel
                 : build.superseded ? "A newer build took its place"
                 : "Checked on this Mac · " + BuildHandOff.waiting(handOff.about(build).decision, onPhone: handOff.about(build).onPhone)

@@ -7,25 +7,17 @@ import SwiftUI
 struct AgentWindow: View {
     @ObservedObject var host: HostModel
     /// what is being written to each phone (the stores outlive switching between phones)
-    @State private var drafts = DraftStores()
     @State private var pairing = false
     @AppStorage("appearance") private var appearance: Appearance = .system
     @ObservedObject private var onboarding = AppDelegate.shared.onboarding
-
-    /// The active conversation is scoped to this instance’s selected phone or emulator.
-    private var phone: PairedPhone? { host.shownPhone }
 
     var body: some View {
         Group {
             if onboarding.needed {
                 // first run: which models to use, before anything else (never a phone)
                 OnboardingView(onboarding: onboarding, chat: .shared, host: host)
-            } else if let phone, let model = host.tenants[phone.key] {
-                LiveConversation(model: model, discreet: phone.discreet, draft: drafts.of(phone.key), pair: { pairing = true })
-                    .id(phone.key)
-                    .onAppear { model.start() }
             } else {
-                // no phone's agent: ChatGPT answers from this Mac
+                // one conversation, whatever devices are here: the Mac's current chat
                 MacConversation(chat: .shared, pair: { pairing = true })
             }
         }
