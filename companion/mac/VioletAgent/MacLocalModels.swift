@@ -76,6 +76,38 @@ enum MacLocalModels {
         }
     }
 
+    // MARK: the line under "On this Mac"
+
+    static let inklingInstalledSaid = "Inkling 2 Mini installed."
+    static let speechInstalledSaid = "Local voice models installed."
+
+    /// What this Mac has now, for deciding whether the line still describes it.
+    struct Here: Equatable {
+        var inklingInstalled = false
+        var speechInstalled = false
+        /// starting or running
+        var inklingActive = false
+        var speechActive = false
+    }
+
+    /// The line is said about one moment and is taken down when that moment has passed: "Install … to start"
+    /// once it is installed, "… installed." once the model starts (its row says so) or is gone, "… removed."
+    /// once it is installed again. Anything else stays until something else is said.
+    static func stillSaid(_ said: String?, here: Here) -> String? {
+        guard let said else { return nil }
+        let stale: Bool
+        switch said {
+        case installSpeech: stale = here.speechInstalled
+        case installInkling: stale = here.inklingInstalled
+        case inklingInstalledSaid: stale = here.inklingActive || !here.inklingInstalled
+        case speechInstalledSaid: stale = here.speechActive || !here.speechInstalled
+        default:
+            stale = (here.inklingInstalled && said.hasPrefix(ModelRemovalCopy.removed(.inkling)))
+                || (here.speechInstalled && said.hasPrefix(ModelRemovalCopy.removed(.speechStack)))
+        }
+        return stale ? nil : said
+    }
+
     // MARK: when a start fails
 
     enum Hold: Equatable {

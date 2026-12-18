@@ -54,6 +54,8 @@ struct ModelRowItem: Identifiable {
     var activeItemName: String? = nil
     var waitingDetail: String? = nil
     var parts: [ModelRowPart] = []
+    /// Inkling is installed and Speech is not: Inkling starts only beside Speech, so its row offers no Start
+    var needsSpeech = false
 
     var resourceTexts: [String] {
         var out: [String] = []
@@ -87,6 +89,8 @@ struct ModelRowButton {
     let label: String
     let hint: String
     var disabled = false
+    /// it starts an installed model
+    var starts = false
     let run: () -> Void
 }
 
@@ -130,7 +134,17 @@ extension ModelRowItem {
         return "Paused at \(percent)%"
     }
 
+    /// A key that cannot work is not offered: where Start would stand, the row says what it needs. Speech's own
+    /// row holds Install.
     func face(_ actions: LocalModelsViewActions) -> ModelRowFace {
+        let face = plainFace(actions)
+        guard needsSpeech, face.button?.starts == true else { return face }
+        return ModelRowFace(line: purpose, word: Self.needsSpeechWord, spoken: Self.needsSpeechWord)
+    }
+
+    static let needsSpeechWord = "Needs Speech"
+
+    private func plainFace(_ actions: LocalModelsViewActions) -> ModelRowFace {
         if let waitingDetail, state != .ready && state != .running && state != .unavailable {
             return ModelRowFace(line: waitingDetail, word: "Waiting", spoken: "Waiting")
         }
@@ -198,7 +212,7 @@ extension ModelRowItem {
     }
 
     private func startButton(_ actions: LocalModelsViewActions, title: String = "Start") -> ModelRowButton {
-        ModelRowButton(title: title, label: "\(title) \(name)", hint: "Starts \(name) so it is ready to use",
+        ModelRowButton(title: title, label: "\(title) \(name)", hint: "Starts \(name) so it is ready to use", starts: true,
                        run: { actions.onStartModel(targetID) })
     }
 
@@ -304,18 +318,31 @@ struct ModelRows {
         let rows = ModelRows(installSnapshot: installSnapshot, resourceSnapshot: resourceSnapshot,
                              locomoInstalling: locomoInstalling, speechDependencyWait: speechDependencyWait)
         let speech = entries.filter { Self.isSpeechPart($0) }
+        let speechUnit = rows.speechItem(speech)
+        let speechMissing = speechUnit.map(Self.notInstalled) ?? false
         var out: [ModelRowItem] = []
         var speechPlaced = false
         for entry in entries {
             if Self.isSpeechPart(entry) {
                 // the five stand where the first of them stood
-                if !speechPlaced, let unit = rows.speechItem(speech) { out.append(unit) }
+                if !speechPlaced, let speechUnit { out.append(speechUnit) }
                 speechPlaced = true
             } else {
-                out.append(rows.item(for: entry))
+                var item = rows.item(for: entry)
+                item.needsSpeech = speechMissing && entry.id == "inkling-llm"
+                out.append(item)
             }
         }
         return out
+    }
+
+    /// Speech is not on this Mac yet: its row offers Install, or its install is under way, stopped or failed.
+    private static func notInstalled(_ speech: ModelRowItem) -> Bool {
+        switch speech.install?.phase ?? .idle {
+        case .readyToStart, .readyToUse: return false
+        case .idle: return speech.action == .installVoiceModels
+        case .queued, .preparing, .downloading, .verifying, .installing, .cancelling, .failed, .cancelled: return true
+        }
     }
 
     private static func isSpeechPart(_ entry: LocalModelEntry) -> Bool {
