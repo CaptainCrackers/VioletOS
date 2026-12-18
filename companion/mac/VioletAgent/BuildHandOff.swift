@@ -6,6 +6,7 @@
 // - a build belongs for its whole life to the MacChat it was started on, which also owns "installed once";
 // - HostModel.handOffWaitingBuilds is the one place a waiting build is handed over, and it runs only when
 //   something changed (a build started waiting, Preview or its link changed, the keys were read) or a key is pressed.
+//   What it does with the decision is MacChat.handOver, which a host test calls with chats of its own.
 import Foundation
 
 enum BuildHandOff {
@@ -38,11 +39,18 @@ enum BuildHandOff {
         var online = false
         /// Preview's memory is shared with this Mac, and it has said hello
         var attached = false, helloDone = false
+        /// Preview set itself up, and this Mac could not keep its link to it: the store's own sentence ("" if none)
+        var linkNotSaved: String?
+        /// the set-up Preview saved names a key that is not one
+        var setUpDamaged = false
     }
 
     enum Wait: Equatable {
         case keysUnreadable(String?), noPreview, previewOff, previewFailed(String), previewSetUpFailed
         case starting, connecting, phoneAway
+        /// Preview runs and set itself up, but this Mac could not save its link to it
+        case linkNotSaved(String)
+        case previewSetUpDamaged
     }
 
     /// What a key under a waiting build would do. A key is shown only when pressing it changes something.
@@ -69,8 +77,13 @@ enum BuildHandOff {
         case .failed(let why): return .wait(.previewFailed(why))
         case .setUpFailed: return .wait(.previewSetUpFailed)
         case .starting: return .wait(.starting)
-        // running with no link yet: it is still introducing itself to this Mac
-        case .running: return .wait(f.target == nil ? .starting : .connecting)
+        case .running:
+            guard f.target == nil else { return .wait(.connecting) }
+            // it finished its set-up, and this Mac holds no link to it: that does not come by itself
+            if let why = f.linkNotSaved { return .wait(.linkNotSaved(why)) }
+            if f.setUpDamaged { return .wait(.previewSetUpDamaged) }
+            // running with no link yet: it is still introducing itself to this Mac
+            return .wait(.starting)
         }
     }
 
@@ -89,6 +102,11 @@ enum BuildHandOff {
         case .starting: return "Preview is starting. This installs by itself when it’s ready."
         case .connecting: return "Preview is on but hasn’t connected to this Mac yet. This installs by itself when it does."
         case .phoneAway: return "Your phone isn’t connected. This installs when it is."
+        case .linkNotSaved(let why):
+            let said = why.trimmingCharacters(in: .whitespacesAndNewlines)
+            return "Preview is on, but this Mac couldn’t save its connection to it." + (said.isEmpty ? "" : " " + said)
+        case .previewSetUpDamaged:
+            return "Preview’s saved set-up on this Mac is damaged, so this Mac can’t connect to it."
         }
     }
 
@@ -97,12 +115,12 @@ enum BuildHandOff {
         case .ready: return .install
         case .wait(let wait):
             switch wait {
-            case .keysUnreadable: return .retryKeys
+            case .keysUnreadable, .linkNotSaved: return .retryKeys
             case .previewOff: return .startPreview
             case .previewFailed, .previewSetUpFailed, .connecting: return .restartPreview
             // nothing to press but to look: and not even that when Preview is already in view
             case .starting, .noPreview: return panelOpen ? .none : .showPreview
-            case .phoneAway: return .none
+            case .phoneAway, .previewSetUpDamaged: return .none
             }
         }
     }
@@ -124,7 +142,7 @@ enum BuildHandOff {
     static func panelNotice(_ decision: Decision, previewRunning: Bool) -> Wait? {
         guard previewRunning, let wait = decision.wait else { return nil }
         switch wait {
-        case .keysUnreadable, .previewSetUpFailed: return wait
+        case .keysUnreadable, .previewSetUpFailed, .linkNotSaved, .previewSetUpDamaged: return wait
         default: return nil
         }
     }
@@ -137,5 +155,24 @@ enum BuildHandOff {
             guard case .build = $0.kind else { return false }
             return !mine.contains($0.id)
         }
+    }
+
+    /// Your apps, when a phone is paired too, lists each build under the device it is for. One made before any
+    /// device was here (no device named on its card) is Preview's on a Mac that has Preview, also while Preview
+    /// has not connected yet: it is listed, running or waiting, from the moment it starts.
+    static func listedByDevice(_ items: [ConversationItem], previewKey: String?, hasPreview: Bool,
+                               phoneKey: String?) -> (preview: [ConversationItem], phone: [ConversationItem]) {
+        func device(_ item: ConversationItem) -> String?? {
+            if case .build(let card) = item.kind { return .some(card.deviceID) } else { return nil }
+        }
+        let preview = previewKey != nil || hasPreview ? items.filter {
+            guard let id = device($0) else { return false }
+            return id == nil || (previewKey != nil && id == previewKey)
+        } : []
+        let phone = phoneKey == nil ? [] : items.filter {
+            guard let id = device($0) else { return false }
+            return id == phoneKey
+        }
+        return (preview, phone)
     }
 }

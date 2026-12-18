@@ -71,6 +71,7 @@ final class CoexistingAppsMemo {
         let isCoexisting: Bool
         let shownKey: String?
         let emuKey: String?
+        let hasPreview: Bool
         let physKey: String?
         let physName: String?
         let emuInventory: PhoneAppInventory
@@ -217,6 +218,8 @@ struct AgentShell<PhonePage: View>: View {
         let physPhone = isCoexisting ? host.physicalPhone : nil
         let physTenant = isCoexisting ? host.physicalTenant : nil
         let shownKey = isCoexisting ? host.shownPhone?.key : nil
+        // (a build made before Preview connected is listed as Preview's from its start, not only once it has)
+        let hasPreview = isCoexisting && (emuTenant != nil || host.hasEmulatorCapability)
         let emuInv = emuTenant?.phoneAppsInventory ?? .unpaired
         let physInv = physTenant?.phoneAppsInventory ?? .unpaired
         // a build you dismissed is not listed (its card stays in the chat)
@@ -229,6 +232,7 @@ struct AgentShell<PhonePage: View>: View {
             isCoexisting: isCoexisting,
             shownKey: shownKey,
             emuKey: emuTenant?.phone?.key,
+            hasPreview: hasPreview,
             physKey: physPhone?.key,
             physName: physPhone?.displayName,
             emuInventory: emuInv,
@@ -241,14 +245,9 @@ struct AgentShell<PhonePage: View>: View {
         )
         return coexistingMemo.resolve(key: key) {
             if isCoexisting {
-                let emuItems = emuTenant == nil ? [] : items.filter {
-                    guard case .build(let card) = $0.kind else { return false }
-                    return card.deviceID == nil || card.deviceID == emuTenant?.phone?.key
-                }
-                let physItems = physTenant == nil ? [] : items.filter {
-                    guard case .build(let card) = $0.kind, let key = physPhone?.key else { return false }
-                    return card.deviceID == key
-                }
+                let (emuItems, physItems) = BuildHandOff.listedByDevice(
+                    items, previewKey: emuTenant?.phone?.key, hasPreview: hasPreview,
+                    phoneKey: physTenant == nil ? nil : physPhone?.key)
                 let result = BuilderSummary.reconciledCoexisting(
                     emulatorItems: emuItems,
                     emulatorInventory: emuInv,

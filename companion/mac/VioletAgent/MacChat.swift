@@ -180,6 +180,7 @@ final class MacChat: ObservableObject {
             lines = saved
             transcript = saved.map(\.saved)
         }
+        restoreWaitingBuilds()
     }
 
     private var linesFile: URL { workspace.appendingPathComponent("current-chat.json") }
@@ -1191,6 +1192,77 @@ final class MacChat: ObservableObject {
         }
     }
 
+    /// What a hand-off decision does: when it says a device is ready, the chat that ran before any device was here
+    /// and that device's own chat each install what waits in them for it. Any other decision installs nothing.
+    /// `device` gives a ready device's chat and what installs on it (nil: this Mac holds no such device).
+    static func handOver(_ decision: BuildHandOff.Decision, shared: MacChat,
+                         device: (String) -> (chat: MacChat, install: Installer)?) {
+        guard case .ready(let key) = decision, let found = device(key) else { return }
+        shared.handOff(found.install, phoneKey: key)
+        if found.chat !== shared { found.chat.handOff(found.install, phoneKey: key) }
+    }
+
+    // MARK: apps that wait, kept while the app is closed
+
+    /// A checked app that waits to be installed, as it is kept on disk: enough to show its card and install it.
+    private struct Waiting: Codable, Equatable {
+        var id: String, title: String, brief: String, name: String
+        var started: Date, ended: Date?
+        var folder: String, built: String
+        var steps: [String], phoneKey: String?
+    }
+
+    private var waitingFile: URL { workspace.appendingPathComponent("waiting-builds.json") }
+    private var keptWaiting: [Waiting] = []
+
+    /// Written only when the set of waiting apps changed: one that is installed, failed or passed by a newer one
+    /// leaves the file with that change. (One being handed over stays in it until the device has answered.)
+    private func saveWaitingBuilds() {
+        let now = builds.filter {
+            ($0.status == .done && !$0.installed && !$0.superseded) || ($0.status == .running && inFlightHandOff.contains($0.id))
+        }.map { b in
+            Waiting(id: b.id, title: b.title, brief: b.brief, name: b.name, started: b.started, ended: b.ended,
+                    folder: b.folder.path,
+                    built: (b.builtBinary ?? b.folder.appendingPathComponent("target/python/\(b.name)")).path,
+                    steps: b.steps, phoneKey: b.phoneKey)
+        }
+        guard now != keptWaiting else { return }
+        keptWaiting = now
+        if now.isEmpty {
+            try? FileManager.default.removeItem(at: waitingFile)
+        } else {
+            try? FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+            try? JSONEncoder().encode(now).write(to: waitingFile, options: .atomic)
+        }
+    }
+
+    /// The apps that were checked and still waited when the app last quit wait again, with their cards: the
+    /// hand-off installs them like any other. One whose checked file is gone is not brought back.
+    private func restoreWaitingBuilds() {
+        guard let data = try? Data(contentsOf: waitingFile),
+              let saved = try? JSONDecoder().decode([Waiting].self, from: data) else { return }
+        // (what the file holds now: one that is not brought back leaves it with the save below)
+        keptWaiting = saved
+        let fm = FileManager.default
+        for w in saved where fm.fileExists(atPath: w.built) && !builds.contains(where: { $0.id == w.id }) {
+            let folder = URL(fileURLWithPath: w.folder)
+            var b = MacBuild(id: w.id, jobID: UUID(), title: w.title, brief: w.brief, started: w.started, folder: folder)
+            b.ended = w.ended ?? w.started
+            b.steps = w.steps
+            b.detail = ""
+            b.status = .done
+            b.position = 3
+            b.name = w.name
+            b.phoneKey = w.phoneKey
+            b.builtBinary = URL(fileURLWithPath: w.built)
+            b.code = (try? String(contentsOf: folder.appendingPathComponent("python/\(w.name)/main.py"), encoding: .utf8)) ?? ""
+            builds.append(b)
+            // (its folder is this app's own: it goes when a newer build of the same app takes its place)
+            made.insert(folder.lastPathComponent)
+        }
+        saveWaitingBuilds()
+    }
+
     func stopBuild(_ id: String) {
         // Already on its way to the phone, which installs it.
         guard !inFlightHandOff.contains(id) else { return }
@@ -1308,6 +1380,7 @@ final class MacChat: ObservableObject {
         builds[i] = b
         if !active { seen[id] = nil }
         if finished { supersede(by: id) }
+        saveWaitingBuilds()
     }
 
     /// what to say under the composer, if anything

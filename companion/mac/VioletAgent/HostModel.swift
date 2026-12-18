@@ -956,6 +956,8 @@ final class HostModel: ObservableObject {
     var handOffFacts: BuildHandOff.Facts {
         var facts = BuildHandOff.Facts()
         facts.keys = pairingKeysAvailable ? .keychain : .unreadable(pairingError)
+        facts.linkNotSaved = previewLinkError
+        facts.setUpDamaged = previewSetUpDamaged
         let emulator = Emulator.shared
         switch emulator.state {
         case .off: facts.preview = hasEmulatorCapability ? .off : .none
@@ -983,18 +985,29 @@ final class HostModel: ObservableObject {
         watchTenantsForHandOff()
         let decision = BuildHandOff.decide(handOffFacts)
         if decision != buildHandOff { buildHandOff = decision }
-        if case .ready(let key) = decision, let tenant = tenants[key] {
-            let install = tenant.macAppInstaller
-            MacChat.shared.handOff(install, phoneKey: key)
-            tenant.typedChat.handOff(install, phoneKey: key)
+        MacChat.handOver(decision, shared: MacChat.shared) { [tenants] key in
+            tenants[key].map { ($0.typedChat, $0.macAppInstaller) }
         }
         return decision
     }
 
+    /// Preview finished its set-up and this Mac could not save its link to it: why (the store's sentence), and
+    /// the key Preview gave, so "Try again" can save it. Set and cleared only by `registerProvisionedEmulator`
+    /// and `retryKeys`.
+    @Published private(set) var previewLinkError: String?
+    @Published private(set) var previewSetUpDamaged = false
+    private var previewKeyNotLinked: String?
+
     /// The owner asked to read this Mac's keys again (macOS may ask them to allow it). What follows when they can
     /// be read is in `preparePairing`, whichever key asked: Preview is linked, and the hand-off follows from that.
+    /// A link to Preview that could not be saved is saved now, with what was just read.
     func retryKeys() {
         _ = preparePairing(allowInteraction: true)
+        guard let key = previewKeyNotLinked else { return }
+        // (still not readable, or changed under this app: said in place of the older sentence)
+        if let error = pairingError { previewLinkError = error; return }
+        // (the owner pressed a key: macOS may ask them to allow the save)
+        registerProvisionedEmulator(publicKeyHex: key, allowInteraction: true)
     }
 
     /// The keys could not be read when Preview started, so it runs without a set-up made with them. It is started
@@ -1021,6 +1034,8 @@ final class HostModel: ObservableObject {
             $tenants.map { _ in () }.eraseToAnyPublisher(),
             $pairingKeysAvailable.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
             $pairingError.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            $previewLinkError.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            $previewSetUpDamaged.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
         ]
         handOffEvents = Publishers.MergeMany(events).receive(on: DispatchQueue.main)
             .sink { [weak self] in self?.handOffWaitingBuilds() }
@@ -1051,10 +1066,14 @@ final class HostModel: ObservableObject {
 
     /// Register the provisioned local emulator identity so Violet Agent connects over LocalCompanion
     /// immediately without disturbing any paired physical handset.
-    func registerProvisionedEmulator(publicKeyHex: String) {
-        guard pairingKeysAvailable,
-              publicKeyHex.count == 64,
-              Data(hex: publicKeyHex)?.count == 32 else { return }
+    func registerProvisionedEmulator(publicKeyHex: String, allowInteraction: Bool = false) {
+        // (without this Mac's keys there is nothing to register with: the hand-off says so from `pairingKeysAvailable`)
+        guard pairingKeysAvailable else { return }
+        guard publicKeyHex.count == 64, Data(hex: publicKeyHex)?.count == 32 else {
+            if !previewSetUpDamaged { previewSetUpDamaged = true }
+            return
+        }
+        if previewSetUpDamaged { previewSetUpDamaged = false }
         // Fast path: strict no-op when the emulator is already saved with matching metadata,
         // no stale emulator entries or tenants exist, and its tenant is already attached.
         // Avoids redundant `@Published` mutations and synchronous login Keychain IPC (`Store.save`).
@@ -1062,6 +1081,8 @@ final class HostModel: ObservableObject {
            tenants[publicKeyHex] != nil {
             let validKeys = Set(saved.phones.map(\.key))
             if tenants.keys.allSatisfy({ validKeys.contains($0) }) {
+                previewKeyNotLinked = nil
+                if previewLinkError != nil { previewLinkError = nil }
                 return
             }
         }
@@ -1074,7 +1095,15 @@ final class HostModel: ObservableObject {
         }
         var updated = saved
         let phone = updated.registerLocalEmulator(key: publicKeyHex, relay: PhoneLink.emulatorRelay)
-        guard Store.save(updated) else { return }
+        guard Store.save(updated, allowInteraction: allowInteraction) else {
+            // Preview runs and is no device here: the build that waits for it and its panel say why, with the key
+            // that tries again (BuildHandOff). Nothing tries again by itself.
+            previewKeyNotLinked = publicKeyHex
+            previewLinkError = Store.lastError ?? ""
+            return
+        }
+        previewKeyNotLinked = nil
+        if previewLinkError != nil { previewLinkError = nil }
         saved = updated
         // Clean up any stale tenant for a replaced emulator key.
         let validKeys = Set(saved.phones.map(\.key))

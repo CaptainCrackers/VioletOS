@@ -58,6 +58,11 @@ enum MacChatHost {
         handOffOnce()
         handOffFails()
         cardSurvivesSwap()
+        handOverFollowsTheDecision()
+        anotherDevicesBuildStays()
+        onlyTheNewerIsInstalled()
+        listedBeforePreviewConnects()
+        waitingIsKept()
         decisions()
         steerRefused()
         steersRefusedInOrder()
@@ -76,12 +81,12 @@ enum MacChatHost {
 
     /// Writes and checks an app in this chat (the fake ChatGPT answers with a source, the check passes) and
     /// returns the build's id once it has ended.
-    private static func built(_ title: String, in c: MacChat, line: UInt = #line) -> String {
+    private static func built(_ title: String, in c: MacChat, for phoneKey: String? = nil, line: UInt = #line) -> String {
         let program = home.appendingPathComponent("built-\(UUID().uuidString)")
         try! Data("program".utf8).write(to: program)
         MacAppBuild.next = MacAppBuild.Built(ok: true, path: program.path, error: "")
         let before = Set(c.builds.map(\.id))
-        c.build(title: title, brief: "A small app for the test.")
+        c.build(title: title, brief: "A small app for the test.", phoneKey: phoneKey)
         guard let id = c.builds.map(\.id).first(where: { !before.contains($0) }) else {
             check(false, "the build begins", line: line)
             return ""
@@ -186,8 +191,136 @@ enum MacChatHost {
         let shown = card(id, in: deviceWindow())
         check(shown?.installed == true && shown?.deviceID == key, "now installed, on that device")
         same(device.builds.count, 0, "the build was not copied to the device's chat")
+        let twice = BuildHandOff.deviceWindowItems(own: shared.unifiedItems, shared: shared.unifiedItems)
+        same(twice.filter { $0.id == id }.count, 1, "a card that is in both lists is shown once")
         shared.newChat()
         device.newChat()
+    }
+
+    /// What HostModel does with a decision: ready installs what waits in the chat with no device and in the
+    /// device's own chat, once, on that device; any wait installs nothing.
+    private static func handOverFollowsTheDecision() {
+        let shared = chat("over-shared"), device = chat("over-device"), installs = Installs()
+        let key = String(repeating: "0a", count: 32)
+        let first = built("Lamp", in: shared), second = built("Kettle", in: device)
+        var lookedUp: [String] = []
+        func found(_ k: String) -> (chat: MacChat, install: MacChat.Installer)? { lookedUp.append(k); return (device, installs.installer) }
+        for wait in [BuildHandOff.Wait.starting, .connecting, .previewOff, .keysUnreadable(nil), .linkNotSaved("")] {
+            MacChat.handOver(.wait(wait), shared: shared, device: found)
+        }
+        same(installs.asked, [], "a decision to wait installs nothing")
+        same(lookedUp, [], "and asks for no device")
+        MacChat.handOver(.ready(key), shared: shared) { _ in nil }
+        same(installs.asked, [], "nor does a device this Mac does not hold")
+        check(card(first, in: shared.unifiedItems)?.waitsToInstall == true, "it still waits")
+        MacChat.handOver(.ready(key), shared: shared, device: found)
+        same(lookedUp, [key], "ready: the device the decision named")
+        same(installs.asked.sorted(), ["kettle", "lamp"], "what waited in both chats is installed")
+        MacChat.handOver(.ready(key), shared: shared, device: found)
+        same(installs.asked.count, 2, "once each, however often it is decided")
+        installs.answer(true)
+        wait("both are installed") { build(first, in: shared).installed && build(second, in: device).installed }
+        same(build(first, in: shared).phoneKey, key, "on that device")
+        same(build(second, in: device).phoneKey, key, "both")
+        // the window with no device and the device's can be one chat: its apps are still installed once
+        let one = chat("over-one")
+        _ = built("Abacus", in: one)
+        MacChat.handOver(.ready(key), shared: one) { _ in (one, installs.installer) }
+        same(installs.asked.filter { $0 == "abacus" }.count, 1, "one chat given twice installs once")
+        installs.answer(true)
+        settle()
+    }
+
+    /// An app that waits for one device is not put on another that happens to be ready.
+    private static func anotherDevicesBuildStays() {
+        let c = chat("keyed"), installs = Installs()
+        let mine = String(repeating: "1b", count: 32), other = String(repeating: "2c", count: 32)
+        let id = built("Ledger", in: c, for: mine)
+        same(build(id, in: c).phoneKey, mine, "it was written for one device")
+        check(card(id, in: c.unifiedItems)?.waitsToInstall == true, "and waits for it")
+        c.handOff(installs.installer, phoneKey: other)
+        c.handOff(installs.installer)
+        same(installs.asked, [], "another device does not get it")
+        same(build(id, in: c).status, .done, "it still waits")
+        same(build(id, in: c).phoneKey, mine, "for its own")
+        c.handOff(installs.installer, phoneKey: mine)
+        same(installs.asked, ["ledger"], "its own device does")
+        installs.answer(true)
+        wait("it is installed") { build(id, in: c).installed }
+    }
+
+    /// Two builds of one app that both wait: only the newer is installed, and the older says it was passed.
+    private static func onlyTheNewerIsInstalled() {
+        let c = chat("newer"), installs = Installs(), key = String(repeating: "3d", count: 32)
+        let older = built("Stopwatch", in: c), newer = built("Stopwatch", in: c)
+        check(older != newer, "two builds")
+        let was = card(older, in: c.unifiedItems)
+        check(was?.superseded == true, "the older card says a newer one took its place")
+        check(was?.waitsToInstall == false, "and does not say it waits")
+        check(card(newer, in: c.unifiedItems)?.waitsToInstall == true, "the newer one waits")
+        c.handOff(installs.installer, phoneKey: key)
+        same(installs.asked, ["stopwatch"], "one install")
+        same(build(newer, in: c).status, .running, "of the newer")
+        same(build(older, in: c).status, .done, "the older is left as it ended")
+        installs.answer(true)
+        wait("it is installed") { build(newer, in: c).installed }
+        check(!build(older, in: c).installed, "the older is on no device")
+        c.handOff(installs.installer, phoneKey: key)
+        settle()
+        same(installs.asked.count, 1, "and is not sent after it")
+    }
+
+    /// With a phone paired and Preview not connected yet, an app that is being written or waits is listed under
+    /// Preview from its start: it has a row in the sidebar, and a page.
+    private static func listedBeforePreviewConnects() {
+        let c = chat("listed"), phone = String(repeating: "4e", count: 32), preview = String(repeating: "5f", count: 32)
+        let id = built("Metronome", in: c), onPhone = built("Tuner", in: c, for: phone)
+        let items = c.unifiedItems
+        func ids(_ list: [ConversationItem]) -> [String] { list.map(\.id) }
+        var split = BuildHandOff.listedByDevice(items, previewKey: nil, hasPreview: true, phoneKey: phone)
+        same(ids(split.preview), [id], "Preview not connected yet: the app with no device is Preview's")
+        same(ids(split.phone), [onPhone], "the phone's is the phone's")
+        split = BuildHandOff.listedByDevice(items, previewKey: preview, hasPreview: true, phoneKey: phone)
+        same(ids(split.preview), [id], "and it stays there when Preview connects")
+        same(ids(split.phone), [onPhone], "the phone's unchanged")
+        split = BuildHandOff.listedByDevice(items, previewKey: nil, hasPreview: false, phoneKey: phone)
+        same(ids(split.preview), [], "a Mac with no Preview lists nothing under it")
+        split = BuildHandOff.listedByDevice(items, previewKey: preview, hasPreview: true, phoneKey: nil)
+        same(ids(split.phone), [], "nor under a phone that is not here")
+        // the list the sidebar draws from: the waiting app is in it though Preview has told this Mac nothing yet
+        let waiting = YourAppsCatalog.BuildInput(id: id, title: "Metronome", appName: "metronome", status: .done, installed: false)
+        let catalog = CoexistingAppsCatalog.reconcile(
+            emulator: .init(origin: .emulator, builds: [waiting], inventory: .unpaired, workspace: nil),
+            physical: .init(origin: .physical(deviceID: phone, name: "Violet"), builds: [], inventory: .unpaired, workspace: nil))
+        same(catalog.items.filter { $0.rawEntryID == id && $0.origin == .emulator }.count, 1, "it has its row")
+    }
+
+    /// An app that waits is still there after the app is quit and opened again, and is installed once.
+    private static func waitingIsKept() {
+        let installs = Installs(), key = String(repeating: "6a", count: 32)
+        let before = chat("kept")
+        let id = built("Planner", in: before)
+        let gone = built("Vanished", in: before)
+        try? FileManager.default.removeItem(at: build(gone, in: before).builtBinary!)
+        let again = chat("kept")
+        same(again.builds.map(\.id), [id], "opened again: the app that waited is there (not one whose file is gone)")
+        same(build(id, in: again).status, .done, "written and checked")
+        check(!build(id, in: again).installed, "on no device yet")
+        let shown = card(id, in: again.unifiedItems)
+        check(shown?.title == "Planner" && shown?.waitsToInstall == true, "its card waits as before")
+        again.handOff(installs.installer, phoneKey: key)
+        same(installs.asked, ["planner"], "the hand-over installs it")
+        same(chat("kept").builds.map(\.id), [id], "quit before the device answered: it still waits")
+        installs.answer(true)
+        wait("it is installed") { build(id, in: again).installed }
+        same(chat("kept").builds.count, 0, "once installed it is not brought back, or installed again")
+        // one that failed to install ends there, as in one sitting
+        let failing = chat("kept-failed")
+        let bad = built("Atlas", in: failing)
+        failing.handOff(installs.installer, phoneKey: key)
+        installs.answer(false, "why")
+        wait("it failed") { build(bad, in: failing).status == .failed }
+        same(chat("kept-failed").builds.count, 0, "a failed install is not sent again at the next start")
     }
 
     /// Ready to install, or the reason in words and the one key that helps.
@@ -224,6 +357,24 @@ enum MacChatHost {
         same(decide { $0.preview = .running; $0.target = key }, .wait(.connecting), "known, not connected")
         same(decide { $0.preview = .running; $0.target = key; $0.attached = true }, .wait(.connecting), "nor said hello")
         same(decide { $0.preview = .running; $0.target = key; $0.online = true }, .ready(key), "connected")
+        // Preview set itself up and this Mac could not save its link to it: said, not "starting" for ever
+        let refused = "Unlock your login keychain, then try again."
+        let notSaved = decide { $0.preview = .running; $0.linkNotSaved = refused }
+        same(notSaved, .wait(.linkNotSaved(refused)), "the link could not be saved")
+        check(H.sentence(.linkNotSaved(refused)).contains("couldn’t save its connection")
+              && H.sentence(.linkNotSaved(refused)).hasSuffix(refused), "said in words, with why")
+        check(!H.sentence(.linkNotSaved("")).hasSuffix(" "), "with no reason it is still a sentence")
+        same(H.label(H.remedy(notSaved, panelOpen: true)), "Try again", "and can be tried again, with Preview in view")
+        same(H.panelNotice(notSaved, previewRunning: true), .linkNotSaved(refused), "Preview's panel says it too")
+        same(decide { $0.preview = .off; $0.linkNotSaved = refused }, .wait(.previewOff), "off comes first: starting it tries again")
+        same(decide { $0.preview = .running; $0.linkNotSaved = refused; $0.target = key; $0.online = true }, .ready(key),
+             "once it is a device here the old reason is gone")
+        same(decide { $0.keys = .unreadable(nil); $0.preview = .running; $0.linkNotSaved = refused }, .wait(.keysUnreadable(nil)),
+             "keys that cannot be read are the first reason")
+        let damaged = decide { $0.preview = .running; $0.setUpDamaged = true }
+        same(damaged, .wait(.previewSetUpDamaged), "a set-up that names no key")
+        same(H.label(H.remedy(damaged, panelOpen: true)), nil, "has no key that would do nothing")
+        same(H.panelNotice(damaged, previewRunning: true), .previewSetUpDamaged, "and is said in the panel")
         same(decide { $0.preview = .off; $0.target = key; $0.targetIsEmulator = false }, .wait(.phoneAway), "a phone that is away")
         same(decide { $0.target = key; $0.targetIsEmulator = false; $0.online = true }, .ready(key), "a phone that is here")
         // each key does something, or is not there
@@ -237,7 +388,7 @@ enum MacChatHost {
         same(H.label(H.remedy(.wait(.noPreview), panelOpen: true)), nil, "nor with no Preview")
         same(H.label(H.remedy(.wait(.phoneAway), panelOpen: false)), nil, "nor for a phone that is away")
         for wait in [H.Wait.keysUnreadable(nil), .noPreview, .previewOff, .previewFailed("x"), .previewSetUpFailed,
-                     .starting, .connecting, .phoneAway] {
+                     .starting, .connecting, .phoneAway, .linkNotSaved(""), .previewSetUpDamaged] {
             check(!H.sentence(wait).isEmpty, "every wait has its sentence")
         }
         // Preview's panel speaks up only when it runs and is not linked
