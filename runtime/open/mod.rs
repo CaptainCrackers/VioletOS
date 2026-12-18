@@ -2421,6 +2421,11 @@ impl Runtime {
             // Display passes on changes only, never idle samples that would
             // arm the shell: a finger already lifted counts as lifted.
             self.shell.arm_with(trusted_ui::word() & ST_DOWN != 0);
+            // In front from here: the refresh below reaches the screen (`present` drops a frame
+            // while not focused). Set only after it, the app's whole frame was dropped on every
+            // wake, and the screen the screen-off had blanked showed only the rectangles the
+            // app redrew since (the Mac's Preview, 18 December: Home's tiles in a black frame).
+            self.focused = true;
             // Not under system UI: the app hears FOCUS_GAINED when it goes (trusted_ui.rs).
             if let Some(i) = self.foreground.filter(|_| !trusted_ui::shown_over()) {
                 self.refresh(i);

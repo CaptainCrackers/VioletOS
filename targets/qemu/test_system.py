@@ -773,6 +773,20 @@ if px(2, 2) != BAND_BG or px(360, 700) != 0xfff3f2ed:
 per = max(after[1], 1)
 print(f"AArch64 layer: an open app's frames reach scanout only through Display ({after[2] - before[2]} compositions, "
       f"last {after[4] * 1000 // per} us, worst {after[5] * 1000 // per} us, {after[3]} over the 8 ms budget), the band is Display's: ok", file=sys.stderr)
+# The screen off and on with no passcode: the app in front is shown whole again at once (mod.rs
+# refocus; 18 December, its whole frame was dropped and only what it redrew came back on black).
+n = everything().count("screen on")
+power()
+until("the power key turns the screen off", lambda: "screen off" in everything()[start:], 15)
+time.sleep(0.3)
+power()
+until("the power key turns the screen on", lambda: everything().count("screen on") > n, 15)
+time.sleep(0.5)
+if "whole frame of the app in front dropped" in everything()[start:]:
+    fail("waking dropped the whole frame of the app in front")
+if px(360, 700) != 0xfff3f2ed:
+    fail(f"Settings is not whole after the screen came on ({px(360, 700):#x} below the band)")
+print("screen off and on: the app in front shown whole again: ok", file=sys.stderr)
 # The lock screen is Display's: a passcode set on its pad, the power key
 # locks, the lock screen takes every touch, a wrong passcode is refused and
 # the right one unlocks.
