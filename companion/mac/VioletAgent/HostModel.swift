@@ -1209,9 +1209,10 @@ final class HostModel: ObservableObject {
     private func removalFacts(_ unit: ModelInstallUnit) -> ModelRemovalCopy.Facts {
         let probe = InklingAssetProbe.inspect()
         return ModelRemovalCopy.Facts(
-            buildInProgress: unit == .inkling && tenants.values.contains { $0.buildingWithInkling },
+            buildInProgress: tenants.values.contains { ModelRemovalStops.phone(unit, $0.removalState).contains(.build) },
             running: tenants.values.contains { $0.stopsForRemoval(of: unit) },
-            inklingInstalled: probe.checkpointInstalled && probe.runtimeInstalled
+            inklingInstalled: probe.checkpointInstalled && probe.runtimeInstalled,
+            chatGPTConnected: tenants.values.contains { $0.chatGPTConnected }
         )
     }
 
@@ -1222,12 +1223,14 @@ final class HostModel: ObservableObject {
                                              facts: removalFacts(unit))
     }
 
+    private var removalGate: ModelRemovalGate.State {
+        ModelRemovalGate.State(fixture: activeFixtureMode != nil, importing: importingInkling, downloading: hostDownloadingVoiceModels,
+                               installerBusy: modelInstaller.isBusy, ownsEnvironment: ownsVoiceEnvironment)
+    }
+
     func canRemoveModel(id: String) -> Bool {
-        guard let unit = ModelInstallUnit.unit(for: id),
-              activeFixtureMode == nil, !importingInkling, !hostDownloadingVoiceModels, !modelInstaller.isBusy else { return false }
-        // Developer checkout environments are intentionally not owned by Settings.
-        if unit == .speechStack, !ownsVoiceEnvironment { return false }
-        return modelRemover.hasAnything(of: unit)
+        let remover = modelRemover
+        return ModelRemovalGate.canRemove(ModelInstallUnit.unit(for: id), state: removalGate) { remover.hasAnything(of: $0) }
     }
 
     /// HostModel's side of a removal; ModelRemoval.run keeps the order.
@@ -1238,9 +1241,14 @@ final class HostModel: ObservableObject {
         func plan(_ unit: ModelInstallUnit) throws -> ModelRemovalPlan { try remover.plan(unit) }
 
         func stopUsers(of unit: ModelInstallUnit) {
-            host.setup?.pausedLocal()
-            for tenant in host.tenants.values { tenant.prepareForModelRemoval(unit) }
-            if unit == .speechStack { VoiceAgent.stopSharedModels() }
+            for stop in ModelRemovalStops.host(unit) {
+                switch stop {
+                case .pauseLocalSetup: host.setup?.pausedLocal()
+                case .phones: for tenant in host.tenants.values { tenant.prepareForModelRemoval(unit) }
+                case .speechDaemon: VoiceAgent.stopSharedModels()
+                case .build, .voice, .builder, .appAnswers, .inklingServer: break  // each phone's own
+                }
+            }
         }
 
         func delete(_ plan: ModelRemovalPlan) -> ModelRemovalResult {
@@ -1261,7 +1269,7 @@ final class HostModel: ObservableObject {
             modelActionMessage = ModelRemovalCopy.notNow
             return
         }
-        let outcome = ModelRemoval.run(unit, installBusy: modelInstaller.isBusy || importingInkling || hostDownloadingVoiceModels,
+        let outcome = ModelRemoval.run(unit, installBusy: ModelRemovalGate.installBusy(removalGate),
                                        steps: RemovalSteps(host: self, remover: modelRemover))
         if case .refused(let error) = outcome { log("model removal refused (\(ModelRemovalCopy.name(unit))): \(error.detail)") }
         modelActionMessage = ModelRemovalCopy.result(unit: unit, outcome: outcome)
@@ -1634,9 +1642,9 @@ final class HostModel: ObservableObject {
     }
 
     func requestModels(for tenant: AgentModel) {
-        guard tenant.modelSetupEnabled, tenant.backendKind != .bro else { return }
-        // ChatGPT alone was chosen at setup: pairing a phone downloads nothing
-        if setup?.record.path == .chatGPT { return }
+        // ChatGPT alone was chosen at setup, or the user stopped the download or removed Speech: nothing downloads by itself
+        guard LocalWait.downloadsForPhone(record: setup?.record, setupEnabled: tenant.modelSetupEnabled,
+                                          bro: tenant.backendKind == .bro) else { return }
         modelInstaller.install(modelID: "voice-vad")
     }
 

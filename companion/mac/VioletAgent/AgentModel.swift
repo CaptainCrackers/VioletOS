@@ -946,34 +946,50 @@ final class AgentModel: ObservableObject {
     func removalExplanation(id: String) -> String { host.removalExplanation(id: id) }
     func removeModel(id: String) { host.removeModel(id: id) }
 
+    /// What ModelRemovalStops decides from: this phone's backend and what it is doing.
+    var removalState: ModelRemovalStops.Phone {
+        ModelRemovalStops.Phone(backend: backendKind == .local ? .local : backendKind == .bro ? .bro : .chatGPT,
+                                buildingWithInkling: buildingWithInkling, chatGPTBuilds: useCodexBuilder)
+    }
+
     /// Violet is running with `unit` now, and removing it stops her.
     func stopsForRemoval(of unit: ModelInstallUnit) -> Bool {
-        (voiceReady || voiceStarting) && (backendKind == .local || (unit == .speechStack && backendKind != .bro))
+        (voiceReady || voiceStarting) && ModelRemovalStops.phone(unit, removalState).contains(.voice)
     }
+
+    /// A ChatGPT account is connected and in use here.
+    var chatGPTConnected: Bool { !forceLocalInkling && activeLogin != nil }
 
     /// An app is being built with Inkling right now.
     var buildingWithInkling: Bool { building != nil && !useCodexBuilder }
 
-    /// Called only once the removal was checked and will go ahead.
+    /// Called only once the removal was checked and will go ahead. What stops, and in what order, is
+    /// ModelRemovalStops' to say.
     func prepareForModelRemoval(_ unit: ModelInstallUnit) {
-        // A build Inkling is writing ends as a stopped build, before its server goes: the task is
-        // closed, a mission returns to the list, and the voice server is told while it still runs.
-        if unit == .inkling, buildingWithInkling, let task = building?.task {
-            log("build \(task): stopped, Inkling is being removed")
-            interruptCurrentBuild()
-            if activity == "building" { setActivity("listening") }
-            agent.buildDone(task, status: "cancelled", result: "Stopped the build.")
-        }
-        if backendKind == .local || (unit == .speechStack && backendKind != .bro) {
-            resetVoiceBackend(to: backendKind)
-            modelStartupDetail = nil
-        }
-        if unit == .inkling {
-            localBuilder?.stop()
-            localBuilder = nil
-            if !useCodexBuilder { setAppBackend(nil, label: "") }
-            nanoServer?.stop()
-            nanoServer = nil
+        for stop in ModelRemovalStops.phone(unit, removalState) {
+            switch stop {
+            case .build:
+                // A build Inkling is writing ends as a stopped build, before its server goes: the task is
+                // closed, a mission returns to the list, and the voice server is told while it still runs.
+                guard let task = building?.task else { break }
+                log("build \(task): stopped, \(ModelRemovalCopy.name(unit)) is being removed")
+                interruptCurrentBuild()
+                if activity == "building" { setActivity("listening") }
+                agent.buildDone(task, status: "cancelled", result: "Stopped the build.")
+            case .voice:
+                resetVoiceBackend(to: backendKind)
+                modelStartupDetail = nil
+            case .builder:
+                localBuilder?.stop()
+                localBuilder = nil
+            case .appAnswers:
+                setAppBackend(nil, label: "")
+            case .inklingServer:
+                nanoServer?.stop()
+                nanoServer = nil
+            case .pauseLocalSetup, .phones, .speechDaemon:
+                break  // the host's
+            }
         }
     }
 
@@ -983,6 +999,8 @@ final class AgentModel: ObservableObject {
             modelSetupMessage = nil
         }
         cachedInklingProbe = nil
+        // The status says what to install, not "Starting": nothing is starting.
+        if speechEnabled, backendKind == .local { _ = waitForLocalSetupIfNeeded() }
         refreshLocalModels(forceProbe: true, notifyHost: false)
     }
 
@@ -2147,7 +2165,7 @@ final class AgentModel: ObservableObject {
         startInklingServer { [weak self] server, ready in
             guard let self, self.backendKind == .local else { return }
             guard ready else {
-                self.codexState = "Local Inkling server unavailable on port \(server.port)"
+                self.codexState = "Inkling did not start. Open Settings → Models and choose Retry."
                 self.setAppBackend(nil, label: "")
                 self.runQueuedMission()
                 return
@@ -2155,7 +2173,7 @@ final class AgentModel: ObservableObject {
             let login = self.forceLocalInkling ? nil : self.activeLogin
             if login == nil {
                 self.setAppBackend(.chat(port: server.port), label: "Inkling 2 Mini (local)")
-                self.codexState = "Local Inkling 2 Mini ready (port \(server.port))"
+                self.codexState = "Local Inkling 2 Mini ready"
             }
             self.startVoice(login: login, nanoPort: server.port)
             self.runQueuedMission()

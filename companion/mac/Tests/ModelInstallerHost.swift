@@ -517,6 +517,9 @@ enum ModelInstallerHost {
         let selected = try String(contentsOf: output, encoding: .utf8)
         assert(selected == helper.path,
                "The live executor must pass the bundled speech interpreter into setup.sh")
+        var st = stat()
+        assert(lstat(support.appendingPathComponent(ModelAssetRemover.speechRecord).path, &st) == 0 && st.st_mode & S_IFMT == S_IFREG,
+               "Starting a speech download records that the speech models in the shared cache are this app's")
     }
 
 }

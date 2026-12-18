@@ -14,8 +14,11 @@ import Darwin
 //   - in the Hugging Face cache, which other apps share, only the repositories the app's own download
 //     list names (voice/violet_voice/speech_models.json): never the cache itself, another model, or
 //     anything reached through a symlink.
-// The voice environment also starts Inkling, so it stays while either model is installed and goes
-// with whichever is removed last.
+// The cache is touched only on a Mac where this app installed Speech: the environment's marker says so,
+// or the record the app writes when a speech download starts and when a removal of it starts. Another
+// tool's copy of the same models, on a Mac that never installed Speech here, is not the app's to delete.
+// The voice environment also starts Inkling. Remove Speech keeps it while Inkling is installed and
+// records that; Remove Inkling takes it only with that record. Any other environment is Speech's.
 
 enum ModelRemovalError: LocalizedError, Equatable {
     case busy
@@ -113,16 +116,20 @@ final class ModelRemovalPlan {
     let removesEnvironment: Bool
     /// entries left alone because they are symlinks (for the log)
     let skipped: [URL]
+    /// Remove Speech leaves the environment for Inkling: the record to write there once the models are gone
+    fileprivate let keptForInkling: URL?
     private let lock: Int32
 
     var bytes: Int64 { targets.reduce(0) { $0 + $1.bytes } }
     var sharedBytes: Int64 { targets.filter(\.shared).reduce(0) { $0 + $1.bytes } }
 
-    fileprivate init(unit: ModelInstallUnit, targets: [ModelRemovalTarget], removesEnvironment: Bool, skipped: [URL], lock: Int32) {
+    fileprivate init(unit: ModelInstallUnit, targets: [ModelRemovalTarget], removesEnvironment: Bool, skipped: [URL],
+                     keptForInkling: URL?, lock: Int32) {
         self.unit = unit
         self.targets = targets
         self.removesEnvironment = removesEnvironment
         self.skipped = skipped
+        self.keptForInkling = keptForInkling
         self.lock = lock
     }
 
@@ -155,6 +162,18 @@ struct ModelAssetRemover {
     static let speechMarker = ".violet-voice-models-ready"
     /// where the build before this one put the weights (inside the environment)
     static let managedModels = "violet-models"
+    /// In the support folder: this app started a speech download, or a removal of one, on this Mac. With
+    /// the marker gone (a download that never finished, a removal that left a file) it is what still says
+    /// the listed repositories in the shared cache are the app's.
+    static let speechRecord = ".violet-speech-downloads"
+    /// In the environment: Remove Speech left it here for Inkling, so it goes with Inkling.
+    static let keptForInklingRecord = ".violet-kept-for-inkling"
+
+    /// A speech download is starting. An empty file; a symlink in its place is not written through.
+    static func noteSpeechDownload(support: URL) {
+        let fd = open(support.appendingPathComponent(speechRecord).path, O_CREAT | O_WRONLY | O_NOFOLLOW, mode_t(0o600))
+        if fd >= 0 { close(fd) }
+    }
 
     // MARK: check and measure
 
@@ -168,6 +187,7 @@ struct ModelAssetRemover {
         var skipped: [URL] = []
         var lock: Int32 = -1
         var removesEnvironment = false
+        var keptForInkling: URL?
         func add(_ url: URL, shared: Bool = false) {
             targets.append(ModelRemovalTarget(url: url, bytes: measuring ? Self.measure(url, seen: &seen) : 0, shared: shared))
         }
@@ -186,6 +206,7 @@ struct ModelAssetRemover {
             FileManager.default.fileExists(atPath: inklingAssets.appendingPathComponent($0).path)
         }
         let speechMarked = environment.map { Self.kind($0.appendingPathComponent(Self.speechMarker)) != nil } ?? false
+        let speechRecorded = Self.kind(support.appendingPathComponent(Self.speechRecord)) == .file
 
         switch unit {
         case .inkling:
@@ -205,8 +226,11 @@ struct ModelAssetRemover {
                     if Self.kind(url) != nil { add(url) }
                 }
             }
-            // The environment was kept for Inkling alone once Speech was removed: it goes with Inkling.
-            if let environment, !speechMarked {
+            // Only an environment Remove Speech kept for Inkling goes with Inkling. One with no such record
+            // is Speech's (an install that was cancelled, or failed, resumes from it), and so is one a
+            // speech download has started in since.
+            if let environment, !speechMarked, !speechRecorded,
+               Self.kind(environment.appendingPathComponent(Self.keptForInklingRecord)) == .file {
                 removesEnvironment = true
                 add(environment)
             }
@@ -216,11 +240,13 @@ struct ModelAssetRemover {
             // The marker goes first: from then on the app says "not installed", whatever else can be deleted.
             if let environment, speechMarked { add(environment.appendingPathComponent(Self.speechMarker)) }
             let managedRoot = environment.flatMap { Self.realPath($0) }
+            // The shared cache only where this app installed Speech. A cache inside the environment is the app's own.
+            let installedHere = voiceEnvironment != nil && (speechMarked || speechRecorded)
             if let hub = Self.realPath(hubCache), Self.kind(URL(fileURLWithPath: hub)) == .directory {
                 let root = URL(fileURLWithPath: hub, isDirectory: true)
                 let shared = managedRoot.map { !(hub + "/").hasPrefix($0 + "/") } ?? true
                 let locks = root.appendingPathComponent(".locks", isDirectory: true)
-                for download in downloads {
+                for download in downloads where installedHere || !shared {
                     // Exactly the repository's own folder, and its lock folder: a real directory directly
                     // inside the cache. A symlink there is someone's arrangement and is left in place.
                     for (parent, parentIsReal) in [(root, true), (locks, Self.kind(locks) == .directory)] where parentIsReal {
@@ -238,13 +264,15 @@ struct ModelAssetRemover {
                     // Inkling starts from this environment: it stays, and only the weights inside it go.
                     let managed = environment.appendingPathComponent(Self.managedModels)
                     if Self.kind(managed) != nil { add(managed) }
+                    keptForInkling = environment.appendingPathComponent(Self.keptForInklingRecord)
                 } else {
                     removesEnvironment = true
                     add(environment)
                 }
             }
         }
-        return ModelRemovalPlan(unit: unit, targets: targets, removesEnvironment: removesEnvironment, skipped: skipped, lock: lock)
+        return ModelRemovalPlan(unit: unit, targets: targets, removesEnvironment: removesEnvironment, skipped: skipped,
+                                keptForInkling: keptForInkling, lock: lock)
     }
 
     // MARK: delete
@@ -252,6 +280,8 @@ struct ModelAssetRemover {
     /// Deletes the plan's targets in order and goes on past one that cannot be deleted.
     func delete(_ plan: ModelRemovalPlan) -> ModelRemovalResult {
         var result = ModelRemovalResult()
+        // Before the marker goes: if a file will not go, the record is what lets Remove finish the job later.
+        if plan.unit == .speechStack, plan.targets.contains(where: \.shared) { Self.noteSpeechDownload(support: support) }
         for target in plan.targets {
             guard Self.kind(target.url) != nil else { continue }  // gone with a folder deleted before it
             do {
@@ -260,6 +290,14 @@ struct ModelAssetRemover {
                 result.freedBytes += target.bytes
             } catch {
                 result.failed.append(target.url)
+            }
+        }
+        if plan.unit == .speechStack {
+            let record = support.appendingPathComponent(Self.speechRecord)
+            if result.failed.isEmpty, Self.kind(record) == .file { try? FileManager.default.removeItem(at: record) }
+            if let kept = plan.keptForInkling, Self.kind(kept.deletingLastPathComponent()) == .directory {
+                let fd = open(kept.path, O_CREAT | O_WRONLY | O_NOFOLLOW, mode_t(0o600))
+                if fd >= 0 { close(fd) }
             }
         }
         return result
@@ -296,17 +334,19 @@ struct ModelAssetRemover {
         return String(cString: resolved)
     }
 
-    /// A folder of the app's own: a real directory, with no symlink between the app's support folder and
-    /// it. What leads to the support folder may be a symlink (a home folder on another disk). nil when absent.
+    /// A folder of the app's own: inside the app's support folder, a real directory, with no symlink
+    /// between the support folder and it. What leads to the support folder may be a symlink (a home
+    /// folder on another disk). nil when absent; a path outside the support folder is refused either way.
     private func ownFolder(_ url: URL) throws -> URL? {
         let folder = url.standardizedFileURL, base = support.standardizedFileURL
+        guard (folder.path + "/").hasPrefix(base.path + "/"), folder.path != base.path else {
+            throw ModelRemovalError.unsafePath(folder.path)
+        }
         var steps = [folder]
-        if (folder.path + "/").hasPrefix(base.path + "/") {
-            var parent = folder.deletingLastPathComponent()
-            while parent.path.count > base.path.count {
-                steps.append(parent)
-                parent = parent.deletingLastPathComponent()
-            }
+        var parent = folder.deletingLastPathComponent()
+        while parent.path.count > base.path.count {
+            steps.append(parent)
+            parent = parent.deletingLastPathComponent()
         }
         if Self.kind(folder) == nil { return nil }
         for step in steps where Self.kind(step) != .directory { throw ModelRemovalError.unsafePath(step.path) }
@@ -369,15 +409,97 @@ enum ModelRemoval {
     }
 }
 
+/// Whether Remove is offered. HostModel supplies the values; the rule is here so a host test holds it.
+enum ModelRemovalGate {
+    struct State: Equatable {
+        /// a made-up Models page (a fixture): nothing on it is real
+        var fixture = false
+        /// an Inkling folder is being imported
+        var importing = false
+        /// a speech download a phone asked for is running
+        var downloading = false
+        /// the installer has something active or queued
+        var installerBusy = false
+        /// the voice environment is the one in the app's support folder, not a developer checkout's
+        var ownsEnvironment = true
+    }
+
+    /// An install, import or download is running: removal waits for it.
+    static func installBusy(_ state: State) -> Bool { state.importing || state.downloading || state.installerBusy }
+
+    /// `hasAnything` looks at the disk, and is asked only when nothing else rules the removal out.
+    static func canRemove(_ unit: ModelInstallUnit?, state: State, hasAnything: (ModelInstallUnit) -> Bool) -> Bool {
+        guard let unit, !state.fixture, !installBusy(state) else { return false }
+        // A developer checkout's environment is not Settings' to delete, and Speech is nothing without one.
+        if unit == .speechStack, !state.ownsEnvironment { return false }
+        return hasAnything(unit)
+    }
+}
+
+/// One thing a removal stops before any file is deleted.
+enum ModelRemovalStop: String, Equatable, Sendable {
+    /// an app Inkling is writing: ended as a stopped build, so nothing stays "building"
+    case build
+    /// the conversation: the voice server and its backend
+    case voice
+    /// the local builder's worker
+    case builder
+    /// Inkling as the model phone apps ask
+    case appAnswers
+    case inklingServer
+    /// the host's: local setup is marked paused, so the next launch downloads nothing by itself
+    case pauseLocalSetup
+    /// the host's: every phone's own stops, as `phone` lists them
+    case phones
+    /// the host's: the process that holds the speech models, shared by every phone
+    case speechDaemon
+}
+
+/// What each removal stops, and in what order. AgentModel and HostModel carry the list out and decide
+/// nothing themselves.
+enum ModelRemovalStops {
+    enum Backend: Equatable, Sendable { case local, chatGPT, bro }
+
+    struct Phone: Equatable, Sendable {
+        var backend: Backend
+        /// an app is being built with Inkling right now
+        var buildingWithInkling = false
+        /// app builds and phone apps' questions go to ChatGPT, not Inkling
+        var chatGPTBuilds = false
+    }
+
+    /// Inkling starts only beside Speech on the local backend, so there Remove Speech stops it too:
+    /// it must not go on showing Ready and answering while the app says it will not start.
+    static func phone(_ unit: ModelInstallUnit, _ phone: Phone) -> [ModelRemovalStop] {
+        let inklingStops = unit == .inkling || phone.backend == .local
+        var out: [ModelRemovalStop] = []
+        // First, while the voice server still runs and can be told the build is over.
+        if inklingStops && phone.buildingWithInkling { out.append(.build) }
+        if phone.backend == .local || (unit == .speechStack && phone.backend == .chatGPT) { out.append(.voice) }
+        if inklingStops {
+            out.append(.builder)
+            if !phone.chatGPTBuilds { out.append(.appAnswers) }
+            out.append(.inklingServer)
+        }
+        return out
+    }
+
+    static func host(_ unit: ModelInstallUnit) -> [ModelRemovalStop] {
+        unit == .speechStack ? [.pauseLocalSetup, .phones, .speechDaemon] : [.pauseLocalSetup, .phones]
+    }
+}
+
 /// What the owner reads before and after a removal. No paths.
 enum ModelRemovalCopy {
     struct Facts: Equatable {
-        /// an app is being built with Inkling right now
+        /// an app is being built with Inkling right now, and this removal stops it
         var buildInProgress = false
         /// Violet is running with this model now, and this removal stops it
         var running = false
         /// for Speech: Inkling is installed, and stays
         var inklingInstalled = false
+        /// for Speech: a ChatGPT account is connected
+        var chatGPTConnected = false
     }
 
     static func name(_ unit: ModelInstallUnit) -> String { unit == .inkling ? "Inkling" : "Speech" }
@@ -403,8 +525,14 @@ enum ModelRemovalCopy {
         case .speechStack:
             let what = plan?.removesEnvironment == true ? "the five speech models and the tools that run them" : "the five speech models"
             out = ["This removes \(what)\(measured) from this Mac.",
-                   "Violet cannot hear you or speak, and local chat stops, until you install Speech again."]
-            if facts.inklingInstalled { out.append("Inkling stays installed, and it will not start again until Speech is installed.") }
+                   "Violet cannot hear you, speak or chat until you install Speech again."]
+            if facts.chatGPTConnected { out.append("That includes chat through ChatGPT.") }
+            if facts.inklingInstalled {
+                // With ChatGPT connected, app builds and phone apps' questions go there and carry on.
+                out.append(facts.chatGPTConnected
+                    ? "Inkling stays installed, but it does not run without Speech."
+                    : "Inkling stays installed, but it does not run without Speech, so local app builds and answers for phone apps stop too.")
+            }
             if (plan?.sharedBytes ?? 0) > 0 {
                 out.append("The files are in a folder other apps can share. An app that uses the same models would download them again.")
             }
@@ -412,8 +540,9 @@ enum ModelRemovalCopy {
             out = ["This removes Inkling\(measured) and any partial download of it from this Mac.",
                    "Local chat and local app builds stop until you install it again.",
                    "A folder you imported it from stays as it is."]
-            if facts.buildInProgress { out.append("An app is being built right now. Removing Inkling stops it.") }
+            if plan?.removesEnvironment == true { out.insert("The tools that run it, kept when Speech was removed, go too.", at: 1) }
         }
+        if facts.buildInProgress { out.append("An app is being built right now. Removing \(name(unit)) stops it.") }
         if facts.running { out.append("Violet is running with it now and will stop.") }
         return out.joined(separator: " ")
     }
@@ -1080,6 +1209,8 @@ final class LiveModelInstallExecutor: ModelInstallExecutor, @unchecked Sendable 
                 return .failed(message: SpeechSetupPython.unavailableMessage, resumable: false)
             }
             let script = config.repo.appendingPathComponent("companion/mac/voice/setup.sh")
+            // from here on the listed speech repositories in the shared cache are this app's to remove
+            ModelAssetRemover.noteSpeechDownload(support: config.support)
             executablePath = "/bin/bash"
             arguments = [script.path]
             overrides = [

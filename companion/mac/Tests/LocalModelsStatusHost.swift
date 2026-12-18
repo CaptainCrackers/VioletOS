@@ -263,6 +263,14 @@ enum LocalModelsStatusHost {
         for technical in rawCauses + ["Traceback (most recent call last):", "Exit code 1.", "See http://127.0.0.1:8080."] where technical != metal {
             same(LocalModelFailure.isPlainSentence(technical), false, technical)
         }
+        // An exception's class name alone makes a sentence technical: nothing else in these would.
+        for named in ["The voice server raised ValueError.", "Startup ended with a TimeoutException.", "It reported ConnectionFailure."] {
+            same(LocalModelFailure.isPlainSentence(named), false, named)
+            for line in [LocalModelFailure.startMessage(named, modelName: "Speech"), LocalModelFailure.installMessage(named, modelName: "Speech")] {
+                same(["ValueError", "Exception", "Failure"].filter(line.contains), [], "a class name in the row: \(line)")
+            }
+        }
+        same(LocalModelFailure.isPlainSentence("The voice server did not start. Try again."), true, "the same without a class name is plain")
     }
 
     /// Speech memory evidence is judged line by line: Inkling's line is Inkling's failure, and it does not

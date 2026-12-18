@@ -62,7 +62,8 @@ private final class RecordedSteps: ModelRemovalSteps {
     func plan(_ unit: ModelInstallUnit) throws -> ModelRemovalPlan {
         calls.append("plan")
         if let refuse { throw refuse }
-        return try remover!.plan(unit)
+        guard let remover else { throw ModelRemovalError.unsafePath("no Mac in this test") }
+        return try remover.plan(unit)
     }
     func stopUsers(of unit: ModelInstallUnit) { calls.append("stop") }
     func delete(_ plan: ModelRemovalPlan) -> ModelRemovalResult {
@@ -82,6 +83,9 @@ private struct Mac {
     var hub: URL { root.appendingPathComponent("cache/huggingface/hub") }
     var list: URL { root.appendingPathComponent("speech_models.json") }
     var marker: URL { env.appendingPathComponent(ModelAssetRemover.speechMarker) }
+    /// the app's note that it started a speech download, or a removal of one, here
+    var record: URL { support.appendingPathComponent(ModelAssetRemover.speechRecord) }
+    var keptForInkling: URL { env.appendingPathComponent(ModelAssetRemover.keptForInklingRecord) }
 
     static let repos = ["mlx-community/silero-vad", "mlx-community/smart-turn-v3", "mlx-community/nemotron-3.5-asr-streaming-0.6b",
                         "mlx-community/parakeet-tdt-0.6b-v3", "gradium/phonon-31m-en", "gradium/phonon-voices"]
@@ -144,7 +148,12 @@ private struct Mac {
         try order(root)
         try speechFreesItsSpace(root)
         try speechKeepsInklingWorking(root)
+        try neverInstalledHere(root)
         try inkling(root)
+        try inklingAndTheEnvironment(root)
+        try outsideTheAppsFolders(root)
+        gate()
+        stops()
         try theBuildBeforeThisOne(root)
         try symlinks(root)
         try theModelList(root)
@@ -234,9 +243,6 @@ private struct Mac {
         let empty = try Mac("empty", in: root)
         same(try empty.remover.plan(.speechStack, holdingLock: false).targets.count, 0, "nothing installed")
         check(!empty.remover.hasAnything(of: .speechStack), "Remove is not offered")
-        // The weights survive an environment that went missing: they can still be removed.
-        try empty.download(Mac.repos[0], bytes: 10)
-        check(empty.remover.hasAnything(of: .speechStack), "weights alone can be removed")
         // A developer checkout's environment is not Settings' to delete.
         let developer = ModelAssetRemover(support: mac.support, inklingAssets: mac.inkling, voiceEnvironment: nil,
                                           hubCache: mac.hub, speechModelList: mac.list)
@@ -261,6 +267,8 @@ private struct Mac {
         check(Mac.repos.allSatisfy { !exists(mac.repo($0)) }, "its models are gone")
         check(exists(mac.inkling.appendingPathComponent("checkpoint/config.json")), "Inkling is untouched")
         check(!mac.remover.hasAnything(of: .speechStack), "nothing of Speech is left to remove")
+        check(exists(mac.keptForInkling), "the environment is recorded as kept for Inkling")
+        check(!exists(mac.record), "a finished removal leaves no record of a download")
 
         // Inkling removed last takes the environment with it.
         let last = try mac.remover.plan(.inkling, holdingLock: false)
@@ -277,7 +285,220 @@ private struct Mac {
         check(exists(other.repo(Mac.repos[0])), "and its models")
     }
 
+    // MARK: a Mac where the app never installed Speech
+
+    /// The Hugging Face cache is other apps' too. The same models there, on a Mac where this app never
+    /// installed Speech, are not the app's: Remove is not offered, and nothing in the cache is deleted.
+    private static func neverInstalledHere(_ root: URL) throws {
+        var mac = try Mac("another-tool", in: root)
+        for id in Mac.repos { try mac.download(id, bytes: 5000) }
+        check(!mac.remover.hasAnything(of: .speechStack), "nothing here is the app's")
+        check(!ModelRemovalGate.canRemove(.speechStack, state: .init()) { mac.remover.hasAnything(of: $0) }, "Remove is not offered")
+        same(try mac.remover.plan(.speechStack, holdingLock: false).bytes, 0, "nothing is counted")
+        // Asked for anyway: nothing goes, and no space is claimed.
+        same(mac.remove(.speechStack).0, .removed(freedBytes: 0), "nothing is freed")
+        check(Mac.repos.allSatisfy { exists(mac.repo($0).appendingPathComponent("blobs/abc")) && exists(mac.lock($0)) },
+              "another tool's models are untouched")
+        check(!exists(mac.record) && !exists(mac.env), "and nothing is written")
+
+        // A speech install that never got as far as a download (no marker, no record), beside another
+        // tool's models: the environment is the app's and goes, the cache is left alone.
+        try file(mac.env.appendingPathComponent("bin/python"), bytes: 300)
+        check(mac.remover.hasAnything(of: .speechStack), "the unfinished environment can be removed")
+        same(mac.remove(.speechStack).0, .removed(freedBytes: 300), "only the environment is freed")
+        check(!exists(mac.env), "the environment is deleted")
+        check(Mac.repos.allSatisfy { exists(mac.repo($0)) }, "the cache is still untouched")
+
+        // A download the app started and never finished: no marker, but the app's record. Those are its own.
+        mac = try Mac("cancelled-download", in: root)
+        try file(mac.env.appendingPathComponent("bin/python"), bytes: 300)
+        ModelAssetRemover.noteSpeechDownload(support: mac.support)
+        try mac.download(Mac.repos[0], bytes: 1000)
+        try mac.download("someone/other-model", bytes: 9000)
+        same(mac.remove(.speechStack).0, .removed(freedBytes: 1300), "a cancelled download is removed")
+        check(!exists(mac.repo(Mac.repos[0])) && !exists(mac.env), "the repository and the environment are deleted")
+        check(exists(mac.repo("someone/other-model")), "another app's model stays")
+        check(!exists(mac.record), "and the record goes with them")
+        // After that the Mac is one that has nothing of the app's: a model another tool downloads later stays.
+        try mac.download(Mac.repos[1], bytes: 1000)
+        check(!mac.remover.hasAnything(of: .speechStack), "a later download by another tool is not the app's")
+
+        // A record that is a symlink is no record.
+        mac = try Mac("linked-record", in: root)
+        try mac.download(Mac.repos[0], bytes: 1000)
+        try file(mac.root.appendingPathComponent("elsewhere"))
+        try fm.createSymbolicLink(at: mac.record, withDestinationURL: mac.root.appendingPathComponent("elsewhere"))
+        check(!mac.remover.hasAnything(of: .speechStack), "a linked record is not evidence")
+        ModelAssetRemover.noteSpeechDownload(support: mac.support)
+        check(!mac.remover.hasAnything(of: .speechStack), "and is not written through")
+
+        // A developer checkout's environment (none of Settings'): the record alone does not open the cache.
+        mac = try Mac("developer", in: root)
+        ModelAssetRemover.noteSpeechDownload(support: mac.support)
+        try mac.download(Mac.repos[0], bytes: 1000)
+        let developer = ModelAssetRemover(support: mac.support, inklingAssets: mac.inkling, voiceEnvironment: nil,
+                                          hubCache: mac.hub, speechModelList: mac.list)
+        check(!developer.hasAnything(of: .speechStack), "with no environment of Settings', the cache is left alone")
+    }
+
     // MARK: Inkling
+
+    /// Remove Inkling takes the voice environment only when Remove Speech kept it for Inkling. Any other
+    /// environment is a Speech install, finished or not.
+    private static func inklingAndTheEnvironment(_ root: URL) throws {
+        // A cancelled Speech install and no Inkling: nothing of Inkling is on disk.
+        var mac = try Mac("speech-cancelled", in: root)
+        try file(mac.env.appendingPathComponent("bin/python"), bytes: 300)
+        check(!mac.remover.hasAnything(of: .inkling), "an unfinished Speech install is not Inkling's: no Remove on its row")
+        check(mac.remover.hasAnything(of: .speechStack), "it is the Speech row's")
+        same(mac.remove(.inkling).0, .removed(freedBytes: 0), "asked for anyway, nothing goes")
+        check(exists(mac.env.appendingPathComponent("bin/python")), "the Speech install can still be resumed")
+
+        // Inkling installed beside a cancelled Speech install: Inkling goes, the environment stays.
+        try mac.installInkling()
+        let plan = try mac.remover.plan(.inkling, holdingLock: false)
+        check(!plan.removesEnvironment, "the environment is not Inkling's")
+        same(plan.bytes, 5700, "and is not counted")
+        same(mac.remove(.inkling).0, .removed(freedBytes: 5700), "Inkling alone")
+        check(exists(mac.env.appendingPathComponent("bin/python")), "the Speech install can still be resumed")
+        same(mac.remove(.speechStack).0, .removed(freedBytes: 300), "and the Speech row removes it")
+
+        // Kept for Inkling, and then a Speech install was started again: the environment is Speech's again.
+        mac = try Mac("speech-again", in: root)
+        try mac.installSpeech()
+        try mac.installInkling()
+        _ = mac.remove(.speechStack)
+        check(exists(mac.keptForInkling), "kept for Inkling")
+        same(try mac.remover.plan(.inkling, holdingLock: false).removesEnvironment, true, "so far it would go with Inkling")
+        ModelAssetRemover.noteSpeechDownload(support: mac.support)
+        same(try mac.remover.plan(.inkling, holdingLock: false).removesEnvironment, false, "a new Speech download makes it Speech's")
+        try file(mac.marker, bytes: 0)
+        try? fm.removeItem(at: mac.record)
+        same(mac.remove(.inkling).0, .removed(freedBytes: 5700), "and so does a finished Speech install")
+        check(exists(mac.marker), "Speech is still installed")
+    }
+
+    // MARK: outside the app's folders
+
+    /// Only folders inside the app's support folder are the app's. Anything else is refused before anything stops.
+    private static func outsideTheAppsFolders(_ root: URL) throws {
+        let mac = try Mac("inside", in: root)
+        try mac.installSpeech()
+        let elsewhere = root.appendingPathComponent("elsewhere")
+        try file(elsewhere.appendingPathComponent("Inkling/checkpoint/config.json"))
+        try file(elsewhere.appendingPathComponent("Inkling/draft/novel.txt"))
+        try file(elsewhere.appendingPathComponent("voice-env/bin/python"))
+        try file(elsewhere.appendingPathComponent("voice-env").appendingPathComponent(ModelAssetRemover.speechMarker), bytes: 0)
+        try file(elsewhere.appendingPathComponent("voice-env").appendingPathComponent(ModelAssetRemover.keptForInklingRecord), bytes: 0)
+
+        func remover(inkling: URL, environment: URL?) -> ModelAssetRemover {
+            ModelAssetRemover(support: mac.support, inklingAssets: inkling, voiceEnvironment: environment, hubCache: mac.hub, speechModelList: mac.list)
+        }
+        func refused(_ unit: ModelInstallUnit, _ remover: ModelAssetRemover, _ path: URL, _ what: String, line: UInt = #line) {
+            let steps = RecordedSteps(remover)
+            same(ModelRemoval.run(unit, installBusy: false, steps: steps), .refused(.unsafePath(path.standardizedFileURL.path)), what, line: line)
+            same(steps.calls, ["plan"], "\(what): nothing is stopped", line: line)
+            check(!remover.hasAnything(of: unit), "\(what): Remove is not offered", line: line)
+        }
+        refused(.inkling, remover(inkling: elsewhere.appendingPathComponent("Inkling"), environment: mac.env),
+                elsewhere.appendingPathComponent("Inkling"), "an Inkling folder outside the app's")
+        refused(.speechStack, remover(inkling: mac.inkling, environment: elsewhere.appendingPathComponent("voice-env")),
+                elsewhere.appendingPathComponent("voice-env"), "an environment outside the app's")
+        refused(.inkling, remover(inkling: mac.support, environment: mac.env), mac.support, "the support folder itself")
+        refused(.inkling, remover(inkling: mac.support.appendingPathComponent("../../../elsewhere/Inkling"), environment: mac.env),
+                elsewhere.appendingPathComponent("Inkling"), "a path that climbs out")
+        // A folder whose name only starts like the support folder's is not inside it.
+        let lookalike = mac.support.deletingLastPathComponent().appendingPathComponent("Violet Agent 2/Inkling")
+        try file(lookalike.appendingPathComponent("checkpoint/config.json"))
+        refused(.inkling, remover(inkling: lookalike, environment: mac.env), lookalike, "a look-alike folder")
+        // Inkling inside, the environment outside (and marked as kept for Inkling): Inkling goes, that environment is left.
+        try mac.installInkling()
+        let mixed = remover(inkling: mac.inkling, environment: elsewhere.appendingPathComponent("voice-env"))
+        same(ModelRemoval.run(.inkling, installBusy: false, steps: RecordedSteps(mixed)), .removed(freedBytes: 5700), "Inkling beside an outside environment")
+
+        for kept in ["Inkling/checkpoint/config.json", "Inkling/draft/novel.txt", "voice-env/bin/python"] {
+            check(exists(elsewhere.appendingPathComponent(kept)), "\(kept) outside the app's folders is untouched")
+        }
+        check(exists(lookalike.appendingPathComponent("checkpoint/config.json")), "the look-alike folder is untouched")
+        check(exists(mac.marker) && exists(mac.repo(Mac.repos[0])), "and Speech is as it was")
+    }
+
+    // MARK: when Remove is offered, and what it stops
+
+    private static func gate() {
+        typealias State = ModelRemovalGate.State
+        var asked: [ModelInstallUnit] = []
+        func offered(_ unit: ModelInstallUnit?, _ state: State, has: Bool = true) -> Bool {
+            ModelRemovalGate.canRemove(unit, state: state) { asked.append($0); return has }
+        }
+        for unit in [ModelInstallUnit.inkling, .speechStack] {
+            check(offered(unit, State()), "\(unit): offered when there is something to remove")
+            check(!offered(unit, State(), has: false), "\(unit): not with nothing on disk")
+            asked = []
+            check(!offered(unit, State(importing: true)), "\(unit): not during an import")
+            check(!offered(unit, State(downloading: true)), "\(unit): not during a speech download")
+            check(!offered(unit, State(installerBusy: true)), "\(unit): not while the installer is busy")
+            check(!offered(unit, State(fixture: true)), "\(unit): not on a made-up Models page")
+            same(asked, [], "\(unit): and the disk is not even looked at")
+        }
+        check(!offered(.speechStack, State(ownsEnvironment: false)), "a developer checkout's Speech is not Settings' to remove")
+        same(asked, [], "without looking")
+        check(offered(.inkling, State(ownsEnvironment: false)), "Inkling can still be removed there")
+        check(!offered(nil, State()), "a row that is neither model has no Remove")
+
+        check(!ModelRemovalGate.installBusy(State()), "idle")
+        for busy in [State(importing: true), State(downloading: true), State(installerBusy: true)] {
+            check(ModelRemovalGate.installBusy(busy), "busy: \(busy)")
+            // The same state refuses a removal that was asked for anyway, and stops nothing.
+            let steps = RecordedSteps()
+            same(ModelRemoval.run(.inkling, installBusy: ModelRemovalGate.installBusy(busy), steps: steps), .refused(.busy), "refused")
+            same(steps.calls, [], "no step is taken")
+        }
+        check(!ModelRemovalGate.installBusy(State(fixture: true, ownsEnvironment: false)), "neither of these is an install")
+    }
+
+    private static func stops() {
+        typealias Phone = ModelRemovalStops.Phone
+        // The host: local setup is marked paused, each phone stops its own, and Speech's shared process ends.
+        same(ModelRemovalStops.host(.speechStack), [.pauseLocalSetup, .phones, .speechDaemon], "the host, for Speech")
+        same(ModelRemovalStops.host(.inkling), [.pauseLocalSetup, .phones], "the host, for Inkling: the speech models keep running")
+
+        // Remove Inkling.
+        same(ModelRemovalStops.phone(.inkling, Phone(backend: .local)), [.voice, .builder, .appAnswers, .inklingServer], "Inkling, local")
+        same(ModelRemovalStops.phone(.inkling, Phone(backend: .local, buildingWithInkling: true)),
+             [.build, .voice, .builder, .appAnswers, .inklingServer],
+             "a build in progress is ended first, while the voice server can still be told")
+        same(ModelRemovalStops.phone(.inkling, Phone(backend: .chatGPT, chatGPTBuilds: true)), [.builder, .inklingServer],
+             "ChatGPT goes on talking and answering phone apps")
+        same(ModelRemovalStops.phone(.inkling, Phone(backend: .chatGPT)), [.builder, .appAnswers, .inklingServer],
+             "ChatGPT without its builder: Inkling was answering phone apps")
+        same(ModelRemovalStops.phone(.inkling, Phone(backend: .bro, buildingWithInkling: true)), [.build, .builder, .appAnswers, .inklingServer],
+             "Bro goes on talking")
+
+        // Remove Speech. On the local backend Inkling runs only beside Speech, so it stops too.
+        same(ModelRemovalStops.phone(.speechStack, Phone(backend: .local)), [.voice, .builder, .appAnswers, .inklingServer], "Speech, local")
+        same(ModelRemovalStops.phone(.speechStack, Phone(backend: .local, buildingWithInkling: true)),
+             [.build, .voice, .builder, .appAnswers, .inklingServer], "a build Inkling is writing ends with it")
+        same(ModelRemovalStops.phone(.speechStack, Phone(backend: .chatGPT, buildingWithInkling: true, chatGPTBuilds: true)), [.voice],
+             "ChatGPT's voice needs Speech; its builds do not")
+        same(ModelRemovalStops.phone(.speechStack, Phone(backend: .bro)), [], "Bro needs none of it")
+
+        // Every list ends a build before anything it depends on, and never leaves one "building".
+        for unit in [ModelInstallUnit.inkling, .speechStack] {
+            for backend in [ModelRemovalStops.Backend.local, .chatGPT, .bro] {
+                for chatGPTBuilds in [false, true] {
+                    let list = ModelRemovalStops.phone(unit, Phone(backend: backend, buildingWithInkling: true, chatGPTBuilds: chatGPTBuilds))
+                    if list.contains(.inklingServer) {
+                        same(list.first, .build, "\(unit) \(backend): the build ends before the server it uses")
+                    } else {
+                        check(!list.contains(.build), "\(unit) \(backend): a build whose server stays is left alone")
+                    }
+                    check(!list.contains(.pauseLocalSetup) && !list.contains(.phones) && !list.contains(.speechDaemon),
+                          "\(unit) \(backend): a phone takes none of the host's steps")
+                }
+            }
+        }
+    }
 
     private static func inkling(_ root: URL) throws {
         let mac = try Mac("inkling", in: root)
@@ -469,10 +690,12 @@ private struct Mac {
         same(steps.result.failed.map(\.lastPathComponent), [stuck.lastPathComponent], "the one that would not go")
         check(!exists(mac.marker), "the marker went first: the app says not installed")
         check(!exists(mac.repo(Mac.repos[3])) && !exists(mac.env), "the rest was deleted past it")
+        check(exists(mac.record), "the app's record stays, so what is left is still its own")
         check(mac.remover.hasAnything(of: .speechStack), "Remove is offered again for what is left")
 
         chflags(stuck.appendingPathComponent("blobs/abc").path, 0)
         same(mac.remove(.speechStack).0, .removed(freedBytes: 1000), "and finishes the job")
+        check(!exists(mac.record) && !mac.remover.hasAnything(of: .speechStack), "with nothing left, and no record")
     }
 
     // MARK: afterwards
@@ -515,12 +738,13 @@ private struct Mac {
 
     private static func copy() {
         /// a real plan, from a Mac sized to order
-        func plan(_ unit: ModelInstallUnit, bytes: Int, shared: Int = 0, environment: Bool = false) -> ModelRemovalPlan? {
+        func plan(_ unit: ModelInstallUnit, bytes: Int, shared: Int = 0, environment: Bool = false, kept: Bool = false) -> ModelRemovalPlan? {
             let root = fm.temporaryDirectory.appendingPathComponent("violet-removal-copy-\(UUID().uuidString)")
             defer { try? fm.removeItem(at: root) }
             guard let mac = try? Mac("m", in: root) else { return nil }
             if unit == .inkling {
                 try? file(mac.inkling.appendingPathComponent("checkpoint/config.json"), bytes: bytes)
+                if kept { try? file(mac.keptForInkling, bytes: 0) }
             } else {
                 try? file(mac.marker, bytes: bytes - shared)
                 if shared > 0 { try? mac.download(Mac.repos[0], bytes: shared) }
@@ -538,15 +762,28 @@ private struct Mac {
         var said = ModelRemovalCopy.confirmation(unit: .speechStack, plan: plan(.speechStack, bytes: 3_000_000, shared: 2_000_000),
                                                  facts: .init(inklingInstalled: true))
         same(said, "This removes the five speech models (3 MB) from this Mac. "
-            + "Violet cannot hear you or speak, and local chat stops, until you install Speech again. "
-            + "Inkling stays installed, and it will not start again until Speech is installed. "
+            + "Violet cannot hear you, speak or chat until you install Speech again. "
+            + "Inkling stays installed, but it does not run without Speech, so local app builds and answers for phone apps stop too. "
             + "The files are in a folder other apps can share. An app that uses the same models would download them again.",
-             "Speech, with Inkling installed")
+             "Speech, with Inkling installed: everything that stops is named")
         said = ModelRemovalCopy.confirmation(unit: .speechStack, plan: plan(.speechStack, bytes: 2_000_000, environment: true),
                                              facts: .init(running: true))
         same(said, "This removes the five speech models and the tools that run them (2 MB) from this Mac. "
-            + "Violet cannot hear you or speak, and local chat stops, until you install Speech again. "
+            + "Violet cannot hear you, speak or chat until you install Speech again. "
             + "Violet is running with it now and will stop.", "Speech alone, while Violet runs")
+        check(!said.contains("ChatGPT") && !said.contains("Inkling"), "ChatGPT and Inkling are named only when they are there")
+        said = ModelRemovalCopy.confirmation(unit: .speechStack, plan: plan(.speechStack, bytes: 2_000_000),
+                                             facts: .init(buildInProgress: true, inklingInstalled: true, chatGPTConnected: true))
+        same(said, "This removes the five speech models (2 MB) from this Mac. "
+            + "Violet cannot hear you, speak or chat until you install Speech again. "
+            + "That includes chat through ChatGPT. "
+            + "Inkling stays installed, but it does not run without Speech. "
+            + "An app is being built right now. Removing Speech stops it.", "Speech, with ChatGPT connected and a build running")
+        said = ModelRemovalCopy.confirmation(unit: .inkling, plan: plan(.inkling, bytes: 17_400_000, kept: true), facts: .init())
+        same(said, "This removes Inkling (17 MB) and any partial download of it from this Mac. "
+            + "The tools that run it, kept when Speech was removed, go too. "
+            + "Local chat and local app builds stop until you install it again. "
+            + "A folder you imported it from stays as it is.", "Inkling, with the environment kept for it")
         said = ModelRemovalCopy.confirmation(unit: .inkling, plan: plan(.inkling, bytes: 17_400_000),
                                              facts: .init(buildInProgress: true))
         same(said, "This removes Inkling (17 MB) and any partial download of it from this Mac. "
@@ -577,6 +814,8 @@ private struct Mac {
         for unit in [ModelInstallUnit.inkling, .speechStack] {
             all.append(ModelRemovalCopy.result(unit: unit, outcome: .partial(freedBytes: 1)))
             all.append(ModelRemovalCopy.confirmation(unit: unit, plan: nil, facts: .init(buildInProgress: true, running: true, inklingInstalled: true)))
+            all.append(ModelRemovalCopy.confirmation(unit: unit, plan: plan(unit, bytes: 2_000_000, shared: 1_000_000, kept: true),
+                                                     facts: .init(buildInProgress: true, running: true, inklingInstalled: true, chatGPTConnected: true)))
         }
         for text in all {
             for word in ["/", "voice-env", ".json", "huggingface", "cache", "symlink", "lock", "Error", "errno"] {

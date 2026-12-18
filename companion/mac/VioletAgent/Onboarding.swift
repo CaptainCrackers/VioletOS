@@ -462,6 +462,14 @@ enum LocalWait {
     }
     static let startEmulator = "Start the emulator"
 
+    /// Whether a phone on the local backend whose speech models are missing starts their download by
+    /// itself. Not for Bro, not when ChatGPT alone was chosen at setup, and not once the user stopped the
+    /// download or removed Speech: then only Install in Settings → Models starts it again.
+    static func downloadsForPhone(record: OnboardingRecord?, setupEnabled: Bool, bro: Bool) -> Bool {
+        guard setupEnabled, !bro else { return false }
+        return record?.path != .chatGPT && record?.localPaused != true
+    }
+
     /// Whether a launch takes the local download up again by itself: chosen at setup, not all here, not paused by
     /// the user, nothing arriving already, and this Mac able to run them.
     static func resumes(record: OnboardingRecord, snapshot: ModelInstallSnapshot, support: LocalSupport, fixture: Bool) -> Bool {

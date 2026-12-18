@@ -96,7 +96,10 @@ enum VoiceModelContractHost {
         h = Heard()
         h.agent.voiceLog = try log("voice.log", oldMemoryLine)
         h.agent.event(["ev": "bus", "msg": ["kind": "ready", "seconds": 1]])
-        h.error("tts: RuntimeError: [METAL] Command buffer execution failed: Insufficient Memory", code: nil)
+        // (the words are ones that count as memory evidence before ready, or this would test nothing)
+        let turnError = "tts: RuntimeError: Metal: Insufficient Memory (out of memory)"
+        check(LocalModelFailure.speechMemoryEvidence(turnError), "the turn error reads as a memory failure")
+        h.error(turnError, code: nil)
         check(h.failed.isEmpty, "a ready agent does not fail on a turn error")
         check(h.agent.ready, "and stays ready")
         same(h.bus.compactMap { $0["kind"] as? String }, ["ready", "error"], "the error is forwarded")
