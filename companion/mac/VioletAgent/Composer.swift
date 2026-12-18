@@ -299,6 +299,7 @@ struct Composer: View {
             .accessibilityIdentifier("composer.dictate")
             // voice chat while the composer is empty; send as soon as there is something to send
             Button {
+                VoiceChat.log("key: empty=\(empty) stop=\(stop != nil) canCompose=\(state.canCompose) dictating=\(dictation.listening)")
                 if empty, let stop { stop() } else if empty { voice.start() } else { send() }
             } label: {
                 // voice chat wears the same five bars as dictation; send is an arrow; a reply being written, a square

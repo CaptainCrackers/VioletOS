@@ -13,8 +13,11 @@ final class MacLiveVoice: LiveVoice {
     /// The live voice for the chat's waveform key, or nil (Dictation) when the speech models are not on this Mac.
     static func make() -> LiveVoice? {
         let host = AppDelegate.shared
-        guard VoiceAgent.environment(repo: host.repo, support: host.support) != nil else { return nil }
+        guard VoiceAgent.environment(repo: host.repo, support: host.support) != nil else {
+            VoiceChat.log("make: no voice environment"); return nil
+        }
         if let w = warm {
+            VoiceChat.log("make: warm server, \(w.matches(host) ? "fits" : "does not fit")")
             warm = nil
             if w.matches(host) { return w }
             w.shutDown()
@@ -83,7 +86,8 @@ final class MacLiveVoice: LiveVoice {
 
     /// Starts the voice server for this Mac (unless one is waiting) and its microphone, on the chat's brain.
     func start() -> Bool {
-        if !booted && !boot() { return false }
+        if !booted && !boot() { VoiceChat.log("live: server did not start"); return false }
+        VoiceChat.log("live: online, ready=\(serverReady) chat=\(MacChat.shared.chatID ?? "none") local=\(host.macChatAnswersLocally)")
         voice.setConversation(MacChat.shared.lines.suffix(40).map { ["user": $0.user, "text": $0.text] })
         voice.phone(online: true)
         running = true
@@ -111,14 +115,14 @@ final class MacLiveVoice: LiveVoice {
         let workspace = support.appendingPathComponent("workspace")
         try? FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
         let login = local ? nil : Codex.cloudBinary().map { CodexLogin(home: host.codexHome, binary: $0) }
-        if !local && login == nil { return false }
+        if !local && login == nil { VoiceChat.log("boot: no ChatGPT login for a ChatGPT chat"); return false }
         try? login?.prepare()
         wire()
         guard voice.start(repo: host.repo, support: host.support, workspace: workspace,
                           profile: support.appendingPathComponent("profile"), name: "Violet", voice: nil,
                           log: support.appendingPathComponent("voice.log"), login: login,
                           assistant: local ? .local : .codex, nanoPort: host.macModels.port)
-        else { return false }
+        else { VoiceChat.log("boot: voice server did not launch"); return false }
         if !local { voice.setChatModel(host.modelChoices.route(.voiceWorker)) }
         voice.setConversation(context)
         booted = true
@@ -129,6 +133,7 @@ final class MacLiveVoice: LiveVoice {
 
     func end() {
         guard running else { return }
+        VoiceChat.log("live: end")
         running = false
         if MacLiveVoice.active === self { MacLiveVoice.active = nil }
         chatWatch = nil
@@ -146,6 +151,7 @@ final class MacLiveVoice: LiveVoice {
     /// Ends without a fault.
     private func stop() {
         guard running else { return }
+        VoiceChat.log("live: ended (chat \(MacChat.shared.chatID ?? "none"), local \(host.macChatAnswersLocally))")
         end()
         onEnded()
     }
@@ -194,6 +200,7 @@ final class MacLiveVoice: LiveVoice {
     private func bus(_ m: [String: Any]) {
         switch link.turn(m) {
         case .ready:
+            VoiceChat.log("server ready, running=\(running)")
             serverReady = true
             if running { listen() }
         case .heard(let t): onHeard(t)

@@ -231,6 +231,7 @@ final class HostModel: ObservableObject {
         macModels.phoneUsingSpeech = { [weak self] in
             self?.tenants.values.contains { $0.voiceReady || $0.voiceStarting } ?? false
         }
+        VoiceChat.log = { [weak self] in self?.log("voice key: " + $0) }
         macModels.onChange = { [weak self] in
             guard let self else { return }
             // "Starting…" is said only while it is: the row says what came of it

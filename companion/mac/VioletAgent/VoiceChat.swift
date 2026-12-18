@@ -68,12 +68,16 @@ final class VoiceChat: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     /// how loud you are, as whichever ears are on hear it
     var level: Double { live != nil ? liveLevel : ears.level }
 
+    /// the waveform key's trail in host.log (set by the app)
+    static var log: (String) -> Void = { _ in }
+
     func start() {
-        guard phase == .off else { return }
+        guard phase == .off else { return Self.log("start: already \(phase)") }
         muted = false
         problem = nil
         restarts = []
-        if startLive() { return }
+        if startLive() { return Self.log("start: live voice") }
+        Self.log("start: Dictation (no live voice)")
         listen()
     }
 
@@ -81,7 +85,8 @@ final class VoiceChat: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     static var makeLive: (() -> LiveVoice?)?
 
     private func startLive() -> Bool {
-        guard !rehearsing, let voice = Self.makeLive?() else { return false }
+        guard !rehearsing else { Self.log("live: rehearsing"); return false }
+        guard let voice = Self.makeLive?() else { Self.log("live: none made"); return false }
         voice.onPhase = { [weak self, weak voice] p in
             guard let self, let voice, self.live === voice else { return }
             self.phase = p == .off ? .listening : p
@@ -97,18 +102,20 @@ final class VoiceChat: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         }
         voice.onSpoken = { [weak self] in self?.spoken += 1 }
         voice.onFailed = { [weak self, weak voice] why in
+            Self.log("live failed: \(why)")
             guard let self, let voice, self.live === voice else { return }
             self.live = nil
             self.problem = why
             self.phase = .off
         }
-        guard voice.start() else { return false }
+        guard voice.start() else { Self.log("live: did not start"); return false }
         live = voice
         phase = .listening
         return true
     }
 
     func end() {
+        if on { Self.log("end: from \(Thread.callStackSymbols.dropFirst().prefix(4).map { String($0.split(separator: " ", omittingEmptySubsequences: true).dropFirst(3).prefix(1).joined()) }.joined(separator: " < "))") }
         live?.end()
         live = nil
         liveHeard = ""
