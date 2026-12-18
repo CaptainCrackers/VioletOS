@@ -905,6 +905,11 @@ struct AgentShell<PhonePage: View>: View {
         s.readOnly = false
         s.canCompose = true
         s.chatGPT = current.chatGPT
+        // a message sent here takes the chat up again, and is answered by whoever answers now: the key says who
+        // (with no models it read a greyed "Violet")
+        s.models = state.models
+        s.modelOptions = state.modelOptions
+        s.thinking = state.thinking
         return s
     }
 
