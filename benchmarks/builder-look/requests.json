@@ -1,0 +1,10 @@
+[
+ {"key":"counter","request":"Build a counter app: tap to count up, with a reset.","taps":"360,1340;360,1340;360,1340"},
+ {"key":"todo","request":"Build a to-do list app where I can add tasks and tick them off.","taps":"360,1340;360,500"},
+ {"key":"tictactoe","request":"Build a tic-tac-toe game for two players on one phone.","taps":"360,700;200,560;520,860"},
+ {"key":"timer","request":"Build a countdown timer app with start, pause and reset.","taps":"360,1340"},
+ {"key":"weather","request":"Build a weather app that shows the current weather and the next few days.","taps":""},
+ {"key":"notes","request":"Build a notes app for quick notes.","taps":"360,1340"},
+ {"key":"tip","request":"Build a tip calculator: bill amount, tip percent, split between people.","taps":"200,900;520,900"},
+ {"key":"habits","request":"Build a habit tracker for a few daily habits with streaks.","taps":"360,400;360,600"}
+]
