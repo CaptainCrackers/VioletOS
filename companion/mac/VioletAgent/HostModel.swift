@@ -296,9 +296,11 @@ final class HostModel: ObservableObject {
         })
         onboarding.startInstall = { [weak self] units in
             guard let self else { return }
-            // both: the one queue that installs Speech, then Inkling; Voice alone: Speech only
-            if units.contains(.inkling) { self.installAllLocalVoice() }
-            else if units.contains(.speechStack) { self.installModel(id: "voice-vad") }
+            switch SetupPlan.installRequest(units) {
+            case .both: self.installAllLocalVoice()
+            case .one(let id): self.installModel(id: id)
+            case .none: break
+            }
         }
         onboarding.selectConversationAssistant = { [weak self] path in
             guard let self, let path else { return }

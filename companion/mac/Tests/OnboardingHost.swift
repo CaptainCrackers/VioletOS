@@ -293,6 +293,11 @@ struct OnboardingHost {
         plan.inkling = true
         check(!plan.voiceOn && plan.installs == [.inkling] && plan.totalLine == "Total download: 17.9 GB",
               "Inkling alone: the environment and Inkling, no speech weights")
+        check(SetupPlan.installRequest(plan.installs) == .one("inkling-llm")
+              && ModelInstallUnit.unit(for: "inkling-llm") == .inkling,
+              "Voice unticked, Inkling kept: only Inkling is asked for, never the speech queue")
+        check(SetupPlan.installRequest([.speechStack, .inkling]) == .both && SetupPlan.installRequest([.speechStack]) == .one("voice-vad")
+              && SetupPlan.installRequest([]) == .none, "both: one queue; Voice alone: Speech; ChatGPT alone: nothing")
         plan.voice = true
         check(plan.voiceOn && plan.installs == [.speechStack, .inkling] && plan.totalLine == "Total download: 21.2 GB",
               "Voice and Inkling: the environment counted once")

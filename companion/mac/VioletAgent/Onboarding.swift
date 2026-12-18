@@ -421,6 +421,18 @@ struct SetupPlan: Equatable {
     }
 
     /// The weights of each pick, and the Python environment once when either is picked.
+    /// How the setup's picks reach the installer: both through the one queue (Speech, then Inkling), each alone by
+    /// itself. Inkling alone brings the Python environment and no speech weights.
+    enum InstallRequest: Equatable { case none, both, one(String) }
+    static func installRequest(_ units: Set<ModelInstallUnit>) -> InstallRequest {
+        switch (units.contains(.speechStack), units.contains(.inkling)) {
+        case (true, true): return .both
+        case (true, false): return .one("voice-vad")
+        case (false, true): return .one("inkling-llm")
+        case (false, false): return .none
+        }
+    }
+
     var totalBytes: Int64 {
         guard !installs.isEmpty else { return 0 }
         return ModelInstallCatalog.estimatedEnvironmentBytes
