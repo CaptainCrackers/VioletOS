@@ -424,6 +424,15 @@ struct AgentShell<PhonePage: View>: View {
         }
         .onChange(of: router.pending) { _, request in go(request) }
         .onChange(of: phonePanel) { _, now in router.panel = now }
+        // talking, you open an earlier chat: the talk goes with you, so what you say lands in the chat on screen
+        .onChange(of: place) { _, now in
+            guard case .chat(let id) = now, VoiceChat.shared.on, actions.reopen != nil,
+                  let record = chats.chats.first(where: { $0.id == id }) else { return }
+            VoiceChat.log("live: follows the opened chat \(id.uuidString.prefix(8))")
+            VoiceChat.shared.end()
+            resumeChat(record)
+            VoiceChat.shared.start()
+        }
         .onChange(of: state.canCompose) { _, ready in
             if ready && !firstTurnFailed { sendFirstTurn() }
         }
