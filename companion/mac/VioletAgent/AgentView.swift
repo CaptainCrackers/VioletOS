@@ -169,9 +169,14 @@ struct AgentScreen: View {
                     .multilineTextAlignment(.center)
                     .padding(.top, 14)
                     .transition(.resolve)
-            } else if let line = state.canCompose ? state.notice : state.composeHint {
+            } else if let line = state.canCompose ? state.notice : state.composeHint, !line.isEmpty {
                 Text(line).font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
                     .multilineTextAlignment(.center).padding(.top, 18)
+            } else if let who = state.answeredBy {
+                // no phone: who answers here, by name, when nothing else is to be said
+                Text(who).font(Violet.text(12.5)).foregroundStyle(Violet.inkFaint)
+                    .multilineTextAlignment(.center).padding(.top, 18)
+                    .accessibilityIdentifier("chat.answered_by")
             }
             if let fix = actions.fix {
                 Button(fix.label, action: fix.run).buttonStyle(Pill(kind: .dark, height: 34)).padding(.top, 10)
@@ -404,6 +409,10 @@ struct AgentScreen: View {
                     }
                     if let notice = sendFeedback ?? state.notice ?? voice.problem ?? dictation.problem {
                         Text(notice).font(Violet.text(12)).foregroundStyle(sendFeedback != nil ? Violet.ink : Violet.inkSoft).transition(.resolve)
+                    } else if let who = state.answeredBy, !state.readOnly {
+                        // no phone: who answers here, by name, when nothing else is to be said
+                        Text(who).font(Violet.text(12)).foregroundStyle(Violet.inkFaint)
+                            .accessibilityIdentifier("chat.answered_by")
                     }
                 }
                 .animation(Violet.lift, value: state.queued)
@@ -628,10 +637,9 @@ struct AgentScreen: View {
         }
     }
 
-    /// why a message did not go
+    /// why a message did not go: what the chat says now, after refusing it (what is drawn here is from before)
     private var refusal: String {
-        let why = state.canCompose ? state.notice ?? "" : state.composeHint
-        return why.isEmpty ? ChatSendRouter.defaultBlockedReason : why
+        SendRefusal.says(fresh: actions.whyNot(), notice: state.notice, canCompose: state.canCompose, hint: state.composeHint)
     }
 
     /// `go`: false when the message could not go after all, so it stays in the composer.
@@ -1440,7 +1448,7 @@ private struct BuildRow: View {
                     .foregroundStyle(build.status == .failed ? Violet.problemInk : Violet.inkSoft)
             }
             // checked and not installed yet: why, in a sentence (nothing when it is about to be)
-            if build.waitsToInstall { WaitingToInstallReason() }
+            if build.waitsToInstall { WaitingToInstallReason().environment(\.buildHandOff, handOff.about(build)) }
             BuildPanel(build: build,
                        workspace: build.deviceID.flatMap { host.tenants[$0]?.workspace } ?? (build.deviceID == nil ? host.emulatorTenant?.workspace : nil))
             StudioActions {
@@ -1476,7 +1484,7 @@ private struct BuildRow: View {
                         .accessibilityIdentifier("chat.build.\(id).more")
                     } else if build.waitsToInstall {
                         // installs it, or changes what stands in the way; no key when neither can be done
-                        WaitingToInstallKey()
+                        WaitingToInstallKey().environment(\.buildHandOff, handOff.about(build))
                     } else if build.isApp, !build.superseded {
                         ShowPreviewKey()
                     }
@@ -1543,7 +1551,7 @@ private struct BuildRow: View {
         case .done:
             return !build.isApp ? "Done" : build.installed ? installedLabel
                 : build.superseded ? "A newer build took its place"
-                : "Checked on this Mac · " + BuildHandOff.waiting(handOff.decision, onPhone: handOff.onPhone)
+                : "Checked on this Mac · " + BuildHandOff.waiting(handOff.about(build).decision, onPhone: handOff.about(build).onPhone)
         case .failed: return "Needs you"
         case .stopped: return "Stopped"
         }
@@ -1910,7 +1918,7 @@ struct BuildPanel: View {
             // (the four steps are an app's: something else the agent did on the phone has its words under Details)
             // (and the plan stays while a checked app waits to be installed: three steps done, the last still to come)
             if build.isApp, build.status != .done || build.waitsToInstall {
-                PlanCard(steps: build.plan(waiting: BuildHandOff.waiting(handOff.decision, onPhone: handOff.onPhone)), title: "Plan")
+                PlanCard(steps: build.plan(waiting: BuildHandOff.waiting(handOff.about(build).decision, onPhone: handOff.about(build).onPhone)), title: "Plan")
             }
             if build.isApp { code }
             BuildDetails(build: build)

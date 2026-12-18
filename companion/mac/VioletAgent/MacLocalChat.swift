@@ -32,6 +32,8 @@ enum MacLocalChatCopy {
     static let tooLong = "That message is too long for Inkling. Send a shorter one."
     static let pictureLeftOut = "Inkling on this Mac reads words, not pictures. The picture was left out."
     static let wordsOnly = "Inkling on this Mac reads words, not pictures. Take the picture out and send again."
+    /// a mission, or an app to write: Inkling here only talks, so neither is started with it
+    static let needsChatGPT = "Missions and writing apps need ChatGPT. Inkling on this Mac only talks."
 
     static func sentence(_ failure: LocalChatRequest.Failure) -> String {
         switch failure {

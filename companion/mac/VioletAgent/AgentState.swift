@@ -42,6 +42,8 @@ struct ConversationState {
     var failures = 0
     /// signed in to ChatGPT (nil: not known yet)
     var chatGPT: Bool?
+    /// who answers in a window with no phone, in a sentence: a quiet line by the composer when nothing else is said
+    var answeredBy: String?
     /// the paired phone's synced or cached app inventory, used to reconcile Your apps across relaunches and chat switches
     var phoneApps: PhoneAppInventory = .unpaired
     /// the paired phone's app workspace, used to find local shareable artifacts for installed apps
@@ -143,6 +145,8 @@ struct BuildCardState: Equatable {
     var waitsToInstall = false
     /// a later build of the same app took its place: it is not installed after that one
     var superseded = false
+    /// made for Preview alone (a mission's app): a phone is never where it goes, whichever device is shown
+    var previewOnly = false
 
     private var naming: BuildName.Named { known ?? BuildNames.of(title) }
     /// What it is called wherever it is named: the app's name. The title of a build the chat agent handed over is
@@ -235,6 +239,11 @@ struct ConversationActions {
     var fix: (label: String, run: () -> Void)?
     /// stops the reply being written (nil: nothing here to stop)
     var stop: (() -> Void)? = nil
+    /// Why a mission cannot be started here now (nil: it can), and the key that would change that, if one would.
+    /// A mission taken on waits under its banner with this sentence; nothing of it is sent.
+    var missionBlock: (reason: String, fix: (label: String, run: () -> Void)?)? = nil
+    /// Why the message just refused did not go, read after the refusal (the state drawn is from before it).
+    var whyNot: () -> String? = { nil }
 }
 
 // MARK: from the model
@@ -660,6 +669,7 @@ struct LiveConversation: View {
     private var actions: ConversationActions {
         var a = ConversationActions()
         if useMac {
+            a.whyNot = { mac.notice }
             a.send = { mac.send($0) }
             a.startSystemMission = { mac.send($0.planMessage) }
             a.sendImages = { mac.send($0, images: $1) }
@@ -680,13 +690,16 @@ struct LiveConversation: View {
         let install: MacChat.Installer? = model.phone == nil ? nil : installer
         let targetPhoneKey = model.phone?.key
         a.build = { title, brief in
-            mac.build(title: title, brief: brief, phoneKey: targetPhoneKey, install: install)
+            // (a device that is not ready when the app is checked does not fail it: it waits for the hand-off)
+            mac.build(title: title, brief: brief, phoneKey: targetPhoneKey, install: install,
+                      ready: { [weak model] in model?.readyForMacApp ?? false })
             if model.phone == nil, !Emulator.shared.on { Emulator.shared.start() }
         }
         a.startAppMission = { mission in
             let target = host.emulatorTenant.flatMap { $0.phone == nil ? nil : $0 }
             return mac.build(title: mission.appTitle, brief: mission.buildBrief,
                              phoneKey: target?.phone?.key, install: target?.macAppInstaller,
+                             ready: { [weak target] in target?.readyForMacApp ?? false },
                              previewOnly: true, missionRequest: mission.request)
         }
         a.pair = pair
@@ -731,10 +744,12 @@ struct LiveConversation: View {
                 let target: AgentModel? = b.previewOnly ? host.emulatorTenant : (b.phoneKey == nil ? model : b.phoneKey.flatMap { model.host.tenants[$0] })
                 guard b.previewOnly || b.phoneKey == nil || target?.phone != nil else { return false }
                 let begun = mac.build(title: b.title, brief: b.brief, phoneKey: target?.phone?.key,
-                                      install: target?.phone == nil ? nil : target?.macAppInstaller, previewOnly: b.previewOnly, replacing: id)
+                                      install: target?.phone == nil ? nil : target?.macAppInstaller,
+                                      ready: { [weak target] in target?.readyForMacApp ?? false },
+                                      previewOnly: b.previewOnly, replacing: id)
                 // the new try takes the old card's place; one that stood in the other chat leaves it there
                 // (it still counts as a try of the new one, which names it)
-                if begun, mac !== shared, !mac.builds.contains(where: { $0.id == id }) { shared.discardBuilds([id]) }
+                if begun, mac !== shared, !mac.builds.contains(where: { $0.id == id }) { shared.triedElsewhere(id) }
                 return begun
             }
             if let (phone, number) = mission(id) {
@@ -1082,6 +1097,8 @@ struct MacConversation: View {
             s.notice = chat.notice
             s.chatGPT = nil
         }
+        // who answers, by name, in the chat itself (a phone that is saved and only away is not "not paired")
+        if host.saved.phones.isEmpty { s.answeredBy = MacLocalChatCopy.under(local: localAnswers) }
         return s
     }
 
@@ -1124,6 +1141,7 @@ struct MacConversation: View {
 
     private var actions: ConversationActions {
         var a = ConversationActions()
+        a.whyNot = { chat.notice }
         a.send = { chat.send($0) }
         a.startSystemMission = { chat.send($0.planMessage) }
         a.sendImages = { chat.send($0, images: $1) }
@@ -1154,6 +1172,11 @@ struct MacConversation: View {
         a.addModel = { if chat.status == .signIn { chat.signIn() } else { pair() } }
         if chat.status == .signIn { a.fix = ChatGPTBrowser.fix(for: chat) }
         if localAnswers { a.fix = localWait?.fix }
+        if localAnswers {
+            // Inkling only talks: a mission waits for ChatGPT. Someone who chose both can sign in (then ChatGPT
+            // answers here and the mission starts); someone who chose local alone has no key that would change it.
+            a.missionBlock = (MacLocalChatCopy.needsChatGPT, chat.status == .signIn ? ChatGPTBrowser.fix(for: chat) : nil)
+        }
         if chat.canStopReply { a.stop = { chat.stopReply() } }
         return a
     }

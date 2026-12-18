@@ -204,14 +204,18 @@ struct AgentShell<PhonePage: View>: View {
     private var handOff: BuildHandOffContext {
         let made = PreviewScreen.requested != nil || Snapshot.directory != nil
         return BuildHandOffContext(decision: made ? nil : host.buildHandOff, panelOpen: panelShown,
-                                   onPhone: host.shownPhone?.isEmulator == false, act: installWaiting)
+                                   onPhone: host.shownPhone?.isEmulator == false, act: { installWaiting() },
+                                   previewOnlyDecision: made ? nil : host.previewOnlyHandOff,
+                                   previewOnlyAct: { installWaiting(previewOnly: true) })
     }
 
     /// The key under a build that waits to be installed. It asks for the hand-off (which installs when Preview is
     /// ready), and otherwise changes the one thing that stands in the way. Nothing here waits or tries again:
     /// the install follows from Preview becoming ready (HostModel.handOffWaitingBuilds).
-    private func installWaiting() {
-        let decision = host.handOffWaitingBuilds()
+    /// `previewOnly`: the build is for Preview alone, so the key is about Preview also while a phone is shown.
+    private func installWaiting(previewOnly: Bool = false) {
+        let shown = host.handOffWaitingBuilds()
+        let decision = previewOnly ? host.previewOnlyHandOff : shown
         switch BuildHandOff.remedy(decision, panelOpen: panelShown) {
         case .install:
             if host.shownPhone?.isEmulator != false { revealPhonePanel() }
@@ -440,6 +444,9 @@ struct AgentShell<PhonePage: View>: View {
         .onChange(of: state.canCompose) { _, ready in
             if ready && !firstTurnFailed { sendFirstTurn() }
         }
+        .onChange(of: actions.missionBlock == nil) { _, free in
+            if free && !firstTurnFailed { sendFirstTurn() }
+        }
         .alert("Couldn’t start this build again", isPresented: $retryProblem) {
             Button("OK", role: .cancel) {}
         } message: { Text("Check the original device and agent connection, then try again.") }
@@ -577,11 +584,16 @@ struct AgentShell<PhonePage: View>: View {
                         HStack(spacing: 12) {
                             VStack(alignment: .leading, spacing: 5) {
                                 Text(request.title).font(Violet.text(15).weight(.medium))
-                                Text(firstTurnFailed ? "The agent couldn’t start. Check your connection." : state.composeHint)
+                                Text(FirstTurnBanner.says(blocked: missionBlock(request)?.reason, failed: firstTurnFailed,
+                                                          canCompose: state.canCompose, hint: state.composeHint))
                                     .font(Violet.text(13)).foregroundStyle(Violet.inkSoft)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
                             Spacer()
-                            if let fix = actions.fix {
+                            if let block = missionBlock(request), state.canCompose {
+                                // (no key when none would change it: the sentence stands alone)
+                                if let fix = block.fix { Button(fix.label, action: fix.run).buttonStyle(Pill(kind: .dark)) }
+                            } else if let fix = actions.fix {
                                 Button(fix.label, action: fix.run).buttonStyle(Pill(kind: .dark))
                             } else if state.canCompose {
                                 Button("Try again", action: sendFirstTurn).buttonStyle(Pill(kind: .dark))
@@ -879,8 +891,17 @@ struct AgentShell<PhonePage: View>: View {
         sendFirstTurn()
     }
 
+    /// why this first turn cannot start here, when it is a mission and missions cannot
+    private func missionBlock(_ turn: FirstTurn) -> (reason: String, fix: (label: String, run: () -> Void)?)? {
+        if case .mission = turn { return actions.missionBlock }
+        return nil
+    }
+
     private func sendFirstTurn() {
         guard let turn = waitingForAgent, state.canCompose else { return }
+        // a mission that cannot be started here (Inkling answers, and only talks) waits under its banner, which
+        // says why; it starts by itself when that changes
+        if case .mission = turn, actions.missionBlock != nil { return }
         waitingForAgent = nil
         let started: Bool
         switch turn {

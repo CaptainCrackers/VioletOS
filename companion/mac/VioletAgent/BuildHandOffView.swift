@@ -13,6 +13,20 @@ struct BuildHandOffContext {
     var onPhone = false
     /// the key was pressed: install, or change what stands in the way
     var act: () -> Void = {}
+    /// the same for an app made for Preview alone, which a phone never gets (BuildHandOff.decidePreviewOnly)
+    var previewOnlyDecision: BuildHandOff.Decision?
+    var previewOnlyAct: () -> Void = {}
+
+    /// The hand-off as one build reads it: an app made for Preview alone is answered by Preview's state, also
+    /// while the device shown is a phone.
+    func about(_ build: BuildCardState) -> BuildHandOffContext {
+        guard build.previewOnly, onPhone else { return self }
+        var mine = self
+        mine.decision = previewOnlyDecision
+        mine.onPhone = false
+        mine.act = previewOnlyAct
+        return mine
+    }
 
     var remedy: BuildHandOff.Remedy { decision.map { BuildHandOff.remedy($0, panelOpen: panelOpen) } ?? .none }
     var label: String? { BuildHandOff.label(remedy, onPhone: onPhone) }
@@ -21,7 +35,8 @@ struct BuildHandOffContext {
     /// Where a build stands, for its row and its page: for one that waits, in the words of the decision.
     func stage(_ builder: BuilderSummary) -> String {
         guard builder.build.waitsToInstall else { return builder.stage }
-        return BuildHandOff.waiting(decision, onPhone: onPhone)
+        let own = about(builder.build)
+        return BuildHandOff.waiting(own.decision, onPhone: own.onPhone)
     }
 }
 

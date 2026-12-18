@@ -49,7 +49,8 @@ struct BuilderView: View {
                 .padding(.bottom, 20)
                 // checked and not installed yet: why, in a sentence (the key below does what can be done about it)
                 if build.waitsToInstall {
-                    WaitingToInstallReason(size: 13.5).frame(maxWidth: Self.measure, alignment: .leading).padding(.bottom, 14)
+                    WaitingToInstallReason(size: 13.5).environment(\.buildHandOff, handOff.about(build))
+                        .frame(maxWidth: Self.measure, alignment: .leading).padding(.bottom, 14)
                 }
                 BuildPanel(build: build, workspace: builder.sourceWorkspace)
                 if builder.isOfflineCached { Text("Currently offline").foregroundStyle(Violet.inkSoft) }
@@ -66,7 +67,7 @@ struct BuilderView: View {
                             .help("Open on \(originLabel)")
                         } else if build.waitsToInstall {
                             // installs it, or changes what stands in the way; no key when neither can be done
-                            WaitingToInstallKey()
+                            WaitingToInstallKey().environment(\.buildHandOff, handOff.about(build))
                         } else if !build.superseded {
                             ShowPreviewKey()
                         }

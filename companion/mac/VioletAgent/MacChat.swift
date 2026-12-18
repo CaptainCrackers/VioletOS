@@ -582,6 +582,8 @@ final class MacChat: ObservableObject {
         if answersLocally {
             // Inkling on this Mac reads words only: a message with a picture stays in the composer, and why is said
             guard images.isEmpty else { problem = MacLocalChatCopy.wordsOnly; return false }
+            // a mission's plan is ChatGPT's to make: Inkling would only talk about it, under the mission's banner
+            guard message.missionContext == nil else { problem = MacLocalChatCopy.needsChatGPT; return false }
             return sendLocal(text)
         }
         guard decision.canSend else { return false }
@@ -1021,6 +1023,8 @@ final class MacChat: ObservableObject {
         /// a later build of the same app is done: the folder this one was written in is gone, and it is not put on
         /// a phone after the newer one
         var superseded = false
+        /// tried again in another chat (the device's own), which shows the new try: this one has no card here
+        var triedElsewhere = false
     }
 
     @Published private(set) var builds: [MacBuild] = [] { didSet { itemsCache = nil } }
@@ -1044,8 +1048,14 @@ final class MacChat: ObservableObject {
     /// A mission goes straight to the writer. Record its visible turn for future follow-ups,
     /// without also asking the conversational model for a second build proposal.
     @discardableResult
+    /// `ready`: whether the device `install` puts it on can take it now (nil: it can). Asked once, when the app is
+    /// checked: on a device that is not ready the app waits like one made with no device, and the hand-off
+    /// installs it (HostModel.handOffWaitingBuilds).
     func build(title: String, brief: String, phoneKey: String? = nil, install: Installer? = nil,
+               ready: (() -> Bool)? = nil,
                previewOnly: Bool = false, missionRequest: String? = nil, replacing: String? = nil) -> Bool {
+        // Inkling answers here and ChatGPT is not asked: nothing is written (and no request is put in the chat)
+        if answersLocally { problem = MacLocalChatCopy.needsChatGPT; return false }
         let name = Self.normalizedAppSlug(from: title)
         // Red-Team #9: dedupe active builds by normalized package slug + target workspace/phoneKey.
         guard !builds.contains(where: {
@@ -1079,6 +1089,7 @@ final class MacChat: ObservableObject {
         )
         builds.append(b)
         installers[id] = install
+        installReady[id] = ready
         made.insert(folder.lastPathComponent)
 
         let template = AppDelegate.shared.workspaceTemplate
@@ -1372,9 +1383,9 @@ final class MacChat: ObservableObject {
             b.detail = ""
             b.builtBinary = installBinaryURL
         }
-        guard let install = installers[id] else {
-            // nothing here to put it on: it waits, and whoever owns the devices is told once (HostModel hands it
-            // over when Preview is ready; see BuildHandOff)
+        guard let install = installers[id], installReady[id]?() != false else {
+            // nothing here to put it on, or its device is not ready: it waits, and whoever owns the devices is told
+            // once (HostModel hands it over when Preview is ready; see BuildHandOff)
             updateBuild(id) { $0.status = .done; $0.position = 3 }
             onBuildWaiting?()
             return
@@ -1421,6 +1432,8 @@ final class MacChat: ObservableObject {
         return lines.joined(separator: "\n")
     }
 
+    /// whether the device a build's installer puts it on can take it now (none kept: it can)
+    private var installReady: [String: () -> Bool] = [:]
     private var handed: Set<String> = []
     private var inFlightHandOff: Set<String> = [] { didSet { itemsCache = nil } }
 
@@ -1617,6 +1630,7 @@ final class MacChat: ObservableObject {
         guard !sending else { return }
         made.remove(folder.lastPathComponent)
         installers[b.id] = nil
+        installReady[b.id] = nil
         pendingCode[b.id] = nil
         seen[b.id] = nil
         DispatchQueue.global(qos: .utility).async { try? FileManager.default.removeItem(at: folder) }
@@ -1626,6 +1640,14 @@ final class MacChat: ObservableObject {
     /// the folders they were written in go. Only builds that failed or were stopped.
     func discardBuilds(_ ids: [String]) {
         for b in builds where ids.contains(b.id) && (b.status == .failed || b.status == .stopped) { discard(b) }
+    }
+
+    /// A build that failed or was stopped here was tried again in another chat (the device's own, which can install
+    /// it): its card leaves this chat, so the new try stands alone, and its folder goes.
+    func triedElsewhere(_ id: String) {
+        guard let b = builds.first(where: { $0.id == id }), b.status == .failed || b.status == .stopped else { return }
+        updateBuild(id) { $0.triedElsewhere = true }
+        discard(b)
     }
 
     /// A build that is done takes the place of the earlier ones of the same app for the same phone (or for none yet):
@@ -1710,7 +1732,7 @@ final class MacChat: ObservableObject {
         }
         let replaces = Dictionary(builds.compactMap { b in b.replaces.map { (b.id, $0) } }, uniquingKeysWith: { a, _ in a })
         let superseded = Set(replaces.values)
-        for b in scopedBuilds where !superseded.contains(b.id) {
+        for b in scopedBuilds where !superseded.contains(b.id) && !b.triedElsewhere {
             let active = b.status == .running || b.status == .queued
             var card = BuildCardState(title: b.title, status: b.status, position: b.position, detail: b.detail, steps: b.steps,
                                       seconds: active ? nil : (b.ended ?? Date()).timeIntervalSince(b.started),
@@ -1723,6 +1745,7 @@ final class MacChat: ObservableObject {
             card.appName = b.name
             card.macPlan = true
             card.deviceID = b.phoneKey
+            card.previewOnly = b.previewOnly
             card.earlier = YourAppsCatalog.earlierTries(of: b.id, replaces: replaces)
             // the checked app, as ./build wrote it (the program with its manifest): one file a friend can install
             let built = b.builtBinary ?? b.folder.appendingPathComponent("target/python/\(b.name)")

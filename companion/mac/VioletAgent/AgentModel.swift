@@ -38,6 +38,19 @@ final class AgentModel: ObservableObject {
         }
     }
 
+    /// Whether an app checked on this Mac can be installed on this device now, by the hand-off's own rule
+    /// (BuildHandOff.decide). When it cannot, the app waits and the hand-off installs it.
+    var readyForMacApp: Bool {
+        var facts = BuildHandOff.Facts()
+        facts.target = phone?.key
+        facts.targetIsEmulator = phone?.isEmulator == true
+        facts.online = online
+        facts.helloDone = phoneHelloDone
+        facts.attached = facts.targetIsEmulator && Emulator.shared.ramInspector.isAttached
+        if case .ready = BuildHandOff.decide(facts) { return true }
+        return false
+    }
+
     private func syncTypedChat(_ lines: [MacChat.Line]) {
         let source = ConversationLedger.sourceKey(for: self)
         ChatStore.of(self).syncSource(key: source + ":typed", lines: lines.map { $0.source(source) })

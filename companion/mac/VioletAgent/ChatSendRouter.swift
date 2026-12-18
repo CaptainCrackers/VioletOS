@@ -624,6 +624,30 @@ enum AgentActivity {
 /// Stable build stages, in the same order on the build page and in conversation.
 /// The chat that the New app key starts: it opens with one canned ask. Pressed again while the owner has said
 /// nothing else there, the key leads back to that chat, not to another one like it.
+/// What stands under the composer when a message that was let through did not go after all. The window was drawn
+/// before the send, so the notice it holds is from before it: the reason the chat gives now comes first.
+enum SendRefusal {
+    /// `fresh`: what the chat says now, read after the refusal. `notice`, `hint`: as the window was last drawn.
+    static func says(fresh: String?, notice: String?, canCompose: Bool, hint: String) -> String {
+        func said(_ text: String?) -> String? {
+            let t = (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return t.isEmpty ? nil : t
+        }
+        return said(fresh) ?? said(canCompose ? notice : hint) ?? ChatSendRouter.defaultBlockedReason
+    }
+}
+
+/// The banner over a chat whose first turn (a mission, New app) has not gone yet: what it says.
+enum FirstTurnBanner {
+    static let couldNotStart = "The agent couldn’t start. Check your connection."
+    /// `blocked`: why this turn cannot start here at all (a mission where Inkling answers). It is said once the
+    /// composer is ready; until then the composer's own reason stands (the models are still starting).
+    static func says(blocked: String?, failed: Bool, canCompose: Bool, hint: String) -> String {
+        if let blocked, canCompose { return blocked }
+        return failed ? couldNotStart : hint
+    }
+}
+
 enum NewAppChat {
     static let ask = "Help me create a new app. Ask me one question at a time."
     /// `said`: the owner's own messages in the current chat, in order. `made`: it holds a build, a proposal or an

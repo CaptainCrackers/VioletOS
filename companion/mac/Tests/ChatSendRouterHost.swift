@@ -74,6 +74,24 @@ enum ChatSendRouterHost {
         precondition(!NewAppChat.untouched(said: [NewAppChat.ask, "A timer"], made: false), "the owner answered: it is theirs")
         precondition(!NewAppChat.untouched(said: ["Hello", NewAppChat.ask], made: false))
         precondition(!NewAppChat.untouched(said: [NewAppChat.ask], made: true), "something was made in it")
+        // a message refused after it was let through: the reason the chat gives now, not the notice drawn before it
+        let pictures = "Inkling on this Mac reads words, not pictures. Take the picture out and send again."
+        precondition(SendRefusal.says(fresh: pictures, notice: nil, canCompose: true, hint: "") == pictures)
+        precondition(SendRefusal.says(fresh: pictures, notice: "An older notice.", canCompose: true, hint: "") == pictures,
+                     "what was drawn before the send does not hide why")
+        precondition(SendRefusal.says(fresh: nil, notice: "An older notice.", canCompose: true, hint: "") == "An older notice.")
+        precondition(SendRefusal.says(fresh: " ", notice: nil, canCompose: false, hint: "Sign in first.") == "Sign in first.")
+        precondition(SendRefusal.says(fresh: nil, notice: nil, canCompose: true, hint: "") == ChatSendRouter.defaultBlockedReason,
+                     "only with nothing said anywhere is it the general sentence")
+        // a mission taken on where it cannot start says why under its name, once the composer is ready
+        let talks = "Missions and writing apps need ChatGPT. Inkling on this Mac only talks."
+        precondition(FirstTurnBanner.says(blocked: talks, failed: false, canCompose: true, hint: "") == talks)
+        precondition(FirstTurnBanner.says(blocked: talks, failed: true, canCompose: true, hint: "") == talks,
+                     "it was never tried: it did not fail")
+        precondition(FirstTurnBanner.says(blocked: talks, failed: false, canCompose: false, hint: "Inkling is starting.") == "Inkling is starting.",
+                     "while the composer waits, its own reason stands")
+        precondition(FirstTurnBanner.says(blocked: nil, failed: true, canCompose: true, hint: "") == FirstTurnBanner.couldNotStart)
+        precondition(FirstTurnBanner.says(blocked: nil, failed: false, canCompose: false, hint: "Sign in to ChatGPT.") == "Sign in to ChatGPT.")
         // the keys under a page lead somewhere or are not there
         precondition(MissionPage.keys(page: 0, of: 1) == (false, nil), "one page: no keys")
         precondition(MissionPage.keys(page: 0, of: 3) == (false, "More missions"), "the first page has no way back")

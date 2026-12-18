@@ -87,6 +87,20 @@ enum BuildHandOff {
         }
     }
 
+    /// The same decision for an app made for Preview alone (a mission's): a phone is never where it goes, so while
+    /// the device shown is a phone the answer is Preview's own state on this Mac, and never "ready" (it is
+    /// installed once Preview is the device shown).
+    static func decidePreviewOnly(_ f: Facts) -> Decision {
+        guard f.target != nil, !f.targetIsEmulator else { return decide(f) }
+        var preview = f
+        preview.target = nil
+        preview.targetIsEmulator = true
+        preview.online = false
+        preview.attached = false
+        preview.helloDone = false
+        return decide(preview)
+    }
+
     /// Why a checked app is not installed yet, for its owner.
     static func sentence(_ wait: Wait) -> String {
         switch wait {

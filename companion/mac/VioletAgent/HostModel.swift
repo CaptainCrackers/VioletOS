@@ -969,6 +969,9 @@ final class HostModel: ObservableObject {
     /// Whether an app checked on this Mac can be installed now, or why not: what the build's card, its page, the
     /// Preview panel and the sidebar say. Set only by `handOffWaitingBuilds`.
     @Published private(set) var buildHandOff: BuildHandOff.Decision = .wait(.starting)
+    /// The same for an app made for Preview alone (a mission's), which a phone never gets: it differs from
+    /// `buildHandOff` only while the device shown is a phone. Set only by `handOffWaitingBuilds`.
+    @Published private(set) var previewOnlyHandOff: BuildHandOff.Decision = .wait(.starting)
 
     /// What the hand-off is decided from, read as it stands now.
     var handOffFacts: BuildHandOff.Facts {
@@ -1004,6 +1007,8 @@ final class HostModel: ObservableObject {
         let facts = handOffFacts
         let decision = BuildHandOff.decide(facts)
         if decision != buildHandOff { buildHandOff = decision }
+        let previewOnly = BuildHandOff.decidePreviewOnly(facts)
+        if previewOnly != previewOnlyHandOff { previewOnlyHandOff = previewOnly }
         MacChat.handOver(decision, shared: MacChat.shared, isPreview: facts.target != nil && facts.targetIsEmulator) { [tenants] key in
             tenants[key].map { ($0.typedChat, $0.macAppInstaller) }
         }

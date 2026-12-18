@@ -89,7 +89,7 @@ struct BuildCardState {
     var title: String, status: Status, position: Double, detail: String, steps: [String]
     var seconds: Double?, started: Date?, canStop = false, retryLabel: String?
     var code: String?, installed = true, appName: String?, file: URL?, deviceID: String?
-    var macPlan = false, waitsToInstall = false, superseded = false
+    var macPlan = false, waitsToInstall = false, superseded = false, previewOnly = false
     var earlier: [String] = []
 }
 struct ConversationItem {

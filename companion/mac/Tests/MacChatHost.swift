@@ -62,6 +62,8 @@ enum MacChatHost {
         handOffOnce()
         handOffFails()
         cardSurvivesSwap()
+        triedAgainInTheDevicesChat()
+        deviceNotReadyWaits()
         handOverFollowsTheDecision()
         anotherDevicesBuildStays()
         madeForPreviewAlone()
@@ -88,17 +90,21 @@ enum MacChatHost {
     /// Writes and checks an app in this chat (the fake ChatGPT answers with a source, the check passes) and
     /// returns the build's id once it has ended.
     private static func built(_ title: String, in c: MacChat, for phoneKey: String? = nil, previewOnly: Bool = false,
-                              line: UInt = #line) -> String {
+                              install: MacChat.Installer? = nil, ready: (() -> Bool)? = nil, replacing: String? = nil,
+                              until: (() -> Bool)? = nil, line: UInt = #line) -> String {
         let program = home.appendingPathComponent("built-\(UUID().uuidString)")
         try! Data("program".utf8).write(to: program)
         MacAppBuild.next = MacAppBuild.Built(ok: true, path: program.path, error: "")
         let before = Set(c.builds.map(\.id))
-        c.build(title: title, brief: "A small app for the test.", phoneKey: phoneKey, previewOnly: previewOnly)
+        c.build(title: title, brief: "A small app for the test.", phoneKey: phoneKey, install: install, ready: ready,
+                previewOnly: previewOnly, replacing: replacing)
         guard let id = c.builds.map(\.id).first(where: { !before.contains($0) }) else {
             check(false, "the build begins", line: line)
             return ""
         }
         wait("it is written and checked", line: line) {
+            // (`until`: one that is installed at once still runs when its device is asked)
+            if let until { return until() }
             let status = c.builds.first { $0.id == id }?.status
             return status != .running && status != .queued
         }
@@ -204,6 +210,67 @@ enum MacChatHost {
         device.newChat()
     }
 
+    /// Try again, pressed in the device's window on a build that stopped in the chat with no device: the new try is
+    /// the device's, and the old card leaves the window (it counts as a try of the new one).
+    private static func triedAgainInTheDevicesChat() {
+        let shared = chat("again-shared"), device = chat("again-device"), installs = Installs()
+        let key = String(repeating: "7e", count: 32)
+        func deviceWindow() -> [ConversationItem] {
+            BuildHandOff.deviceWindowItems(own: device.unifiedItems, shared: shared.unifiedItems)
+        }
+        func cards() -> [String] {
+            deviceWindow().compactMap { if case .build = $0.kind { return $0.id } else { return nil } }
+        }
+        check(shared.build(title: "Stopwatch", brief: "A small app for the test."), "it begins with no device")
+        let old = shared.builds.last!.id
+        shared.stopBuild(old)
+        same(build(old, in: shared).status, .stopped, "and is stopped")
+        same(cards(), [old], "the device's window shows its card")
+        // a waiting app is not a try that failed: it keeps its card
+        let waits = built("Sundial", in: shared)
+        shared.triedElsewhere(waits)
+        check(card(waits, in: shared.unifiedItems)?.waitsToInstall == true, "an app that waits is not taken away")
+        let new = built("Stopwatch", in: device, for: key, install: installs.installer, replacing: old) { installs.asked == ["stopwatch"] }
+        shared.triedElsewhere(old)
+        same(cards().sorted(), [new, waits].sorted(), "the old card is gone: the new try stands in its place")
+        check(card(old, in: shared.unifiedItems) == nil, "also in the chat it was begun in")
+        same(card(new, in: deviceWindow())?.earlier, [old], "it still counts as a try of the new one")
+        installs.answer(true)
+        wait("the new try is installed") { build(new, in: device).installed }
+        same(cards().sorted(), [new, waits].sorted(), "and nothing comes back")
+        shared.handOff(installs.installer, phoneKey: key)
+        same(installs.asked, ["stopwatch", "sundial"], "the app that waited is still handed over")
+        installs.answer(true)
+        settle()
+    }
+
+    /// A build begun in a device's window while that device is not ready (Preview off, or failed to start) does
+    /// not fail when it is checked: it waits like one made with no device, and the hand-off installs it.
+    private static func deviceNotReadyWaits() {
+        let c = chat("not-ready"), installs = Installs()
+        let key = String(repeating: "9f", count: 32)
+        var told = 0, ready = false
+        c.onBuildWaiting = { told += 1 }
+        let id = built("Metronome", in: c, for: key, install: installs.installer, ready: { ready })
+        same(installs.asked, [], "the device is not asked while it is not ready")
+        same(build(id, in: c).status, .done, "it is checked, not failed")
+        check(card(id, in: c.unifiedItems)?.waitsToInstall == true, "and its card says that it waits")
+        same(told, 1, "whoever hands it over is told once")
+        MacChat.handOver(.wait(.previewOff), shared: c) { _ in (c, installs.installer) }
+        same(installs.asked, [], "Preview is off: nothing is installed")
+        ready = true
+        MacChat.handOver(.ready(key), shared: c, isPreview: true) { _ in (c, installs.installer) }
+        same(installs.asked, ["metronome"], "ready: the hand-off installs it")
+        installs.answer(true)
+        wait("it is installed") { build(id, in: c).installed }
+        // a device that is ready when the app is checked gets it at once, as before
+        let direct = built("Tuner", in: c, for: key, install: installs.installer, ready: { true }) { installs.asked.count == 2 }
+        same(installs.asked, ["metronome", "tuner"], "a ready device is asked directly")
+        installs.answer(true)
+        wait("it is installed") { build(direct, in: c).installed }
+        same(told, 1, "and nothing waited for it")
+    }
+
     /// What HostModel does with a decision: ready installs what waits in the chat with no device and in the
     /// device's own chat, once, on that device; any wait installs nothing.
     private static func handOverFollowsTheDecision() {
@@ -255,6 +322,25 @@ enum MacChatHost {
         same(installs.asked, ["compass"], "Preview gets it")
         installs.answer(true)
         wait("it is installed in Preview") { build(id, in: again).installed }
+        check(card(id, in: again.unifiedItems)?.previewOnly == true, "its card knows it is for Preview alone")
+        // while a phone is the device shown, such an app is answered by Preview's state, never by the phone's
+        var phone = BuildHandOff.Facts()
+        phone.target = key
+        phone.targetIsEmulator = false
+        phone.online = true
+        phone.preview = .none
+        same(BuildHandOff.decide(phone), .ready(key), "the phone is ready for its own apps")
+        same(BuildHandOff.decidePreviewOnly(phone), .wait(.noPreview), "an app for Preview alone waits for Preview")
+        same(BuildHandOff.label(BuildHandOff.remedy(.wait(.noPreview), panelOpen: true)), nil, "with no key that would do nothing")
+        phone.preview = .off
+        same(BuildHandOff.decidePreviewOnly(phone), .wait(.previewOff), "Preview is off: that is why")
+        same(BuildHandOff.label(BuildHandOff.remedy(BuildHandOff.decidePreviewOnly(phone), panelOpen: true)), "Start Preview", "and the key starts it")
+        phone.online = false
+        same(BuildHandOff.decidePreviewOnly(phone), .wait(.previewOff), "never \"waiting for your phone\"")
+        var preview = phone
+        preview.targetIsEmulator = true
+        preview.online = true
+        same(BuildHandOff.decidePreviewOnly(preview), .ready(key), "with Preview shown it is the same decision")
         // the words a row, a status line and a plan's last step use come from the same decision
         same(BuildHandOff.waiting(.wait(.starting)), "Waiting for Preview", "it waits for Preview")
         same(BuildHandOff.waiting(.wait(.phoneAway), onPhone: true), "Waiting for your phone", "or for the phone, when that is the device")
@@ -532,10 +618,23 @@ enum MacChatHost {
         settle()
         check(c.lines.isEmpty, "and stays so")
 
+        let calls = server.calls.count
         // a picture is not Inkling's to read: the message stays with its writer, and one sentence says why
         check(!c.send("What is in this?", images: ["/tmp/a-picture.png"]), "a message with a picture does not go")
         check(c.lines.isEmpty && !c.inTurn, "nothing of it is in the chat")
         same(c.notice, MacLocalChatCopy.wordsOnly, "it says why")
+
+        // a mission's plan and an app are ChatGPT's to write: with Inkling neither is started, and one sentence says why
+        let mission = QueuedMessage(text: "Build File Safety (mission #42).", missionContext: "Reference only")
+        check(!c.send(mission), "a mission is not sent to Inkling")
+        check(c.lines.isEmpty && !c.inTurn, "nothing of it is in the chat")
+        same(c.notice, MacLocalChatCopy.needsChatGPT, "it says why")
+        check(!c.build(title: "Sample Chopper", brief: "Slice audio", previewOnly: true, missionRequest: "Build Sample Chopper."),
+              "an app is not written while Inkling answers")
+        check(c.lines.isEmpty && c.builds.isEmpty, "no request and no card are left in the chat")
+        same(c.notice, MacLocalChatCopy.needsChatGPT, "and the same sentence says why")
+        same(server.calls.count, calls, "Inkling was asked for neither")
+        same(asked(), [], "nor was ChatGPT")
 
         // the choice changed (ChatGPT connected, for an owner who chose both): the next message is ChatGPT's again
         local = false
