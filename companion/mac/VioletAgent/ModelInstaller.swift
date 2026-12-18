@@ -638,7 +638,8 @@ enum ModelRemovalStops {
     /// Inkling starts only beside Speech on the local backend, so there Remove Speech stops it too:
     /// it must not go on showing Ready and answering while the app says it will not start.
     static func phone(_ unit: ModelInstallUnit, _ phone: Phone) -> [ModelRemovalStop] {
-        let inklingStops = unit == .inkling || phone.backend == .local
+        // Inkling runs without the speech weights: only removing Inkling stops it.
+        let inklingStops = unit == .inkling
         var out: [ModelRemovalStop] = []
         // First, while the voice server still runs and can be told the build is over.
         if inklingStops && phone.buildingWithInkling { out.append(.build) }
@@ -655,7 +656,7 @@ enum ModelRemovalStops {
     /// own after the phones' and before anything is deleted. Removing Speech stops Inkling too: the app says
     /// Inkling does not run without Speech.
     static func host(_ unit: ModelInstallUnit) -> [ModelRemovalStop] {
-        unit == .speechStack ? [.pauseLocalSetup, .phones, .inklingServer, .speechDaemon]
+        unit == .speechStack ? [.pauseLocalSetup, .phones, .speechDaemon]
                              : [.pauseLocalSetup, .phones, .inklingServer]
     }
 }
@@ -697,10 +698,7 @@ enum ModelRemovalCopy {
         case .speechStack:
             // Inkling starts only beside Speech (MacLocalModels.startAnswer).
             let voice = facts.voiceCarriesOn ? "Local voice will not run" : "Violet will not hear you or speak"
-            stops = facts.buildInProgress ? voice + ", and the app Inkling is building stops."
-                : facts.inklingInstalled ? (facts.voiceCarriesOn ? "Local voice and Inkling will not run."
-                                                                  : voice + ", and Inkling will not run.")
-                : voice + "."
+            stops = voice + "."
         case .inkling:
             stops = facts.buildInProgress ? "Local chat stops, and so does the app being built now."
                 : "Local chat and local app builds stop."
@@ -714,8 +712,6 @@ enum ModelRemovalCopy {
         let freed = plan.flatMap { size($0.bytes) }
         var out = ["This removes \(name)" + (freed.map { " and frees \($0)." } ?? " from this Mac."), speechStops]
         // Inkling starts only beside Speech (MacLocalModels.startAnswer).
-        if facts.buildInProgress { out.append("Inkling stops too, and so does the app it is building.") }
-        else if facts.inklingInstalled { out.append("Inkling stops too.") }
         return out.joined(separator: " ")
     }
 
@@ -999,6 +995,10 @@ enum ModelInstallCatalog {
     // Decimal bytes. Progress reported by installers takes precedence over estimates.
     static let estimatedInklingBytes: Int64 = 17_335_000_000
     static let estimatedSpeechBytes: Int64 = 3_900_000_000
+    /// The shared Python environment Speech and Inkling both start from: part of Speech's figure above.
+    static let estimatedEnvironmentBytes: Int64 = 600_000_000
+    /// Speech's weights alone, without the environment.
+    static let estimatedSpeechWeightsBytes: Int64 = estimatedSpeechBytes - estimatedEnvironmentBytes
     /// the two together, from the same bytes, so a total never disagrees with its parts
     static let downloadSize = String(format: "%.1f GB", Double(estimatedInklingBytes + estimatedSpeechBytes) / 1_000_000_000)
 
@@ -1378,6 +1378,13 @@ final class LiveModelInstallExecutor: ModelInstallExecutor, @unchecked Sendable 
             try? fm.removeItem(at: progressFile.appendingPathExtension("tmp"))
         }
 
+        // The Python environment is its own step: Speech's setup makes it on the way to the weights,
+        // and Inkling, which starts from it but needs no speech weights, makes it here first.
+        if unit == .inkling, let failure = prepareEnvironment(config: config, token: token, progressFile: progressFile,
+                                                              logFile: logFile, onEvent: onEvent) {
+            return failure
+        }
+
         let executablePath: String
         let arguments: [String]
         let overrides: [String: String]
@@ -1439,6 +1446,55 @@ final class LiveModelInstallExecutor: ModelInstallExecutor, @unchecked Sendable 
             logTail: logTail
         )
         return .failed(message: classified.message, resumable: classified.resumable || hasResumablePartialData(unit: unit))
+    }
+
+    /// Makes or refreshes the shared Python environment without any speech weights. An environment made for
+    /// Inkling alone carries the kept-for-Inkling record, so Remove Inkling takes it and Settings reads
+    /// Speech as not installed; a later speech download makes it Speech's.
+    private func prepareEnvironment(
+        config: Configuration,
+        token: ProcessCancelToken,
+        progressFile: URL,
+        logFile: URL,
+        onEvent: @escaping @Sendable (ModelInstallEvent) -> Void
+    ) -> ModelInstallOutcome? {
+        guard let python = SpeechSetupPython.executable(repo: config.repo, support: config.support,
+            bundleURL: config.bundleURL, environment: config.environment) else {
+            return .failed(message: SpeechSetupPython.unavailableMessage, resumable: false)
+        }
+        let env = config.voiceEnvironmentTarget
+        let result = runProcess(
+            executable: "/bin/bash",
+            arguments: [config.repo.appendingPathComponent("companion/mac/voice/setup.sh").path],
+            logFile: logFile,
+            append: false,
+            environment: sanitizedEnvironment(overrides: [
+                "VIOLET_MODEL_PROGRESS_PATH": progressFile.path,
+                "VOICE_ENV": env.path,
+                "VOICE_PYTHON": python,
+                "VIOLET_ENVIRONMENT_ONLY": "1",
+            ]),
+            progressFile: progressFile,
+            unit: .inkling,
+            token: token,
+            onEvent: onEvent
+        )
+        if token.isCancelled || result.exitCode == 130 || result.exitCode == 143 {
+            return .cancelled(resumable: hasResumablePartialData(unit: .inkling))
+        }
+        guard result.exitCode == 0 else {
+            return .failed(message: "Violet Agent could not set up the local Python tools Inkling runs on. Try again.", resumable: false)
+        }
+        let fm = FileManager.default
+        let speechOwns = fm.fileExists(atPath: env.appendingPathComponent(ModelAssetRemover.speechMarker).path)
+            || fm.fileExists(atPath: config.support.appendingPathComponent(ModelAssetRemover.speechRecord).path)
+        if !speechOwns {
+            let fd = open(env.appendingPathComponent(ModelAssetRemover.keptForInklingRecord).path,
+                          O_CREAT | O_WRONLY | O_NOFOLLOW, mode_t(0o600))
+            if fd >= 0 { close(fd) }
+        }
+        try? fm.removeItem(at: progressFile)
+        return nil
     }
 
     private func runProcess(

@@ -54,8 +54,8 @@ struct MacLocalModelsHost {
         check(answer(.speechStack) == .start("Loading the voice models on this Mac…"), "Start Speech loads it here")
         check(answer(.inkling, inkling: false) == .refuse("Install Inkling 2 Mini to start it."), "Inkling not installed")
         check(answer(.speechStack, speech: false) == .refuse("Install the voice models to start them."), "Speech not installed")
-        check(answer(.inkling, speech: false) == .refuse("Install the voice models to start them."),
-              "Inkling does not run without Speech, as the removal says")
+        check(answer(.inkling, speech: false) == .start("Starting Inkling 2 Mini on this Mac…"),
+              "Speech removed, Inkling installed: Inkling is startable")
         check(answer(.speechStack, inkling: false).starts, "Speech does not wait for Inkling")
         check(!answer(.inkling, enabled: false).starts && !answer(.speechStack, enabled: false).starts, "a run with them switched off")
         // under the memory floor the button is allowed: the rule takes no memory at all, and a failure says why
@@ -135,8 +135,8 @@ struct MacLocalModelsHost {
 
         // removal: the Mac's own stops are in the list, after the phones' and before the shared process
         check(ModelRemovalStops.host(.inkling) == [.pauseLocalSetup, .phones, .inklingServer], "Remove Inkling stops the Mac's place at its server")
-        check(ModelRemovalStops.host(.speechStack) == [.pauseLocalSetup, .phones, .inklingServer, .speechDaemon],
-              "Remove Speech stops the Mac's Inkling too, then the speech models")
+        check(ModelRemovalStops.host(.speechStack) == [.pauseLocalSetup, .phones, .speechDaemon],
+              "Remove Speech leaves the Mac's Inkling running")
         // (that a removal checks, then stops, then deletes, then settles is Tests/ModelRemovalHost.swift's)
         // the stops themselves, as HostModel carries them out: which, and in what order
         final class Stops: MacModelStopping {
@@ -154,7 +154,7 @@ struct MacLocalModelsHost {
               "Remove Inkling: the phones leave, then the Mac leaves its server; Speech is untouched: \(stops.did)")
         stops = Stops()
         MacModelStops.removal(of: .speechStack, on: stops)
-        check(stops.did == ["pause setup", "phones stop speechStack", "mac inkling", "mac speech loader", "speech process"],
+        check(stops.did == ["pause setup", "phones stop speechStack", "mac speech loader", "speech process"],
               "Remove Speech: phones, the Mac's Inkling, the Mac's loader, and the shared process last: \(stops.did)")
         stops = Stops()
         MacModelStops.quit(on: stops)

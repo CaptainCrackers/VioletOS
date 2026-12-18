@@ -44,8 +44,11 @@ final class Onboarding: ObservableObject {
     /// this Mac's memory in GB, as the choice screen says it
     let memoryGB: Int
     let fixture: OnboardingFixture
-    /// starts the local models' install (the host's)
-    var startLocalInstall: () -> Void = {}
+    /// starts the install of what setup asked for (the host's)
+    var startInstall: (Set<ModelInstallUnit>) -> Void = { _ in }
+    /// the owner's ticks on the setup screen (nil: as SetupPlan.defaults has it)
+    @Published var voiceTick: Bool?
+    @Published var brainPick: SetupPlan.Brain?
     var selectConversationAssistant: (ModelPath?) -> Void = { _ in }
     private let store: OnboardingStore
     private let facts: () -> MacFacts
@@ -98,12 +101,22 @@ final class Onboarding: ObservableObject {
 
     /// Setup ends: the choice is kept, the local models start arriving if they were chosen, and the app opens on
     /// a new chat with Preview beside it (pairing waits behind the banner at the top). No path (nil) is "set up later" with nothing to choose from.
-    func complete(_ path: ModelPath?) {
+    /// `installs` nil: what the path alone asks for (both local models with Local or Both).
+    func complete(_ path: ModelPath?, voice: Bool? = nil, installs: Set<ModelInstallUnit>? = nil) {
         selectConversationAssistant(path)
-        change { $0.path = path; $0.done = true }
+        change { $0.path = path; $0.done = true; if let voice { $0.voice = voice } }
         needed = false
         ShellRouter.shared.pending = OnboardingRecord.firstPage == .newChat ? .emulator : .violetTab
-        if path?.wantsLocal == true { startLocalInstall() }
+        let units = installs ?? (path?.wantsLocal == true ? Set(ModelInstallUnit.allCases) : [])
+        if !units.isEmpty { startInstall(units) }
+    }
+
+    /// The setup screen's ticks as they stand on this Mac.
+    func plan(chatGPT: ChatGPTState) -> SetupPlan {
+        var plan = SetupPlan.defaults(mac: mac, chatGPT: chatGPT)
+        if let voiceTick { plan.voice = voiceTick }
+        if let brainPick { plan.pick(brainPick) }
+        return plan
     }
 
     /// The owner closed the connect banner: kept for this profile.
@@ -124,9 +137,10 @@ final class Onboarding: ObservableObject {
 
     /// A local install was asked for (at setup, or in Settings → Models). On a Mac that cannot run the local
     /// models, an install from Settings leaves a ChatGPT choice as it is, so the chat keeps asking ChatGPT.
-    func requestedLocal() {
+    /// Speech alone (Voice with ChatGPT as the brain) leaves the choice as it is.
+    func requestedLocal(_ units: Set<ModelInstallUnit> = Set(ModelInstallUnit.allCases)) {
         guard record.done, record.path != nil else { return }
-        let runs = !tooSmallForLocal
+        let runs = !tooSmallForLocal && units.contains(.inkling)
         change { if $0.path == .chatGPT, runs { $0.path = .both }; $0.localPaused = false }
     }
 
@@ -155,6 +169,7 @@ struct OnboardingView: View {
     @AppStorage("theme") private var theme: Theme = .aluminium
     /// the user asked to connect ChatGPT: setup ends when it is signed in
     @State private var connecting = false
+    /// the owner tried to untick Voice while Inkling is ticked: say why, until Inkling is touched
 
     private var chatGPT: ChatGPTState {
         if !MacChat.available { return .unavailable }
@@ -168,43 +183,59 @@ struct OnboardingView: View {
         }
     }
 
-    private var screen: OnboardingScreen {
-        let state = chatGPT
-        return OnboardingScreen(support: onboarding.support, chatGPT: state,
-                                pick: OnboardingScreen.resolve(onboarding.pick, support: onboarding.support, chatGPT: state),
-                                localInstalled: host.modelInstallSnapshot.localVoiceGroup.phase.isTerminalReady,
-                                memoryGB: onboarding.memoryGB)
-    }
+    private var plan: SetupPlan { onboarding.plan(chatGPT: chatGPT) }
 
     var body: some View {
-        let screen = screen
+        let plan = plan
         VStack(alignment: .leading, spacing: 0) {
-            Text("Choose your models")
-                .font(Violet.display(34)).tracking(-0.34).foregroundStyle(Violet.ink)
-                .accessibilityAddTraits(.isHeader)
-            VStack(spacing: Look.current == .studio ? 1 : 8) {
-                ForEach(ModelPath.allCases, id: \.self) { tile($0, screen) }
+            VStack(spacing: 10) {
+                Text(SetupPlan.title)
+                    .font(Violet.display(34)).tracking(-0.34).foregroundStyle(Violet.ink)
+                    .accessibilityAddTraits(.isHeader)
+                PhoneAndLaptopDoodle()
+                    .stroke(Violet.inkSoft, style: StrokeStyle(lineWidth: 1.4, lineCap: .round, lineJoin: .round))
+                    .frame(width: 150, height: 64)
+                    .accessibilityHidden(true)
+                Text(SetupPlan.subtitle).font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
             }
-            .padding(.top, 28)
-            // a sign-in that ended for a reason this Mac can name says so (another sign-in open, no browser)
-            message(screen.chatGPT == .didNotFinish
-                    ? chat.signInProblem.map { .init(text: $0, problem: true) } ?? screen.message : screen.message)
-                .padding(.top, 14)
-            HStack(spacing: 8) {
-                if screen.offersLater {
-                    Button("Set up later") { onboarding.complete(screen.laterPath) }
-                        .buttonStyle(.plain).font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
-                        .help("Open Violet Agent now and connect a model in Settings → Models")
+            .frame(maxWidth: .infinity)
+            HStack(alignment: .top, spacing: 12) {
+                column("Voice") {
+                    option(title: SetupPlan.voiceTitle, size: SetupPlan.voiceSize,
+                           line: plan.fitProblem(plan.voiceFit),
+                           what: SetupPlan.voiceWhat,
+                           on: plan.voiceOn, enabled: plan.voiceFit.ok && plan.chatGPT != .waiting,
+                           problem: !plan.voiceFit.ok) {
+                        onboarding.voiceTick = !plan.voiceOn
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(SetupPlan.speechModels, id: \.name) { model in
+                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                Text("•").foregroundStyle(Violet.inkFaint)
+                                (Text(model.name).foregroundStyle(Violet.ink) + Text(" – " + model.does).foregroundStyle(Violet.inkSoft))
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .font(Violet.text(12))
+                        }
+                    }
+                    .padding(.horizontal, 4)
                 }
-                Spacer()
-                Button(screen.primaryTitle) { press(screen) }
-                    .buttonStyle(Pill(kind: .dark, height: 34))
-                    .keyboardShortcut(screen.primary == .cancel ? .cancelAction : .defaultAction)
-                    .disabled(!screen.primaryEnabled)
+                column("Brain") {
+                    ForEach(SetupPlan.Brain.allCases, id: \.self) { brainCard(plan, $0) }
+                }
             }
-            .padding(.top, 14)
+            .padding(.top, 24)
+            HStack(spacing: 8) {
+                Text(plan.totalLine).font(Violet.text(12.5).monospacedDigit()).foregroundStyle(Violet.inkSoft)
+                Spacer()
+                Button("Continue") { finish(plan) }
+                    .buttonStyle(Pill(kind: .dark, height: 34))
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!plan.canContinue)
+            }
+            .padding(.top, 18)
         }
-        .frame(width: 440)
+        .frame(width: 600)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         // the same ground, chrome and look as the app this gives way to
         .id("\(keyTone.rawValue)-\(theme.rawValue)")
@@ -219,102 +250,198 @@ struct OnboardingView: View {
             guard onboarding.fixture.fresh, let scene = (note.object as? String).flatMap(OnboardingFixture.Scene.init) else { return }
             switch scene {
             case .choose: break
-            case .connecting, .failed: if self.screen.primary == .connect { press(self.screen) }
+            case .connecting, .failed: if self.plan.chatGPTButton == .signIn { signIn() }
             case .violet, .missions, .models, .home:
-                onboarding.complete(self.screen.pick)
+                finish(self.plan)
                 ShellRouter.shared.pending = ShellRequest(scene: scene)
             }
         }
         .onChange(of: chatGPT) { _, now in
             guard connecting else { return }
             if now.signedIn {
-                // the browser keeps the focus when it is done: come forward, and into the app
+                // the browser keeps the focus when it is done: come forward, back to this screen
                 connecting = false
                 ChatGPTBrowser.comeBack()
-                onboarding.complete(self.screen.pick)
             } else if now == .didNotFinish || now == .signedOut {
                 connecting = false
             }
         }
     }
 
-    private func press(_ screen: OnboardingScreen) {
-        switch screen.primary {
-        case .go: onboarding.complete(screen.pick)
-        case .connect:
-            connecting = true
-            chat.signIn()
-        case .cancel:
-            connecting = false
-            chat.cancelSignIn()
-        }
+    private func finish(_ plan: SetupPlan) {
+        guard plan.canContinue else { return }
+        onboarding.complete(plan.path, voice: plan.voiceOn, installs: plan.installs)
     }
 
-    private func name(_ path: ModelPath) -> String {
-        switch path {
-        case .local: return "Local"
-        case .chatGPT: return "ChatGPT"
-        case .both: return "Both"
-        }
+    private func signIn() {
+        connecting = true
+        chat.signIn()
     }
 
-    private func tile(_ path: ModelPath, _ screen: OnboardingScreen) -> some View {
-        let chosen = screen.pick == path
-        return Button {
-            // the choice turns on where it was clicked: nothing slides
+    private func column<Content: View>(_ heading: String, @ViewBuilder _ content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(heading).font(Violet.display(22)).foregroundStyle(Violet.ink)
+                .accessibilityAddTraits(.isHeader)
+            content()
+        }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+    }
+
+    private func option(title: String, size: String, line: String?, what: String, on: Bool, enabled: Bool, problem: Bool,
+                        toggle: @escaping () -> Void) -> some View {
+        Button {
             var swap = Transaction()
             swap.disablesAnimations = true
-            withTransaction(swap) { onboarding.pick = path }
+            withTransaction(swap) { toggle() }
         } label: {
-            HStack(spacing: 12) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: on ? "checkmark.square.fill" : "square")
+                    .font(.system(size: 16, weight: .light))
+                    .foregroundStyle(on ? Violet.live : Violet.inkFaint)
+                    .padding(.top, 1)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(name(path)).font(Violet.text(15).weight(.medium))
-                        .foregroundStyle(chosen ? Violet.onChosenTile : Violet.ink)
-                    Text(screen.line(for: path)).font(Violet.text(12.5))
-                        .foregroundStyle(chosen ? Violet.onChosenTile.opacity(0.7) : Violet.inkSoft)
+                    HStack(spacing: 6) {
+                        Text(title).font(Violet.text(15).weight(.medium)).foregroundStyle(Violet.ink)
+                        Text(size).font(Violet.text(12).monospacedDigit()).foregroundStyle(Violet.inkSoft)
+                    }
+                    Text(what).font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
                         .fixedSize(horizontal: false, vertical: true)
-                    // what choosing Local or Both downloads, with sizes, before anything is installed: always
-                    // there, fainter while ChatGPT alone is chosen, so no tile changes height with the choice
-                    if path == .local, !screen.installList.isEmpty {
-                        VStack(alignment: .leading, spacing: 2) {
-                            ForEach(screen.installList, id: \.self) { Text($0) }
-                        }
-                        .font(Violet.text(11.5).monospacedDigit())
-                        .foregroundStyle(chosen ? Violet.onChosenTile.opacity(0.7) : Violet.inkSoft)
-                        .opacity(screen.downloadsList ? 1 : 0.45)
-                        .padding(.top, 5)
+                    if let line {
+                        Text(line).font(Violet.text(12))
+                            .foregroundStyle(problem ? Violet.problemInk : Violet.inkFaint)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                Spacer(minLength: 8)
-                Image(systemName: chosen ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 16, weight: .light))
-                    .foregroundStyle(chosen ? Violet.onChosenTile : Violet.inkFaint)
+                Spacer(minLength: 0)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 14)
+            .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(chosen ? Violet.chosenTile : Violet.raised))
+            .background(RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(Violet.raised))
             .contentShape(Rectangle())
         }
         .buttonStyle(PressScale())
-        .disabled(!screen.enabled(path))
-        .opacity(screen.available(path) ? 1 : 0.4)
-        .accessibilityLabel(([name(path) + ".", screen.line(for: path)] + (path == .local ? screen.installList : [])).joined(separator: " "))
-        .accessibilityAddTraits(chosen ? .isSelected : [])
+        .disabled(!enabled)
+        .opacity(problem ? 0.6 : 1)
+        .accessibilityLabel("\(title), \(size). \(what) \(line ?? "")")
+        .accessibilityAddTraits(on ? .isSelected : [])
     }
 
-    /// The one line under the choices: what you get with the choice that stands. It is never longer than two
-    /// lines (MacGuidance.summaryLimit) and two lines' room is always kept, so the button does not move.
-    private func message(_ message: OnboardingScreen.Message) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            if message.busy { AgentRing(mode: .load).frame(width: 15, height: 15).padding(.top, 1) }
-            Text(message.text)
-                .font(Violet.text(12.5)).lineSpacing(2)
-                .foregroundStyle(message.problem ? Violet.problemInk : Violet.inkSoft)
-                .fixedSize(horizontal: false, vertical: true)
+    /// a line under a ChatGPT card only when there is news: signed in, waiting, didn't finish, or not available
+    private func chatGPTNote(_ plan: SetupPlan) -> String? {
+        if plan.chatGPT == .didNotFinish, let problem = chat.signInProblem { return problem }
+        switch plan.chatGPT {
+        case .signedOut, .unknown: return nil
+        default: return plan.chatGPTLine
         }
-        .frame(maxWidth: .infinity, minHeight: 36, alignment: .topLeading)
-        .padding(.horizontal, 16)
+    }
+
+    /// One of the Brain column's three cards: Inkling, ChatGPT or Both. The picked ChatGPT card carries the
+    /// app's Connect ChatGPT button.
+    private func brainCard(_ plan: SetupPlan, _ choice: SetupPlan.Brain) -> some View {
+        let picked = plan.brain == choice
+        let needsInkling = choice != .chatGPT
+        let problem = needsInkling ? plan.fitProblem(plan.inklingFit) : nil
+        let usesChatGPT = choice != .inkling
+        let title: String = switch choice { case .inkling: "Inkling"; case .chatGPT: "ChatGPT"; case .both: "Both" }
+        let what: String = switch choice {
+        case .inkling: SetupPlan.inklingWhat
+        case .chatGPT: SetupPlan.chatGPTWhat
+        case .both: SetupPlan.bothWhat
+        }
+        let enabled = problem == nil && plan.chatGPT != .waiting && !(usesChatGPT && plan.chatGPT == .unavailable)
+        return VStack(alignment: .leading, spacing: 10) {
+            Button {
+                var swap = Transaction()
+                swap.disablesAnimations = true
+                withTransaction(swap) { onboarding.brainPick = choice }
+            } label: {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: picked ? "largecircle.fill.circle" : "circle")
+                        .font(.system(size: 16, weight: .light))
+                        .foregroundStyle(picked ? Violet.live : Violet.inkFaint)
+                        .padding(.top, 1)
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(title).font(Violet.text(15).weight(.medium)).foregroundStyle(Violet.ink)
+                            if needsInkling {
+                                Text(SetupPlan.inklingSize).font(Violet.text(12).monospacedDigit()).foregroundStyle(Violet.inkSoft)
+                            }
+                        }
+                        Text(what).font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if let problem {
+                            Text(problem).font(Violet.text(12)).foregroundStyle(Violet.problemInk)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(PressScale())
+            .disabled(!enabled)
+            if picked && usesChatGPT {
+                HStack(spacing: 10) {
+                    if plan.chatGPT == .waiting { AgentRing(mode: .load).frame(width: 15, height: 15) }
+                    else if plan.chatGPT.signedIn { Image(systemName: "checkmark.circle.fill").foregroundStyle(Violet.live) }
+                    if let note = chatGPTNote(plan) {
+                        Text(note).font(Violet.text(12))
+                            .foregroundStyle(plan.chatGPT == .didNotFinish ? Violet.problemInk : Violet.inkFaint)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 4)
+                    switch plan.chatGPTButton {
+                    case .signIn: Button(plan.chatGPTButtonTitle) { signIn() }.buttonStyle(Pill(kind: .dark, height: 34))
+                    case .cancel:
+                        Button(plan.chatGPTButtonTitle) { connecting = false; chat.cancelSignIn() }
+                            .buttonStyle(Pill(height: 34)).keyboardShortcut(.cancelAction)
+                    case .none: EmptyView()
+                    }
+                }
+                .padding(.leading, 26)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(Violet.raised))
+        .overlay(RoundedRectangle(cornerRadius: Violet.tile, style: .continuous)
+            .strokeBorder(picked ? Violet.live.opacity(0.6) : .clear, lineWidth: 1))
+        .opacity(enabled || picked ? 1 : 0.6)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("\(title). \(what) \(problem ?? "")")
+        .accessibilityAddTraits(picked ? .isSelected : [])
+    }
+}
+
+/// A phone and a laptop in a loose hand-drawn line, as the website draws them.
+struct PhoneAndLaptopDoodle: Shape {
+    func path(in r: CGRect) -> Path {
+        var p = Path()
+        let w = r.width, h = r.height
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: r.minX + x * w, y: r.minY + y * h) }
+        // the laptop's screen, a little wobbly
+        p.move(to: pt(0.30, 0.10))
+        p.addQuadCurve(to: pt(0.86, 0.08), control: pt(0.58, 0.06))
+        p.addQuadCurve(to: pt(0.88, 0.74), control: pt(0.89, 0.40))
+        p.addQuadCurve(to: pt(0.31, 0.75), control: pt(0.60, 0.77))
+        p.addQuadCurve(to: pt(0.30, 0.10), control: pt(0.28, 0.42))
+        // its base
+        p.move(to: pt(0.22, 0.80))
+        p.addQuadCurve(to: pt(0.97, 0.80), control: pt(0.60, 0.78))
+        p.addQuadCurve(to: pt(0.92, 0.92), control: pt(0.97, 0.88))
+        p.addQuadCurve(to: pt(0.26, 0.93), control: pt(0.58, 0.95))
+        p.addQuadCurve(to: pt(0.22, 0.80), control: pt(0.21, 0.88))
+        // the phone in front, to the left
+        p.move(to: pt(0.06, 0.30))
+        p.addQuadCurve(to: pt(0.20, 0.29), control: pt(0.13, 0.27))
+        p.addQuadCurve(to: pt(0.21, 0.95), control: pt(0.23, 0.62))
+        p.addQuadCurve(to: pt(0.07, 0.96), control: pt(0.14, 0.98))
+        p.addQuadCurve(to: pt(0.06, 0.30), control: pt(0.04, 0.63))
+        // its speaker, and a little spark between the two
+        p.move(to: pt(0.115, 0.36)); p.addLine(to: pt(0.155, 0.355))
+        p.move(to: pt(0.44, 0.38)); p.addQuadCurve(to: pt(0.56, 0.40), control: pt(0.50, 0.30))
+        p.move(to: pt(0.58, 0.44)); p.addQuadCurve(to: pt(0.72, 0.42), control: pt(0.66, 0.54))
+        return p
     }
 }
 

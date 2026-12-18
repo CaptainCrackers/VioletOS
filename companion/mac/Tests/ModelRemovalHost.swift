@@ -767,11 +767,11 @@ private struct Mac {
         // The host: local setup is marked paused, each phone stops its own, then the Mac's own place at the Inkling
         // server (it runs with no phone, so the phones' stops alone would leave it serving files about to be
         // deleted), and for Speech the Mac's own loading and the shared process.
-        same(ModelRemovalStops.host(.speechStack), [.pauseLocalSetup, .phones, .inklingServer, .speechDaemon],
-             "the host, for Speech: Inkling does not run without it, on the Mac either")
+        same(ModelRemovalStops.host(.speechStack), [.pauseLocalSetup, .phones, .speechDaemon],
+             "the host, for Speech: Inkling keeps running without the speech weights")
         same(ModelRemovalStops.host(.inkling), [.pauseLocalSetup, .phones, .inklingServer],
              "the host, for Inkling: the speech models keep running")
-        for unit in ModelInstallUnit.allCases {
+        for unit in [ModelInstallUnit.inkling] {
             let host = ModelRemovalStops.host(unit)
             check(host.firstIndex(of: .phones)! < host.firstIndex(of: .inklingServer)!,
                   "\(unit): the phones leave the Inkling server before the Mac, so the Mac's leaving is the last and ends it")
@@ -791,9 +791,9 @@ private struct Mac {
              "Bro goes on talking")
 
         // Remove Speech. On the local backend Inkling runs only beside Speech, so it stops too.
-        same(ModelRemovalStops.phone(.speechStack, Phone(backend: .local)), [.voice, .builder, .appAnswers, .inklingServer], "Speech, local")
+        same(ModelRemovalStops.phone(.speechStack, Phone(backend: .local)), [.voice], "Speech, local: voice stops, Inkling keeps answering")
         same(ModelRemovalStops.phone(.speechStack, Phone(backend: .local, buildingWithInkling: true)),
-             [.build, .voice, .builder, .appAnswers, .inklingServer], "a build Inkling is writing ends with it")
+             [.voice], "a build Inkling is writing goes on")
         same(ModelRemovalStops.phone(.speechStack, Phone(backend: .chatGPT, buildingWithInkling: true, chatGPTBuilds: true)), [.voice],
              "ChatGPT's voice needs Speech; its builds do not")
         same(ModelRemovalStops.phone(.speechStack, Phone(backend: .bro)), [], "Bro needs none of it")
@@ -1081,16 +1081,16 @@ private struct Mac {
             return said
         }
         same(confirm(.speechStack, plan(.speechStack, bytes: 3_000_000, shared: 2_000_000), .init(inklingInstalled: true)),
-             "This removes Speech and frees 3 MB. Violet will not hear you or speak, and Inkling will not run. You can install it again.",
-             "Speech, with Inkling installed")
+             "This removes Speech and frees 3 MB. Violet will not hear you or speak. You can install it again.",
+             "Speech, with Inkling installed: Inkling keeps running")
         same(confirm(.speechStack, plan(.speechStack, bytes: 2_000_000, environment: true)),
              "This removes Speech and frees 2 MB. Violet will not hear you or speak. You can install it again.", "Speech alone")
         same(confirm(.speechStack, plan(.speechStack, bytes: 2_000_000), .init(buildInProgress: true, inklingInstalled: true)),
-             "This removes Speech and frees 2 MB. Violet will not hear you or speak, and the app Inkling is building stops. "
-             + "You can install it again.", "Speech, during a build")
+             "This removes Speech and frees 2 MB. Violet will not hear you or speak. You can install it again.",
+             "Speech, during a build: the build goes on")
         // Every phone's voice is OpenAI's: it carries on, so it is not said to stop.
         same(confirm(.speechStack, plan(.speechStack, bytes: 2_000_000), .init(inklingInstalled: true, voiceCarriesOn: true)),
-             "This removes Speech and frees 2 MB. Local voice and Inkling will not run. You can install it again.",
+             "This removes Speech and frees 2 MB. Local voice will not run. You can install it again.",
              "Speech, with OpenAI voice on the phone")
         same(confirm(.speechStack, plan(.speechStack, bytes: 2_000_000, environment: true), .init(voiceCarriesOn: true)),
              "This removes Speech and frees 2 MB. Local voice will not run. You can install it again.",
@@ -1125,9 +1125,9 @@ private struct Mac {
         let parts = [
             (part(2_000_000), "This removes Silero VAD and frees 2 MB. Speech stops until you install it again."),
             (part(2_000_000, .init(inklingInstalled: true, voiceCarriesOn: true)),
-             "This removes Silero VAD and frees 2 MB. Speech stops until you install it again. Inkling stops too."),
+             "This removes Silero VAD and frees 2 MB. Speech stops until you install it again."),
             (part(2_000_000, .init(buildInProgress: true, inklingInstalled: true)),
-             "This removes Silero VAD and frees 2 MB. Speech stops until you install it again. Inkling stops too, and so does the app it is building."),
+             "This removes Silero VAD and frees 2 MB. Speech stops until you install it again."),
             (ModelRemovalCopy.partConfirmation(name: "Silero VAD", plan: nil, facts: .init()),
              "This removes Silero VAD from this Mac. Speech stops until you install it again."),
         ]

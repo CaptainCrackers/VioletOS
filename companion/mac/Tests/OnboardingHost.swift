@@ -265,6 +265,96 @@ struct OnboardingHost {
         check(reloaded?.connectBannerDismissed == true && reloaded?.showsConnectBanner(pairedHandsets: 0) == false, "closed stays closed after reload")
         let from139 = try JSONDecoder().decode(OnboardingRecord.self, from: Data(#"{"version":1,"done":true,"acknowledged":2}"#.utf8))
         check(!from139.connectBannerDismissed, "a record from 1.3.9 reads with the banner not yet closed")
+        check(from139.voice == nil && OnboardingLaunch.decide(record: from139, signals: nobody, arguments: [], fresh: false) == .skip,
+              "an owner updating from 1.3.9 does not see setup again")
+
+        // the Voice and Brain screen
+        let big = MacFacts(appleSilicon: true, memoryBytes: 64 * gb, freeBytes: 400_000_000_000)
+        let mac16 = MacFacts(appleSilicon: true, memoryBytes: 16 * gb, freeBytes: 400_000_000_000)
+        var plan = SetupPlan.defaults(mac: big, chatGPT: .signedOut)
+        check(plan.voiceOn && plan.inklingOn && plan.installs == [.speechStack, .inkling] && plan.path == .local
+              && plan.totalLine == "Total download: 21.2 GB" && plan.canContinue
+              && plan.brain == .inkling && plan.chatGPTButtonTitle == "Connect ChatGPT"
+              && plan.fitProblem(plan.voiceFit) == nil && plan.fitProblem(plan.inklingFit) == nil
+              && SetupPlan.subtitle == "Violet uses your Mac to power its voice and chat.",
+              "a big Mac: Voice and Inkling on, both download, Continue open")
+        plan.chatGPT = .signedIn("me@example.com")
+        check(plan.path == .local, "signed in but Inkling picked: Inkling answers")
+        plan.pick(.both)
+        check(plan.path == .both && plan.installs == [.speechStack, .inkling], "Inkling and ChatGPT: both answer")
+        plan.inkling = false
+        check(plan.path == .chatGPT && plan.installs == [.speechStack] && plan.totalLine == "Total download: 3.9 GB" && plan.canContinue,
+              "Voice with ChatGPT as the brain installs only the speech models")
+        plan.voice = false
+        check(plan.installs.isEmpty && plan.totalLine == "Nothing to download" && plan.path == .chatGPT && plan.canContinue,
+              "ChatGPT alone, Voice off: nothing installs")
+        plan.chatGPT = .signedOut
+        check(!plan.canContinue && plan.path == nil, "no brain: Continue waits")
+        plan.inkling = true
+        check(!plan.voiceOn && plan.installs == [.inkling] && plan.totalLine == "Total download: 17.9 GB",
+              "Inkling alone: the environment and Inkling, no speech weights")
+        plan.voice = true
+        check(plan.voiceOn && plan.installs == [.speechStack, .inkling] && plan.totalLine == "Total download: 21.2 GB",
+              "Voice and Inkling: the environment counted once")
+        plan.inkling = false
+        check(plan.installs == [.speechStack] && plan.totalLine == "Total download: 3.9 GB" && SetupPlan.voiceSize == "3.3 GB",
+              "Voice alone: environment and weights; the card shows the weights")
+        plan.inkling = true
+
+        // the environment is its own step: an environment with no speech weights reads as Speech not installed
+        do {
+            let fm = FileManager.default
+            let made = fm.temporaryDirectory.appendingPathComponent("onboarding-env-\(UUID().uuidString)")
+            try fm.createDirectory(at: made, withIntermediateDirectories: true)
+            let root = URL(fileURLWithPath: String(cString: realpath(made.path, nil)), isDirectory: true)
+            defer { try? fm.removeItem(at: root) }
+            let support = root.appendingPathComponent("support"), env = support.appendingPathComponent("voice-env")
+            let inkling = support.appendingPathComponent("inkling")
+            try fm.createDirectory(at: env.appendingPathComponent("bin"), withIntermediateDirectories: true)
+            try fm.createDirectory(at: inkling.appendingPathComponent("checkpoint"), withIntermediateDirectories: true)
+            let python = env.appendingPathComponent("bin/python")
+            try Data("#!/bin/sh\n".utf8).write(to: python)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: python.path)
+            try Data().write(to: env.appendingPathComponent(ModelAssetRemover.keptForInklingRecord))
+            let executor = LiveModelInstallExecutor(config: .init(repo: root.appendingPathComponent("repo"), support: support,
+                voiceEnvironmentTarget: env, inklingAssetsDirectory: inkling, environment: [:]))
+            check(!executor.verifyInstalled(unit: .speechStack), "environment only: Speech not installed, Install offered")
+            let list = root.appendingPathComponent("speech_models.json")
+            try Data(#"{"models":[]}"#.utf8).write(to: list)
+            let remover = ModelAssetRemover(support: support, inklingAssets: inkling, voiceEnvironment: env,
+                                            hubCache: root.appendingPathComponent("hub"), speechModelList: list)
+            let removal = try remover.plan(.inkling, holdingLock: false)
+            check(removal.removesEnvironment, "an environment made for Inkling alone goes with Inkling")
+            let setup = try String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+                .appendingPathComponent("../voice/setup.sh"), encoding: .utf8)
+            let envOnly = setup.range(of: "VIOLET_ENVIRONMENT_ONLY:-}\" == \"1\" ]]; then")
+            check(envOnly != nil && setup.range(of: "download_models.py")!.lowerBound > envOnly!.lowerBound,
+                  "the environment-only setup stops before any speech weight")
+        } catch {
+            check(false, "environment-only fixture: \(error)")
+        }
+        plan.chatGPT = .waiting
+        check(!plan.canContinue && plan.chatGPTButton == .cancel, "while signing in, Continue waits")
+
+        var cant = SetupPlan.defaults(mac: mac16, chatGPT: .signedOut)
+        check(!cant.inklingOn && cant.voiceOn && cant.installs == [.speechStack] && !cant.canContinue
+              && cant.fitProblem(cant.inklingFit) == "Needs 32 GB of memory. This Mac has 16 GB."
+              && cant.brain == .chatGPT && cant.chatGPTButton == .signIn,
+              "16 GB: Inkling off with the reason, ChatGPT offered, Continue waits")
+        cant.inkling = true
+        check(!cant.inklingOn && cant.path == nil && cant.brain == .chatGPT, "Inkling cannot be ticked on where it does not fit")
+        cant.chatGPT = .signedIn(nil)
+        check(cant.canContinue && cant.path == .chatGPT && cant.installs == [.speechStack], "16 GB with ChatGPT: voice installs, ChatGPT answers")
+        let intel = SetupPlan.defaults(mac: MacFacts(appleSilicon: false, memoryBytes: 64 * gb), chatGPT: .signedOut)
+        check(!intel.voiceOn && !intel.inklingOn && intel.installs.isEmpty, "Intel: neither")
+        let tight = SetupPlan.defaults(mac: MacFacts(appleSilicon: true, memoryBytes: 64 * gb, freeBytes: 9_000_000_000), chatGPT: .signedOut)
+        check(tight.voiceOn && !tight.inklingOn && tight.installs == [.speechStack], "9 GB free: Voice fits, Inkling does not")
+        let have = SetupPlan.defaults(mac: MacFacts(appleSilicon: true, memoryBytes: 64 * gb, freeBytes: 0, localInstalled: true), chatGPT: .signedOut)
+        check(have.inklingOn && have.installs.isEmpty && have.canContinue, "already installed: nothing to download")
+        let guidance = MacGuidance(support: .needsMemory(haveGB: 16), memoryGB: 16, chatGPT: .signedIn(nil))
+        check(guidance.installRefusal([.speechStack], snapshot: snapshot(.idle), freeBytes: 400_000_000_000) == nil
+              && guidance.installRefusal([.inkling], snapshot: snapshot(.idle), freeBytes: 400_000_000_000) != nil,
+              "under the memory floor Speech alone still installs; Inkling does not")
 
         if failures > 0 { print("\(failures) onboarding checks failed"); exit(1) }
         print("onboarding host: ok")

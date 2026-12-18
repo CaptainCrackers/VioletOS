@@ -324,18 +324,17 @@ enum LocalModelsStatusHost {
         same(face("inkling-llm", input).lineIsProblem, false, "and its row says nothing is wrong")
         same(face("speech", input).spoken, "Not installed", "Speech can be installed again")
         same(face("speech", input).button?.title, "Install", "with its key")
-        // Inkling starts only beside Speech: a Start that cannot work is not offered, and the row says what it needs.
-        let needs = face("inkling-llm", input)
-        same(needs.button == nil, true, "Inkling without Speech offers no Start")
-        same(needs.word, "Needs Speech", "its row says what it needs")
-        same(needs.spoken, "Needs Speech", "aloud too")
-        same(needs.line, "Answers and reasons", "under its usual line")
-        // while Speech is on its way, or its install stopped or failed, the same
+        // Inkling runs on the Python environment, not the speech weights: Speech removed, Inkling still startable.
+        let alone = face("inkling-llm", input)
+        same(alone.button?.title, "Start", "Inkling without Speech offers Start")
+        same(alone.word, nil, "and no Needs Speech in its place")
         for phase in [ModelInstallPhase.downloading, .queued, .cancelled, .failed("x")] {
             var arriving = ModelInstallSnapshot()
             for id in ModelInstallUnit.speechStack.modelIDs { arriving.byModelID[id] = ModelInstallState(modelID: id, phase: phase) }
-            same(face("inkling-llm", input, install: arriving).word, "Needs Speech", "Speech \(phase): still needed")
+            same(face("inkling-llm", input, install: arriving).word, nil, "Speech \(phase): Inkling not held back")
         }
+        // Inkling not downloaded (a ChatGPT-only setup): Install, never Start or Needs Speech
+        same(face("inkling-llm", LocalModelsInput()).button?.title, "Install", "Inkling not here: Install")
         // with Speech installed, Start is back
         input.speech.environmentInstalled = true
         input.speech.modelsDownloaded = true
