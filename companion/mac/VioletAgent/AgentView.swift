@@ -46,6 +46,11 @@ struct AgentScreen: View {
     @Environment(\.ringPlace) private var ringPlace
     /// whether the end of the conversation is in view; when it is not, a key brings it back
     @State private var atEnd = true
+    /// the end is in view now, as the scroll view reports it (`atEnd` is also set ahead of that, by the key that
+    /// goes there): the chat folds to its latest page only once this is so
+    @State private var endInView = true
+    /// a page of earlier items is going in above what you read: for that pass what is below it stays where it is
+    @State private var growingAbove = false
     @State private var scrollingHistory = false
 
     private var home: Bool { state.items.isEmpty && !speaking }
@@ -316,7 +321,7 @@ struct AgentScreen: View {
                 .scrollIndicators(.never)
                 .accessibilityIdentifier("chat.history")
                 // new words keep the end in view without a jump
-                .defaultScrollAnchor(atEnd ? .bottom : .top, for: .sizeChanges)
+                .defaultScrollAnchor(atEnd || growingAbove ? .bottom : .top, for: .sizeChanges)
                 // a chat that is already long when it is first drawn opens at its latest words
                 .defaultScrollAnchor(.bottom, for: .initialOffset)
                 .modifier(SoftEdges())
@@ -327,8 +332,11 @@ struct AgentScreen: View {
                     scrollingHistory = phase == .interacting || phase == .decelerating || phase == .tracking
                 }
                 .onScrollGeometryChange(for: Bool.self) { Self.atBottom($0) } action: { _, end in
+                    endInView = end
                     if scrollingHistory || end { atEnd = end }
                     else if atEnd { proxy.scrollTo("end", anchor: .bottom) }
+                    // (the key set `atEnd` when it was clicked: the fold waits for the glide to arrive)
+                    if end && atEnd { hold(away: false) }
                 }
                 // scrolled up: one key over the bar that brings you back to the latest. While the agent is at work it
                 // carries the ring at work; when it is done the ring gives way to an arrow.
@@ -442,32 +450,41 @@ struct AgentScreen: View {
     /// come in above it, to scroll up into.
     private func showEarlier(above id: String, _ proxy: ScrollViewProxy) {
         folding?.cancel()
+        growingAbove = true
         top = ChatWindow.earlier(than: ChatWindow.first(held: top, count: state.items.count))
         // (a little down from the top edge, where it stood under the key)
-        DispatchQueue.main.async { proxy.scrollTo(id, anchor: UnitPoint(x: 0.5, y: 0.17)) }
+        DispatchQueue.main.async {
+            proxy.scrollTo(id, anchor: UnitPoint(x: 0.5, y: 0.17))
+            growingAbove = false
+        }
     }
 
     /// Goes to one of your messages. One from before what is drawn is drawn first, with all that came after it.
     private func jump(to id: String, _ proxy: ScrollViewProxy) {
-        let go = { withAnimation(Violet.glide) { proxy.scrollTo(id, anchor: .top) } }
+        let go = {
+            withAnimation(Violet.glide) { proxy.scrollTo(id, anchor: .top) }
+            growingAbove = false
+        }
         guard let i = state.items.firstIndex(where: { $0.id == id }),
               i < ChatWindow.first(held: top, count: state.items.count) else { return go() }
         folding?.cancel()
+        growingAbove = true
         top = ChatWindow.start(count: state.items.count, pages: ChatWindow.pages(toShow: i, count: state.items.count))
         // (its row exists after this pass)
         DispatchQueue.main.async(execute: go)
     }
 
     /// Scrolled away from the end: what is drawn stays drawn, however many items arrive. Back at the end: the chat
-    /// folds to its latest page again (a moment later, when the scroll has come to rest), so a chat read once from
-    /// its start is not laid out whole for every word after.
+    /// folds to its latest page again (a moment after the end is in view, when the scroll has come to rest), so a
+    /// chat read once from its start is not laid out whole for every word after. On the way there (the key that
+    /// goes to the latest was clicked and the chat is still gliding) nothing is taken away under the glide.
     private func hold(away: Bool) {
         folding?.cancel()
         folding = nil
         if away {
             if top == nil { top = ChatWindow.start(count: state.items.count, pages: 1) }
-        } else if top != nil {
-            let fold = DispatchWorkItem { if atEnd { top = nil } }
+        } else if top != nil, endInView {
+            let fold = DispatchWorkItem { if atEnd && endInView { top = nil } }
             folding = fold
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: fold)
         }
@@ -728,7 +745,7 @@ private struct ItemRow: View, Equatable {
             BuildRow(id: id, build: build, device: device,
                      stop: { hands.actions.stopBuild(id) },
                      retry: { _ = hands.actions.retryBuild(id) },
-                     share: { hands.share(build.displayTitle) },
+                     share: { hands.share(build.name) },
                      open: build.appName.map { name in { hands.actions.openApp(name, build.deviceID) } })
                 .padding(.leading, textInset)
                 .transition(.opacity)
@@ -1216,8 +1233,8 @@ struct ShareWithFriend: View {
     var height: CGFloat = 40
     var body: some View {
         if let file = build.file {
-            ShareLink(item: file, subject: Text(build.displayTitle),
-                      message: Text("I made \(build.displayTitle) for my Violet phone with my agent. Open it with Violet to try it.")) {
+            ShareLink(item: file, subject: Text(build.name),
+                      message: Text("I made \(build.name) for my Violet phone with my agent. Open it with Violet to try it.")) {
                 Label("Share with a friend", systemImage: "square.and.arrow.up")
             }
             .buttonStyle(Pill(kind: .raised, height: height))
@@ -1437,7 +1454,7 @@ private struct BuildRow: View {
                         if buildDevice?.isEmulator != false, let appName = build.appName {
                             PromoteToPhoneButton(
                                 appName: appName,
-                                title: build.displayTitle,
+                                title: build.name,
                                 fileURL: build.file,
                                 accessibilityID: "chat.build.\(id).review",
                                 onNotice: { msg in
@@ -1954,8 +1971,9 @@ struct StudioActions<Content: View>: View {
 }
 
 extension BuildCardState {
-    /// What it is called on its card, its page and its row: the app's name (read out of the brief when the agent
-    /// handed one over), or "New app" when there is none to be found. The whole request stays under Details.
+    /// What heads its card and its page: the app's name (read out of the brief when the agent handed one over), or
+    /// "New app" when there is none to be found. The whole request stays under Details. Everywhere else a build is
+    /// named (its row, its tile, sharing and sending it) it is `name`.
     var displayTitle: String { heading }
     var activity: String {
         if status == .queued { return "Waiting to start" }

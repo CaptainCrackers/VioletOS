@@ -87,6 +87,7 @@ struct BuildCardState {
     var seconds: Double?, started: Date?, canStop = false, retryLabel: String?
     var code: String?, installed = true, appName: String?, file: URL?, deviceID: String?
     var macPlan = false
+    var earlier: [String] = []
 }
 struct ConversationItem {
     enum Kind {

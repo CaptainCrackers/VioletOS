@@ -142,6 +142,11 @@ enum MacChatHost {
         check(c.build(title: "Sample Chopper", brief: "Slice audio", previewOnly: true, replacing: previous),
               "a stopped job retries directly")
         check(!c.unifiedItems.contains { $0.id == previous }, "a superseded card cannot offer retry again")
+        let stands = c.unifiedItems.compactMap { item -> [String]? in
+            if case .build(let card) = item.kind { return card.earlier }
+            return nil
+        }
+        check(stands == [[previous]], "the try that took its place carries it: it still counts, and is dismissed with it")
         same(c.lines.map(\.text), [request], "retry leaves the request in place")
         same(c.builds.count, 2, "retry made another build")
         c.stopBuild(c.builds[1].id)

@@ -311,7 +311,8 @@ struct AgentShell<PhonePage: View>: View {
             return ids.contains($0.id)
         }
         withAnimation(Violet.spring) { dismissed.dismiss(gone) }
-        actions.forgetBuilds(gone.map(\.id))
+        // (a try that Try again took the place of has no card in the chat, and its folder goes with the others)
+        if !gone.isEmpty { actions.forgetBuilds(ids.sorted()) }
     }
 
     /// What was written on a build's page goes to the chat, saying which app it is about; words that cannot go now
@@ -600,7 +601,7 @@ struct AgentShell<PhonePage: View>: View {
                             retry: {
                                 _ = retry(rawID)
                             },
-                            share: { draft.add("Share \(b.build.displayTitle) to the store"); place = .current },
+                            share: { draft.add("Share \(b.build.name) to the store"); place = .current },
                             tell: { tell($0, about: b) },
                             dismiss: { dismiss(b); place = .current })
             }
@@ -666,10 +667,10 @@ struct AgentShell<PhonePage: View>: View {
                                 ForEach(made) { b in
                                     Button { place = .builder(b.id); tab = .agent } label: {
                                         VStack(spacing: 6) {
-                                            Text(String(b.build.displayTitle.prefix(1))).font(Violet.display(24)).foregroundStyle(Violet.onChosenTile)
+                                            Text(String(b.build.name.prefix(1))).font(Violet.display(24)).foregroundStyle(Violet.onChosenTile)
                                                 .frame(width: 52, height: 52)
                                                 .background(RoundedRectangle(cornerRadius: 13, style: .continuous).fill(Violet.chosenTile))
-                                            Text(b.build.displayTitle).font(Violet.text(11.5)).foregroundStyle(Violet.inkSoft).lineLimit(1)
+                                            Text(b.build.name).font(Violet.text(11.5)).foregroundStyle(Violet.inkSoft).lineLimit(1)
                                         }
                                         .frame(width: 64)
                                     }
@@ -857,6 +858,8 @@ struct AgentShell<PhonePage: View>: View {
 
     private func takingUp(_ record: ChatRecord) -> ConversationActions {
         var a = actions
+        // (Try again on a card in an earlier chat says so when it cannot start, as in the current one)
+        a.retryBuild = retry
         let resume = { resumeChat(record) }
         a.send = { text in resume(); return actions.send(text) }
         a.queue = { text in resume(); actions.queue(text) }
@@ -1057,7 +1060,7 @@ struct Sidebar: View {
             row(selected: place == .builder(b.id), action: { place = .builder(b.id) }) {
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(spacing: 6) {
-                        Text(b.build.displayTitle).lineLimit(1)
+                        Text(b.build.name).lineLimit(1)
                         Spacer(minLength: 6)
                         BuilderGlyph(status: b.build.status)
                     }
@@ -1072,7 +1075,7 @@ struct Sidebar: View {
             }
             .accessibilityIdentifier("sidebar.builder.\(b.id)")
             .accessibilityValue(b.stage + (b.tries > 1 ? ", \(b.tries) tries" : ""))
-            .help("\(b.build.displayTitle) · \(b.stage)")
+            .help("\(b.build.name) · \(b.stage)")
             .contextMenu {
                 if b.build.needsYou { Button("Dismiss") { dismiss(b) } }
             }

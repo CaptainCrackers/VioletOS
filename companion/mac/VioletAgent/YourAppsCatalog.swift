@@ -78,9 +78,11 @@ enum YourAppsCatalog {
         let deviceID: String?
         /// which app it is a build of (BuildName.key), when that is known: several tries at one app share it
         let app: String?
+        /// the tries that Try again put this one in the place of, oldest first: they have no card of their own
+        let earlier: [String]
 
         init(id: String, title: String, appName: String? = nil, status: BuildStatus, installed: Bool = true, deviceID: String? = nil,
-             app: String? = nil) {
+             app: String? = nil, earlier: [String] = []) {
             self.id = id
             self.title = title
             self.appName = appName
@@ -88,6 +90,7 @@ enum YourAppsCatalog {
             self.installed = installed
             self.deviceID = deviceID
             self.app = app
+            self.earlier = earlier
         }
     }
 
@@ -268,6 +271,18 @@ enum YourAppsCatalog {
         )
     }
 
+    /// The tries that Try again put a build in the place of, oldest first. `replaces` says, for a build, which one
+    /// it took the place of.
+    static func earlierTries(of id: String, replaces: [String: String]) -> [String] {
+        var out: [String] = []
+        var at = id
+        while let before = replaces[at], before != id, !out.contains(before) {
+            out.append(before)
+            at = before
+        }
+        return out.reversed()
+    }
+
     // MARK: an app that needs you
 
     /// A build that failed or was stopped and still stands: the newest try at its app, and how many tries there were
@@ -286,8 +301,10 @@ enum YourAppsCatalog {
         var at: [String: Int] = [:]
         for build in builds {
             let ended = build.status == .failed || build.status == .stopped
+            // (the tries Try again put it in the place of count with it, though only it has a card)
+            let own = build.earlier.filter { $0 != build.id } + [build.id]
             guard let app = build.app, !app.isEmpty else {
-                if ended { out.append(Standing(id: build.id, tries: 1, ids: [build.id])) }
+                if ended { out.append(Standing(id: build.id, tries: own.count, ids: own)) }
                 continue
             }
             let key = (build.deviceID ?? "") + "|" + app
@@ -296,10 +313,11 @@ enum YourAppsCatalog {
                 at[key] = nil
                 for (k, v) in at where v > i { at[k] = v - 1 }
                 guard ended else { continue }   // a later build of it that waits, runs or is done clears them
-                out.append(Standing(id: build.id, tries: earlier.tries + 1, ids: earlier.ids + [build.id]))
+                let ids = earlier.ids + own.filter { !earlier.ids.contains($0) }
+                out.append(Standing(id: build.id, tries: ids.count, ids: ids))
                 at[key] = out.count - 1
             } else if ended {
-                out.append(Standing(id: build.id, tries: 1, ids: [build.id]))
+                out.append(Standing(id: build.id, tries: own.count, ids: own))
                 at[key] = out.count - 1
             }
         }

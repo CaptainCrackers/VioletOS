@@ -1488,7 +1488,8 @@ final class MacChat: ObservableObject {
                 out.append(ConversationItem(id: l.id + "-build", at: l.at.addingTimeInterval(0.001), kind: .proposal(title: title, brief: l.brief ?? title)))
             }
         }
-        let superseded = Set(builds.compactMap(\.replaces))
+        let replaces = Dictionary(builds.compactMap { b in b.replaces.map { (b.id, $0) } }, uniquingKeysWith: { a, _ in a })
+        let superseded = Set(replaces.values)
         for b in scopedBuilds where !superseded.contains(b.id) {
             let active = b.status == .running || b.status == .queued
             var card = BuildCardState(title: b.title, status: b.status, position: b.position, detail: b.detail, steps: b.steps,
@@ -1500,6 +1501,7 @@ final class MacChat: ObservableObject {
             card.appName = b.name
             card.macPlan = true
             card.deviceID = b.phoneKey
+            card.earlier = YourAppsCatalog.earlierTries(of: b.id, replaces: replaces)
             // the checked app, as ./build wrote it (the program with its manifest): one file a friend can install
             let built = b.builtBinary ?? b.folder.appendingPathComponent("target/python/\(b.name)")
             // (a build another took the place of loses its folder: a file in there is going, and is not offered)

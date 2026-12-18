@@ -370,6 +370,21 @@ enum YourAppsCatalogHost {
         let two = [YourAppsCatalog.BuildInput(id: "a", title: "a", status: .failed, deviceID: phoneA, app: "dots"),
                    YourAppsCatalog.BuildInput(id: "b", title: "b", status: .done, deviceID: phoneB, app: "dots")]
         precondition(YourAppsCatalog.needsYou(two).map(\.id) == ["a"])
+        // Try again on a build written on this Mac puts the new try in the old one's place in the chat: the tries
+        // it took the place of have no card, and still count and are dismissed with it.
+        let chain = ["r2": "r1", "r3": "r2"]
+        precondition(YourAppsCatalog.earlierTries(of: "r3", replaces: chain) == ["r1", "r2"])
+        precondition(YourAppsCatalog.earlierTries(of: "r1", replaces: chain) == [])
+        precondition(YourAppsCatalog.earlierTries(of: "a", replaces: ["a": "b", "b": "a"]) == ["b"], "a loop ends")
+        let again = [YourAppsCatalog.BuildInput(id: "q0", title: "q0", status: .failed, installed: false, app: "dots"),
+                     YourAppsCatalog.BuildInput(id: "r3", title: "r3", status: .failed, installed: false, app: "dots",
+                                                earlier: ["r1", "r2"]),
+                     YourAppsCatalog.BuildInput(id: "n2", title: "n2", status: .stopped, installed: false, earlier: ["n1"]),
+                     YourAppsCatalog.BuildInput(id: "w2", title: "w2", status: .running, installed: false, app: "tide",
+                                                earlier: ["w1"])]
+        let replaced = YourAppsCatalog.needsYou(again)
+        precondition(replaced == [.init(id: "r3", tries: 4, ids: ["q0", "r1", "r2", "r3"]),
+                                  .init(id: "n2", tries: 2, ids: ["n1", "n2"])], "\(replaced)")
 
         // The page of an app follows the build that takes its place in the list.
         typealias Listed = YourAppsCatalog.Listed

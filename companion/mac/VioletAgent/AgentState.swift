@@ -134,6 +134,8 @@ struct BuildCardState: Equatable {
     var isApp = true
     /// its name as read with the phone's apps in hand (nil: read from the title alone)
     var known: BuildName.Named? = nil
+    /// the tries that Try again put this one in the place of, oldest first: they have no card, and count with it
+    var earlier: [String] = []
 
     private var naming: BuildName.Named { known ?? BuildNames.of(title) }
     /// What it is called wherever it is named: the app's name. The title of a build the chat agent handed over is
@@ -156,7 +158,7 @@ struct BuildCardState: Equatable {
         a.isApp == b.isApp && a.known == b.known && a.title == b.title && a.status == b.status && a.position == b.position && a.detail == b.detail && a.steps == b.steps
             && a.seconds == b.seconds && a.started == b.started && a.canStop == b.canStop && a.retryLabel == b.retryLabel
             && a.code == b.code && a.installed == b.installed && a.appName == b.appName && a.file == b.file
-            && a.deviceID == b.deviceID && a.macPlan == b.macPlan
+            && a.deviceID == b.deviceID && a.macPlan == b.macPlan && a.earlier == b.earlier
     }
 }
 

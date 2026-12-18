@@ -63,7 +63,7 @@ struct BuilderView: View {
                             Button(action: showPhone) { Label("Show Preview", systemImage: "play.rectangle") }.buttonStyle(Pill(kind: .dark, height: 40))
                         }
                         if canSendToViolet, builder.origin.isEmulator, let appName = build.appName {
-                            PromoteToPhoneButton(appName: appName, title: build.displayTitle, fileURL: build.file,
+                            PromoteToPhoneButton(appName: appName, title: build.name, fileURL: build.file,
                                 accessibilityID: "builder.send_to_violet", onNotice: { sendNotice = $0 })
                         }
                         Menu {
@@ -298,7 +298,7 @@ struct AppsPage: View {
                                         }
                                         if b.origin.isEmulator, physicalVioletName != nil {
                                             Button("Send to phone…") {
-                                                reviewedSend = ReviewedAppSend(appName: pkg, title: b.build.displayTitle, fileURL: b.build.file)
+                                                reviewedSend = ReviewedAppSend(appName: pkg, title: b.build.name, fileURL: b.build.file)
                                                 showingSendReview = reviewedSend != nil
                                             }
                                         }
@@ -370,7 +370,7 @@ private struct AppCard: View {
                     if running {
                         AgentRing(mode: .build).frame(width: 30, height: 30)
                     } else {
-                        Text(String(build.displayTitle.prefix(1))).font(Violet.display(24)).foregroundStyle(Violet.onChosenTile)
+                        Text(String(build.name.prefix(1))).font(Violet.display(24)).foregroundStyle(Violet.onChosenTile)
                     }
                 }
                 .frame(width: 48, height: 48)
@@ -379,7 +379,7 @@ private struct AppCard: View {
                 if !running { BuilderGlyph(status: build.status) }
             }
             VStack(alignment: .leading, spacing: 3) {
-                Text(build.displayTitle).font(Violet.text(15)).foregroundStyle(Violet.ink).lineLimit(1)
+                Text(build.name).font(Violet.text(15)).foregroundStyle(Violet.ink).lineLimit(1)
                 HStack(spacing: 4) {
                     Text(builder.origin.isEmulator ? "Preview" : builder.origin.displayLabel)
                         .font(Violet.text(11.5).weight(.medium))

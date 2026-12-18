@@ -88,7 +88,7 @@ struct BuilderSummary: Identifiable, Equatable {
     /// The sidebar displays a compact copy. Details and retry keep the original request.
     var sidebarSummary: BuilderSummary {
         var summary = self
-        summary.build.title = build.displayTitle
+        summary.build.title = build.name
         return summary
     }
 
@@ -148,7 +148,8 @@ struct BuilderSummary: Identifiable, Equatable {
                 status: status,
                 installed: card.installed,
                 deviceID: card.deviceID,
-                app: card.app
+                app: card.app,
+                earlier: card.earlier
             ))
         }
 
@@ -221,7 +222,8 @@ struct BuilderSummary: Identifiable, Equatable {
                     appName: card.appName,
                     status: status,
                     installed: card.installed,
-                    app: card.app
+                    app: card.app,
+                    earlier: card.earlier
                 ))
             }
             return (inputs, cardsByID, Dictionary(YourAppsCatalog.needsYou(inputs).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a }))
