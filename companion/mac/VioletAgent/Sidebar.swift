@@ -192,7 +192,7 @@ struct AgentShell<PhonePage: View>: View {
         case .retryKeys:
             // (asks macOS for the keys again; Preview is started, or started again, to take them up)
             host.retryKeys()
-            openPhonePanel()
+            showPhone()
         case .none:
             break
         }

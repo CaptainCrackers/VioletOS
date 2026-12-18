@@ -991,12 +991,15 @@ final class HostModel: ObservableObject {
         return decision
     }
 
-    /// The owner asked to read this Mac's keys again (macOS may ask them to allow it). When they can be read and
-    /// Preview runs without a set-up made with them, Preview is started again: its launch sets it up and registers
-    /// it, and the hand-off follows from that.
+    /// The owner asked to read this Mac's keys again (macOS may ask them to allow it). What follows when they can
+    /// be read is in `preparePairing`, whichever key asked: Preview is linked, and the hand-off follows from that.
     func retryKeys() {
         _ = preparePairing(allowInteraction: true)
-        guard pairingKeysAvailable else { return }
+    }
+
+    /// The keys could not be read when Preview started, so it runs without a set-up made with them. It is started
+    /// again, once: its launch sets it up and registers it. (One already set up with these keys only connects.)
+    private func linkPreviewToRecoveredKeys() {
         let emulator = Emulator.shared
         let known = emulatorTenant != nil && emulator.isSetUp(forMacKey: identity.publicKey.rawRepresentation.hex)
         if emulator.on, !known { Task { try? await emulator.reboot() } }
@@ -1916,12 +1919,14 @@ final class HostModel: ObservableObject {
         )?.key {
             ShellRouter.shared.carry = true
         }
+        let recovered = !pairingKeysAvailable
         identity = Store.identity(restored)
         saved = restored
         pairingKeysAvailable = true
         pairingError = nil
         reconcilePhysicalBinding()
         for phone in restored.phones where tenants[phone.key] == nil { attach(phone) }
+        if recovered { linkPreviewToRecoveredKeys() }
         return canPairPhysicalPhone
     }
 
