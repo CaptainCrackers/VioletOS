@@ -2561,19 +2561,22 @@ final class HostModel: ObservableObject {
             picked: model.map(\.isLocal),
             wantsLocal: path?.wantsLocal == true, wantsChatGPT: path?.wantsChatGPT != false,
             chatGPTConnected: !MacChat.shared.chatGPTNotConnected,
-            localInstalled: modelInstallSnapshot.localVoiceGroup.phase.isTerminalReady)
+            localInstalled: modelInstallSnapshot.state(for: "inkling-llm")?.phase.isTerminalReady == true)
     }
 
     /// The local chat's composer: the download first, then Inkling itself, as this Mac holds it.
     var macLocalChatGate: MacLocalChatGate.Answer {
         let snapshot = modelInstallSnapshot
-        let wait = snapshot.localVoiceGroup.phase.isTerminalReady ? nil : Optional(LocalWait.waiting(snapshot))
+        let inklingHere = snapshot.state(for: "inkling-llm")?.phase.isTerminalReady == true
+        let wait = MacLocalChatGate.waitsForInstall(inklingInstalled: inklingHere) ? Optional(LocalWait.waiting(snapshot)) : nil
         let inkling: MacLocalChatGate.Inkling
         if activeFixtureMode != nil {
             // a made-up Models page: Inkling is as it says
             inkling = snapshot.state(for: "inkling-llm")?.phase == .readyToUse ? .ready : .off
         } else {
-            inkling = macModels.inklingReady ? .ready : macModels.inklingStarting ? .starting : .off
+            let server = NanoServer.liveSnapshot(probe: InklingAssetProbe.inspect())
+            inkling = MacLocalChatGate.inkling(macReady: macModels.inklingReady, macStarting: macModels.inklingStarting,
+                                               serverReady: server.ready, serverStarting: server.starting)
         }
         return MacLocalChatGate.composer(install: wait, inkling: inkling)
     }

@@ -172,6 +172,11 @@ struct OnboardingHost {
         // a phone on the local backend with no speech models (every launch asks)
         check(LocalWait.downloadsForPhone(record: local, setupEnabled: true, bro: false), "a phone's missing speech models download")
         check(LocalWait.downloadsForPhone(record: nil, setupEnabled: true, bro: false), "with no setup record too")
+        var voiceOff = local; voiceOff.voice = false
+        check(!LocalWait.downloadsForPhone(record: voiceOff, setupEnabled: true, bro: false),
+              "Voice off at setup: the emulator's local backend does not download Speech at launch")
+        check(!LocalWait.startsLocalVoice(record: voiceOff, chatGPTVoice: false) && LocalWait.startsLocalVoice(record: local, chatGPTVoice: false),
+              "Voice off: Inkling starts without a voice server or speech daemon")
         check(!LocalWait.downloadsForPhone(record: paused, setupEnabled: true, bro: false),
               "not after the user stopped the download or removed Speech: the next launch downloads nothing")
         check(!LocalWait.downloadsForPhone(record: cloud, setupEnabled: true, bro: false), "not when ChatGPT alone was chosen")

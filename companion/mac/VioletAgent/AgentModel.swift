@@ -2201,7 +2201,10 @@ final class AgentModel: ObservableObject {
                 self.setAppBackend(.chat(port: server.port), label: "Inkling 2 Mini (local)")
                 self.codexState = "Local Inkling 2 Mini ready"
             }
-            self.startVoice(login: login, nanoPort: server.port)
+            // Voice unticked at setup: Inkling answers text, and no local voice server or speech daemon starts
+            if LocalWait.startsLocalVoice(record: self.host.onboarding.record, chatGPTVoice: login != nil) {
+                self.startVoice(login: login, nanoPort: server.port)
+            }
             self.runQueuedMission()
         }
     }

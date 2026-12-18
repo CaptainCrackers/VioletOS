@@ -656,9 +656,15 @@ enum LocalWait {
     /// Whether a phone on the local backend whose speech models are missing starts their download by
     /// itself. Not for Bro, not when ChatGPT alone was chosen at setup, and not once the user stopped the
     /// download or removed Speech: then only Install in Settings → Models starts it again.
+    /// Whether the local backend starts its voice server (and the speech daemon under it) beside Inkling.
+    static func startsLocalVoice(record: OnboardingRecord?, chatGPTVoice: Bool) -> Bool {
+        chatGPTVoice || record?.voice != false
+    }
+
     static func downloadsForPhone(record: OnboardingRecord?, setupEnabled: Bool, bro: Bool) -> Bool {
         guard setupEnabled, !bro else { return false }
-        return record?.path != .chatGPT && record?.localPaused != true
+        // Voice unticked at setup: a phone's or the emulator's local backend never fetches the speech weights by itself
+        return record?.path != .chatGPT && record?.localPaused != true && record?.voice != false
     }
 
     /// Whether a launch takes the local download up again by itself: chosen at setup, not all here, not paused by

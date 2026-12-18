@@ -143,7 +143,12 @@ final class Onboarding: ObservableObject {
     func requestedLocal(_ units: Set<ModelInstallUnit> = Set(ModelInstallUnit.allCases)) {
         guard record.done, record.path != nil else { return }
         let runs = !tooSmallForLocal && units.contains(.inkling)
-        change { if $0.path == .chatGPT, runs { $0.path = .both }; $0.localPaused = false }
+        change {
+            if $0.path == .chatGPT, runs { $0.path = .both }
+            $0.localPaused = false
+            // Speech installed from Settings later: Voice is wanted now
+            if units.contains(.speechStack) { $0.voice = true }
+        }
     }
 
     /// The user cancelled the local install: a launch does not take it up again.

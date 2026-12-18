@@ -85,6 +85,18 @@ enum MacLocalChatGate {
         var fix: Fix?
     }
 
+    /// Inkling as the chat finds it: the server on this Mac's port, whoever started it (the Mac itself, or a
+    /// phone's or the emulator's agent). A start of the Mac's own that failed earlier does not hide a server that
+    /// came up since.
+    static func inkling(macReady: Bool, macStarting: Bool, serverReady: Bool, serverStarting: Bool) -> Inkling {
+        if macReady || serverReady { return .ready }
+        if macStarting || serverStarting { return .starting }
+        return .off
+    }
+
+    /// The chat waits only for Inkling's own download: Speech is Voice's, and Voice may be off.
+    static func waitsForInstall(inklingInstalled: Bool) -> Bool { !inklingInstalled }
+
     /// `install`: what LocalWait says while the models are not all here (nil: they are).
     static func composer(install: (hint: String, label: String)?, inkling: Inkling) -> Answer {
         if let install { return Answer(canCompose: false, chatReady: false, hint: install.hint, fix: .openModels(install.label)) }
@@ -229,7 +241,9 @@ final class LocalChatRequest: NSObject, URLSessionDataDelegate {
     private var busyTries = 0
     private var shrunk = false
     /// how long a busy server is waited for, in all: a few seconds, then the owner is told
-    static var busyWaits: [TimeInterval] = [0.4, 0.8, 1.6]
+    /// Long enough to wait out a server that is still loading its weights (it answers 503 until then), so a
+    /// chat sent just after Start recovers by itself instead of saying busy.
+    static var busyWaits: [TimeInterval] = [0.4, 0.8, 1.6, 3, 5, 8, 12]
 
     /// `onDelta` gets the whole reply so far each time more of it arrives; `onEnd` comes once, unless `cancel` was called.
     init(port: Int, model: String = ProcessInfo.processInfo.environment["VIOLET_NANO_MODEL"] ?? "flint",
