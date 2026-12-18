@@ -154,7 +154,7 @@ def _patch_worker_diagnostics(adapter) -> None:
 
 
 ANSWER = "<|message_model|><|content_text|>"
-FIRST_TOKENS = 6    # the first spoken words leave after this many tokens
+FIRST_TOKENS = 12   # the first spoken words (a first chunk of ~6 words) leave after this many tokens
 STEP_TOKENS = 16    # then in steps of this many
 
 
