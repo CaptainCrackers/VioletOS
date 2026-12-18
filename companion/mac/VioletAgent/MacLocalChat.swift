@@ -254,7 +254,7 @@ final class LocalChatRequest: NSObject, URLSessionDataDelegate {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer local", forHTTPHeaderField: "Authorization")
         let body: [String: Any] = [
-            "model": model, "stream": true, "temperature": 0.7, "max_tokens": maxTokens,
+            "model": model, "stream": true, "temperature": 0.0, "max_tokens": maxTokens,
             "messages": LocalChatHistory.messages(system: system, turns: turns, budget: budget),
         ]
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)

@@ -92,6 +92,11 @@ final class FakeInkling {
         let path = head.split(separator: " ").dropFirst().first.map(String.init) ?? ""
         let body = (try? JSONSerialization.jsonObject(with: data[bodyStart!...])) as? [String: Any] ?? [:]
         let call = Call(fd: fd, path: path, body: body)
+        // as the real engine (nano): greedy only, anything but temperature 0 is refused
+        if path.hasSuffix("/chat/completions"), let t = body["temperature"] as? Double, t != 0 {
+            call.json(400, ["error": ["message": "native greedy inference requires temperature=0"]])
+            return
+        }
         lock.lock()
         seen.append(call)
         let handler = self.handler
