@@ -312,6 +312,11 @@ enum ModelSelectionHost {
         c = b.open()
         same(c.pick, ModelRoute(model: "gpt-6.1-terra", effort: "low"), "kept over a restart")
         same(c.catalog?.models.count, 2, "with the list")
+        c.signedIn(ada, client: "x/0.171.0")
+        check(c.catalog == nil, "a different client invalidates even a fresh list")
+        let before = b.fetches.count
+        c.refreshModels(.stale)
+        same(b.fetches.count, before + 1, "refresh after switching clients does not wait ten minutes")
         for path in [ChatPath.voiceWorker, .typedChat] { same(c.route(path).model, "gpt-6.1-terra", "a pick holds on every path") }
     }
 

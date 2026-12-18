@@ -395,12 +395,13 @@ enum ChatLockHost {
               && params(writer.asked, "thread/start")?["sandbox"] == nil, "it asks for the profile that reads nothing")
         let wrong = try start("writer", "other-profile") { _ in .writer }
         check(wrong.error == ChatLock.failure, "the writer does not start without it")
-        // a locked thread runs the Codex the app ships, the version the lock is probed against, before one a
-        // developer has installed; PIXEL_CODEX_BIN names another on purpose
+        // The picker, voice and locked chat must agree even with an old CLI installed.
         let me = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path
         check(Codex.lockedBinary(environment: [:], bundled: "/app/codex", installed: { "/installed/codex" }) == "/app/codex", "the app's own Codex first")
         check(Codex.lockedBinary(environment: [:], bundled: nil, installed: { "/installed/codex" }) == "/installed/codex", "an installed one when the app has none")
-        check(Codex.lockedBinary(environment: ["PIXEL_CODEX_BIN": me], bundled: "/app/codex", installed: { nil }) == me, "the one named on purpose")
+        check(Codex.cloudBinary(environment: [:], bundled: "/app/codex", installed: { "/old/codex" }) == "/app/codex", "voice and picker prefer the shipped Codex")
+        check(Codex.lockedBinary(environment: ["PIXEL_CODEX_BIN": me], bundled: "/app/codex", installed: { nil }) == "/app/codex", "a developer override cannot split packaged clients")
+        check(Codex.cloudBinary(environment: ["PIXEL_CODEX_BIN": me], bundled: nil, installed: { nil }) == me, "unbundled clients can still select a test binary")
         check(Codex.lockedBinary(environment: ["PIXEL_CODEX_BIN": "/nonexistent/codex"], bundled: "/app/codex", installed: { nil }) == "/app/codex", "not a named one that is not there")
         check(Codex.lockedBinary(environment: [:], bundled: nil, installed: { nil }) == nil, "none at all")
         // threads that are not the chat's are as they were
