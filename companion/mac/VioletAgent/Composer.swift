@@ -424,7 +424,7 @@ struct ModelMenu: View {
                     }
                     // the chosen provider's models, one step in, opened under it
                     if hasModels, !folded, let choices {
-                        ModelRows(choices: choices, close: close)
+                        ModelChoiceRows(choices: choices, close: close)
                         .padding(.leading, 14)
                         .transition(.opacity.combined(with: .move(edge: .top)))
                     }
@@ -453,7 +453,7 @@ struct ModelMenu: View {
 }
 
 /// The chosen provider's models, what there is to know about them, and when the list was checked.
-private struct ModelRows: View {
+private struct ModelChoiceRows: View {
     let choices: ModelOptions
     let close: () -> Void
     /// more than this many scroll
