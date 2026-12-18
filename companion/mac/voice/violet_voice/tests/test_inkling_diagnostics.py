@@ -253,7 +253,7 @@ class SpokenReplyTests(unittest.TestCase):
         result = backend.execute(plan)
         deltas = [json.loads(b.decode()[5:])["choices"][0]["delta"]["content"] for b in sent]
         self.assertEqual("".join(deltas), "Paris is lovely.")
-        self.assertEqual(deltas[0], "Paris "[:inkling_server.FIRST_TOKENS])
+        self.assertEqual(deltas[0], "Paris is lovely."[:inkling_server.FIRST_TOKENS])
         self.assertGreater(len(deltas), 1)
         self.assertTrue(result["choices"][0]["message"]["content"].endswith("Paris is lovely."))
         self.assertEqual(backend.cached_ids, [1, 2, 3] + reply)
