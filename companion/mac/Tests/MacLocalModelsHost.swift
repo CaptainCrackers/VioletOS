@@ -118,6 +118,9 @@ struct MacLocalModelsHost {
         let removed = ModelRemovalCopy.result(unit: .speechStack, outcome: .removed(freedBytes: 3_940_000_000))
         check(still(removed, Here(inklingInstalled: true)) == removed, "Speech removed and still gone: said")
         check(still(removed, both) == nil, "installed again: \"removed\" is taken down")
+        let partRemoved = ModelRemovalCopy.partResult(name: "Silero VAD", outcome: .removed(freedBytes: 2_000_000))
+        check(still(partRemoved, Here(inklingInstalled: true)) == partRemoved, "a part of Speech removed and Speech not back: said")
+        check(still(partRemoved, both) == nil, "Speech installed again: the part's \"removed\" is taken down")
         let inklingRemoved = ModelRemovalCopy.result(unit: .inkling, outcome: .removed(freedBytes: 0))
         check(still(inklingRemoved, Here(speechInstalled: true)) == inklingRemoved && still(inklingRemoved, both) == nil, "the same for Inkling")
         check(still("Importing Inkling assets from Downloads…", running) != nil && still(MacLocalModels.switchedOff, running) != nil,

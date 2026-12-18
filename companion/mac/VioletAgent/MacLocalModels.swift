@@ -104,6 +104,7 @@ enum MacLocalModels {
         default:
             stale = (here.inklingInstalled && said.hasPrefix(ModelRemovalCopy.removed(.inkling)))
                 || (here.speechInstalled && said.hasPrefix(ModelRemovalCopy.removed(.speechStack)))
+                || (here.speechInstalled && said.hasSuffix(ModelRemovalCopy.installSpeechAgain))
         }
         return stale ? nil : said
     }

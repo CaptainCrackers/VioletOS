@@ -4,6 +4,8 @@
 // install and run as one unit, so they are one row with one Disk and RAM total; the models
 // themselves sit behind its disclosure. A row's Disk and RAM come from the resource snapshot by
 // model id, so a model that gains measurements later shows them with no change here.
+// An installed model, and each model listed under Speech, shows a small Remove beside its description
+// while the pointer or the keyboard is on it (ModelRowItem.removal decides); it asks first.
 import AppKit
 import SwiftUI
 
@@ -258,34 +260,27 @@ private struct ModelRowView: View {
     let compact: Bool
     let actions: LocalModelsViewActions
     @State private var partsShown = false
-    @State private var confirmingRemoval = false
+    /// the removal being confirmed, the row's own or one of its parts'
+    @State private var asking: ModelRowRemoval?
     /// read once when Remove is clicked: it measures what would be removed
     @State private var removalText = ""
+    /// where the pointer is: the row, and within it one of the models listed under it
+    @State private var hovering = false
+    @State private var hoveredPart: String?
+    /// the Remove key the keyboard is on: the row's id, or a part's
+    @FocusState private var focusedRemove: String?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let face = item.face(actions)
+        let removal = item.removal(actions)
         VStack(alignment: .leading, spacing: 9) {
             HStack(alignment: .center, spacing: 12) {
-                words(face)
+                words(face, removal)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                VStack(alignment: .trailing, spacing: 7) {
-                    slot(face)
-                    if actions.canRemoveModel(item.targetID) {
-                        Button("Remove…") {
-                            removalText = actions.removalExplanation(item.targetID)
-                            confirmingRemoval = true
-                        }
-                            .buttonStyle(.borderless)
-                            .font(Violet.text(12))
-                            .foregroundStyle(Violet.inkSoft)
-                            .accessibilityLabel("Remove \(item.name)")
-                            .accessibilityHint("Asks for confirmation before deleting the downloaded files")
-                            .accessibilityIdentifier("remove-model-\(item.id)")
-                    }
-                }
-                .fixedSize(horizontal: true, vertical: false)
+                slot(face)
+                    .fixedSize(horizontal: true, vertical: false)
             }
             if face.lineIsProblem, let line = face.line {
                 Text(line)
@@ -307,18 +302,41 @@ private struct ModelRowView: View {
         .padding(.vertical, 11)
         .frame(minHeight: 56)
         .contentShape(Rectangle())
+        .onHover { hovering = $0 }
         .help(item.tooltip)
-        .alert("Remove \(item.name)?", isPresented: $confirmingRemoval) {
+        .alert(asking?.title ?? "", isPresented: Binding(get: { asking != nil }, set: { if !$0 { asking = nil } }),
+               presenting: asking) { removal in
             Button("Cancel", role: .cancel) {}
-            Button("Remove", role: .destructive) { actions.onRemoveModel(item.targetID) }
-        } message: {
+            Button(ModelRowRemoval.word, role: .destructive, action: removal.run)
+        } message: { _ in
             Text(removalText)
         }
     }
 
+    private func ask(_ removal: ModelRowRemoval) {
+        removalText = removal.explanation()
+        asking = removal
+    }
+
+    /// The small Remove beside a description. It keeps its place and is only painted while the pointer is on
+    /// its row or the keyboard is on it, so the keyboard and VoiceOver reach it without a pointer.
+    private func removeKey(_ removal: ModelRowRemoval, id: String, pointerHere: Bool) -> some View {
+        let shown = pointerHere || focusedRemove == id
+        return Button(ModelRowRemoval.word) { ask(removal) }
+            .buttonStyle(.borderless)
+            .font(Violet.text(12))
+            .foregroundStyle(shown ? Violet.inkSoft : Color.clear)
+            .allowsHitTesting(shown)
+            .focused($focusedRemove, equals: id)
+            .fixedSize()
+            .accessibilityLabel(removal.label)
+            .accessibilityHint(ModelRowRemoval.hint)
+            .accessibilityIdentifier("remove-model-\(id)")
+    }
+
     // the name, the line under it and, in a narrow window, Disk and RAM under that
     @ViewBuilder
-    private func words(_ face: ModelRowFace) -> some View {
+    private func words(_ face: ModelRowFace, _ removal: ModelRowRemoval?) -> some View {
         let label = [item.name, item.purpose].compactMap { $0 }.joined(separator: ", ")
         let value = spokenValue(face)
         VStack(alignment: .leading, spacing: 2) {
@@ -342,18 +360,28 @@ private struct ModelRowView: View {
                 .accessibilityValue("\(value), \(partsShown ? "details shown" : "details hidden")")
                 .accessibilityHint("Show or hide components and resource use")
             }
-            if let line = face.line, !face.lineIsProblem {
-                Text(line)
-                    .font(Violet.text(13))
-                    .foregroundStyle(face.lineIsProblem ? Violet.problemInk : Violet.inkSoft)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityHidden(!item.parts.isEmpty)
+            let line = face.lineIsProblem ? nil : face.line
+            if line != nil || removal != nil {
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    if let line {
+                        Text(line)
+                            .font(Violet.text(13))
+                            .foregroundStyle(Violet.inkSoft)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityHidden(!item.parts.isEmpty)
+                    }
+                    // while a part has the pointer, only that part's Remove shows
+                    if let removal { removeKey(removal, id: item.id, pointerHere: hovering && hoveredPart == nil) }
+                }
             }
             if partsShown, !item.resourceTexts.isEmpty {
                 resources.padding(.top, 1)
             }
         }
         .modifier(RowWordsAccessibility(combined: item.parts.isEmpty && item.resourceTexts.isEmpty, label: label, value: value))
+        .accessibilityActions {
+            if let removal { Button(removal.label) { ask(removal) } }
+        }
     }
 
     private var nameText: some View {
@@ -391,6 +419,7 @@ private struct ModelRowView: View {
     private var partsList: some View {
         VStack(alignment: .leading, spacing: 7) {
             ForEach(item.parts) { part in
+                let removal = item.removal(of: part, actions)
                 HStack(alignment: .firstTextBaseline, spacing: 10) {
                     Group {
                         if let purpose = part.purpose {
@@ -401,7 +430,8 @@ private struct ModelRowView: View {
                     }
                     .font(Violet.text(13))
                     .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    if let removal { removeKey(removal, id: part.id, pointerHere: hoveredPart == part.id) }
+                    Spacer(minLength: 0)
                     if let bytes = part.diskBytes, bytes > 0 {
                         Text(ModelByteFormat.compact(bytes))
                             .font(Violet.text(12.5).monospacedDigit())
@@ -409,9 +439,16 @@ private struct ModelRowView: View {
                             .fixedSize()
                     }
                 }
+                .contentShape(Rectangle())
+                .onHover { inside in
+                    if inside { hoveredPart = part.id } else if hoveredPart == part.id { hoveredPart = nil }
+                }
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel([part.name, part.purpose].compactMap { $0 }.joined(separator: ", "))
                 .accessibilityValue(part.diskBytes.flatMap { $0 > 0 ? "Disk \(ModelByteFormat.compact($0))" : nil } ?? "")
+                .accessibilityActions {
+                    if let removal { Button(removal.label) { ask(removal) } }
+                }
             }
         }
         .padding(.top, 9)
@@ -642,7 +679,10 @@ struct AgentModelDetailsView: View {
                 onRefresh: { model.refreshLocalModels(forceProbe: true) },
                 onRemoveModel: model.removeModel,
                 canRemoveModel: model.canRemoveModel,
-                removalExplanation: model.removalExplanation
+                removalExplanation: model.removalExplanation,
+                onRemovePart: model.removePart,
+                canRemovePart: model.canRemovePart,
+                partRemovalExplanation: model.partRemovalExplanation
             )
         )
         .onAppear {
@@ -682,7 +722,10 @@ struct HostLocalModelsView: View {
                 onRefresh: { host.refreshLocalModels(forceProbe: true) },
                 onRemoveModel: host.removeModel,
                 canRemoveModel: host.canRemoveModel,
-                removalExplanation: host.removalExplanation
+                removalExplanation: host.removalExplanation,
+                onRemovePart: host.removePart,
+                canRemovePart: host.canRemovePart,
+                partRemovalExplanation: host.partRemovalExplanation
             ),
             scrolls: scrolls,
             heading: heading

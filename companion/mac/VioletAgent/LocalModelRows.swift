@@ -18,6 +18,10 @@ struct LocalModelsViewActions {
     var canRemoveModel: (String) -> Bool = { _ in false }
     /// what the confirmation says before anything is removed
     var removalExplanation: (String) -> String = { _ in "You can install this model again later." }
+    /// the same three for one of the models inside a unit (Silero VAD inside Speech), by its own id
+    var onRemovePart: (String) -> Void = { _ in }
+    var canRemovePart: (String) -> Bool = { _ in false }
+    var partRemovalExplanation: (String) -> String = { _ in "You can install this model again later." }
 }
 
 // MARK: - Row Model
@@ -94,6 +98,21 @@ struct ModelRowButton {
     let run: () -> Void
 }
 
+/// The small Remove a row shows beside its description while the pointer or the keyboard is on it.
+struct ModelRowRemoval {
+    /// the word on the key
+    static let word = "Remove"
+    /// the confirmation's title: "Remove Silero VAD?"
+    let title: String
+    /// the key as VoiceOver says it, and the row's own action of the same name: "Remove Silero VAD"
+    let label: String
+    static let hint = "Asks first, then deletes the downloaded files"
+    /// what the confirmation says; it measures what would go, so it is read when Remove is pressed
+    let explanation: () -> String
+    /// after the confirmation
+    let run: () -> Void
+}
+
 /// A row's face: the line under its name, and its trailing slot (a state word or one key, never both).
 struct ModelRowFace {
     var line: String?
@@ -143,6 +162,35 @@ extension ModelRowItem {
     }
 
     static let needsSpeechWord = "Needs Speech"
+
+    // MARK: Remove
+
+    /// An install, a download or a start is under way: nothing is offered for removal until it ends.
+    private var busy: Bool {
+        if externallyInstalling || state == .downloading { return true }
+        switch phase {
+        case .queued, .preparing, .downloading, .verifying, .installing, .cancelling: return true
+        case .idle, .failed, .cancelled, .readyToStart, .readyToUse: return false
+        }
+    }
+
+    /// Remove for the row itself, or nil: then the row shows nothing, and gives no reason. Only a row that
+    /// holds downloaded files of its own has one (Inkling, Speech); a row that only uses another's model
+    /// (the app builder) does not. `canRemoveModel` looks at the disk, so files outside the app's own folder
+    /// (Inkling in a profiled copy) leave the row without it.
+    func removal(_ actions: LocalModelsViewActions) -> ModelRowRemoval? {
+        guard tracked, !busy, actions.canRemoveModel(targetID) else { return nil }
+        let target = targetID
+        return ModelRowRemoval(title: "Remove \(name)?", label: "Remove \(name)",
+                               explanation: { actions.removalExplanation(target) }, run: { actions.onRemoveModel(target) })
+    }
+
+    /// Remove for one of the models listed under the row (Silero VAD under Speech): that model's files only.
+    func removal(of part: ModelRowPart, _ actions: LocalModelsViewActions) -> ModelRowRemoval? {
+        guard !busy, parts.contains(where: { $0.id == part.id }), actions.canRemovePart(part.id) else { return nil }
+        return ModelRowRemoval(title: "Remove \(part.name)?", label: "Remove \(part.name)",
+                               explanation: { actions.partRemovalExplanation(part.id) }, run: { actions.onRemovePart(part.id) })
+    }
 
     private func plainFace(_ actions: LocalModelsViewActions) -> ModelRowFace {
         if let waitingDetail, state != .ready && state != .running && state != .unavailable {

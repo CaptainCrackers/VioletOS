@@ -1010,6 +1010,9 @@ final class AgentModel: ObservableObject {
     func canRemoveModel(id: String) -> Bool { host.canRemoveModel(id: id) }
     func removalExplanation(id: String) -> String { host.removalExplanation(id: id) }
     func removeModel(id: String) { host.removeModel(id: id) }
+    func canRemovePart(id: String) -> Bool { host.canRemovePart(id: id) }
+    func partRemovalExplanation(id: String) -> String { host.partRemovalExplanation(id: id) }
+    func removePart(id: String) { host.removePart(id: id) }
 
     /// What ModelRemovalStops decides from: this phone's backend and what it is doing.
     var removalState: ModelRemovalStops.Phone {

@@ -1547,6 +1547,38 @@ final class HostModel: ObservableObject {
         return ModelRemovalGate.canRemove(ModelInstallUnit.unit(for: id), state: removalGate) { remover.hasAnything(of: $0) }
     }
 
+    // One part of Speech (Silero VAD, …): the same gate, steps and order, for that part's repositories only.
+
+    private func isSpeechPart(_ id: String) -> Bool { ModelInstallUnit.speechStack.modelIDs.contains(id) }
+
+    private func partName(_ id: String) -> String { localModels.first { $0.id == id }?.name ?? "This model" }
+
+    func canRemovePart(id: String) -> Bool {
+        guard isSpeechPart(id) else { return false }
+        let remover = modelRemover
+        return ModelRemovalGate.canRemove(.speechStack, state: removalGate) { remover.hasAnything(of: $0, part: id) }
+    }
+
+    func partRemovalExplanation(id: String) -> String {
+        ModelRemovalCopy.partConfirmation(name: partName(id),
+                                          plan: try? modelRemover.plan(.speechStack, part: id, holdingLock: false),
+                                          facts: removalFacts(.speechStack))
+    }
+
+    func removePart(id: String) {
+        guard canRemovePart(id: id) else {
+            modelActionMessage = ModelRemovalCopy.notNow
+            return
+        }
+        let name = partName(id)
+        let outcome = ModelRemoval.run(.speechStack, installBusy: ModelRemovalGate.installBusy(removalGate),
+                                       steps: RemovalSteps(host: self, remover: modelRemover, part: id))
+        if case .refused(let error) = outcome { log("model removal refused (\(id)): \(error.detail)") }
+        modelActionMessage = ModelRemovalCopy.partResult(name: name, outcome: outcome)
+        refreshLocalModels(forceProbe: true)
+        refreshModelResources(forceDiskRescan: true)
+    }
+
     /// Each stop, carried out; MacModelStops keeps the order, for a removal and at quit.
     private struct Stopper: MacModelStopping {
         let host: HostModel
@@ -1566,8 +1598,10 @@ final class HostModel: ObservableObject {
     private struct RemovalSteps: ModelRemovalSteps {
         let host: HostModel
         let remover: ModelAssetRemover
+        /// one part of Speech only
+        var part: String? = nil
 
-        func plan(_ unit: ModelInstallUnit) throws -> ModelRemovalPlan { try remover.plan(unit) }
+        func plan(_ unit: ModelInstallUnit) throws -> ModelRemovalPlan { try remover.plan(unit, part: part) }
 
         func stopUsers(of unit: ModelInstallUnit) { MacModelStops.removal(of: unit, on: Stopper(host: host)) }
 

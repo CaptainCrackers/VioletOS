@@ -21,6 +21,10 @@ import Darwin
 // tool's copy of the same models, on a Mac that never installed Speech here, is not the app's to delete.
 // The voice environment also starts Inkling. Remove Speech keeps it while Inkling is installed and
 // records that; Remove Inkling takes it only with that record. Any other environment is Speech's.
+//
+// One part of Speech (Silero VAD, …) can be removed by itself: only the repositories the list names for
+// that part, under the same rules, and the marker, so Speech says "not installed" and stops. The
+// environment and the other parts stay, and installing Speech again downloads only what is missing.
 
 enum ModelRemovalError: LocalizedError, Equatable {
     case busy
@@ -115,6 +119,8 @@ struct ModelRemovalTarget: Equatable, Sendable {
 /// installer's lock, so no install starts between the check and the delete.
 final class ModelRemovalPlan {
     let unit: ModelInstallUnit
+    /// one part of Speech only (voice-vad, …); nil: the whole unit
+    let part: String?
     let targets: [ModelRemovalTarget]
     /// the voice environment goes too: nothing else installed needs it
     let removesEnvironment: Bool
@@ -131,10 +137,11 @@ final class ModelRemovalPlan {
     var bytes: Int64 { targets.reduce(0) { $0 + $1.bytes } }
     var sharedBytes: Int64 { targets.filter(\.shared).reduce(0) { $0 + $1.bytes } }
 
-    fileprivate init(unit: ModelInstallUnit, targets: [ModelRemovalTarget], removesEnvironment: Bool, skipped: [URL],
+    fileprivate init(unit: ModelInstallUnit, part: String?, targets: [ModelRemovalTarget], removesEnvironment: Bool, skipped: [URL],
                      measured: Bool, keptForInkling: URL?, cache: (hub: String, repositories: [URL])?, lock: Int32) {
         self.measured = measured
         self.unit = unit
+        self.part = part
         self.targets = targets
         self.removesEnvironment = removesEnvironment
         self.skipped = skipped
@@ -192,7 +199,10 @@ struct ModelAssetRemover {
     /// without it nothing is created on disk (the confirmation's size).
     /// `measuring`: false leaves every size 0 and does not look for the cache's shared files, for asking only
     /// whether there is anything to remove; `delete` refuses such a plan.
-    func plan(_ unit: ModelInstallUnit, holdingLock: Bool = true, measuring: Bool = true) throws -> ModelRemovalPlan {
+    /// `part`: one of Speech's models by id. Only its repositories and the marker are in the plan, and
+    /// nothing at all when none of its repositories is there to remove.
+    func plan(_ unit: ModelInstallUnit, part: String? = nil, holdingLock: Bool = true, measuring: Bool = true) throws -> ModelRemovalPlan {
+        if let part, unit != .speechStack || !unit.modelIDs.contains(part) { throw ModelRemovalError.unsafePath("not a part of Speech: \(part)") }
         var seen = Set<FileIdentity>()
         var targets: [ModelRemovalTarget] = []
         var skipped: [URL] = []
@@ -249,7 +259,7 @@ struct ModelAssetRemover {
             }
         case .speechStack:
             // The list first: with no readable list nothing is removed, here or anywhere.
-            let downloads = try SpeechModelDownloads.load(speechModelList)
+            let downloads = try SpeechModelDownloads.load(speechModelList).filter { part == nil || $0.id == part }
             // The marker goes first: from then on the app says "not installed", whatever else can be deleted.
             if let environment, speechMarked { add(environment.appendingPathComponent(Self.speechMarker)) }
             let managedRoot = environment.flatMap { Self.realPath($0) }
@@ -281,8 +291,12 @@ struct ModelAssetRemover {
                     cache = (hub, repositories)
                 }
                 for url in folders { add(url, shared: shared) }
+                // A part that is not there: nothing to remove, and Speech is left as it is.
+                if part != nil, folders.isEmpty { targets = [] }
+            } else if part != nil {
+                targets = []
             }
-            if let environment {
+            if let environment, part == nil {
                 if inklingInstalled {
                     // Inkling starts from this environment: it stays, and only the weights inside it go.
                     let managed = environment.appendingPathComponent(Self.managedModels)
@@ -294,7 +308,7 @@ struct ModelAssetRemover {
                 }
             }
         }
-        return ModelRemovalPlan(unit: unit, targets: targets, removesEnvironment: removesEnvironment, skipped: skipped,
+        return ModelRemovalPlan(unit: unit, part: part, targets: targets, removesEnvironment: removesEnvironment, skipped: skipped,
                                 measured: measuring, keptForInkling: keptForInkling, cache: cache, lock: lock)
     }
 
@@ -306,7 +320,10 @@ struct ModelAssetRemover {
         guard plan.measured else { return ModelRemovalResult(failed: plan.targets.map(\.url)) }
         var blobLeft = false
         // Before the marker goes: if a file will not go, the record is what lets Remove finish the job later.
-        if plan.unit == .speechStack, plan.targets.contains(where: \.shared) { Self.noteSpeechDownload(support: support) }
+        // A part's removal takes the marker and leaves the other parts: the record is what says they are the app's.
+        if plan.unit == .speechStack, plan.targets.contains(where: \.shared) || (plan.part != nil && !plan.targets.isEmpty) {
+            Self.noteSpeechDownload(support: support)
+        }
         // The plan is older than the servers' stopping: another tool may have linked a new repository to a
         // shared file since. Each file's lock is taken (the one huggingface_hub links and collects under),
         // the cache is read again, and a file that is linked from elsewhere now, or cannot be vouched for, stays.
@@ -354,7 +371,7 @@ struct ModelAssetRemover {
         }
         if plan.unit == .speechStack {
             let record = support.appendingPathComponent(Self.speechRecord)
-            if result.failed.isEmpty, Self.kind(record) == .file { try? FileManager.default.removeItem(at: record) }
+            if plan.part == nil, result.failed.isEmpty, Self.kind(record) == .file { try? FileManager.default.removeItem(at: record) }
             if let kept = plan.keptForInkling, Self.kind(kept.deletingLastPathComponent()) == .directory {
                 let fd = open(kept.path, O_CREAT | O_WRONLY | O_NOFOLLOW, mode_t(0o600))
                 if fd >= 0 { close(fd) }
@@ -364,8 +381,8 @@ struct ModelAssetRemover {
     }
 
     /// Whether anything of `unit` is on disk that this may remove. Cheap: no measuring, no lock.
-    func hasAnything(of unit: ModelInstallUnit) -> Bool {
-        (try? plan(unit, holdingLock: false, measuring: false).targets.isEmpty) == false
+    func hasAnything(of unit: ModelInstallUnit, part: String? = nil) -> Bool {
+        (try? plan(unit, part: part, holdingLock: false, measuring: false).targets.isEmpty) == false
     }
 
     // MARK: paths
@@ -689,6 +706,32 @@ enum ModelRemovalCopy {
                 : "Local chat and local app builds stop."
         }
         return [first, stops, "You can install it again."].joined(separator: " ")
+    }
+
+    /// One part of Speech (Silero VAD, …), in at most three short sentences: what goes and the space it
+    /// frees, that Speech stops until it is installed again, and Inkling with it where Inkling is installed.
+    static func partConfirmation(name: String, plan: ModelRemovalPlan?, facts: Facts) -> String {
+        let freed = plan.flatMap { size($0.bytes) }
+        var out = ["This removes \(name)" + (freed.map { " and frees \($0)." } ?? " from this Mac."), speechStops]
+        // Inkling starts only beside Speech (MacLocalModels.startAnswer).
+        if facts.buildInProgress { out.append("Inkling stops too, and so does the app it is building.") }
+        else if facts.inklingInstalled { out.append("Inkling stops too.") }
+        return out.joined(separator: " ")
+    }
+
+    static let speechStops = "Speech stops until you install it again."
+    /// how the line after a part's removal ends; it is taken down once Speech is installed again
+    static let installSpeechAgain = "Install Speech to use it again."
+
+    static func partResult(name: String, outcome: ModelRemoval.Outcome) -> String {
+        switch outcome {
+        case .refused(let error):
+            return error.errorDescription ?? "Nothing was removed."
+        case .removed(let freed):
+            return (["\(name) removed."] + (size(freed).map { ["\($0) freed."] } ?? []) + [installSpeechAgain]).joined(separator: " ")
+        case .partial:
+            return "Speech was stopped, but some of \(name)'s files could not be removed. Try Remove again."
+        }
     }
 
     /// how the line after a removal begins

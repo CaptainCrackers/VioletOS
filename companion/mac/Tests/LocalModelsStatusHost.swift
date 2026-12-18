@@ -343,6 +343,86 @@ enum LocalModelsStatusHost {
         same(startable.button?.title, "Start", "both installed: Inkling offers Start")
         same(startable.word, nil, "and no word in its place")
         same(face("speech", input).button?.title, "Start", "Speech's own Start is never held back")
+        testRemoveOnEachRow()
+    }
+
+    /// The small Remove beside a description: which rows have one, what its confirmation says, and where it goes.
+    private static func testRemoveOnEachRow() {
+        var asked: [String] = []
+        var removable: Set<String> = ["inkling-llm", "local-builder", "phone-app-llm", "violet-shield"]
+        var removableParts = Set(ModelInstallUnit.speechStack.modelIDs)
+        var actions = noActions
+        // the host's answers: what is on disk and may be removed
+        actions.canRemoveModel = { removable.contains($0) || ModelInstallUnit.speechStack.modelIDs.contains($0) && removable.contains("speech") }
+        actions.canRemovePart = { removableParts.contains($0) }
+        actions.removalExplanation = { "whole \($0)" }
+        actions.partRemovalExplanation = { "part \($0)" }
+        actions.onRemoveModel = { asked.append("model \($0)") }
+        actions.onRemovePart = { asked.append("part \($0)") }
+        removable.insert("speech")
+        func rows(_ input: LocalModelsInput, _ install: ModelInstallSnapshot = ModelInstallSnapshot()) -> [ModelRowItem] {
+            ModelRows.items(for: LocalModelInventory.build(input), installSnapshot: install)
+        }
+        func row(_ id: String, _ all: [ModelRowItem]) -> ModelRowItem { all.first { $0.id == id }! }
+
+        let all = rows(installed())
+        // Inkling and Speech hold downloaded files: each has Remove, for the whole of it.
+        let inkling = row("inkling-llm", all).removal(actions)
+        same(inkling?.title, "Remove Inkling 2 Mini?", "Inkling's confirmation is named for it")
+        same(inkling?.label, "Remove Inkling 2 Mini", "and so is the key, for VoiceOver")
+        same(inkling?.explanation(), "whole inkling-llm", "it says what the host says about the whole model")
+        let speech = row("speech", all)
+        same(speech.removal(actions)?.title, "Remove Speech?", "Speech as one")
+        same(ModelRowRemoval.word, "Remove", "one small word, no ellipsis")
+        // Each model listed under Speech has its own, for its own files.
+        same(speech.parts.map(\.id), ModelInstallUnit.speechStack.modelIDs.filter { id in speech.parts.contains { $0.id == id } },
+             "the parts are Speech's models")
+        same(speech.parts.count, 5, "all five")
+        for part in speech.parts {
+            let removal = speech.removal(of: part, actions)
+            same(removal?.title, "Remove \(part.name)?", "\(part.id) is named in its confirmation")
+            same(removal?.explanation(), "part \(part.id)", "\(part.id): the confirmation is the part's")
+            removal?.run()
+        }
+        speech.removal(actions)?.run()
+        inkling?.run()
+        same(asked.prefix(5).map { $0 }, speech.parts.map { "part \($0.id)" }, "a part's Remove removes that part")
+        same(asked.suffix(2).allSatisfy { $0.hasPrefix("model ") } && asked.last == "model inkling-llm", true,
+             "a row's Remove removes the whole model")
+        let vad = speech.parts.first { $0.id == "voice-vad" }!
+        same(vad.name + " · " + (vad.purpose ?? ""), "Silero VAD · Detects speech", "the row the owner named")
+
+        // A row with no files of its own has none, whatever the host would answer.
+        for id in ["local-builder", "phone-app-llm", "violet-shield"] {
+            if let other = all.first(where: { $0.id == id }) { same(other.removal(actions) == nil, true, "\(id) has no Remove") }
+        }
+        same(row("inkling-llm", all).removal(of: vad, actions) == nil, true, "a part is removed from its own row only")
+
+        // The host says no (files outside the app's own folder, nothing on disk): the row shows nothing.
+        removable.remove("inkling-llm")
+        removableParts.remove("voice-vad")
+        same(row("inkling-llm", all).removal(actions) == nil, true, "Inkling the app may not remove: no Remove")
+        same(speech.removal(of: vad, actions) == nil, true, "a part that is not there: no Remove")
+        same(speech.removal(of: speech.parts.last!, actions) != nil, true, "the other parts keep theirs")
+        removable.insert("inkling-llm")
+        removableParts.insert("voice-vad")
+
+        // During an install or a download nothing is offered; stopped or failed, what was downloaded can go.
+        for phase in [ModelInstallPhase.queued, .preparing, .downloading, .verifying, .installing, .cancelling] {
+            var busy = ModelInstallSnapshot()
+            for id in ModelInstallUnit.speechStack.modelIDs + ["inkling-llm"] { busy.byModelID[id] = ModelInstallState(modelID: id, phase: phase) }
+            let during = rows(installed(), busy)
+            same(row("speech", during).removal(actions) == nil, true, "Speech \(phase): no Remove")
+            same(row("speech", during).removal(of: vad, actions) == nil, true, "nor on its parts")
+            same(row("inkling-llm", during).removal(actions) == nil, true, "Inkling \(phase): no Remove")
+        }
+        for phase in [ModelInstallPhase.cancelled, .failed("x"), .readyToStart, .readyToUse] {
+            var stopped = ModelInstallSnapshot()
+            for id in ModelInstallUnit.speechStack.modelIDs { stopped.byModelID[id] = ModelInstallState(modelID: id, phase: phase) }
+            same(row("speech", rows(installed(), stopped)).removal(of: vad, actions) != nil, true, "Speech \(phase): a part can go")
+        }
+        // By default (a preview, a test) nothing can be removed.
+        same(speech.removal(noActions) == nil && speech.removal(of: vad, noActions) == nil, true, "no host, no Remove")
     }
 
     private static func entry(_ id: String, in entries: [LocalModelEntry]) -> LocalModelEntry {

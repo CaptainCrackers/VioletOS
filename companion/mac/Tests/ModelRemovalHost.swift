@@ -56,6 +56,8 @@ private final class RecordedSteps: ModelRemovalSteps {
     let remover: ModelAssetRemover?
     var refuse: ModelRemovalError?
     var result = ModelRemovalResult()
+    /// one part of Speech only
+    var part: String?
 
     init(_ remover: ModelAssetRemover? = nil) { self.remover = remover }
 
@@ -63,7 +65,7 @@ private final class RecordedSteps: ModelRemovalSteps {
         calls.append("plan")
         if let refuse { throw refuse }
         guard let remover else { throw ModelRemovalError.unsafePath("no Mac in this test") }
-        return try remover.plan(unit)
+        return try remover.plan(unit, part: part)
     }
     func stopUsers(of unit: ModelInstallUnit) { calls.append("stop") }
     func delete(_ plan: ModelRemovalPlan) -> ModelRemovalResult {
@@ -173,8 +175,9 @@ private struct Mac {
         ModelAssetRemover(support: support, inklingAssets: inkling, voiceEnvironment: env, hubCache: hub, speechModelList: list)
     }
 
-    func remove(_ unit: ModelInstallUnit) -> (ModelRemoval.Outcome, RecordedSteps) {
+    func remove(_ unit: ModelInstallUnit, part: String? = nil) -> (ModelRemoval.Outcome, RecordedSteps) {
         let steps = RecordedSteps(remover)
+        steps.part = part
         return (ModelRemoval.run(unit, installBusy: false, steps: steps), steps)
     }
 }
@@ -195,6 +198,7 @@ private struct Mac {
         try sharedBlobLinkedSinceThePlan(root)
         try onlyStoreEntries(root)
         try sharedBlobThatWillNotGo(root)
+        try onePartOfSpeech(root)
         try speechKeepsInklingWorking(root)
         try neverInstalledHere(root)
         try inkling(root)
@@ -363,6 +367,84 @@ private struct Mac {
         same(try linked.remover.plan(.speechStack, holdingLock: false).bytes, 0, "nothing elsewhere is counted")
         same(linked.remove(.speechStack).0, .removed(freedBytes: 0), "the repository goes")
         check(!exists(dir) && exists(elsewhere.appendingPathComponent("a0/a0own")), "and the file elsewhere stays")
+    }
+
+    /// One part of Speech (Silero VAD) removed by itself: its repositories and the marker go, under the same
+    /// rules as the whole; the environment and the other parts stay for the install that follows.
+    private static func onePartOfSpeech(_ root: URL) throws {
+        let mac = try Mac("one-part", in: root)
+        try file(mac.env.appendingPathComponent("bin/python"), bytes: 300)
+        try file(mac.marker, bytes: 0)
+        // every repository has a large file of its own; the first two share one, and the first shares one with another app's model
+        for (index, id) in Mac.repos.enumerated() {
+            let more = [[("bbtwice", 700), ("cccommon", 500)], [("bbtwice", 700)]]
+            try mac.downloadShared(id, large: [("a\(index)own", 1000)] + (index < more.count ? more[index] : []))
+        }
+        try mac.downloadShared("someone/other-model", large: [("cccommon", 500), ("eetheirs", 9000)])
+        try mac.installInkling()
+        let vad = Mac.repos[0], tts = [Mac.repos[4], Mac.repos[5]]
+
+        check(mac.remover.hasAnything(of: .speechStack, part: "voice-vad"), "Silero VAD is there to remove")
+        let plan = try mac.remover.plan(.speechStack, part: "voice-vad", holdingLock: false)
+        same(plan.bytes, 1000 + 10, "the size said: its own large file and its small one; not what another repository links to")
+        same(plan.targets.filter(\.blob).map(\.url.lastPathComponent), [Mac.hash("a0own")], "exactly the file only it links to")
+        same(plan.targets.first?.url, mac.marker, "the marker goes first: Speech says it is not installed")
+        check(!plan.removesEnvironment && !plan.targets.contains { $0.url == mac.env }, "the environment is not in the plan")
+        check(plan.targets.allSatisfy { $0.url == mac.marker || $0.url.path.contains("silero-vad") || $0.blob }, "nothing of another part")
+
+        let (outcome, steps) = mac.remove(.speechStack, part: "voice-vad")
+        same(steps.calls, ["plan", "stop", "delete", "settle"], "the same order: check, stop, delete")
+        same(outcome, .removed(freedBytes: 1010), "the size freed is the size said")
+        check(!exists(mac.repo(vad)) && !exists(mac.lock(vad)) && !exists(mac.stored("a0own")), "its repository, lock folder and large file are gone")
+        check(!exists(mac.marker), "Speech is not installed any more")
+        check(exists(mac.record), "and the app still knows the other parts are its own")
+        check(exists(mac.stored("bbtwice")), "a file another part of Speech links to stays")
+        check(exists(mac.stored("cccommon")) && exists(mac.repo("someone/other-model")), "and one another app's model links to")
+        for (index, id) in Mac.repos.enumerated().dropFirst() {
+            check(exists(mac.repo(id)) && exists(mac.stored("a\(index)own")), "\(id) is untouched")
+        }
+        check(exists(mac.env.appendingPathComponent("bin/python")) && !exists(mac.keptForInkling), "the environment stays, as Speech's")
+        check(exists(mac.inkling.appendingPathComponent("checkpoint")), "Inkling is not touched")
+        check(!mac.remover.hasAnything(of: .speechStack, part: "voice-vad"), "nothing of it is left: no Remove on its row")
+        same(try mac.remover.plan(.speechStack, part: "voice-vad", holdingLock: false).targets.count, 0, "and a plan for it is empty")
+        check(mac.remover.hasAnything(of: .speechStack, part: "voice-turn") && mac.remover.hasAnything(of: .speechStack),
+              "the other parts, and Speech as a whole, can still be removed")
+
+        // A part with two repositories (the voice and its voices): both go, with the marker already gone.
+        same(mac.remove(.speechStack, part: "voice-tts").0, .removed(freedBytes: 2 * 1010), "both of its repositories")
+        check(tts.allSatisfy { !exists(mac.repo($0)) } && exists(mac.repo(Mac.repos[1])), "and only those")
+
+        // Then the whole of Speech: what is left goes, and so does the record.
+        same(mac.remove(.speechStack).0, .removed(freedBytes: 3 * 1010 + 700), "the rest of Speech")
+        check(!exists(mac.record) && exists(mac.stored("cccommon")), "the record goes with the last of it; the other app's file stays")
+
+        // Not a part of Speech, or a part asked of Inkling: refused, and nothing is touched.
+        let other = try Mac("one-part-refused", in: root)
+        try other.installSpeech()
+        try other.installInkling()
+        for (unit, part) in [(ModelInstallUnit.speechStack, "inkling-llm"), (.speechStack, "../x"), (.inkling, "voice-vad")] {
+            check((try? other.remover.plan(unit, part: part, holdingLock: false)) == nil, "\(part) of \(unit) is refused")
+            check(!other.remover.hasAnything(of: unit, part: part), "and is never offered")
+            let (refused, taken) = other.remove(unit, part: part)
+            check({ if case .refused = refused { return true } else { return false } }() && taken.calls == ["plan"], "nothing is stopped for it")
+        }
+        check(exists(other.marker) && exists(other.repo(vad)) && exists(other.inkling.appendingPathComponent("checkpoint")), "nothing was deleted")
+
+        // On a Mac where this app never installed Speech, another tool's copy of a part is not the app's.
+        let stranger = try Mac("one-part-stranger", in: root)
+        try stranger.download(vad, bytes: 1000)
+        check(!stranger.remover.hasAnything(of: .speechStack, part: "voice-vad"), "no evidence the app installed it: not offered")
+        _ = stranger.remove(.speechStack, part: "voice-vad")
+        check(exists(stranger.repo(vad)), "and not deleted")
+        // The repository is a symlink: someone's arrangement, left in place, and Speech is left installed.
+        let linked = try Mac("one-part-linked", in: root)
+        try linked.installSpeech()
+        try fm.moveItem(at: linked.repo(vad), to: root.appendingPathComponent("one-part-elsewhere"))
+        try fm.createSymbolicLink(at: linked.repo(vad), withDestinationURL: root.appendingPathComponent("one-part-elsewhere"))
+        try fm.removeItem(at: linked.lock(vad))
+        check(!linked.remover.hasAnything(of: .speechStack, part: "voice-vad"), "a linked repository is not offered")
+        same(linked.remove(.speechStack, part: "voice-vad").0, .removed(freedBytes: 0), "asked anyway, it removes nothing")
+        check(exists(linked.marker) && exists(root.appendingPathComponent("one-part-elsewhere/blobs/abc")), "the marker and the files stay")
     }
 
     /// Another repository that cannot be read might link to the same file. Nobody can say, so no shared file
@@ -1029,6 +1111,37 @@ private struct Mac {
             // no count of models, and nothing said to stop that carries on (chat in text through ChatGPT)
             for word in ["five", "six", "ChatGPT", "folder", "tools"] { check(!text.contains(word), "\"\(word)\" in: \(text)") }
         }
+
+        // One part of Speech: what it frees, and that Speech stops until it is installed again.
+        func part(_ bytes: Int, _ facts: ModelRemovalCopy.Facts = .init()) -> String {
+            let root = fm.temporaryDirectory.appendingPathComponent("violet-removal-copy-\(UUID().uuidString)")
+            defer { try? fm.removeItem(at: root) }
+            let mac = try? Mac("m", in: root)
+            try? file(mac!.marker, bytes: 0)
+            try? mac?.download(Mac.repos[0], bytes: bytes)
+            return ModelRemovalCopy.partConfirmation(name: "Silero VAD", plan: try? mac?.remover.plan(.speechStack, part: "voice-vad", holdingLock: false),
+                                                     facts: facts)
+        }
+        let parts = [
+            (part(2_000_000), "This removes Silero VAD and frees 2 MB. Speech stops until you install it again."),
+            (part(2_000_000, .init(inklingInstalled: true, voiceCarriesOn: true)),
+             "This removes Silero VAD and frees 2 MB. Speech stops until you install it again. Inkling stops too."),
+            (part(2_000_000, .init(buildInProgress: true, inklingInstalled: true)),
+             "This removes Silero VAD and frees 2 MB. Speech stops until you install it again. Inkling stops too, and so does the app it is building."),
+            (ModelRemovalCopy.partConfirmation(name: "Silero VAD", plan: nil, facts: .init()),
+             "This removes Silero VAD from this Mac. Speech stops until you install it again."),
+        ]
+        for (got, want) in parts {
+            same(got, want, "a part's confirmation")
+            check(got.components(separatedBy: ". ").count <= 3 && got.count <= 140, "at most three short sentences: \(got)")
+            check(got.contains("Speech stops until you install it again."), "it says Speech stops: \(got)")
+        }
+        same(ModelRemovalCopy.partResult(name: "Silero VAD", outcome: .removed(freedBytes: 2_000_000)),
+             "Silero VAD removed. 2 MB freed. Install Speech to use it again.", "a part removed")
+        same(ModelRemovalCopy.partResult(name: "Silero VAD", outcome: .partial(freedBytes: 5)),
+             "Speech was stopped, but some of Silero VAD's files could not be removed. Try Remove again.", "a part, partly")
+        same(ModelRemovalCopy.partResult(name: "Silero VAD", outcome: .refused(.busy)),
+             "Wait for model installation or removal to finish, then try again.", "a part, busy")
 
         same(ModelRemovalCopy.result(unit: .speechStack, outcome: .removed(freedBytes: 3_940_000_000)),
              "Speech removed. 3.9 GB freed. You can install it again.", "removed")
