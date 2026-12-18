@@ -946,6 +946,114 @@ final class HostModel: ObservableObject {
         tenant.installBuiltFile(name: name, title: title, fileURL: resolvedFile, done)
     }
 
+    // MARK: handing a checked app to Preview (BuildHandOff)
+
+    /// Whether an app checked on this Mac can be installed now, or why not: what the build's card, its page, the
+    /// Preview panel and the sidebar say. Set only by `handOffWaitingBuilds`.
+    @Published private(set) var buildHandOff: BuildHandOff.Decision = .wait(.starting)
+
+    /// What the hand-off is decided from, read as it stands now.
+    var handOffFacts: BuildHandOff.Facts {
+        var facts = BuildHandOff.Facts()
+        facts.keys = pairingKeysAvailable ? .keychain : .unreadable(pairingError)
+        facts.linkNotSaved = previewLinkError
+        facts.setUpDamaged = previewSetUpDamaged
+        let emulator = Emulator.shared
+        switch emulator.state {
+        case .off: facts.preview = hasEmulatorCapability ? .off : .none
+        case .missing: facts.preview = .none
+        case .starting: facts.preview = .starting
+        case .running: facts.preview = emulator.setUpFailed ? .setUpFailed : .running
+        case .failed(let why): facts.preview = .failed(why)
+        }
+        // the device the window shows: Preview whenever this Mac has one, a phone only on a Mac with no Preview
+        if let phone = shownPhone, let tenant = tenants[phone.key] {
+            facts.target = phone.key
+            facts.targetIsEmulator = phone.isEmulator
+            facts.online = tenant.online
+            facts.helloDone = tenant.phoneHelloDone
+            facts.attached = phone.isEmulator && emulator.ramInspector.isAttached
+        }
+        return facts
+    }
+
+    /// The one place an app that waits is handed over: decides, and when the device is ready has each chat
+    /// install what it holds (each chat installs a build once, and keeps it). It may be called any number of
+    /// times. It is called when something changed (`watchHandOff`) or the owner presses the key, never on a timer.
+    @discardableResult
+    func handOffWaitingBuilds() -> BuildHandOff.Decision {
+        watchTenantsForHandOff()
+        let facts = handOffFacts
+        let decision = BuildHandOff.decide(facts)
+        if decision != buildHandOff { buildHandOff = decision }
+        MacChat.handOver(decision, shared: MacChat.shared, isPreview: facts.target != nil && facts.targetIsEmulator) { [tenants] key in
+            tenants[key].map { ($0.typedChat, $0.macAppInstaller) }
+        }
+        return decision
+    }
+
+    /// Preview finished its set-up and this Mac could not save its link to it: why (the store's sentence), and
+    /// the key Preview gave, so "Try again" can save it. Set and cleared only by `registerProvisionedEmulator`
+    /// and `retryKeys`.
+    @Published private(set) var previewLinkError: String?
+    @Published private(set) var previewSetUpDamaged = false
+    private var previewKeyNotLinked: String?
+
+    /// The owner asked to read this Mac's keys again (macOS may ask them to allow it). What follows when they can
+    /// be read is in `preparePairing`, whichever key asked: Preview is linked, and the hand-off follows from that.
+    /// A link to Preview that could not be saved is saved now, with what was just read.
+    func retryKeys() {
+        _ = preparePairing(allowInteraction: true)
+        guard let key = previewKeyNotLinked else { return }
+        // (still not readable, or changed under this app: said in place of the older sentence)
+        if let error = pairingError { previewLinkError = error; return }
+        // (the owner pressed a key: macOS may ask them to allow the save)
+        registerProvisionedEmulator(publicKeyHex: key, allowInteraction: true)
+    }
+
+    /// The keys could not be read when Preview started, so it runs without a set-up made with them. It is started
+    /// again, once: its launch sets it up and registers it. (One already set up with these keys only connects.)
+    private func linkPreviewToRecoveredKeys() {
+        let emulator = Emulator.shared
+        let known = emulatorTenant != nil && emulator.isSetUp(forMacKey: identity.publicKey.rawRepresentation.hex)
+        if emulator.on, !known { Task { try? await emulator.reboot() } }
+    }
+
+    private var handOffEvents: AnyCancellable?
+    private var handOffTenants: [String: (tenant: ObjectIdentifier, watch: AnyCancellable)] = [:]
+
+    /// The events a hand-off follows from: a build started waiting; Preview started, stopped or failed; a device
+    /// was added or removed; the keys were read. Each is delivered after the change it announces has been made.
+    private func watchHandOff() {
+        guard handOffEvents == nil else { return }
+        MacChat.shared.onBuildWaiting = { [weak self] in self?.handOffWaitingBuilds() }
+        let emulator = Emulator.shared
+        let events: [AnyPublisher<Void, Never>] = [
+            emulator.$state.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            emulator.$setUpFailed.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            $saved.map { _ in () }.eraseToAnyPublisher(),
+            $tenants.map { _ in () }.eraseToAnyPublisher(),
+            $pairingKeysAvailable.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            $pairingError.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            $previewLinkError.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+            $previewSetUpDamaged.removeDuplicates().map { _ in () }.eraseToAnyPublisher(),
+        ]
+        handOffEvents = Publishers.MergeMany(events).receive(on: DispatchQueue.main)
+            .sink { [weak self] in self?.handOffWaitingBuilds() }
+    }
+
+    /// Each device's link coming up or going: one subscription for each device this Mac holds, dropped with it.
+    private func watchTenantsForHandOff() {
+        handOffTenants = handOffTenants.filter { key, kept in tenants[key].map { ObjectIdentifier($0) == kept.tenant } ?? false }
+        for (key, tenant) in tenants where handOffTenants[key] == nil {
+            let watch = tenant.$online.combineLatest(tenant.$phoneHelloDone)
+                .map { "\($0)\($1)" }.removeDuplicates().dropFirst()
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in self?.handOffWaitingBuilds() }
+            handOffTenants[key] = (ObjectIdentifier(tenant), watch)
+        }
+    }
+
     /// Called by `Emulator` when the in-app emulator boots or stops, so chat targets the emulator
     /// while active and returns to any paired physical phone when stopped.
     func setEmulatorActive(_ active: Bool) {
@@ -959,10 +1067,14 @@ final class HostModel: ObservableObject {
 
     /// Register the provisioned local emulator identity so Violet Agent connects over LocalCompanion
     /// immediately without disturbing any paired physical handset.
-    func registerProvisionedEmulator(publicKeyHex: String) {
-        guard pairingKeysAvailable,
-              publicKeyHex.count == 64,
-              Data(hex: publicKeyHex)?.count == 32 else { return }
+    func registerProvisionedEmulator(publicKeyHex: String, allowInteraction: Bool = false) {
+        // (without this Mac's keys there is nothing to register with: the hand-off says so from `pairingKeysAvailable`)
+        guard pairingKeysAvailable else { return }
+        guard publicKeyHex.count == 64, Data(hex: publicKeyHex)?.count == 32 else {
+            if !previewSetUpDamaged { previewSetUpDamaged = true }
+            return
+        }
+        if previewSetUpDamaged { previewSetUpDamaged = false }
         // Fast path: strict no-op when the emulator is already saved with matching metadata,
         // no stale emulator entries or tenants exist, and its tenant is already attached.
         // Avoids redundant `@Published` mutations and synchronous login Keychain IPC (`Store.save`).
@@ -970,6 +1082,8 @@ final class HostModel: ObservableObject {
            tenants[publicKeyHex] != nil {
             let validKeys = Set(saved.phones.map(\.key))
             if tenants.keys.allSatisfy({ validKeys.contains($0) }) {
+                previewKeyNotLinked = nil
+                if previewLinkError != nil { previewLinkError = nil }
                 return
             }
         }
@@ -982,7 +1096,15 @@ final class HostModel: ObservableObject {
         }
         var updated = saved
         let phone = updated.registerLocalEmulator(key: publicKeyHex, relay: PhoneLink.emulatorRelay)
-        guard Store.save(updated) else { return }
+        guard Store.save(updated, allowInteraction: allowInteraction) else {
+            // Preview runs and is no device here: the build that waits for it and its panel say why, with the key
+            // that tries again (BuildHandOff). Nothing tries again by itself.
+            previewKeyNotLinked = publicKeyHex
+            previewLinkError = Store.lastError ?? ""
+            return
+        }
+        previewKeyNotLinked = nil
+        if previewLinkError != nil { previewLinkError = nil }
         saved = updated
         // Clean up any stale tenant for a replaced emulator key.
         let validKeys = Set(saved.phones.map(\.key))
@@ -1507,6 +1629,7 @@ final class HostModel: ObservableObject {
 
     func start() {
         guard timer == nil else { return }
+        watchHandOff()
         if args.contains("--unpair") {
             // Legacy automation resets its isolated single-phone test profile.
             if saved.phones.count == 1 { saved.forget(saved.phones[0].key); Store.save(saved) }
@@ -1826,12 +1949,14 @@ final class HostModel: ObservableObject {
         )?.key {
             ShellRouter.shared.carry = true
         }
+        let recovered = !pairingKeysAvailable
         identity = Store.identity(restored)
         saved = restored
         pairingKeysAvailable = true
         pairingError = nil
         reconcilePhysicalBinding()
         for phone in restored.phones where tenants[phone.key] == nil { attach(phone) }
+        if recovered { linkPreviewToRecoveredKeys() }
         return canPairPhysicalPhone
     }
 

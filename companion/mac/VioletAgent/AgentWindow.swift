@@ -362,6 +362,13 @@ private struct PairingCode: View {
                 Text(error).font(Violet.text(13)).foregroundStyle(Violet.ink)
                     .multilineTextAlignment(.center).frame(maxWidth: 320)
                     .accessibilityIdentifier("pairing.error")
+                if !host.pairingKeysAvailable {
+                    // the same keys link Preview to this Mac: what else waits on them is said here too
+                    Text("Until then, apps you build can’t be installed in Preview either.")
+                        .font(Violet.text(13)).foregroundStyle(Violet.inkSoft)
+                        .multilineTextAlignment(.center).frame(maxWidth: 320)
+                        .accessibilityIdentifier("pairing.error.preview")
+                }
             } else if relayDown {
                 Text("This Mac can’t reach the relay. Check its internet connection and try again.")
                     .font(Violet.text(13)).foregroundStyle(Violet.ink).multilineTextAlignment(.center)

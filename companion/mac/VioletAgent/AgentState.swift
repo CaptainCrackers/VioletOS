@@ -136,6 +136,11 @@ struct BuildCardState: Equatable {
     var known: BuildName.Named? = nil
     /// the tries that Try again put this one in the place of, oldest first: they have no card, and count with it
     var earlier: [String] = []
+    /// checked on this Mac and not on a device yet: it is installed when Preview is ready (BuildHandOff says
+    /// whether it is, or why not)
+    var waitsToInstall = false
+    /// a later build of the same app took its place: it is not installed after that one
+    var superseded = false
 
     private var naming: BuildName.Named { known ?? BuildNames.of(title) }
     /// What it is called wherever it is named: the app's name. The title of a build the chat agent handed over is
@@ -522,25 +527,12 @@ struct LiveConversation: View {
             else { model.activateVoiceConversation() }
         }
         .onChange(of: mac.status) { _, now in if useMac && now == .off { mac.start() } }
-        // apps written on this Mac before the phone was paired are built on it now, once the target phone is ready
-        .task(id: handoffReadinessKey) {
-            if let preview = host.emulatorTenant, let key = preview.phone?.key,
-               preview.online || (Emulator.shared.ramInspector.isAttached && preview.phoneHelloDone) {
-                mac.handOff(Self.installer(preview), phoneKey: key, isPreview: true, missionsOnly: true)
-            }
-            let ready = model.online || (Emulator.shared.ramInspector.isAttached && model.phoneHelloDone)
-            guard ready, let key = model.phone?.key else { return }
-            mac.handOff(installer, phoneKey: key, isPreview: model.phone?.isEmulator == true)
-        }
+        // (apps written on this Mac before a device was here are installed by HostModel.handOffWaitingBuilds, which
+        // outlives this window: nothing is handed over from a view)
     }
 
-    private var handoffReadinessKey: String {
-        let ready = model.online || (Emulator.shared.ramInspector.isAttached && model.phoneHelloDone)
-        let preview = host.emulatorTenant
-        let awaiting = mac.builds.filter { $0.status == .done && !$0.installed }.map(\.id).joined()
-        return "\(model.phone?.key ?? ""):\(ready):\(Emulator.shared.state):\(preview?.phone?.key ?? ""):\(preview?.online == true):\(preview?.phoneHelloDone == true):\(awaiting)"
-
-    }
+    /// the chat that ran before any device was here: its builds stay its own, and their cards stay in this window
+    private var shared: MacChat { MacChat.shared }
 
     private var sidebarPhone: SidebarPhone {
         let working = model.buildingApp || (model.textTurnStatus != .idle && model.textTurnStatus != .interrupted)
@@ -647,6 +639,7 @@ struct LiveConversation: View {
             tenants: allTenants,
             chats: chats,
             macItems: mac.unifiedItems,
+            sharedBuilds: BuildHandOff.deviceWindowItems(own: [], shared: mac === shared ? [] : shared.unifiedItems),
             includeAllMac: useMac || mac.streaming != nil || mac.thinking != nil || mac.lines.contains(where: { $0.at >= chats.since })
         )
         return s
@@ -658,15 +651,7 @@ struct LiveConversation: View {
     /// local models alone were chosen at setup: ChatGPT does not stand in for them
     private var localOnly: Bool { onboarding.record.path == .local }
 
-    private var installer: MacChat.Installer {
-        Self.installer(model)
-    }
-
-    private static func installer(_ model: AgentModel) -> MacChat.Installer {
-        { name, title, folder, builtBinary, done in
-            model.installMacApp(name: name, title: title, from: folder, builtBinary: builtBinary, done)
-        }
-    }
+    private var installer: MacChat.Installer { model.macAppInstaller }
 
     private var actions: ConversationActions {
         var a = ConversationActions()
@@ -697,7 +682,7 @@ struct LiveConversation: View {
         a.startAppMission = { mission in
             let target = host.emulatorTenant.flatMap { $0.phone == nil ? nil : $0 }
             return mac.build(title: mission.appTitle, brief: mission.buildBrief,
-                             phoneKey: target?.phone?.key, install: target.map(Self.installer),
+                             phoneKey: target?.phone?.key, install: target?.macAppInstaller,
                              previewOnly: true, missionRequest: mission.request)
         }
         a.pair = pair
@@ -724,10 +709,11 @@ struct LiveConversation: View {
         }
         a.stopBuild = { id in
             if mac.builds.contains(where: { $0.id == id }) { mac.stopBuild(id) }
+            else if shared.builds.contains(where: { $0.id == id }) { shared.stopBuild(id) }
             else if let (phone, number) = mission(id) { phone.stopMission(number) }
             else if let (phone, number) = buildTask(id) { phone.cancelBuild(task: number) }
         }
-        a.forgetBuilds = { mac.discardBuilds($0) }
+        a.forgetBuilds = { mac.discardBuilds($0); if mac !== shared { shared.discardBuilds($0) } }
         a.addModel = { addingModel = true }
         a.pickModel = { id in
             let kind = AgentModelChoices.pickActionBackend(for: id)
@@ -736,11 +722,16 @@ struct LiveConversation: View {
         }
         let send = a.send
         a.retryBuild = { id in
-            if let b = mac.builds.first(where: { $0.id == id }) {
+            // (one begun before any device was here is written again in this device's chat, which can install it)
+            if let b = mac.builds.first(where: { $0.id == id }) ?? shared.builds.first(where: { $0.id == id }) {
                 let target: AgentModel? = b.previewOnly ? host.emulatorTenant : (b.phoneKey == nil ? model : b.phoneKey.flatMap { model.host.tenants[$0] })
                 guard b.previewOnly || b.phoneKey == nil || target?.phone != nil else { return false }
-                return mac.build(title: b.title, brief: b.brief, phoneKey: target?.phone?.key,
-                                 install: target?.phone == nil ? nil : target.map(Self.installer), previewOnly: b.previewOnly, replacing: id)
+                let begun = mac.build(title: b.title, brief: b.brief, phoneKey: target?.phone?.key,
+                                      install: target?.phone == nil ? nil : target?.macAppInstaller, previewOnly: b.previewOnly, replacing: id)
+                // the new try takes the old card's place; one that stood in the other chat leaves it there
+                // (it still counts as a try of the new one, which names it)
+                if begun, mac !== shared, !mac.builds.contains(where: { $0.id == id }) { shared.discardBuilds([id]) }
+                return begun
             }
             if let (phone, number) = mission(id) {
                 phone.retryMission(number)
@@ -785,16 +776,20 @@ struct LiveConversation: View {
         tenants: [AgentModel],
         chats: ChatStore,
         macItems: [ConversationItem],
+        sharedBuilds: [ConversationItem] = [],
         includeAllMac: Bool
     ) -> [ConversationItem] {
         let since = chats.since
-        let visibleMacItems: [ConversationItem] = macItems.filter { item in
+        let shownMacItems: [ConversationItem] = macItems.filter { item in
             if includeAllMac { return true }
             switch item.kind {
             case .build, .proposal: return true
             default: return false
             }
         }
+        // the builds of the chat that ran before a device was here keep their cards (never its words: those come
+        // from the chat store)
+        let visibleMacItems = BuildHandOff.deviceWindowItems(own: shownMacItems, shared: sharedBuilds)
 
         let persisted = chats.live?.lines ?? []
         var liveMessageIDs = Set<String>()

@@ -1439,6 +1439,8 @@ private struct BuildRow: View {
                 Text(label).font(Violet.text(13).weight(.medium))
                     .foregroundStyle(build.status == .failed ? Violet.problemInk : Violet.inkSoft)
             }
+            // checked and not installed yet: why, in a sentence (nothing when it is about to be)
+            if build.waitsToInstall { WaitingToInstallReason() }
             BuildPanel(build: build,
                        workspace: build.deviceID.flatMap { host.tenants[$0]?.workspace } ?? (build.deviceID == nil ? host.emulatorTenant?.workspace : nil))
             StudioActions {
@@ -1472,8 +1474,11 @@ private struct BuildRow: View {
                         } label: { Label("More", systemImage: "ellipsis") }
                         .menuStyle(.button).menuIndicator(.hidden).buttonStyle(Pill(height: 40))
                         .accessibilityIdentifier("chat.build.\(id).more")
-                    } else if build.isApp {
-                        Button(action: showPhone) { Label("Connect the emulator", systemImage: "iphone") }.buttonStyle(Pill(kind: .dark, height: 40))
+                    } else if build.waitsToInstall {
+                        // installs it, or changes what stands in the way; no key when neither can be done
+                        WaitingToInstallKey()
+                    } else if build.isApp, !build.superseded {
+                        ShowPreviewKey()
                     }
                 case .failed, .stopped:
                     if let label = build.retryLabel {
@@ -1489,7 +1494,7 @@ private struct BuildRow: View {
                         .accessibilityIdentifier("chatBuildEditRebuildButton")
                     }
                 case .running, .queued:
-                    Button(action: showPhone) { Label("Show Preview", systemImage: "play.rectangle") }.buttonStyle(Pill(kind: .dark, height: 40))
+                    ShowPreviewKey()
                     if build.canStop { Button("Stop", action: stop).buttonStyle(Pill(kind: .raised, height: 40)) }
                 }
 
@@ -1527,13 +1532,18 @@ private struct BuildRow: View {
     private var running: Bool { build.status == .running || build.status == .queued }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    private var motion: String { "\(build.status)|\(build.steps.count)|\(build.installed)|\(build.code == nil)" }
+    /// ready to be installed, or why not: the words for a build that waits come from this one decision
+    @Environment(\.buildHandOff) private var handOff
+    private var motion: String { "\(build.status)|\(build.steps.count)|\(build.installed)|\(build.waitsToInstall)|\(build.code == nil)" }
     private var label: String {
         switch build.status {
         case .queued: return "Waiting"
         case .running: return build.activity
         // (something else the agent did on the phone has nothing to install)
-        case .done: return !build.isApp ? "Done" : build.installed ? installedLabel : "Checked on this Mac · Waiting for Preview"
+        case .done:
+            return !build.isApp ? "Done" : build.installed ? installedLabel
+                : build.superseded ? "A newer build took its place"
+                : "Checked on this Mac · " + BuildHandOff.waiting(handOff.decision, onPhone: handOff.onPhone)
         case .failed: return "Needs you"
         case .stopped: return "Stopped"
         }

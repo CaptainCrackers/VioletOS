@@ -23,7 +23,8 @@ struct BuilderView: View {
     private var build: BuildCardState { builder.build }
     private var running: Bool { build.status == .running || build.status == .queued }
     private var originLabel: String { builder.origin.isEmulator ? "Preview" : builder.origin.displayLabel }
-    @Environment(\.showPhone) private var showPhone
+    /// ready to be installed, or why not: what a build that waits says here comes from this one decision
+    @Environment(\.buildHandOff) private var handOff
     /// the one width of the page's tiles (the reply, the error, the steps): the chat's card width
     static let measure: CGFloat = 440
 
@@ -36,7 +37,7 @@ struct BuilderView: View {
                             AgentRing(mode: build.status == .queued ? .load : .build)
                                 .frame(width: 28, height: 28)
                         }
-                        Text(builder.stage).foregroundStyle(build.status == .failed ? Violet.problemInk : Violet.ink)
+                        Text(handOff.stage(builder)).foregroundStyle(build.status == .failed ? Violet.problemInk : Violet.ink)
                         Text("·").foregroundStyle(Violet.inkFaint)
                         Text(originLabel + (builder.tries > 1 ? " · \(builder.tries) tries" : "")).foregroundStyle(Violet.inkSoft)
                         Spacer(minLength: 0)
@@ -46,6 +47,10 @@ struct BuilderView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(.bottom, 20)
+                // checked and not installed yet: why, in a sentence (the key below does what can be done about it)
+                if build.waitsToInstall {
+                    WaitingToInstallReason(size: 13.5).frame(maxWidth: Self.measure, alignment: .leading).padding(.bottom, 14)
+                }
                 BuildPanel(build: build, workspace: builder.sourceWorkspace)
                 if builder.isOfflineCached { Text("Currently offline").foregroundStyle(Violet.inkSoft) }
                 StudioActions {
@@ -59,8 +64,11 @@ struct BuilderView: View {
                             .disabled(!canOpenOnPhone)
                             .accessibilityIdentifier("builder.open_on_phone")
                             .help("Open on \(originLabel)")
-                        } else {
-                            Button(action: showPhone) { Label("Show Preview", systemImage: "play.rectangle") }.buttonStyle(Pill(kind: .dark, height: 40))
+                        } else if build.waitsToInstall {
+                            // installs it, or changes what stands in the way; no key when neither can be done
+                            WaitingToInstallKey()
+                        } else if !build.superseded {
+                            ShowPreviewKey()
                         }
                         if canSendToViolet, builder.origin.isEmulator, let appName = build.appName {
                             PromoteToPhoneButton(appName: appName, title: build.name, fileURL: build.file,
@@ -93,7 +101,7 @@ struct BuilderView: View {
                             .help("Take it off the sidebar and Your apps. Its card stays in the chat; nothing on your phone changes.")
                             .accessibilityIdentifier("builder.dismiss")
                     case .running, .queued:
-                        Button(action: showPhone) { Label("Show Preview", systemImage: "play.rectangle") }.buttonStyle(Pill(kind: .dark, height: 40))
+                        ShowPreviewKey()
                         if build.canStop { Button("Stop", action: stop).buttonStyle(Pill(height: 40)).accessibilityIdentifier("builder.stop") }
                     }
                 }

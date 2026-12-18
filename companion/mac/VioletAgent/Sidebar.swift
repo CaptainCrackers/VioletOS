@@ -70,6 +70,7 @@ final class CoexistingAppsMemo {
         let isCoexisting: Bool
         let shownKey: String?
         let emuKey: String?
+        let hasPreview: Bool
         let physKey: String?
         let physName: String?
         let emuInventory: PhoneAppInventory
@@ -184,9 +185,48 @@ struct AgentShell<PhonePage: View>: View {
 
     // Keep Preview running for a build without covering the chat on smaller screens.
     private func preparePreview() {
+        openPhonePanel()
+        if !Emulator.shared.on && Snapshot.directory == nil && PreviewScreen.requested == nil { Emulator.shared.start() }
+    }
+
+    /// The owner pressed a key that is about Preview: it comes into view, also where the window has no room for both.
+    private func revealPhonePanel() {
+        previewRequested = true
+        openPhonePanel()
+    }
+
+    private func openPhonePanel() {
         router.panel = true
         withAnimation(Violet.glide) { phonePanel = true }
-        if !Emulator.shared.on && Snapshot.directory == nil && PreviewScreen.requested == nil { Emulator.shared.start() }
+    }
+
+    /// The hand-off as the build cards, the build pages and the Preview panel read it (nothing in a made-up window).
+    private var handOff: BuildHandOffContext {
+        let made = PreviewScreen.requested != nil || Snapshot.directory != nil
+        return BuildHandOffContext(decision: made ? nil : host.buildHandOff, panelOpen: panelShown,
+                                   onPhone: host.shownPhone?.isEmulator == false, act: installWaiting)
+    }
+
+    /// The key under a build that waits to be installed. It asks for the hand-off (which installs when Preview is
+    /// ready), and otherwise changes the one thing that stands in the way. Nothing here waits or tries again:
+    /// the install follows from Preview becoming ready (HostModel.handOffWaitingBuilds).
+    private func installWaiting() {
+        let decision = host.handOffWaitingBuilds()
+        switch BuildHandOff.remedy(decision, panelOpen: panelShown) {
+        case .install:
+            if host.shownPhone?.isEmulator != false { revealPhonePanel() }
+        case .startPreview, .showPreview:
+            showPhone()
+        case .restartPreview:
+            revealPhonePanel()
+            Task { try? await Emulator.shared.reboot() }
+        case .retryKeys:
+            // (asks macOS for the keys again; Preview is started, or started again, to take them up)
+            host.retryKeys()
+            showPhone()
+        case .none:
+            break
+        }
     }
 
     private func hidePhone() {
@@ -217,6 +257,8 @@ struct AgentShell<PhonePage: View>: View {
         let physPhone = isCoexisting ? host.physicalPhone : nil
         let physTenant = isCoexisting ? host.physicalTenant : nil
         let shownKey = isCoexisting ? host.shownPhone?.key : nil
+        // (a build made before Preview connected is listed as Preview's from its start, not only once it has)
+        let hasPreview = isCoexisting && (emuTenant != nil || host.hasEmulatorCapability)
         let emuInv = emuTenant?.phoneAppsInventory ?? .unpaired
         let physInv = physTenant?.phoneAppsInventory ?? .unpaired
         // a build you dismissed is not listed (its card stays in the chat)
@@ -229,6 +271,7 @@ struct AgentShell<PhonePage: View>: View {
             isCoexisting: isCoexisting,
             shownKey: shownKey,
             emuKey: emuTenant?.phone?.key,
+            hasPreview: hasPreview,
             physKey: physPhone?.key,
             physName: physPhone?.displayName,
             emuInventory: emuInv,
@@ -241,14 +284,9 @@ struct AgentShell<PhonePage: View>: View {
         )
         return coexistingMemo.resolve(key: key) {
             if isCoexisting {
-                let emuItems = emuTenant == nil ? [] : items.filter {
-                    guard case .build(let card) = $0.kind else { return false }
-                    return card.deviceID == nil || card.deviceID == emuTenant?.phone?.key
-                }
-                let physItems = physTenant == nil ? [] : items.filter {
-                    guard case .build(let card) = $0.kind, let key = physPhone?.key else { return false }
-                    return card.deviceID == key
-                }
+                let (emuItems, physItems) = BuildHandOff.listedByDevice(
+                    items, previewKey: emuTenant?.phone?.key, hasPreview: hasPreview,
+                    phoneKey: physTenant == nil ? nil : physPhone?.key)
                 let result = BuilderSummary.reconciledCoexisting(
                     emulatorItems: emuItems,
                     emulatorInventory: emuInv,
@@ -363,6 +401,7 @@ struct AgentShell<PhonePage: View>: View {
         .preferredColorScheme(appearance.scheme)
         .environment(\.ringPlace, ringPlace)
         .environment(\.showPhone, showPhone)
+        .environment(\.buildHandOff, handOff)
         // when your agent starts building, the phone opens on the right to watch it arrive
         .onChange(of: runningBuild(catalog.builders)?.id) { _, id in if id != nil && !phonePanel { preparePreview() } }
         .onAppear {
@@ -903,6 +942,8 @@ struct AgentShell<PhonePage: View>: View {
 }
 
 struct Sidebar: View {
+    /// ready to install, or why not: a row of a build that waits says it in the words of this one decision
+    @Environment(\.buildHandOff) private var handOff
     private enum RenameTarget {
         case current
         case saved(ChatRecord)
@@ -1044,11 +1085,18 @@ struct Sidebar: View {
         }
     }
 
-    /// The builds with a row of their own: the ones waiting or running, then the apps that need you, newest first.
-    /// (A build you stopped yourself waits on its page, not here.)
+    /// The builds with a row of their own: the ones waiting or running, the ones checked and waiting for Preview,
+    /// then the apps that need you, newest first. (A build you stopped yourself waits on its page, not here.)
     private var standing: [BuilderSummary] {
-        builders.filter { $0.build.status == .running || $0.build.status == .queued }
-            + builders.filter { $0.build.status == .failed }.reversed()
+        YourAppsCatalog.pinned(builders, status: {
+            switch $0.build.status {
+            case .queued: return .queued
+            case .running: return .running
+            case .done: return .done
+            case .failed: return .failed
+            case .stopped: return .stopped
+            }
+        }, waits: { $0.build.waitsToInstall })
     }
 
     // Pinned jobs stay outside the chat scroller: a row for each app (not for each try at it). In a short window
@@ -1067,6 +1115,9 @@ struct Sidebar: View {
                     if !limit.compact && (b.build.status == .running || b.build.status == .queued) {
                         BuildProgress(position: b.build.position)
                         Text(b.stage).font(Violet.text(11.5)).lineLimit(1).foregroundStyle(Violet.inkFaint)
+                    } else if !limit.compact && b.build.waitsToInstall {
+                        // checked, and not installed yet: said in the words of the hand-off decision
+                        Text(handOff.stage(b)).font(Violet.text(11.5)).lineLimit(1).foregroundStyle(Violet.inkFaint)
                     } else if !limit.compact && b.tries > 1 {
                         Text("\(b.tries) tries").font(Violet.text(11.5)).foregroundStyle(Violet.inkFaint)
                     }
@@ -1074,8 +1125,8 @@ struct Sidebar: View {
                 .padding(.leading, 26)
             }
             .accessibilityIdentifier("sidebar.builder.\(b.id)")
-            .accessibilityValue(b.stage + (b.tries > 1 ? ", \(b.tries) tries" : ""))
-            .help("\(b.build.name) · \(b.stage)")
+            .accessibilityValue(handOff.stage(b) + (b.tries > 1 ? ", \(b.tries) tries" : ""))
+            .help("\(b.build.name) · \(handOff.stage(b))")
             .contextMenu {
                 if b.build.needsYou { Button("Dismiss") { dismiss(b) } }
             }

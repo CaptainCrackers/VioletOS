@@ -1800,7 +1800,7 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
         ("ScrollTouchHost", [va / "ScrollTouch.swift", ts / "ScrollTouchHost.swift"], REPO / "build/tests/companion-emulator/scroll-touch", 12),
         ("MacChatHost", [*(va / f"{n}.swift" for n in (
             "AgentIsolation", "ModelSelection", "AppModel", "AppModelCodex", "Codex", "CodexLogin", "ChatSendRouter", "UnifiedChatStore",
-            "Secure", "Store", "PhoneApps", "YourAppsCatalog", "BuyViolet", "DeviceCoexistence", "HostJobQueue", "MacChat", "VoiceChat")),
+            "Secure", "Store", "PhoneApps", "YourAppsCatalog", "BuyViolet", "DeviceCoexistence", "HostJobQueue", "BuildHandOff", "MacChat", "VoiceChat")),
             ts / "MacChatStubs.swift", ts / "MacChatHost.swift"], REPO / "build/tests/companion-app-model/mac-chat", 8),
         ("ChatSendRouterHost", [va / "ChatSendRouter.swift", ts / "ChatSendRouterHost.swift"], REPO / "build/tests/companion-store/chat-send-router", 12),
         ("HandsetTextQueueAdversarialHost", [va / "ChatSendRouter.swift", ts / "HandsetTextQueueAdversarialHost.swift"], REPO / "build/tests/companion-store/handset-text-queue", 12),

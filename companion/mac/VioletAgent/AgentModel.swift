@@ -27,8 +27,16 @@ final class AgentModel: ObservableObject {
         chat.onConversationChanged = { [weak self] lines in self?.syncTypedChat(lines) }
         // a turn typed on the Mac kept the phone's waiting: they go now
         chat.onTurnEnded = { [weak self] in DispatchQueue.main.async { self?.drainHandsetTexts() } }
+        chat.onBuildWaiting = { [weak self] in self?.host.handOffWaitingBuilds() }
         return chat
     }()
+
+    /// Puts an app that was written and checked on this Mac onto this device.
+    var macAppInstaller: MacChat.Installer {
+        { name, title, folder, builtBinary, done in
+            self.installMacApp(name: name, title: title, from: folder, builtBinary: builtBinary, done)
+        }
+    }
 
     private func syncTypedChat(_ lines: [MacChat.Line]) {
         let source = ConversationLedger.sourceKey(for: self)

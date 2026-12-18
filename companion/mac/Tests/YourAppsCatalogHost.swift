@@ -366,6 +366,17 @@ enum YourAppsCatalogHost {
         precondition(listed == ["t2", "i1", "x", "s6", "s3"], "Your apps holds one entry for each app: \(listed)")
         precondition(YourAppsCatalog.sidebarRows([1, 2, 3]).more == 0)
         precondition(YourAppsCatalog.sidebarRows([1, 2, 3, 4, 5]) == ([1, 2, 3], 2))
+        // The sidebar's own rows: what runs, then what was checked and waits to be installed, then what failed
+        // (newest first). A waiting build stays until it is installed; one that was stopped is not there.
+        typealias Row = (id: String, status: YourAppsCatalog.BuildStatus, waits: Bool)
+        func pinned(_ rows: [Row]) -> [String] {
+            YourAppsCatalog.pinned(rows, status: { $0.status }, waits: { $0.waits }).map(\.id)
+        }
+        var rows: [Row] = [("f1", .failed, false), ("w", .done, true), ("installed", .done, false), ("s", .stopped, false),
+                           ("r", .running, false), ("f2", .failed, false), ("q", .queued, false)]
+        precondition(pinned(rows) == ["r", "q", "w", "f2", "f1"], "\(pinned(rows))")
+        rows[1].waits = false   // it was installed
+        precondition(pinned(rows) == ["r", "q", "f2", "f1"], "an installed build leaves the list: \(pinned(rows))")
         // the same app on another phone is another app
         let two = [YourAppsCatalog.BuildInput(id: "a", title: "a", status: .failed, deviceID: phoneA, app: "dots"),
                    YourAppsCatalog.BuildInput(id: "b", title: "b", status: .done, deviceID: phoneB, app: "dots")]

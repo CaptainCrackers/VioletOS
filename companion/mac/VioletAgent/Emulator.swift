@@ -120,6 +120,9 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
     @Published private(set) var state: State = .off {
         didSet { syncInputChannelAccepting() }
     }
+    /// It runs, but its first set-up with this Mac (its Wi-Fi and the Mac's key) did not finish, so it is not linked
+    /// to this Mac until it is started again. Cleared at each launch.
+    @Published private(set) var setUpFailed = false
     private(set) var frame: CGImage?
     private final class WeakLayer {
         weak var layer: CALayer?
@@ -982,6 +985,12 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
         intentionalRestart = false
     }
 
+    /// Whether its saved set-up is the one made with this Mac key (false: it has none, or one made with another).
+    func isSetUp(forMacKey hex: String) -> Bool {
+        let folder = supportDirectory.appendingPathComponent("emulator", isDirectory: true)
+        return EmulatorProvisioner.loadState(in: folder)?.macPublicKeyHex == hex
+    }
+
     func reboot(accelOverride: EmulatorAccelPolicy? = nil) async throws {
         try await coordinator.lifecycleLane.run {
             try await self.rebootUnlocked(accelOverride: accelOverride)
@@ -1598,6 +1607,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
             accelFallbackReason = selection.fallbackReason
             bootMetrics = EmulatorBootMetrics(accel: chosenAccel.rawValue, firstFrameMs: nil, homeStartedMs: nil, bootHealthyMs: nil)
             awaitingProvisioning = needsProvisioning
+            if setUpFailed { setUpFailed = false }
             bootHealthyRecorded = false
             bootStartUptime = .now()
             setBootedOSDigest(launchedOSDigest)
@@ -1765,6 +1775,8 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
                         DispatchQueue.main.async {
                             guard let self, self.currentLaunchGeneration() == gen else { return }
                             self.awaitingProvisioning = false
+                            // said on the build that waits for it and in the panel (BuildHandOff), with the key that restarts it
+                            self.setUpFailed = true
                         }
                     }
                 }
@@ -5160,6 +5172,11 @@ struct PhonePanel: View {
 
     private var working: Bool { busy || phoneTwin.status.syncing }
 
+    /// it runs, and will not link to this Mac by itself: why (BuildHandOff)
+    private var linkNotice: BuildHandOff.Wait? {
+        BuildHandOff.panelNotice(host.buildHandOff, previewRunning: emulator.state == .running)
+    }
+
     private var subtitle: String {
         switch emulator.state {
         case .off: return "Off"
@@ -5167,6 +5184,7 @@ struct PhonePanel: View {
         case .starting: return "Starting…"
         case .failed: return "Couldn’t start"
         case .running:
+            if linkNotice != nil { return "Not connected to this Mac" }
             if phoneTwin.awaitingHandsetMirror { return "Waiting for your Violet" }
             if working { return "Updating Preview…" }
             if phoneTwin.status.pendingChange != nil { return "Changes on your phone" }
@@ -5220,6 +5238,9 @@ struct PhonePanel: View {
             if let rollback = emulator.hotswapRollbackNotice {
                 EmulatorFallbackBanner(reason: rollback) { emulator.clearHotSwapNotice() }
                     .padding(.bottom, 6)
+            }
+            if let linkNotice {
+                PreviewLinkBanner(wait: linkNotice).padding(.bottom, 6)
             }
             EmulatorScreen(emulator: emulator, accessibilityScope: "phone_panel.preview")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
