@@ -26,6 +26,8 @@ enum MacLocalChatCopy {
     static let starting = "Inkling 2 Mini is starting on this Mac. You can type now and send when it’s ready."
     static let notRunning = "Inkling 2 Mini is not running on this Mac. Start it in Settings → Models, then send again."
     static let outOfMemory = "Inkling ran out of memory on this Mac. Start it again in Settings → Models, then send again."
+    /// on a Mac under the local models' memory floor, starting Inkling again cannot help and is not offered
+    static let outOfMemoryTooSmall = "Inkling ran out of memory: this Mac has less than the local models need. Use ChatGPT here."
     static let stopped = "Inkling stopped before it finished. Send again."
     static let busy = "Inkling is busy with something else. Send again in a moment."
     static let noAnswer = "Inkling did not answer. Send again."
@@ -35,10 +37,10 @@ enum MacLocalChatCopy {
     /// a mission, or an app to write: Inkling here only talks, so neither is started with it
     static let needsChatGPT = "Missions and writing apps need ChatGPT. Inkling on this Mac only talks."
 
-    static func sentence(_ failure: LocalChatRequest.Failure) -> String {
+    static func sentence(_ failure: LocalChatRequest.Failure, macTooSmall: Bool = false) -> String {
         switch failure {
         case .notRunning: return notRunning
-        case .outOfMemory: return outOfMemory
+        case .outOfMemory: return macTooSmall ? outOfMemoryTooSmall : outOfMemory
         case .stopped: return stopped
         case .busy: return busy
         case .tooLong: return tooLong

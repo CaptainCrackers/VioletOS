@@ -363,7 +363,7 @@ enum ModelInstallerHost {
         assert(allMissing.excludedOptionalNames.contains("Locomo Music"))
         assert(allMissing.buttonTitle == "Install All (6)", "got \(allMissing.buttonTitle)")
         assert(!allMissing.scopeSubtitle.contains("Locomo Music"), "Optional music plugins are hidden from Models")
-        assert(allMissing.scopeSubtitle.contains("21.3 GB"), "fresh install estimates include all current speech models")
+        assert(allMissing.scopeSubtitle.contains("21.2 GB"), "fresh install estimates include all current speech models")
         assert(ModelInstallCatalog.estimatedInklingBytes == 17_335_000_000)
         assert(ModelInstallCatalog.estimatedSpeechBytes == 3_900_000_000)
         assert(allMissing.canInstall)

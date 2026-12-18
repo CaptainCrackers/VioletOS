@@ -44,6 +44,8 @@ final class Onboarding: ObservableObject {
     @Published private(set) var needed: Bool
     @Published var pick: ModelPath?
     @Published private(set) var support: LocalSupport
+    /// this Mac's memory in GB, as the choice screen says it
+    let memoryGB: Int
     let fixture: OnboardingFixture
     /// starts the local models' install (the host's)
     var startLocalInstall: () -> Void = {}
@@ -56,7 +58,9 @@ final class Onboarding: ObservableObject {
          arguments: [String] = CommandLine.arguments, facts: @escaping () -> MacFacts) {
         fixture = .from(environment)
         self.facts = facts
-        support = LocalSupport.check(facts())
+        let mac = facts()
+        support = LocalSupport.check(mac)
+        memoryGB = MacGuidance.gigabytes(memory: mac.memoryBytes)
         let file = OnboardingStore(file: folder.appendingPathComponent("onboarding.json"))
         let memory = OnboardingStore(file: nil)
         let onDisk = fixture.fresh ? nil : file.load()
@@ -111,10 +115,17 @@ final class Onboarding: ObservableObject {
         change { $0.path = .both }
     }
 
-    /// A local install was asked for (at setup, or in Settings → Models).
+    /// this Mac as it is now (the free space changes while the app is open)
+    var mac: MacFacts { facts() }
+    /// chip or memory rule the local models out here, whatever is installed
+    var tooSmallForLocal: Bool { !LocalSupport.check(facts()).canRun }
+
+    /// A local install was asked for (at setup, or in Settings → Models). On a Mac that cannot run the local
+    /// models, an install from Settings leaves a ChatGPT choice as it is, so the chat keeps asking ChatGPT.
     func requestedLocal() {
         guard record.done, record.path != nil else { return }
-        change { if $0.path == .chatGPT { $0.path = .both }; $0.localPaused = false }
+        let runs = !tooSmallForLocal
+        change { if $0.path == .chatGPT, runs { $0.path = .both }; $0.localPaused = false }
     }
 
     /// The user cancelled the local install: a launch does not take it up again.
@@ -169,7 +180,8 @@ struct OnboardingView: View {
         let state = chatGPT
         return OnboardingScreen(support: onboarding.support, chatGPT: state,
                                 pick: OnboardingScreen.resolve(onboarding.pick, support: onboarding.support, chatGPT: state),
-                                localInstalled: host.modelInstallSnapshot.localVoiceGroup.phase.isTerminalReady)
+                                localInstalled: host.modelInstallSnapshot.localVoiceGroup.phase.isTerminalReady,
+                                memoryGB: onboarding.memoryGB)
     }
 
     var body: some View {
@@ -269,6 +281,17 @@ struct OnboardingView: View {
                     Text(screen.line(for: path)).font(Violet.text(12.5))
                         .foregroundStyle(chosen ? Violet.onChosenTile.opacity(0.7) : Violet.inkSoft)
                         .fixedSize(horizontal: false, vertical: true)
+                    // what choosing Local or Both downloads, with sizes, before anything is installed: always
+                    // there, fainter while ChatGPT alone is chosen, so no tile changes height with the choice
+                    if path == .local, !screen.installList.isEmpty {
+                        VStack(alignment: .leading, spacing: 2) {
+                            ForEach(screen.installList, id: \.self) { Text($0) }
+                        }
+                        .font(Violet.text(11.5).monospacedDigit())
+                        .foregroundStyle(chosen ? Violet.onChosenTile.opacity(0.7) : Violet.inkSoft)
+                        .opacity(screen.downloadsList ? 1 : 0.45)
+                        .padding(.top, 5)
+                    }
                 }
                 Spacer(minLength: 8)
                 Image(systemName: chosen ? "checkmark.circle.fill" : "circle")
@@ -284,20 +307,19 @@ struct OnboardingView: View {
         .buttonStyle(PressScale())
         .disabled(!screen.enabled(path))
         .opacity(screen.available(path) ? 1 : 0.4)
-        .accessibilityLabel("\(name(path)). \(screen.line(for: path))")
+        .accessibilityLabel(([name(path) + ".", screen.line(for: path)] + (path == .local ? screen.installList : [])).joined(separator: " "))
         .accessibilityAddTraits(chosen ? .isSelected : [])
     }
 
-    /// The one line under the choices. Its room is kept when there is nothing to say, so the button never moves.
-    private func message(_ message: OnboardingScreen.Message?) -> some View {
+    /// The one line under the choices: what you get with the choice that stands. It is never longer than two
+    /// lines (MacGuidance.summaryLimit) and two lines' room is always kept, so the button does not move.
+    private func message(_ message: OnboardingScreen.Message) -> some View {
         HStack(alignment: .top, spacing: 8) {
-            if let message {
-                if message.busy { AgentRing(mode: .load).frame(width: 15, height: 15).padding(.top, 1) }
-                Text(message.text)
-                    .font(Violet.text(12.5)).lineSpacing(2)
-                    .foregroundStyle(message.problem ? Violet.problemInk : Violet.inkSoft)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+            if message.busy { AgentRing(mode: .load).frame(width: 15, height: 15).padding(.top, 1) }
+            Text(message.text)
+                .font(Violet.text(12.5)).lineSpacing(2)
+                .foregroundStyle(message.problem ? Violet.problemInk : Violet.inkSoft)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity, minHeight: 36, alignment: .topLeading)
         .padding(.horizontal, 16)

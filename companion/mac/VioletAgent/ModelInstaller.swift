@@ -815,7 +815,8 @@ enum ModelInstallCatalog {
     // Decimal bytes. Progress reported by installers takes precedence over estimates.
     static let estimatedInklingBytes: Int64 = 17_335_000_000
     static let estimatedSpeechBytes: Int64 = 3_900_000_000
-    static let downloadSize = "21.3 GB"
+    /// the two together, from the same bytes, so a total never disagrees with its parts
+    static let downloadSize = String(format: "%.1f GB", Double(estimatedInklingBytes + estimatedSpeechBytes) / 1_000_000_000)
 
     static let displayNames: [String: String] = [
         "inkling-llm": "Inkling 2 Mini",

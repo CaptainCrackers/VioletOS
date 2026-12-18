@@ -16,7 +16,7 @@ final class MemoryDefaults: UserDefaults {
 final class AppDelegate {
     struct Phone { let key: String }
     struct Tenant { let workspace: URL? }
-    final class Onboarding { func connectedChatGPT() {} }
+    final class Onboarding { func connectedChatGPT() {}; var tooSmallForLocal: Bool { false } }
     struct Services { let builds = HostJobQueue() }
     /// a send to a phone that is still open, and the file it installs
     struct Promotion { let artifactPath: String? }

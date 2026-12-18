@@ -59,7 +59,7 @@ struct OnboardingHost {
         check(LocalSupport.check(MacFacts(appleSilicon: true, memoryBytes: 64 * gb, freeBytes: 9_000_000_000)) == .needsSpace(freeGB: 9), "9 GB free is too little")
         check(LocalSupport.check(MacFacts(appleSilicon: true, memoryBytes: 64 * gb, freeBytes: 9_000_000_000, localInstalled: true)) == .supported,
               "models already here need no more room")
-        check(LocalSupport.spaceGB == 24 && LocalSupport.downloadSize == "21.3 GB", "fresh install includes current speech models and reserve")
+        check(LocalSupport.spaceGB == 24 && LocalSupport.downloadSize == "21.2 GB", "fresh install includes current speech models and reserve")
         for free in [19_000_000_000, 23_999_999_999] as [Int64] {
             check(!LocalSupport.check(MacFacts(appleSilicon: true, memoryBytes: 64 * gb, freeBytes: free)).canInstall,
                   "actual free bytes below 24 decimal GB must block a fresh install")
@@ -84,8 +84,10 @@ struct OnboardingHost {
             check(abs(actualFree - pythonFree) < 256 * 1_024 * 1_024,
                   "live onboarding uses actual free bytes, excluding purgeable capacity (allow concurrent writes)")
         }
-        check(LocalSupport.needsMemory(haveGB: 16).limitation?.contains("16 GB") == true, "the limit names what this Mac has")
-        check(LocalSupport.supported.limitation == nil, "a supported Mac has nothing to explain")
+        check(LocalSupport.supported.canRun && LocalSupport.needsSpace(freeGB: 9).canRun
+              && !LocalSupport.needsMemory(haveGB: 16).canRun && !LocalSupport.needsAppleSilicon.canRun,
+              "a full disk does not make a Mac unable to run the local models")
+        check(MacFacts.fixture(["VIOLET_MAC_FIXTURE": "memory32"]).map(LocalSupport.check) == .supported, "the 32 GB fixture")
         check(MacFacts.fixture(["VIOLET_MAC_FIXTURE": "memory16"]).map(LocalSupport.check) == .needsMemory(haveGB: 16), "the unsupported-Mac fixture")
         check(MacFacts.fixture([:]) == nil, "no fixture, the real Mac")
 
@@ -98,15 +100,27 @@ struct OnboardingHost {
         check(OnboardingScreen.resolve(.local, support: .supported, chatGPT: .waiting) == .local, "the choice stands while signing in")
         var screen = OnboardingScreen(support: .needsMemory(haveGB: 16), chatGPT: .signedOut, pick: .chatGPT)
         check(!screen.enabled(.local) && !screen.enabled(.both) && screen.enabled(.chatGPT), "unsupported: ChatGPT is the path")
-        check(screen.primary == .connect && screen.offersLater && screen.message?.problem == false, "unsupported: connect, or later, with the reason")
+        check(screen.primary == .connect && screen.offersLater && !screen.message.problem
+              && screen.line(for: .local).contains("32 GB of memory") && screen.line(for: .local).contains("16 GB of memory")
+              && screen.message.text == "You get text and voice chat, answered by ChatGPT.",
+              "unsupported: connect, or later; the tile has the reason and the line says what you get")
         screen = OnboardingScreen(support: .supported, chatGPT: .signedOut, pick: .local)
-        check(screen.primary == .go && !screen.offersLater && screen.message == nil, "local needs no account and says nothing more")
+        check(screen.primary == .go && !screen.offersLater && screen.primaryTitle == "Continue"
+              && screen.message == .init(text: "You get text and voice chat, answered here by Inkling 2 Mini."),
+              "local needs no account, and the line says what you get")
+        check(screen.installList == ["Inkling 2 Mini · 17.3 GB · answers", "Speech · 3.9 GB · hears and speaks"],
+              "the local choice lists what it downloads")
+        check(screen.downloadsList, "and Local downloads it")
+        screen.pick = .chatGPT
+        check(!screen.installList.isEmpty && !screen.downloadsList, "the list keeps its room when ChatGPT alone is chosen, and is not its download")
+        check(OnboardingScreen(support: .needsAppleSilicon, chatGPT: .unavailable, pick: nil).primaryTitle == "Continue anyway",
+              "nothing to choose: the app still opens")
         screen.pick = .both
         check(screen.primary == .connect, "Both connects ChatGPT first")
         screen.chatGPT = .waiting
-        check(screen.primary == .cancel && screen.message?.busy == true && !screen.enabled(.local) && !screen.offersLater, "signing in: only cancel")
+        check(screen.primary == .cancel && screen.message.busy && !screen.enabled(.local) && !screen.offersLater, "signing in: only cancel")
         screen.chatGPT = .didNotFinish
-        check(screen.primary == .connect && screen.message?.problem == true && screen.offersLater && screen.enabled(.local), "a failed sign-in can be retried, changed or left")
+        check(screen.primary == .connect && screen.message.problem && screen.offersLater && screen.enabled(.local), "a failed sign-in can be retried, changed or left")
         screen.chatGPT = .signedIn("me@example.com")
         check(screen.primary == .go && screen.line(for: .chatGPT).contains("me@example.com") && !screen.offersLater, "signed in: continue")
         check(ModelPath.both.wantsLocal && ModelPath.both.wantsChatGPT && !ModelPath.local.wantsChatGPT && !ModelPath.chatGPT.wantsLocal, "what each choice wants")

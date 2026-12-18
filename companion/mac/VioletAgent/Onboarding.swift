@@ -155,11 +155,12 @@ struct MacFacts: Equatable {
                         freeBytes: free, localInstalled: installed)
     }
 
-    /// `VIOLET_MAC_FIXTURE=supported|memory16|intel|lowdisk`: a Mac made up for previews and tests.
+    /// `VIOLET_MAC_FIXTURE=supported|memory32|memory16|intel|lowdisk`: a Mac made up for previews and tests.
     static func fixture(_ environment: [String: String]) -> MacFacts? {
         let gb: UInt64 = 1 << 30
         switch environment["VIOLET_MAC_FIXTURE"] {
         case "supported": return MacFacts(appleSilicon: true, memoryBytes: 64 * gb, freeBytes: 400_000_000_000)
+        case "memory32": return MacFacts(appleSilicon: true, memoryBytes: 32 * gb, freeBytes: 400_000_000_000)
         case "memory16": return MacFacts(appleSilicon: true, memoryBytes: 16 * gb, freeBytes: 400_000_000_000)
         case "intel": return MacFacts(appleSilicon: false, memoryBytes: 32 * gb, freeBytes: 400_000_000_000)
         case "lowdisk": return MacFacts(appleSilicon: true, memoryBytes: 64 * gb, freeBytes: 9_000_000_000)
@@ -179,13 +180,13 @@ enum LocalSupport: Equatable {
     /// Inkling 2 Mini alone takes about 21 GB of memory while it runs; with the voice models and the system beside
     /// it, 32 GB is the least that works.
     static let memoryGB = 32
-    /// About 21.3 decimal GB of model downloads, plus runtime and installer reserve.
+    /// About 21.2 decimal GB of model downloads, plus runtime and installer reserve.
     static let spaceGB = 24
     static let downloadSize = ModelInstallCatalog.downloadSize
 
     static func check(_ mac: MacFacts) -> LocalSupport {
         if !mac.appleSilicon { return .needsAppleSilicon }
-        let have = Int((Double(mac.memoryBytes) / Double(1 << 30)).rounded())
+        let have = MacGuidance.gigabytes(memory: mac.memoryBytes)
         if have < memoryGB { return .needsMemory(haveGB: have) }
         if mac.localInstalled { return .supported }
         if let free = mac.freeBytes, free < Int64(spaceGB) * 1_000_000_000 { return .needsSpace(freeGB: Int(free / 1_000_000_000)) }
@@ -194,15 +195,12 @@ enum LocalSupport: Equatable {
 
     var canInstall: Bool { self == .supported }
 
-    /// The limit in plain words, for under the choice.
-    var limitation: String? {
+    /// chip and memory allow the local models, whatever room the disk has (Settings → Models asks for the room
+    /// each download needs when it is pressed)
+    var canRun: Bool {
         switch self {
-        case .supported: return nil
-        case .needsAppleSilicon: return "Local models need a Mac with Apple silicon. ChatGPT works on this one."
-        case .needsMemory(let have):
-            return "Local models need \(Self.memoryGB) GB of memory. This Mac has \(have) GB, so ChatGPT is the way to chat here."
-        case .needsSpace(let free):
-            return "Local models need \(Self.spaceGB) GB free. This Mac has \(free) GB. Free some space, or use ChatGPT."
+        case .supported, .needsSpace: return true
+        case .needsAppleSilicon, .needsMemory: return false
         }
     }
 }
@@ -211,7 +209,7 @@ extension LocalModelFailure.Mac {
     /// This Mac, for the advice in a failure message: its memory as LocalSupport counts it, against the
     /// floor LocalSupport already knows. Below that floor "quit other apps" cannot help and is not said.
     static func here(chatGPTConnected: Bool, memoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory) -> Self {
-        Self(memoryGB: Int((Double(memoryBytes) / Double(1 << 30)).rounded()), floorGB: LocalSupport.memoryGB,
+        Self(memoryGB: MacGuidance.gigabytes(memory: memoryBytes), floorGB: LocalSupport.memoryGB,
              chatGPTConnected: chatGPTConnected)
     }
 }
@@ -234,12 +232,19 @@ enum ChatGPTState: Equatable {
     var signedIn: Bool { if case .signedIn = self { return true } else { return false } }
 }
 
-/// The choice screen: what can be chosen, what the one button says, and the one line under the choices.
+/// The choice screen: what can be chosen, what the one button says, and the one line under the choices. Its
+/// sentences are MacGuidance's.
 struct OnboardingScreen: Equatable {
     var support: LocalSupport
     var chatGPT: ChatGPTState
     var pick: ModelPath?
     var localInstalled = false
+    /// this Mac's memory (0: not known)
+    var memoryGB = 0
+
+    var guidance: MacGuidance {
+        MacGuidance(support: support, memoryGB: memoryGB, installed: localInstalled, chatGPT: chatGPT)
+    }
 
     enum Primary: Equatable { case go, connect, cancel }
 
@@ -261,19 +266,13 @@ struct OnboardingScreen: Equatable {
         return [ModelPath.both, .chatGPT, .local].first(where: screen.available)
     }
 
-    func line(for path: ModelPath) -> String {
-        switch path {
-        case .local:
-            return localInstalled ? "Runs on this Mac. Private, no account. Already installed."
-                                  : "Runs on this Mac. Private, no account. A \(LocalSupport.downloadSize) download."
-        case .chatGPT:
-            if case .signedIn(let name) = chatGPT { return name.map { "Connected as \($0)." } ?? "Connected." }
-            return "Uses your ChatGPT plan. Ready as soon as you sign in."
-        case .both:
-            return localInstalled ? "ChatGPT for the harder turns, local models for the rest."
-                                  : "ChatGPT now. Local joins when its download finishes."
-        }
-    }
+    /// a tile's second line: its verdict for this Mac
+    func line(for path: ModelPath) -> String { guidance.tileLine(path) }
+
+    /// under the Local choice: what Local or Both downloads, with sizes (there whatever is chosen, so nothing moves)
+    var installList: [String] { guidance.installList }
+    /// the choice that stands downloads it
+    var downloadsList: Bool { guidance.downloads(for: pick) }
 
     var primary: Primary {
         if chatGPT == .waiting { return .cancel }
@@ -283,7 +282,8 @@ struct OnboardingScreen: Equatable {
 
     var primaryTitle: String {
         switch primary {
-        case .go: return "Continue"
+        // nothing can be chosen: the app still opens, to pair a phone and to set a model up later
+        case .go: return pick == nil ? "Continue anyway" : "Continue"
         case .connect: return "Connect ChatGPT"
         case .cancel: return "Cancel"
         }
@@ -295,17 +295,14 @@ struct OnboardingScreen: Equatable {
         var busy = false
     }
 
-    /// The one line under the choices: the sign-in while it is open, what went wrong with it, or this Mac's limit.
-    var message: Message? {
+    /// The one line under the choices, always filled: the sign-in while it is open, what went wrong with it, or
+    /// what you get with the choice that stands.
+    var message: Message {
         switch chatGPT {
         case .waiting: return Message(text: "Finish signing in to ChatGPT in your browser, then come back here.", busy: true)
         case .didNotFinish: return Message(text: "Sign-in didn’t finish. Try again.", problem: true)
-        case .unavailable:
-            let local = support.limitation.map { " " + $0 } ?? ""
-            return Message(text: "ChatGPT can’t connect from this copy of Violet Agent." + local)
-        default: break
+        default: return Message(text: guidance.summary(for: pick))
         }
-        return support.limitation.map { Message(text: $0) }
     }
 
     /// A way into the app when the only path left needs something the user may not have now.

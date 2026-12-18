@@ -1601,6 +1601,38 @@ final class HostModel: ObservableObject {
         modelInstaller.install(modelID: "inkling-llm")
     }
 
+    /// This Mac for Settings → Models: chip and memory as setup counts them, and ChatGPT as it is now. Room on
+    /// the disk is asked there for what is still to download, not as setup's first install.
+    private func guidanceForModels() -> (guidance: MacGuidance, freeBytes: Int64?) {
+        var mac = setup?.mac ?? MacFacts(memoryBytes: ProcessInfo.processInfo.physicalMemory)
+        let free = mac.freeBytes
+        mac.freeBytes = nil
+        let chat = MacChat.shared
+        let chatGPT: ChatGPTState = !MacChat.available ? .unavailable
+            : (chat.account != nil || chat.status == .ready) ? .signedIn(chat.account) : .signedOut
+        return (MacGuidance.check(mac, chatGPT: chatGPT), free)
+    }
+
+    /// The line at the top of Settings → Models: whether the local models run on this Mac, and whether what is
+    /// still to download fits on its disk.
+    var modelsGuidanceLine: String {
+        let (guidance, free) = guidanceForModels()
+        let space = guidance.local.ok
+            ? MacGuidance.spaceRefusal(installing: MacGuidance.missing(modelInstallSnapshot), snapshot: modelInstallSnapshot, freeBytes: free)
+            : nil
+        return guidance.modelsPageLine(space: space)
+    }
+
+    /// A download is not started on a Mac that cannot run the local models, or when it does not fit on the disk:
+    /// one sentence says why (MacGuidance.installRefusal).
+    private func refusedInstall(_ units: Set<ModelInstallUnit>) -> Bool {
+        let (guidance, free) = guidanceForModels()
+        guard let refusal = guidance.installRefusal(units, snapshot: modelInstallSnapshot, freeBytes: free) else { return false }
+        modelActionMessage = refusal
+        log("model download not started: \(refusal)")
+        return true
+    }
+
     func installModel(id: String) {
         if id == "locomo-music" {
             performLocalModelAction(.installLocomo)
@@ -1608,13 +1640,17 @@ final class HostModel: ObservableObject {
         }
         guard !importingInkling else { return }
         modelActionMessage = nil
-        if ModelInstallUnit.unit(for: id) != nil { setup?.requestedLocal() }
+        if let unit = ModelInstallUnit.unit(for: id) {
+            if refusedInstall([unit]) { return }
+            setup?.requestedLocal()
+        }
         modelInstaller.install(modelID: id)
     }
 
     func installAllLocalVoice() {
         guard !importingInkling else { return }
         modelActionMessage = nil
+        if refusedInstall(MacGuidance.missing(modelInstallSnapshot)) { return }
         setup?.requestedLocal()
         modelInstaller.installAllLocalVoice()
     }
@@ -1628,6 +1664,7 @@ final class HostModel: ObservableObject {
     func resumeInstall(modelID: String) {
         guard !importingInkling else { return }
         modelActionMessage = nil
+        if let unit = ModelInstallUnit.unit(for: modelID), refusedInstall([unit]) { return }
         setup?.requestedLocal()
         modelInstaller.resume(modelID: modelID)
     }
@@ -1639,6 +1676,7 @@ final class HostModel: ObservableObject {
         }
         guard !importingInkling else { return }
         modelActionMessage = nil
+        if let unit = ModelInstallUnit.unit(for: modelID), refusedInstall([unit]) { return }
         setup?.requestedLocal()
         modelInstaller.retry(modelID: modelID)
     }
