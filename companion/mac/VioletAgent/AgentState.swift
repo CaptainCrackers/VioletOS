@@ -679,7 +679,7 @@ struct LiveConversation: View {
             a.sendImages = { mac.send($0, images: $1) }
             a.retryImages = { mac.retryImages(for: $0) }
             a.queueImages = { mac.queue($0, images: $1) }
-            a.attach = { mac.attach($0) }
+            a.attach = mac.attachFiles
             a.discard = { mac.discard($0) }
             a.queue = { mac.queue($0) }
             a.sendNow = { mac.sendNow($0) }
@@ -1153,7 +1153,7 @@ struct MacConversation: View {
         a.sendImages = { chat.send($0, images: $1) }
         a.retryImages = { chat.retryImages(for: $0) }
         a.queueImages = { chat.queue($0, images: $1) }
-        a.attach = { chat.attach($0) }
+        a.attach = chat.attachFiles
         a.discard = { chat.discard($0) }
         a.queue = { chat.queue($0) }
         a.sendNow = { chat.sendNow($0) }

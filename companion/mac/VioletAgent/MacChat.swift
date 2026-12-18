@@ -232,6 +232,12 @@ final class MacChat: ObservableObject {
                 builds: AgentIsolation.macBuildsDirectory(support: appSupport))
     }
 
+    /// The device was unpaired: what its typed chat kept of the owner's files goes (the added files, the
+    /// screenshots, the temporary files).
+    static func forgetDevice(deviceSupport: URL) {
+        ChatFolders(chat: deviceSupport.appendingPathComponent("typed-chat"), work: nil).clear()
+    }
+
     /// `builds`: where each build's folder is made (nil: `mac-builds` beside the workspace, which is the app's own
     /// when the workspace lies directly in the app's folder).
     init(codexHome: URL, workspace: URL, builds: URL? = nil) {
@@ -253,6 +259,12 @@ final class MacChat: ObservableObject {
 
     /// Copies what the owner added to a message into the chat's folder: the message names the copies.
     func attach(_ urls: [URL]) -> Result<[URL], ChatFiles.Failure> { files.add(urls) }
+
+    /// How files added to a message reach this chat: copied into its folder for ChatGPT, which reads nothing else;
+    /// nil while Inkling answers, which reads words only.
+    var attachFiles: (([URL]) -> Result<[URL], ChatFiles.Failure>)? {
+        answersLocally ? nil : { [weak self] in self?.attach($0) ?? .failure(.folder) }
+    }
 
     /// The message did not go after all: its copies are not kept.
     func discard(_ copies: [URL]) { files.remove(copies) }
@@ -796,7 +808,12 @@ final class MacChat: ObservableObject {
         if inTurn, listener != nil || !turn.canSteer(route) { queued.insert(message, at: 0) } else { send(message) }
     }
 
-    func remove(_ id: UUID) { queued.removeAll { $0.id == id } }
+    func remove(_ id: UUID) {
+        let gone = queued.filter { $0.id == id }.map(\.text)
+        queued.removeAll { $0.id == id }
+        // the copies of the files added to it go with it, but for those another message names
+        files.forgo(gone, keeping: queued.map(\.text) + waiting.map(\.text) + lines.map(\.text))
+    }
 
     /// What waits in line goes only with a new choice, or an explicit send.
     var queueHeld: Bool { turn.held && !queued.isEmpty }

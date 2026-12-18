@@ -429,6 +429,22 @@ struct ChatFiles {
         }
     }
 
+    /// The copies a message names: its lines "- <path>" of a file in the folder.
+    func named(in text: String) -> [URL] {
+        let home = ChatLock.real(folder)
+        return text.split(separator: "\n").compactMap { line -> URL? in
+            guard line.hasPrefix("- /") else { return nil }
+            let url = URL(fileURLWithPath: String(line.dropFirst(2)))
+            return ChatLock.real(url.deletingLastPathComponent()) == home ? url : nil
+        }
+    }
+
+    /// Messages that will not go: the copies they name go too, but for those another message still names.
+    func forgo(_ gone: [String], keeping kept: [String]) {
+        let still = Set(kept.flatMap(named(in:)).map(\.path))
+        remove(gone.flatMap(named(in:)).filter { !still.contains($0.path) })
+    }
+
     /// The chat was cleared or deleted: its copies go.
     func clear() { try? FileManager.default.removeItem(at: folder) }
 
