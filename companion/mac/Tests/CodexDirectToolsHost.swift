@@ -42,6 +42,32 @@ enum CodexDirectToolsHost {
         check(CodexDirectTools.prepare(home: home) { nil } == nil, "no listing: Codex keeps its own catalog")
         check(CodexDirectTools.arguments(nil).isEmpty, "and no argument")
 
+        // a catalog written before: started at once, refreshed afterwards, kept when the refresh fails
+        var waited: [TimeInterval] = []
+        var later: [() -> Void] = []
+        let before = try! Data(contentsOf: file!)
+        let again = CodexDirectTools.ready(home: home, models: { waited.append($0); return nil }, background: { later.append($0) })
+        check(again == file && waited.isEmpty, "a catalog already there is used without waiting")
+        check(later.count == 1, "and refreshed in the background")
+        later.forEach { $0() }
+        check(waited == [20], "the refresh may take its time")
+        check((try? Data(contentsOf: file!)) == before, "a failed refresh keeps the catalog")
+        later = []
+        let refreshed = json(["models": [["slug": "gpt-7", "tool_mode": "code_mode_only"]]])
+        _ = CodexDirectTools.ready(home: home, models: { _ in refreshed }, background: { later.append($0) })
+        later.forEach { $0() }
+        check(models(try? Data(contentsOf: file!)).first?["slug"] as? String == "gpt-7", "a good refresh replaces it")
+
+        // the first start waits, briefly
+        let fresh = home.appendingPathComponent("fresh")
+        try! FileManager.default.createDirectory(at: fresh, withIntermediateDirectories: true)
+        waited = []
+        let first = CodexDirectTools.ready(home: fresh, models: { waited.append($0); return account }, background: { _ in check(false, "no refresh") })
+        check(first != nil && waited == [8], "with no catalog yet the start waits at most 8 s")
+        waited = []
+        check(CodexDirectTools.ready(home: home.appendingPathComponent("none"), models: { waited.append($0); return nil }) == nil,
+              "no catalog and no listing: Codex keeps its own")
+
         print(failures == 0 ? "CodexDirectToolsHost: all passed" : "CodexDirectToolsHost: \(failures) failed")
         exit(failures == 0 ? 0 : 1)
     }

@@ -35,8 +35,30 @@ enum CodexDirectTools {
         return file
     }
 
-    /// `codex debug models` with the login's environment; nil if it fails or takes over 20 s.
-    static func listed(binary: String, environment: [String: String]) -> Data? {
+    /// The catalog to start with, without waiting when one was written before: that one is used at once and
+    /// refreshed in `background` (replaced only when a new listing succeeds). Only the first start waits for
+    /// `models` (`codex debug models`, capped short); nil if it fails (Codex keeps its own catalog).
+    static func ready(home: URL, models: @escaping (_ timeout: TimeInterval) -> Data?,
+                      background: (@escaping () -> Void) -> Void = { DispatchQueue.global(qos: .utility).async(execute: $0) }) -> URL? {
+        let file = home.appendingPathComponent(fileName)
+        guard FileManager.default.fileExists(atPath: file.path) else { return prepare(home: home) { models(8) } }
+        refreshing.lock()
+        let start = !busy.contains(home.path)
+        if start { busy.insert(home.path) }
+        refreshing.unlock()
+        if start {
+            background {
+                _ = prepare(home: home) { models(20) }
+                refreshing.lock(); busy.remove(home.path); refreshing.unlock()
+            }
+        }
+        return file
+    }
+    private static let refreshing = NSLock()
+    nonisolated(unsafe) private static var busy: Set<String> = []
+
+    /// `codex debug models` with the login's environment; nil if it fails or takes over `timeout` seconds.
+    static func listed(binary: String, environment: [String: String], timeout: TimeInterval = 20) -> Data? {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: binary)
         p.arguments = ["debug", "models"]
@@ -46,7 +68,7 @@ enum CodexDirectTools {
         p.standardError = FileHandle.nullDevice
         p.standardInput = FileHandle.nullDevice
         do { try p.run() } catch { return nil }
-        let deadline = DispatchTime.now() + 20
+        let deadline = DispatchTime.now() + timeout
         DispatchQueue.global().asyncAfter(deadline: deadline) { if p.isRunning { p.terminate() } }
         let data = out.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
