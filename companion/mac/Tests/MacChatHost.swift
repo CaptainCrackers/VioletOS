@@ -86,6 +86,7 @@ enum MacChatHost {
         builderLife()
         quietWriter()
         buildFolders()
+        addedFiles()
         print("MacChatHost: ok")
     }
 
@@ -987,6 +988,48 @@ enum MacChatHost {
         same(asked().filter { $0.contains(" \(sol) ") }.count, 1, "only the new message goes")
         check(asked()[0].hasSuffix("typed later"), "and not the one that failed")
         c.newChat()
+    }
+
+    /// Files added to a message reach ChatGPT as copies in the chat's own folder. A message taken out of line
+    /// takes its copies with it, but for those another message names; an unpaired device's chat keeps none. Inkling,
+    /// which reads words only, is sent no copies (and the composer says nothing of reading them).
+    private static func addedFiles() {
+        account("none")
+        clear()
+        let fm = FileManager.default
+        let source = home.appendingPathComponent("owner/report.txt")
+        try! fm.createDirectory(at: source.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try! Data("report".utf8).write(to: source)
+        let c = chat("added")
+        guard let attach = c.attachFiles else { return check(false, "ChatGPT is sent copies of the files added") }
+        let first = try! attach([source]).get(), second = try! attach([source]).get()
+        func message(_ words: String, _ copies: [URL]) -> String {
+            words + "\n\nFiles added to this chat:\n" + copies.map { "- " + $0.path }.joined(separator: "\n")
+        }
+        c.queue(message("one", first))
+        c.queue(message("two", second))
+        c.queue(message("one again", first))
+        wait("it needs a sign-in") { c.status == .signIn && !c.inTurn }
+        c.pause()
+        same(c.queued.map(\.text).map { $0.prefix(3) }, ["one", "two", "one"], "they wait")
+        c.remove(c.queued[1].id)
+        check(!fm.fileExists(atPath: second[0].path), "a message taken out of line takes its copy with it")
+        c.remove(c.queued[0].id)
+        check(fm.fileExists(atPath: first[0].path), "but not a copy another message names")
+        c.remove(c.queued[0].id)
+        check(!fm.fileExists(atPath: first[0].path), "which goes with the last message that names it")
+        check(fm.fileExists(atPath: source.path), "the owner's file stays where it was")
+        c.local = MacChat.LocalRoute(answers: { true }, port: { 1 })
+        check(c.attachFiles == nil, "Inkling is sent no copies")
+        c.local = nil
+        c.newChat()
+        let device = home.appendingPathComponent("phones/p9")
+        let d = MacChat.forDevice(codexHome: home, deviceSupport: device, appSupport: home)
+        let kept = try! d.attachFiles!([source]).get()
+        let saved = device.appendingPathComponent("typed-chat/current-chat.json")
+        try! Data("[]".utf8).write(to: saved)
+        MacChat.forgetDevice(deviceSupport: device)
+        check(!fm.fileExists(atPath: kept[0].path) && fm.fileExists(atPath: saved.path), "an unpaired device's chat keeps no copies")
     }
 
     /// Words ChatGPT never got stay in line until the sign-in, and never stand in the chat as if sent.

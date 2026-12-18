@@ -146,6 +146,10 @@ enum ChatLockHost {
         let arguments = lock.arguments
         check(arguments[0] == "--strict-config" && arguments[1] == "-c" && arguments[3] == "-c", "the profile first")
         check(arguments.contains("allow_login_shell=false"), "no login shell: it would put /usr/bin before the developer tools again")
+        check(arguments.contains("project_doc_max_bytes=0"), "no AGENTS.md of its folder is read: one a chat wrote would steer every chat after it")
+        check(arguments.contains("shell_environment_policy.inherit=\"core\"")
+              && arguments.contains("shell_environment_policy.set={ GIT_CONFIG_GLOBAL = \"/dev/null\", TMPDIR = \"\(folders.temporary.path)\", TMPPREFIX = \"\(folders.temporary.path)/zsh\" }"),
+              "its commands are handed what they need, not the app's whole environment: \(arguments.filter { $0.hasPrefix("shell_") })")
         for locked in [arguments, ChatLock.writer.arguments] {
             check(locked.contains("web_search=\"disabled\"") && locked.contains("features.skip_host_skill_discovery=true")
                   && locked.contains("skills.include_instructions=false"), "no search of the web, no skills from the owner's home")
@@ -221,6 +225,12 @@ enum ChatLockHost {
         changed("the web unsaid", config: { $0["web_search"] = nil })
         changed("a login shell", config: { $0["allow_login_shell"] = true })
         changed("a login shell unsaid", config: { $0["allow_login_shell"] = nil })
+        changed("its folder's AGENTS.md read", config: { $0["project_doc_max_bytes"] = 32768 })
+        changed("its folder's AGENTS.md unsaid", config: { $0["project_doc_max_bytes"] = nil })
+        changed("AGENTS.md said as a flag", config: { $0["project_doc_max_bytes"] = false })
+        changed("the app's whole environment handed on", config: { var p = $0["shell_environment_policy"] as? [String: Any] ?? [:]; p["inherit"] = "all"; $0["shell_environment_policy"] = p })
+        changed("what is handed on unsaid", config: { $0["shell_environment_policy"] = nil })
+        changed("other values set", config: { var p = $0["shell_environment_policy"] as? [String: Any] ?? [:]; p["set"] = ["TMPDIR": "/tmp"]; $0["shell_environment_policy"] = p })
         changed("features unsaid", config: { $0["features"] = nil })
         changed("a tool server of the owner's", config: { $0["mcp_servers"] = ["mine": ["enabled": true]] })
         check(lock.verified(config: config.merging(["mcp_servers": ["mine": ["enabled": false]]]) { $1 }, started: started), "a tool server that is off is no matter")

@@ -61,11 +61,16 @@ struct ChatLock: Equatable {
     enum Setting: Equatable {
         case flag(Bool)
         case word(String)
+        case number(Int)
+        case table([String: String])
 
         var written: String {
             switch self {
             case .flag(let on): return on ? "true" : "false"
             case .word(let word): return ChatLock.quoted(word)
+            case .number(let n): return String(n)
+            case .table(let values):
+                return "{ " + values.keys.sorted().map { "\($0) = \(ChatLock.quoted(values[$0]!))" }.joined(separator: ", ") + " }"
             }
         }
 
@@ -73,6 +78,8 @@ struct ChatLock: Equatable {
             switch self {
             case .flag(let on): return value as? Bool == on
             case .word(let word): return value as? String == word
+            case .number(let n): return (value as? NSNumber).map { CFGetTypeID($0) != CFBooleanGetTypeID() && $0.intValue == n } ?? false
+            case .table(let values): return value as? [String: String] == values
             }
         }
     }
@@ -133,10 +140,17 @@ struct ChatLock: Equatable {
         var settings = closedSettings
         // a login shell would put /usr/bin first again, and has no settings of the owner's to read here anyway
         settings["allow_login_shell"] = .flag(false)
+        // no AGENTS.md of its folder is read: one a chat wrote there would steer every chat after it
+        settings["project_doc_max_bytes"] = .number(0)
+        // git reads no settings of the owner's, and temporary files stay in the chat's folder: zsh, which runs the
+        // chat's commands, keeps those of `<<` and `=(...)` by TMPPREFIX
+        let environment = ["TMPDIR": temporary, "TMPPREFIX": temporary + "/zsh", "GIT_CONFIG_GLOBAL": "/dev/null"]
+        // its commands are handed only what a command needs (PATH, HOME, the user, the temporary folder) and these,
+        // not the app's whole environment, which a developer's shell can have filled with tokens
+        settings["shell_environment_policy.inherit"] = .word("core")
+        settings["shell_environment_policy.set"] = .table(environment)
         return ChatLock(id: "violet_chat", rules: rules, roots: [work],
-                        // git reads no settings of the owner's, and temporary files stay in the chat's folder:
-                        // zsh, which runs the chat's commands, keeps those of `<<` and `=(...)` by TMPPREFIX
-                        environment: ["TMPDIR": temporary, "TMPPREFIX": temporary + "/zsh", "GIT_CONFIG_GLOBAL": "/dev/null"],
+                        environment: environment,
                         // /usr/bin/git and python3 only forward to the developer tools, and need the temporary
                         // folder to do it: the tools themselves come first
                         path: developer,
@@ -413,6 +427,22 @@ struct ChatFiles {
         for url in urls where ChatLock.real(url.deletingLastPathComponent()) == home {
             try? FileManager.default.removeItem(at: url)
         }
+    }
+
+    /// The copies a message names: its lines "- <path>" of a file in the folder.
+    func named(in text: String) -> [URL] {
+        let home = ChatLock.real(folder)
+        return text.split(separator: "\n").compactMap { line -> URL? in
+            guard line.hasPrefix("- /") else { return nil }
+            let url = URL(fileURLWithPath: String(line.dropFirst(2)))
+            return ChatLock.real(url.deletingLastPathComponent()) == home ? url : nil
+        }
+    }
+
+    /// Messages that will not go: the copies they name go too, but for those another message still names.
+    func forgo(_ gone: [String], keeping kept: [String]) {
+        let still = Set(kept.flatMap(named(in:)).map(\.path))
+        remove(gone.flatMap(named(in:)).filter { !still.contains($0.path) })
     }
 
     /// The chat was cleared or deleted: its copies go.

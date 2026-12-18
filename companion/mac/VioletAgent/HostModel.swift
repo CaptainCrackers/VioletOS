@@ -2249,6 +2249,7 @@ final class HostModel: ObservableObject {
         refreshEmulatorContextSnapshot()
         // Give a locally requested encrypted unpair a chance to leave via HTTP polling.
         tenant.detach()
+        MacChat.forgetDevice(deviceSupport: tenant.support)
         configureAppModel(nil, for: key, label: "", login: nil)
         refreshLocalModels()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { tenant.close() }
