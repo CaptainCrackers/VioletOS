@@ -603,7 +603,7 @@ struct AgentShell<PhonePage: View>: View {
                         showMissions(question, category, after: previous)
                     })
                 } else {
-                    AgentScreen(state: record.state, actions: ConversationActions(), draft: .unused, newChat: newChat, takeOn: takeOn,
+                    AgentScreen(state: earlier(record), actions: ConversationActions(), draft: .unused, newChat: newChat, takeOn: takeOn,
                                 phones: host.saved.phones)
                 }
             }
@@ -901,10 +901,31 @@ struct AgentShell<PhonePage: View>: View {
     }
 
     private func writable(_ record: ChatRecord) -> ConversationState {
-        var s = record.state
+        var s = earlier(record)
         s.readOnly = false
         s.canCompose = true
         s.chatGPT = current.chatGPT
+        return s
+    }
+
+    /// An earlier chat as it was kept (its words), with the apps written on this Mac while it was the current chat:
+    /// a chat is kept without its cards, and without them a mission's chat read "Starting" over an empty page
+    /// while Your apps showed the app built.
+    private func earlier(_ record: ChatRecord) -> ConversationState {
+        var s = record.state
+        let builds = state.items.filter { if case .build = $0.kind { return true } else { return false } }
+        let places = EarlierChat.places(said: record.lines.map(\.at), made: builds.map(\.at),
+                                        started: record.started, ended: record.ended)
+        guard places.contains(where: { $0 != nil }) else { return s }
+        // (the kept lines are dated a second apart from the chat's start: a card takes a moment between two of them)
+        var out: [ConversationItem] = []
+        for i in 0...s.items.count {
+            for (build, place) in zip(builds, places) where place == i {
+                out.append(ConversationItem(id: build.id, at: (out.last?.at ?? record.started).addingTimeInterval(0.01), kind: build.kind))
+            }
+            if i < s.items.count { out.append(s.items[i]) }
+        }
+        s.items = out
         return s
     }
 

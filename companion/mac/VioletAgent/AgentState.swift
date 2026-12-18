@@ -34,6 +34,8 @@ struct ConversationState {
     var thinking: ThinkingChoice?
     /// an old chat, read but not written in
     var readOnly = false
+    /// an earlier chat, drawn from what was kept of it: nothing in it is starting
+    var putAway = false
     /// the mission this chat took on
     var mission: Mission?
     /// one more for each message sent here that ended without an answer

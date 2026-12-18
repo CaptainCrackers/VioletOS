@@ -60,6 +60,14 @@ enum ChatSendRouterHost {
         precondition(MissionPage(id: page.id("key")) == page)
         precondition(MissionPage(id: "catalog/os/key")?.page == 0)
         precondition(MissionPage(id: "catalog/") == nil)
+        // an earlier chat shows the apps that were begun in it, each after the words said before it
+        let t0 = Date(timeIntervalSince1970: 1_000)
+        func t(_ s: Double) -> Date { t0.addingTimeInterval(s) }
+        precondition(EarlierChat.places(said: [t(0), t(30), t(60)], made: [t(0.01), t(45), t(200), t(-50)], started: t(0), ended: t(90))
+                     == [1, 2, nil, nil], "after its ask; not one begun after the chat was left, or before it began")
+        precondition(EarlierChat.places(said: [nil, nil], made: [t(5)], started: t(0), ended: t(90)) == [0],
+                     "lines of unknown time: the app is still shown")
+        precondition(EarlierChat.places(said: [], made: [], started: t(0), ended: t(90)).isEmpty)
         // New app pressed again with nothing said since leads back to the chat it started
         precondition(NewAppChat.untouched(said: [NewAppChat.ask], made: false))
         precondition(!NewAppChat.untouched(said: [], made: false), "an empty chat is not one New app started")

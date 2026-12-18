@@ -56,6 +56,7 @@ extension ChatRecord {
     var state: ConversationState {
         var s = ConversationState()
         s.readOnly = true
+        s.putAway = true
         s.mission = mission.flatMap(Mission.named)
         s.canCompose = false
         s.online = true

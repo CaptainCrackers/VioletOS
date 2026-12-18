@@ -252,7 +252,7 @@ struct AgentScreen: View {
                                   hasPlan: hasPlan, builds: state.items.compactMap {
                                       if case .build(let b) = $0.kind { return b }
                                       return nil
-                                  })
+                                  }, putAway: state.putAway)
                     .padding(.top, 58)
                     .padding(.bottom, 4)
                     .frame(maxWidth: Violet.column)
@@ -1646,6 +1646,8 @@ private struct MissionBanner: View {
     let planning: Bool
     let hasPlan: Bool
     let builds: [BuildCardState]
+    /// an earlier chat: it is not starting anything
+    var putAway = false
 
     var body: some View {
         HStack(spacing: 14) {
@@ -1690,7 +1692,8 @@ private struct MissionBanner: View {
             }
         }
         if mission.openEnded { return "Choosing the idea" }
-        if mission.kind == .apps { return "Starting" }
+        // (an earlier chat whose app this Mac no longer holds a card for is not starting it)
+        if mission.kind == .apps { return putAway ? "Mission" : "Starting" }
         if planning { return hasPlan ? "Working" : "Planning" }
         return hasPlan ? "Plan ready" : "Mission"
     }

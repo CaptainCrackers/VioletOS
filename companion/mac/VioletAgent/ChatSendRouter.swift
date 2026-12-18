@@ -631,6 +631,20 @@ enum NewAppChat {
     static func untouched(said: [String], made: Bool) -> Bool { !made && said == [ask] }
 }
 
+/// A chat that was put away keeps its words, not its cards. The apps written on this Mac while it was the current
+/// chat are drawn in it again, from what the app still holds of them, each after the words said before it.
+enum EarlierChat {
+    /// `said`: when each kept line was said, in order (nil: not known). `made`: when each app was begun.
+    /// For each app: how many of the lines it comes after, or nil when it was not begun in this chat.
+    static func places(said: [Date?], made: [Date], started: Date, ended: Date) -> [Int?] {
+        made.map { at in
+            // (a chat is dated from its first words, and the app those words asked for is begun in the same moment)
+            guard at >= started.addingTimeInterval(-1), at <= ended else { return nil }
+            return (said.lastIndex { $0.map { $0 <= at } ?? false } ?? -1) + 1
+        }
+    }
+}
+
 enum AppBuildProgress {
     static func stage(position: Double, detail: String, mac: Bool, hasCode: Bool) -> Int {
         if position >= 3.5 { return 3 }
