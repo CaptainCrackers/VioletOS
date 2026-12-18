@@ -27,7 +27,7 @@ const SOFT: u32 = 0xFF9B_9B9B;
 /// the composer's placeholder: white at 42 % on its tile
 const HINT: u32 = 0xFF7B_7B7B;
 /// "Thinking", the three keys under an answer: white at 60 % on the page
-const DIM: u32 = 0xFF99_9999;
+pub(super) const DIM: u32 = 0xFF99_9999;
 
 /// The composer's round keys: 44 across, 8 above its foot; +, the microphone and the white key.
 pub(super) const KEY_SIDE: f32 = 44.;
@@ -42,7 +42,7 @@ const PLATE_R: f32 = 28.;
 pub(super) const FIELD_X: f32 = 28.;
 pub(super) const FIELD_W: f32 = 304.;
 /// Where what scrolls begins (the band's 36 and the log's window under it).
-const LOG_TOP: f32 = 48.;
+pub(super) const LOG_TOP: f32 = 48.;
 /// The ring over the first words (`.ag-first`: min(168, 46vw), 165.6 on 360), 4 over the
 /// question; the question's line (28/34), the 24 under it, the log's 24 gap, the tiles' 90.
 const FIRST_SIDE: f32 = 165.6;
@@ -143,11 +143,17 @@ pub(super) struct Hello {
     pub tips: f32,
     pub foot: f32,
 }
-pub(super) fn hello(plate: f32) -> Hello {
+/// Where the conversation's window begins: under the chat's header, when there is one.
+pub(super) fn log_top(edit: &Composer) -> f32 {
+    LOG_TOP + edit.head.get()
+}
+
+/// The first screen over a composer whose plate begins at `plate`, under a header `head` high.
+pub(super) fn hello(plate: f32, head: f32) -> Hello {
     let foot = plate - HELLO_FOOT;
     let content = 16. + FIRST_SIDE + 4. + 34. + 24. + GAP + TIP_H + 20.;
-    let free = (foot - LOG_TOP - content).max(0.);
-    let ring = LOG_TOP + 16. + free / 2.;
+    let free = (foot - LOG_TOP - head - content).max(0.);
+    let ring = LOG_TOP + head + 16. + free / 2.;
     let greet = ring + FIRST_SIDE + 4.;
     let tips = greet + 34. + 24. + GAP + free / 2.;
     // (a window that would cut the suggestions' foot reaches down to it, while it stays 8 over
@@ -180,7 +186,7 @@ pub(super) fn tips_rest(offset: f32, moved: f32) -> f32 {
 }
 /// The suggestion under (x, y), if any.
 pub(super) fn tip_at(edit: &Composer, plate: f32, x: f32, y: f32) -> Option<usize> {
-    let h = hello(plate);
+    let h = hello(plate, edit.head.get());
     if !(h.tips..h.tips + TIP_H).contains(&y) || y >= h.foot {
         return None;
     }
@@ -219,14 +225,19 @@ pub(super) fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, no
     let edit = &a.composer;
     edit.pending_drawn.set(None);
     edit.first_drawn.set(None);
+    edit.head.set(chatview::head(a));
+    if edit.chat_list {
+        return chatview::draw_list(a, cv, f, true);
+    }
+    let log_top = log_top(edit);
     let up = edit.keyboard_at(now);
     let rows = edit.field_rows(f);
     let top = edit.plate_y(rows.len());
     let tools_y = edit.tool_y();
     let field_y = edit.field_y(rows.len());
     if !has_talk(a) {
-        let h = hello(top);
-        let window = (0., LOG_TOP, tokens::device::HANDSET.width, (h.foot - LOG_TOP).max(0.));
+        let h = hello(top, edit.head.get());
+        let window = (0., log_top, tokens::device::HANDSET.width, (h.foot - log_top).max(0.));
         cv.set_clip(fp::bounds(window.0, window.1, window.2, window.3));
         // the ring over the question: it listens while the screen is open, thinks and speaks
         // with the agent, and stays while you talk here (its words then say Listening)
@@ -260,6 +271,7 @@ pub(super) fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, no
         edit.first_ring.borrow_mut().hide();
         draw_log(a, cv, f, top, now);
     }
+    chatview::draw_head(a, cv, f, true);
     // the composer
     cv.round_rect(fp::studio::rect(PLATE_X, top, PLATE_W, tools_y + KEY_SIDE + tokens::space::S8 - top), PLATE_R * fp::SCALE, TILE);
     for (index, x, w) in edit.chips(f) {
@@ -313,9 +325,7 @@ pub(super) fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, no
     let pop = edit.key_pop.get().1.map_or(1., |at| motion::key_pop(now.saturating_duration_since(at).as_secs_f32()));
     round_key(cv, SEND_X, tools_y, if send { WHITE_PRESSED } else { WHITE }, glyph, BLACK, send, pop);
     edit.grain_drawn.set(fp::parts::grain_step());
-    if !edit.message.is_empty() {
-        f.label(cv, fp::t().caption, &f.fit(fp::t().caption, &edit.message, 312.), 24., top - 22., DIM)
-    }
+    chatview::draw_message(a, cv, f, top, DIM, BLACK);
     a.models.draw(cv,f,tools_y,true);
     // the system's keyboard in its own (Studio) dress; under the agent's screen nothing of the
     // agent's edge goes round it (the owner, 8 Dec)
@@ -335,7 +345,7 @@ pub(super) fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, no
         let start = tools_y - ATTACH_MENU_ABOVE;
         let frame = fp::bounds(20., start, attach_menu_w(f), ATTACH_MENU_H);
         let dress = &fp::look().opposite;
-        popped(edit, cv, &[(frame, fp::look().corner.key, dress.strong)], (20., start + ATTACH_MENU_H), scale, alpha, |cv| draw_attach_menu(cv, f, start));
+        popped(edit, cv, &[(frame, fp::look().corner.key, dress.strong)], (20., start + ATTACH_MENU_H), scale, alpha, |cv| draw_attach_menu(cv, f, start, a.chats.mac_chats));
     }
     edit.attach_pop.set(pop);
     edit.menu_pop.set(motion::Pop::default());
@@ -350,13 +360,16 @@ pub(super) fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, no
 /// at its foot over the composer; long, it scrolls and stays at its end while words come.
 fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32, now: Instant) {
     let body = body();
-    let foot = top - TALK_FOOT;
-    let view = (foot - LOG_TOP).max(0.);
+    let foot = top - TALK_FOOT - chatview::message_room(a, f);
+    let log_top = log_top(&a.composer);
+    let view = (foot - log_top).max(0.);
     // (a mission handed over from Missions, still waiting for the Mac, stands at the end)
     let queued = queued_mission(a);
     let said: Vec<(bool, &str)> = a.lines.iter().map(|(b, v)| (*b, v.as_str())).chain(a.partial.as_deref().map(|s| (false, s))).chain(queued.filter(|text| !a.lines.iter().any(|(user,line)| *user && line == *text)).map(|t| (true, t))).collect();
-    let thinking = a.activity == Activity::Thinking;
-    let speaking = a.speaking || a.activity == Activity::Speaking;
+    // (the reply being written in the chat on screen: thinking, then over its growing words)
+    let live = chatview::live(a);
+    let thinking = a.activity == Activity::Thinking || live == Some(true);
+    let speaking = a.speaking || a.activity == Activity::Speaking || live == Some(false);
     // the ring: alone at the end while it thinks (or speaks before its words come); else over the
     // newest answer
     let newest = said.iter().rposition(|(you, _)| !*you);
@@ -372,6 +385,8 @@ fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32, now: Instant) 
         rows: Vec<String>,
         /// A mission's brief, shown as its card (faceplate.rs `MissionCard`).
         card: Option<MissionCard<'a>>,
+        /// What stands under a card's title.
+        said: Vec<String>,
     }
     let items: Vec<Item> = said
         .iter()
@@ -379,13 +394,15 @@ fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32, now: Instant) 
         .map(|(i, &(you, text))| {
             let card = if you { MissionCard::from_brief(text) } else { None };
             let rows = if card.is_some() { Vec::new() } else { wrap(f, body, text, if you { YOU_MAX - 2. * YOU_PAD.1 } else { WORDS_W }) };
-            Item { you, ring: ringed == Some(i), acts: acts == Some(i), rows, card }
+            let latest = i + 1 == said.len();
+            let words = card.as_ref().map_or(Vec::new(), |c| c.rows(f, body, c.status(a, latest && queued.is_some(), latest), YOU_MAX - 2. * YOU_PAD.1));
+            Item { you, ring: ringed == Some(i), acts: acts == Some(i), rows, card, said: words }
         })
-        .chain(std::iter::once(Item { you: false, ring: true, acts: false, rows: Vec::new(), card: None }).filter(|_| ringed == Some(said.len())))
+        .chain(std::iter::once(Item { you: false, ring: true, acts: false, rows: Vec::new(), card: None, said: Vec::new() }).filter(|_| ringed == Some(said.len())))
         .collect();
     let high = |it: &Item| {
         if it.card.is_some() {
-            return MISSION_CARD_HEIGHT;
+            return MISSION_CARD_HEIGHT.max(2. * YOU_PAD.0 + body.line * (1 + it.said.len()) as f32);
         }
         let words = body.line * it.rows.len() as f32;
         if it.you {
@@ -422,35 +439,42 @@ fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32, now: Instant) 
     }
     log.height = total;
     log.view = view;
-    let mut y = LOG_TOP + (view - total).max(0.) - log.scroll.offset() + 16.;
+    let mut y = log_top + (view - total).max(0.) - log.scroll.offset() + 16.;
     drop(log);
     let width = tokens::device::HANDSET.width;
-    let window = (0., LOG_TOP, width, view);
-    cv.set_clip(fp::bounds(0., LOG_TOP, width, view));
+    let window = (0., log_top, width, view);
+    cv.set_clip(fp::bounds(0., log_top, width, view));
     let mut ring_at = None;
     for (n, it) in items.iter().enumerate() {
         let h = high(it);
         if it.ring {
             ring_at = Some((y, it.rows.is_empty() && thinking));
         }
-        if y + h > LOG_TOP && y < foot {
+        if y + h > log_top && y < foot {
             if let Some(card) = &it.card {
                 // the card as your words are drawn, as wide as they may be: its name, and under it
                 // where the build stands in the soft ink
-                let latest = n + 1 == said.len();
-                let status = card.status(a, latest && queued.is_some(), latest);
                 let room = YOU_MAX - 2. * YOU_PAD.1;
                 cv.round_rect(fp::studio::rect(YOU_RIGHT - YOU_MAX, y, YOU_MAX, h), YOU_R * fp::SCALE, TILE);
-                let top = y + ((h - 2. * body.line) / 2.).round();
+                let top = y + ((h - (1 + it.said.len()) as f32 * body.line) / 2.).round();
                 f.label(cv, body, &f.fit(body, card.title, room), YOU_RIGHT - YOU_MAX + YOU_PAD.1, top, INK);
-                f.label(cv, body, &f.fit(body, status, room), YOU_RIGHT - YOU_MAX + YOU_PAD.1, top + body.line, SOFT);
+                for (i, row) in it.said.iter().enumerate() {
+                    f.label(cv, body, row, YOU_RIGHT - YOU_MAX + YOU_PAD.1, top + body.line * (i + 1) as f32, SOFT);
+                }
             } else if it.you {
                 let text_w = it.rows.iter().map(|r| f.width(body, r)).fold(0., f32::max);
                 let bw = (text_w + 2. * YOU_PAD.1).ceil().min(YOU_MAX);
+                // (a line typed here that the Mac has not shown back yet is greyed; one it refused
+                // is marked)
+                let mark = chatview::mark(a, n);
+                let ink = if mark == crate::chats::Mark::Held { INK } else { HINT };
                 let words = |cv: &mut Canvas, y: f32| {
                     cv.round_rect(fp::studio::rect(YOU_RIGHT - bw, y, bw, h), YOU_R * fp::SCALE, TILE);
                     for (i, row) in it.rows.iter().enumerate() {
-                        f.label(cv, body, row, YOU_RIGHT - bw + YOU_PAD.1, y + YOU_PAD.0 + body.line * i as f32, INK);
+                        f.label(cv, body, row, YOU_RIGHT - bw + YOU_PAD.1, y + YOU_PAD.0 + body.line * i as f32, ink);
+                    }
+                    if mark == crate::chats::Mark::Failed {
+                        cv.round_rect(fp::studio::rect(YOU_RIGHT - bw - 14., y + h / 2. - 3., 6., 6.), 3. * fp::SCALE, WHITE);
                     }
                 };
                 match entering {
@@ -493,7 +517,7 @@ fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32, now: Instant) 
             };
             let e = motion::ring_in(now.saturating_duration_since(came).as_secs_f32());
             let ry = ry + 12. * (1. - e);
-            if e > 0. && ry + RING > LOG_TOP && ry < foot {
+            if e > 0. && ry + RING > log_top && ry < foot {
                 ring.paint(cv, RING_X, ry, RING, violet::mix(BLACK, WHITE, e));
                 if word {
                     thinking_word(cv, f, ry, now);
@@ -553,7 +577,8 @@ pub(super) fn first_state(a: &Agent) -> (dust::Mode, f32) {
 
 /// The ring with the newest answer: thinking, speaking with the agent's voice, else at rest.
 fn studio_pending_state(a: &Agent) -> (dust::Mode, f32) {
-    if a.activity == Activity::Thinking {
+    // (the Mac writes its reply in the chat on screen: the ring thinks until it is whole)
+    if a.activity == Activity::Thinking || chatview::live(a).is_some() {
         (dust::Mode::Think, 0.)
     } else if a.speaking || a.activity == Activity::Speaking {
         (dust::Mode::Speak, a.out_level)
@@ -717,18 +742,18 @@ mod tests {
     #[test]
     fn the_first_words_stand_where_owner_agent_has_them() {
         // the ring 165.6 at 166.2, the question at 335.8, the suggestions at 520
-        let h = hello(690.);
+        let h = hello(690., 0.);
         near(h.ring, 166.2, "ring");
         near(h.greet, 335.8, "question");
         near(h.tips, 520., "suggestions");
         // the keyboard up: everything from the window's top (the ring at 64), cut at its foot
-        let h = hello(466.);
+        let h = hello(466., 0.);
         near(h.ring, 64., "ring, typing");
         near(h.greet, 233.6, "question, typing");
         near(h.tips, 315.6, "suggestions, typing");
         assert!(h.tips + TIP_H <= h.foot, "the suggestions are not cut over a keyboard of 224");
         // over a taller keyboard (232) they are not cut either
-        let h = hello(458.);
+        let h = hello(458., 0.);
         assert!(h.tips + TIP_H <= h.foot && h.foot <= 450.);
     }
 
