@@ -129,18 +129,31 @@ enum ChatLockHost {
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
         let folders = ChatFolders(chat: chat, work: work)
         try folders.prepare()
-        let lock = ChatLock.chat(folders, temp: "/var/folders/xx/T", developer: ["/Developer/usr/bin"])
+        let support = base.appendingPathComponent("Violet Agent"), signIn = base.appendingPathComponent("Shared/Codex")
+        let lock = ChatLock.chat(folders, closed: [support, signIn], temp: "/var/folders/xx/T", developer: ["/Developer/usr/bin"])
         // exactly this, and nothing more: a rule added here is a folder the chat can read
-        check(lock.rules == [":minimal": "read", ":project_roots": "write", ":slash_tmp": "deny", "/var/folders/xx/T": "deny",
-                             folders.attachments.path: "read", folders.screenshots.path: "read", folders.scratch.path: "write"],
-              "the chat's rules: \(lock.rules)")
+        var expected = [":minimal": "read", ":project_roots": "write", ":slash_tmp": "deny", "/var/folders/xx/T": "deny", "/private/var/tmp": "deny",
+                        support.path: "deny", signIn.path: "deny",
+                        folders.attachments.path: "read", folders.screenshots.path: "read", folders.scratch.path: "write"]
+        // (what perl, shasum and ruby load: parts of the system, where this Mac has them)
+        for library in ["/System/Library/Perl", "/System/Library/Frameworks/Ruby.framework", "/Library/Ruby"] where FileManager.default.fileExists(atPath: library) {
+            expected[library] = "read"
+        }
+        check(lock.rules == expected, "the chat's rules: \(lock.rules)")
+        check(lock.rules.filter { $0.value != "deny" }.keys.allSatisfy { !$0.hasPrefix("/Users/") || $0.hasPrefix(base.path) }, "nothing of a home folder is opened")
         check(lock.id == "violet_chat" && lock.roots == [work.path], "its one root is where it works")
         check(lock.rules[chat.path] == nil && lock.rules[":root"] == nil && lock.rules[":tmpdir"] == nil, "not the saved chats, not everything, not the temporary folder")
         let arguments = lock.arguments
         check(arguments[0] == "--strict-config" && arguments[1] == "-c" && arguments[3] == "-c", "the profile first")
-        check(Array(arguments.suffix(2)) == ["-c", "allow_login_shell=false"], "no login shell: it would put /usr/bin before the developer tools again")
-        // what Codex runs outside the profile on the model's word is off: a helper agent can be handed any picture by its path
-        for feature in ["multi_agent", "apps", "plugins", "browser_use", "computer_use", "image_generation", "code_mode"] {
+        check(arguments.contains("allow_login_shell=false"), "no login shell: it would put /usr/bin before the developer tools again")
+        for locked in [arguments, ChatLock.writer.arguments] {
+            check(locked.contains("web_search=\"disabled\"") && locked.contains("features.skip_host_skill_discovery=true")
+                  && locked.contains("skills.include_instructions=false"), "no search of the web, no skills from the owner's home")
+        }
+        // what Codex runs outside the profile on the model's word is off: a helper agent can be handed any picture by its
+        // path, and hooks, memories, skills and goals come from the owner's own Codex folders
+        for feature in ["multi_agent", "apps", "plugins", "browser_use", "browser_use_external", "in_app_browser", "in_app_local_automation",
+                        "computer_use", "image_generation", "code_mode", "code_mode_host", "hooks", "memories", "skill_search", "goals"] {
             check(arguments.contains("features.\(feature)=false") && ChatLock.writer.arguments.contains("features.\(feature)=false"), "\(feature) is off")
         }
         check(!arguments.contains("features.shell_tool=false") && !arguments.contains("features.view_image=false"), "the chat keeps its commands and looks at pictures in its folder")
@@ -151,7 +164,8 @@ enum ChatLockHost {
         check(lock.thread["permissions"] as? String == "violet_chat" && lock.thread["runtimeWorkspaceRoots"] as? [String] == [work.path]
               && lock.thread["sandbox"] == nil, "the thread names the profile and no sandbox mode")
         let env = lock.applied(to: ["PATH": "/usr/bin:/bin", "HOME": "/Users/x", "TMPDIR": "/var/folders/xx/T/"])
-        check(env == ["PATH": "/Developer/usr/bin:/usr/bin:/bin", "HOME": "/Users/x", "TMPDIR": folders.temporary.path, "GIT_CONFIG_GLOBAL": "/dev/null"],
+        check(env == ["PATH": "/Developer/usr/bin:/usr/bin:/bin", "HOME": "/Users/x", "TMPDIR": folders.temporary.path,
+                      "TMPPREFIX": folders.temporary.path + "/zsh", "GIT_CONFIG_GLOBAL": "/dev/null"],
               "what commands need under the lock: \(env)")
         check(ChatLock.chat(folders, temp: "/t", developer: []).applied(to: ["PATH": "/bin"])["PATH"] == "/bin", "no developer tools: PATH as it was")
         // with no source to work on, it works in its own temporary folder, never in the folder of the saved chats
@@ -185,6 +199,9 @@ enum ChatLockHost {
         changed("the home folder", config: { filesystem(&$0) { $0[NSHomeDirectory()] = "read" } })
         changed("the temporary folder open", config: { filesystem(&$0) { $0["/var/folders/xx/T"] = nil } })
         changed("/tmp open", config: { filesystem(&$0) { $0[":slash_tmp"] = nil } })
+        changed("/var/tmp open", config: { filesystem(&$0) { $0["/private/var/tmp"] = nil } })
+        changed("the app's folder open", config: { filesystem(&$0) { $0[support.path] = nil } })
+        changed("the sign-in open", config: { filesystem(&$0) { $0[signIn.path] = "read" } })
         changed("everything readable", config: { filesystem(&$0) { $0[":minimal"] = nil; $0[":root"] = "read" } })
         changed("added files writable", config: { filesystem(&$0) { $0[folders.attachments.path] = "write" } })
         changed("the network on", config: { profile(&$0) { $0["network"] = ["enabled": true] } })
@@ -192,6 +209,18 @@ enum ChatLockHost {
         changed("built on another profile", config: { profile(&$0) { $0["extends"] = ":workspace" } })
         changed("no such profile", config: { $0["permissions"] = [String: Any]() })
         changed("helper agents on", config: { var f = $0["features"] as! [String: Any]; f["multi_agent"] = true; $0["features"] = f })
+        for feature in ["hooks", "memories", "skill_search", "goals", "in_app_browser", "code_mode_host"] {
+            changed("\(feature) on", config: { var f = $0["features"] as! [String: Any]; f[feature] = true; $0["features"] = f })
+            changed("\(feature) unsaid", config: { var f = $0["features"] as! [String: Any]; f[feature] = nil; $0["features"] = f })
+        }
+        changed("skills from the owner's home", config: { var f = $0["features"] as! [String: Any]; f["skip_host_skill_discovery"] = false; $0["features"] = f })
+        changed("skills unsaid", config: { var f = $0["features"] as! [String: Any]; f["skip_host_skill_discovery"] = nil; $0["features"] = f })
+        changed("the owner's skills listed", config: { $0["skills"] = ["include_instructions": true] })
+        changed("skills' listing unsaid", config: { $0["skills"] = nil })
+        changed("the web searched", config: { $0["web_search"] = "live" })
+        changed("the web unsaid", config: { $0["web_search"] = nil })
+        changed("a login shell", config: { $0["allow_login_shell"] = true })
+        changed("a login shell unsaid", config: { $0["allow_login_shell"] = nil })
         changed("features unsaid", config: { $0["features"] = nil })
         changed("a tool server of the owner's", config: { $0["mcp_servers"] = ["mine": ["enabled": true]] })
         check(lock.verified(config: config.merging(["mcp_servers": ["mine": ["enabled": false]]]) { $1 }, started: started), "a tool server that is off is no matter")
@@ -201,9 +230,82 @@ enum ChatLockHost {
         changed("another root", started: { $0["runtimeWorkspaceRoots"] = [work.path, NSHomeDirectory()] })
         changed("no roots said", started: { $0["runtimeWorkspaceRoots"] = nil })
         check(!ChatLock.writer.verified(config: config, started: started), "refused: the chat's profile for the writer")
+        let writerConfig = FakeLockedCodex.config(["codex"] + ChatLock.writer.arguments)
+        check(!ChatLock.writer.verified(config: writerConfig.merging(["web_search": "live"]) { $1 }, started: FakeLockedCodex.started(ChatLock.writer.thread, ["codex"] + ChatLock.writer.arguments)),
+              "refused: a writer that searches the web")
         let writer = ChatLock.writer
         check(writer.verified(config: FakeLockedCodex.config(["codex"] + writer.arguments), started: FakeLockedCodex.started(writer.thread, ["codex"] + writer.arguments)),
               "the writer's own")
+
+        // the source a developer works on may be a git worktree: its history lies in the checkout it was made from,
+        // and only a worktree git itself made is believed
+        let fm = FileManager.default
+        let primary = base.appendingPathComponent("primary/.git"), tree = base.appendingPathComponent("tree")
+        let entry = primary.appendingPathComponent("worktrees/tree")
+        try write("ref: refs/heads/main\n", primary.appendingPathComponent("HEAD"))
+        try fm.createDirectory(at: primary.appendingPathComponent("objects"), withIntermediateDirectories: true)
+        try write(tree.path + "/.git\n", entry.appendingPathComponent("gitdir"))
+        try write("gitdir: \(entry.path)\n", tree.appendingPathComponent(".git"))
+        let treeFolders = ChatFolders(chat: chat, work: tree)
+        let own = [folders.attachments.path, folders.screenshots.path, folders.scratch.path]
+        check(ChatLock.history(of: tree.path, own: own) == primary.path, "a worktree's history is found")
+        check(ChatLock.chat(treeFolders, temp: "/t", developer: []).rules[primary.path] == "read", "and may be read, not written")
+        check(ChatLock.history(of: work.path, own: own) == nil, "a source with no history has none")
+        // (a pointer the chat could have written: to a folder that does not name the source back, to one in its
+        // own folders, to the home folder)
+        let forged = base.appendingPathComponent("forged")
+        try write("gitdir: \(entry.path)\n", forged.appendingPathComponent(".git"))
+        check(ChatLock.history(of: forged.path, own: own) == nil, "a worktree entry that names another source is not believed")
+        let inside = folders.scratch.appendingPathComponent("fake/.git/worktrees/x")
+        try write("x", folders.scratch.appendingPathComponent("fake/.git/HEAD"))
+        try fm.createDirectory(at: folders.scratch.appendingPathComponent("fake/.git/objects"), withIntermediateDirectories: true)
+        try write(forged.path + "/.git\n", inside.appendingPathComponent("gitdir"))
+        try write("gitdir: \(inside.path)\n", forged.appendingPathComponent(".git"))
+        check(ChatLock.history(of: forged.path, own: own) == nil, "nor one made in the chat's own folders")
+        try write("gitdir: \(NSHomeDirectory())\n", forged.appendingPathComponent(".git"))
+        check(ChatLock.history(of: forged.path, own: own) == nil, "nor the home folder")
+        check(ChatLock.chat(ChatFolders(chat: chat, work: forged), temp: "/t", developer: []).rules.keys.allSatisfy { !NSHomeDirectory().hasPrefix($0) || $0 == "/" },
+              "and no rule opens it")
+        // a source that is itself the app's folder cannot be kept apart from it
+        check(ChatLock.separable(folders, closed: [support, signIn]) && !ChatLock.separable(ChatFolders(chat: chat, work: support), closed: [support, signIn]),
+              "the app's own folder is never the source")
+
+        // a build the chat asked for runs under its rules: its source and outputs written, the toolchain read, the
+        // app's folder and the sign-in closed, no secret of the environment, a compile cache and settings of its own
+        let appSupport = base.appendingPathComponent("builds/Violet Agent"), toolchain = base.appendingPathComponent("builds/app/Helpers/toolchain")
+        let resources = base.appendingPathComponent("builds/app/Resources/toolchain")
+        let source = appSupport.appendingPathComponent("os-workspace"), output = appSupport.appendingPathComponent("phones/emu/workspace")
+        for folder in [source, output, toolchain.appendingPathComponent("bin"), resources.appendingPathComponent("sdk")] {
+            try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        try fm.createSymbolicLink(atPath: toolchain.appendingPathComponent("sdk").path, withDestinationPath: "../../Resources/toolchain/sdk")
+        try fm.createSymbolicLink(atPath: toolchain.appendingPathComponent("elsewhere").path, withDestinationPath: NSHomeDirectory())
+        check(ChatLock.toolchainFolders(toolchain) == [toolchain.path, resources.path], "the toolchain's two folders, and nothing a link in it names besides: \(ChatLock.toolchainFolders(toolchain))")
+        let built = try ChatLock.lockedBuild(codex: "/app/codex", command: ["/tc/python3", "tools/violet_emu.py", "build-app", "home"], source: source, own: true,
+                                             outputs: [output], toolchain: toolchain, support: appSupport, signIn: signIn,
+                                             environment: ["PATH": "/tc/bin", "VIOLET_CAS_DIR": appSupport.appendingPathComponent("build-cas").path,
+                                                           "GITHUB_TOKEN": "t", "OPENAI_API_KEY": "k", "AWS_SECRET_ACCESS_KEY": "s", "RUSTC": "/tc/bin/rustc"],
+                                             temp: "/var/folders/xx/T")
+        let cache = appSupport.appendingPathComponent("chat-build/cas"), buildTemp = source.appendingPathComponent("build/chat-build-tmp")
+        var buildRules = [":minimal": "read", ":project_roots": "write", ":slash_tmp": "deny", "/var/folders/xx/T": "deny", "/private/var/tmp": "deny",
+                          appSupport.path: "deny", signIn.path: "deny", toolchain.path: "read", resources.path: "read",
+                          output.path: "write", cache.path: "write", buildTemp.path: "write"]
+        for library in ["/System/Library/Perl", "/System/Library/Frameworks/Ruby.framework", "/Library/Ruby"] where fm.fileExists(atPath: library) { buildRules[library] = "read" }
+        check(built.lock.rules == buildRules && built.lock.roots == [source.path] && built.lock.id == "violet_build", "the build's rules: \(built.lock.rules)")
+        check(built.executable == "/app/codex" && built.arguments.first == "sandbox" && Array(built.arguments.suffix(7)) == ["-P", "violet_build", "--", "/tc/python3", "tools/violet_emu.py", "build-app", "home"]
+              && !built.arguments.contains("--strict-config") && built.folder == source, "it is started in Codex's own sandbox, in its source: \(built.arguments.suffix(7))")
+        check(built.arguments.contains { $0.hasPrefix("permissions.violet_build={ filesystem = { ") && $0.hasSuffix(" }, network = { enabled = false } }") }, "with no network")
+        check(built.environment == ["PATH": "/tc/bin", "RUSTC": "/tc/bin/rustc", "VIOLET_CAS_DIR": cache.path, "CODEX_HOME": appSupport.appendingPathComponent("chat-build/codex-home").path,
+                                    "TMPDIR": buildTemp.path, "TMPPREFIX": buildTemp.path + "/zsh", "GIT_CONFIG_GLOBAL": "/dev/null"], "what it is handed: \(built.environment)")
+        check(fm.fileExists(atPath: cache.path) && fm.fileExists(atPath: buildTemp.path), "its folders are made")
+        let stock = base.appendingPathComponent("builds/app/Resources/violet-runtime")
+        try fm.createDirectory(at: stock, withIntermediateDirectories: true)
+        let other = try ChatLock.lockedBuild(codex: "/app/codex", command: ["x"], source: stock, own: false, outputs: [output], toolchain: toolchain,
+                                             support: appSupport, signIn: signIn, environment: [:], temp: "/t")
+        check(other.lock.rules[stock.path] == "read" && other.lock.roots == [output.path] && other.folder == output && other.environment["VIOLET_CAS_DIR"] == nil,
+              "scripts that are not the chat's are only read, and the build starts in its output folder")
+        for name in ["GITHUB_TOKEN", "OPENAI_API_KEY", "aws_secret_access_key", "NPM_AUTH", "DB_PASSWORD", "APP_CREDENTIALS"] { check(ChatLock.secret(name), "\(name) is not handed on") }
+        for name in ["PATH", "RUSTC", "CARGO", "VIOLET_TOOLCHAIN_DIR", "CC_aarch64_unknown_linux_musl", "SDKROOT"] { check(!ChatLock.secret(name), "\(name) is") }
 
         // what the owner reads
         check(ChatLock.rule == "Violet can only read its own folder and the files you add to a message.", "the rule")
@@ -281,6 +383,14 @@ enum ChatLockHost {
               && params(writer.asked, "thread/start")?["sandbox"] == nil, "it asks for the profile that reads nothing")
         let wrong = try start("writer", "other-profile") { _ in .writer }
         check(wrong.error == ChatLock.failure, "the writer does not start without it")
+        // a locked thread runs the Codex the app ships, the version the lock is probed against, before one a
+        // developer has installed; PIXEL_CODEX_BIN names another on purpose
+        let me = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path
+        check(Codex.lockedBinary(environment: [:], bundled: "/app/codex", installed: { "/installed/codex" }) == "/app/codex", "the app's own Codex first")
+        check(Codex.lockedBinary(environment: [:], bundled: nil, installed: { "/installed/codex" }) == "/installed/codex", "an installed one when the app has none")
+        check(Codex.lockedBinary(environment: ["PIXEL_CODEX_BIN": me], bundled: "/app/codex", installed: { nil }) == me, "the one named on purpose")
+        check(Codex.lockedBinary(environment: ["PIXEL_CODEX_BIN": "/nonexistent/codex"], bundled: "/app/codex", installed: { nil }) == "/app/codex", "not a named one that is not there")
+        check(Codex.lockedBinary(environment: [:], bundled: nil, installed: { nil }) == nil, "none at all")
         // threads that are not the chat's are as they were
         let other = try start("models", "honest") { _ in nil }
         check(other.error == nil && params(other.asked, "thread/start")?["sandbox"] as? String == "workspace-write"

@@ -197,7 +197,7 @@ final class Codex {
         return (override + installed + onPath).first { $0.hasPrefix("/") && fm.isExecutableFile(atPath: $0) }
     }
 
-    private static func bundledBinary() -> String? {
+    static func bundledBinary() -> String? {
         #if arch(arm64)
         let architecture = "aarch64"
         #else
@@ -212,6 +212,15 @@ final class Codex {
 
     static func cloudBinary() -> String? {
         return binary() ?? bundledBinary()
+    }
+
+    /// The Codex for a thread under a lock (ChatLock.swift): the one the app ships comes first, since the lock is
+    /// probed against that version and another one a developer has installed may not start a locked thread at
+    /// all. PIXEL_CODEX_BIN still names another on purpose.
+    static func lockedBinary(environment: [String: String] = ProcessInfo.processInfo.environment,
+                             bundled: String? = bundledBinary(), installed: () -> String? = { binary() }) -> String? {
+        if let named = environment["PIXEL_CODEX_BIN"], named.hasPrefix("/"), FileManager.default.isExecutableFile(atPath: named) { return named }
+        return bundled ?? installed()
     }
 
     private static let launchQueue = DispatchQueue(label: "violet.codex.launch", qos: .userInitiated)

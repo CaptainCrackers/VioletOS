@@ -54,6 +54,7 @@ struct CapabilityExecutionContext {
     var activePhoneKey: String?
     var isEmulatorTarget: Bool
     var screenshotDirectory: URL?
+    var ownFolders: [URL] = []
 }
 final class Emulator {
     final class Coordinator {

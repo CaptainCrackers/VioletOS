@@ -11,6 +11,12 @@ enum FakeLockedCodex {
         for (flag, value) in zip(arguments, arguments.dropFirst()) where flag == "-c" {
             if value.hasPrefix("default_permissions="), let name = text(String(value.dropFirst("default_permissions=".count))) {
                 config["default_permissions"] = name
+            } else if value.hasPrefix("web_search="), let word = text(String(value.dropFirst("web_search=".count))) {
+                config["web_search"] = word
+            } else if value == "skills.include_instructions=false" || value == "skills.include_instructions=true" {
+                config["skills"] = ["include_instructions": value.hasSuffix("=true")]
+            } else if value == "allow_login_shell=false" || value == "allow_login_shell=true" {
+                config["allow_login_shell"] = value.hasSuffix("=true")
             } else if value.hasPrefix("features."), value.hasSuffix("=false") || value.hasSuffix("=true") {
                 features[String(value.dropFirst("features.".count).prefix { $0 != "=" })] = value.hasSuffix("=true")
             } else if value.hasPrefix("permissions."), let equals = value.firstIndex(of: "=") {

@@ -57,6 +57,29 @@ struct ChatLock: Equatable {
     /// What the chat is told, so that it asks for a file instead of failing to read it.
     static let instruction = "You can read only your own folder. If you need another file, ask the owner to add it with the + button."
 
+    /// A setting of Codex's with the value it must read back with.
+    enum Setting: Equatable {
+        case flag(Bool)
+        case word(String)
+
+        var written: String {
+            switch self {
+            case .flag(let on): return on ? "true" : "false"
+            case .word(let word): return ChatLock.quoted(word)
+            }
+        }
+
+        func holds(_ value: Any?) -> Bool {
+            switch self {
+            case .flag(let on): return value as? Bool == on
+            case .word(let word): return value as? String == word
+            }
+        }
+    }
+
+    /// What the chat is told of the commands it has, so that it does not reach for ones that are not there.
+    static let commands = "Your commands run without the network and with the system's own tools only: grep, sed, awk, perl, python3 and git are there; rg, node, cargo, Homebrew and xcrun are not. Search with grep, script with python3, keep temporary files under $TMPDIR, and build only with the emulator tools."
+
     let id: String
     /// what a rule names, and what it grants: "read", "write" or "deny"
     let rules: [String: String]
@@ -68,42 +91,183 @@ struct ChatLock: Equatable {
     let path: [String]
     /// features of Codex's that are turned off
     var without: [String] = []
-    /// other settings of Codex's, each as `key=value`
-    var settings: [String] = []
+    /// other settings of Codex's, by name (`features.x` for one of the features), each read back when a thread starts
+    var settings: [String: Setting] = [:]
 
     /// Tools Codex itself runs, outside the profile, on what the model names: a helper agent is handed any
-    /// picture on this Mac by its path, and apps, plugins, a browser or the screen reach further still. A
-    /// locked thread has none of them.
-    static let reaching = ["multi_agent", "apps", "plugins", "browser_use", "computer_use", "image_generation", "code_mode"]
+    /// picture on this Mac by its path, and apps, plugins, a browser or the screen reach further still. Hooks,
+    /// memories, skills and goals are read from the owner's own Codex folders. A locked thread has none of them.
+    static let reaching = ["multi_agent", "apps", "plugins", "browser_use", "browser_use_external", "in_app_browser",
+                           "in_app_local_automation", "computer_use", "image_generation", "code_mode", "code_mode_host",
+                           "hooks", "memories", "skill_search", "goals"]
 
-    /// The typed chat: its own folders, the system files a command needs to start, no network. `temp` is this
-    /// user's temporary folder, which stays closed to it.
-    static func chat(_ folders: ChatFolders, temp: String = perUserTemp(), developer: [String] = developerPaths()) -> ChatLock {
+    /// Settings every locked thread has: no search of the web (a way out for what it read, and a way in for
+    /// words that steer it), and no skills. Codex lists the skills it finds in the owner's home and in its own
+    /// folder to the model by name and description whatever the features say, unless that list is left out.
+    static let closedSettings: [String: Setting] = ["web_search": .word("disabled"), "features.skip_host_skill_discovery": .flag(true),
+                                                    "skills.include_instructions": .flag(false)]
+
+    /// Parts of the system a few everyday commands load (perl and shasum, ruby), which the least Codex allows
+    /// leaves out. Nothing of the owner's is in them.
+    static let systemLibraries = ["/System/Library/Perl", "/System/Library/Frameworks/Ruby.framework", "/Library/Ruby"]
+
+    /// The typed chat: its own folders, the system files a command needs to start, no network. `closed` are
+    /// the app's own folder and the one that holds the sign-in: they stay closed even when a developer keeps
+    /// them inside the source the chat works on, and only the chat's three folders in them are opened again.
+    /// `temp` is this user's temporary folder, which stays closed to it too.
+    static func chat(_ folders: ChatFolders, closed: [URL] = [], temp: String = perUserTemp(), developer: [String] = developerPaths()) -> ChatLock {
         let work = real(folders.work)
-        var rules = [
-            ":minimal": "read",
-            ":project_roots": "write",
-            real(folders.attachments): "read",
-            real(folders.screenshots): "read",
-            real(folders.scratch): "write",
-            ":slash_tmp": "deny",
-        ]
+        let own = [real(folders.attachments), real(folders.screenshots), real(folders.scratch)]
+        var rules = [":minimal": "read", ":slash_tmp": "deny", "/private/var/tmp": "deny"]
         if !temp.isEmpty { rules[temp] = "deny" }
+        for library in systemLibraries where FileManager.default.fileExists(atPath: library) { rules[real(library)] = "read" }
+        // (the history of a source that is a git worktree lies in the checkout it was made from)
+        if let history = history(of: work, own: own) { rules[history] = "read" }
+        for folder in closed { rules[real(folder)] = "deny" }
+        // (a rule for a folder is stronger than one for a folder around it: these are set last)
+        rules[":project_roots"] = "write"
+        rules[own[0]] = "read"
+        rules[own[1]] = "read"
+        rules[own[2]] = "write"
+        let temporary = real(folders.temporary)
+        var settings = closedSettings
+        // a login shell would put /usr/bin first again, and has no settings of the owner's to read here anyway
+        settings["allow_login_shell"] = .flag(false)
         return ChatLock(id: "violet_chat", rules: rules, roots: [work],
-                        // git reads no settings of the owner's, and temporary files stay in the chat's folder
-                        environment: ["TMPDIR": real(folders.temporary), "GIT_CONFIG_GLOBAL": "/dev/null"],
+                        // git reads no settings of the owner's, and temporary files stay in the chat's folder:
+                        // zsh, which runs the chat's commands, keeps those of `<<` and `=(...)` by TMPPREFIX
+                        environment: ["TMPDIR": temporary, "TMPPREFIX": temporary + "/zsh", "GIT_CONFIG_GLOBAL": "/dev/null"],
                         // /usr/bin/git and python3 only forward to the developer tools, and need the temporary
                         // folder to do it: the tools themselves come first
                         path: developer,
                         without: reaching,
-                        // a login shell would put /usr/bin first again, and has no settings of the owner's to
-                        // read here anyway
-                        settings: ["allow_login_shell=false"])
+                        settings: settings)
     }
 
     /// The app writer answers with one file as text and reads nothing.
     static let writer = ChatLock(id: "violet_writer", rules: [":root": "deny"], roots: [], environment: [:], path: [],
-                                 without: reaching + ["shell_tool", "view_image"])
+                                 without: reaching + ["shell_tool", "view_image"], settings: closedSettings)
+
+    /// A build the app runs when the chat asks for one. The chat wrote what is built, and can have written the
+    /// build's own scripts too, so the build runs under the chat's rules: it works in `source`, writes there and
+    /// in `outputs`, and reads the `toolchain` besides. Nothing of the owner's, no network.
+    static func build(source: URL, outputs: [URL], toolchain: [String], temporary: URL, closed: [URL], temp: String = perUserTemp()) -> ChatLock {
+        var rules = [":minimal": "read", ":slash_tmp": "deny", "/private/var/tmp": "deny"]
+        if !temp.isEmpty { rules[temp] = "deny" }
+        for library in systemLibraries where FileManager.default.fileExists(atPath: library) { rules[real(library)] = "read" }
+        for folder in toolchain { rules[folder] = "read" }
+        for folder in closed { rules[real(folder)] = "deny" }
+        rules[":project_roots"] = "write"
+        for folder in outputs + [temporary] { rules[real(folder)] = "write" }
+        let kept = real(temporary)
+        return ChatLock(id: "violet_build", rules: rules, roots: [real(source)],
+                        environment: ["TMPDIR": kept, "TMPPREFIX": kept + "/zsh", "GIT_CONFIG_GLOBAL": "/dev/null"], path: [])
+    }
+
+    /// What the app starts for a build the chat asked for: Codex's own sandbox around the build's command.
+    struct LockedBuild {
+        let executable: String
+        let arguments: [String]
+        let environment: [String: String]
+        /// where it is started
+        let folder: URL
+        let lock: ChatLock
+    }
+
+    /// What the chat is told when a build cannot be run under its lock.
+    static let buildUnavailable = "Building from the chat needs the toolchain Violet Agent ships with, and this copy has none. The build was not run."
+    static let buildOutside = "The build named a result outside its own folders, so it was not used."
+
+    /// Names of environment values that are never handed to a build the chat asked for.
+    static func secret(_ name: String) -> Bool {
+        let upper = name.uppercased()
+        return ["KEY", "SECRET", "TOKEN", "PASSWORD", "CREDENTIAL", "AUTH"].contains { upper.contains($0) }
+    }
+
+    /// `command` (the build script and its arguments) as it runs for the chat: in `source`, which it may write
+    /// when it is the chat's own (otherwise it is only read, and the build is started in its first output folder),
+    /// writing in `outputs`, reading `toolchain` and `sources`. `support` and `signIn` stay closed. The compile cache and Codex's
+    /// own settings are folders of this kind of build alone, in `support`: a build the chat steers shares
+    /// neither with the app's other builds.
+    static func lockedBuild(codex: String, command: [String], source: URL, own: Bool, outputs: [URL], sources: [URL] = [], toolchain: URL,
+                            support: URL, signIn: URL, environment: [String: String], temp: String = perUserTemp()) throws -> LockedBuild {
+        let kept = support.appendingPathComponent("chat-build", isDirectory: true)
+        let home = kept.appendingPathComponent("codex-home", isDirectory: true), cache = kept.appendingPathComponent("cas", isDirectory: true)
+        let folder = own ? source : (outputs.first ?? source)
+        let temporary = folder.appendingPathComponent(own ? "build/chat-build-tmp" : "target/chat-build-tmp", isDirectory: true)
+        for made in [home, cache, temporary] { try ChatFolders.makePlain(made) }
+        var written = outputs
+        var passed = environment.filter { !secret($0.key) }
+        if passed["VIOLET_CAS_DIR"] != nil {
+            passed["VIOLET_CAS_DIR"] = cache.path
+            written.append(cache)
+        }
+        var read = toolchainFolders(toolchain)
+        // (other copies of the VioletOS source the build may name, as an app's workspace names the one it was set up from)
+        for folder in (own ? [] : [source]) + sources where real(folder) != real(source) || !own { read.append(real(folder)) }
+        let lock = build(source: folder, outputs: written, toolchain: read, temporary: temporary, closed: [support, signIn], temp: temp)
+        passed.merge(lock.environment) { _, mine in mine }
+        passed["CODEX_HOME"] = home.path
+        return LockedBuild(executable: codex, arguments: lock.sandboxed(command), environment: passed, folder: folder, lock: lock)
+    }
+
+    /// The folders of a toolchain the app keeps: the folder itself and, where its parts are links into another
+    /// folder of the same name (in the app, Helpers/toolchain into Resources/toolchain), that one too.
+    static func toolchainFolders(_ root: URL) -> [String] {
+        let fm = FileManager.default
+        var folders = [real(root)]
+        for name in (try? fm.contentsOfDirectory(atPath: root.path)) ?? [] {
+            let entry = root.appendingPathComponent(name)
+            guard (try? fm.destinationOfSymbolicLink(atPath: entry.path)) != nil else { continue }
+            let behind = URL(fileURLWithPath: real(entry)).deletingLastPathComponent()
+            if behind.lastPathComponent == root.lastPathComponent, !folders.contains(behind.path) { folders.append(behind.path) }
+        }
+        return folders
+    }
+
+    /// `command` as Codex's own sandbox runs it under this lock (`codex sandbox`, no model and no account): the
+    /// arguments for the Codex binary. It is started in the lock's root.
+    func sandboxed(_ command: [String]) -> [String] {
+        // (--strict-config is the app server's alone)
+        ["sandbox"] + arguments.filter { $0 != "--strict-config" } + ["-P", id, "--"] + command
+    }
+
+    /// Whether a file a locked build names as its result lies where the build could write: its path with links
+    /// followed, or nil.
+    func produced(_ path: String) -> String? {
+        let actual = Self.real(path)
+        let written = roots + rules.filter { $0.value == "write" && $0.key.hasPrefix("/") }.keys
+        let closed = rules.filter { $0.value == "deny" && $0.key.hasPrefix("/") }.keys
+        func deepest(_ folders: [String]) -> Int { folders.filter { actual.hasPrefix($0 + "/") }.map(\.count).max() ?? -1 }
+        // (as in the rules: the innermost folder around it decides)
+        return deepest(written) > deepest(Array(closed)) ? actual : nil
+    }
+
+    /// Whether what is closed can be kept from the chat: the source it works on is not itself a closed folder.
+    static func separable(_ folders: ChatFolders, closed: [URL]) -> Bool {
+        !closed.contains { real($0) == real(folders.work) }
+    }
+
+    /// Where git keeps the history of a source that is a worktree of another checkout: that checkout's `.git`.
+    /// Only a worktree git itself made counts: its folder there names this source back, and lies neither in the
+    /// source nor in the chat's folders, where the chat could have written one that names any folder at all.
+    static func history(of work: String, own: [String]) -> String? {
+        let pointer = work + "/.git"
+        guard let values = try? URL(fileURLWithPath: pointer).resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              values.isRegularFile == true, (values.fileSize ?? 0) < 4096,
+              let text = try? String(contentsOfFile: pointer, encoding: .utf8), text.hasPrefix("gitdir: ") else { return nil }
+        var named = text.dropFirst("gitdir: ".count).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !named.hasPrefix("/") { named = work + "/" + named }
+        let folder = URL(fileURLWithPath: real(named))
+        guard folder.deletingLastPathComponent().lastPathComponent == "worktrees" else { return nil }
+        let common = folder.deletingLastPathComponent().deletingLastPathComponent().path
+        func within(_ path: String, _ around: String) -> Bool { path == around || path.hasPrefix(around + "/") }
+        guard common.count > 1, !([work] + own).contains(where: { within(common, $0) || within($0, common) }),
+              let back = try? String(contentsOfFile: folder.path + "/gitdir", encoding: .utf8),
+              real(back.trimmingCharacters(in: .whitespacesAndNewlines)) == real(pointer),
+              FileManager.default.fileExists(atPath: common + "/HEAD"), FileManager.default.fileExists(atPath: common + "/objects") else { return nil }
+        return common
+    }
 
     /// Added to `codex app-server`. The profile is named as the default too: a Codex whose settings hold
     /// profiles starts only with one.
@@ -111,7 +275,8 @@ struct ChatLock: Equatable {
         let listed = rules.keys.sorted().map { "\(Self.quoted($0)) = \(Self.quoted(rules[$0]!))" }.joined(separator: ", ")
         return ["--strict-config", "-c", "default_permissions=\(Self.quoted(id))",
                 "-c", "permissions.\(id)={ filesystem = { \(listed) }, network = { enabled = false } }"]
-            + without.flatMap { ["-c", "features.\($0)=false"] } + settings.flatMap { ["-c", $0] }
+            + without.flatMap { ["-c", "features.\($0)=false"] }
+            + settings.keys.sorted().flatMap { ["-c", "\($0)=\(settings[$0]!.written)"] }
     }
 
     /// Added to `thread/start` and `turn/start`, in place of a sandbox mode.
@@ -141,13 +306,18 @@ struct ChatLock: Equatable {
             && set(profile["filesystem"]) as? [String: String] == rules
             && set(profile["network"]) as? [String: Bool] == ["enabled": false]
             && without.allSatisfy { features[$0] as? Bool == false }
+            && settings.allSatisfy { name, setting in
+                var value: Any? = fields
+                for part in name.split(separator: ".") { value = set(value)[String(part)] }
+                return setting.holds(value)
+            }
             // (a server of tools set up in Codex's own settings would run outside the profile)
             && set(fields["mcp_servers"]).values.allSatisfy { set($0)["enabled"] as? Bool == false }
             && active["id"] as? String == id && active["extends"] == nil
             && Set(actualRoots.map(Self.real)) == Set(roots)
     }
 
-    private static func quoted(_ value: String) -> String {
+    fileprivate static func quoted(_ value: String) -> String {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.withoutEscapingSlashes]
         return String(decoding: (try? encoder.encode(value)) ?? Data("\"\"".utf8), as: UTF8.self)
