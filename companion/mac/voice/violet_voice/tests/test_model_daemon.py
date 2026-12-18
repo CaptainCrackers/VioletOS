@@ -109,14 +109,42 @@ class ModelDaemonTests(unittest.TestCase):
         bridge.call.side_effect = [{"ok": False}, {"ok": True, "namespace": key}]
         worker = SimpleNamespace(bridge=bridge)
         args = {"name": "game", "description": "A game"}
-        with patch.dict(os.environ, VIOLET_WORKSPACE="/test/phone/workspace"), patch("scripts.share.share_app") as publish:
+        account = {"state": "ready", "username": "owner"}
+        with patch.dict(os.environ, VIOLET_WORKSPACE="/test/phone/workspace"), patch("scripts.share.share_app") as publish, \
+                patch("scripts.share.publishing_account", return_value=account):
             reply, _ = VioletConductor._conversation_tool(worker, "share_app", args)
             self.assertFalse(reply["ok"])
             publish.assert_not_called()
+            # allowed, and still nothing public: the first call only returns the question for the owner
+            reply, _ = VioletConductor._conversation_tool(worker, "share_app", {**args, "confirmed": True})
+            self.assertEqual((reply["ok"], reply["needs_confirmation"]), (False, True))
+            self.assertEqual(reply["ask_owner"], "Share game publicly? It puts the app's code on GitHub under owner. "
+                             "Anyone can see and install it. You can delete it on GitHub later.")
+            publish.assert_not_called()
+            # a yes for another app is not a yes for this one
+            bridge.call.side_effect = None
+            bridge.call.return_value = {"ok": True, "namespace": key}
+            reply, _ = VioletConductor._conversation_tool(worker, "share_app", {"name": "other", "confirmed": True})
+            self.assertTrue(reply["needs_confirmation"])
             VioletConductor._conversation_tool(worker, "share_app", args)
+            publish.assert_not_called()
+            VioletConductor._conversation_tool(worker, "share_app", {**args, "confirmed": True})
             publish.assert_called_once_with("/test/phone/workspace", "game", "A game", namespace=key)
-        self.assertEqual(bridge.call.call_count, 2)
+            # one yes shares once
+            reply, _ = VioletConductor._conversation_tool(worker, "share_app", {**args, "confirmed": True})
+            self.assertTrue(reply["needs_confirmation"])
+            publish.assert_called_once()
         bridge.call.assert_called_with("publishing_allowed", {})
+
+    def test_share_says_to_connect_github_when_it_is_not(self):
+        bridge = Mock()
+        bridge.call.return_value = {"ok": True, "namespace": ""}
+        worker = SimpleNamespace(bridge=bridge)
+        signed_out = {"state": "signed-out", "message": "GitHub isn't connected. Connect it in Violet Agent on the Mac: Settings, Models, GitHub."}
+        with patch("scripts.share.share_app") as publish, patch("scripts.share.publishing_account", return_value=signed_out):
+            reply, _ = VioletConductor._conversation_tool(worker, "share_app", {"name": "game", "confirmed": True})
+        self.assertEqual(reply, {"ok": False, "error": signed_out["message"]})
+        publish.assert_not_called()
 
     def test_restarting_one_worker_restores_only_its_history(self):
         a = LocalInklingChat(lambda: "", history=[{"user": True, "text": "A only"}])

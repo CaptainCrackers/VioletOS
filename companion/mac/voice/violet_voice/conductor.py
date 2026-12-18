@@ -78,13 +78,15 @@ VIOLET_TOOLS = [
         "description": (
             "Publish an app built for the phone as a public GitHub repository under the owner's account, "
             "with the topic that lists it in the VioletOS app store; sharing it again pushes its current code. "
-            "Only when the owner asked to share or publish that app."
+            "Only when the owner asked to share or publish that app. The first call shares nothing: it returns the "
+            "question to ask the owner. Call again with confirmed true only after the owner said yes to that question."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "name": {"type": "string", "description": "The app's folder name"},
                 "description": {"type": "string", "description": "One line for the repository, optional"},
+                "confirmed": {"type": "boolean", "description": "True only after the owner said yes to making this app public"},
             },
             "required": ["name"],
             "additionalProperties": False,
@@ -96,7 +98,7 @@ VIOLET_POLICY = """
 You run on the owner's Mac and talk to them through their VioletOS phone.
 Phone tasks use one visible app at a time, screenshots and touch. The phone has on-screen keys and no Back button.
 open_app opens an installed app. list_apps reports apps and room left. Call remove_app only for apps the owner agreed to remove.
-Only when the owner explicitly asks to publish or share an app, use share_app. Confirm it is published on GitHub without reading raw URLs aloud.
+Only when the owner explicitly asks to publish or share an app, use share_app. It first returns a question: ask the owner that question aloud, and call share_app again with confirmed true only after they say yes. Confirm it is published on GitHub without reading raw URLs aloud.
 A build has installed an app only when its task reports installation. Never read raw URLs aloud; tell the owner any link is in the companion app.
 For a status question, read list_tasks and answer about the requested task. If it is unclear which task the owner means, ask.
 Use update_task with the running build’s ID only when the owner requests a change to that build.
@@ -429,11 +431,29 @@ class VioletConductor(CodexConductor):
             permission = self.bridge.call("publishing_allowed", {})
             if permission.get("ok") is not True:
                 return {"ok": False, "error": "Publishing is disabled for this phone."}, None
-            from scripts.share import share_app
+            from scripts import share
 
+            # Nothing is made public on the first call: it answers with the question to put to the owner, the same
+            # one the Mac app asks before its "Share publicly" key. Only a second call for the same app, marked
+            # confirmed, shares it.
+            app = str(a.get("name", "")).strip()
+            if a.get("confirmed") is not True or getattr(self, "_share_asked", None) != app:
+                account = share.publishing_account()
+                if account.get("state") != "ready":
+                    return {"ok": False, "error": account.get("message", "GitHub isn't connected.")}, None
+                self._share_asked = app
+                return {
+                    "ok": False,
+                    "needs_confirmation": True,
+                    "ask_owner": (
+                        f"Share {app} publicly? It puts the app's code on GitHub under {account['username']}. "
+                        "Anyone can see and install it. You can delete it on GitHub later."
+                    ),
+                }, None
+            self._share_asked = None
             workspace = os.environ.get("VIOLET_WORKSPACE") or WORKSPACE
-            return share_app(workspace, a.get("name", ""), a.get("description", ""),
-                             namespace=permission.get("namespace", "")), None
+            return share.share_app(workspace, app, a.get("description", ""),
+                                   namespace=permission.get("namespace", "")), None
         if name == "find_apps":
             return github_search(a.get("query", "")), None
         if name in ("open_app", "list_apps", "remove_app"):

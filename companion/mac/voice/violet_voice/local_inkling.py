@@ -189,10 +189,14 @@ VIOLET_LOCAL_TOOLS = [
     }},
     {"type": "function", "function": {
         "name": "share_app",
-        "description": "Publish a built app to GitHub when the owner asks to share it.",
+        "description": (
+            "Publish a built app to GitHub when the owner asks to share it. The first call shares nothing and returns "
+            "a question for the owner; call again with confirmed true only after they said yes."
+        ),
         "parameters": {"type": "object", "properties": {
             "name": {"type": "string"},
             "description": {"type": "string"},
+            "confirmed": {"type": "boolean"},
         }, "required": ["name"]},
     }},
     {"type": "function", "function": {
