@@ -187,6 +187,7 @@ class Session:
     workspace_task: str | None = None  # the page task this conversation turn serves (docs/APP-BUILDER.md §4.3)
     workspace_turn: tuple | None = None  # (turnId, page task) once that turn started: its tool calls report to it
     reply_origin: str = 'phone'  # 'phone' | 'phone_text' | 'mac_text'
+    owner_turn: tuple = (0, '')  # how many turns the owner has started here, and the words of the latest
     per_turn: bool = False  # every turn names its model; otherwise the bridge holds the session to Terra
     route: dict | None = None  # {'model', 'effort'} the owner had chosen when the current turn was accepted
     model: str | None = None  # what the transcript records for the current turn; '' when nothing was chosen
@@ -411,6 +412,7 @@ class CodexConductor:
                 s.cancelled.clear()
                 rid = s.rid = next(self._reply_ids)
                 s.turn = None
+                s.owner_turn = (s.owner_turn[0] + 1, text)
                 s.reply_origin = origin or 'phone'
                 s.route, s.turn_route = route if s.per_turn else None, None
                 s.model = self._first_model(s)

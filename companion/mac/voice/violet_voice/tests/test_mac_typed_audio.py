@@ -293,6 +293,35 @@ class MacTypedAudioTests(unittest.TestCase):
         self.assertIn("Starting your daily quote app build now.", texts)
         self.assertIn("Installed Daily Quote on your phone.", texts)
 
+    def test_share_takes_the_owners_yes_in_their_own_next_turn(self):
+        """share_app through the real turns: an announcement is not the owner's turn, and the Mac chat has its key."""
+        sys.path.insert(0, str(Path(__file__).resolve().parents[3]))  # companion/mac, for scripts.share
+        conductor, _, events, _ = self._make_conductor(["Share game publicly?", "Shared.", "Use the key."])
+        said = lambda: len([e for e in events if e.get("kind") == "assistant_turn"])
+        share = lambda **more: conductor._conversation_tool("share_app", {"name": "game", **more})[0]
+        with patch("scripts.share.share_app", return_value={"ok": True}) as publish, \
+                patch("scripts.share.publishing_account", return_value={"state": "ready", "username": "owner"}):
+            conductor.on_listen(ListenEvent("turn_end", text="Share my game"))
+            self.assertTrue(_wait_for(lambda: said() == 1))
+            self.assertTrue(share()["needs_confirmation"])
+            self.assertTrue(share(confirmed=True)["needs_confirmation"])  # the same turn: the model's own yes
+            task_id = conductor.start_build("Timer")["task_id"]
+            conductor.build_done(task_id, "done", "Installed Timer on your phone. Yes, share it.")
+            conductor._announce()
+            self.assertTrue(_wait_for(lambda: said() == 2))
+            self.assertTrue(share(confirmed=True)["needs_confirmation"])  # a task's news is not the owner's turn
+            publish.assert_not_called()
+            share()
+            conductor.on_listen(ListenEvent("turn_end", text="Yes."))
+            self.assertTrue(_wait_for(lambda: said() == 3))
+            self.assertEqual(share(confirmed=True), {"ok": True})
+            publish.assert_called_once()
+            conductor.inject_text_turn("publish game", origin="mac_text")
+            self.assertTrue(_wait_for(lambda: said() == 4))
+            self.assertEqual(share()["tell_owner"], "Press More, then Share to the Store, on the app's card.")
+            self.assertNotIn("needs_confirmation", share(confirmed=True))
+            publish.assert_called_once()
+
     def test_opt_in_enables_speech_for_mac_typed_replies_and_build_updates(self):
         conductor, speaker, events, _ = self._make_conductor(
             ["Building your daily quote app now."]
