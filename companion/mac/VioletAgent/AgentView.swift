@@ -2026,6 +2026,7 @@ extension BuildCardState {
 
 struct BuildDetails: View {
     let build: BuildCardState
+    @State private var open = false
     var body: some View {
         let failed = build.status == .failed || build.status == .stopped
         if failed {
@@ -2035,12 +2036,30 @@ struct BuildDetails: View {
                 .font(Violet.text(13)).foregroundStyle(Violet.problemInk).lineLimit(3)
         }
         if build.title != build.displayTitle || !build.steps.isEmpty || failed {
-            DisclosureGroup("Details") {
-                ScrollView {
-                    Text(([build.title] + build.steps + [build.detail]).joined(separator: "\n\n"))
-                        .font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }.frame(maxHeight: 190)
+            // (the Mac's own disclosure group opens from its small triangle alone, not from the word beside it:
+            // here the whole line is the key, as the Code tile's is)
+            VStack(alignment: .leading, spacing: 8) {
+                Button { withAnimation(Violet.lift) { open.toggle() } } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
+                            .rotationEffect(.degrees(open ? 90 : 0))
+                        Text("Details")
+                        Spacer(minLength: 0)
+                    }
+                    .frame(minHeight: 22).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(open ? "Hide details" : "Show details")
+                .accessibilityIdentifier("build.details")
+                if open {
+                    ScrollView {
+                        Text(([build.title] + build.steps + [build.detail]).joined(separator: "\n\n"))
+                            .font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: 190)
+                    .transaction { $0.animation = nil }
+                }
             }.font(Violet.text(13)).foregroundStyle(Violet.inkSoft)
         }
     }
