@@ -1525,7 +1525,8 @@ final class HostModel: ObservableObject {
         let probe = InklingAssetProbe.inspect()
         return ModelRemovalCopy.Facts(
             buildInProgress: tenants.values.contains { ModelRemovalStops.phone(unit, $0.removalState).contains(.build) },
-            inklingInstalled: probe.checkpointInstalled && probe.runtimeInstalled
+            inklingInstalled: probe.checkpointInstalled && probe.runtimeInstalled,
+            voiceCarriesOn: !tenants.isEmpty && tenants.values.allSatisfy { $0.backendKind == .bro }
         )
     }
 

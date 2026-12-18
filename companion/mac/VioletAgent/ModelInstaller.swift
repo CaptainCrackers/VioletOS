@@ -124,19 +124,22 @@ final class ModelRemovalPlan {
     let measured: Bool
     /// Remove Speech leaves the environment for Inkling: the record to write there once the models are gone
     fileprivate let keptForInkling: URL?
+    /// for the shared files: the cache's real path and the listed repositories, to look again before deleting
+    fileprivate let cache: (hub: String, repositories: [URL])?
     private let lock: Int32
 
     var bytes: Int64 { targets.reduce(0) { $0 + $1.bytes } }
     var sharedBytes: Int64 { targets.filter(\.shared).reduce(0) { $0 + $1.bytes } }
 
     fileprivate init(unit: ModelInstallUnit, targets: [ModelRemovalTarget], removesEnvironment: Bool, skipped: [URL],
-                     measured: Bool, keptForInkling: URL?, lock: Int32) {
+                     measured: Bool, keptForInkling: URL?, cache: (hub: String, repositories: [URL])?, lock: Int32) {
         self.measured = measured
         self.unit = unit
         self.targets = targets
         self.removesEnvironment = removesEnvironment
         self.skipped = skipped
         self.keptForInkling = keptForInkling
+        self.cache = cache
         self.lock = lock
     }
 
@@ -196,6 +199,7 @@ struct ModelAssetRemover {
         var lock: Int32 = -1
         var removesEnvironment = false
         var keptForInkling: URL?
+        var cache: (hub: String, repositories: [URL])?
         func add(_ url: URL, shared: Bool = false, blob: Bool = false) {
             targets.append(ModelRemovalTarget(url: url, bytes: measuring ? Self.measure(url, seen: &seen) : 0, shared: shared,
                                               blob: blob))
@@ -274,6 +278,7 @@ struct ModelAssetRemover {
                 // keeps its repository, so Remove can find it again.
                 if measuring {
                     for blob in Self.blobsOnly(repositories, link: hub) { add(blob, shared: shared, blob: true) }
+                    cache = (hub, repositories)
                 }
                 for url in folders { add(url, shared: shared) }
             }
@@ -290,7 +295,7 @@ struct ModelAssetRemover {
             }
         }
         return ModelRemovalPlan(unit: unit, targets: targets, removesEnvironment: removesEnvironment, skipped: skipped,
-                                measured: measuring, keptForInkling: keptForInkling, lock: lock)
+                                measured: measuring, keptForInkling: keptForInkling, cache: cache, lock: lock)
     }
 
     // MARK: delete
@@ -302,8 +307,30 @@ struct ModelAssetRemover {
         var blobLeft = false
         // Before the marker goes: if a file will not go, the record is what lets Remove finish the job later.
         if plan.unit == .speechStack, plan.targets.contains(where: \.shared) { Self.noteSpeechDownload(support: support) }
+        // The plan is older than the servers' stopping: another tool may have linked a new repository to a
+        // shared file since. Each file's lock is taken (the one huggingface_hub links and collects under),
+        // the cache is read again, and a file that is linked from elsewhere now, or cannot be vouched for, stays.
+        let blobs = Set(plan.targets.filter(\.blob).map(\.url.path))
+        var locks: [Int32] = []
+        defer {
+            for fd in locks {
+                flock(fd, LOCK_UN)
+                close(fd)
+            }
+        }
+        var free = Set<String>()
+        if let cache = plan.cache, !blobs.isEmpty, Self.isSharedStore(cache.hub + "/blobs") {
+            for path in blobs where Self.isStoreEntry(path, store: cache.hub + "/blobs") {
+                guard let fd = Self.lockStoreEntry(path) else { continue }
+                locks.append(fd)
+                free.insert(path)
+            }
+            if let others = Self.storeLinks(inCache: cache.hub, outside: cache.repositories) { free.subtract(others) } else { free = [] }
+        }
         for target in plan.targets {
             guard let kind = Self.kind(target.url) else { continue }  // gone with a folder deleted before it
+            // Not a failure: the file is someone else's now, or nobody can say, and the repositories still go.
+            if target.blob && !free.contains(target.url.path) { continue }
             // A shared file that would not go: the repositories that link to it stay, so Remove can find it again.
             if (target.blob && kind != .file) || (blobLeft && target.shared && !target.blob) {
                 result.failed.append(target.url)
@@ -313,8 +340,13 @@ struct ModelAssetRemover {
                 // removeItem unlinks a symlink and never follows one, at the target or inside it.
                 try FileManager.default.removeItem(at: target.url)
                 result.freedBytes += target.bytes
-                // the cache files shared blobs under a two-letter folder: an empty one is not left behind
-                if target.blob { rmdir(target.url.deletingLastPathComponent().path) }
+                if target.blob {
+                    // Its list of references goes with it, as huggingface_hub's own collector does it. The lock
+                    // file stays, as it does there: unlinked, two tools could each hold "the" lock for this file.
+                    let refs = URL(fileURLWithPath: target.url.path + ".refs")
+                    if Self.kind(refs) == .file { try? FileManager.default.removeItem(at: refs) }
+                    rmdir(target.url.deletingLastPathComponent().path)  // only if nothing is left in it
+                }
             } catch {
                 result.failed.append(target.url)
                 if target.blob { blobLeft = true }
@@ -365,29 +397,89 @@ struct ModelAssetRemover {
     /// The cache's shared files that only `repositories` use. A newer huggingface_hub keeps large files once,
     /// in the cache's own blobs folder, and each repository links to them; deleting the repository alone frees
     /// almost nothing. A file goes when a listed repository links to it and nothing else in the cache does.
-    /// `hub` is the cache's real path; only regular files really inside its blobs folder are returned.
+    /// `hub` is the cache's real path. Only what huggingface_hub itself calls a store entry is returned, and
+    /// nothing at all when any other part of the cache cannot be read: a file is left behind rather than
+    /// taken from a repository that could not be asked.
     private static func blobsOnly(_ repositories: [URL], link hub: String) -> [URL] {
         let store = hub + "/blobs"
-        guard !repositories.isEmpty, kind(URL(fileURLWithPath: store)) == .directory else { return [] }
-        func linked(from folder: URL) -> Set<String> {
-            var out = Set<String>()
-            // The enumerator lists a symlink and does not descend through it.
-            guard let files = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: nil, options: []) else { return out }
-            for case let file as URL in files where kind(file) == .symlink {
-                if let real = realPath(file), real.hasPrefix(store + "/"), kind(URL(fileURLWithPath: real)) == .file { out.insert(real) }
-            }
-            return out
-        }
+        guard !repositories.isEmpty, isSharedStore(store) else { return [] }
         var only = Set<String>()
-        for repository in repositories { only.formUnion(linked(from: repository)) }
-        let going = Set(repositories.map(\.path))
-        for name in (try? FileManager.default.contentsOfDirectory(atPath: hub)) ?? [] where name != "blobs" && !only.isEmpty {
-            let entry = URL(fileURLWithPath: hub + "/" + name)
-            // Everything else in the cache, a repository reached through a link included.
-            guard !going.contains(entry.path), let real = realPath(entry), kind(URL(fileURLWithPath: real)) == .directory else { continue }
-            only.subtract(linked(from: URL(fileURLWithPath: real, isDirectory: true)))
+        for repository in repositories {
+            // A listed repository that cannot be read through only names fewer files.
+            only.formUnion(storeLinks(from: repository, store: store).found.filter { isStoreEntry($0, store: store) })
         }
-        return only.sorted().map { URL(fileURLWithPath: $0) }
+        guard !only.isEmpty, let others = storeLinks(inCache: hub, outside: repositories) else { return [] }
+        return only.subtracting(others).sorted().map { URL(fileURLWithPath: $0) }
+    }
+
+    /// The store huggingface_hub made and marked: a real folder with its marker, in the layout this code knows.
+    private static func isSharedStore(_ store: String) -> Bool {
+        let marker = URL(fileURLWithPath: store + "/.huggingface-shared-blobs")
+        guard kind(URL(fileURLWithPath: store)) == .directory, kind(marker) == .file else { return false }
+        return (try? Data(contentsOf: marker)) == Data("1\n".utf8)
+    }
+
+    /// `<two hex>/<64 hex>` directly inside the store, a regular file: the marker, a list of references, a
+    /// lock or anything a stranger filed there is not one.
+    private static func isStoreEntry(_ path: String, store: String) -> Bool {
+        guard path.hasPrefix(store + "/") else { return false }
+        let parts = path.dropFirst(store.count + 1).split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2, parts[1].utf8.count == 64, parts[1].hasPrefix(parts[0]), parts[0].utf8.count == 2,
+              parts[1].utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return false }
+        return kind(URL(fileURLWithPath: path)) == .file
+    }
+
+    /// The lock huggingface_hub holds while it links a repository to a store file or collects one: flock on
+    /// `<file>.lock`, made if absent as it makes it. nil when someone holds it or it is not a plain file.
+    private static func lockStoreEntry(_ path: String) -> Int32? {
+        let fd = open(path + ".lock", O_WRONLY | O_CREAT | O_NOFOLLOW, mode_t(0o666))
+        guard fd >= 0 else { return nil }
+        var st = stat()
+        guard fstat(fd, &st) == 0, st.st_mode & S_IFMT == S_IFREG, flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            close(fd)
+            return nil
+        }
+        fchmod(fd, 0o666)  // other users of a shared cache take the same lock
+        return fd
+    }
+
+    /// The real paths inside `store` that the symlinks under `folder` lead to. `complete` is false when part
+    /// of the folder could not be read, so there may be more.
+    private static func storeLinks(from folder: URL, store: String) -> (found: Set<String>, complete: Bool) {
+        var found = Set<String>(), complete = access(folder.path, R_OK | X_OK) == 0
+        // The enumerator lists a symlink and does not descend through it.
+        guard let files = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: nil, options: [],
+                                                         errorHandler: { _, _ in complete = false; return true })
+        else { return (found, false) }
+        for case let file as URL in files where kind(file) == .symlink {
+            if let real = realPath(file) {
+                if real.hasPrefix(store + "/") { found.insert(real) }
+            } else if ![ENOENT, ENOTDIR, ELOOP].contains(errno) {
+                complete = false  // a link that leads nowhere links to nothing; any other failure might hide one
+            }
+        }
+        return (found, complete)
+    }
+
+    /// Every store file something in the cache other than `repositories` links to, a repository reached
+    /// through a link included. nil: some of the cache could not be read, so nobody can say.
+    private static func storeLinks(inCache hub: String, outside repositories: [URL]) -> Set<String>? {
+        let store = hub + "/blobs", going = Set(repositories.map(\.path))
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: hub) else { return nil }
+        var out = Set<String>()
+        for name in names where name != "blobs" {
+            let entry = URL(fileURLWithPath: hub + "/" + name)
+            guard !going.contains(entry.path), let entryKind = kind(entry), entryKind != .file else { continue }
+            guard let real = realPath(entry) else {
+                if [ENOENT, ENOTDIR, ELOOP].contains(errno) { continue }
+                return nil
+            }
+            guard kind(URL(fileURLWithPath: real)) == .directory else { continue }
+            let links = storeLinks(from: URL(fileURLWithPath: real, isDirectory: true), store: store)
+            guard links.complete else { return nil }
+            out.formUnion(links.found)
+        }
+        return out
     }
 
     /// A folder of the app's own: inside the app's support folder, a real directory, with no symlink
@@ -558,6 +650,8 @@ enum ModelRemovalCopy {
         var buildInProgress = false
         /// for Speech: Inkling is installed, and stays
         var inklingInstalled = false
+        /// for Speech: every phone's voice is OpenAI's, which carries on without it
+        var voiceCarriesOn = false
     }
 
     static func name(_ unit: ModelInstallUnit) -> String { unit == .inkling ? "Inkling" : "Speech" }
@@ -585,9 +679,11 @@ enum ModelRemovalCopy {
         switch unit {
         case .speechStack:
             // Inkling starts only beside Speech (MacLocalModels.startAnswer).
-            stops = facts.buildInProgress ? "Violet will not hear you or speak, and the app Inkling is building stops."
-                : facts.inklingInstalled ? "Violet will not hear you or speak, and Inkling will not run."
-                : "Violet will not hear you or speak."
+            let voice = facts.voiceCarriesOn ? "Local voice will not run" : "Violet will not hear you or speak"
+            stops = facts.buildInProgress ? voice + ", and the app Inkling is building stops."
+                : facts.inklingInstalled ? (facts.voiceCarriesOn ? "Local voice and Inkling will not run."
+                                                                  : voice + ", and Inkling will not run.")
+                : voice + "."
         case .inkling:
             stops = facts.buildInProgress ? "Local chat stops, and so does the app being built now."
                 : "Local chat and local app builds stop."
