@@ -191,6 +191,8 @@ class TestLocalChatAvailability(unittest.TestCase):
              patch("violet_voice.local_inkling._chat_stream", return_value=("", [])) as stream:
             conductor._submit(session, "Tell me a joke.")
             self.assertEqual(stream.call_count, 2)
+            # spoken at once: no thinking before the first word
+            self.assertEqual(stream.call_args.args[1]["reasoning_effort"], "none")
             cloud_submit.assert_not_called()
         self.assertEqual(conductor.local.history, [])
         conductor.bus.emit.assert_any_call("assistant_turn", id=session.rid,

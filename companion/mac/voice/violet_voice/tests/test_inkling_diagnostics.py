@@ -162,5 +162,42 @@ class DrainedWorkerTests(unittest.TestCase):
             self.assertTrue(handler.fell_through)
 
 
+class SpokenReplyTests(unittest.TestCase):
+    """A spoken reply skips Inkling's thinking: the prompt is prefilled with the start of a text answer."""
+
+    def adapter(self):
+        from inkling_server import _patch_spoken_replies, ANSWER
+        seen = {}
+
+        class Tokenizer:
+            def apply_chat_template(self, messages, **kwargs):
+                return "PROMPT"
+
+        class InklingBackend:
+            def __init__(self):
+                self.tokenizer = Tokenizer()
+
+            def prepare(self, payload):
+                seen["payload"] = dict(payload)
+                return self.tokenizer.apply_chat_template([])
+
+        base = SimpleNamespace(parse_completion=lambda text, tools, **kw: text)
+        adapter = SimpleNamespace(InklingBackend=InklingBackend, base=base)
+        _patch_spoken_replies(adapter)
+        return adapter, InklingBackend(), seen, ANSWER
+
+    def test_none_prefills_the_answer_and_the_parser_gets_it_back(self):
+        adapter, backend, seen, answer = self.adapter()
+        self.assertEqual(backend.prepare({"messages": [], "reasoning_effort": "none"}), "PROMPT" + answer)
+        self.assertNotIn("reasoning_effort", seen["payload"])  # the pinned adapter refuses the key
+        self.assertEqual(backend.prepare({"messages": []}), "PROMPT")  # only that request
+        self.assertEqual(adapter.base.parse_completion("Paris.", None), answer + "Paris.")
+        self.assertEqual(adapter.base.parse_completion(answer + "Hi", None), answer + "Hi")
+
+    def test_tools_still_think(self):
+        _, backend, _, _ = self.adapter()
+        self.assertEqual(backend.prepare({"messages": [], "tools": [{}], "reasoning_effort": "none"}), "PROMPT")
+
+
 if __name__ == "__main__":
     unittest.main()

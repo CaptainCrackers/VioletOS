@@ -145,6 +145,50 @@ def _patch_worker_diagnostics(adapter) -> None:
     adapter.base.Handler.do_GET = do_get
 
 
+ANSWER = "<|message_model|><|content_text|>"
+
+
+def _patch_spoken_replies(adapter) -> None:
+    """`"reasoning_effort": "none"` on a request without tools: Inkling answers at once, without thinking.
+
+    The pinned adapter renders thinking effort "low", and even "none" still thinks for ~200 tokens, 2-8 s
+    before the first spoken word (its SSE is buffered, so the whole reply waits). For a spoken reply the
+    prompt is prefilled with the start of a text answer, as the voice server's warm turns were designed for.
+    The answer's opening tokens are then part of the prompt, so the parser is given them back.
+    """
+    backend = getattr(adapter, "InklingBackend", None)
+    if backend is None or not hasattr(backend, "prepare"):
+        return
+    original = backend.prepare
+    lock = threading.Lock()
+
+    def prepare(self, payload):
+        effort = payload.pop("reasoning_effort", None) if isinstance(payload, dict) else None
+        if effort != "none" or payload.get("tools"):
+            return original(self, payload)
+        with lock:
+            render = self.tokenizer.apply_chat_template
+
+            def answering(*args, **kwargs):
+                return render(*args, **kwargs) + ANSWER
+
+            self.tokenizer.apply_chat_template = answering
+            try:
+                return original(self, payload)
+            finally:
+                del self.tokenizer.apply_chat_template
+
+    parse = adapter.base.parse_completion
+
+    def parse_completion(text, tools, *args, **kwargs):
+        if isinstance(text, str) and not text.startswith("<|message_model|>"):
+            text = ANSWER + text
+        return parse(text, tools, *args, **kwargs)
+
+    backend.prepare = prepare
+    adapter.base.parse_completion = parse_completion
+
+
 def stop_with_parent(parent: int) -> None:
     while os.getppid() == parent:
         time.sleep(0.5)
@@ -159,6 +203,7 @@ def main() -> None:
 
     _patch_quantized_knobs(inkling_adapter)
     _patch_worker_diagnostics(inkling_adapter)
+    _patch_spoken_replies(inkling_adapter)
 
     # A quick restart must be able to bind while prior connections are in TIME_WAIT.
     inkling_adapter.AdapterServer.allow_reuse_address = True

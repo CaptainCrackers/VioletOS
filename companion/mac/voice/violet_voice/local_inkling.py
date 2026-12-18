@@ -515,6 +515,9 @@ class LocalInklingChat:
                     payload["parallel_tool_calls"] = False
                 elif tools:
                     payload["tools"] = tools
+                else:
+                    # spoken at once: Inkling answers without thinking first (inkling_server.py prefills the answer)
+                    payload["reasoning_effort"] = "none"
                 try:
                     if not tools and not retry_app:
                         content, tool_calls = self._stream_reply(payload, on_piece, cancelled)
