@@ -44,6 +44,9 @@ final class HostLocalModels {
 
     // MARK: Inkling
 
+    /// the Mac's last speech load failed, and nothing has been started since
+    var speechFailed: Bool { if case .failed = speech { return true } else { return false } }
+
     func startInkling() {
         if let inkling, inkling.ready || inkling.starting { return }
         inkling?.stop()
@@ -159,10 +162,6 @@ final class HostLocalModels {
         onChange()
     }
 
-    /// The app is quitting: nothing of the Mac's own is left running.
-    func stopAll() {
-        onChange = {}
-        stop(.inkling)
-        stop(.speechStack)
-    }
+    /// The app is quitting: what stops from here on is not reported to anyone.
+    func goQuiet() { onChange = {} }
 }

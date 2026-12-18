@@ -333,9 +333,9 @@ enum LocalModelsBadge: Equatable {
     case working(percent: Int?, step: String)
     case paused
     case failed
-    /// all here, and nothing paired to chat through yet
+    /// all here, with no phone, and not loading or running on this Mac (not started, or a start failed)
     case installed
-    /// all here, and the local chat is starting for the paired phone
+    /// all here, and the local chat is starting: for the paired phone, or on this Mac
     case starting
     case ready
 
@@ -392,7 +392,7 @@ enum LocalModelsBadge: Equatable {
         guard record.done, record.path?.wantsLocal == true else { return .hidden }
         guard group.phase.isTerminalReady else { return .paused }
         // ready is said only when something can be said to it: a phone's agent, or Inkling running on this Mac
-        // (the caller counts this Mac's own chat as one, so `hasPhone` is then true as well)
+        // (the caller counts this Mac's own Inkling, running or loading, as one, so `hasPhone` is then true as well)
         if hasPhone, localChatRunning || group.phase == .readyToUse { return record.acknowledged >= 2 ? .hidden : .ready }
         if hasPhone { return record.acknowledged >= 2 ? .hidden : .starting }
         return record.acknowledged >= 1 ? .hidden : .installed
@@ -418,7 +418,7 @@ enum LocalModelsBadge: Equatable {
 
     var help: String {
         switch self {
-        case .installed: return MacLocalModels.runningOnThisMac
+        case .installed: return MacLocalModels.installedOnThisMac
         case .ready: return "Your agent now answers on this Mac"
         default: return "Open Settings → Models"
         }

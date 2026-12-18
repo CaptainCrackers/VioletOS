@@ -318,8 +318,9 @@ struct SidebarModelsItem: View {
 
     private var badge: LocalModelsBadge {
         LocalModelsBadge.from(snapshot: host.modelInstallSnapshot, record: onboarding.record,
-                              // Inkling running on this Mac is a chat that can be talked to, phone or no phone
-                              hasPhone: !host.tenants.isEmpty || host.macModels.inklingReady,
+                              // Inkling on this Mac is a chat that can be talked to, phone or no phone: Starting…
+                              // while it loads, ready once it answers, and Installed only when it does neither
+                              hasPhone: !host.tenants.isEmpty || host.macModels.inklingReady || host.macModels.inklingStarting,
                               localChatRunning: host.tenants.values.contains { $0.canCompose } || host.macModels.inklingReady)
     }
 

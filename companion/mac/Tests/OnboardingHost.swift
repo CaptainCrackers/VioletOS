@@ -129,6 +129,10 @@ struct OnboardingHost {
         check(badge(.ready, legacy) == .hidden, "an existing user is told nothing new")
         check(badge(.ready, local) == .installed, "installed with no phone is not yet chat")
         check(badge(.ready, local, phone: true, running: true) == .ready, "ready when the local chat runs for a phone")
+        // with no phone the caller counts this Mac's own Inkling, loading or running, as the thing to chat with
+        check(badge(.stopped, local, phone: true, running: false) == .starting, "loading on this Mac with no phone: Starting…, not Installed")
+        check(LocalModelsBadge.installed.help == "Local models are installed on this Mac",
+              "Installed shows only while nothing runs here, so it does not say running")
         var seen = local; seen.acknowledged = 1
         check(badge(.ready, seen) == .hidden && badge(.ready, seen, phone: true, running: true) == .ready, "installed is said once; ready still to come")
         seen.acknowledged = 2

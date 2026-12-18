@@ -12,8 +12,9 @@ enum MacLocalModels {
     static let installSpeech = "Install the voice models to start them."
     /// a run started with local models switched off (`--no-speech`, `--no-inference`)
     static let switchedOff = "Local models are switched off for this run."
-    /// the sidebar's help, with the models installed and no phone
-    static let runningOnThisMac = "Local models are running on this Mac"
+    /// the sidebar's help, with the models installed, no phone, and nothing loading or running yet (while they
+    /// load the sidebar says Starting…, and once Inkling answers it says so)
+    static let installedOnThisMac = "Local models are installed on this Mac"
 
     // MARK: starting at launch
 
@@ -29,6 +30,10 @@ enum MacLocalModels {
         case .supported, .needsSpace: return true
         }
     }
+
+    /// One model, by itself: a start that failed on this Mac is not tried again until the owner presses Start
+    /// (the row keeps saying why it failed meanwhile). Start, and removing the model, clear the failure.
+    static func startsByItself(wanted: Bool, lastStartFailed: Bool) -> Bool { wanted && !lastStartFailed }
 
     // MARK: the Start button
 
@@ -62,6 +67,15 @@ enum MacLocalModels {
         }
     }
 
+    /// What the Models page says after Start was pressed. "Starting…" is said only while this Mac is starting it:
+    /// when the model already runs here nothing began, so nothing is said and the row speaks for itself.
+    static func saidAfterStart(_ answer: StartAnswer, startingNow: Bool) -> String? {
+        switch answer {
+        case .refuse(let why): return why
+        case .start(let said): return startingNow ? said : nil
+        }
+    }
+
     // MARK: when a start fails
 
     enum Hold: Equatable {
@@ -78,4 +92,49 @@ enum MacLocalModels {
     /// The speech models' process is shared too. After a failed load it is ended only when no phone's own voice
     /// is using it; a phone that is talking keeps it.
     static func endsSpeechProcessAfterFailedLoad(phoneUsingSpeech: Bool) -> Bool { !phoneUsingSpeech }
+}
+
+// MARK: stopping, in order
+
+/// The things that stop when a model is removed or the app quits. HostModel carries each out; the order is
+/// MacModelStops', and Tests/MacLocalModelsHost.swift drives it with a fake.
+protocol MacModelStopping {
+    func pauseLocalSetup()
+    /// each phone's agent stops what it runs on this model
+    func stopPhones(for unit: ModelInstallUnit)
+    /// every phone's agent ends (the app is quitting)
+    func closePhones()
+    /// the Mac's own place among the Inkling server's users
+    func stopMacInkling()
+    /// the Mac's own loading of the speech models
+    func stopMacSpeechLoader()
+    /// the speech process every phone and the Mac share
+    func stopSpeechProcess()
+}
+
+enum MacModelStops {
+    /// Before anything is deleted: ModelRemovalStops.host's list, in its order.
+    static func removal(of unit: ModelInstallUnit, on stopper: MacModelStopping) {
+        for stop in ModelRemovalStops.host(unit) {
+            switch stop {
+            case .pauseLocalSetup: stopper.pauseLocalSetup()
+            case .phones: stopper.stopPhones(for: unit)
+            // the Mac's own place at the Inkling server: after the phones', so the last one leaving ends it
+            case .inklingServer: stopper.stopMacInkling()
+            // the Mac's own loading first, then the process every phone shares
+            case .speechDaemon:
+                stopper.stopMacSpeechLoader()
+                stopper.stopSpeechProcess()
+            case .build, .voice, .builder, .appAnswers: break  // each phone's own
+            }
+        }
+    }
+
+    /// The app is quitting: the phones' agents first, the Mac's own last, so nothing it started is left running.
+    static func quit(on stopper: MacModelStopping) {
+        stopper.closePhones()
+        stopper.stopMacInkling()
+        stopper.stopMacSpeechLoader()
+        stopper.stopSpeechProcess()
+    }
 }

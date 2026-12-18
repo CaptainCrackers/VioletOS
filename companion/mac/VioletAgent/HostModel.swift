@@ -1245,21 +1245,28 @@ final class HostModel: ObservableObject {
         let here = localInstalled
         guard macWantsLocalModels(canStart: LocalModelStartup.canStart(
             snapshot: modelInstallSnapshot, speechInstalled: here.speech, inklingInstalled: here.inkling)) else { return }
-        macModels.startInkling()
-        macModels.startSpeech()
+        // a start that failed is not tried again by itself: the row says why, and Start is the owner's
+        if MacLocalModels.startsByItself(wanted: true, lastStartFailed: macModels.inklingFailure != nil) { macModels.startInkling() }
+        if MacLocalModels.startsByItself(wanted: true, lastStartFailed: macModels.speechFailed) { macModels.startSpeech() }
     }
 
     /// The Start button, on this Mac: what it answers, and the start itself when it may.
-    private func startOnThisMac(_ unit: ModelInstallUnit) -> MacLocalModels.StartAnswer {
+    /// What is said is nil when nothing is starting: the model already runs here, or it failed at once and the row says why.
+    private func startOnThisMac(_ unit: ModelInstallUnit) -> String? {
         let here = localInstalled
         let answer = MacLocalModels.startAnswer(unit, inklingInstalled: here.inkling, speechInstalled: here.speech,
                                                 speechEnabled: localRunEnabled)
-        guard answer.starts, activeFixtureMode == nil else { return answer }
+        guard answer.starts, activeFixtureMode == nil else { return MacLocalModels.saidAfterStart(answer, startingNow: false) }
+        let startingNow: Bool
         switch unit {
-        case .inkling: macModels.startInkling()
-        case .speechStack: macModels.startSpeech()
+        case .inkling:
+            macModels.startInkling()
+            startingNow = macModels.inklingStarting
+        case .speechStack:
+            macModels.startSpeech()
+            startingNow = macModels.speech == .starting
         }
-        return answer
+        return MacLocalModels.saidAfterStart(answer, startingNow: startingNow)
     }
 
     private func hasInklingPartialDownload() -> Bool {
@@ -1413,6 +1420,21 @@ final class HostModel: ObservableObject {
         return ModelRemovalGate.canRemove(ModelInstallUnit.unit(for: id), state: removalGate) { remover.hasAnything(of: $0) }
     }
 
+    /// Each stop, carried out; MacModelStops keeps the order, for a removal and at quit.
+    private struct Stopper: MacModelStopping {
+        let host: HostModel
+
+        func pauseLocalSetup() { host.setup?.pausedLocal() }
+        func stopPhones(for unit: ModelInstallUnit) { for tenant in host.tenants.values { tenant.prepareForModelRemoval(unit) } }
+        func closePhones() {
+            for tenant in host.tenants.values { tenant.close() }
+            host.tenants.removeAll()
+        }
+        func stopMacInkling() { host.macModels.stop(.inkling) }
+        func stopMacSpeechLoader() { host.macModels.stop(.speechStack) }
+        func stopSpeechProcess() { VoiceAgent.stopSharedModels() }
+    }
+
     /// HostModel's side of a removal; ModelRemoval.run keeps the order.
     private struct RemovalSteps: ModelRemovalSteps {
         let host: HostModel
@@ -1420,21 +1442,7 @@ final class HostModel: ObservableObject {
 
         func plan(_ unit: ModelInstallUnit) throws -> ModelRemovalPlan { try remover.plan(unit) }
 
-        func stopUsers(of unit: ModelInstallUnit) {
-            for stop in ModelRemovalStops.host(unit) {
-                switch stop {
-                case .pauseLocalSetup: host.setup?.pausedLocal()
-                case .phones: for tenant in host.tenants.values { tenant.prepareForModelRemoval(unit) }
-                // the Mac's own place at the Inkling server: after the phones', so the last one leaving ends it
-                case .inklingServer: host.macModels.stop(.inkling)
-                // the Mac's own loading first, then the process every phone shares
-                case .speechDaemon:
-                    host.macModels.stop(.speechStack)
-                    VoiceAgent.stopSharedModels()
-                case .build, .voice, .builder, .appAnswers: break  // each phone's own
-                }
-            }
-        }
+        func stopUsers(of unit: ModelInstallUnit) { MacModelStops.removal(of: unit, on: Stopper(host: host)) }
 
         func delete(_ plan: ModelRemovalPlan) -> ModelRemovalResult {
             for url in plan.skipped { host.log("model removal: left a symlink in place: \(url.path)") }
@@ -1533,12 +1541,12 @@ final class HostModel: ObservableObject {
         let tenant = saved.phones.first.flatMap({ tenants[$0.key] }) ?? tenants.values.first
         if action == .retryInkling || action == .startVoiceModels {
             // This Mac starts its models itself; a phone's agent then follows as one more user of them.
-            let answer = startOnThisMac(action == .retryInkling ? .inkling : .speechStack)
+            let said = startOnThisMac(action == .retryInkling ? .inkling : .speechStack)
             if let tenant {
                 tenant.performLocalModelAction(action)
                 syncActionFeedback(from: tenant)
             }
-            if tenant == nil || modelActionMessage == nil { modelActionMessage = answer.sentence }
+            if tenant == nil || modelActionMessage == nil { modelActionMessage = said }
             refreshLocalModels()
             return
         }
@@ -1693,11 +1701,10 @@ final class HostModel: ObservableObject {
             modelInstaller.cancel(modelID: nil)
         }
         endPairing()
-        for tenant in tenants.values { tenant.close() }
-        tenants.removeAll()
-        // the Mac's own place at the Inkling server and its speech loader: last, so the processes end with the app
-        macModels.stopAll()
-        VoiceAgent.stopSharedModels()
+        // the phones' agents, then the Mac's own place at the Inkling server and its speech loader: last, so the
+        // processes end with the app
+        macModels.goQuiet()
+        MacModelStops.quit(on: Stopper(host: self))
         local?.stop()
     }
 
