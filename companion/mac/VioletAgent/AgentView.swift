@@ -390,7 +390,7 @@ struct AgentScreen: View {
                     }
                     if state.readOnly {
                         HStack(spacing: 10) {
-                            Text("An earlier chat. Your agent still remembers it.").font(Violet.text(13)).foregroundStyle(Violet.inkSoft)
+                            Text("An earlier chat.").font(Violet.text(13)).foregroundStyle(Violet.inkSoft)
                             Spacer()
                             if let newChat { Button("New chat", action: newChat).buttonStyle(Pill(kind: .dark)) }
                         }
