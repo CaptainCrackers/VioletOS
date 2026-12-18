@@ -111,8 +111,11 @@ struct ChatLock: Equatable {
     /// Settings every locked thread has: no search of the web (a way out for what it read, and a way in for
     /// words that steer it), and no skills. Codex lists the skills it finds in the owner's home and in its own
     /// folder to the model by name and description whatever the features say, unless that list is left out.
+    /// No AGENTS.md of its folder is read either: one a chat wrote there would steer every chat after it, and
+    /// under a profile that cannot read the folder (the writer's) Codex refuses to start the thread at all
+    /// ("failed to load AGENTS.md instructions"), as it did for every "Build it" in the chat.
     static let closedSettings: [String: Setting] = ["web_search": .word("disabled"), "features.skip_host_skill_discovery": .flag(true),
-                                                    "skills.include_instructions": .flag(false)]
+                                                    "skills.include_instructions": .flag(false), "project_doc_max_bytes": .number(0)]
 
     /// Parts of the system a few everyday commands load (perl and shasum, ruby), which the least Codex allows
     /// leaves out. Nothing of the owner's is in them.
@@ -140,8 +143,6 @@ struct ChatLock: Equatable {
         var settings = closedSettings
         // a login shell would put /usr/bin first again, and has no settings of the owner's to read here anyway
         settings["allow_login_shell"] = .flag(false)
-        // no AGENTS.md of its folder is read: one a chat wrote there would steer every chat after it
-        settings["project_doc_max_bytes"] = .number(0)
         // git reads no settings of the owner's, and temporary files stay in the chat's folder: zsh, which runs the
         // chat's commands, keeps those of `<<` and `=(...)` by TMPPREFIX
         let environment = ["TMPDIR": temporary, "TMPPREFIX": temporary + "/zsh", "GIT_CONFIG_GLOBAL": "/dev/null"]

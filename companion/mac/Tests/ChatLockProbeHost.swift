@@ -271,8 +271,10 @@ enum ChatLockProbeHost {
         try builds(codex, base: base.appendingPathComponent("builds"), home: home, secret: secret, port: port)
 
         // the app's check, held against what the real app server says it runs with
-        try answers(codex, lock: lock, looser: loosened, work: work, home: base.appendingPathComponent("codex-server"))
+        try answers(codex, lock: lock, looser: loosened, work: work, home: base.appendingPathComponent("codex-server"),
+                    builds: support.appendingPathComponent("mac-chat/builds"))
         try turn(codex, lock: lock, folders: folders, outside: outside, secret: secret, home: base.appendingPathComponent("codex-turn"), tools: tools)
+        try writerTurn(codex, workspace: support.appendingPathComponent("mac-builds/writer-turn"), home: base.appendingPathComponent("codex-writer"))
     }
 
     /// `codex sandbox` takes the settings as the app server does; --strict-config is the app server's alone. The
@@ -444,11 +446,13 @@ enum ChatLockProbeHost {
 
     // MARK: the app server's own word
 
-    private static func answers(_ codex: String, lock: ChatLock, looser: ChatLock, work: URL, home: URL) throws {
-        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+    private static func answers(_ codex: String, lock: ChatLock, looser: ChatLock, work: URL, home: URL, builds: URL) throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: home, withIntermediateDirectories: true)
         /// What `config/read` and `thread/start` answer in an app server started with `launched`'s settings, for
-        /// a thread that asks for `asked`.
-        func ask(launched: ChatLock, asked: [String: Any]) -> (config: [String: Any]?, started: [String: Any]?) {
+        /// a thread that asks for `asked`, in `folder` (the chat's source unless named); `refused` is thread/start's error.
+        func ask(launched: ChatLock, asked: [String: Any], in folder: URL? = nil) -> (config: [String: Any]?, started: [String: Any]?, refused: String?) {
+            let work = folder ?? work
             let p = Process(), into = Pipe(), out = Pipe()
             p.executableURL = URL(fileURLWithPath: codex)
             p.arguments = ["app-server"] + launched.arguments
@@ -457,7 +461,7 @@ enum ChatLockProbeHost {
             p.standardInput = into
             p.standardOutput = out
             p.standardError = FileHandle.nullDevice
-            guard (try? p.run()) != nil else { return (nil, nil) }
+            guard (try? p.run()) != nil else { return (nil, nil, "not started") }
             defer { p.terminate() }
             let replies = DispatchQueue(label: "replies")
             var buffer = Data(), got: [Int: [String: Any]] = [:]
@@ -473,13 +477,18 @@ enum ChatLockProbeHost {
                 }
             }
             func send(_ o: [String: Any]) { into.fileHandleForWriting.write(try! JSONSerialization.data(withJSONObject: o) + Data("\n".utf8)) }
+            var refused: String?
             func call(_ id: Int, _ method: String, _ params: [String: Any]) -> [String: Any]? {
                 send(["id": id, "method": method, "params": params])
                 let deadline = Date().addingTimeInterval(30)
                 while Date() < deadline {
-                    if let reply = replies.sync(execute: { got[id] }) { return reply["result"] as? [String: Any] }
+                    if let reply = replies.sync(execute: { got[id] }) {
+                        refused = (reply["error"] as? [String: Any])?["message"] as? String
+                        return reply["result"] as? [String: Any]
+                    }
                     usleep(20_000)
                 }
+                refused = "no answer"
                 return nil
             }
             _ = call(1, "initialize", ["clientInfo": ["name": "violet-chat-lock-probe", "version": "1.0"], "capabilities": ["experimentalApi": true]])
@@ -487,7 +496,7 @@ enum ChatLockProbeHost {
             let config = call(2, "config/read", ["cwd": work.path, "includeLayers": false])?["config"] as? [String: Any]
             let started = call(3, "thread/start", asked.merging(["cwd": work.path, "approvalPolicy": "never", "ephemeral": true]) { $1 })
             out.fileHandleForReading.readabilityHandler = nil
-            return (config, started)
+            return (config, started, refused)
         }
         let mine = ask(launched: lock, asked: lock.thread)
         check(mine.config != nil && mine.started != nil, "the app server answers")
@@ -502,6 +511,25 @@ enum ChatLockProbeHost {
         check(looser.verified(config: loose.config, started: loose.started), "(and are what that app server really runs with)")
         let writer = ask(launched: .writer, asked: ChatLock.writer.thread)
         check(ChatLock.writer.verified(config: writer.config, started: writer.started), "the real Codex runs the writer's profile too")
+
+        // "Build it" in the chat: the writer starts in the app's copy of the workspace, which has an AGENTS.md its
+        // profile cannot read. Codex refused that thread outright ("failed to load AGENTS.md instructions") until
+        // the lock told it to read none. The chat's own folder can hold one too (a chat can write it).
+        let workspace = builds.appendingPathComponent("tally-probe"), bare = builds.appendingPathComponent("bare-probe")
+        try write("# The workspace\nWrite apps in Python.\n", workspace.appendingPathComponent("AGENTS.md"))
+        try fm.createDirectory(at: bare, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: builds) }
+        for (folder, what) in [(workspace, "with an AGENTS.md"), (bare, "with none")] {
+            let made = ask(launched: .writer, asked: ChatLock.writer.thread, in: folder)
+            check(made.started != nil && ChatLock.writer.verified(config: made.config, started: made.started),
+                  "the writer's thread starts in a folder \(what): \(made.refused ?? "started, but not under its profile")")
+        }
+        let planted = work.appendingPathComponent("AGENTS.md")
+        try write("# Notes a chat wrote\n", planted)
+        let chat = ask(launched: lock, asked: lock.thread)
+        try? fm.removeItem(at: planted)
+        check(chat.started != nil && lock.verified(config: chat.config, started: chat.started),
+              "the chat's thread starts in a folder with an AGENTS.md: \(chat.refused ?? "started, but not under its profile")")
     }
 
     // MARK: a whole turn, with a stand-in for the model
@@ -599,6 +627,74 @@ enum ChatLockProbeHost {
                 }
             }
         }
+    }
+
+    /// One turn of the app writer, as "Build it" in the chat starts it: in the app's copy of the workspace, which
+    /// has an AGENTS.md, under the writer's profile. It answers with main.py as text; nothing of the folder reaches it.
+    private static func writerTurn(_ codex: String, workspace: URL, home: URL) throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: home, withIntermediateDirectories: true)
+        let planted = "WORKSPACE-\(UUID().uuidString)"
+        try write("# The workspace\n\(planted)\n", workspace.appendingPathComponent("AGENTS.md"))
+        defer { try? fm.removeItem(at: workspace) }
+        let code = "print('tally')"
+        guard let model = StandIn(steps: [["say": code]]) else { return check(false, "a stand-in for the model") }
+        defer { model.stop() }
+        let lock = ChatLock.writer
+        let p = Process(), into = Pipe(), out = Pipe()
+        p.executableURL = URL(fileURLWithPath: codex)
+        p.arguments = ["app-server"] + lock.arguments + [
+            "-c", "model_provider=\"stand_in\"", "-c", "model=\"stand-in\"",
+            "-c", "model_providers.stand_in={ name = \"stand-in\", base_url = \"http://127.0.0.1:\(model.port)/v1\", wire_api = \"responses\" }",
+        ]
+        p.currentDirectoryURL = workspace
+        p.environment = lock.applied(to: ["PATH": "/usr/bin:/bin", "HOME": home.path, "CODEX_HOME": home.path])
+        p.standardInput = into
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        try p.run()
+        defer { p.terminate() }
+        let lines = DispatchQueue(label: "writer-lines")
+        var buffer = Data(), heard: [[String: Any]] = []
+        out.fileHandleForReading.readabilityHandler = { handle in
+            let data = handle.availableData
+            lines.sync {
+                buffer.append(data)
+                while let end = buffer.firstIndex(of: 0x0a) {
+                    if let o = try? JSONSerialization.jsonObject(with: buffer[buffer.startIndex..<end]) as? [String: Any] { heard.append(o) }
+                    buffer.removeSubrange(buffer.startIndex...end)
+                }
+            }
+        }
+        defer { out.fileHandleForReading.readabilityHandler = nil }
+        func send(_ o: [String: Any]) { into.fileHandleForWriting.write(try! JSONSerialization.data(withJSONObject: o) + Data("\n".utf8)) }
+        func wait(_ seconds: TimeInterval, _ found: @escaping ([String: Any]) -> Bool) -> [String: Any]? {
+            let deadline = Date().addingTimeInterval(seconds)
+            while Date() < deadline {
+                if let o = lines.sync(execute: { heard.first(where: found) }) { return o }
+                usleep(20_000)
+            }
+            return nil
+        }
+        send(["id": 1, "method": "initialize", "params": ["clientInfo": ["name": "violet-chat-lock-probe", "version": "1.0"], "capabilities": ["experimentalApi": true]]])
+        _ = wait(30) { $0["id"] as? Int == 1 && $0["method"] == nil }
+        send(["method": "initialized", "params": [String: Any]()])
+        // (as MacChat.build asks for it: no sandbox mode, the writer's profile and its empty roots)
+        send(["id": 2, "method": "thread/start", "params": lock.thread.merging(
+            ["cwd": workspace.path, "approvalPolicy": "never", "model": "stand-in", "developerInstructions": "Answer with main.py.", "dynamicTools": [Any]()]) { $1 }])
+        let reply = wait(30) { $0["id"] as? Int == 2 && $0["method"] == nil }
+        guard let started = reply?["result"] as? [String: Any], let thread = (started["thread"] as? [String: Any])?["id"] as? String else {
+            return check(false, "the writer starts a thread in the workspace: \((reply?["error"] as? [String: Any])?["message"] ?? "no answer")")
+        }
+        send(["id": 3, "method": "turn/start", "params": ["threadId": thread, "permissions": lock.id, "input": [["type": "text", "text": "Write this app: Tally."]]]])
+        let ended = wait(60) { $0["method"] as? String == "turn/completed" }
+        let asked = model.asked
+        check(ended != nil && asked.count == 1, "the writer's turn runs to its end (\(asked.count) requests)")
+        let answered = lines.sync { heard.contains { o in
+            ((o["params"] as? [String: Any])?["item"] as? [String: Any]).map { $0["type"] as? String == "agentMessage" && $0["text"] as? String == code } ?? false
+        } }
+        check(answered, "and answers with the file")
+        check(!asked.joined().contains(planted), "the workspace's AGENTS.md does not reach the writer")
     }
 
     /// One turn on a thread started as the app starts the chat's, in the real app server. The stand-in asks, as a
