@@ -123,6 +123,24 @@ enum ModelResourceUsageHost {
         check(scan["voice-turn"] == .measured(8_000), "Expected 8000 bytes (shared inode not double-counted), got \(String(describing: scan["voice-turn"]))")
         check(scan["voice-tts"] == .absent, "Uninstalled speech models must remain .absent")
         check(scan["locomo-music"] == .absent)
+
+        // What Disk counts for Speech is the app's download list: the one Remove Speech deletes by.
+        var listed = context
+        listed.speechDownloads = [SpeechModelDownload(id: "voice-turn", repo: "mlx-community/silero-vad")]
+        let byList = scanner.scanVerifiedDiskUsage(context: listed, forceRefresh: true)
+        check(byList["voice-turn"] == .measured(25_000), "the list decides which repository a model's Disk figure counts")
+        check(byList["voice-vad"] == .absent, "a model the list names no repository for counts nothing")
+        // Both voice repositories count for the voice model, and VIOLET_TTS replaces only the model itself.
+        listed.speechDownloads = SpeechModelDownloads.standard
+        listed.ttsRepo = "someone/another-voice"
+        let otherVoice = ModelResourceContext.huggingFaceRepoCacheDirectory(repo: listed.ttsRepo, hubCache: hfHub)
+        try fm.createDirectory(at: otherVoice.appendingPathComponent("snapshots/rev1"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: otherVoice.appendingPathComponent("blobs"), withIntermediateDirectories: true)
+        try Data(repeating: 0x05, count: 3_000).write(to: otherVoice.appendingPathComponent("blobs/voice"))
+        try fm.createSymbolicLink(at: otherVoice.appendingPathComponent("snapshots/rev1/model.safetensors"),
+                                  withDestinationURL: otherVoice.appendingPathComponent("blobs/voice"))
+        check(scanner.scanVerifiedDiskUsage(context: listed, forceRefresh: true)["voice-tts"] == .measured(3_000),
+              "another voice model is counted in place of the default one")
     }
 
     private static func testDiskCachingAndInvalidationOnAssetChange() throws {

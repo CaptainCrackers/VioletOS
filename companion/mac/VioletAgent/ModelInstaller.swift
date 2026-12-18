@@ -4,61 +4,433 @@
 import Foundation
 import Darwin
 
-// Removal deliberately never traverses the shared Hugging Face cache or imported sources.
-enum ModelRemovalError: LocalizedError {
-    case busy, unsafePath(String)
+// MARK: - Removing a model
+//
+// Remove Inkling and Remove Speech in Settings › Models. The order is fixed (ModelRemoval.run): check
+// first, then stop what uses the model, then delete. A check that fails stops nothing.
+//
+// What may be deleted:
+//   - named folders inside the app's own Inkling folder and its own voice environment;
+//   - in the Hugging Face cache, which other apps share, only the repositories the app's own download
+//     list names (voice/violet_voice/speech_models.json): never the cache itself, another model, or
+//     anything reached through a symlink.
+// The voice environment also starts Inkling, so it stays while either model is installed and goes
+// with whichever is removed last.
+
+enum ModelRemovalError: LocalizedError, Equatable {
+    case busy
+    /// the path is for the log; the owner is not shown it
+    case unsafePath(String)
+    case unreadableModelList(String)
+
     var errorDescription: String? {
         switch self {
         case .busy: return "Wait for model installation or removal to finish, then try again."
-        case .unsafePath(let path): return "Violet cannot safely remove this model folder: \(path)"
+        case .unsafePath: return "Violet Agent can only remove model files from its own folders. Nothing was removed."
+        case .unreadableModelList:
+            return "Violet Agent could not read its list of speech models, so nothing was removed. Install the latest Violet Agent, then try again."
+        }
+    }
+
+    /// what the log gets
+    var detail: String {
+        switch self {
+        case .busy: return "an install holds the lock"
+        case .unsafePath(let path): return "not a folder of the app's own: \(path)"
+        case .unreadableModelList(let why): return "speech model list: \(why)"
         }
     }
 }
 
-struct ModelAssetRemover {
-    let inklingAssets: URL
-    let voiceEnvironments: [URL]
+/// One speech model download, as speech_models.json names it.
+struct SpeechModelDownload: Equatable, Sendable {
+    /// the model it belongs to in Settings › Models (voice-vad, voice-tts, …)
+    let id: String
+    /// owner/name on Hugging Face
+    let repo: String
 
-    func remove(_ unit: ModelInstallUnit) throws {
-        let fm = FileManager.default
+    /// its folder in a Hugging Face hub cache
+    var cacheFolderName: String { "models--" + repo.replacingOccurrences(of: "/", with: "--") }
+}
+
+/// The speech repositories the app downloads: one list, read by download_models.py and here, so what
+/// Remove Speech deletes and what the Disk figure counts is what was downloaded.
+enum SpeechModelDownloads {
+    static let fileName = "speech_models.json"
+
+    static func listFile(repo: URL) -> URL {
+        repo.appendingPathComponent("companion/mac/voice/violet_voice", isDirectory: true).appendingPathComponent(fileName)
+    }
+
+    /// The same list from the names the Models rows show, for the Disk figure when the file cannot be read.
+    /// Removal never uses it: with no readable file, nothing is removed.
+    static let standard: [SpeechModelDownload] = [
+        SpeechModelDownload(id: "voice-vad", repo: LocalModelInventory.vadRepo),
+        SpeechModelDownload(id: "voice-turn", repo: LocalModelInventory.turnRepo),
+        SpeechModelDownload(id: "voice-asr-stream", repo: LocalModelInventory.streamASRRepo),
+        SpeechModelDownload(id: "voice-asr-final", repo: LocalModelInventory.finalASRRepo),
+        SpeechModelDownload(id: "voice-tts", repo: LocalModelInventory.defaultTTSRepo),
+        SpeechModelDownload(id: "voice-tts", repo: LocalModelInventory.voicesRepo),
+    ]
+
+    /// owner/name: it becomes one folder name, so no further separators and no "..".
+    static func isRepositoryID(_ text: String) -> Bool {
+        let part = "[A-Za-z0-9][A-Za-z0-9_.-]*"
+        return text.range(of: "^\(part)/\(part)$", options: .regularExpression) != nil && !text.contains("..")
+    }
+
+    static func load(_ file: URL) throws -> [SpeechModelDownload] {
+        func bad(_ why: String) -> ModelRemovalError { .unreadableModelList(why) }
+        guard let data = try? Data(contentsOf: file) else { throw bad("cannot read \(file.lastPathComponent)") }
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let entries = root["models"] as? [[String: Any]], !entries.isEmpty else { throw bad("no models") }
+        var out: [SpeechModelDownload] = []
+        for entry in entries {
+            guard let id = entry["id"] as? String, ModelInstallUnit.speechStack.modelIDs.contains(id) else { throw bad("an unknown model id") }
+            guard let repo = entry["repo"] as? String, isRepositoryID(repo) else { throw bad("an invalid repository") }
+            guard !out.contains(where: { $0.repo == repo }) else { throw bad("a repository listed twice") }
+            out.append(SpeechModelDownload(id: id, repo: repo))
+        }
+        return out
+    }
+}
+
+/// One thing removal deletes, measured before anything is touched.
+struct ModelRemovalTarget: Equatable, Sendable {
+    let url: URL
+    /// what deleting it frees: its regular files, each counted once; a symlink counts for nothing, since only the link goes
+    let bytes: Int64
+    /// in the Hugging Face cache other apps can use, not in a folder of the app's own
+    let shared: Bool
+}
+
+/// A removal that was checked and measured; nothing is deleted yet. While it lives it holds the Inkling
+/// installer's lock, so no install starts between the check and the delete.
+final class ModelRemovalPlan {
+    let unit: ModelInstallUnit
+    let targets: [ModelRemovalTarget]
+    /// the voice environment goes too: nothing else installed needs it
+    let removesEnvironment: Bool
+    /// entries left alone because they are symlinks (for the log)
+    let skipped: [URL]
+    private let lock: Int32
+
+    var bytes: Int64 { targets.reduce(0) { $0 + $1.bytes } }
+    var sharedBytes: Int64 { targets.filter(\.shared).reduce(0) { $0 + $1.bytes } }
+
+    fileprivate init(unit: ModelInstallUnit, targets: [ModelRemovalTarget], removesEnvironment: Bool, skipped: [URL], lock: Int32) {
+        self.unit = unit
+        self.targets = targets
+        self.removesEnvironment = removesEnvironment
+        self.skipped = skipped
+        self.lock = lock
+    }
+
+    deinit {
+        if lock >= 0 {
+            flock(lock, LOCK_UN)
+            close(lock)
+        }
+    }
+}
+
+struct ModelRemovalResult: Equatable, Sendable {
+    /// the bytes of the targets that were deleted
+    var freedBytes: Int64 = 0
+    var failed: [URL] = []
+}
+
+struct ModelAssetRemover {
+    /// the app's support folder; the folders below are the app's own only inside it
+    let support: URL
+    let inklingAssets: URL
+    /// the voice environment Settings owns (Application Support, never a developer checkout's); nil: leave environments alone
+    let voiceEnvironment: URL?
+    /// the Hugging Face hub cache the speech downloads went to
+    let hubCache: URL
+    /// speech_models.json
+    let speechModelList: URL
+
+    static let inklingFolders = [InklingAssetProbe.runtimeDirectoryName, "checkpoint", ".checkpoint-download", "draft"]
+    static let speechMarker = ".violet-voice-models-ready"
+    /// where the build before this one put the weights (inside the environment)
+    static let managedModels = "violet-models"
+
+    // MARK: check and measure
+
+    /// Checks every path and measures what would go. Deletes nothing and stops nothing.
+    /// `holdingLock`: take the Inkling installer's lock and keep it while the plan lives (the real removal);
+    /// without it nothing is created on disk (the confirmation's size).
+    /// `measuring`: false leaves every size 0, for asking only whether there is anything to remove.
+    func plan(_ unit: ModelInstallUnit, holdingLock: Bool = true, measuring: Bool = true) throws -> ModelRemovalPlan {
+        var seen = Set<FileIdentity>()
+        var targets: [ModelRemovalTarget] = []
+        var skipped: [URL] = []
+        var lock: Int32 = -1
+        var removesEnvironment = false
+        func add(_ url: URL, shared: Bool = false) {
+            targets.append(ModelRemovalTarget(url: url, bytes: measuring ? Self.measure(url, seen: &seen) : 0, shared: shared))
+        }
+
+        // The folders of the unit being removed must be the app's own, or nothing is removed. The other
+        // unit's folders are only looked at: an environment that is not the app's own is left alone.
+        let inkling = unit == .inkling ? try ownFolder(inklingAssets) : nil
+        let environment: URL?
+        switch (unit, voiceEnvironment) {
+        case (_, nil): environment = nil
+        case (.speechStack, let folder?): environment = try ownFolder(folder)
+        case (.inkling, let folder?): environment = (try? ownFolder(folder)) ?? nil
+        }
+        // Inkling starts from the voice environment, wherever its own folder really is.
+        let inklingInstalled = ["checkpoint", InklingAssetProbe.runtimeDirectoryName].contains {
+            FileManager.default.fileExists(atPath: inklingAssets.appendingPathComponent($0).path)
+        }
+        let speechMarked = environment.map { Self.kind($0.appendingPathComponent(Self.speechMarker)) != nil } ?? false
+
         switch unit {
         case .inkling:
-            guard fm.fileExists(atPath: inklingAssets.path) else { return }
-            try requireUnlinkedDirectory(inklingAssets)
-            let lockPath = inklingAssets.appendingPathComponent(".install-lock").path
-            let fd = open(lockPath, O_CREAT | O_RDWR | O_NOFOLLOW, mode_t(0o600))
-            guard fd >= 0 else { throw ModelRemovalError.unsafePath(lockPath) }
-            defer { close(fd) }
-            guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw ModelRemovalError.busy }
-            defer { flock(fd, LOCK_UN) }
-            // Preserve root and lock inode so concurrent installers cannot bypass the lock.
-            for name in ["checkpoint", ".checkpoint-download", InklingAssetProbe.runtimeDirectoryName, "draft"] {
-                try removeIfPresent(inklingAssets.appendingPathComponent(name))
+            if let inkling {
+                if holdingLock {
+                    let path = inkling.appendingPathComponent(".install-lock").path
+                    lock = open(path, O_CREAT | O_RDWR | O_NOFOLLOW, mode_t(0o600))
+                    guard lock >= 0 else { throw ModelRemovalError.unsafePath(path) }
+                    guard flock(lock, LOCK_EX | LOCK_NB) == 0 else {
+                        close(lock)
+                        throw ModelRemovalError.busy
+                    }
+                }
+                // The folder itself and the lock stay, so a concurrent installer cannot get past the lock.
+                for name in Self.inklingFolders {
+                    let url = inkling.appendingPathComponent(name)
+                    if Self.kind(url) != nil { add(url) }
+                }
+            }
+            // The environment was kept for Inkling alone once Speech was removed: it goes with Inkling.
+            if let environment, !speechMarked {
+                removesEnvironment = true
+                add(environment)
             }
         case .speechStack:
-            // Validate every target before deleting any. Python environments are Violet-owned;
-            // actual downloaded weights may be shared with other apps and stay cached.
-            for url in voiceEnvironments where fm.fileExists(atPath: url.path) {
-                try requireUnlinkedDirectory(url)
+            // The list first: with no readable list nothing is removed, here or anywhere.
+            let downloads = try SpeechModelDownloads.load(speechModelList)
+            // The marker goes first: from then on the app says "not installed", whatever else can be deleted.
+            if let environment, speechMarked { add(environment.appendingPathComponent(Self.speechMarker)) }
+            let managedRoot = environment.flatMap { Self.realPath($0) }
+            if let hub = Self.realPath(hubCache), Self.kind(URL(fileURLWithPath: hub)) == .directory {
+                let root = URL(fileURLWithPath: hub, isDirectory: true)
+                let shared = managedRoot.map { !(hub + "/").hasPrefix($0 + "/") } ?? true
+                let locks = root.appendingPathComponent(".locks", isDirectory: true)
+                for download in downloads {
+                    // Exactly the repository's own folder, and its lock folder: a real directory directly
+                    // inside the cache. A symlink there is someone's arrangement and is left in place.
+                    for (parent, parentIsReal) in [(root, true), (locks, Self.kind(locks) == .directory)] where parentIsReal {
+                        let url = parent.appendingPathComponent(download.cacheFolderName, isDirectory: true)
+                        switch Self.kind(url) {
+                        case .directory where Self.realPath(url) == parent.path + "/" + download.cacheFolderName: add(url, shared: shared)
+                        case nil: break
+                        default: skipped.append(url)
+                        }
+                    }
+                }
             }
-            for url in voiceEnvironments { try removeIfPresent(url) }
+            if let environment {
+                if inklingInstalled {
+                    // Inkling starts from this environment: it stays, and only the weights inside it go.
+                    let managed = environment.appendingPathComponent(Self.managedModels)
+                    if Self.kind(managed) != nil { add(managed) }
+                } else {
+                    removesEnvironment = true
+                    add(environment)
+                }
+            }
+        }
+        return ModelRemovalPlan(unit: unit, targets: targets, removesEnvironment: removesEnvironment, skipped: skipped, lock: lock)
+    }
+
+    // MARK: delete
+
+    /// Deletes the plan's targets in order and goes on past one that cannot be deleted.
+    func delete(_ plan: ModelRemovalPlan) -> ModelRemovalResult {
+        var result = ModelRemovalResult()
+        for target in plan.targets {
+            guard Self.kind(target.url) != nil else { continue }  // gone with a folder deleted before it
+            do {
+                // removeItem unlinks a symlink and never follows one, at the target or inside it.
+                try FileManager.default.removeItem(at: target.url)
+                result.freedBytes += target.bytes
+            } catch {
+                result.failed.append(target.url)
+            }
+        }
+        return result
+    }
+
+    /// Whether anything of `unit` is on disk that this may remove. Cheap: no measuring, no lock.
+    func hasAnything(of unit: ModelInstallUnit) -> Bool {
+        (try? plan(unit, holdingLock: false, measuring: false).targets.isEmpty) == false
+    }
+
+    // MARK: paths
+
+    private enum Kind { case directory, file, symlink }
+
+    private struct FileIdentity: Hashable {
+        let device: dev_t
+        let inode: ino_t
+    }
+
+    /// What is at `url` itself, without following a symlink; nil when nothing is.
+    private static func kind(_ url: URL) -> Kind? {
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else { return nil }
+        switch st.st_mode & S_IFMT {
+        case S_IFLNK: return .symlink
+        case S_IFDIR: return .directory
+        default: return .file
         }
     }
 
-    private func requireUnlinkedDirectory(_ url: URL) throws {
-        let standardized = url.standardizedFileURL
-        guard standardized.resolvingSymlinksInPath().path == standardized.path,
-              (try url.resourceValues(forKeys: [.isDirectoryKey])).isDirectory == true else {
-            throw ModelRemovalError.unsafePath(url.path)
+    private static func realPath(_ url: URL) -> String? {
+        guard let resolved = realpath(url.path, nil) else { return nil }
+        defer { free(resolved) }
+        return String(cString: resolved)
+    }
+
+    /// A folder of the app's own: a real directory, with no symlink between the app's support folder and
+    /// it. What leads to the support folder may be a symlink (a home folder on another disk). nil when absent.
+    private func ownFolder(_ url: URL) throws -> URL? {
+        let folder = url.standardizedFileURL, base = support.standardizedFileURL
+        var steps = [folder]
+        if (folder.path + "/").hasPrefix(base.path + "/") {
+            var parent = folder.deletingLastPathComponent()
+            while parent.path.count > base.path.count {
+                steps.append(parent)
+                parent = parent.deletingLastPathComponent()
+            }
+        }
+        if Self.kind(folder) == nil { return nil }
+        for step in steps where Self.kind(step) != .directory { throw ModelRemovalError.unsafePath(step.path) }
+        return folder
+    }
+
+    /// The bytes deleting `url` frees: its regular files, each inode once across the whole plan. Symlinks
+    /// are not followed: only the link goes.
+    private static func measure(_ url: URL, seen: inout Set<FileIdentity>) -> Int64 {
+        func size(_ path: String) -> Int64 {
+            var st = stat()
+            guard lstat(path, &st) == 0, st.st_mode & S_IFMT == S_IFREG,
+                  seen.insert(FileIdentity(device: st.st_dev, inode: st.st_ino)).inserted else { return 0 }
+            return Int64(st.st_size)
+        }
+        guard kind(url) == .directory else { return size(url.path) }
+        var total: Int64 = 0
+        // The enumerator lists a symlink and does not descend through it.
+        if let files = FileManager.default.enumerator(at: url, includingPropertiesForKeys: nil, options: []) {
+            for case let file as URL in files { total += size(file.path) }
+        }
+        return total
+    }
+}
+
+/// What removing a model does, in order. HostModel implements it; the order is tested with a fake.
+protocol ModelRemovalSteps {
+    /// check and measure; throws when nothing may be removed
+    func plan(_ unit: ModelInstallUnit) throws -> ModelRemovalPlan
+    /// stop the servers and conversations that use the model
+    func stopUsers(of unit: ModelInstallUnit)
+    func delete(_ plan: ModelRemovalPlan) -> ModelRemovalResult
+    /// make the app's state say what is on disk now
+    func settle(_ unit: ModelInstallUnit, result: ModelRemovalResult)
+}
+
+enum ModelRemoval {
+    enum Outcome: Equatable {
+        /// nothing was stopped and nothing was deleted
+        case refused(ModelRemovalError)
+        case removed(freedBytes: Int64)
+        /// what used the model was stopped, and some files are still there
+        case partial(freedBytes: Int64)
+    }
+
+    /// Check first; only then stop what uses the model; then delete; then settle. The plan, and with it
+    /// the installer's lock, lives until the delete is done.
+    static func run(_ unit: ModelInstallUnit, installBusy: Bool, steps: ModelRemovalSteps) -> Outcome {
+        guard !installBusy else { return .refused(.busy) }
+        let plan: ModelRemovalPlan
+        do {
+            plan = try steps.plan(unit)
+        } catch {
+            return .refused(error as? ModelRemovalError ?? .unsafePath(String(describing: error)))
+        }
+        steps.stopUsers(of: unit)
+        let result = steps.delete(plan)
+        steps.settle(unit, result: result)
+        return result.failed.isEmpty ? .removed(freedBytes: result.freedBytes) : .partial(freedBytes: result.freedBytes)
+    }
+}
+
+/// What the owner reads before and after a removal. No paths.
+enum ModelRemovalCopy {
+    struct Facts: Equatable {
+        /// an app is being built with Inkling right now
+        var buildInProgress = false
+        /// Violet is running with this model now, and this removal stops it
+        var running = false
+        /// for Speech: Inkling is installed, and stays
+        var inklingInstalled = false
+    }
+
+    static func name(_ unit: ModelInstallUnit) -> String { unit == .inkling ? "Inkling" : "Speech" }
+
+    private static func size(_ bytes: Int64) -> String? { bytes > 0 ? ModelRemovalCopy.bytes(bytes) : nil }
+
+    /// "3.9 GB", "17 GB", "420 MB": the same figures the Disk column shows.
+    static func bytes(_ bytes: Int64) -> String {
+        let gb = Double(bytes) / 1_000_000_000
+        if gb >= 10 { return "\(Int(gb.rounded())) GB" }
+        if gb >= 1 {
+            let tenths = (gb * 10).rounded() / 10
+            return tenths == tenths.rounded() ? "\(Int(tenths)) GB" : String(format: "%.1f GB", tenths)
+        }
+        let mb = Double(bytes) / 1_000_000
+        return mb >= 1 ? "\(Int(mb.rounded())) MB" : "\(max(1, Int((Double(bytes) / 1_000).rounded()))) KB"
+    }
+
+    static func confirmation(unit: ModelInstallUnit, plan: ModelRemovalPlan?, facts: Facts) -> String {
+        let measured = plan.flatMap { size($0.bytes) }.map { " (\($0))" } ?? ""
+        var out: [String]
+        switch unit {
+        case .speechStack:
+            let what = plan?.removesEnvironment == true ? "the five speech models and the tools that run them" : "the five speech models"
+            out = ["This removes \(what)\(measured) from this Mac.",
+                   "Violet cannot hear you or speak, and local chat stops, until you install Speech again."]
+            if facts.inklingInstalled { out.append("Inkling stays installed, and it will not start again until Speech is installed.") }
+            if (plan?.sharedBytes ?? 0) > 0 {
+                out.append("The files are in a folder other apps can share. An app that uses the same models would download them again.")
+            }
+        case .inkling:
+            out = ["This removes Inkling\(measured) and any partial download of it from this Mac.",
+                   "Local chat and local app builds stop until you install it again.",
+                   "A folder you imported it from stays as it is."]
+            if facts.buildInProgress { out.append("An app is being built right now. Removing Inkling stops it.") }
+        }
+        if facts.running { out.append("Violet is running with it now and will stop.") }
+        return out.joined(separator: " ")
+    }
+
+    static func result(unit: ModelInstallUnit, outcome: ModelRemoval.Outcome) -> String {
+        switch outcome {
+        case .refused(let error):
+            return error.errorDescription ?? "Nothing was removed."
+        case .removed(let freed):
+            return (["\(name(unit)) removed."] + (size(freed).map { ["\($0) freed."] } ?? []) + ["You can install it again."]).joined(separator: " ")
+        case .partial:
+            return "\(name(unit)) was stopped, but some of its files could not be removed. Try Remove again."
         }
     }
 
-    private func removeIfPresent(_ url: URL) throws {
-        // A dangling symlink is an entry too. removeItem unlinks it without following it.
-        if (try? FileManager.default.attributesOfItem(atPath: url.path)) != nil {
-            try FileManager.default.removeItem(at: url)
-        }
-    }
+    /// Remove is not offered, and something asked for it anyway.
+    static let notNow = "This model cannot be removed while an installation is running."
 }
 
 // MARK: - Public Contract Types
@@ -688,7 +1060,7 @@ final class LiveModelInstallExecutor: ModelInstallExecutor, @unchecked Sendable 
 
         let executablePath: String
         let arguments: [String]
-        var overrides: [String: String]
+        let overrides: [String: String]
         switch unit {
         case .inkling:
             let script = config.repo.appendingPathComponent("companion/mac/voice/install_inkling.py")
@@ -715,9 +1087,6 @@ final class LiveModelInstallExecutor: ModelInstallExecutor, @unchecked Sendable 
                 "VOICE_ENV": config.voiceEnvironmentTarget.path,
                 "VOICE_PYTHON": python,
             ]
-            if config.voiceEnvironmentTarget.standardizedFileURL.path == config.support.appendingPathComponent("voice-env").standardizedFileURL.path {
-                overrides.merge(AgentIsolation.speechCache(config.voiceEnvironmentTarget, installing: true)) { _, new in new }
-            }
         }
 
         let runResult = runProcess(
@@ -1080,23 +1449,29 @@ final class ModelInstallCoordinator {
         rebuildSnapshot()
     }
 
-    /// Run synchronously on the coordinator's main-thread owner. Reject cancellation-in-flight too.
-    func removeInstalledUnit(_ unit: ModelInstallUnit, remove: () throws -> Void) throws {
-        guard activeUnit == nil, queuedUnits.isEmpty else { throw ModelRemovalError.busy }
-        try remove()
-        units[unit] = UnitState()
+    /// An install is running, queued or being cancelled: nothing may be removed under it.
+    var isBusy: Bool { activeUnit != nil || !queuedUnits.isEmpty }
+
+    /// A removal ended. The unit's state starts over from what is on disk now: after a full removal
+    /// it is not installed and can be installed again; after a partial one it is whatever is left.
+    func unitRemoved(_ unit: ModelInstallUnit) {
+        guard !isBusy else { return }
+        let stillInstalled = executor.verifyInstalled(unit: unit)
+        let partial = !stillInstalled && executor.hasResumablePartialData(unit: unit)
         switch unit {
         case .inkling:
-            runtime.inklingInstalled = false
+            runtime.inklingInstalled = stillInstalled
             runtime.inklingReady = false
             runtime.inklingStarting = false
-            runtime.inklingHasPartialDownload = false
+            runtime.inklingHasPartialDownload = partial
         case .speechStack:
-            runtime.speechInstalled = false
+            runtime.speechInstalled = stillInstalled
             runtime.speechReady = false
             runtime.speechStarting = false
             runtime.speechHasPartialDownload = false
         }
+        units[unit] = UnitState(phase: stillInstalled ? .readyToStart : .idle,
+                                hasResumableData: unit == .inkling && partial)
         rebuildSnapshot()
     }
 

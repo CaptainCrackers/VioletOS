@@ -1190,51 +1190,81 @@ final class HostModel: ObservableObject {
         resourceMonitor.refresh(forceDiskRescan: forceDiskRescan)
     }
 
+    /// The voice environment Settings owns. A developer checkout's environment is not: it is left alone.
+    private var ownsVoiceEnvironment: Bool {
+        voiceEnvironmentTarget.standardizedFileURL == support.appendingPathComponent("voice-env").standardizedFileURL
+    }
+
+    private var modelRemover: ModelAssetRemover {
+        ModelAssetRemover(
+            support: support,
+            inklingAssets: InklingAssetProbe.assetsDirectory(),
+            voiceEnvironment: ownsVoiceEnvironment ? voiceEnvironmentTarget : nil,
+            // where download_models.py put them: the cache this process's environment names
+            hubCache: ModelResourceContext.defaultHuggingFaceHubCache(),
+            speechModelList: SpeechModelDownloads.listFile(repo: repo)
+        )
+    }
+
+    private func removalFacts(_ unit: ModelInstallUnit) -> ModelRemovalCopy.Facts {
+        let probe = InklingAssetProbe.inspect()
+        return ModelRemovalCopy.Facts(
+            buildInProgress: unit == .inkling && tenants.values.contains { $0.buildingWithInkling },
+            running: tenants.values.contains { $0.stopsForRemoval(of: unit) },
+            inklingInstalled: probe.checkpointInstalled && probe.runtimeInstalled
+        )
+    }
+
+    /// What the confirmation says, measured when the owner asks: what goes, how much, and what stops.
     func removalExplanation(id: String) -> String {
-        if ModelInstallUnit.unit(for: id) == .speechStack {
-            return "This removes all five speech models together. Local chat and voice need them. Files in shared caches stay on disk."
-        }
-        return "This stops local chat and local app builds. Violet removes Inkling and partial downloads. Original imported folders stay intact."
+        guard let unit = ModelInstallUnit.unit(for: id) else { return "You can install this model again later." }
+        return ModelRemovalCopy.confirmation(unit: unit, plan: try? modelRemover.plan(unit, holdingLock: false),
+                                             facts: removalFacts(unit))
     }
 
     func canRemoveModel(id: String) -> Bool {
-        guard id == "inkling-llm" || ModelInstallUnit.speechStack.modelIDs.contains(id),
-              activeFixtureMode == nil, !importingInkling, !hostDownloadingVoiceModels,
-              modelInstallSnapshot.activeUnit == nil, modelInstallSnapshot.queuedUnits.isEmpty,
-              let unit = ModelInstallUnit.unit(for: id) else { return false }
-        if unit == .speechStack {
-            // Developer checkout environments are intentionally not owned by Settings.
-            guard voiceEnvironmentTarget.standardizedFileURL == support.appendingPathComponent("voice-env").standardizedFileURL else { return false }
-            return FileManager.default.fileExists(atPath: voiceEnvironmentTarget.path)
+        guard let unit = ModelInstallUnit.unit(for: id),
+              activeFixtureMode == nil, !importingInkling, !hostDownloadingVoiceModels, !modelInstaller.isBusy else { return false }
+        // Developer checkout environments are intentionally not owned by Settings.
+        if unit == .speechStack, !ownsVoiceEnvironment { return false }
+        return modelRemover.hasAnything(of: unit)
+    }
+
+    /// HostModel's side of a removal; ModelRemoval.run keeps the order.
+    private struct RemovalSteps: ModelRemovalSteps {
+        let host: HostModel
+        let remover: ModelAssetRemover
+
+        func plan(_ unit: ModelInstallUnit) throws -> ModelRemovalPlan { try remover.plan(unit) }
+
+        func stopUsers(of unit: ModelInstallUnit) {
+            host.setup?.pausedLocal()
+            for tenant in host.tenants.values { tenant.prepareForModelRemoval(unit) }
+            if unit == .speechStack { VoiceAgent.stopSharedModels() }
         }
-        let root = InklingAssetProbe.assetsDirectory()
-        return ["checkpoint", ".checkpoint-download", InklingAssetProbe.runtimeDirectoryName, "draft"].contains {
-            FileManager.default.fileExists(atPath: root.appendingPathComponent($0).path)
+
+        func delete(_ plan: ModelRemovalPlan) -> ModelRemovalResult {
+            for url in plan.skipped { host.log("model removal: left a symlink in place: \(url.path)") }
+            let result = remover.delete(plan)
+            for url in result.failed { host.log("model removal: could not delete \(url.path)") }
+            return result
+        }
+
+        func settle(_ unit: ModelInstallUnit, result: ModelRemovalResult) {
+            host.modelInstaller.unitRemoved(unit)
+            for tenant in host.tenants.values { tenant.modelRemoved(unit) }
         }
     }
 
     func removeModel(id: String) {
-        guard canRemoveModel(id: id), let unit = ModelInstallUnit.unit(for: id) else {
-            modelActionMessage = "This model cannot be removed while installation is active or from an unmanaged folder."
+        guard let unit = ModelInstallUnit.unit(for: id), canRemoveModel(id: id) else {
+            modelActionMessage = ModelRemovalCopy.notNow
             return
         }
-        setup?.pausedLocal()
-        do {
-            try modelInstaller.removeInstalledUnit(unit) {
-                for tenant in tenants.values { tenant.prepareForModelRemoval(unit) }
-                if unit == .speechStack { VoiceAgent.stopSharedModels() }
-                try ModelAssetRemover(
-                    inklingAssets: InklingAssetProbe.assetsDirectory(),
-                    voiceEnvironments: [support.appendingPathComponent("voice-env", isDirectory: true)]
-                ).remove(unit)
-            }
-            for tenant in tenants.values { tenant.modelRemoved(unit) }
-            modelActionMessage = unit == .speechStack
-                ? "Local voice models removed. Shared model caches were kept."
-                : "Inkling removed. You can install it again."
-        } catch {
-            modelActionMessage = error.localizedDescription
-        }
+        let outcome = ModelRemoval.run(unit, installBusy: modelInstaller.isBusy || importingInkling || hostDownloadingVoiceModels,
+                                       steps: RemovalSteps(host: self, remover: modelRemover))
+        if case .refused(let error) = outcome { log("model removal refused (\(ModelRemovalCopy.name(unit))): \(error.detail)") }
+        modelActionMessage = ModelRemovalCopy.result(unit: unit, outcome: outcome)
         refreshLocalModels(forceProbe: true)
         refreshModelResources(forceDiskRescan: true)
     }

@@ -946,7 +946,24 @@ final class AgentModel: ObservableObject {
     func removalExplanation(id: String) -> String { host.removalExplanation(id: id) }
     func removeModel(id: String) { host.removeModel(id: id) }
 
+    /// Violet is running with `unit` now, and removing it stops her.
+    func stopsForRemoval(of unit: ModelInstallUnit) -> Bool {
+        (voiceReady || voiceStarting) && (backendKind == .local || (unit == .speechStack && backendKind != .bro))
+    }
+
+    /// An app is being built with Inkling right now.
+    var buildingWithInkling: Bool { building != nil && !useCodexBuilder }
+
+    /// Called only once the removal was checked and will go ahead.
     func prepareForModelRemoval(_ unit: ModelInstallUnit) {
+        // A build Inkling is writing ends as a stopped build, before its server goes: the task is
+        // closed, a mission returns to the list, and the voice server is told while it still runs.
+        if unit == .inkling, buildingWithInkling, let task = building?.task {
+            log("build \(task): stopped, Inkling is being removed")
+            interruptCurrentBuild()
+            if activity == "building" { setActivity("listening") }
+            agent.buildDone(task, status: "cancelled", result: "Stopped the build.")
+        }
         if backendKind == .local || (unit == .speechStack && backendKind != .bro) {
             resetVoiceBackend(to: backendKind)
             modelStartupDetail = nil
@@ -1062,7 +1079,7 @@ final class AgentModel: ObservableObject {
                                                "VIOLET_MODEL_PROGRESS_PATH": progress.path,
                                                "VOICE_ENV": host.voiceEnvironmentTarget.path,
                                                "VOICE_PYTHON": python,
-                                           ].merging(AgentIsolation.speechCache(host.voiceEnvironmentTarget, installing: true)) { _, new in new }) else {
+                                           ]) else {
                 log("speech setup failed; the cause is in model-setup.log")
                 modelSetupMessage = "Speech could not be installed. Try again."
                 return
@@ -1786,18 +1803,22 @@ final class AgentModel: ObservableObject {
     func stopBuilder() {
         accountCheck?.stop()
         accountCheck = nil
-        if let current = building {
-            building = nil
-            if let mission = current.mission {
-                missionBook.interrupt(mission)
-                missionChanged(mission)
-            }
-            host.buildServices.builds.finish(current.id)
-        }
+        interruptCurrentBuild()
         reapBuilder()
         nanoServer?.stop()
         nanoServer = nil
         refreshLocalModels()
+    }
+
+    /// The build in flight is over, unfinished: its mission goes back to the list and its slot is freed.
+    private func interruptCurrentBuild() {
+        guard let current = building else { return }
+        building = nil
+        if let mission = current.mission {
+            missionBook.interrupt(mission)
+            missionChanged(mission)
+        }
+        host.buildServices.builds.finish(current.id)
     }
 
     /// Check the shared account with a short-lived connection. Only an actual

@@ -6,15 +6,15 @@ import Darwin
 import Foundation
 
 enum AgentIsolation {
-    // New managed installs keep weights inside the removable environment.
-    // Older installs use the original shared hub until explicitly reinstalled.
-    static func speechCache(_ env: URL, installing: Bool = false) -> [String: String] {
+    /// Where the speech models are read from. They are downloaded to the shared Hugging Face cache, as
+    /// they always were. One unreleased build put them inside the voice environment instead: a Mac that
+    /// installed with it still reads them from there, until Speech is removed or installed again.
+    static func speechCache(_ env: URL) -> [String: String] {
         let home = env.appendingPathComponent("violet-models", isDirectory: true)
         let hub = home.appendingPathComponent("hub", isDirectory: true)
-        guard installing || FileManager.default.fileExists(atPath: hub.path) else { return [:] }
+        guard FileManager.default.fileExists(atPath: hub.path) else { return [:] }
         return ["HF_HOME": home.path, "HF_HUB_CACHE": hub.path]
     }
-
 
     static func commandLineValue(_ flag: String, arguments: [String] = CommandLine.arguments) -> String? {
         if let idx = arguments.firstIndex(of: flag), idx + 1 < arguments.count {
