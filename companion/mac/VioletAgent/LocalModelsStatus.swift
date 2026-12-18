@@ -274,7 +274,10 @@ struct InklingRuntimeSnapshot: Equatable, Sendable {
     var hasDraft: Bool = false
     var contextLength: Int = 32768
     var loopPasses: Int = 3
+    /// The cause as the server or the probe gave it: for the log and for telling memory and disk apart. Never shown.
     var lastError: String? = nil
+    /// The failure when the app already knows its kind (the voice server reports a code, not text).
+    var failure: LocalModelFailure.Kind? = nil
 }
 
 struct VoiceSpeechRuntimeSnapshot: Equatable, Sendable {
@@ -286,7 +289,9 @@ struct VoiceSpeechRuntimeSnapshot: Equatable, Sendable {
     var downloadTotalBytes: Int? = nil
     var speechEnabled: Bool = true
     var modelSetupEnabled: Bool = true
+    /// The installer's sentence for a failed install.
     var setupError: String? = nil
+    /// What the app says about a failed start. A sentence the app wrote is shown; technical text is replaced.
     var startupError: String? = nil
     var voiceStarting: Bool = false
     var voiceReady: Bool = false
@@ -393,9 +398,123 @@ struct LocalModelsInput: Equatable, Sendable {
     var shield = ShieldTelemetrySnapshot()
     var locomo = LocomoRuntimeSnapshot()
     var dictation = DictationRuntimeSnapshot()
+    /// what the advice in a failure message has to be true for
+    var mac = LocalModelFailure.Mac()
 }
 
 // MARK: - Disk & Metadata Probes
+
+/// What the Models rows and the status label say when a local model fails. Everything here is plain
+/// words for the owner: the cause (an exception's text, a status code, a port, a path) is classified and
+/// then left to the log. Classification is conservative: a generic load failure is not evidence of low memory.
+enum LocalModelFailure {
+    enum Kind: Equatable, Sendable { case memory, disk, other }
+
+    /// What the advice has to be true for: this Mac's memory, the least the local models need, and
+    /// whether ChatGPT is connected.
+    struct Mac: Equatable, Sendable {
+        var memoryGB = 0
+        /// the least memory the local models run in; 0 when the caller does not know it, and then
+        /// nothing is said about this Mac being too small
+        var floorGB = 0
+        var chatGPTConnected = false
+
+        var belowFloor: Bool { floorGB > 0 && memoryGB > 0 && memoryGB < floorGB }
+    }
+
+    static let diskPhrases = ["out of disk space", "no space left on device", "disk full", "not enough disk",
+                              "not enough free disk", "insufficient disk", "enospc"]
+    static let memoryPhrases = ["out of memory", "out of gpu memory", "insufficient memory", "not enough memory",
+                                "memory allocation failed", "failed to allocate memory", "kiogpucommandbuffercallbackerroroutofmemory"]
+
+    static func kind(_ raw: String) -> Kind {
+        let text = raw.lowercased()
+        if diskPhrases.contains(where: text.contains) { return .disk }
+        if memoryPhrases.contains(where: text.contains) { return .memory }
+        return .other
+    }
+
+    /// The whole message for a model's row: what happened, and advice that works on this Mac.
+    static func message(_ kind: Kind, modelName: String, alongside: String? = nil, mac: Mac = Mac()) -> String {
+        switch kind {
+        case .memory:
+            if mac.belowFloor {
+                // Quitting other apps cannot help below the floor, so it is not offered.
+                return "This Mac does not have enough memory for the local models: it has \(mac.memoryGB) GB and they need \(mac.floorGB) GB."
+                    + (mac.chatGPTConnected ? " Use ChatGPT here." : " Connect ChatGPT in Settings to chat here.")
+            }
+            let reason = alongside.map { "\(modelName) ran out of memory while \($0) was running." }
+                ?? "There wasn’t enough memory to run \(modelName)."
+            return reason + " Local chat and voice need both models. Quit other apps and retry, "
+                + (mac.chatGPTConnected ? "or use ChatGPT for text chat." : "or connect ChatGPT in Settings.")
+        case .disk:
+            return "\(modelName) needs more free disk space. Free space on this Mac, then retry."
+        case .other:
+            return "\(modelName) did not start. Try again."
+        }
+    }
+
+    /// The cause is classified and never returned.
+    static func message(_ raw: String, modelName: String, alongside: String? = nil, mac: Mac = Mac()) -> String {
+        message(kind(raw), modelName: modelName, alongside: alongside, mac: mac)
+    }
+
+    /// One short line, for the status label under the chat.
+    static func headline(_ kind: Kind, modelName: String) -> String {
+        switch kind {
+        case .memory: return "\(modelName) ran out of memory."
+        case .disk: return "\(modelName) needs more free disk space."
+        case .other: return "\(modelName) did not start."
+        }
+    }
+
+    /// The line of a row whose install failed. The installer's sentences are the app's own, so a plain one
+    /// is kept; a full disk gets the disk advice, and anything technical is replaced.
+    static func installMessage(_ sentence: String, modelName: String) -> String {
+        if kind(sentence) == .disk { return message(.disk, modelName: modelName) }
+        return isPlainSentence(sentence) ? sentence : "\(modelName) could not be installed. Try again."
+    }
+
+    /// The line of the Speech row when the voice server did not start. The app has its own sentence for
+    /// some failures (a missing program, a sign-in): a plain one is kept, memory and disk get the advice
+    /// above, and anything technical is replaced.
+    static func startMessage(_ sentence: String, modelName: String, alongside: String? = nil, mac: Mac = Mac()) -> String {
+        let kind = kind(sentence)
+        if kind != .other || !isPlainSentence(sentence) {
+            return message(kind, modelName: modelName, alongside: alongside, mac: mac)
+        }
+        return sentence
+    }
+
+    private static let technicalMarkers = ["status ", "127.0.0.1", "localhost", "errno", ".log", "traceback", "/users/", "/var/",
+                                           "/private/", "/tmp/", "~/", "0x", "<", ">", "metal", "stderr", "exit code", "http ", "://"]
+    private static let className = try! NSRegularExpression(pattern: "[A-Za-z]+(Error|Exception|Failure)\\b")
+
+    /// Whether `text` reads as a sentence the app wrote: it starts with a capital, ends as a sentence does,
+    /// and carries nothing technical (a status code, an address, a path, a log file, an exception class).
+    static func isPlainSentence(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let first = trimmed.unicodeScalars.first, CharacterSet.uppercaseLetters.contains(first),
+              let last = trimmed.last, ".!?…".contains(last), !trimmed.contains("\n") else { return false }
+        let lower = trimmed.lowercased()
+        if technicalMarkers.contains(where: lower.contains) { return false }
+        return className.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)) == nil
+    }
+
+    /// Whether a log or an error message shows that the speech models ran out of memory. Only explicit
+    /// allocator or GPU evidence counts, judged line by line: a line about Inkling is Inkling's failure,
+    /// and it does not hide a speech failure on another line.
+    static func speechMemoryEvidence(_ text: String) -> Bool {
+        text.split(whereSeparator: \.isNewline).contains { line in
+            let lower = line.lowercased()
+            guard !lower.contains("inkling") else { return false }
+            return speechMemoryMarkers.contains(where: lower.contains)
+        }
+    }
+
+    static let speechMemoryMarkers = ["kiogpucommandbuffercallbackerroroutofmemory", "metal: insufficient memory",
+                                      "out of memory", "[malloc] failed to allocate"]
+}
 
 enum InklingAssetProbe {
     struct ConfigMetadata: Equatable, Sendable {
@@ -806,14 +925,15 @@ enum LocalModelInventory {
             state = .starting
             isLoaded = false
             detail = "Starting on 127.0.0.1:\(nano.port)…"
+        } else if let failure = nano.failure ?? nano.lastError.flatMap({ $0.isEmpty ? nil : LocalModelFailure.kind($0) }), !broActive {
+            state = .unavailable
+            isLoaded = false
+            // The cause itself (a status code, a port, an exception's text) stays in the log.
+            detail = LocalModelFailure.message(failure, modelName: "Inkling", alongside: speech.daemonRunning ? "Speech" : nil, mac: input.mac)
         } else if !speech.speechEnabled && !broActive {
             state = .paused
             isLoaded = false
             detail = nano.checkpointInstalled ? "Local inference paused" : "Checkpoint not installed"
-        } else if let err = nano.lastError ?? speech.startupError, !err.isEmpty, !broActive {
-            state = .unavailable
-            isLoaded = false
-            detail = err
         } else if broActive {
             state = .off
             isLoaded = false
@@ -911,8 +1031,12 @@ enum LocalModelInventory {
                 }
                 return (.starting, false, nil, s.startupDetail ?? "Starting…")
             }
-            if let err = s.setupError ?? s.startupError, !err.isEmpty {
-                return (.unavailable, false, nil, err)
+            if let err = s.setupError, !err.isEmpty {
+                return (.unavailable, false, nil, LocalModelFailure.installMessage(err, modelName: "Speech"))
+            }
+            if let err = s.startupError, !err.isEmpty {
+                return (.unavailable, false, nil, LocalModelFailure.startMessage(
+                    err, modelName: "Speech", alongside: input.inkling.ready ? "Inkling" : nil, mac: input.mac))
             }
             if !s.speechEnabled {
                 return (.paused, false, nil, s.modelsDownloaded ? "Downloaded · inference paused" : "Model setup paused")
@@ -965,7 +1089,7 @@ enum LocalModelInventory {
         let speechAction: LocalModelAction?
         if broActive || s.downloading || s.voiceReady || s.voiceStarting {
             speechAction = nil
-        } else if (!s.modelsDownloaded || s.setupError != nil) && s.modelSetupEnabled {
+        } else if !s.modelsDownloaded && s.modelSetupEnabled {
             speechAction = .installVoiceModels
         } else if s.modelsDownloaded && s.speechEnabled {
             speechAction = .startVoiceModels

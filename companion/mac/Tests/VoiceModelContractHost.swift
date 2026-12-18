@@ -46,7 +46,103 @@ enum VoiceModelContractHost {
         return p.terminationStatus == 0 ? said.trimmingCharacters(in: .whitespacesAndNewlines) : nil
     }
 
+    /// What a failing voice server makes the app say, with no process: the events and the exit are fed in.
+    /// The owner reads one plain sentence; a status code or the system's error goes to the diagnostic only.
+    private static func speechFailures() throws {
+        let dir = home.appendingPathComponent("failures")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        func log(_ name: String, _ text: String) throws -> URL {
+            let url = dir.appendingPathComponent(name)
+            try Data(text.utf8).write(to: url)
+            return url
+        }
+        final class Heard {
+            var failed: [String] = [], bus: [[String: Any]] = [], diagnostics: [String] = []
+            let agent = VoiceAgent()
+            init() {
+                agent.onFailed = { [unowned self] in failed.append($0) }
+                agent.onBus = { [unowned self] in bus.append($0) }
+                agent.onDiagnostic = { [unowned self] in diagnostics.append($0) }
+            }
+            func error(_ message: String, code: String? = "startup_failed") {
+                var m: [String: Any] = ["kind": "error", "message": message]
+                if let code { m["code"] = code }
+                agent.event(["ev": "bus", "msg": m])
+            }
+        }
+        let oldMemoryLine = "warning: allocator reported out of memory once, an hour ago\n"
+
+        // While starting, a memory failure is said once, and the event goes no further: nothing can replace the sentence.
+        var h = Heard()
+        h.error("The voice models ran out of memory.")
+        h.error("The voice models ran out of memory.")
+        same(h.failed, ["Speech ran out of memory."], "said once")
+        check(h.bus.isEmpty, "and not forwarded, so no general message overwrites it")
+        h.agent.ended(status: 1)
+        same(h.failed, ["Speech ran out of memory."], "the exit after it adds nothing")
+        same(h.diagnostics.last, "voice server stopped (status 1)", "the status code is for the log")
+
+        // Another error is judged by its own words. An old line in the log is not evidence about it.
+        h = Heard()
+        h.agent.voiceLog = try log("voice.log", oldMemoryLine)
+        h.agent.daemonLog = try log("speech-models.log", oldMemoryLine)
+        h.error("The voice models could not start. Try again.")
+        check(h.failed.isEmpty, "no memory failure is made of it")
+        same(h.bus.count, 1, "it is forwarded")
+        same(h.bus.first?["code"] as? String, "startup_failed", "as it came")
+
+        // Once ready, an error that mentions memory is an ordinary failed turn: nothing is torn down.
+        h = Heard()
+        h.agent.voiceLog = try log("voice.log", oldMemoryLine)
+        h.agent.event(["ev": "bus", "msg": ["kind": "ready", "seconds": 1]])
+        // (the words are ones that count as memory evidence before ready, or this would test nothing)
+        let turnError = "tts: RuntimeError: Metal: Insufficient Memory (out of memory)"
+        check(LocalModelFailure.speechMemoryEvidence(turnError), "the turn error reads as a memory failure")
+        h.error(turnError, code: nil)
+        check(h.failed.isEmpty, "a ready agent does not fail on a turn error")
+        check(h.agent.ready, "and stays ready")
+        same(h.bus.compactMap { $0["kind"] as? String }, ["ready", "error"], "the error is forwarded")
+
+        // The exit reads the logs, once. The voice server's own log:
+        h = Heard()
+        h.agent.voiceLog = try log("voice.log", "Traceback (most recent call last):\nRuntimeError: std::bad_alloc: out of memory\n")
+        h.agent.ended(status: 1)
+        same(h.failed, ["Speech ran out of memory."], "memory, from voice.log")
+        // The speech daemon's log, from where this start began: it is where a model that ran out of memory says so.
+        let before = "libc++abi: [METAL] Insufficient Memory (kIOGPUCommandBufferCallbackErrorOutOfMemory)\n"
+        h = Heard()
+        h.agent.voiceLog = try log("voice.log", "ConnectionResetError: [Errno 54] Connection reset by peer\n")
+        h.agent.daemonLog = try log("speech-models.log", before + "loaded\n" + before)
+        h.agent.daemonLogStart = UInt64(before.utf8.count)
+        h.agent.ended(status: 1)
+        same(h.failed, ["Speech ran out of memory."], "memory, from the daemon's log")
+        // What the daemon said before this start is not about this start.
+        h = Heard()
+        h.agent.voiceLog = try log("voice.log", "ConnectionResetError: [Errno 54] Connection reset by peer\n")
+        h.agent.daemonLog = try log("speech-models.log", before + "loaded\n")
+        h.agent.daemonLogStart = UInt64(before.utf8.count)
+        h.agent.ended(status: 9)
+        same(h.failed, ["Speech stopped unexpectedly. Try starting it again."], "an exit with no evidence")
+        same(h.diagnostics, ["voice server stopped (status 9)"], "its status is logged")
+        // Inkling's memory failure, which the voice server also logs, is not Speech's.
+        h = Heard()
+        h.agent.voiceLog = try log("voice.log", "[violet] Inkling unavailable (out_of_memory): Inkling ran out of GPU memory (Metal: Insufficient Memory).\n")
+        h.agent.ended(status: 0)
+        same(h.failed, ["Speech stopped unexpectedly. Try starting it again."], "Inkling's line is not evidence")
+        // Only the end of a long log is read.
+        same(VoiceAgent.tail(of: try log("long.log", String(repeating: "x", count: 70_000) + "end")).utf8.count, 65536, "the last 64 KB")
+        same(VoiceAgent.tail(of: dir.appendingPathComponent("missing.log")), "", "a missing log")
+
+        for sentence in [VoiceAgent.ranOutOfMemory, VoiceAgent.stoppedUnexpectedly, VoiceAgent.couldNotStart] {
+            check(LocalModelFailure.isPlainSentence(sentence), "plain words: \(sentence)")
+            for word in ["status", "log", "server", "Error"] { check(!sentence.contains(word), "\(word) in \(sentence)") }
+        }
+    }
+
     static func main() throws {
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        try speechFailures()
         guard let node = run(["node", "-p", "process.execPath"]), let python = run(["python3", "-c", "import sys; print(sys.executable)"]) else {
             print("VoiceModelContractHost: skipped (needs node and python3)")
             return

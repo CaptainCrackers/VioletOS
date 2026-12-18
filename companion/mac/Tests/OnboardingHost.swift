@@ -151,6 +151,14 @@ struct OnboardingHost {
         check(LocalWait.resumes(record: local, snapshot: snapshot(.resumable), support: .needsSpace(freeGB: 18), fixture: false),
               "little room left by a partial download does not stop it being taken up")
         check(!LocalWait.resumes(record: local, snapshot: snapshot(.idle), support: .needsMemory(haveGB: 16), fixture: false), "not on a Mac that cannot run them")
+        // a phone on the local backend with no speech models (every launch asks)
+        check(LocalWait.downloadsForPhone(record: local, setupEnabled: true, bro: false), "a phone's missing speech models download")
+        check(LocalWait.downloadsForPhone(record: nil, setupEnabled: true, bro: false), "with no setup record too")
+        check(!LocalWait.downloadsForPhone(record: paused, setupEnabled: true, bro: false),
+              "not after the user stopped the download or removed Speech: the next launch downloads nothing")
+        check(!LocalWait.downloadsForPhone(record: cloud, setupEnabled: true, bro: false), "not when ChatGPT alone was chosen")
+        check(!LocalWait.downloadsForPhone(record: local, setupEnabled: true, bro: true), "not for Bro")
+        check(!LocalWait.downloadsForPhone(record: local, setupEnabled: false, bro: false), "not with model setup off")
         check(LocalWait.waiting(snapshot(.downloading)).hint == LocalWait.downloading, "downloading says so")
         check(LocalWait.waiting(snapshot(.failed)).hint == LocalWait.stopped, "a failed download is not said to be downloading")
         check(LocalWait.waiting(snapshot(.cancelled)).hint == LocalWait.paused && LocalWait.waiting(snapshot(.idle)).hint == LocalWait.paused, "nor a paused one")
@@ -182,6 +190,14 @@ struct OnboardingHost {
 
         check(ChatGPTFixture.from(["VIOLET_CHATGPT_FIXTURE": "succeeds"]) == .succeeds && ChatGPTFixture.from([:]) == nil, "the ChatGPT fixture")
         check(OnboardingFixture.from(["VIOLET_ONBOARDING": "fresh", "VIOLET_ONBOARDING_PICK": "local"]) == OnboardingFixture(fresh: true, pick: .local), "the first-run fixture")
+
+        // A failure message's memory advice is judged against the same floor, and the same count of this Mac's memory.
+        let small = LocalModelFailure.Mac.here(chatGPTConnected: true, memoryBytes: 16 * gb)
+        check(small == LocalModelFailure.Mac(memoryGB: 16, floorGB: LocalSupport.memoryGB, chatGPTConnected: true), "the floor is LocalSupport's")
+        check(small.belowFloor && LocalSupport.check(MacFacts(memoryBytes: 16 * gb)) == .needsMemory(haveGB: 16), "a Mac below it, both ways")
+        let enough = LocalModelFailure.Mac.here(chatGPTConnected: false, memoryBytes: UInt64(LocalSupport.memoryGB) * gb)
+        check(!enough.belowFloor && !enough.chatGPTConnected && enough.memoryGB == LocalSupport.memoryGB, "a Mac at the floor")
+        check(LocalModelFailure.Mac.here(chatGPTConnected: false).memoryGB > 0, "this Mac's memory is read")
 
         if failures > 0 { print("\(failures) onboarding checks failed"); exit(1) }
         print("onboarding host: ok")

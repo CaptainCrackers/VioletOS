@@ -72,7 +72,6 @@ final class NanoServer {
 
     fileprivate func complete(_ ready: Bool) {
         let callback = onReady
-        onReady = { _ in }
         callback(ready)
     }
 
@@ -97,6 +96,7 @@ private final class NanoProcess {
     let clients = NSHashTable<NanoServer>.weakObjects()
     private(set) var starting = false
     private var stopped = false
+    private var generation: UInt64 = 0
     private func onLog(_ message: String) {
         for client in clients.allObjects { client.onLog(message) }
     }
@@ -105,7 +105,12 @@ private final class NanoProcess {
     }
     private func onReady(_ ready: Bool) {
         starting = false
-        for client in clients.allObjects { client.complete(ready) }
+        let generation = self.generation
+        for client in clients.allObjects {
+            guard self.generation == generation else { return }
+            client.complete(ready)
+        }
+        guard self.generation == generation else { return }
         notifyStateChange()
     }
 
@@ -115,6 +120,7 @@ private final class NanoProcess {
         return process.processIdentifier
     }
     private var observer: NSObjectProtocol?
+    private var diagnosticTimer: Timer?
     private(set) var ready = false
     private(set) var attachedExternal = false
     private(set) var servedModels: [String] = []
@@ -144,16 +150,20 @@ private final class NanoProcess {
 
     /// Start nanoattention if not already reachable on `port`.
     func start(repo: URL, support: URL? = nil) {
+        generation &+= 1
+        let generation = self.generation
+        diagnosticTimer?.invalidate()
+        diagnosticTimer = nil
         starting = true
         stopped = false
         lastError = nil
         notifyStateChange()
         checkHealth { [weak self] alive, models in
-            guard let self, !self.stopped else { return }
+            guard let self, !self.stopped, self.generation == generation else { return }
             if alive {
                 self.onLog("NanoServer: verifying existing Inkling server on 127.0.0.1:\(self.port)…")
                 self.verifyCompletion { [weak self] result in
-                    guard let self, !self.stopped else { return }
+                    guard let self, !self.stopped, self.generation == generation else { return }
                     switch result {
                     case .success:
                         self.ready = true
@@ -161,6 +171,7 @@ private final class NanoProcess {
                         self.servedModels = models
                         self.lastError = nil
                         self.onLog("NanoServer: attached to verified Inkling server on 127.0.0.1:\(self.port)")
+                        self.monitorRuntimeFailures()
                         self.onReady(true)
                     case .failure(let error):
                         self.ready = false
@@ -234,12 +245,11 @@ private final class NanoProcess {
         p.terminationHandler = { [weak self] proc in
             DispatchQueue.main.async {
                 guard let self, self.process === proc else { return }
-                let starting = !self.ready
                 self.stop()
                 self.lastError = "Inkling server stopped (status \(proc.terminationStatus))"
                 self.onLog("NanoServer stopped (status \(proc.terminationStatus)). See \(log.path)")
                 self.notifyStateChange()
-                if starting { self.onReady(false) }
+                self.onReady(false)
             }
         }
         do {
@@ -260,6 +270,7 @@ private final class NanoProcess {
     }
 
     private func pollUntilReady(attempts: Int) {
+        let generation = self.generation
         guard let process else { return }
         guard attempts > 0 else {
             lastError = "Timed out waiting for 127.0.0.1:\(port)"
@@ -269,17 +280,18 @@ private final class NanoProcess {
             return
         }
         checkHealth { [weak self] alive, models in
-            guard let self, !self.stopped, self.process === process else { return }
+            guard let self, !self.stopped, self.generation == generation, self.process === process else { return }
             if alive {
                 self.onLog("NanoServer: verifying Inkling 2 Mini completion on 127.0.0.1:\(self.port)…")
                 self.verifyCompletion { [weak self] result in
-                    guard let self, !self.stopped, self.process === process else { return }
+                    guard let self, !self.stopped, self.generation == generation, self.process === process else { return }
                     switch result {
                     case .success:
                         self.ready = true
                         self.servedModels = models
                         self.lastError = nil
                         self.onLog("NanoServer: Inkling 2 Mini ready on 127.0.0.1:\(self.port)")
+                        self.monitorRuntimeFailures()
                         self.onReady(true)
                     case .failure(let error):
                         let message = error.localizedDescription
@@ -292,10 +304,37 @@ private final class NanoProcess {
                 }
             } else {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-                    guard !self.stopped, self.process === process else { return }
+                    guard !self.stopped, self.generation == generation, self.process === process else { return }
                     self.pollUntilReady(attempts: attempts - 1)
                 }
             }
+        }
+    }
+
+    // Observe actual worker failures without submitting extra inference requests.
+    private func monitorRuntimeFailures() {
+        let generation = self.generation
+        diagnosticTimer?.invalidate()
+        diagnosticTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            guard let self, !self.stopped, self.generation == generation,
+                  let url = URL(string: "http://127.0.0.1:\(self.port)/violet/runtime-error") else { return }
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 2
+            request.setValue("Bearer local", forHTTPHeaderField: "Authorization")
+            URLSession.shared.dataTask(with: request) { [weak self] data, response, _ in
+                guard (response as? HTTPURLResponse)?.statusCode == 200,
+                      let data,
+                      let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      payload["code"] as? String == "metal_out_of_memory",
+                      let message = payload["error"] as? String else { return }
+                DispatchQueue.main.async {
+                    guard let self, !self.stopped, self.generation == generation, self.lastError != message else { return }
+                    self.ready = false
+                    self.lastError = message
+                    self.onLog("NanoServer: \(message)")
+                    self.onReady(false)
+                }
+            }.resume()
         }
     }
 
@@ -353,8 +392,24 @@ private final class NanoProcess {
             )
             DispatchQueue.main.async {
                 switch outcome {
-                case .ready, .busyButHealthy:
+                case .ready:
                     done(.success(()))
+                case .busyButHealthy:
+                    // Models/HTTP busy alone cannot overturn a confirmed worker failure.
+                    var diagnostic = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/violet/runtime-error")!)
+                    diagnostic.timeoutInterval = 2
+                    diagnostic.setValue("Bearer local", forHTTPHeaderField: "Authorization")
+                    URLSession.shared.dataTask(with: diagnostic) { data, _, _ in
+                        let payload = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                        DispatchQueue.main.async {
+                            if payload?["code"] as? String == "metal_out_of_memory",
+                               let message = payload?["error"] as? String {
+                                done(.failure(ProbeError(message)))
+                            } else {
+                                done(.success(()))
+                            }
+                        }
+                    }.resume()
                 case .retryBusy(let delay):
                     DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
                         Self.runCompletionProbe(port: port, model: model, timeout: timeout, attempt: attempt + 1, done: done)
@@ -403,6 +458,9 @@ private final class NanoProcess {
 
     func stop() {
         stopped = true
+        generation &+= 1
+        diagnosticTimer?.invalidate()
+        diagnosticTimer = nil
         starting = false
         if let observer { NotificationCenter.default.removeObserver(observer); self.observer = nil }
         if process?.isRunning == true { process?.terminate() }

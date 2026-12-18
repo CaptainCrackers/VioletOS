@@ -1,0 +1,10 @@
+{
+  "models": [
+    {"id": "voice-vad", "repo": "mlx-community/silero-vad", "title": "Downloading Silero VAD", "step": 2},
+    {"id": "voice-turn", "repo": "mlx-community/smart-turn-v3", "title": "Downloading Smart-Turn v3", "step": 2},
+    {"id": "voice-asr-stream", "repo": "mlx-community/nemotron-3.5-asr-streaming-0.6b", "title": "Downloading Nemotron Streaming ASR", "step": 2},
+    {"id": "voice-asr-final", "repo": "mlx-community/parakeet-tdt-0.6b-v3", "title": "Downloading Parakeet TDT 0.6B v3", "step": 2},
+    {"id": "voice-tts", "repo": "gradium/phonon-31m-en", "title": "Downloading Phonon 31M TTS", "step": 3, "patterns": ["*.json", "*.safetensors", "*.jinja", "tokenizer.model"]},
+    {"id": "voice-tts", "repo": "gradium/phonon-voices", "title": "Downloading Phonon voices", "step": 3, "voices": true}
+  ]
+}

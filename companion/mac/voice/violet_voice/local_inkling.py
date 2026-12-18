@@ -234,6 +234,35 @@ def _models_healthy(port: int, model: str, timeout: float = 2.0) -> bool:
         return False
 
 
+def _runtime_failure(port: int) -> str:
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/violet/runtime-error",
+                                     headers={"Authorization": "Bearer local"})
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=2) as response:
+            state = json.load(response)
+        if state.get("code") == "metal_out_of_memory":
+            return state.get("error") or "Inkling ran out of GPU memory."
+    except Exception:
+        pass
+    return ""
+
+
+def _stream_error(error) -> str:
+    return error.get("message", "Inkling reported a streaming error") if isinstance(error, dict) else str(error)
+
+
+def _failure_detail(exc: Exception) -> str:
+    if isinstance(exc, urllib.error.HTTPError):
+        try:
+            body = json.loads(exc.read(65536))
+            error = body.get("error", {})
+            return error.get("message", "") if isinstance(error, dict) else str(error)
+        except Exception:
+            return ""
+    return str(exc)
+
+
 def _chat_completion(port: int, payload: dict, timeout: float = 60.0, max_busy_retries: int = 8) -> dict:
     url = f"http://127.0.0.1:{port}/v1/chat/completions"
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -287,7 +316,7 @@ def _chat_stream(port: int, payload: dict, on_delta: Callable[[str], None], canc
                     except ValueError:
                         continue
                     if chunk.get("error"):
-                        raise RuntimeError("Inkling reported a streaming error")
+                        raise RuntimeError(_stream_error(chunk["error"]))
                     delta = (chunk.get("choices") or [{}])[0].get("delta") or {}
                     text_part = delta.get("content")
                     if text_part:
@@ -316,8 +345,17 @@ class InklingBusy(RuntimeError):
     """The single inference slot is occupied, but the worker is healthy."""
 
 
+def _is_memory_failure(detail: str) -> bool:
+    text = detail.lower()
+    return "insufficient memory" in text or "out of memory" in text or "out of gpu memory" in text
+
+
 class InklingUnavailable(RuntimeError):
-    pass
+    """Inkling cannot answer. ``code`` is all the Mac app is told; the detail is for the log."""
+
+    def __init__(self, detail: str = "", code: str | None = None):
+        super().__init__(detail)
+        self.code = code or ("out_of_memory" if _is_memory_failure(detail) else "unavailable")
 
 
 class LocalInklingChat:
@@ -366,19 +404,27 @@ class LocalInklingChat:
                 response = _chat_completion(self.port, startup_prompt, timeout=45.0)
             except urllib.error.HTTPError as exc:
                 if exc.code in (429, 503) and _models_healthy(self.port, self.model):
+                    failure = _runtime_failure(self.port)
+                    if failure:
+                        raise InklingUnavailable(failure, code="out_of_memory") from exc
                     # Shared single-slot Inkling server is alive and busy serving another tenant.
                     self.log(f"[violet] Inkling on port {self.port} is busy (HTTP {exc.code}) but healthy; marking ready")
                     self.ready.set()
                     return
                 if exc.code != 502:
                     raise
+                detail = _failure_detail(exc)
+                if "Metal: Insufficient Memory" in detail:
+                    raise InklingUnavailable(detail, code="out_of_memory") from exc
                 # The adapter discards the failed native session. Try once with a fresh worker.
                 self.log("[violet] Inkling startup check failed; retrying with a fresh worker")
                 response = _chat_completion(self.port, startup_prompt, timeout=45.0)
             if not isinstance(response["choices"][0]["message"], dict):
                 raise ValueError("Inkling returned an invalid chat response")
+        except InklingUnavailable:
+            raise
         except Exception as exc:
-            raise InklingUnavailable("Inkling 2 Mini did not respond to its startup check") from exc
+            raise InklingUnavailable(_failure_detail(exc) or "Inkling 2 Mini did not respond to its startup check") from exc
         self.ready.set()
         self.log(f"[violet] Inkling 2 Mini ready on port {self.port} in {time.monotonic() - started:.1f}s")
 
@@ -498,9 +544,13 @@ class LocalInklingChat:
                         return ""
                     if isinstance(exc, urllib.error.HTTPError) and exc.code in (429, 503):
                         if _models_healthy(self.port, self.model):
+                            failure = _runtime_failure(self.port)
+                            if failure:
+                                self.ready.clear()
+                                raise InklingUnavailable(failure, code="out_of_memory") from exc
                             raise InklingBusy from exc
                     self.ready.clear()
-                    raise InklingUnavailable("Inkling 2 Mini could not complete the turn") from exc
+                    raise InklingUnavailable(_failure_detail(exc) or "Inkling 2 Mini could not complete the turn") from exc
 
                 if tool_calls:
                     if not self.local_only or self.tool_executor is None:

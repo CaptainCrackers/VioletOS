@@ -207,6 +207,15 @@ enum LocalSupport: Equatable {
     }
 }
 
+extension LocalModelFailure.Mac {
+    /// This Mac, for the advice in a failure message: its memory as LocalSupport counts it, against the
+    /// floor LocalSupport already knows. Below that floor "quit other apps" cannot help and is not said.
+    static func here(chatGPTConnected: Bool, memoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory) -> Self {
+        Self(memoryGB: Int((Double(memoryBytes) / Double(1 << 30)).rounded()), floorGB: LocalSupport.memoryGB,
+             chatGPTConnected: chatGPTConnected)
+    }
+}
+
 // MARK: the screen
 
 /// ChatGPT as the choice screen sees it.
@@ -452,6 +461,14 @@ enum LocalWait {
         return (paused, openModels)
     }
     static let startEmulator = "Start the emulator"
+
+    /// Whether a phone on the local backend whose speech models are missing starts their download by
+    /// itself. Not for Bro, not when ChatGPT alone was chosen at setup, and not once the user stopped the
+    /// download or removed Speech: then only Install in Settings → Models starts it again.
+    static func downloadsForPhone(record: OnboardingRecord?, setupEnabled: Bool, bro: Bool) -> Bool {
+        guard setupEnabled, !bro else { return false }
+        return record?.path != .chatGPT && record?.localPaused != true
+    }
 
     /// Whether a launch takes the local download up again by itself: chosen at setup, not all here, not paused by
     /// the user, nothing arriving already, and this Mac able to run them.

@@ -23,7 +23,7 @@ except ModuleNotFoundError:
 from violet_voice.codex_conductor import CodexConductor, Session
 from violet_voice.conductor import VioletConductor
 from violet_voice.local_inkling import (
-    InklingUnavailable, LocalInklingChat, _ChatRoute, _StreamSanitizer, needs_tools, sanitize_inkling_text,
+    InklingBusy, InklingUnavailable, LocalInklingChat, _ChatRoute, _StreamSanitizer, needs_tools, sanitize_inkling_text,
 )
 
 
@@ -225,7 +225,7 @@ class TestLocalChatAvailability(unittest.TestCase):
                 with patch("violet_voice.local_inkling._chat_stream", side_effect=recovered):
                     self.assertEqual(chat.turn("Two plus two", lambda _: None, lambda: False), "Four.")
             else:
-                conductor.bus.emit.assert_called_with("inkling_unavailable")
+                conductor.bus.emit.assert_called_with("inkling_unavailable", code="unavailable")
 
     def test_inkling_connection_failure_does_not_submit_to_codex(self):
         conductor = VioletConductor(phone=Mock(), bus=Mock(), speaker=None,
@@ -237,12 +237,12 @@ class TestLocalChatAvailability(unittest.TestCase):
 
         with patch.object(CodexConductor, "_submit") as cloud_submit:
             conductor._submit(session, "Hello")
-            conductor.bus.emit.assert_called_with("inkling_unavailable")
+            conductor.bus.emit.assert_called_with("inkling_unavailable", code="unavailable")
 
             chat.ready.set()
             with patch("violet_voice.local_inkling._chat_stream", side_effect=ConnectionRefusedError):
                 conductor._submit(session, "Hello again")
-            conductor.bus.emit.assert_called_with("inkling_unavailable")
+            conductor.bus.emit.assert_called_with("inkling_unavailable", code="unavailable")
             self.assertFalse(chat.ready.is_set())
             cloud_submit.assert_not_called()
 
@@ -524,6 +524,108 @@ class TestTextNormAndLocalUpdates(unittest.TestCase):
             self.assertIn("print('v1')", found["code"])
 
             self.assertIsNone(find_existing_app(ws, "Make me a weather app"))
+
+
+
+class TestMetalFailureDetail(unittest.TestCase):
+    def test_startup_oom_is_specific_and_not_retried(self):
+        import io
+        message = "Inkling ran out of GPU memory (Metal: Insufficient Memory)."
+        error = HTTPError("http://localhost", 502, "Bad Gateway", {},
+                          io.BytesIO(json.dumps({"error": {"message": message}}).encode()))
+        chat = LocalInklingChat(lambda: "")
+        with patch("violet_voice.local_inkling._chat_completion", side_effect=error) as request:
+            with self.assertRaisesRegex(InklingUnavailable, "Metal: Insufficient Memory") as raised:
+                chat.start()
+        self.assertEqual(raised.exception.code, "out_of_memory")
+        self.assertEqual(request.call_count, 1)
+        self.assertFalse(chat.ready.is_set())
+
+    def test_runtime_stream_failure_preserves_detail(self):
+        chat = LocalInklingChat(lambda: "")
+        chat.ready.set()
+        with patch("violet_voice.local_inkling._chat_stream", side_effect=RuntimeError(
+                "Inkling ran out of GPU memory (Metal: Insufficient Memory).")):
+            with self.assertRaisesRegex(InklingUnavailable, "Metal: Insufficient Memory"):
+                chat.turn("hello", lambda _: None, lambda: False)
+        self.assertFalse(chat.ready.is_set())
+
+    def test_the_bus_is_told_the_code_and_never_the_cause(self):
+        # The cause is technical text for voice.log; the Mac app writes the owner's sentence from the code.
+        for raised, code in ((RuntimeError(OOM), "out_of_memory"),
+                             (ConnectionRefusedError(61, "Connection refused"), "unavailable")):
+            conductor = VioletConductor(phone=Mock(), bus=Mock(), speaker=None,
+                                        transcripts=Mock(), client_factory=Mock())
+            session = Session("conversation")
+            conductor.sessions["conversation"] = session
+            conductor.local = chat = LocalInklingChat(lambda: "")
+            chat.ready.set()
+            with patch("violet_voice.local_inkling._chat_stream", side_effect=raised), patch("builtins.print") as said:
+                conductor._submit(session, "Hello")
+            conductor.bus.emit.assert_called_with("inkling_unavailable", code=code)
+            self.assertEqual(conductor.bus.emit.call_args.kwargs, {"code": code})
+            self.assertIn(str(raised), said.call_args.args[0])
+
+
+OOM = "Inkling ran out of GPU memory (Metal: Insufficient Memory)."
+
+
+class TestRecordedRuntimeFailure(unittest.TestCase):
+    """A busy (429/503) but healthy server that has recorded a GPU out-of-memory is not ready."""
+
+    @staticmethod
+    def busy(code):
+        return HTTPError("http://localhost", code, "busy", {}, None)
+
+    def test_startup_with_a_recorded_memory_failure_is_unavailable(self):
+        for code in (429, 503):
+            chat = LocalInklingChat(lambda: "", log=Mock())
+            with patch("violet_voice.local_inkling._chat_completion", side_effect=self.busy(code)) as request, \
+                    patch("violet_voice.local_inkling._models_healthy", return_value=True), \
+                    patch("violet_voice.local_inkling._runtime_failure", return_value=OOM) as asked:
+                with self.assertRaises(InklingUnavailable) as raised:
+                    chat.start()
+            self.assertEqual(raised.exception.code, "out_of_memory")
+            self.assertEqual(str(raised.exception), OOM)
+            self.assertFalse(chat.ready.is_set())
+            self.assertEqual(request.call_count, 1)
+            asked.assert_called_once_with(chat.port)
+
+    def test_startup_with_nothing_recorded_is_ready_as_before(self):
+        chat = LocalInklingChat(lambda: "", log=Mock())
+        with patch("violet_voice.local_inkling._chat_completion", side_effect=self.busy(503)), \
+                patch("violet_voice.local_inkling._models_healthy", return_value=True), \
+                patch("violet_voice.local_inkling._runtime_failure", return_value=""):
+            chat.start()
+        self.assertTrue(chat.ready.is_set())
+
+    def test_a_turn_with_a_recorded_memory_failure_is_unavailable(self):
+        for code in (429, 503):
+            chat = LocalInklingChat(lambda: "")
+            chat.ready.set()
+            with patch("violet_voice.local_inkling._chat_stream", side_effect=self.busy(code)), \
+                    patch("violet_voice.local_inkling._models_healthy", return_value=True), \
+                    patch("violet_voice.local_inkling._runtime_failure", return_value=OOM):
+                with self.assertRaises(InklingUnavailable) as raised:
+                    chat.turn("hello", lambda _: None, lambda: False)
+            self.assertEqual(raised.exception.code, "out_of_memory")
+            self.assertFalse(chat.ready.is_set())
+
+    def test_a_turn_with_nothing_recorded_is_busy_as_before(self):
+        chat = LocalInklingChat(lambda: "")
+        chat.ready.set()
+        with patch("violet_voice.local_inkling._chat_stream", side_effect=self.busy(503)), \
+                patch("violet_voice.local_inkling._models_healthy", return_value=True), \
+                patch("violet_voice.local_inkling._runtime_failure", return_value=""):
+            with self.assertRaises(InklingBusy):
+                chat.turn("hello", lambda _: None, lambda: False)
+        self.assertTrue(chat.ready.is_set())
+
+    def test_the_code_follows_the_cause(self):
+        self.assertEqual(InklingUnavailable(OOM).code, "out_of_memory")
+        self.assertEqual(InklingUnavailable("Inkling 2 Mini could not complete the turn").code, "unavailable")
+        self.assertEqual(InklingUnavailable("[Errno 61] Connection refused").code, "unavailable")
+        self.assertEqual(InklingUnavailable("anything", code="out_of_memory").code, "out_of_memory")
 
 
 if __name__ == "__main__":

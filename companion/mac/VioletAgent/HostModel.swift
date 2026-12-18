@@ -250,7 +250,7 @@ final class HostModel: ObservableObject {
         let locomoDir = base.appendingPathComponent("com.locomomusic.mac/runtime-cpp-q8", isDirectory: true)
         resourceMonitor = ModelResourceMonitor(context: ModelResourceContext(
             inklingAssetsDirectory: InklingAssetProbe.assetsDirectory(),
-            huggingFaceHubCache: ModelResourceContext.defaultHuggingFaceHubCache(environment: env),
+            huggingFaceHubCache: ModelResourceContext.defaultHuggingFaceHubCache(environment: env.merging(AgentIsolation.speechCache(voiceEnvironmentTarget)) { _, new in new }),
             locomoRuntimeDirectory: locomoDir,
             shieldResourcesDirectory: Bundle.main.resourceURL,
             environment: env,
@@ -1061,7 +1061,7 @@ final class HostModel: ObservableObject {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         resourceMonitor.updateContext(ModelResourceContext(
             inklingAssetsDirectory: InklingAssetProbe.assetsDirectory(),
-            huggingFaceHubCache: ModelResourceContext.defaultHuggingFaceHubCache(environment: env),
+            huggingFaceHubCache: ModelResourceContext.defaultHuggingFaceHubCache(environment: env.merging(AgentIsolation.speechCache(voiceEnvironmentTarget)) { _, new in new }),
             locomoRuntimeDirectory: appSupport.appendingPathComponent("com.locomomusic.mac/runtime-cpp-q8", isDirectory: true),
             shieldResourcesDirectory: Bundle.main.resourceURL,
             environment: env,
@@ -1141,7 +1141,8 @@ final class HostModel: ObservableObject {
                     generating: locomoStation != nil,
                     queuedJobs: locomoQueued,
                     activeStation: locomoStation
-                )
+                ),
+                mac: macForFailureAdvice
             )
             inventories.append(LocalModelInventory.build(input))
         } else if emuShield.modelState != "off" {
@@ -1174,8 +1175,15 @@ final class HostModel: ObservableObject {
         }
     }
 
+    /// What a failure message's advice has to be true for: this Mac's memory, and whether ChatGPT is connected.
+    private var macForFailureAdvice: LocalModelFailure.Mac {
+        .here(chatGPTConnected: tenants.values.contains { $0.codexSignIn == .signedIn }
+            || (MacChat.shared.account != nil && MacChat.shared.status != .signIn))
+    }
+
     private func fixtureLocalModelsInput(for mode: ModelInstallFixtureMode) -> LocalModelsInput {
         var input = LocalModelsInput()
+        input.mac = macForFailureAdvice
         let snap = modelInstallSnapshot
         let inklingInstalled = snap.state(for: "inkling-llm")?.phase.isTerminalReady == true
         let inklingReady = snap.state(for: "inkling-llm")?.phase == .readyToUse
@@ -1213,6 +1221,21 @@ final class HostModel: ObservableObject {
             enabled: true,
             backend: inklingReady ? .localChat(port: 8080) : .none
         )
+        #if DEBUG
+        if mode == .stopped && AgentIsolation.isIsolated {
+            switch ProcessInfo.processInfo.environment["VIOLET_MODEL_FAILURE_FIXTURE"] {
+            case "combined":
+                input.speech.daemonRunning = true
+                input.inkling.lastError = "Inkling ran out of GPU memory (Metal: Insufficient Memory)."
+            case "speech":
+                input.inkling.ready = true
+                input.speech.startupError = "Speech ran out of memory"
+            case "disk":
+                input.speech.setupError = "No space left on device"
+            default: break
+            }
+        }
+        #endif
         input.locomo = LocomoRuntimeSnapshot(appInstalled: false)
         input.dictation = DictationRuntimeSnapshot(authorized: true, available: true, supportsOnDevice: true)
         return input
@@ -1246,6 +1269,93 @@ final class HostModel: ObservableObject {
     func refreshModelResources(forceDiskRescan: Bool = false) {
         guard activeFixtureMode == nil else { return }
         resourceMonitor.refresh(forceDiskRescan: forceDiskRescan)
+    }
+
+    /// The voice environment Settings owns. A developer checkout's environment is not: it is left alone.
+    private var ownsVoiceEnvironment: Bool {
+        voiceEnvironmentTarget.standardizedFileURL == support.appendingPathComponent("voice-env").standardizedFileURL
+    }
+
+    private var modelRemover: ModelAssetRemover {
+        ModelAssetRemover(
+            support: support,
+            inklingAssets: InklingAssetProbe.assetsDirectory(),
+            voiceEnvironment: ownsVoiceEnvironment ? voiceEnvironmentTarget : nil,
+            // where download_models.py put them: the cache this process's environment names
+            hubCache: ModelResourceContext.defaultHuggingFaceHubCache(),
+            speechModelList: SpeechModelDownloads.listFile(repo: repo)
+        )
+    }
+
+    private func removalFacts(_ unit: ModelInstallUnit) -> ModelRemovalCopy.Facts {
+        let probe = InklingAssetProbe.inspect()
+        return ModelRemovalCopy.Facts(
+            buildInProgress: tenants.values.contains { ModelRemovalStops.phone(unit, $0.removalState).contains(.build) },
+            running: tenants.values.contains { $0.stopsForRemoval(of: unit) },
+            inklingInstalled: probe.checkpointInstalled && probe.runtimeInstalled,
+            chatGPTConnected: tenants.values.contains { $0.chatGPTConnected }
+        )
+    }
+
+    /// What the confirmation says, measured when the owner asks: what goes, how much, and what stops.
+    func removalExplanation(id: String) -> String {
+        guard let unit = ModelInstallUnit.unit(for: id) else { return "You can install this model again later." }
+        return ModelRemovalCopy.confirmation(unit: unit, plan: try? modelRemover.plan(unit, holdingLock: false),
+                                             facts: removalFacts(unit))
+    }
+
+    private var removalGate: ModelRemovalGate.State {
+        ModelRemovalGate.State(fixture: activeFixtureMode != nil, importing: importingInkling, downloading: hostDownloadingVoiceModels,
+                               installerBusy: modelInstaller.isBusy, ownsEnvironment: ownsVoiceEnvironment)
+    }
+
+    func canRemoveModel(id: String) -> Bool {
+        let remover = modelRemover
+        return ModelRemovalGate.canRemove(ModelInstallUnit.unit(for: id), state: removalGate) { remover.hasAnything(of: $0) }
+    }
+
+    /// HostModel's side of a removal; ModelRemoval.run keeps the order.
+    private struct RemovalSteps: ModelRemovalSteps {
+        let host: HostModel
+        let remover: ModelAssetRemover
+
+        func plan(_ unit: ModelInstallUnit) throws -> ModelRemovalPlan { try remover.plan(unit) }
+
+        func stopUsers(of unit: ModelInstallUnit) {
+            for stop in ModelRemovalStops.host(unit) {
+                switch stop {
+                case .pauseLocalSetup: host.setup?.pausedLocal()
+                case .phones: for tenant in host.tenants.values { tenant.prepareForModelRemoval(unit) }
+                case .speechDaemon: VoiceAgent.stopSharedModels()
+                case .build, .voice, .builder, .appAnswers, .inklingServer: break  // each phone's own
+                }
+            }
+        }
+
+        func delete(_ plan: ModelRemovalPlan) -> ModelRemovalResult {
+            for url in plan.skipped { host.log("model removal: left a symlink in place: \(url.path)") }
+            let result = remover.delete(plan)
+            for url in result.failed { host.log("model removal: could not delete \(url.path)") }
+            return result
+        }
+
+        func settle(_ unit: ModelInstallUnit, result: ModelRemovalResult) {
+            host.modelInstaller.unitRemoved(unit)
+            for tenant in host.tenants.values { tenant.modelRemoved(unit) }
+        }
+    }
+
+    func removeModel(id: String) {
+        guard let unit = ModelInstallUnit.unit(for: id), canRemoveModel(id: id) else {
+            modelActionMessage = ModelRemovalCopy.notNow
+            return
+        }
+        let outcome = ModelRemoval.run(unit, installBusy: ModelRemovalGate.installBusy(removalGate),
+                                       steps: RemovalSteps(host: self, remover: modelRemover))
+        if case .refused(let error) = outcome { log("model removal refused (\(ModelRemovalCopy.name(unit))): \(error.detail)") }
+        modelActionMessage = ModelRemovalCopy.result(unit: unit, outcome: outcome)
+        refreshLocalModels(forceProbe: true)
+        refreshModelResources(forceDiskRescan: true)
     }
 
     func installInkling() {
@@ -1613,9 +1723,9 @@ final class HostModel: ObservableObject {
     }
 
     func requestModels(for tenant: AgentModel) {
-        guard tenant.modelSetupEnabled, tenant.backendKind != .bro else { return }
-        // ChatGPT alone was chosen at setup: pairing a phone downloads nothing
-        if setup?.record.path == .chatGPT { return }
+        // ChatGPT alone was chosen at setup, or the user stopped the download or removed Speech: nothing downloads by itself
+        guard LocalWait.downloadsForPhone(record: setup?.record, setupEnabled: tenant.modelSetupEnabled,
+                                          bro: tenant.backendKind == .bro) else { return }
         modelInstaller.install(modelID: "voice-vad")
     }
 
