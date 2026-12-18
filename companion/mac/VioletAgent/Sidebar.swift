@@ -432,7 +432,7 @@ struct AgentShell<PhonePage: View>: View {
         }
         .alert("Couldn’t start this build again", isPresented: $retryProblem) {
             Button("OK", role: .cancel) {}
-        } message: { Text("Check the original device and agent connection, then try again.") }
+        } message: { Text("Ask for it again in its chat.") }
         .onReceive(NotificationCenter.default.publisher(for: Snapshot.show)) { note in
             guard onboarding.fixture.fresh, let scene = (note.object as? String).flatMap(OnboardingFixture.Scene.init),
                   let request = ShellRequest(scene: scene) else { return }

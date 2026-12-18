@@ -87,6 +87,8 @@ struct ChatFile: Codable, Equatable {
         var folder: String? = nil
         var built: String? = nil
         var brief: String? = nil
+        /// the card of the try that Try again put this one in the place of (it no longer stands on its own)
+        var replaces: String? = nil
     }
 
     var version = 1

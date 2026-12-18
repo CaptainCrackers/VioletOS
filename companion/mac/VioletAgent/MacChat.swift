@@ -1353,6 +1353,21 @@ final class MacChat: ObservableObject {
     static let checkCouldNotRun = "Violet couldn’t check this app on your Mac. Try again."
 
     /// never a built-in app's name: an install under it would replace the phone's own app (AppSlug)
+    /// For each try, the try it took the place of: the builds of this run and the cards the chats kept.
+    var replacedBy: [String: String] {
+        var out: [String: String] = [:]
+        for file in store?.newestFirst ?? [] { for c in file.cards { if let r = c.replaces { out[c.id] = r } } }
+        for b in builds { if let r = b.replaces { out[b.id] = r } }
+        return out
+    }
+
+    /// The chat a card was asked for in: a build of this run, a device's note, or a card a chat kept.
+    func originChat(of id: String) -> String? {
+        if let b = builds.first(where: { $0.id == id }) { return b.chat }
+        if let n = notes.first(where: { $0.card.id == id }) { return n.chat }
+        return store?.newestFirst.first(where: { $0.cards.contains { $0.id == id } })?.id
+    }
+
     private static func normalizedAppSlug(from title: String) -> String {
         let name = AppSlug.make(from: title)
         return (try? CapabilityPathValidator.validateAppName(name)) ?? "app"
@@ -1366,16 +1381,20 @@ final class MacChat: ObservableObject {
                previewOnly: Bool = false, missionRequest: String? = nil, replacing: String? = nil, once: Bool = false) -> Bool {
         // a mission's app is ChatGPT's to write: with Inkling answering nothing is written (and no request is put in the chat)
         // Try again on a card is asked in the chat the card is in, with that chat's model: the chat is taken up again
-        if let replacing, let store, let theirs = builds.first(where: { $0.id == replacing })?.chat, theirs != chatID,
-           store.file(theirs) != nil {
-            open(theirs)
+        if let replacing {
+            // the try that already took its place still waits or runs: Try again again starts nothing more
+            if builds.contains(where: { ($0.status == .running || $0.status == .queued) &&
+                YourAppsCatalog.earlierTries(of: $0.id, replaces: replacedBy).contains(replacing) }) { return true }
+            if let store, let theirs = originChat(of: replacing), theirs != chatID, store.file(theirs) != nil {
+                open(theirs)
+            }
         }
         if missionRequest != nil, answersLocally { problem = MacLocalChatCopy.needsChatGPT; return false }
         let name = Self.normalizedAppSlug(from: title)
         // Red-Team #9: dedupe active builds by normalized package slug and who asked.
         guard !builds.contains(where: {
             $0.name == name && $0.asker == asker && ($0.status == .running || $0.status == .queued)
-        }) else { return false }
+        }) else { return replacing != nil }   // (a Try again while that app is being built: it already is)
         let writtenLocally = answersLocally
         let binary = Codex.lockedBinary()
         if !writtenLocally, binary == nil {
@@ -1975,7 +1994,8 @@ final class MacChat: ObservableObject {
         let built = b.builtBinary ?? b.folder.appendingPathComponent("target/python/\(b.name)")
         return ChatFile.Card(id: b.id, title: b.title, name: b.name, stage: stage(b), asked: b.asker.saved,
                              mission: b.previewOnly, system: false, preview: b.preview, handset: b.handset, words: words,
-                             at: b.started, folder: (b.installFolder ?? b.folder).path, built: built.path, brief: b.brief)
+                             at: b.started, folder: (b.installFolder ?? b.folder).path, built: built.path, brief: b.brief,
+                             replaces: b.replaces)
     }
 
     /// Each chat's cards as they stand now, told to the store (which writes only what changed). A card of an
@@ -2232,6 +2252,7 @@ final class MacChat: ObservableObject {
         card.deviceID = c.asked == "mac" ? nil : c.asked
         card.previewOnly = c.mission
         card.chat = chat
+        card.earlier = YourAppsCatalog.earlierTries(of: c.id, replaces: replacedBy)
         card.place = status == .done ? c.words : ""
         // an app written here says where it is as things stand now (a handset paired since, or no longer), and one
         // that may still go on the handset keeps its keys
@@ -2264,7 +2285,8 @@ final class MacChat: ObservableObject {
                 out.append(ConversationItem(id: l.id + "-build", at: l.at.addingTimeInterval(0.001), kind: .proposal(title: title, brief: l.brief ?? title)))
             }
         }
-        let replaces = Dictionary(builds.compactMap { b in b.replaces.map { (b.id, $0) } }, uniquingKeysWith: { a, _ in a })
+        // (a kept card names the try it took the place of too: after a restart, or across an app's renamed slug)
+        let replaces = replacedBy
         let superseded = Set(replaces.values)
         for b in scopedBuilds where !superseded.contains(b.id) {
             let active = b.status == .running || b.status == .queued
@@ -2296,7 +2318,8 @@ final class MacChat: ObservableObject {
         }
         // what devices built, and the cards the store kept that no build of this run stands for (each names its
         // chat: the window shows a card in the chat it belongs to)
-        var shown = Set(builds.map(\.id))
+        // (a try another took the place of is not drawn again: the newer one carries it in `earlier`)
+        var shown = Set(builds.map(\.id)).union(superseded)
         for note in notes where shown.insert(note.card.id).inserted { out.append(kept(note.card, chat: note.chat)) }
         for file in store?.newestFirst ?? [] {
             for c in file.cards where shown.insert(c.id).inserted { out.append(kept(c, chat: file.id)) }

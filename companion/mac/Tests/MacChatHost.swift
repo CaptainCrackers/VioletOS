@@ -56,6 +56,7 @@ enum MacChatHost {
         account("ada")
         turnHandoff()
         missionWriter()
+        retryOneApp()
         missionPlan()
         imageAndPlan()
         buildWaits()
@@ -979,6 +980,43 @@ enum MacChatHost {
         c.stopBuild(c.builds[1].id)
         c.newChat()
         check(c.lines.isEmpty, "New chat clears the current thread")
+        clear()
+    }
+
+    /// Try again on an app that failed in an earlier run (Your apps, "Needs you"), from another chat: it is built
+    /// again in the chat it was asked for in, it takes the failed entry's place (one Calculator, not two, even under
+    /// a new slug), and pressing Try again again while it runs starts nothing and says nothing went wrong.
+    private static func retryOneApp() {
+        clear()
+        let folder = home.appendingPathComponent("retry-one")
+        let store = ChatStore(folder: folder)
+        let a = store.newChat()
+        let old = UUID().uuidString
+        store.setCards([ChatFile.Card(id: old, title: "Calculator", name: "calculator", stage: "failed",
+                                      words: "Couldn't build it.", at: Date().addingTimeInterval(-60), brief: "A calculator")], chat: a)
+        let b = store.newChat()
+        let c = MacChat(codexHome: home, workspace: folder.appendingPathComponent("mac-chat"), store: store)
+        c.start()
+        wait("ChatGPT is ready") { c.status == .ready }
+        clear()
+        same(c.chatID, b, "the owner is in another chat")
+        func calculators(_ chat: MacChat) -> [ConversationItem] {
+            chat.unifiedItems.filter { if case .build(let card) = $0.kind { return card.title == "Calculator" } else { return false } }
+        }
+        check(c.retryKept(old), "Try again on the kept card starts it")
+        same(c.chatID, a, "it runs in the chat the app was asked for in")
+        same(c.builds.last?.chat, a, "and its card is drawn there")
+        same(c.builds.last?.name, "calculator-a", "the retry is named again: never the phone's own Calculator's name")
+        same(calculators(c).map(\.id), [c.builds.last!.id], "the new try takes the failed entry's place")
+        if case .build(let card) = calculators(c).first?.kind { same(card.earlier, [old], "and carries it") }
+        check(c.retryKept(old), "Try again while it runs is not a failure")
+        same(c.builds.count, 1, "and starts nothing more")
+        if let live = c.builds.last?.id { c.stopBuild(live) }
+        settle()
+        // after a restart the kept cards still say which took whose place
+        let again = MacChat(codexHome: home, workspace: folder.appendingPathComponent("mac-chat2"), store: store)
+        same(calculators(again).count, 1, "one Calculator after a restart too")
+        c.newChat()
         clear()
     }
 
