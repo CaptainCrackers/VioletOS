@@ -198,7 +198,7 @@ struct OnboardingView: View {
                     .stroke(Violet.inkSoft, style: StrokeStyle(lineWidth: 1.4, lineCap: .round, lineJoin: .round))
                     .frame(width: 150, height: 64)
                     .accessibilityHidden(true)
-                Text(SetupPlan.subtitle).font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
+                Text(SetupPlan.subtitle).font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
             }
             .frame(maxWidth: .infinity)
             HStack(alignment: .top, spacing: 12) {

@@ -462,7 +462,7 @@ struct SetupPlan: Equatable {
     var canContinue: Bool { chatGPT != .waiting && (brain == .inkling || chatGPT.signedIn || chatGPT == .unavailable) }
 
     // the screen's words
-    static let title = "Set up your Violet"
+    static let title = "Construct Violet"
     static let subtitle = "Violet uses your Mac to power its voice and chat."
     static let voiceTitle = "Local"
     static let voiceWhat = "Fast, local, real-time voice."
