@@ -534,7 +534,8 @@ enum LocalModelsBadge: Equatable {
     case working(percent: Int?, step: String)
     case paused
     case failed
-    /// all here, with no phone, and not loading or running on this Mac (not started, or a start failed)
+    case inklingFailed
+    /// Installed and idle.
     case installed
     /// all here, and the local chat is starting: for the paired phone, or on this Mac
     case starting
@@ -579,7 +580,7 @@ enum LocalModelsBadge: Equatable {
         return measured ? min(1, have / total) : nil
     }
 
-    static func from(snapshot: ModelInstallSnapshot, record: OnboardingRecord, hasPhone: Bool, localChatRunning: Bool) -> LocalModelsBadge {
+    static func from(snapshot: ModelInstallSnapshot, record: OnboardingRecord, inkling: LocalModelState, startFailed: Bool = false) -> LocalModelsBadge {
         let group = snapshot.localVoiceGroup
         // anything arriving or broken shows, whoever started it and wherever
         if snapshot.activeUnit != nil || !snapshot.queuedUnits.isEmpty || group.phase.isActive {
@@ -594,23 +595,24 @@ enum LocalModelsBadge: Equatable {
         // the rest is only for someone who chose the local models at setup
         guard record.done, record.path?.wantsLocal == true else { return .hidden }
         guard phase.isTerminalReady else { return .paused }
-        // ready is said only when something can be said to it: a phone's agent, or Inkling running on this Mac
-        // (the caller counts this Mac's own Inkling, running or loading, as one, so `hasPhone` is then true as well)
-        if hasPhone, localChatRunning || phase == .readyToUse { return record.acknowledged >= 2 ? .hidden : .ready }
-        if hasPhone { return record.acknowledged >= 2 ? .hidden : .starting }
+        // A paired phone or a ChatGPT conversation says nothing about local startup.
+        if inkling == .running || inkling == .ready { return record.acknowledged >= 2 ? .hidden : .ready }
+        if inkling == .starting { return .starting }
+        if startFailed { return .inklingFailed }
         return record.acknowledged >= 1 ? .hidden : .installed
     }
 
     var title: String {
         switch self {
         case .ready: return "Local chat is ready"
+        case .inklingFailed: return "Inkling couldn’t start"
         default: return "Local models"
         }
     }
 
     var trailing: String? {
         switch self {
-        case .hidden, .ready: return nil
+        case .hidden, .ready, .inklingFailed: return nil
         case .working(let percent, let step): return percent.map { "\($0)%" } ?? step
         case .paused: return "Paused"
         case .failed: return "Needs you"
@@ -641,6 +643,7 @@ enum LocalModelsBadge: Equatable {
         switch self {
         case .installed: return "Local models installed"
         case .ready: return "Local chat is ready"
+        case .inklingFailed: return "Inkling couldn’t start. Open Settings, Models for details."
         case .failed: return "The local models download needs you"
         default: return nil
         }

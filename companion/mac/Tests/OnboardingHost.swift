@@ -129,8 +129,8 @@ struct OnboardingHost {
         var local = OnboardingRecord(); local.done = true; local.path = .local
         var cloud = local; cloud.path = .chatGPT
         let legacy = OnboardingRecord.existingUser
-        func badge(_ mode: ModelInstallFixtureMode, _ record: OnboardingRecord, phone: Bool = false, running: Bool = false) -> LocalModelsBadge {
-            .from(snapshot: snapshot(mode), record: record, hasPhone: phone, localChatRunning: running)
+        func badge(_ mode: ModelInstallFixtureMode, _ record: OnboardingRecord, inkling: LocalModelState = .off, failed: Bool = false) -> LocalModelsBadge {
+            .from(snapshot: snapshot(mode), record: record, inkling: inkling, startFailed: failed)
         }
         if case .working(let percent, _) = badge(.downloading, local) {
             check(percent != nil && percent! > 0 && percent! < 100, "downloading shows how far in all")
@@ -142,15 +142,19 @@ struct OnboardingHost {
         check(badge(.idle, legacy) == .hidden && badge(.idle, cloud) == .hidden, "nothing chosen locally, nothing shown")
         check(badge(.ready, legacy) == .hidden, "an existing user is told nothing new")
         check(badge(.ready, local) == .installed, "installed with no phone is not yet chat")
-        check(badge(.ready, local, phone: true, running: true) == .ready, "ready when the local chat runs for a phone")
-        // with no phone the caller counts this Mac's own Inkling, loading or running, as the thing to chat with
-        check(badge(.stopped, local, phone: true, running: false) == .starting, "loading on this Mac with no phone: Starting…, not Installed")
+        check(badge(.ready, local, inkling: .running) == .ready, "ready when the local chat runs for a phone")
+        check(badge(.stopped, local, failed: true) == .inklingFailed, "failed launch ends the spinner")
+        check(badge(.stopped, local) == .installed, "idle is not starting")
+        check(badge(.stopped, local, inkling: .starting, failed: true) == .starting, "real retry takes priority over past failure")
+        check(badge(.ready, local, inkling: .running, failed: true) == .ready, "recovery clears the failure")
+        check(badge(.downloading, local, failed: true) == badge(.downloading, local), "download keeps progress")
+        check(badge(.stopped, local, inkling: .starting) == .starting, "loading on this Mac with no phone: Starting…, not Installed")
         check(LocalModelsBadge.installed.help == "Local models are installed on this Mac",
               "Installed shows only while nothing runs here, so it does not say running")
         var seen = local; seen.acknowledged = 1
-        check(badge(.ready, seen) == .hidden && badge(.ready, seen, phone: true, running: true) == .ready, "installed is said once; ready still to come")
+        check(badge(.ready, seen) == .hidden && badge(.ready, seen, inkling: .running) == .ready, "installed is said once; ready still to come")
         seen.acknowledged = 2
-        check(badge(.ready, seen, phone: true, running: true) == .hidden, "ready is said once")
+        check(badge(.ready, seen, inkling: .running) == .hidden, "ready is said once")
         check(LocalModelsBadge.ready.title == "Local chat is ready" && LocalModelsBadge.failed.trailing == "Needs you", "the words")
         check(LocalModelsBadge.overall(snapshot(.idle)) == nil, "nothing to measure before it starts")
         check(LocalModelsBadge.overall(snapshot(.ready)) == 1, "all here is all of it")
@@ -322,7 +326,7 @@ struct OnboardingHost {
             inklingHere.byModelID["inkling-llm"] = ModelInstallState(modelID: "inkling-llm", phase: .readyToStart)
             check(!LocalWait.resumes(record: inklingOnly, snapshot: inklingHere, support: .supported, fixture: false),
                   "Inkling here, Voice off: nothing resumes")
-            check(LocalModelsBadge.from(snapshot: inklingHere, record: inklingOnly, hasPhone: true, localChatRunning: true) == .ready,
+            check(LocalModelsBadge.from(snapshot: inklingHere, record: inklingOnly, inkling: .running) == .ready,
                   "Voice off, Inkling running: the sidebar says ready, not paused")
         }
         plan.voice = true

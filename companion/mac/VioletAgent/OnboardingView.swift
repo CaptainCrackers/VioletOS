@@ -459,10 +459,9 @@ struct SidebarModelsItem: View {
 
     private var badge: LocalModelsBadge {
         LocalModelsBadge.from(snapshot: host.modelInstallSnapshot, record: onboarding.record,
-                              // Inkling on this Mac is a chat that can be talked to, phone or no phone: Starting…
-                              // while it loads, ready once it answers, and Installed only when it does neither
-                              hasPhone: !host.tenants.isEmpty || host.macModels.inklingReady || host.macModels.inklingStarting,
-                              localChatRunning: host.tenants.values.contains { $0.canCompose } || host.macModels.inklingReady)
+                              inkling: NanoServer.inklingState,
+                              startFailed: host.macModels.inklingFailure != nil ||
+                                  host.tenants.values.contains { $0.inklingFailure != nil })
     }
 
     var body: some View {
@@ -504,6 +503,7 @@ struct SidebarModelsItem: View {
         }
         .animation(.easeOut(duration: 0.18), value: badge == .hidden)
         .onChange(of: badge) { _, now in
+            if now == .inklingFailed || now == .starting { host.log("Local models sidebar: " + (now.trailing ?? now.title)) }
             guard let words = now.announcement else { return }
             NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested,
                                  userInfo: [.announcement: words, .priority: NSAccessibilityPriorityLevel.medium.rawValue])
@@ -514,7 +514,7 @@ struct SidebarModelsItem: View {
         switch badge {
         case .working, .starting:
             AgentRing(mode: .load).frame(width: 15, height: 15)
-        case .failed:
+        case .failed, .inklingFailed:
             Image(systemName: "exclamationmark.circle.fill").font(.system(size: 12.5)).foregroundStyle(Violet.problemInk)
         case .paused:
             Image(systemName: "pause.circle").font(.system(size: 13)).foregroundStyle(Violet.inkSoft)

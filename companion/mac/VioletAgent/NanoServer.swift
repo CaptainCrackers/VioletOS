@@ -52,6 +52,12 @@ final class NanoServer {
         )
     }
 
+    /// Sidebar state for the shared runtime, including starts requested by a phone.
+    static var inklingState: LocalModelState {
+        guard let host = hosts[defaultPort] else { return .off }
+        return host.ready ? .running : (host.starting ? .starting : .off)
+    }
+
     static func liveProcessID(
         port: Int = NanoServer.defaultPort
     ) -> pid_t? {
