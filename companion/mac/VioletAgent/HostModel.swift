@@ -2090,6 +2090,9 @@ final class HostModel: ObservableObject {
             port: { [weak self] in self?.macModels.port ?? NanoServer.defaultPort })
         wirePlaces()
         watchChats()
+        // what waited when the app last quit is offered with the places as they are now (cards that ask about the
+        // handset ask only while one is paired)
+        handOffWaitingBuilds()
         // a voice assistant that is free hears what the Mac's chat has said since
         MacChat.shared.onTurnEnded = { [weak self] in self?.tenants.values.forEach { $0.chatContextChanged() } }
         if let invitation = commandInvitation { pair(invitation) }
