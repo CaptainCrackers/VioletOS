@@ -2099,6 +2099,7 @@ final class HostModel: ObservableObject {
         MacChat.shared.local = MacChat.LocalRoute(
             answers: { [weak self] in self?.macChatAnswersLocally ?? false },
             port: { [weak self] in self?.macModels.port ?? NanoServer.defaultPort })
+        VoiceChat.makeLive = MacLiveVoice.make
         wirePlaces()
         watchChats()
         // the apps that waited for Preview in the version before this one wait again (looked for once)

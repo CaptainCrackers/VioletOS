@@ -55,15 +55,49 @@ final class VoiceChat: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
     var on: Bool { phase != .off }
 
+    /// the live voice server (the phone's own voice) when its speech models are on this Mac; Dictation otherwise
+    private var live: LiveVoice?
+    /// what the live voice hears you saying now
+    @Published private(set) var liveHeard = ""
+    /// what you are saying, as whichever ears are on hear it
+    var said: String { live != nil ? liveHeard : ears.text }
+
     func start() {
         guard phase == .off else { return }
         muted = false
         problem = nil
         restarts = []
+        if startLive() { return }
         listen()
     }
 
+    /// Made by the app (MacLiveVoice.make): nil when the speech models are not on this Mac, and Dictation listens.
+    static var makeLive: (() -> LiveVoice?)?
+
+    private func startLive() -> Bool {
+        guard !rehearsing, let voice = Self.makeLive?() else { return false }
+        voice.onPhase = { [weak self, weak voice] p in
+            guard let self, let voice, self.live === voice else { return }
+            self.phase = p == .off ? .listening : p
+        }
+        voice.onHeard = { [weak self] t in self?.liveHeard = t }
+        voice.onSpoken = { [weak self] in self?.spoken += 1 }
+        voice.onFailed = { [weak self, weak voice] why in
+            guard let self, let voice, self.live === voice else { return }
+            self.live = nil
+            self.problem = why
+            self.phase = .off
+        }
+        guard voice.start() else { return false }
+        live = voice
+        phase = .listening
+        return true
+    }
+
     func end() {
+        live?.end()
+        live = nil
+        liveHeard = ""
         phase = .off
         pause?.cancel()
         waiting?.cancel()
@@ -74,6 +108,7 @@ final class VoiceChat: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     /// Stops the agent mid-sentence and listens to you.
     func interrupt() {
         guard phase == .speaking else { return }
+        if let live { live.interrupt(); return }
         mouth.stopSpeaking(at: .immediate)
         listen()
     }
@@ -94,6 +129,7 @@ final class VoiceChat: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
     func toggleMute() {
         muted.toggle()
+        if let live { live.setMuted(muted); return }
         if muted { pause?.cancel(); ears.cancel() } else if phase == .listening { ears.start() }
     }
 
@@ -150,11 +186,11 @@ final class VoiceChat: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     }
 
     /// What was said got no answer: the talk ends, and the chat shows why.
-    func unanswered() { if phase == .thinking { end() } }
+    func unanswered() { if live == nil, phase == .thinking { end() } }
 
     /// The agent's reply to what was said: spoken aloud, then it listens again.
     func reply(_ text: String) {
-        guard phase == .thinking else { return }
+        guard live == nil, phase == .thinking else { return }
         waiting?.cancel()
         problem = nil
         phase = .speaking
@@ -176,4 +212,16 @@ final class VoiceChat: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     func speechSynthesizer(_ s: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
         DispatchQueue.main.async { if self.phase == .speaking { self.listen() } }
     }
+}
+
+/// The phone's live voice run for this Mac (MacLiveVoice.swift). Phase `.off` while it starts.
+protocol LiveVoice: AnyObject {
+    var onPhase: (VoiceChat.Phase) -> Void { get set }
+    var onHeard: (String) -> Void { get set }
+    var onSpoken: () -> Void { get set }
+    var onFailed: (String) -> Void { get set }
+    func start() -> Bool
+    func end()
+    func setMuted(_ on: Bool)
+    func interrupt()
 }

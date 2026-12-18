@@ -334,7 +334,7 @@ struct Composer: View {
     }
 
     private var voiceLine: String {
-        let said = voice.ears.text
+        let said = voice.said
         if !said.isEmpty && state.items.isEmpty { return said }
         switch voice.phase {
         case .listening: return voice.muted ? "Muted · unmute to talk" : (said.isEmpty ? "Talk to \(state.agentName)" : "Pause when you’re done")
