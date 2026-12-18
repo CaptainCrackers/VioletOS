@@ -677,7 +677,7 @@ final class MacChat: ObservableObject {
         case .failure(let failure):
             // what had come stays, and one plain sentence says why it ended; what waits in line stays there
             keepLocalWords(came)
-            problem = MacLocalChatCopy.sentence(failure)
+            problem = MacLocalChatCopy.sentence(failure, macTooSmall: AppDelegate.shared.onboarding.tooSmallForLocal)
             failures += 1
             AppDelegate.shared.log("local chat on this Mac failed: \(failure)")
         }

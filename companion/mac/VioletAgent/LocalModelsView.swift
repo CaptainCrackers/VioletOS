@@ -605,6 +605,20 @@ struct LocalModelsListView: View {
 
 // MARK: - Agent & Host Wrapper Views
 
+/// The one line at the top of Settings → Models, always shown: whether the local models run on this Mac
+/// (MacGuidance.modelsPageLine, the same rules and words as setup).
+struct ModelsGuidanceLine: View {
+    @ObservedObject var host: HostModel
+
+    var body: some View {
+        Text(host.modelsGuidanceLine)
+            .font(Violet.text(12.5)).lineSpacing(2)
+            .foregroundStyle(Violet.inkSoft)
+            .fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
+    }
+}
+
 struct AgentModelDetailsView: View {
     @ObservedObject var model: AgentModel
 

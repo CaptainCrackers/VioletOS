@@ -185,6 +185,8 @@ struct MacLocalChatHost {
         wait("it is told") { asked.result != nil }
         check(asked.failure == .outOfMemory, "an error in the stream (got \(String(describing: asked.result)))")
         check(MacLocalChatCopy.sentence(.outOfMemory) == "Inkling ran out of memory on this Mac. Start it again in Settings → Models, then send again.", "the sentence")
+        check(MacLocalChatCopy.sentence(.outOfMemory, macTooSmall: true) == "Inkling ran out of memory: this Mac has less than the local models need. Use ChatGPT here.",
+              "under the memory floor, starting it again is not offered")
     }
 
     static func serverGoesAway(_ server: FakeInkling) {

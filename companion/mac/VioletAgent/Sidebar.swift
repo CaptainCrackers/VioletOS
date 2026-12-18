@@ -1456,6 +1456,8 @@ private struct SettingsPage: View {
                             .font(Violet.display(34)).tracking(-0.34).foregroundStyle(Violet.ink)
                             .accessibilityAddTraits(.isHeader)
                         if section == .models {
+                            // under the title, before anything can be installed: does this Mac run them
+                            ModelsGuidanceLine(host: AppDelegate.shared).padding(.top, -14)
                             cloudModels
                             localModels
                         } else {
