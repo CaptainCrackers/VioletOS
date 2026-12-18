@@ -18,9 +18,17 @@ LIFE = 300  # seconds a question stays open
 ON_THE_MAC_WHY = "In the Mac chat an app is shared with its Share key, not by this tool. Nothing was shared."
 ON_THE_MAC = "Press More, then Share to the Store, on the app's card."
 
-YES = {"yes", "yeah", "yep", "yup", "sure", "ok", "okay", "please", "share", "publish", "confirm", "confirmed",
-       "absolutely", "definitely", "certainly", "affirmative", "correct", "right", "fine", "go", "do"}
+# A yes is a short turn that is mainly an affirmation: it begins with one of these, or is one of the phrases below,
+# and asks nothing back. Words like "do", "please", "go" or "right" on their own are in ordinary questions too
+# ("What do you mean?", "Tell me more first, please"), so they are no yes there.
+FIRST = {"yes", "yeah", "yep", "yup", "sure", "ok", "okay", "absolutely", "definitely", "certainly", "confirm",
+         "confirmed", "affirmative", "correct"}
+PHRASES = (("please",), ("please", "do"), ("please", "share"), ("please", "publish"), ("do", "it"), ("go", "ahead"),
+           ("go", "for", "it"), ("share", "it"), ("publish", "it"))
+MOST_WORDS = 6
 NO = {"no", "nope", "nah", "not", "don't", "dont", "never", "cancel", "stop", "wait", "later", "hold", "private"}
+# a turn with one of these asks something back, or answers with a condition
+ASKS = {"what", "why", "how", "who", "when", "where", "which", "but", "if", "more", "mean", "first", "explain", "tell"}
 
 
 @dataclass(frozen=True)
@@ -33,8 +41,11 @@ class Asked:
 
 
 def said_yes(words):
-    said = set(re.findall(r"[a-z']+", str(words).lower().replace("\u2019", "'")))
-    return bool(said & YES) and not said & NO
+    text = str(words).lower().replace("\u2019", "'")
+    said = re.findall(r"[a-z']+", text)
+    if not said or len(said) > MOST_WORDS or "?" in text or set(said) & (NO | ASKS):
+        return False
+    return said[0] in FIRST or any(tuple(said[:len(p)]) == p for p in PHRASES)
 
 
 def answered(asked, app, here, turn, words, now=None):
