@@ -87,7 +87,8 @@ pub struct Out {
     pub id: String,
     pub mid: String,
     pub text: String,
-    /// Its chat was made on this phone.
+    /// Its chat was made on this phone and the Mac does not list it yet: the line says so (`new`),
+    /// whatever chat is made here after it, so the Mac can make the chat when it takes the line.
     pub new: bool,
     /// The Mac's sentence when it refused it.
     pub error: String,
@@ -361,6 +362,13 @@ impl Chats {
             self.made = None;
             self.made_on_mac = false;
         }
+        // a chat the Mac lists is the Mac's: its lines no longer make it
+        let listed: Vec<bool> = self.outbox.iter().map(|o| self.listed(&o.id).is_some()).collect();
+        for (o, listed) in self.outbox.iter_mut().zip(listed) {
+            if listed {
+                o.new = false;
+            }
+        }
         // a chat no longer listed goes, unless a line typed here still waits for it (or it was
         // just made here)
         let keep: Vec<bool> = self.held.iter().map(|h| self.keeps(&h.id)).collect();
@@ -527,8 +535,10 @@ impl Chats {
     }
 
     fn say_of(&self, o: &Out) -> Value {
-        // (`new` only until the Mac has taken a line of a chat made here, or lists it)
-        let new = o.new && self.made.as_deref() == Some(o.id.as_str()) && !self.made_on_mac;
+        // (`new` until the Mac lists the chat, kept on each line: a New chat pressed again meanwhile
+        // takes nothing from the lines of the one before, and the Mac takes `new` on a chat it has as
+        // an ordinary line)
+        let new = o.new;
         let mut say = json!({"t": "chat_say", "id": o.id, "mid": o.mid, "text": o.text});
         if new {
             say["new"] = true.into();
@@ -572,7 +582,7 @@ impl Chats {
             Some(id) => id.to_string(),
             None => self.new_chat(),
         };
-        let new = self.made.as_deref() == Some(id.as_str());
+        let new = self.made.as_deref() == Some(id.as_str()) || self.outbox.iter().any(|o| o.id == id && o.new);
         self.outbox.push(Out { id, mid: hex16(), text: text.into(), new, error: String::new(), sent: false });
         Ok(())
     }
@@ -761,10 +771,17 @@ mod tests {
         assert_eq!(c.next_say(), None);
         assert_eq!(c.awaited(), Some(say.clone()));
         c.on_said(&json!({"t": "chat_said", "id": id, "mid": mid, "status": "ok"}));
-        // the Mac holds the chat now: the next line is not a new chat's
+        // until the Mac lists the chat its lines still say they make it (the Mac takes `new` on a chat it
+        // has as an ordinary line, and a line it took may yet not be sent)
+        let say = c.next_say().unwrap();
+        assert_eq!((say["text"].as_str(), say["new"].as_bool()), (Some("second"), Some(true)));
+        c.on_said(&json!({"t": "chat_said", "id": id, "mid": say["mid"], "status": "ok"}));
+        // listed, the Mac holds the chat: the next line is not a new chat's
+        c.on_list(&list(&id, &[(&id, 1, 0)]));
+        c.say("third").unwrap();
         let say = c.next_say().unwrap();
         assert_eq!(say.get("new"), None);
-        assert_eq!(say["text"], "second");
+        assert_eq!(say["text"], "third");
     }
 
     #[test]
@@ -962,6 +979,36 @@ mod tests {
         c.on_list(&list(&id, &[(&id, 1, 0), (A, 0, 0)]));
         assert_eq!(c.made, None);
         assert_ne!(c.new_chat(), id);
+    }
+
+    #[test]
+    fn a_new_chat_s_first_line_still_makes_it_after_another_new_chat() {
+        let mut c = Chats::default();
+        c.on_list(&list(A, &[(A, 0, 0)]));
+        // the Mac is away: a new chat and its line, then another new chat and its line
+        let first = c.new_chat();
+        c.say("make me a timer app").unwrap();
+        let second = c.new_chat();
+        assert_ne!(first, second);
+        c.say("a second line").unwrap();
+        // back: each first line says that it makes its chat
+        let say = c.next_say().unwrap();
+        assert_eq!((say["id"].as_str(), say["new"].as_bool()), (Some(first.as_str()), Some(true)));
+        c.on_said(&json!({"t": "chat_said", "mid": say["mid"], "status": "error", "error": "Your Mac is answering in another chat."}));
+        let say = c.next_say().unwrap();
+        assert_eq!((say["id"].as_str(), say["new"].as_bool()), (Some(second.as_str()), Some(true)));
+        c.on_said(&json!({"t": "chat_said", "mid": say["mid"], "status": "ok"}));
+        // tapped again later, the refused line still makes its chat
+        let failed = c.outbox.iter().find(|o| o.id == first).unwrap().mid.clone();
+        c.send_again(&failed);
+        let say = c.next_say().unwrap();
+        assert_eq!((say["mid"].as_str(), say["new"].as_bool()), (Some(failed.as_str()), Some(true)));
+        // once the Mac lists a chat, its lines are ordinary ones
+        c.on_said(&json!({"t": "chat_said", "mid": failed, "status": "ok"}));
+        c.on_list(&list(&first, &[(&first, 1, 0), (&second, 1, 0), (A, 0, 0)]));
+        c.session_began();
+        assert!(c.outbox.iter().all(|o| !o.new));
+        assert_eq!(c.next_say().unwrap().get("new"), None);
     }
 
     #[test]
