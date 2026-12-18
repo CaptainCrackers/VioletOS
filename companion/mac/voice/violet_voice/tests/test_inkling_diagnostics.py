@@ -260,3 +260,7 @@ class SpokenReplyTests(unittest.TestCase):
         # what the client was already sent is not sent again at the end
         events = list(adapter.base.sse_events(result))
         self.assertFalse(any("content" in e["choices"][0]["delta"] for e in events))
+
+
+if __name__ == "__main__":
+    unittest.main()
