@@ -197,7 +197,7 @@ impl OsInstall {
         let from = field(&info, "running").ok_or("This phone has only one system slot")?;
         let mut whole = manifest.clone();
         whole.resize(SECTOR, 0);
-        phone.stage(&whole).map_err(|e| format!("The phone could not store the build. {e}"))?;
+        phone.stage(&whole).map_err(|e| crate::pull::unnumbered(&format!("The phone could not store the build. {e}")))?;
         if !phone.sys("update manifest").starts_with("ok") {
             return Err(refusal(Some(8)).into());
         }
@@ -342,7 +342,7 @@ impl OsInstall {
     fn pull(&mut self, now: Instant, link: Link, phone: &mut dyn Phone) -> Result<(), String> {
         while self.wants.front().is_some_and(Want::whole) {
             let w = self.wants.pop_front().unwrap();
-            phone.stage(&w.data).map_err(|e| format!("The phone could not store the build. {e}"))?;
+            phone.stage(&w.data).map_err(|e| crate::pull::unnumbered(&format!("The phone could not store the build. {e}")))?;
             if !phone.sys(&format!("update write {}", w.first)).starts_with("ok") {
                 return Err(refusal(Some(8)).into());
             }
@@ -1026,6 +1026,8 @@ impl crate::Agent {
         if let Some(held) = self.staged_offer.take() {
             self.next_offer.get_or_insert(held);
         }
+        // (Home takes a setting without its file for an offer that ended, mac_offer.rs `joined`)
+        card.persist_tmp();
         self.offer_pub = Some(card.compact_setting());
         self.staged_offer = Some(card);
     }
@@ -1041,7 +1043,9 @@ impl crate::Agent {
         // (an app or overlay that stopped while it was away: main.rs `stop_install`)
         self.tell_install_failed();
         // (or that the owner asked for while it was away, or just before the link went)
-        self.say_accepted_again();
+        if !self.accept_waiting() {
+            self.say_accepted_again();
+        }
         // (a tap while the Mac was away never reached it; `again`: one that did counts once)
         let tapped = self.staged_offer.as_ref().filter(|o| o.raw_kind == "os_full" && o.accepted && o.state == "building" && self.os_install.is_none());
         if let Some(o) = tapped {

@@ -1316,7 +1316,7 @@ impl Agent {
         println!("agent: install {} -> {r} in {ms} ms", i.name);
         let restart = self.installed_program(&i.name, &i.title, &r, package);
         let ok = r.starts_with("ok");
-        let error = r.strip_prefix("error ").unwrap_or("").to_string();
+        let error = pull::plain(r.strip_prefix("error ").unwrap_or(""));
         self.send_json_sure(json!({"t": "installed", "name": i.name, "request": i.request, "ok": ok, "error": error, "ms": ms, "restart": restart}));
         if ok {
             self.poll_twin(true);
@@ -1821,7 +1821,7 @@ impl Agent {
     /// A whole system has its own way (os_install.rs).
     fn stop_install(&mut self, why: &str) {
         // (a pulled one only waits for the Mac: pull.rs)
-        let Some(cur) = self.staged_offer.as_mut().filter(|o| o.state == "installing" && o.raw_kind != "os_full" && o.pull.is_none()) else { return };
+        let Some(cur) = self.staged_offer.as_mut().filter(|o| o.state == "installing" && o.raw_kind != "os_full" && o.pull.is_none() && !o.waits_for_link()) else { return };
         println!("agent: offer {}: {why}", cur.offer_id);
         cur.state = "failed".into();
         cur.pct = 0;
@@ -1847,6 +1847,8 @@ impl Agent {
     pub(crate) fn clear_staged_offer(&mut self) {
         self.drop_pull();
         self.staged_offer = None;
+        // (Home's card goes by the setting: it is taken down before the files it is read with)
+        let _ = (self.sys_hook)(&format!("set {OFFER_KEY} -"));
         StagedOffer::clear_files();
         self.offer_pub = Some("-".into());
         if let Some(next) = self.next_offer.take() {
@@ -1872,6 +1874,10 @@ impl Agent {
         }
         if offer.pull.is_some() {
             return self.accept_pull();
+        }
+        // (no Mac hears it now: the card waits for the connection, pull.rs)
+        if self.session.is_none() && offer.raw_kind != "os_full" && offer.state != "building" {
+            return self.accept_later();
         }
         if as_try && !offer.can_try {
             // (not installed for good instead)
@@ -2120,6 +2126,7 @@ impl Agent {
 
         let fail = |this: &mut Self, err: String| {
             println!("agent: overlay_install {name} rejected: {err}");
+            let err = pull::plain(&err);
             if let Some(cur) = this.staged_offer.as_mut() {
                 if offer_id.is_empty() || cur.offer_id == offer_id || cur.kind == "os" {
                     cur.state = "failed".into();
@@ -2294,7 +2301,7 @@ impl Agent {
         } else {
             let _ = std::fs::remove_file(&ov.stage_path);
             violet::faceplate::feel::haptic("error");
-            let err = resp.strip_prefix("error ").unwrap_or(&resp).trim().to_string();
+            let err = pull::plain(resp.strip_prefix("error ").unwrap_or(&resp));
             if let Some(cur) = self.staged_offer.as_mut() {
                 if ov.offer_id.is_empty() || cur.offer_id == ov.offer_id || cur.kind == "os" {
                     cur.state = "failed".into();
@@ -4755,6 +4762,7 @@ impl StagedOffer {
             "try": self.as_try,
             "tell_failed": self.tell_failed,
             "pull": self.pull.as_ref().map(pull::Card::to_json),
+            "waits": self.waits_for_link(),
             "listed": self.listed,
         })
     }

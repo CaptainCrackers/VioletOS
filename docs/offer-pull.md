@@ -122,7 +122,9 @@ new item, an item removed, an overlay finishing its build, a build failing, or a
   - It writes only a `0x36` piece whose sha prefix matches and whose offset equals `have`. Anything
     else is ignored.
   - It asks again from `have` after 15 s with no piece.
-  - When the link goes, the pull pauses and the card says "Waiting for your Mac…" with the same pct.
+  - When the link goes, the pull pauses and the card says "Waiting for the connection…" with the same pct
+    (the phone cannot tell whose side is away). A card a Mac pushed says the same when the owner asks for it
+    while no session is up: the phone sends `accept_offer` once one is (pull.rs `accept_later`, `accept_waiting`).
     It is not a failure. At the next hello, the pull goes on from `have`.
   - When the Agent restarts, `hydrate_offer` keeps an accepted card and its file, and the pull goes on
     at the next session.

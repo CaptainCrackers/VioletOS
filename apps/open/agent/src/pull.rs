@@ -28,7 +28,11 @@ const MAX_APP: u64 = 8 << 20;
 pub const DAMAGED: &str = "It arrived damaged";
 pub const GONE: &str = "Your Mac no longer has this. Send it again from your Mac.";
 pub const NOT_APPROVED: &str = "Not approved on this phone";
-pub const WAITING: &str = "Waiting for your Mac…";
+/// The card of an item the owner asked for while no session is up. The phone cannot tell whose side
+/// is away (its own Wi-Fi, the relay, the Mac), so it names none, as `LINK_LOST` does.
+pub const WAITING: &str = "Waiting for the connection…";
+/// The phone could not keep an app for lack of room (`plain`).
+pub const OUT_OF_ROOM: &str = "Your phone is out of room. Remove an app, then try again.";
 /// The owner's approval of the Mac's key cannot be asked for now (the phone is locked, asleep or
 /// showing something else of the system's).
 pub const UNLOCK: &str = "Unlock to approve your Mac";
@@ -37,6 +41,29 @@ pub const UNREADABLE: &str = "This came in a form this phone cannot read";
 const NOT_BUILT: &str = "Your Mac could not build it";
 /// An overlay's apply was begun, and the runtime does not run it.
 pub const INTERRUPTED: &str = "Stopped before it was installed";
+
+/// Why something failed, as the card and the Mac are told it: a lack of room in the owner's words,
+/// and never the system's number for an error ("No space left on device (os error 28)").
+pub fn plain(why: &str) -> String {
+    let why = why.trim();
+    if why.contains("(os error 28)") || why.contains("No space left on device") {
+        return OUT_OF_ROOM.into();
+    }
+    unnumbered(why)
+}
+
+/// `why` without the system's number for an error: its words stay.
+pub fn unnumbered(why: &str) -> String {
+    let mut said = String::new();
+    let mut rest = why;
+    while let Some(at) = rest.find("(os error ") {
+        let Some(end) = rest[at..].find(')') else { break };
+        said.push_str(rest[..at].trim_end());
+        rest = &rest[at + end + 1..];
+    }
+    said.push_str(rest);
+    said
+}
 
 /// The files of a pull, the Agent's own (/data/agent.*), and where an app is put for `install`.
 pub struct Files {
@@ -335,6 +362,14 @@ fn status(offer_id: &str, state: &str, pct: u8, message: &str, gen: Option<u64>)
     said
 }
 
+impl crate::StagedOffer {
+    /// A card a Mac pushed that the owner asked for while no session was up (`accept_later`): the
+    /// Mac has not heard the yes. It is not an install the link dropped under (`stop_install`).
+    pub(crate) fn waits_for_link(&self) -> bool {
+        self.pull.is_none() && self.raw_kind != "os_full" && self.accepted && self.state == "installing" && self.pct == 0 && self.summary == WAITING
+    }
+}
+
 impl crate::Agent {
     /// `offer_list`: what the Mac publishes to this phone now. The card follows it.
     pub(crate) fn receive_offer_list(&mut self, v: &Value) {
@@ -546,6 +581,40 @@ impl crate::Agent {
         self.step_pull(Instant::now());
     }
 
+    /// Home → Agent `offer_accept` of a card a Mac pushed, while no session is up: nobody hears the
+    /// yes now, so the card waits for the connection (not "Installing…", which nothing is) and the
+    /// yes is said once a session is up (`accept_waiting`).
+    pub(crate) fn accept_later(&mut self) {
+        let Some(cur) = self.staged_offer.as_mut() else { return };
+        cur.accepted = true;
+        cur.as_try = false;
+        cur.state = "installing".into();
+        cur.pct = 0;
+        cur.summary = WAITING.into();
+        // (a failure the Mac has not heard of is over: the owner asked again)
+        cur.tell_failed = false;
+        cur.persist();
+        println!("agent: accept_offer {} ({}): waits for the connection", cur.offer_id, cur.raw_kind);
+        self.offer_pub = Some(cur.compact_setting());
+    }
+
+    /// A session is up: the yes the owner gave while there was none is said now. True when it was.
+    pub(crate) fn accept_waiting(&mut self) -> bool {
+        if self.session.is_none() {
+            return false;
+        }
+        let Some(cur) = self.staged_offer.as_mut().filter(|o| o.waits_for_link()) else { return false };
+        cur.summary.clear();
+        cur.persist();
+        println!("agent: accept_offer {} ({}), now that the connection is back", cur.offer_id, cur.raw_kind);
+        let accept = json!({"t": "accept_offer", "offer_id": cur.offer_id, "kind": cur.raw_kind, "target_name": cur.target_name});
+        let said = json!({"t": "offer_status", "offer_id": cur.offer_id, "state": "installing", "pct": 0});
+        self.offer_pub = Some(cur.compact_setting());
+        self.send_json(accept);
+        self.send_json(said);
+        true
+    }
+
     /// On every pass of the loop, and whenever something of the card changed: an accepted card
     /// with a blob is pulled, and installed once it is all here.
     pub(crate) fn step_pull(&mut self, now: Instant) {
@@ -687,7 +756,7 @@ impl crate::Agent {
         match t.piece(body, now) {
             Ok(true) => self.step_pull(now),
             Ok(false) => {}
-            Err(e) => self.pull_failed(&format!("The phone could not keep it: {e}")),
+            Err(e) => self.pull_failed(&plain(&format!("The phone could not keep it: {e}"))),
         }
     }
 
@@ -728,7 +797,7 @@ impl crate::Agent {
             self.remember_done(&offer.offer_id, "installed", "", gen);
             self.poll_twin(true);
         } else {
-            let why = answer.strip_prefix("error ").unwrap_or(&answer).trim().to_string();
+            let why = plain(answer.strip_prefix("error ").unwrap_or(&answer));
             self.pull_failed(&why);
         }
         self.dirty = true;
@@ -1953,6 +2022,152 @@ mod tests {
         assert!(c.pull.transfer.is_none());
         c.on_record(&piece(&sha, 300, &bytes[300..]));
         assert!(!std::path::Path::new(&own).exists());
+    }
+
+    /// (17 Dec, a Moto G Play 2024 on 21, the Mac a 1.3.9 that pushes and was closed: a tap on its
+    /// failed card sent the yes into nothing, and Home said "Installing…" over an empty bar for more
+    /// than two minutes, also once the Mac was back.) No session: the card waits for the connection,
+    /// through a link that drops again and an Agent that starts again, and the Mac hears the yes
+    /// once, without `again` (which it takes only for an offer it has not answered), when one is up.
+    #[test]
+    fn a_yes_while_no_mac_is_connected_waits_and_is_said_when_one_is() {
+        assert_eq!(WAITING, "Waiting for the connection…");
+        for (kind, home, failed_first) in [("app", "app", true), ("os_overlay", "os", false), ("app", "app", false)] {
+            let (mut a, rx, mut mac_s, _, _, _) = connected_agent();
+            a.overlay_stage_path = std::env::temp_dir().join(format!("agent-overlay-waits-{kind}-{}.stage", std::process::id())).display().to_string();
+            a.on_json(json!({"t": "staged_offer", "offer_id": "P1", "kind": kind, "target_name": "dots", "title": "Dots", "summary": "Little dots"}));
+            if failed_first {
+                // (a first try the link dropped under: the card says it failed)
+                a.handle_agent_cmd("offer_accept");
+                a.on_net(link::Net::PeerDown);
+                assert_eq!(a.offer_pub.clone().unwrap(), format!("{home}|failed|0|Dots"));
+            } else {
+                a.on_net(link::Net::PeerDown);
+            }
+            let _ = drain_json(&rx, &mut mac_s);
+            assert!(a.session.is_none());
+
+            a.handle_agent_cmd("offer_accept");
+            let cur = a.staged_offer.as_ref().unwrap();
+            assert_eq!((cur.state.as_str(), cur.pct, cur.summary.as_str(), cur.accepted, cur.tell_failed), ("installing", 0, WAITING, true, false), "{kind}");
+            assert!(cur.waits_for_link() && cur.to_json()["waits"] == true, "Home is told it waits: {kind}");
+            // the link drops again, the relay too: it still only waits
+            a.on_net(link::Net::PeerDown);
+            a.on_net(link::Net::Lost("socket reset".into()));
+            assert!(a.staged_offer.as_ref().unwrap().waits_for_link(), "{kind}");
+            // and an Agent that starts again keeps it so
+            let kept = crate::StagedOffer::from_json(&a.staged_offer.as_ref().unwrap().to_json(), "").unwrap();
+            let mut again = crate::test_agent();
+            again.overlay_stage_path = a.overlay_stage_path.clone();
+            again.hydrate_offer(Some(kept));
+            assert!(again.staged_offer.as_ref().unwrap().waits_for_link(), "{kind}");
+            assert_eq!(again.offer_pub.clone().unwrap(), format!("{home}|installing|0|Dots"));
+
+            // back: the Mac hears the yes, once, and nothing of a failure
+            let (phone_s, mut mac_s, _, _) = paired_sessions();
+            a.session = Some(phone_s);
+            a.os_session();
+            let said = drain_json(&rx, &mut mac_s);
+            let yes: Vec<_> = said.iter().filter(|m| m["t"] == "accept_offer").collect();
+            assert_eq!(yes.len(), 1, "{kind}: {said:?}");
+            assert_eq!((yes[0]["offer_id"].as_str(), yes[0]["kind"].as_str(), yes[0]["again"].is_null()), (Some("P1"), Some(kind), true));
+            assert_eq!(states(&said, "P1"), ["installing"], "{kind}");
+            let cur = a.staged_offer.as_ref().unwrap();
+            assert_eq!((cur.state.as_str(), cur.summary.as_str(), cur.waits_for_link(), cur.to_json()["waits"] == false), ("installing", "", false, true));
+            if kind == "app" {
+                // (an app is sent at once: nothing more is said at the next hello, and what comes is installed)
+                a.os_session();
+                assert!(drain_json(&rx, &mut mac_s).iter().all(|m| m["t"] != "accept_offer"));
+                a.on_json(json!({"t": "install", "name": "dots", "request": "P1", "size": 100}));
+                assert_eq!(a.offer_pub.as_deref(), Some("app|installing|20|Dots"));
+                // from here a link that goes is an install that failed, as before
+                a.on_net(link::Net::PeerDown);
+                assert_eq!(a.offer_pub.as_deref(), Some("app|failed|0|Dots"));
+            }
+            let _ = std::fs::remove_file(&a.overlay_stage_path);
+        }
+        // With a Mac connected a yes is said at once, as before.
+        let (mut b, rx, mut mac_s, _, _, _) = connected_agent();
+        b.on_json(json!({"t": "staged_offer", "offer_id": "P2", "kind": "app", "target_name": "dots", "title": "Dots"}));
+        b.handle_agent_cmd("offer_accept");
+        assert!(drain_json(&rx, &mut mac_s).iter().any(|m| m["t"] == "accept_offer" && m["offer_id"] == "P2"));
+        assert!(!b.staged_offer.as_ref().unwrap().waits_for_link());
+    }
+
+    /// (17 Dec: the card said "No space left on device (os error 28)", and so did the Mac.) A lack of
+    /// room is said in the owner's words on the card and to the Mac, for a pulled app and a pushed
+    /// one; no failure carries the system's number for it.
+    #[test]
+    fn out_of_room_is_said_in_plain_words_to_the_card_and_the_mac() {
+        assert_eq!(OUT_OF_ROOM, "Your phone is out of room. Remove an app, then try again.");
+        for raw in ["No space left on device (os error 28)", "The phone could not keep it: No space left on device (os error 28)", " No space left on device "] {
+            assert_eq!(plain(raw), OUT_OF_ROOM, "{raw}");
+        }
+        assert_eq!(plain("Permission denied (os error 13)"), "Permission denied");
+        assert_eq!(plain("The phone could not keep it: Input/output error (os error 5)"), "The phone could not keep it: Input/output error");
+        assert_eq!(unnumbered("The phone could not store the build. No space left on device (os error 28)"), "The phone could not store the build. No space left on device");
+        for same in [DAMAGED, GONE, "bad name", "the program arrived damaged (10 of 20 bytes)"] {
+            assert_eq!(plain(same), same);
+        }
+        let full = |a: &mut Agent| a.sys_hook = Box::new(|cmd| if cmd.starts_with("install ") { "error No space left on device (os error 28)\n".into() } else { "ok\n".into() });
+        let numbered = |said: &[Value]| said.iter().any(|m| m.to_string().contains("os error"));
+
+        // pulled
+        let (mut a, rx, mut mac_s, _, _, _) = connected_agent();
+        full(&mut a);
+        let bytes = data(1000);
+        let (sha, blob) = blob_of(&bytes);
+        a.on_json(list(&[item("A1", "app", Some(blob))]));
+        a.handle_agent_cmd("offer_accept");
+        let said = serve(&mut a, &rx, &mut mac_s, &bytes, &sha);
+        let cur = a.staged_offer.as_ref().unwrap();
+        assert_eq!((cur.state.as_str(), cur.summary.as_str(), card(&a).message.as_str()), ("failed", OUT_OF_ROOM, OUT_OF_ROOM));
+        let failed = said.iter().rfind(|m| m["t"] == "offer_status" && m["state"] == "failed").expect("the Mac hears it");
+        assert_eq!(failed["message"], OUT_OF_ROOM);
+        assert!(!numbered(&said), "{said:?}");
+
+        // pushed
+        let (mut b, rx, mut mac_s, _, _, _) = connected_agent();
+        full(&mut b);
+        b.on_json(json!({"t": "staged_offer", "offer_id": "P1", "kind": "app", "target_name": "dots", "title": "Dots"}));
+        b.handle_agent_cmd("offer_accept");
+        let program = data(300);
+        b.on_json(json!({"t": "install", "name": "dots", "title": "Dots", "request": "P1", "size": program.len(), "sha256": secure::hex(&secure::sha256(&[&program]))}));
+        let mut rec = vec![0x30u8, 0, 0, 0, 0];
+        rec.extend_from_slice(&program);
+        b.on_record(&rec);
+        b.on_json(json!({"t": "install_end"}));
+        let said = drain_json(&rx, &mut mac_s);
+        let cur = b.staged_offer.as_ref().unwrap();
+        assert_eq!((cur.state.as_str(), cur.summary.as_str()), ("failed", OUT_OF_ROOM));
+        assert!(said.iter().any(|m| m["t"] == "installed" && m["ok"] == false && m["error"] == OUT_OF_ROOM), "{said:?}");
+        assert!(said.iter().any(|m| m["t"] == "offer_status" && m["state"] == "failed" && m["message"] == OUT_OF_ROOM), "{said:?}");
+        assert!(!numbered(&said), "{said:?}");
+    }
+
+    /// (17 Dec: "pd" was on Home and its card still said "Installing… 89%", with no Mac's name.)
+    /// Home reads the card from the setting and the offer's file. An item that ended takes the
+    /// setting down as it ends, before its file goes, not at the end of the Agent's pass.
+    #[test]
+    fn an_installed_item_takes_its_setting_down_before_its_file() {
+        let (mut a, rx, mut mac_s, _, _, _) = connected_agent();
+        let (cmds, _) = installing(&mut a);
+        let bytes = data(1000);
+        let (sha, blob) = blob_of(&bytes);
+        a.on_json(list(&[item("A1", "app", Some(blob))]));
+        a.handle_agent_cmd("offer_accept");
+        let _ = serve(&mut a, &rx, &mut mac_s, &bytes, &sha);
+        assert!(a.staged_offer.is_none(), "installed");
+        let cmds = cmds.lock().unwrap().clone();
+        let at = |what: &str| cmds.iter().position(|c| c == what).unwrap_or_else(|| panic!("{what} not asked: {cmds:?}"));
+        assert!(at("install dots Dots") < at("set agent.offer -"), "{cmds:?}");
+        assert_eq!(a.offer_pub.as_deref(), Some("-"));
+        // (and so does one the owner put away)
+        let (mut b, _rx, _mac_s, _, _, _) = connected_agent();
+        let (cmds, _) = installing(&mut b);
+        b.on_json(json!({"t": "staged_offer", "offer_id": "P1", "kind": "app", "target_name": "dots", "title": "Dots"}));
+        b.handle_agent_cmd("offer_dismiss");
+        assert!(cmds.lock().unwrap().iter().any(|c| c == "set agent.offer -"));
     }
 
     #[test]

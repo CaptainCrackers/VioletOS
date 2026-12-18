@@ -90,9 +90,12 @@ pub struct Offer {
     /// The owner asked for that.
     pub as_try: bool,
     /// An app or overlay the phone pulls from the Mac's list (the Agent's pull.rs): while it
-    /// installs, its summary is only what it waits for ("Waiting for your Mac…", "Unlock to
+    /// installs, its summary is only what it waits for ("Waiting for the connection…", "Unlock to
     /// approve your Mac"), not what the item is.
     pub pulled: bool,
+    /// One a Mac pushed that the owner asked for while no Mac heard it (the Agent's pull.rs
+    /// `accept_later`): its summary is what it waits for too.
+    pub waits: bool,
 }
 
 /// What a tap on the card does.
@@ -222,6 +225,7 @@ impl Offer {
             can_try: false,
             as_try: false,
             pulled: false,
+            waits: false,
         })
     }
 
@@ -256,17 +260,26 @@ impl Offer {
         self.can_try = self.whole && v["can_try"] == true;
         self.as_try = v["try"] == true;
         self.pulled = v["pull"].is_object();
+        self.waits = v["waits"] == true;
         self
     }
 
     /// Read the active offer from `agent.offer` + `/tmp/.agent-offer.json`.
     pub fn read() -> Option<Self> {
-        let raw = violet::sys("get agent.offer");
-        let parsed = Self::parse_setting(&raw)?;
-        if let Ok(json) = std::fs::read_to_string(OFFER_TMP_PATH) {
-            Some(parsed.merge_tmp_json(&json))
-        } else {
-            Some(parsed)
+        Self::joined(&violet::sys("get agent.offer"), std::fs::read_to_string(OFFER_TMP_PATH))
+    }
+
+    /// The offer the Agent's two records tell together. It writes the file before it names an offer
+    /// in the setting and takes the setting down before the file (its `clear_staged_offer`), so a
+    /// setting that still names an offer whose file is gone is one the Agent has ended: no card.
+    /// (17 Dec: such a card stood at "Installing… 89%" with no Mac's name for over 80 s after its
+    /// app was on Home.) A file that cannot be read for another reason leaves the setting's card.
+    fn joined(setting: &str, file: std::io::Result<String>) -> Option<Self> {
+        let parsed = Self::parse_setting(setting)?;
+        match file {
+            Ok(json) => Some(parsed.merge_tmp_json(&json)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => Some(parsed),
         }
     }
 
@@ -311,7 +324,7 @@ impl Offer {
                 }
             }
             OfferState::Installing(pct) => {
-                if (self.whole || self.pulled) && !self.summary.is_empty() {
+                if (self.whole || self.pulled || self.waits) && !self.summary.is_empty() {
                     self.summary.clone()
                 } else if pct > 0 {
                     format!("Installing\u{2026} {pct}%")
@@ -349,7 +362,9 @@ impl Offer {
     /// line cannot hold ("Failed · The connection was lost" / "before it finished"). Nothing is cut.
     fn lines(&self, f: &Typography, w: f32) -> Vec<String> {
         let fits = |s: &str| f.width(sub_style(), s) <= w;
-        if self.state == OfferState::Failed && !self.summary.is_empty() && self.reason_line(fits).is_none() {
+        // (an app's card has no sheet to say the rest: all of it on two lines before its first sentence alone on one)
+        let whole_first = self.tap() != Tap::Sheet && !fits(&self.subtitle()) && !fits(&self.summary);
+        if self.state == OfferState::Failed && !self.summary.is_empty() && (whole_first || self.reason_line(fits).is_none()) {
             let two = parts::wrap(f, sub_style(), &self.subtitle(), w);
             if two.len() == 2 && two.iter().all(|l| fits(l)) {
                 return two;
@@ -1030,7 +1045,7 @@ mod tests {
         let said: Vec<&str> = code.flat_map(|l| l.split('"').skip(1).step_by(2)).filter(|s| s.starts_with(char::is_uppercase) && s.contains(' ')).collect();
         assert!(said.len() > 20 && said.contains(&"The build was not allowed"));
         for s in said {
-            o.summary = s.replace("{e}", "No space left on device (os error 28)");
+            o.summary = s.replace("{e}", "No space left on device");
             let line = o.line(fits);
             assert!(fits(&line) && !line.contains("Tap to see why"), "{s}: {line}");
             assert_eq!(set(&o).join(" "), o.summary, "the sheet has all of it");
@@ -1135,12 +1150,85 @@ mod tests {
             line
         };
         // (the Agent's pull.rs `WAITING` and `UNLOCK`)
-        for waits in ["Waiting for your Mac\u{2026}", "Unlock to approve your Mac"] {
+        for waits in ["Waiting for the connection\u{2026}", "Unlock to approve your Mac"] {
             assert_eq!(card(true, waits), waits);
         }
         assert_eq!(card(true, ""), "Installing\u{2026} 40%");
         assert_eq!(card(false, "Little figures on the lock screen"), "Installing\u{2026} 40%");
         let _ = show(None);
+    }
+
+    /// (17 Dec, a Moto G Play 2024 on 21: "pd" was on Home, and its card stood at "Installing… 89%"
+    /// under "FROM YOUR MAC" with no Mac's name for over 80 s.) That card is the setting read without
+    /// its file: the Agent had ended the offer and removed the file, and the setting still named it.
+    #[test]
+    fn a_card_whose_file_the_agent_removed_is_gone() {
+        let file = serde_json::json!({"offer_id": "o1", "mac_name": "Big\u{2019}s Mac Studio", "raw_kind": "app", "accepted": true, "pull": {"phase": "downloading"}}).to_string();
+        let gone = || Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        let on = Offer::joined("app|installing|89|pd", Ok(file.clone())).unwrap();
+        assert_eq!((on.eyebrow(), on.subtitle()), ("FROM YOUR MAC \u{00B7} BIG\u{2019}S MAC STUDIO".into(), "Installing\u{2026} 89%".into()));
+        assert_eq!(Offer::joined("app|installing|89|pd", gone()), None, "ended: no card with half of what it says");
+        for setting in ["app|ready|0|pd", "app|failed|0|pd", "os|installing|40|My~system", "os|restart_ready|100|My~system"] {
+            assert_eq!(Offer::joined(setting, gone()), None, "{setting}");
+        }
+        // no offer is none, whatever is left of a file
+        assert_eq!((Offer::joined("-", Ok(file.clone())), Offer::joined("", gone())), (None, None));
+        // a file that is there and cannot be read (the Agent is writing it) leaves the card: it does not blink
+        let busy = Offer::joined("app|installing|89|pd", Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)));
+        assert_eq!(busy.map(|o| o.subtitle()), Some("Installing\u{2026} 89%".into()));
+        assert_eq!(Offer::joined("app|installing|89|pd", Ok(String::new())).map(|o| o.title), Some("pd".into()));
+        // the Agent takes the setting down before the file, so that this is the only order Home can see
+        let agent = include_str!("../../agent/src/main.rs");
+        let clear = agent.split("fn clear_staged_offer").nth(1).unwrap();
+        let (set, files) = (clear.find("set {OFFER_KEY} -").unwrap(), clear.find("StagedOffer::clear_files()").unwrap());
+        assert!(set < files, "the setting first");
+    }
+
+    /// (17 Dec: with the Mac closed, a tap on a failed card showed "Installing…" and an empty bar
+    /// for over two minutes.) A pushed item the owner asked for while no Mac heard it says what it
+    /// waits for, in the words of a pulled one.
+    #[test]
+    fn a_pushed_item_nobody_heard_the_yes_for_says_it_waits() {
+        let f = Typography::load();
+        let pull = include_str!("../../agent/src/pull.rs");
+        let waiting = pull.split("pub const WAITING: &str = \"").nth(1).and_then(|s| s.split('"').next()).unwrap();
+        // (true whichever side is away: the phone's own Wi-Fi may be what is off)
+        assert_eq!(waiting, "Waiting for the connection\u{2026}");
+        assert!(!pull.split("mod tests").next().unwrap().contains("Waiting for your Mac"));
+        let card = |waits: bool, state: &str| {
+            let v = serde_json::json!({"offer_id": "o1", "mac_name": "Studio Mac", "raw_kind": "app", "accepted": true, "summary": waiting, "waits": waits});
+            Offer::parse_setting(&format!("app|{state}|0|Timer")).unwrap().merge_tmp_json(&v.to_string())
+        };
+        let o = card(true, "installing");
+        assert_eq!((o.subtitle(), o.height(), o.tap(), o.dismissible()), (waiting.to_string(), HEIGHT_PROGRESS, Tap::Nothing, true));
+        show(Some(&o));
+        assert!(f.width(sub_style(), &o.subtitle()) <= words_w(rest(0.0)), "it fits the card");
+        let _ = show(None);
+        // one the Mac has heard is installing, as before
+        assert_eq!(card(false, "installing").subtitle(), "Installing\u{2026}");
+    }
+
+    /// (17 Dec: the card said "No space left on device (os error 28)".) The Agent's words for a
+    /// phone out of room are read whole on an app's card, which has no sheet, and have no number.
+    #[test]
+    fn out_of_room_is_said_in_plain_words_and_read_whole() {
+        let f = Typography::load();
+        let pull = include_str!("../../agent/src/pull.rs");
+        let why = pull.split("pub const OUT_OF_ROOM: &str = \"").nth(1).and_then(|s| s.split('"').next()).unwrap();
+        assert_eq!(why, "Your phone is out of room. Remove an app, then try again.");
+        let w = words_w(rest(0.0));
+        let fits = |s: &str| f.width(sub_style(), s) <= w;
+        let mut o = offer("app|failed|0|Timer", false, false);
+        o.summary = why.into();
+        let lines = o.lines(&f, w);
+        assert_eq!(lines, ["Failed \u{00B7} Your phone is out of room.", "Remove an app, then try again."]);
+        assert!(lines.iter().all(|l| fits(l)) && !lines.concat().contains("os error"));
+        assert_eq!(o.height_set(&f, w), HEIGHT + SECOND_LINE);
+        assert_eq!(o.tap(), Tap::Accept, "a tap tries again");
+        // a system's card has a sheet for the rest: its first sentence on one line, as before
+        let mut os = offer("os|failed|0|My~system", true, true);
+        os.summary = "Restart the phone first. Another build waits to start".into();
+        assert_eq!((os.lines(&f, w), os.height_set(&f, w)), (vec!["Failed \u{00B7} Restart the phone first".to_string()], HEIGHT));
     }
 
     #[test]
