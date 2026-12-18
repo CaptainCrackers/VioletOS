@@ -95,9 +95,7 @@ final class HostModel: ObservableObject {
         let profile = Store.profile
         support = explicitSupport ?? base.appendingPathComponent(profile.isEmpty ? "Violet Agent" : "Violet Agent \(profile)")
         whatsNew = WhatsNewController(support: support)
-        codexHome = env["VIOLET_AGENT_CODEX_HOME"].map { URL(fileURLWithPath: $0) }
-            ?? (AgentIsolation.isIsolated ? support : base.appendingPathComponent("Violet Agent"))
-                .appendingPathComponent("Codex")
+        codexHome = AgentIsolation.codexHome(support: support, environment: env, applicationSupportBase: base)
         let envRepo = (env["VIOLET_REPO"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let infoRepo = (Bundle.main.object(forInfoDictionaryKey: "VioletRepoPath") as? String ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)

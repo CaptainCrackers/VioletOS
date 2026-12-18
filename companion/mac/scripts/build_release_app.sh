@@ -123,4 +123,6 @@ fi
 
 echo "Assembling clean Release app via single-pass APFS clone..."
 /usr/bin/python3 "$SCRIPT_DIR/assemble_release_app.py" assemble "${ASM_ARGS[@]}"
+# The build, the typecheck and the host tests all pass on an app that ends at launch: start it once.
+/usr/bin/python3 "$SCRIPT_DIR/check_app_starts.py" "$OUT_APP"
 echo "Staged clean Release app at: $OUT_APP"

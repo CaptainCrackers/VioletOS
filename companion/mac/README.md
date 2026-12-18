@@ -154,6 +154,8 @@ Builds run in arrival order and install over the requesting phone’s encrypted 
 
 Phone-specific command-line actions target the key in `--pair CODE` the phone that scans `--show-code`, or the sole saved phone. Use a separate `VIOLET_AGENT_PROFILE` for tests.
 
+**That the built app starts.** The host tests, a typecheck and an Xcode build all pass on an app that ends at launch. [scripts/check_app_starts.py](scripts/check_app_starts.py) starts a built app once, as a profile of its own in a temporary folder (`--app-icon`: the host model and the window's content are made as at every launch, then it quits), and fails if it does not come back clean; `build_release_app.sh` and `build_dev_preview_app.sh` run it on what they built. The launch it guards against first: a singleton whose start reaches itself (`MacChat.shared` was made from `AppDelegate.shared`, which reads `MacChat.shared` while it is made). [scripts/test_singleton_start.py](scripts/test_singleton_start.py) reads the sources for that in `make test-unit`: no singleton may read `AppDelegate.shared` while it is made, and none may make each other in a ring. It reads text, so a read through another type's method is not seen; the launch check is the proof.
+
 | Flag | |
 | --- | --- |
 | `--pair CODE` | pair with the code a phone printed (`agent: pairing code …` in its log) instead of the camera |

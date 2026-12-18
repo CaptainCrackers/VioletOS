@@ -22,8 +22,15 @@ final class MacChat: ObservableObject {
     }
     enum Status: Equatable { case off, starting, signIn, ready, failed(String) }
 
-    static let shared = MacChat(codexHome: AppDelegate.shared.codexHome,
-                                workspace: AppDelegate.shared.support.appendingPathComponent("mac-chat"))
+    /// Made from the launch's own folders (the ones `HostModel.init` works out), never from `AppDelegate.shared`:
+    /// the host model reads this chat while it is itself being made (`refreshLocalModels` asks whether ChatGPT is
+    /// connected), and a `shared` that needed the host model then waited on its own start and ended the app at
+    /// launch. scripts/test_singleton_start.py holds every singleton to this.
+    static let shared: MacChat = {
+        let support = AgentIsolation.effectiveSupportDirectory()
+        return MacChat(codexHome: AgentIsolation.codexHome(support: support),
+                       workspace: support.appendingPathComponent("mac-chat"))
+    }()
 
     /// the current chat's words, kept on disk so quitting the app never loses them
     @Published private(set) var lines: [Line] = [] {

@@ -83,6 +83,19 @@ enum AgentIsolation {
         )
     }
 
+    /// Where ChatGPT's sign-in for this app is kept: `VIOLET_AGENT_CODEX_HOME`, or `Codex` in the support folder
+    /// (an isolated copy's own, otherwise the owner's). Worked out from the launch alone, never from the host
+    /// model, so a singleton the host model reads while it is being made can be made without it.
+    static func codexHome(
+        support: URL,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        applicationSupportBase: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    ) -> URL {
+        environment["VIOLET_AGENT_CODEX_HOME"].map { URL(fileURLWithPath: $0) }
+            ?? (isIsolated ? support : applicationSupportBase.appendingPathComponent("Violet Agent"))
+                .appendingPathComponent("Codex")
+    }
+
     static func scopeTag(
         supportDirectory: URL? = requestedSupportDirectory,
         profile: String = Self.profile

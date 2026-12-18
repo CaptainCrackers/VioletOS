@@ -147,6 +147,9 @@ if [[ "$SIGN_IDENTITY" != "-" ]]; then
 fi
 /usr/bin/python3 "$SCRIPT_DIR/scan_macos_bundle.py" "$OUT_APP" "${SCAN_ARGS[@]}"
 
+# The build, the typecheck and the host tests all pass on an app that ends at launch: start it once.
+/usr/bin/python3 "$SCRIPT_DIR/check_app_starts.py" "$OUT_APP"
+
 PLIST="$OUT_APP/Contents/Info.plist"
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST")"
 ZIP_PATH="$OUT_DIR/Violet-Agent-Preview-${VERSION}-macos-arm64.zip"
