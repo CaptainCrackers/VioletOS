@@ -335,6 +335,31 @@ pub const KEEP_STABLE_NS: u64 = 120_000_000_000;
 /// Not wanted when due (unpaired, a swap of it in progress): asked again this much later.
 pub const KEEP_RECHECK_NS: u64 = 10_000_000_000;
 
+/// What the runtime knows when the paired agent is down and due (`agent_wanted`).
+#[derive(Clone, Copy, Debug)]
+pub struct AgentFacts {
+    /// Home was started (the phone is up), and the system's own screens are open.
+    pub home_tried: bool,
+    pub ui_opened: bool,
+    /// Another build of the agent is being put in its place (a hot swap or an overlay, pending
+    /// or on probation): that one's start is the swap's, not the keeper's.
+    pub swapping: bool,
+    pub pressure: Pressure,
+    /// The runtime's own heap has more than its low mark free.
+    pub heap_free: bool,
+    /// The store is checking the agent's files (an install or update of it).
+    pub checking: bool,
+    pub installed: bool,
+    pub paired: bool,
+}
+
+/// Is the agent to be started again now? mod.rs `keep_agent` asks this, and nothing else
+/// decides it: only a paired, installed agent, on a phone that is up with memory to spare,
+/// and never in the middle of a swap or a check of it.
+pub fn agent_wanted(f: &AgentFacts) -> bool {
+    f.home_tried && f.ui_opened && !f.swapping && f.pressure == Pressure::Normal && f.heap_free && !f.checking && f.installed && f.paired
+}
+
 /// What the keeper says this second.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Keep {
@@ -699,6 +724,61 @@ mod tests {
     /// The first second from `from` on at which the keeper starts the agent (within `limit` s).
     fn next_start(k: &mut Keeper, from: u64, limit: u64) -> Option<u64> {
         (from..from + limit).find(|&s| keep(k, s * S, false, true) == Keep::Start)
+    }
+
+    /// Each fact alone keeps the agent down, and all of them together start it.
+    #[test]
+    fn the_agent_is_started_again_only_when_every_fact_allows_it() {
+        let all = AgentFacts { home_tried: true, ui_opened: true, swapping: false, pressure: Pressure::Normal, heap_free: true, checking: false, installed: true, paired: true };
+        assert!(agent_wanted(&all));
+        let not: [(&str, AgentFacts); 9] = [
+            ("before Home was started", AgentFacts { home_tried: false, ..all }),
+            ("before the system's screens are open", AgentFacts { ui_opened: false, ..all }),
+            ("in the middle of a swap of the agent", AgentFacts { swapping: true, ..all }),
+            ("with app memory low", AgentFacts { pressure: Pressure::Low, ..all }),
+            ("with app memory critical", AgentFacts { pressure: Pressure::Critical, ..all }),
+            ("with the runtime's heap low", AgentFacts { heap_free: false, ..all }),
+            ("while the store checks it", AgentFacts { checking: true, ..all }),
+            ("when it is not installed", AgentFacts { installed: false, ..all }),
+            ("when no Mac is paired", AgentFacts { paired: false, ..all }),
+        ];
+        for (when, facts) in &not {
+            assert!(!agent_wanted(facts), "started {when}");
+        }
+        // A keeper asked with them starts the agent, or does not.
+        let mut k = Keeper::default();
+        k.ended(Some(139));
+        assert!((0..30).all(|s| k.tick(s * S, false, 0, || agent_wanted(&not[2].1)) == Keep::Nothing));
+        assert!((30..60).any(|s| k.tick(s * S, false, 0, || agent_wanted(&all)) == Keep::Start));
+    }
+
+    /// mod.rs is not built for a host, so what it does with the keeper is read from its
+    /// source: every second's tick asks it, a reaped agent is told to it, the decision is
+    /// `agent_wanted`'s with every fact filled in, and a command Home left for the agent that
+    /// ended is gone before its successor starts (a stale "talk" would open the microphone).
+    #[test]
+    fn the_runtime_asks_the_keeper_and_decides_by_agent_wanted() {
+        let source = include_str!("mod.rs");
+        let from = |what: &str| &source[source.find(what).unwrap_or_else(|| panic!("mod.rs has no `{what}`"))..];
+        let upto = |text: &'static str, what: &str| &text[..text.find(what).unwrap_or_else(|| panic!("no `{what}` after it"))];
+        // (the tick: after pressure is known, once a second)
+        let tick = upto(from("fn lifecycle_tick("), "\n    fn keep_agent(");
+        assert!(tick.contains("self.keep_agent(now);"), "the tick no longer asks the keeper");
+        // (reap: the agent's end is the keeper's to know)
+        let reap = from("// The paired agent is started again behind Home (`keep_agent`).");
+        assert!(upto(reap, "\n        }").contains("self.life.agent.ended(app.exit_code);"), "a reaped agent is not told to the keeper");
+        let keep = upto(from("\n    fn keep_agent("), "\n    fn update_pressure(");
+        let facts = upto(&keep[keep.find("lifecycle::agent_wanted(").expect("keep_agent decides by itself again")..], "self.life.agent = keep;");
+        for fact in ["home_tried: self.home_tried", "ui_opened: trusted_ui::opened()", "swapping,", "pressure: self.life.pressure", "heap_free: heap::HEAP.stats().1 >= heap::LOW_BYTES",
+            "checking: self.store.checking(\"agent\").is_some()", "installed: self.fs.stat(appstore::INSTALLER).is_some()", "paired: self.agent_paired()"] {
+            assert!(facts.contains(fact), "keep_agent does not say `{fact}`");
+        }
+        for swap in ["self.hotswap.pending", "self.hotswap.probation", "self.overlay.pending", "self.overlay.probation"] {
+            assert!(keep.contains(swap), "a swap through `{swap}` is not seen");
+        }
+        let start = &keep[keep.find("lifecycle::Keep::Start =>").expect("Start")..];
+        let (forget, launch) = (start.find("self.ephemeral_settings.remove(\"agent.cmd\");"), start.find("self.launch(appstore::INSTALLER"));
+        assert!(forget.is_some() && forget < launch, "the agent that starts hears a command left for the one that ended");
     }
 
     #[test]
