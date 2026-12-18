@@ -1306,16 +1306,10 @@ final class MacChat: ObservableObject {
     /// what a build says when the check on this Mac could not run at all (not: the app failed it)
     static let checkCouldNotRun = "Violet couldn’t check this app on your Mac. Try again."
 
+    /// never a built-in app's name: an install under it would replace the phone's own app (AppSlug)
     private static func normalizedAppSlug(from title: String) -> String {
-        let ascii = title.lowercased().unicodeScalars.filter {
-            ($0.value >= 97 && $0.value <= 122)
-                || ($0.value >= 48 && $0.value <= 57)
-                || $0 == "_"
-                || $0 == "-"
-        }
-        let raw = String(String.UnicodeScalarView(ascii).prefix(12))
-        let candidate = raw.isEmpty ? "app" : raw
-        return (try? CapabilityPathValidator.validateAppName(candidate)) ?? "app"
+        let name = AppSlug.make(from: title)
+        return (try? CapabilityPathValidator.validateAppName(name)) ?? "app"
     }
 
     /// A mission goes straight to the writer. Record its visible turn for future follow-ups,

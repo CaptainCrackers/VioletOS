@@ -356,7 +356,7 @@ enum MacChatHost {
         same(build(id, in: c).phoneKey, "h", "the handset that asked")
         same(card(id, in: c.unifiedItems)?.place, "On your handset.", "its card says where")
         // a mission: Preview alone, also with the switch on and the handset here
-        let mission = built("Compass", in: c, previewOnly: true) { p.preview.asked == ["compass"] }
+        let mission = built("Compass", in: c, previewOnly: true) { p.preview.asked == ["compass-a"] }
         p.preview.answer(true)
         wait("in Preview") { build(mission, in: c).preview == .installed }
         same(p.handset.asked, ["ledger"], "not on the handset")

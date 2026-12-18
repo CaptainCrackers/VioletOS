@@ -1811,13 +1811,14 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
         ("ScrollTouchHost", [va / "ScrollTouch.swift", ts / "ScrollTouchHost.swift"], REPO / "build/tests/companion-emulator/scroll-touch", 12),
         ("MacChatHost", [*(va / f"{n}.swift" for n in (
             "AgentIsolation", "ModelSelection", "AppModel", "AppModelCodex", "ChatLock", "Codex", "CodexLogin", "ChatSendRouter", "BuildPlace", "UnifiedChatStore",
-            "Secure", "Store", "PhoneApps", "YourAppsCatalog", "BuyViolet", "DeviceCoexistence", "HostJobQueue", "BuildHandOff", "MacLocalChat", "MacChat", "VoiceChat")),
+            "Secure", "Store", "PhoneApps", "YourAppsCatalog", "BuyViolet", "DeviceCoexistence", "HostJobQueue", "BuildHandOff", "MacLocalChat", "AppSlug", "MacChat", "VoiceChat")),
             ts / "MacChatStubs.swift", ts / "FakeInklingServer.swift", ts / "ChatLockFake.swift", ts / "MacChatHost.swift"], REPO / "build/tests/companion-app-model/mac-chat", 8),
         ("MacLocalModelsHost", [va / "AgentIsolation.swift", va / "ModelInstaller.swift", va / "LocalModelsStatus.swift", va / "LocalModelStartup.swift", va / "MacLocalModels.swift", va / "Onboarding.swift", va / "MacGuidance.swift", va / "MacLocalChat.swift", ts / "MacLocalModelsHost.swift"], REPO / "build/tests/companion-local-models/mac-local", 8),
         ("MacLocalChatHost", [va / "MacLocalChat.swift", ts / "FakeInklingServer.swift", ts / "MacLocalChatHost.swift"], REPO / "build/tests/companion-app-model/mac-local-chat", 8),
         ("ChatLockHost", [va / "AppModel.swift", va / "AppModelCodex.swift", va / "ChatLock.swift", va / "Codex.swift", va / "CodexLogin.swift", ts / "ChatLockFake.swift", ts / "ChatLockHost.swift"], REPO / "build/tests/companion-chat-lock/host", 8),
         # Real commands under the chat's lock, run by the Codex the app ships; without that binary (CI) it skips itself.
         ("ChatLockProbeHost", [va / "ChatLock.swift", ts / "ChatLockProbeHost.swift"], REPO / "build/tests/companion-chat-lock/probe", 8),
+        ("AppSlugHost", [va / "AppSlug.swift", ts / "AppSlugHost.swift"], REPO / "build/tests/companion-store/app-slug", 12),
         ("ChatSendRouterHost", [va / "ChatSendRouter.swift", ts / "ChatSendRouterHost.swift"], REPO / "build/tests/companion-store/chat-send-router", 12),
         ("HandsetTextQueueAdversarialHost", [va / "ChatSendRouter.swift", ts / "HandsetTextQueueAdversarialHost.swift"], REPO / "build/tests/companion-store/handset-text-queue", 12),
         ("ChatModelSelectionAdversarialHost", [va / "ChatSendRouter.swift", ts / "ChatModelSelectionAdversarialHost.swift"], REPO / "build/tests/companion-store/chat-model-selection", 12),

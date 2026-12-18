@@ -4829,6 +4829,11 @@ extension Emulator {
                     "'\(cleanName)' is a built-in ROM app in initfs.cpio; provide binaryPath or use /v1/os/initfs/patch."
                 )
             }
+            if binaryData.starts(with: Data("#!".utf8)) {
+                throw CapabilityError.invalidArgument(
+                    "'\(cleanName)' is the name of an app built into the phone; a Python app needs a name of its own."
+                )
+            }
             try EmulatorCPIO.validateAArch64ELF(binaryData)
             if !input.reboot && on && ramInspector.isVHSPAvailable() {
                 let res = try await hotSwapApp(
