@@ -2268,12 +2268,28 @@ final class MacChat: ObservableObject {
         return ConversationItem(id: c.id, at: c.at, kind: .build(card))
     }
 
+    /// Whether an app's proposal is held back by its builds: while one runs, or when it came before the newest
+    /// build began. A proposal made after the last build (a change to the app) offers its Build again, in this run
+    /// or after a restart (saved cards keep their build's start).
+    static func proposalHeld(at: Date, builds: [(started: Date, ended: Bool)]) -> Bool {
+        guard let newest = builds.map(\.started).max() else { return false }
+        if builds.contains(where: { !$0.ended }) { return true }
+        return at <= newest
+    }
+
     private func buildItems(from scopedBuilds: [MacBuild]) -> [ConversationItem] {
         // only the latest proposal of each app stands in the chat, and none once that app is being built
         let latest = Dictionary(lines.compactMap { l in l.proposal.map { ($0, l.id) } }, uniquingKeysWith: { _, b in b })
         // (a card the chat saved counts: after a restart its Try again stands, not the plan's Build it)
-        let building = Set(scopedBuilds.filter { $0.chat == chatID }.map(\.title)
-                           + (store?.newestFirst ?? []).filter { $0.id == chatID }.flatMap(\.cards).map(\.title))
+        let mine = scopedBuilds.filter { $0.chat == chatID }
+        let live = Set(mine.map(\.id))
+        // a saved card's `at` is its build's start (card(_:)): after a restart it still dates the app's last build
+        let saved = (store?.newestFirst ?? []).filter { $0.id == chatID }.flatMap(\.cards).filter { !live.contains($0.id) }
+        // a change asked for after a build ("change the colors") is a new proposal for the same app: it stands
+        func held(_ title: String, at: Date) -> Bool {
+            Self.proposalHeld(at: at, builds: mine.filter { $0.title == title }.map { ($0.started, $0.ended != nil) }
+                              + saved.filter { $0.title == title }.map { ($0.at, true) })
+        }
         var out: [ConversationItem] = []
         for l in lines {
             out.append(ConversationItem(id: l.id, at: l.at, kind: .message(user: l.user, text: l.text, linkURL: nil, linkLabel: nil),
@@ -2281,7 +2297,7 @@ final class MacChat: ObservableObject {
             if let steps = l.plan {
                 out.append(ConversationItem(id: l.id + "-plan", at: l.at.addingTimeInterval(0.001), kind: .plan(steps)))
             }
-            if let title = l.proposal, latest[title] == l.id, !building.contains(title) {
+            if let title = l.proposal, latest[title] == l.id, !held(title, at: l.at) {
                 out.append(ConversationItem(id: l.id + "-build", at: l.at.addingTimeInterval(0.001), kind: .proposal(title: title, brief: l.brief ?? title)))
             }
         }
