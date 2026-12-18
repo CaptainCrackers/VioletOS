@@ -8,13 +8,11 @@ final class ScrollTouchInput: NSResponder {
     private weak var view: NSView?
     private let send: (ScrollTouch.Out) -> Void
     private var touch = ScrollTouch()
+    private var owner = ScrollOwner()
     private var monitor: Any?
     private var observers: [NSObjectProtocol] = []
     private var tracking: NSTrackingArea?
     private var quiet: Timer?
-
-    /// points one notch of a classic wheel scrolls (its deltas come in lines)
-    private static let linePoints = 16.0
 
     init(view: NSView, width: Int, height: Int, send: @escaping (ScrollTouch.Out) -> Void) {
         self.view = view
@@ -85,11 +83,18 @@ final class ScrollTouchInput: NSResponder {
         }
         let at = view.convert(event.locationInWindow, from: nil)
         let inside = event.window === window && view.bounds.contains(at) && !view.isHiddenOrHasHiddenAncestor
-        guard inside || touch.engaged else { return event }
+        let begins = event.phase.contains(.began) || event.phase.contains(.mayBegin)
+        guard owner.owns(begins: begins, phased: event.phase != [] || event.momentumPhase != [], inside: inside) else {
+            // not the screen's: a wheel that left it, or a gesture that began elsewhere, which goes on where it was
+            release()
+            return event
+        }
         if event.phase == .mayBegin || event.phase == .stationary { return nil }
 
         let scale = touch.width / Double(view.bounds.width)
-        let unit = (event.hasPreciseScrollingDeltas ? 1 : Self.linePoints) * scale
+        func pixels(_ delta: CGFloat) -> Double {
+            event.hasPreciseScrollingDeltas ? Double(delta) * scale : ScrollTouch.wheel(lines: Double(delta), scale: scale)
+        }
         let fromTop = view.isFlipped ? at.y : view.bounds.height - at.y
         let phase: ScrollTouch.Phase
         if event.phase.contains(.began) { phase = .began }
@@ -99,7 +104,7 @@ final class ScrollTouchInput: NSResponder {
         else { phase = .none }
         emit(touch.scroll(
             px: Double(at.x) * scale, py: Double(fromTop) * scale, inside: inside,
-            dx: Double(event.scrollingDeltaX) * unit, dy: Double(event.scrollingDeltaY) * unit,
+            dx: pixels(event.scrollingDeltaX), dy: pixels(event.scrollingDeltaY),
             phase: phase, momentum: event.momentumPhase != [],
             mouseDown: NSEvent.pressedMouseButtons != 0, now: ProcessInfo.processInfo.systemUptime
         ))
