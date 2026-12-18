@@ -417,7 +417,7 @@ enum LocalModelsBadge: Equatable {
 
     var help: String {
         switch self {
-        case .installed: return "Local chat starts when your Violet or the emulator connects"
+        case .installed: return MacLocalModels.runningOnThisMac
         case .ready: return "Your agent now answers on this Mac"
         default: return "Open Settings → Models"
         }

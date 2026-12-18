@@ -459,9 +459,19 @@ private struct Mac {
 
     private static func stops() {
         typealias Phone = ModelRemovalStops.Phone
-        // The host: local setup is marked paused, each phone stops its own, and Speech's shared process ends.
-        same(ModelRemovalStops.host(.speechStack), [.pauseLocalSetup, .phones, .speechDaemon], "the host, for Speech")
-        same(ModelRemovalStops.host(.inkling), [.pauseLocalSetup, .phones], "the host, for Inkling: the speech models keep running")
+        // The host: local setup is marked paused, each phone stops its own, then the Mac's own place at the Inkling
+        // server (it runs with no phone, so the phones' stops alone would leave it serving files about to be
+        // deleted), and for Speech the Mac's own loading and the shared process.
+        same(ModelRemovalStops.host(.speechStack), [.pauseLocalSetup, .phones, .inklingServer, .speechDaemon],
+             "the host, for Speech: Inkling does not run without it, on the Mac either")
+        same(ModelRemovalStops.host(.inkling), [.pauseLocalSetup, .phones, .inklingServer],
+             "the host, for Inkling: the speech models keep running")
+        for unit in ModelInstallUnit.allCases {
+            let host = ModelRemovalStops.host(unit)
+            check(host.firstIndex(of: .phones)! < host.firstIndex(of: .inklingServer)!,
+                  "\(unit): the phones leave the Inkling server before the Mac, so the Mac's leaving is the last and ends it")
+        }
+        check(ModelRemovalStops.host(.speechStack).last == .speechDaemon, "the shared speech process ends after everything that uses it")
 
         // Remove Inkling.
         same(ModelRemovalStops.phone(.inkling, Phone(backend: .local)), [.voice, .builder, .appAnswers, .inklingServer], "Inkling, local")

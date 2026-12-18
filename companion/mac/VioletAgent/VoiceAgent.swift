@@ -96,6 +96,15 @@ final class VoiceAgent: VoiceBackend {
     static let couldNotStart = "Speech could not start. Try again."
 
     static func stopSharedModels() { SpeechDaemon.shared.shutdown() }
+
+    /// Starts the process that holds the speech models, if it is not running, with no phone's voice server: the
+    /// Mac's own start. Returns its socket. It loads nothing until asked (`violet_voice.warm`, or a voice server).
+    static func startSharedModels(repo: URL, support: URL?) throws -> URL {
+        guard let env = environment(repo: repo, support: support) else { throw SharedModelsError.notInstalled }
+        return try SpeechDaemon.shared.endpoint(repo: repo, python: env.appendingPathComponent("bin/python"),
+                                                log: support?.appendingPathComponent("speech-models.log"))
+    }
+    enum SharedModelsError: Error { case notInstalled }
     static var speechDaemonPID: pid_t? { SpeechDaemon.shared.processID }
     static var speechDaemonRunning: Bool { SpeechDaemon.shared.isRunning }
     var isRunning: Bool { process?.isRunning == true }

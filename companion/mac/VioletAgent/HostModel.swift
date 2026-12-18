@@ -33,6 +33,8 @@ final class HostModel: ObservableObject {
     var isModelsViewVisible: Bool { modelsViewVisibleCount > 0 }
     /// first-run setup: what was chosen, and what follows from it
     private var setup: Onboarding!
+    /// The Mac's own hold on the local models: they start and stay up with no phone and no emulator.
+    private(set) var macModels: HostLocalModels!
     var onboarding: Onboarding { setup }
 
     let support: URL
@@ -226,6 +228,19 @@ final class HostModel: ObservableObject {
             ))
         }
         modelInstaller = ModelInstallCoordinator(executor: executor)
+        macModels = HostLocalModels(repo: repo, support: support)
+        macModels.log = { [weak self] in self?.log($0) }
+        macModels.phoneUsingSpeech = { [weak self] in
+            self?.tenants.values.contains { $0.voiceReady || $0.voiceStarting } ?? false
+        }
+        macModels.onChange = { [weak self] in
+            guard let self else { return }
+            // "Starting…" is said only while it is: the row says what came of it
+            if self.modelActionMessage == MacLocalModels.startingInkling, !self.macModels.inklingStarting { self.modelActionMessage = nil }
+            if self.modelActionMessage == MacLocalModels.startingSpeech, self.macModels.speech != .starting { self.modelActionMessage = nil }
+            self.refreshLocalModels()
+            self.objectWillChange.send()
+        }
         modelInstaller.onChange = { [weak self] snapshot in
             guard let self else { return }
             self.modelInstallSnapshot = snapshot
@@ -246,6 +261,9 @@ final class HostModel: ObservableObject {
             }
             self.refreshLocalModels()
             self.refreshModelResources(forceDiskRescan: true)
+            // The installer publishes its final snapshot after this call: the Mac's own start looks on the next
+            // main turn, when both units and the emptied queue can be seen.
+            Task { @MainActor [weak self] in self?.startLocalModelsIfWanted() }
         }
         let locomoDir = base.appendingPathComponent("com.locomomusic.mac/runtime-cpp-q8", isDirectory: true)
         resourceMonitor = ModelResourceMonitor(context: ModelResourceContext(
@@ -1032,8 +1050,9 @@ final class HostModel: ObservableObject {
         } ?? false
         let speechEnabled = !CommandLine.arguments.contains("--no-speech") && !CommandLine.arguments.contains("--no-inference")
         let modelSetupEnabled = !CommandLine.arguments.contains("--no-speech")
-        let anyVoiceReady = tenants.values.contains(where: \.voiceReady)
-        let anyVoiceStarting = tenants.values.contains(where: \.voiceStarting)
+        // Speech runs when a phone's voice does, or when the Mac loaded the models itself: derived, kept nowhere twice
+        let anyVoiceReady = tenants.values.contains(where: \.voiceReady) || macModels.speechLoaded
+        let anyVoiceStarting = tenants.values.contains(where: \.voiceStarting) || macModels.speech == .starting
         let anyBroSelected = !tenants.isEmpty && tenants.values.allSatisfy { $0.backendKind == .bro }
 
         modelInstaller.reconcileRuntime(ModelInstallRuntimeState(
@@ -1079,6 +1098,9 @@ final class HostModel: ObservableObject {
             shieldLoaded: shieldModelLoadedNow
         ))
 
+        var hostInkling = inklingSnap
+        if !hostInkling.ready, !hostInkling.starting { hostInkling.failure = macModels.inklingFailure }
+        let phonesShown = !inventories.isEmpty
         if inventories.isEmpty {
             let appBackendSnap: AppModelBackendSnapshot
             switch appModel.backend {
@@ -1095,7 +1117,7 @@ final class HostModel: ObservableObject {
             let activeSpeechProgress = modelInstallSnapshot.activeUnit == .speechStack ? modelInstallSnapshot.localVoiceGroup.progress : nil
             let input = LocalModelsInput(
                 voiceBackendIsBro: false,
-                inkling: inklingSnap,
+                inkling: hostInkling,
                 speech: VoiceSpeechRuntimeSnapshot(
                     environmentInstalled: voiceEnv != nil,
                     modelsDownloaded: downloaded,
@@ -1106,7 +1128,13 @@ final class HostModel: ObservableObject {
                     speechEnabled: speechEnabled,
                     modelSetupEnabled: modelSetupEnabled,
                     setupError: speechInstall?.errorMessage,
-                    daemonRunning: VoiceAgent.speechDaemonRunning
+                    startupError: macSpeechStartupError,
+                    voiceStarting: macModels.speech == .starting,
+                    voiceReady: macModels.speechLoaded,
+                    daemonRunning: VoiceAgent.speechDaemonRunning,
+                    // no phone is meant to be here: the row must not call one offline
+                    online: macModels.speechLoaded,
+                    startupDetail: macModels.speech == .starting ? MacLocalModels.startingSpeech : nil
                 ),
                 bro: BroRuntimeSnapshot(
                     selected: false,
@@ -1145,7 +1173,18 @@ final class HostModel: ObservableObject {
                 mac: macForFailureAdvice
             )
             inventories.append(LocalModelInventory.build(input))
-        } else if emuShield.modelState != "off" {
+        } else if macModels.speechLoaded || macModels.speech == .starting {
+            // a phone whose own voice is not running must not show Speech as off while the Mac has it loaded
+            var input = LocalModelsInput()
+            input.speech = VoiceSpeechRuntimeSnapshot(
+                environmentInstalled: voiceEnv != nil, modelsDownloaded: downloaded, speechEnabled: speechEnabled,
+                modelSetupEnabled: modelSetupEnabled, voiceStarting: macModels.speech == .starting,
+                voiceReady: macModels.speechLoaded, daemonRunning: VoiceAgent.speechDaemonRunning,
+                online: macModels.speechLoaded,
+                startupDetail: macModels.speech == .starting ? MacLocalModels.startingSpeech : nil)
+            inventories.append(LocalModelInventory.build(input).filter { ModelInstallUnit.speechStack.modelIDs.contains($0.id) })
+        }
+        if phonesShown, emuShield.modelState != "off" {
             let emuInput = LocalModelsInput(
                 shield: ShieldTelemetrySnapshot(
                     modelState: emuShield.modelState,
@@ -1163,6 +1202,64 @@ final class HostModel: ObservableObject {
         if merged != localModels {
             localModels = merged
         }
+    }
+
+    /// The Speech row's line after the Mac's own loading failed, in the words the row's advice is chosen from.
+    private var macSpeechStartupError: String? {
+        guard case .failed(let kind) = macModels.speech else { return nil }
+        switch kind {
+        case .memory: return VoiceAgent.ranOutOfMemory
+        case .disk: return "No space left on device"
+        case .other: return VoiceAgent.couldNotStart
+        }
+    }
+
+    /// a run that switched the local models off (`--no-speech`, `--no-inference`)
+    private var localRunEnabled: Bool { !args.contains("--no-speech") && !args.contains("--no-inference") }
+
+    /// a made-up or scripted run: nothing real is started or downloaded for it
+    private var madeUpRun: Bool {
+        activeFixtureMode != nil || onboarding.fixture.fresh || Snapshot.directory != nil
+            || PreviewScreen.requested != nil || args.contains(where: OnboardingLaunch.automation.contains)
+    }
+
+    private var localInstalled: (inkling: Bool, speech: Bool) {
+        let probe = InklingAssetProbe.inspect()
+        let speech = VoiceAgent.environment(repo: repo, support: support).map {
+            FileManager.default.fileExists(atPath: $0.appendingPathComponent(".violet-voice-models-ready").path)
+        } ?? false
+        return (probe.checkpointInstalled && probe.runtimeInstalled, speech)
+    }
+
+    /// The setup choice asks for the local models on this Mac, and this Mac and this run can have them.
+    private func macWantsLocalModels(canStart: Bool) -> Bool {
+        MacLocalModels.autoStarts(record: onboarding.record, canStart: canStart, support: onboarding.support,
+                                  speechEnabled: localRunEnabled,
+                                  allBro: !tenants.isEmpty && tenants.values.allSatisfy { $0.backendKind == .bro })
+    }
+
+    /// Starts the local models on this Mac by themselves, phone or no phone, when MacLocalModels says so: at
+    /// launch and when an install finishes. Asking twice starts nothing twice.
+    func startLocalModelsIfWanted() {
+        guard !madeUpRun else { return }
+        let here = localInstalled
+        guard macWantsLocalModels(canStart: LocalModelStartup.canStart(
+            snapshot: modelInstallSnapshot, speechInstalled: here.speech, inklingInstalled: here.inkling)) else { return }
+        macModels.startInkling()
+        macModels.startSpeech()
+    }
+
+    /// The Start button, on this Mac: what it answers, and the start itself when it may.
+    private func startOnThisMac(_ unit: ModelInstallUnit) -> MacLocalModels.StartAnswer {
+        let here = localInstalled
+        let answer = MacLocalModels.startAnswer(unit, inklingInstalled: here.inkling, speechInstalled: here.speech,
+                                                speechEnabled: localRunEnabled)
+        guard answer.starts, activeFixtureMode == nil else { return answer }
+        switch unit {
+        case .inkling: macModels.startInkling()
+        case .speechStack: macModels.startSpeech()
+        }
+        return answer
     }
 
     private func hasInklingPartialDownload() -> Bool {
@@ -1291,7 +1388,9 @@ final class HostModel: ObservableObject {
         let probe = InklingAssetProbe.inspect()
         return ModelRemovalCopy.Facts(
             buildInProgress: tenants.values.contains { ModelRemovalStops.phone(unit, $0.removalState).contains(.build) },
-            running: tenants.values.contains { $0.stopsForRemoval(of: unit) },
+            // Removing Speech stops the Mac's Inkling too (ModelRemovalStops.host)
+            running: tenants.values.contains { $0.stopsForRemoval(of: unit) } || macModels.running(unit)
+                || (unit == .speechStack && macModels.running(.inkling)),
             inklingInstalled: probe.checkpointInstalled && probe.runtimeInstalled,
             chatGPTConnected: tenants.values.contains { $0.chatGPTConnected }
         )
@@ -1326,8 +1425,13 @@ final class HostModel: ObservableObject {
                 switch stop {
                 case .pauseLocalSetup: host.setup?.pausedLocal()
                 case .phones: for tenant in host.tenants.values { tenant.prepareForModelRemoval(unit) }
-                case .speechDaemon: VoiceAgent.stopSharedModels()
-                case .build, .voice, .builder, .appAnswers, .inklingServer: break  // each phone's own
+                // the Mac's own place at the Inkling server: after the phones', so the last one leaving ends it
+                case .inklingServer: host.macModels.stop(.inkling)
+                // the Mac's own loading first, then the process every phone shares
+                case .speechDaemon:
+                    host.macModels.stop(.speechStack)
+                    VoiceAgent.stopSharedModels()
+                case .build, .voice, .builder, .appAnswers: break  // each phone's own
                 }
             }
         }
@@ -1426,17 +1530,26 @@ final class HostModel: ObservableObject {
             return
         }
         if installingInkling && action == .importInkling { return }
-        if let tenant = saved.phones.first.flatMap({ tenants[$0.key] }) ?? tenants.values.first {
+        let tenant = saved.phones.first.flatMap({ tenants[$0.key] }) ?? tenants.values.first
+        if action == .retryInkling || action == .startVoiceModels {
+            // This Mac starts its models itself; a phone's agent then follows as one more user of them.
+            let answer = startOnThisMac(action == .retryInkling ? .inkling : .speechStack)
+            if let tenant {
+                tenant.performLocalModelAction(action)
+                syncActionFeedback(from: tenant)
+            }
+            if tenant == nil || modelActionMessage == nil { modelActionMessage = answer.sentence }
+            refreshLocalModels()
+            return
+        }
+        if let tenant {
             tenant.performLocalModelAction(action)
             syncActionFeedback(from: tenant)
             return
         }
         switch action {
-        case .installInkling, .installVoiceModels:
+        case .installInkling, .installVoiceModels, .startVoiceModels, .retryInkling:
             return
-        case .startVoiceModels:
-            modelActionMessage = "Pair a phone to start the local voice server."
-            refreshLocalModels()
         case .installLocomo:
             guard !hostLocomoInstalling else { return }
             hostLocomoInstalling = true
@@ -1499,9 +1612,6 @@ final class HostModel: ObservableObject {
             } catch {
                 modelActionMessage = "Could not open Inkling folder: \(error.localizedDescription)"
             }
-        case .retryInkling:
-            refreshLocalModels()
-            modelActionMessage = "Pair a phone to start Inkling 2 Mini."
         }
     }
 
@@ -1553,15 +1663,19 @@ final class HostModel: ObservableObject {
         refreshLocalModels()
         // local models chosen at setup and not all here (the app quit mid-download): carry on, unless the user stopped it
         // never in a made-up or scripted run
-        let madeUp = activeFixtureMode != nil || onboarding.fixture.fresh || Snapshot.directory != nil
-            || PreviewScreen.requested != nil || args.contains(where: OnboardingLaunch.automation.contains)
+        let madeUp = madeUpRun
         if LocalWait.resumes(record: onboarding.record, snapshot: modelInstallSnapshot, support: onboarding.support,
                              fixture: madeUp) {
             modelInstaller.installAllLocalVoice()
         } else if !madeUp, !onboarding.record.localPaused,
-                  tenants.values.contains(where: { $0.backendKind == .local && $0.speechEnabled }),
+                  // someone uses the local models here: a phone on them, or this Mac by the setup choice
+                  tenants.values.contains(where: { $0.backendKind == .local && $0.speechEnabled })
+                    || macWantsLocalModels(canStart: true),
                   InklingAssetProbe.needsRuntimeUpgrade() {
+            // (when it is installed, the Mac's own start follows: modelInstaller.onUnitInstalled)
             installInkling()
+        } else {
+            startLocalModelsIfWanted()
         }
     }
 
@@ -1577,6 +1691,9 @@ final class HostModel: ObservableObject {
         endPairing()
         for tenant in tenants.values { tenant.close() }
         tenants.removeAll()
+        // the Mac's own place at the Inkling server and its speech loader: last, so the processes end with the app
+        macModels.stopAll()
+        VoiceAgent.stopSharedModels()
         local?.stop()
     }
 

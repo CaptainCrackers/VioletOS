@@ -446,12 +446,14 @@ enum ModelRemovalStop: String, Equatable, Sendable {
     case builder
     /// Inkling as the model phone apps ask
     case appAnswers
+    /// the Inkling server: a phone's place among its users, or (in the host's list) the Mac's own
     case inklingServer
     /// the host's: local setup is marked paused, so the next launch downloads nothing by itself
     case pauseLocalSetup
     /// the host's: every phone's own stops, as `phone` lists them
     case phones
-    /// the host's: the process that holds the speech models, shared by every phone
+    /// the host's: the Mac's own loading of the speech models, then the process that holds them, shared by
+    /// every phone
     case speechDaemon
 }
 
@@ -484,8 +486,12 @@ enum ModelRemovalStops {
         return out
     }
 
+    /// The Mac itself keeps the Inkling server and the speech models running, phone or no phone, so it stops its
+    /// own after the phones' and before anything is deleted. Removing Speech stops Inkling too: the app says
+    /// Inkling does not run without Speech.
     static func host(_ unit: ModelInstallUnit) -> [ModelRemovalStop] {
-        unit == .speechStack ? [.pauseLocalSetup, .phones, .speechDaemon] : [.pauseLocalSetup, .phones]
+        unit == .speechStack ? [.pauseLocalSetup, .phones, .inklingServer, .speechDaemon]
+                             : [.pauseLocalSetup, .phones, .inklingServer]
     }
 }
 
