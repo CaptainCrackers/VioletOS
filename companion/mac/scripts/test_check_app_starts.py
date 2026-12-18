@@ -40,6 +40,17 @@ class CheckAppStarts(unittest.TestCase):
     def test_an_app_that_starts(self):
         self.assertIsNone(self.run_app('[ "$1" = --app-icon ] && mkdir -p "$2" && : > "$2/agent-16.png"\n'))
 
+    def test_an_app_named_from_where_the_build_stands(self):
+        # build_dev_preview_app.sh --out-dir build/preview: the app's path is relative, and the check runs it elsewhere
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = app(pathlib.Path(tmp), 'mkdir -p "$2" && : > "$2/agent-16.png"\n')
+            here = os.getcwd()
+            os.chdir(tmp)
+            try:
+                self.assertIsNone(check_app_starts.check(pathlib.Path(bundle.name), timeout=20))
+            finally:
+                os.chdir(here)
+
     def test_an_app_that_ends_at_launch(self):
         # as the launch crash did: EXC_BREAKPOINT, which a shell reports as 133 and Python as signal 5
         self.assertIn("signal 5", self.run_app("kill -TRAP $$\n"))

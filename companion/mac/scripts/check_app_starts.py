@@ -77,7 +77,8 @@ def check(app: Path, timeout: float = 90, settle: float = 20) -> str | None:
             name = plistlib.load(fh)["CFBundleExecutable"]
     except (OSError, KeyError, plistlib.InvalidFileException) as err:
         return f"{app} has no readable Info.plist ({err})"
-    binary = app / "Contents/MacOS" / name
+    # the app is run from the check's own folder, so a path given from where the build stands is made whole first
+    binary = (app / "Contents/MacOS" / name).resolve()
     tmp = Path(tempfile.mkdtemp(prefix="violet-launch-check-"))
     try:
         return _run(binary, tmp, timeout, settle)
