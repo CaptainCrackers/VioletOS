@@ -56,7 +56,10 @@ class FakeGitHub:
             if sub == ["repo", "edit"]:
                 return ok
             raise AssertionError(f"unexpected gh {args}")
-        if args[:2] == ["git", "push"]:
+        if args[0] == "git" and "push" in args:
+            # the push signs in with gh, never with a credential of git's own
+            assert args[1:4] == ["-c", "credential.helper=", "-c"] and args[5] == "push", args
+            assert args[4].startswith("credential.helper=!") and args[4].endswith("gh auth git-credential"), args
             self.pushed["owner/" + Path(cwd).name] = sorted(p.name for p in Path(cwd).iterdir() if not p.name.startswith("."))
             return ok
         return subprocess.run(args, cwd=cwd, env=env, **kw)
@@ -184,13 +187,36 @@ class ShareTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "regular source"):
             unpack(archive, self.ws / "other")
 
+    def test_the_apps_entry_refuses_without_the_owners_confirmation(self):
+        from scripts import share
+        out = io.StringIO()
+        with patch("scripts.share.share_app") as publish, patch("sys.stdout", out):
+            code = share.main(["--workspace", str(self.ws), "--name", "wifispeed"])
+        publish.assert_not_called()
+        self.assertEqual(code, 2)
+        self.assertEqual(json.loads(out.getvalue()), {"ok": False, "reason": share.CONFIRMATION})
+
+    def test_the_apps_entry_shares_once_confirmed_and_prints_one_json_line(self):
+        from scripts import share
+        answer = {"ok": True, "repository": "owner/wifispeed-aabbcc001122", "url": "https://github.com/owner/wifispeed-aabbcc001122"}
+        out = io.StringIO()
+        with patch("scripts.share.share_app", return_value=answer) as publish, patch("sys.stdout", out):
+            code = share.main(["--workspace", str(self.ws), "--name", "wifispeed", "--namespace", "aabbcc001122", "--owner-confirmed"])
+        publish.assert_called_once_with(str(self.ws), "wifispeed", "", namespace="aabbcc001122")
+        self.assertEqual((code, json.loads(out.getvalue())), (0, answer))
+        self.assertEqual(out.getvalue().count("\n"), 1)
+        out = io.StringIO()
+        with patch("scripts.share.share_app", return_value={"ok": False, "reason": "no"}), patch("sys.stdout", out):
+            self.assertEqual(share.main(["--workspace", str(self.ws), "--name", "wifispeed", "--owner-confirmed"]), 1)
+        self.assertEqual(json.loads(out.getvalue())["reason"], "no")
+
     def test_refusals(self):
         def reason(name, **kw):
             return share_app(self.ws, name, **{"run": FakeGitHub(), "gh": "/x/gh", **kw})["reason"]
         self.assertIn("Rust app", reason("stopwatch"))
         self.assertIn("no app named", reason("nothere"))
         self.assertIn("not an app name", reason("../etc"))
-        self.assertIn("isn't signed in", reason("wifispeed", run=FakeGitHub(signed_in=False)))
+        self.assertIn("isn't connected", reason("wifispeed", run=FakeGitHub(signed_in=False)))
         r = share_app(self.ws, "wifispeed", run=FakeGitHub(), gh=None)
         if not r["ok"]:  # this Mac may have a real gh, found on PATH; only a missing one is checked here
             self.assertIn("isn't installed", r["reason"])

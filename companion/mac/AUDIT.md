@@ -25,7 +25,7 @@ The engine is far ahead of the face. Under the window there is a great deal that
 | Missions | The phone's Missions app hands a mission (`VioletOS Mission #N …`) to the Mac, which builds and installs it, with retry | `MissionBuilds`, `AgentModel.retryMission` |
 | Apps | A shelf of the phone's apps, run on the Mac natively or mirrored live from the phone, uninstall | `PhoneAppsView`, `MacAppRunner`, `PhoneMirrorView` |
 | Shield | Telemetry, a Core ML model, signed warnings to the phone | `Shield/` |
-| Accounts | Bundled GitHub CLI and Codex sign-in, Chariot, a model inventory with downloads and imports | `CompanionAccounts`, `CodexLogin`, `LocalModelsStatus` |
+| Accounts | Bundled GitHub CLI and Codex sign-in, Chariot, a model inventory with downloads and imports | `GitHubConnect`, `CodexLogin`, `LocalModelsStatus` |
 | Plugins | Locomo Music, set up from the app | `LocomoPlugin`, `LocomoSetup` |
 | Testing | `--pair`, `--show-code`, `--say`, `--install`, separate profiles, host tests | README "Testing without a person" |
 

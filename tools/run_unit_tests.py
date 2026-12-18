@@ -1795,6 +1795,7 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
         ("ModelRemovalHost", [va / "AgentIsolation.swift", va / "LocalModelsStatus.swift", va / "ModelInstaller.swift", ts / "ModelRemovalHost.swift"], REPO / "build/tests/companion-local-models/removal", 10),
         ("BuyVioletHost", [va / "AgentIsolation.swift", va / "Secure.swift", va / "Store.swift", va / "PhoneApps.swift", va / "BuyViolet.swift", ts / "BuyVioletHost.swift"], REPO / "build/tests/companion-store/buy-violet", 10),
         ("CodexLoginHost", [va / "CodexLogin.swift", ts / "CodexLoginHost.swift"], REPO / "build/tests/companion-app-model/codex-login", 0),
+        ("GitHubConnectHost", [va / "GitHubConnect.swift", ts / "GitHubConnectHost.swift"], REPO / "build/tests/companion-app-model/github-connect", 8),
         ("AppManifestTest", [va / "AppManifest.swift", ts / "AppManifestTest.swift"], REPO / "build/tests/companion-store/app-manifest", 12),
         ("WhatsNewHost", [va / "WhatsNew.swift", va / "WhatsNewController.swift", ts / "WhatsNewHost.swift"], REPO / "build/tests/companion-store/whats-new", 12),
         ("AppUpdaterHost", [va / "UpdaterPolicy.swift", ts / "AppUpdaterHost.swift"], REPO / "build/tests/companion-store/app-updater", 12),

@@ -107,6 +107,7 @@ struct BuilderView: View {
                     }
                 }
                 .padding(.top, 18)
+                GitHubShareLine(build: build).padding(.top, 10)
                 if let sendNotice {
                     Text(sendNotice)
                         .font(Violet.text(13))

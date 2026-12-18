@@ -2,8 +2,9 @@
 app store's topic, under the owner's own GitHub account (the `gh` CLI's sign-in).
 
 The builder can't do this itself: it runs in Codex's workspace-write sandbox,
-which has no network. The voice server calls share_app from the conversation;
-this runs on the Mac, outside that sandbox.
+which has no network. The voice server calls share_app from the conversation,
+and the Mac app runs this file (`python3 -m scripts.share`, see the end) once the
+owner pressed "Share publicly"; both run on the Mac, outside that sandbox.
 
 The client stays at the repository root. A full-stack app also carries
 `backend_url.txt` (pointing to its published Chariot backend), a `server/`
@@ -15,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -197,9 +199,41 @@ def _share(workspace, name, description, run, gh, namespace):
         if not exists:
             sh(gh, "repo", "create", repo, "--public", "--description", description, "--source", str(work), "--push")
         elif changed:
-            sh("git", "push", "-q", "origin", "HEAD", cwd=work)
+            # gh's sign-in is the credential, as it is for gh's own pushes: an owner who connected GitHub
+            # in the app has no git credential of their own for github.com
+            sh("git", "-c", "credential.helper=", "-c", f"credential.helper=!{shlex.quote(gh)} auth git-credential",
+               "push", "-q", "origin", "HEAD", cwd=work)
     sh(gh, "repo", "edit", repo, "--add-topic", TOPIC)
     url = f"https://github.com/{repo}"
     return {"ok": True, "repository": repo, "url": url, "topic": TOPIC,
             "updated": exists, "unchanged": exists and not changed,
             "note": "Public. The app store lists it once GitHub's search indexes it, usually within minutes."}
+
+
+CONFIRMATION = "Sharing makes the app public: it needs the owner's confirmation first."
+
+
+def main(argv=None):
+    """The Mac app's entry: one line of JSON, share_app's answer. It refuses without --owner-confirmed, which
+    the app passes only after the owner pressed "Share publicly" for this app."""
+    import argparse
+    import sys
+
+    parser = argparse.ArgumentParser(prog="scripts.share")
+    parser.add_argument("--workspace", required=True)
+    parser.add_argument("--name", required=True)
+    parser.add_argument("--description", default="")
+    parser.add_argument("--namespace", default="")
+    parser.add_argument("--owner-confirmed", action="store_true")
+    args = parser.parse_args(argv)
+    if not args.owner_confirmed:
+        print(json.dumps({"ok": False, "reason": CONFIRMATION}))
+        return 2
+    result = share_app(args.workspace, args.name, args.description, namespace=args.namespace)
+    print(json.dumps(result))
+    sys.stdout.flush()
+    return 0 if result.get("ok") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
