@@ -565,7 +565,6 @@ struct AgentShell<PhonePage: View>: View {
                 .padding(.leading, 88)
                 .transition(.opacity)
             }
-            Spacer(minLength: 8)
             if tab == .agent && (place == .current || isChatPlace) {
                 Button {
                     workspace.setChatHidden(!workspace.chatHidden)
@@ -578,6 +577,7 @@ struct AgentShell<PhonePage: View>: View {
                 .keyboardShortcut("c", modifiers: [.command, .control])
                 .accessibilityIdentifier("topbar.chat_toggle")
             }
+            Spacer(minLength: 8)
             // the phone beside the chat, opened and closed from here; the panel's own key closes it too
             if !chatCollapsed && tab == .agent && place != .settings && place != .buyViolet {
                 Button { if panelShown { hidePhone() } else { showPhone() } } label: { Image(systemName: "iphone") }
