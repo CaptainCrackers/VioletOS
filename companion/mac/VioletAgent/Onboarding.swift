@@ -370,11 +370,17 @@ struct SetupPlan: Equatable {
     var chatGPTPicked: Bool = false
 
     /// The Brain column: a straight choice of three.
-    enum Brain: String, Codable, Equatable, CaseIterable { case inkling, chatGPT, both }
-    var brain: Brain { inklingOn ? (chatGPTPicked ? .both : .inkling) : .chatGPT }
+    enum Brain: String, Codable, Equatable {
+        case inkling, chatGPT, both, unselected
+        static let choices: [Brain] = [.inkling, .chatGPT, .both]
+    }
+    var brain: Brain {
+        if inklingOn { return chatGPTPicked ? .both : .inkling }
+        return chatGPTPicked ? .chatGPT : .unselected
+    }
     mutating func pick(_ choice: Brain) {
-        inkling = choice != .chatGPT
-        chatGPTPicked = choice != .inkling
+        inkling = choice == .inkling || choice == .both
+        chatGPTPicked = choice == .chatGPT || choice == .both
     }
 
     enum Fit: Equatable {
@@ -463,12 +469,18 @@ struct SetupPlan: Equatable {
         case .inkling: return .local
         case .chatGPT: return chatGPT.signedIn ? .chatGPT : nil
         case .both: return chatGPT.signedIn ? .both : nil
+        case .unselected: return nil
         }
     }
 
-    /// Continue: Inkling picked, or ChatGPT/Both picked and signed in. Where ChatGPT cannot be had at all, the
-    /// owner goes on with no brain and the app explains: setup is never a dead end.
-    var canContinue: Bool { chatGPT != .waiting && (brain == .inkling || chatGPT.signedIn || chatGPT == .unavailable) }
+    enum Next { case disabled, signIn, finish }
+    var next: Next {
+        guard brain != .unselected, chatGPT != .waiting else { return .disabled }
+        if !chatGPTPicked || chatGPT.signedIn { return .finish }
+        return chatGPT == .unavailable ? .disabled : .signIn
+    }
+    var canContinue: Bool { next != .disabled }
+    var setupLater: Bool { !inklingFit.ok && chatGPT == .unavailable }
 
     // the screen's words
     static let title = "Construct Violet"
@@ -506,7 +518,7 @@ struct SetupPlan: Equatable {
         switch chatGPT {
         case .unavailable: return "This copy of Violet Agent can’t connect to ChatGPT."
         case .signedIn(let who): return who.map { "Connected as \($0)." } ?? "Connected."
-        case .waiting: return "Finish signing in in your browser."
+        case .waiting: return "Finish signing in with your browser."
         case .didNotFinish: return "Sign-in didn’t finish. Try again."
         case .unknown, .signedOut: return "Uses your ChatGPT plan."
         }
@@ -588,8 +600,13 @@ enum LocalModelsBadge: Equatable {
             let percent = group.phase == .downloading ? overall(snapshot).map { Int(($0 * 100).rounded()) } : nil
             return .working(percent: percent, step: step)
         }
-        // Voice unticked at setup: Speech not being here is not a pause, only Inkling counts
-        let phase = record.voice == false ? (snapshot.state(for: "inkling-llm")?.phase ?? .idle) : group.phase
+        // Older versions paused the entire setup after removing Speech. If only
+        // Inkling remains, report its actual state. A cancelled transfer still
+        // has its own phase and must continue to offer Resume.
+        let brain = snapshot.state(for: "inkling-llm")?.phase ?? .idle
+        let removedSpeech = record.localPaused && brain.isTerminalReady &&
+            ModelInstallUnit.speechStack.modelIDs.allSatisfy { (snapshot.state(for: $0)?.phase ?? .idle) == .idle }
+        let phase = record.voice == false || (removedSpeech && group.phase == .idle) ? brain : group.phase
         if case .failed = phase { return .failed }
         if phase == .cancelled { return .paused }
         // the rest is only for someone who chose the local models at setup

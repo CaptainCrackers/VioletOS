@@ -1813,7 +1813,7 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
         ("ScrollTouchHost", [va / "ScrollTouch.swift", ts / "ScrollTouchHost.swift"], REPO / "build/tests/companion-emulator/scroll-touch", 12),
         ("MacChatHost", [*(va / f"{n}.swift" for n in (
             "AgentIsolation", "ModelSelection", "AppModel", "AppModelCodex", "ChatLock", "Codex", "CodexDirectTools", "CodexLogin", "ChatSendRouter", "BuildPlace", "UnifiedChatStore",
-            "Secure", "Store", "PhoneApps", "YourAppsCatalog", "BuyViolet", "DeviceCoexistence", "HostJobQueue", "BuildHandOff", "MacLocalChat", "AppSlug", "BuildCardActions", "MacChat", "VoiceChat")),
+            "Secure", "Store", "PhoneApps", "YourAppsCatalog", "BuyViolet", "DeviceCoexistence", "HostJobQueue", "BuildHandOff", "MacLocalChat", "AppSlug", "BuildCardActions", "MacChat", "VoiceChat", "LocalModelsStatus", "ModelInstaller")),
             ts / "MacChatStubs.swift", ts / "FakeInklingServer.swift", ts / "ChatLockFake.swift", ts / "MacChatHost.swift"], REPO / "build/tests/companion-app-model/mac-chat", 8),
         ("MacLocalModelsHost", [va / "AgentIsolation.swift", va / "ModelInstaller.swift", va / "LocalModelsStatus.swift", va / "LocalModelStartup.swift", va / "MacLocalModels.swift", va / "Onboarding.swift", va / "MacGuidance.swift", va / "MacLocalChat.swift", ts / "MacLocalModelsHost.swift"], REPO / "build/tests/companion-local-models/mac-local", 8),
         ("MacLocalChatHost", [va / "MacLocalChat.swift", ts / "FakeInklingServer.swift", ts / "MacLocalChatHost.swift"], REPO / "build/tests/companion-app-model/mac-local-chat", 8),

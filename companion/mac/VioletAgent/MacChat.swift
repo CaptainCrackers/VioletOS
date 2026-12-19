@@ -809,6 +809,7 @@ final class MacChat: ObservableObject {
         let request = LocalChatRequest(
             port: local?.port() ?? 8080,
             turns: lines.map { LocalChatHistory.Turn(user: $0.user, text: $0.text) },
+            warmingVoice: { VoiceChat.shared.availability == .warming },
             onDelta: { [weak self] words in
                 guard let self, self.localAsked == asked else { return }
                 // the words reach the window at most every 80 ms; the whole reply stands when it ends

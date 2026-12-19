@@ -1388,6 +1388,7 @@ enum MacChatHost {
     /// Voice chat on the Mac: words that cannot go come back, and no one is kept waiting for an answer.
     private static func spoken() {
         let voice = VoiceChat()
+        voice.show(.ready)
         var sent: [String] = [], back: [String] = []
         var takes = false
         voice.send = { sent.append($0); return takes }
@@ -1431,14 +1432,49 @@ enum MacChatHost {
         defer { VoiceChat.makeLive = before }
         check(VoiceChat.shared === VoiceChat.shared, "one voice chat for the window")
         let voice = VoiceChat.shared
-        for (installing, loading, waiting) in [(true, false, false), (false, true, false), (false, false, true)] {
-            voice.updateWarmup(installing: installing, loading: loading, waitingForServer: waiting)
+        let original = voice.availability
+        defer { voice.show(original) }
+        for state in VoiceChat.Availability.allCases where state != .ready {
+            voice.show(state)
             voice.start()
-            check(voice.warming && !voice.on, "voice waits through download, model and server warmup")
+            check(!voice.on, "voice does not start in \(state)")
         }
-        voice.updateWarmup(installing: false, loading: false, waitingForServer: false)
+        // Drive the installation stages through retries and per-file transitions.
+        typealias Availability = VoiceChat.Availability
+        func install(_ previous: Availability, _ phases: [ModelInstallPhase],
+                     active: Bool = true, queued: Bool = false) -> Availability? {
+            Availability.installation(previous: previous, active: active, queued: queued, phases: phases)
+        }
+        same(install(.off, [], active: false, queued: true), .queued, "queued voice waits for the current installer")
+        same(install(.queued, [.preparing]), .preparing, "first preparation names setup")
+        same(install(.preparing, [.installing]), .preparing, "environment setup stays preparation before model download")
+        same(install(.preparing, [.downloading, .queued]), .downloading, "the first model switches to downloading")
+        same(install(.downloading, [.verifying, .queued]), .downloading, "verification of one model keeps the download stage")
+        same(install(.downloading, [.preparing, .queued]), .downloading, "preparing another model does not jump back")
+        same(install(.downloading, [.verifying, .downloading]), .downloading, "the next file still downloads")
+        same(install(.downloading, [.verifying, .verifying]), .installing, "only final stack verification moves to installing")
+        same(install(.installing, [.readyToStart], active: false), nil, "verified installation yields to runtime warmup")
+        same(install(.warming, [.readyToUse], active: false), nil, "installation does not overwrite runtime readiness")
+        same(install(.downloading, [.cancelled], active: false), .paused, "cancelled download explains the pause")
+        same(install(.paused, [.preparing]), .preparing, "resuming a paused download clears pause")
+        same(install(.paused, [.downloading]), .downloading, "a resumed transfer shows download")
+        same(install(.downloading, [.failed("network unavailable")], active: false), .unavailable, "failed download is actionable")
+        same(install(.unavailable, [.preparing]), .preparing, "retry clears the previous failure")
+        same(install(.ready, [.idle], active: false), nil, "removed or absent models leave no install progress")
+        voice.show(.ready)
         voice.start()
-        check(voice.on, "the waveform key starts the live voice")
+        check(voice.joining && !voice.on, "a press connects before listening")
+        voice.start()
+        check(voice.joining && !voice.on, "a second start cannot launch another session")
+        voice.end()
+        live.onPhase(.listening)
+        check(!voice.on && !voice.joining, "late microphone startup cannot resume a cancelled call")
+        voice.start()
+        live.onFailed("No input")
+        check(!voice.joining && !voice.on && voice.problem == "No input", "failed microphone clears progress")
+        voice.start()
+        live.onPhase(.listening)
+        check(voice.on && !voice.joining, "the live ring follows microphone readiness")
         live.onLevel(0.5)
         live.onHeard("hello there")
         same(voice.level, 0.5, "the ring shows the live microphone")

@@ -302,7 +302,20 @@ struct OnboardingHost {
         check(plan.installs.isEmpty && plan.totalLine == "Nothing to download" && plan.path == .chatGPT && plan.canContinue,
               "ChatGPT alone, Voice off: nothing installs")
         plan.chatGPT = .signedOut
+        check(plan.next == .signIn && plan.path == nil, "signed-out ChatGPT starts sign-in")
+        plan.pick(.unselected)
         check(!plan.canContinue && plan.path == nil, "no brain: Continue waits")
+        plan.chatGPT = .signedIn(nil)
+        check(!plan.canContinue && plan.path == nil, "an account alone does not select a brain")
+        plan.pick(.both)
+        check(plan.next == .finish && plan.path == .both, "both after sign-in completes")
+        for state in [ChatGPTState.unknown, .signedOut, .didNotFinish] {
+            plan.chatGPT = state
+            check(plan.next == .signIn && plan.path == nil, "both signs in before starting downloads")
+        }
+        plan.pick(.inkling)
+        plan.chatGPT = .signedOut
+        check(plan.next == .finish && plan.path == .local, "Inkling skips ChatGPT")
         plan.inkling = true
         check(!plan.voiceOn && plan.installs == [.inkling] && plan.totalLine == "Total download: 17.9 GB",
               "Inkling alone: the environment and Inkling, no speech weights")
@@ -318,7 +331,7 @@ struct OnboardingHost {
             var small = SetupPlan.defaults(mac: MacFacts(appleSilicon: true, memoryBytes: 16 * gb, freeBytes: 400_000_000_000), chatGPT: .unknown)
             check(small.chatGPTButton == .signIn, "ChatGPT not yet known: sign-in still offered")
             small.chatGPT = .unavailable
-            check(small.canContinue && small.path == nil, "no Inkling and no ChatGPT: continue with no brain, never a dead end")
+            check(!small.canContinue && small.setupLater && small.path == nil, "no Inkling and no ChatGPT: continue with no brain, never a dead end")
             var inklingOnly = OnboardingRecord(); inklingOnly.done = true; inklingOnly.path = .local; inklingOnly.voice = false
             check(LocalWait.resumeUnits(record: inklingOnly, snapshot: ModelInstallSnapshot()) == [.inkling],
                   "relaunch mid-install with Voice off: only Inkling resumes, never Speech")
@@ -326,6 +339,17 @@ struct OnboardingHost {
             inklingHere.byModelID["inkling-llm"] = ModelInstallState(modelID: "inkling-llm", phase: .readyToStart)
             check(!LocalWait.resumes(record: inklingOnly, snapshot: inklingHere, support: .supported, fixture: false),
                   "Inkling here, Voice off: nothing resumes")
+            var removed = inklingOnly
+            removed.voice = true
+            removed.localPaused = true
+            check(LocalModelsBadge.from(snapshot: inklingHere, record: removed, inkling: .running) == .ready,
+                  "legacy speech removal leaves running Inkling available")
+            removed.voice = false
+            removed.acknowledged = 2
+            check(LocalModelsBadge.from(snapshot: inklingHere, record: removed, inkling: .running) == .hidden,
+                  "removing speech leaves acknowledged Inkling quiet")
+            removed.requestedLocal([.speechStack], tooSmall: false)
+            check(removed.voice == true && !removed.localPaused, "reinstall restores speech")
             check(LocalModelsBadge.from(snapshot: inklingHere, record: inklingOnly, inkling: .running) == .ready,
                   "Voice off, Inkling running: the sidebar says ready, not paused")
         }
@@ -399,10 +423,10 @@ struct OnboardingHost {
         check(!plan.canContinue && plan.chatGPTButton == .cancel, "while signing in, Continue waits")
 
         var cant = SetupPlan.defaults(mac: mac16, chatGPT: .signedOut)
-        check(!cant.inklingOn && cant.voiceOn && cant.installs == [.speechStack] && !cant.canContinue
+        check(!cant.inklingOn && cant.voiceOn && cant.installs == [.speechStack] && cant.next == .signIn
               && cant.fitProblem(cant.inklingFit) == "Needs 32 GB of memory. This Mac has 16 GB."
               && cant.brain == .chatGPT && cant.chatGPTButton == .signIn,
-              "16 GB: Inkling off with the reason, ChatGPT offered, Continue waits")
+              "16 GB: Inkling off with the reason, Continue begins ChatGPT sign-in")
         cant.inkling = true
         check(!cant.inklingOn && cant.path == nil && cant.brain == .chatGPT, "Inkling cannot be ticked on where it does not fit")
         cant.chatGPT = .signedIn(nil)

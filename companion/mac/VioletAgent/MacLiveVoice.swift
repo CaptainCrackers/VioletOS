@@ -10,19 +10,15 @@ import Foundation
 final class MacLiveVoice: LiveVoice {
     typealias Phase = VoiceChat.Phase
 
-    /// The live voice for the chat's waveform key, or nil (Dictation) when the speech models are not on this Mac.
+    /// Only take a server whose speech process and chat route are still current.
     static func make() -> LiveVoice? {
         let host = AppDelegate.shared
-        guard VoiceAgent.environment(repo: host.repo, support: host.support) != nil else {
-            VoiceChat.log("make: no voice environment"); return nil
+        guard let w = warm, w.matches(host), w.canJoin else {
+            prewarm(host)
+            return nil
         }
-        if let w = warm {
-            VoiceChat.log("make: warm server, \(w.matches(host) ? "fits" : "does not fit")")
-            warm = nil
-            if w.matches(host) { return w }
-            w.shutDown()
-        }
-        return MacLiveVoice(host: host)
+        warm = nil
+        return w
     }
 
     /// A voice server started ahead of the waveform key, idle (no microphone, not "online") until it is pressed:
@@ -31,30 +27,88 @@ final class MacLiveVoice: LiveVoice {
     /// the voice the key runs now: one server at a time uses mac-voice/profile
     private static weak var active: MacLiveVoice?
 
-    /// Starts the waiting server once the speech models are loaded (and Inkling, for a chat that answers on this
-    /// Mac). Called whenever the Mac's models change; does nothing while a fitting one waits.
-    static func refreshWarmup(_ host: HostModel) {
-        let models = host.macModels!
-        let waiting = warm.map { $0.matches(host) && !$0.serverReady } ?? false
-        VoiceChat.shared.updateWarmup(
-            installing: host.hostDownloadingVoiceModels && !models.speechLoaded,
-            loading: models.speech == .starting,
-            waitingForServer: models.speech == .ready && (waiting ||
-                (host.macChatAnswersLocally && models.inklingStarting)))
+    // An existing conversation may move while the mic is already on.
+    // Keep that explicit handoff separate from a new press of the waveform.
+    static func continuation(_ host: HostModel) -> LiveVoice? {
+        guard host.wantsMacSpeech, host.macModels.speechLoaded else { return nil }
+        if let w = warm {
+            warm = nil
+            if w.matches(host) { return w }
+            w.shutDown()
+        }
+        return MacLiveVoice(host: host)
     }
 
-    static func prewarm(_ host: HostModel) {
-        defer { refreshWarmup(host) }
-        guard host.macModels.speech == .ready,
-              VoiceAgent.environment(repo: host.repo, support: host.support) != nil, active == nil else { return }
-        if host.macChatAnswersLocally && !host.macModels.inklingReady { return }
-        if let w = warm {
-            if w.matches(host) { return }
+    static func invalidate() {
+        let old = warm
+        warm = nil
+        old?.shutDown()
+        active?.stop()
+        VoiceChat.shared.show(.off)
+    }
+
+    static func refreshWarmup(_ host: HostModel, failed: Bool = false) {
+        guard let models = host.macModels else { return }
+        guard host.wantsMacSpeech else { VoiceChat.shared.show(.off); return }
+        let snapshot = host.modelInstallSnapshot
+        let phases = ModelInstallUnit.speechStack.modelIDs.compactMap { snapshot.state(for: $0)?.phase }
+        let key = VoiceChat.shared
+        if let progress = VoiceChat.Availability.installation(previous: key.availability,
+                active: snapshot.activeUnit == .speechStack, queued: snapshot.queuedUnits.contains(.speechStack), phases: phases) {
+            key.show(progress)
+        } else if models.speechFailed {
+            key.show(.unavailable)
+        } else if models.speech == .starting || (models.speech == .off && key.availability.busy &&
+            !phases.isEmpty && phases.allSatisfy(\.isTerminalReady)) {
+            key.show(.warming)
+        } else if !models.speechLoaded {
+            key.show(.off)
+        } else if host.macChatAnswersLocally && !models.inklingReady {
+            key.show(models.inklingStarting ? .warming : .off)
+        } else if let w = warm, w.matches(host) {
+            key.show(w.canJoin ? .ready : .warming)
+        } else if active == nil {
+            // A model snapshot can arrive just before the corresponding prewarm.
+            // Only a real launch failure, timeout or worker exit warrants Retry.
+            key.show(failed || key.availability == .retry ? .retry : .warming)
+        }
+    }
+
+    // Only a replacement for a just-ended session accepts a press before ready.
+    // start() keeps the joining spinner up until the server and mic are live.
+    private var rejoining = false
+    private var canJoin: Bool { serverReady || rejoining }
+
+    static func prewarm(_ host: HostModel) { prewarm(host, afterHangup: false) }
+
+    private static func prewarm(_ host: HostModel, afterHangup: Bool) {
+        guard active == nil else { return }
+        var failed = false
+        defer { refreshWarmup(host, failed: failed) }
+        if let w = warm, !w.matches(host) {
             warm = nil
             w.shutDown()
         }
+        guard host.wantsMacSpeech, warm == nil, host.macModels.speechLoaded, !host.hostDownloadingVoiceModels,
+              !host.macChatAnswersLocally || host.macModels.inklingReady else { return }
+        guard VoiceAgent.environment(repo: host.repo, support: host.support) != nil else { failed = true; return }
         let v = MacLiveVoice(host: host)
-        if v.boot() { warm = v }
+        if v.boot() {
+            v.rejoining = afterHangup
+            warm = v
+            DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak v] in
+                guard let v, !v.serverReady else { return }
+                if active === v, v.running, v.rejoining {
+                    v.end()
+                    v.onFailed("Voice took too long to connect. Try again.")
+                    return
+                }
+                guard warm === v else { return }
+                warm = nil
+                v.shutDown()
+                refreshWarmup(v.host, failed: true)
+            }
+        } else { failed = true }
     }
 
     private let host: HostModel
@@ -76,6 +130,11 @@ final class MacLiveVoice: LiveVoice {
     private let voice = VoiceAgent()
     private var voiceBuild: MacVoiceBuild?
     private var link = MacAudioLink()
+    // Device negotiation can block for seconds. Serialize startup and teardown
+    // across chat switches, leaving the main thread free to draw and cancel.
+    private static let devices = DispatchQueue(label: "violet.voice.devices", qos: .userInitiated)
+    private var openingAudio = false
+    private var listening = false
     private var engine = AVAudioEngine()
     private var player = AVAudioPlayerNode()
     private let playFormat = AVAudioFormat(standardFormatWithSampleRate: MacAudioLink.playRate, channels: 1)!
@@ -91,9 +150,12 @@ final class MacLiveVoice: LiveVoice {
     private var serverReady = false
     private var bootedLocal = false
     private var bootedPort = 0
+    private var speechPID: pid_t?
 
     private func matches(_ host: HostModel) -> Bool {
-        booted && bootedLocal == host.macChatAnswersLocally && (!bootedLocal || bootedPort == host.macModels.port)
+        booted && host.wantsMacSpeech && host.macModels.speechLoaded && speechPID == VoiceAgent.speechDaemonPID
+            && bootedLocal == host.macChatAnswersLocally
+            && (!bootedLocal || (host.macModels.inklingReady && bootedPort == host.macModels.port))
     }
 
     /// Starts the voice server for this Mac (unless one is waiting) and its microphone, on the chat's brain.
@@ -101,6 +163,7 @@ final class MacLiveVoice: LiveVoice {
         if !booted && !boot() { VoiceChat.log("live: server did not start"); return false }
         VoiceChat.log("live: online, ready=\(serverReady) chat=\(MacChat.shared.chatID ?? "none") local=\(host.macChatAnswersLocally)")
         voice.setConversation(MacChat.shared.lines.suffix(40).map { ["user": $0.user, "text": $0.text] })
+        if !bootedLocal { voice.setChatModel(host.modelChoices.route(.voiceWorker)) }
         voice.phone(online: true)
         running = true
         MacLiveVoice.active = self
@@ -137,6 +200,7 @@ final class MacLiveVoice: LiveVoice {
         else { VoiceChat.log("boot: voice server did not launch"); return false }
         if !local { voice.setChatModel(host.modelChoices.route(.voiceWorker)) }
         voice.setConversation(context)
+        speechPID = VoiceAgent.speechDaemonPID
         booted = true
         bootedLocal = local
         bootedPort = host.macModels.port
@@ -151,13 +215,17 @@ final class MacLiveVoice: LiveVoice {
         chatWatch = nil
         watch.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
         watch = []
-        engine.inputNode.removeTap(onBus: 0)
-        player.stop()
-        engine.stop()
+        listening = false
+        if openingAudio {
+            Self.devices.async { [self] in
+                engine.inputNode.removeTap(onBus: 0)
+                player.stop()
+                engine.stop()
+            }
+        }
         shutDown()
-        // the next press is warm again
-        let host = self.host
-        DispatchQueue.main.async { MacLiveVoice.prewarm(host) }
+        // Prepare quietly. A rapid second press can join the pending server.
+        MacLiveVoice.prewarm(host, afterHangup: true)
     }
 
     /// Ends without a fault.
@@ -219,7 +287,7 @@ final class MacLiveVoice: LiveVoice {
                 // a waiting server that died: the next press starts its own
                 if MacLiveVoice.warm === self {
                     MacLiveVoice.warm = nil
-                    MacLiveVoice.refreshWarmup(self.host)
+                    MacLiveVoice.refreshWarmup(self.host, failed: true)
                 }
                 self.booted = false
                 self.serverReady = false
@@ -246,7 +314,7 @@ final class MacLiveVoice: LiveVoice {
         case .assistant(let t):
             MacChat.shared.appendHeard(user: false, text: t, from: nil)
             onPhase(.listening)
-        case .listening: onPhase(.listening)
+        case .listening: if listening { onPhase(.listening) }
         case .failed, .none: break
         }
     }
@@ -262,20 +330,30 @@ final class MacLiveVoice: LiveVoice {
 
     private func listen() {
         guard running, serverReady else { return }
-        do { try startAudio() } catch {
-            host.log("live voice: microphone did not start: \(error)")
-            end()
-            onFailed(MacLiveVoice.micFailure(AVCaptureDevice.authorizationStatus(for: .audio)))
-            return
+        guard !openingAudio else { return }
+        openingAudio = true
+        Self.devices.async { [self] in
+            let result = Result { try startAudio() }
+            DispatchQueue.main.async { [self] in
+                guard running else { return }
+                switch result {
+                case .success:
+                    listening = true
+                    onPhase(.listening)
+                case .failure(let error):
+                    host.log("live voice: microphone did not start: \(error)")
+                    end()
+                    onFailed(MacLiveVoice.micFailure(AVCaptureDevice.authorizationStatus(for: .audio)))
+                }
+            }
         }
-        onPhase(.listening)
     }
 
     /// With echo cancellation first; if voice-processing IO will not start (another app holding it, an odd device),
     /// plain input without it rather than no voice chat.
     private func startAudio() throws {
         do { try startAudio(echoCancel: true) } catch {
-            host.log("live voice: voice processing did not start (\(error)); using the plain microphone")
+            DispatchQueue.main.async { [self] in host.log("live voice: voice processing did not start (\(error)); using the plain microphone") }
             engine.inputNode.removeTap(onBus: 0)
             engine.stop()
             engine = AVAudioEngine()
@@ -299,7 +377,7 @@ final class MacLiveVoice: LiveVoice {
             guard let self, let ch = buffer.floatChannelData else { return }
             let samples = Array(UnsafeBufferPointer(start: ch[0], count: Int(buffer.frameLength)))
             DispatchQueue.main.async {
-                guard self.running else { return }
+                guard self.running, self.listening else { return }
                 self.measure(samples)
                 let frames = self.link.mic(self.muted ? [Float](repeating: 0, count: samples.count) : samples, rate: format.sampleRate)
                 for f in frames { self.voice.feed(f) }
@@ -320,7 +398,7 @@ final class MacLiveVoice: LiveVoice {
     }
 
     private func play(_ seg: UInt32, _ pcm: Data) {
-        guard running else { return }
+        guard running, listening else { return }
         let samples = link.enqueue(seg: seg, pcm: pcm)
         guard !samples.isEmpty, let buf = AVAudioPCMBuffer(pcmFormat: playFormat, frameCapacity: AVAudioFrameCount(samples.count)) else {
             if let r = link.finished() { voice.client(r) }
@@ -341,6 +419,7 @@ final class MacLiveVoice: LiveVoice {
     }
 
     private func control(_ m: [String: Any]) {
+        guard running, listening else { return }
         switch MacAudioLink.player(m) {
         case .stop:
             generation += 1

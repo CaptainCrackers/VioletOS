@@ -189,7 +189,7 @@ struct Composer: View {
                     .lineLimit(1...10)
                     .focused(focused)
                     .onDrop(of: [.fileURL, .image], isTargeted: $dropping, perform: receiveDrop)
-                    .disabled((!state.canCompose && !acceptsDraftWhileStarting) || voice.on)
+                    .disabled((!state.canCompose && !acceptsDraftWhileStarting) || voice.on || voice.joining)
                     .opacity(voice.on ? 0 : 1)
                     // Return sends (or visibly explains why sending is blocked while preserving the draft);
                     // Cmd-Return queues it for when the agent is done; Shift-Return starts a new line.
@@ -245,7 +245,7 @@ struct Composer: View {
         .onExitCommand {
             if choosing { choosing = false }
             else if dictation.listening { withAnimation(Violet.spring) { dictation.stop() } }
-            else if voice.on { voice.end() }
+            else if voice.on || voice.joining { voice.end() }
         }
         .background(RoundedRectangle(cornerRadius: Violet.composer, style: .continuous).fill(Violet.raised))
         .glass(radius: Violet.composer)
@@ -282,7 +282,8 @@ struct Composer: View {
             .onChange(of: choosing) { _, shown in if !shown { focused.wrappedValue = true } }
             .help("Add photos and files")
             .accessibilityIdentifier("composer.attach")
-            Spacer(minLength: 8)
+            voiceStatus
+            Spacer(minLength: 0)
             ModelPill(models: state.models, choices: state.modelOptions, inChat: !state.items.isEmpty, pick: pickModel, add: addModel)
                 .accessibilityIdentifier("composer.model_pill")
             if let thinking = state.thinking { ThinkingKey(thinking: thinking).transition(.opacity).accessibilityIdentifier("composer.thinking_pill") }
@@ -295,28 +296,26 @@ struct Composer: View {
                 }
             }
             .buttonStyle(MicKey(on: dictation.listening))
-            .disabled(!state.canCompose)
+            .disabled(!state.canCompose || voice.joining)
             .help(dictation.listening ? "Stop dictating" : "Dictate")
             .accessibilityLabel(dictation.listening ? "Stop dictating" : "Dictate")
             .accessibilityIdentifier("composer.dictate")
             // voice chat while the composer is empty; send as soon as there is something to send
-            if empty && stop == nil && voice.warming {
-                // A status, not a disabled button. Send and Stop keep their usual actions.
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 7) {
-                        ProgressView().controlSize(.small)
-                        Text("Warming up voice…").font(Violet.text(12.5).weight(.medium))
-                    }
-                    .fixedSize().padding(.horizontal, 12)
-                    ProgressView().controlSize(.small).frame(width: 32)
+            if voice.joining {
+                Button { voice.end() } label: {
+                    VoiceJoinSpinner()
                 }
-                .frame(height: 32)
-                .foregroundStyle(Violet.inkSoft)
-                .background(Violet.pill.fill(Violet.fill))
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel("Warming up voice")
-                .accessibilityIdentifier("composer.voice.warming")
-                .help("Warming up voice…")
+                .buttonStyle(ActionKey(tone: .live))
+                .accessibilityLabel("Connecting to voice chat. Cancel")
+                .accessibilityIdentifier("composer.voice.joining")
+                .help("Connecting to voice chat… Click to cancel")
+            } else if empty && stop == nil && voice.availability != .ready {
+                // Keep model, mic, and Send at fixed coordinates even with voice off.
+                Image(systemName: "arrow.up").font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(Violet.inkFaint)
+                    .frame(width: 32, height: 32)
+                    .background(Violet.round.fill(Violet.fill))
+                    .accessibilityHidden(true)
             } else {
                 Button {
                     VoiceChat.log("key: empty=\(empty) stop=\(stop != nil) canCompose=\(state.canCompose) dictating=\(dictation.listening)")
@@ -333,6 +332,40 @@ struct Composer: View {
                 .accessibilityIdentifier("composer.send")
                 .accessibilityValue(empty ? (stop != nil ? "stop" : "voice") : "send")
                 .animation(Violet.spring, value: empty)
+            }
+        }
+    }
+
+    @ViewBuilder private var voiceStatus: some View {
+        let phase = voice.availability
+        if phase != .off && phase != .ready {
+            let label = phase.rawValue
+            let mark = Group {
+                if phase.busy { ProgressView().controlSize(.small) }
+                else { Image(systemName: phase == .retry ? "arrow.clockwise" : "info.circle") }
+            }.frame(width: 16, height: 16)
+            let badge = ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) {
+                    mark
+                    Text(label).font(Violet.text(12.5).weight(.medium))
+                }.fixedSize()
+                mark
+            }
+            .padding(.horizontal, 5)
+            .frame(height: 32)
+            .foregroundStyle(Violet.inkSoft)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(label)
+            if phase.busy {
+                badge.help(label).accessibilityIdentifier("composer.voice.progress")
+            } else {
+                Button {
+                    if phase == .retry { MacLiveVoice.prewarm(AppDelegate.shared) }
+                    else { ShellRouter.shared.pending = .models }
+                } label: { badge }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("composer.voice.action")
+                .help(phase == .retry ? "Retry voice" : "Open Settings → Models")
             }
         }
     }
@@ -401,6 +434,23 @@ struct Composer: View {
             if !files.contains(file) { files.append(file) }
         }
         focused.wrappedValue = true
+    }
+}
+
+/// Native progress indicators can disappear on a white live key in dark mode.
+private struct VoiceJoinSpinner: View {
+    @State private var rotating = false
+    var body: some View {
+        ZStack {
+            Circle().stroke(Violet.onLive.opacity(0.18), lineWidth: 2)
+            Circle().trim(from: 0, to: 0.68)
+                .stroke(Violet.onLive, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                .rotationEffect(.degrees(rotating ? 270 : -90))
+                .onAppear {
+                    withAnimation(.linear(duration: 0.8).repeatForever(autoreverses: false)) { rotating = true }
+                }
+        }
+        .frame(width: 16, height: 16)
     }
 }
 

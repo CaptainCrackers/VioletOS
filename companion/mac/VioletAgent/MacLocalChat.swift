@@ -258,6 +258,8 @@ final class LocalChatRequest: NSObject, URLSessionDataDelegate {
     private var sawEnd = false
     private var ended = false
     private var busyTries = 0
+    private var warmupTries = 0
+    private let warmingVoice: () -> Bool
     private var shrunk = false
     /// how long a busy server is waited for, in all: a few seconds, then the owner is told
     /// Long enough to wait out a server that is still loading its weights (it answers 503 until then), so a
@@ -270,7 +272,7 @@ final class LocalChatRequest: NSObject, URLSessionDataDelegate {
     /// `onDelta` gets the whole reply so far each time more of it arrives; `onEnd` comes once, unless `cancel` was called.
     init(port: Int, model: String = ProcessInfo.processInfo.environment["VIOLET_NANO_MODEL"] ?? "flint",
          system: String = MacLocalChatCopy.instructions, turns: [LocalChatHistory.Turn], maxTokens: Int = 1024,
-         budget: Int = LocalChatHistory.budget,
+         budget: Int = LocalChatHistory.budget, warmingVoice: @escaping () -> Bool = { false },
          onDelta: @escaping (String) -> Void, onEnd: @escaping (Result<String, Failure>) -> Void) {
         self.port = port
         self.model = model
@@ -278,6 +280,7 @@ final class LocalChatRequest: NSObject, URLSessionDataDelegate {
         self.turns = turns
         self.maxTokens = maxTokens
         self.budget = budget
+        self.warmingVoice = warmingVoice
         self.onDelta = onDelta
         self.onEnd = onEnd
     }
@@ -380,7 +383,15 @@ final class LocalChatRequest: NSObject, URLSessionDataDelegate {
         }
         let detail = streamError ?? Self.detail(errorBody) ?? error?.localizedDescription ?? "status \(status)"
         if status == 429 || status == 503 {
-            // one slot, taken: a short wait, a few times, then the owner hears it
+            // The speech probe uses Inkling’s only slot for up to 45 seconds.
+            // Only retry rejected requests. Stop invalidates the scheduled start.
+            if status == 429, words.isEmpty, warmupTries < 90, warmingVoice() {
+                warmupTries += 1
+                session.finishTasksAndInvalidate()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.start() }
+                return
+            }
+            // Unrelated contention keeps its existing short retry budget.
             let waits = Self.waits(status: status)
             if busyTries < waits.count {
                 let wait = waits[busyTries]

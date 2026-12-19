@@ -19,8 +19,8 @@ final class Asked {
     var shown: [String] = []
     var result: Result<String, LocalChatRequest.Failure>?
     var request: LocalChatRequest!
-    init(port: Int, turns: [LocalChatHistory.Turn] = [.init(user: true, text: "Hello")], budget: Int = LocalChatHistory.budget) {
-        request = LocalChatRequest(port: port, model: "flint", system: "Be Violet.", turns: turns, budget: budget,
+    init(port: Int, turns: [LocalChatHistory.Turn] = [.init(user: true, text: "Hello")], budget: Int = LocalChatHistory.budget, warmingVoice: @escaping () -> Bool = { false }) {
+        request = LocalChatRequest(port: port, model: "flint", system: "Be Violet.", turns: turns, budget: budget, warmingVoice: warmingVoice,
                                    onDelta: { [unowned self] in self.shown.append($0) },
                                    onEnd: { [unowned self] in self.result = $0 })
         request.start()
@@ -256,6 +256,26 @@ struct MacLocalChatHost {
         let asked = Asked(port: server.port)
         wait("the reply ends") { asked.result != nil }
         check(asked.said == "Now I can." && tries == 2, "busy once, then answered (got \(String(describing: asked.result)))")
+
+        // The initial voice probe can outlast the ordinary three retries.
+        var probes = 0
+        server.on { call in
+            probes += 1
+            if probes <= 4 { return call.json(429, ["error": "slot taken"]) }
+            call.head()
+            call.piece("Just once.")
+            call.chunk("data: [DONE]\n\n")
+            call.end()
+        }
+        let warming = Asked(port: server.port, warmingVoice: { true })
+        wait("voice lets go") { warming.result != nil }
+        check(warming.said == "Just once." && probes == 5, "text survives a long voice warmup")
+        probes = 0
+        let stopped = Asked(port: server.port, warmingVoice: { true })
+        wait("the slot is busy") { probes == 1 }
+        stopped.request.cancel()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.65))
+        check(probes == 1 && stopped.result == nil, "Stop cancels the warmup retry")
 
         // taken and staying taken: a few tries over a few seconds, then the owner is told; it does not go on asking
         server.on { call in

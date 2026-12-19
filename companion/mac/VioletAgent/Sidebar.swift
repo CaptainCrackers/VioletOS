@@ -431,7 +431,9 @@ struct AgentShell<PhonePage: View>: View {
             VoiceChat.log("live: follows the opened chat \(id.uuidString.prefix(8))")
             VoiceChat.shared.end()
             resumeChat(record)
-            VoiceChat.shared.start()
+            if let session = MacLiveVoice.continuation(AppDelegate.shared) {
+                VoiceChat.shared.start(continuing: session)
+            }
         }
         .onChange(of: state.canCompose) { _, ready in
             if ready && !firstTurnFailed { sendFirstTurn() }

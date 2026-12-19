@@ -237,10 +237,9 @@ final class HostModel: ObservableObject {
             // "Starting…" is said only while it is: the row says what came of it
             if self.modelActionMessage == MacLocalModels.startingInkling, !self.macModels.inklingStarting { self.modelActionMessage = nil }
             if self.modelActionMessage == MacLocalModels.startingSpeech, self.macModels.speech != .starting { self.modelActionMessage = nil }
+            MacLiveVoice.prewarm(self)
             self.refreshLocalModels()
             self.objectWillChange.send()
-            // the waveform key's voice server waits, started, so a press listens at once
-            MacLiveVoice.prewarm(self)
         }
         modelInstaller.onChange = { [weak self] snapshot in
             guard let self else { return }
@@ -1170,7 +1169,11 @@ final class HostModel: ObservableObject {
     private var chatLiveID: String?
 
     private func watchChats() {
-        chatStore.onChanged = { [weak self] in self?.publishChats() }
+        chatStore.onChanged = { [weak self] in
+            guard let self else { return }
+            self.publishChats()
+            if self.macModels.speechLoaded, VoiceChat.shared.availability != .retry { MacLiveVoice.prewarm(self) }
+        }
         // a phone's line that waited and will not go after all is marked there, with Tap to send again
         MacChat.shared.onDropped = { [weak self] chat, message in
             guard let key = message.from, let mid = message.mid, let phone = self?.tenants[key], phone.peer.chats, phone.online else { return }
@@ -1591,6 +1594,11 @@ final class HostModel: ObservableObject {
     }
 
     /// a run that switched the local models off (`--no-speech`, `--no-inference`)
+    var wantsMacSpeech: Bool {
+        guard let setup else { return false } // The first installer snapshot precedes onboarding.
+        return localRunEnabled && setup.record.voice != false && !madeUpRun
+    }
+
     private var localRunEnabled: Bool { !args.contains("--no-speech") && !args.contains("--no-inference") }
 
     /// a made-up or scripted run: nothing real is started or downloaded for it
@@ -1627,9 +1635,12 @@ final class HostModel: ObservableObject {
         guard !madeUpRun else { return }
         let here = localInstalled
         // Inkling starts from the Python environment, not from the speech weights: each starts when it is here.
-        guard macWantsLocalModels(canStart: true) else { return }
+        let wantsLocal = macWantsLocalModels(canStart: true)
+        // ChatGPT still uses the Mac speech stack, including on Macs too small for Inkling.
+        guard wantsLocal || (localRunEnabled && onboarding.record.done &&
+            onboarding.record.path?.wantsChatGPT == true && onboarding.record.voice == true) else { return }
         // a start that failed is not tried again by itself: the row says why, and Start is the owner's
-        if here.inkling, !LocalModelStartup.hasPendingInstall(modelInstallSnapshot),
+        if wantsLocal, here.inkling, !LocalModelStartup.hasPendingInstall(modelInstallSnapshot),
            MacLocalModels.startsByItself(wanted: true, lastStartFailed: macModels.inklingFailure != nil) { macModels.startInkling() }
         if onboarding.record.voice != false,
            LocalModelStartup.canWarmSpeech(modelInstallSnapshot, installed: here.speech),
@@ -1846,7 +1857,10 @@ final class HostModel: ObservableObject {
             host.tenants.removeAll()
         }
         func stopMacInkling() { host.macModels.stop(.inkling) }
-        func stopMacSpeechLoader() { host.macModels.stop(.speechStack) }
+        func stopMacSpeechLoader() {
+            MacLiveVoice.invalidate()
+            host.macModels.stop(.speechStack)
+        }
         func stopSpeechProcess() { VoiceAgent.stopSharedModels() }
     }
 
@@ -1869,6 +1883,7 @@ final class HostModel: ObservableObject {
         }
 
         func settle(_ unit: ModelInstallUnit, result: ModelRemovalResult) {
+            if unit == .speechStack && result.failed.isEmpty { host.setup?.removedSpeech() }
             host.modelInstaller.unitRemoved(unit)
             for tenant in host.tenants.values { tenant.modelRemoved(unit) }
         }

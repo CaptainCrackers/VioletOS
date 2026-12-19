@@ -141,9 +141,14 @@ final class Onboarding: ObservableObject {
     /// models, an install from Settings leaves a ChatGPT choice as it is, so the chat keeps asking ChatGPT.
     /// Speech alone (Voice with ChatGPT as the brain) leaves the choice as it is.
     func requestedLocal(_ units: Set<ModelInstallUnit>) {
-        guard record.done, record.path != nil else { return }
+        guard record.done, record.path != nil || units.contains(.speechStack) else { return }
         let tooSmall = tooSmallForLocal
         change { $0.requestedLocal(units, tooSmall: tooSmall) }
+    }
+
+    func removedSpeech() {
+        guard record.done else { return }
+        change { $0.voice = false }
     }
 
     /// The user cancelled the local install: a launch does not take it up again.
@@ -171,7 +176,7 @@ struct OnboardingView: View {
     @AppStorage("theme") private var theme: Theme = .aluminium
     /// the user asked to connect ChatGPT: setup ends when it is signed in
     @State private var connecting = false
-    /// the owner tried to untick Voice while Inkling is ticked: say why, until Inkling is touched
+
 
     private var chatGPT: ChatGPTState {
         if !MacChat.available { return .unavailable }
@@ -223,17 +228,26 @@ struct OnboardingView: View {
                     .padding(.horizontal, 4)
                 }
                 column("Brain") {
-                    ForEach(SetupPlan.Brain.allCases, id: \.self) { brainCard(plan, $0) }
+                    ForEach(SetupPlan.Brain.choices, id: \.self) { brainCard(plan, $0) }
                 }
             }
             .padding(.top, 24)
             HStack(spacing: 8) {
                 Text(plan.totalLine).font(Violet.text(12.5).monospacedDigit()).foregroundStyle(Violet.inkSoft)
                 Spacer()
-                Button("Continue") { finish(plan) }
-                    .buttonStyle(Pill(kind: .dark, height: 34))
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(!plan.canContinue)
+                if plan.setupLater {
+                    Button("Set up later") { onboarding.complete(nil, voice: false, installs: []) }
+                        .buttonStyle(Pill(height: 34))
+                } else if plan.chatGPT == .waiting {
+                    Button("Cancel sign-in") { connecting = false; chat.cancelSignIn() }
+                        .buttonStyle(Pill(height: 34)).keyboardShortcut(.cancelAction)
+                } else {
+                    Button("Continue") { finish(plan) }
+                        .buttonStyle(Pill(kind: .dark, height: 34))
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(!plan.canContinue)
+                        .accessibilityIdentifier("setup.continue")
+                }
             }
             .padding(.top, 18)
         }
@@ -262,9 +276,8 @@ struct OnboardingView: View {
         .onChange(of: chatGPT) { _, now in
             guard connecting else { return }
             if now.signedIn {
-                // the browser keeps the focus when it is done: come forward, back to this screen
                 connecting = false
-                ChatGPTBrowser.comeBack()
+                if onboarding.needed && self.plan.next == .finish { finish(self.plan) }
             } else if now == .didNotFinish || now == .signedOut {
                 connecting = false
             }
@@ -272,8 +285,14 @@ struct OnboardingView: View {
     }
 
     private func finish(_ plan: SetupPlan) {
-        guard plan.canContinue else { return }
-        onboarding.complete(plan.path, voice: plan.voiceOn, installs: plan.installs)
+        guard onboarding.needed, !connecting else { return }
+        switch plan.next {
+        case .disabled: return
+        case .signIn: signIn()
+        case .finish:
+            guard let path = plan.path else { return }
+            onboarding.complete(path, voice: plan.voiceOn, installs: plan.installs)
+        }
     }
 
     private func signIn() {
@@ -333,30 +352,30 @@ struct OnboardingView: View {
     private func chatGPTNote(_ plan: SetupPlan) -> String? {
         if plan.chatGPT == .didNotFinish, let problem = chat.signInProblem { return problem }
         switch plan.chatGPT {
-        case .signedOut, .unknown: return nil
+        case .signedOut, .unknown: return "Continue to sign in with ChatGPT."
         default: return plan.chatGPTLine
         }
     }
 
-    /// One of the Brain column's three cards: Inkling, ChatGPT or Both. The picked ChatGPT card carries the
-    /// app's Connect ChatGPT button.
+    /// The selected card explains what Continue will do.
     private func brainCard(_ plan: SetupPlan, _ choice: SetupPlan.Brain) -> some View {
         let picked = plan.brain == choice
         let needsInkling = choice != .chatGPT
         let problem = needsInkling ? plan.fitProblem(plan.inklingFit) : nil
         let usesChatGPT = choice != .inkling
-        let title: String = switch choice { case .inkling: "Inkling"; case .chatGPT: "ChatGPT"; case .both: "Both" }
+        let title: String = switch choice { case .inkling: "Inkling"; case .chatGPT: "ChatGPT"; case .both: "Both"; case .unselected: "" }
         let what: String = switch choice {
         case .inkling: SetupPlan.inklingWhat
         case .chatGPT: SetupPlan.chatGPTWhat
         case .both: SetupPlan.bothWhat
+        case .unselected: ""
         }
         let enabled = problem == nil && plan.chatGPT != .waiting && !(usesChatGPT && plan.chatGPT == .unavailable)
         return VStack(alignment: .leading, spacing: 10) {
             Button {
                 var swap = Transaction()
                 swap.disablesAnimations = true
-                withTransaction(swap) { onboarding.brainPick = choice }
+                withTransaction(swap) { onboarding.brainPick = picked ? .unselected : choice }
             } label: {
                 HStack(alignment: .top, spacing: 10) {
                     Image(systemName: picked ? "largecircle.fill.circle" : "circle")
@@ -383,6 +402,7 @@ struct OnboardingView: View {
             }
             .buttonStyle(PressScale())
             .disabled(!enabled)
+            .accessibilityIdentifier("setup.brain." + choice.rawValue)
             if picked && usesChatGPT {
                 HStack(spacing: 10) {
                     if plan.chatGPT == .waiting { AgentRing(mode: .load).frame(width: 15, height: 15) }
@@ -393,13 +413,6 @@ struct OnboardingView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer(minLength: 4)
-                    switch plan.chatGPTButton {
-                    case .signIn: Button(plan.chatGPTButtonTitle) { signIn() }.buttonStyle(Pill(kind: .dark, height: 34))
-                    case .cancel:
-                        Button(plan.chatGPTButtonTitle) { connecting = false; chat.cancelSignIn() }
-                            .buttonStyle(Pill(height: 34)).keyboardShortcut(.cancelAction)
-                    case .none: EmptyView()
-                    }
                 }
                 .padding(.leading, 26)
             }
