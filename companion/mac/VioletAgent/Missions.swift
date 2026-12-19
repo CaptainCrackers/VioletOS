@@ -126,37 +126,61 @@ struct Mission: Identifiable, Hashable {
     ]
 }
 
-/// The people who built it, in the order of their commits.
+/// Uses the same published scores and GitHub fallback as the phone.
 final class Leaderboard: ObservableObject {
-    struct Person: Identifiable, Hashable {
-        let name: String
-        let commits: Int
-        var points: Int { commits * 25 }
-        var id: String { name }
-        var url: URL? { URL(string: "https://github.com/" + name) }
-    }
-
+    typealias Person = LeaderboardPerson
     static let shared = Leaderboard()
-    /// as GitHub had them on 4 Dec 2026; they stand until the answer comes
-    @Published private(set) var people: [Person] = [Person(name: "nskpaun", commits: 538), Person(name: "wonderdawg", commits: 9)]
+    @Published private(set) var people: [Person] = []
     @Published private(set) var live = false
     private var asked: Date?
+    private var loading = false
+    private var ledger: [Person] = []
+    private let cacheURL: URL?
+
+    init(cacheURL: URL? = nil) {
+        self.cacheURL = cacheURL ?? AgentIsolation.effectiveSupportDirectory().appendingPathComponent("leaderboard-v1.json")
+        if let url = self.cacheURL, let data = try? Data(contentsOf: url),
+           let cached = try? LeaderboardData.parse(data) {
+            ledger = cached
+            people = cached
+        }
+    }
+
+    private static func fetch(_ address: String, contributors: Bool = false) async -> [Person]? {
+        var request = URLRequest(url: URL(string: address)!)
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = 10
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        return contributors ? try? LeaderboardData.parseContributors(data) : try? LeaderboardData.parse(data)
+    }
 
     func refresh() {
-        if let asked, Date().timeIntervalSince(asked) < 600 { return }
-        asked = Date()
-        var request = URLRequest(url: URL(string: "https://api.github.com/repos/Immortal-Protocols/VioletOS/contributors?per_page=100")!)
-        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        request.timeoutInterval = 10
+        guard !loading else { return }
+        if let asked, Date().timeIntervalSince(asked) < 60 { return }
+        loading = true
         Task {
-            guard let (data, response) = try? await URLSession.shared.data(for: request),
-                  (response as? HTTPURLResponse)?.statusCode == 200,
-                  let rows = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return }
-            let found = rows.compactMap { row -> Person? in
-                guard let login = row["login"] as? String, row["type"] as? String != "Bot" else { return nil }
-                return Person(name: login, commits: row["contributions"] as? Int ?? 0)
+            async let published = Self.fetch("https://raw.githubusercontent.com/Immortal-Protocols/VioletOS/main/docs/leaderboard.json")
+            async let contributors = Self.fetch("https://api.github.com/repos/Immortal-Protocols/VioletOS/contributors?per_page=100", contributors: true)
+            let (scores, commits) = await (published, contributors)
+            await MainActor.run {
+                self.loading = false
+                guard scores != nil || commits != nil else { self.live = false; return }
+                if let scores, !scores.isEmpty {
+                    self.ledger = scores
+                    if let url = self.cacheURL {
+                        let rows: [[String: Any]] = scores.map { ["handle": $0.name, "contributions": $0.commits, "points": $0.points] }
+                        if let data = try? JSONSerialization.data(withJSONObject: ["contributors": rows]) {
+                            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                            try? data.write(to: url, options: .atomic)
+                        }
+                    }
+                }
+                self.people = LeaderboardData.merge(self.ledger, contributors: commits ?? [])
+                self.live = scores?.isEmpty == false
+                self.asked = Date()
             }
-            if !found.isEmpty { await MainActor.run { self.people = found; self.live = true } }
         }
     }
 }
@@ -494,7 +518,7 @@ private struct LeaderRow: View {
                 } else {
                     Text(person.name).font(Violet.text(15)).foregroundStyle(Violet.ink)
                 }
-                Text(you ? "You · \(person.commits.formatted()) commits" : "\(person.commits.formatted()) commits").font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
+                Text(you ? "You · \(person.commits.formatted()) contributions" : "\(person.commits.formatted()) contributions").font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
             }
             Spacer()
             HStack(alignment: .firstTextBaseline, spacing: 3) {
