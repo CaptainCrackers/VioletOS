@@ -18,9 +18,15 @@ enum AgentDraftHost {
         precondition(prompt.contains(dir.path) && prompt.contains(repo.path))
         for target in CodingAgent.allCases {
             for installed in [true, false] {
-                for folder in [nil, repo] {
+                for downloaded in [false, true] {
+                    if downloaded {
+                        try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+                    } else if FileManager.default.fileExists(atPath: repo.path) {
+                        try FileManager.default.removeItem(at: repo)
+                    }
+                    precondition(AgentSkill.prompt(support: dir, checkout: repo) == prompt)
                     var opened = false
-                    let copied = AgentDraft.share(target, text: prompt, folder: folder, pasteboard: board,
+                    let copied = AgentDraft.share(target, text: prompt, pasteboard: board,
                         find: { _ in installed ? dir : nil }, open: { url, _ in
                             opened = true
                             precondition(board.string(forType: .string) == prompt)
@@ -29,7 +35,7 @@ enum AgentDraftHost {
                             precondition(!url.absoluteString.contains("+"))
                             precondition(items.first?.value == prompt)
                             precondition(items.first?.name == (target == .codex ? "prompt" : "q"))
-                            precondition(items.dropFirst().first?.value == folder?.path)
+                            precondition(items.count == 1)
                             precondition(url.absoluteString.hasPrefix(target == .codex ? "codex://new?" : "claude://code/new?"))
                         })
                     precondition(opened == (installed && target != .other))

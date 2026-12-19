@@ -126,7 +126,7 @@ final class ExternalWorkspace: ObservableObject {
             return
         }
         let prompt = AgentSkill.prompt(support: support, checkout: checkout.folder)
-        let copied = AgentDraft.share(agent, text: prompt, folder: ready ? checkout.folder : nil)
+        let copied = AgentDraft.share(agent, text: prompt)
         feedback = agent.feedback(copied: copied)
     }
 }
