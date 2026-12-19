@@ -16,12 +16,19 @@ import fogona_repair as repair
 
 METADATA = ('vbmeta', 'vbmeta_system')
 PAYLOADS = set(repair.AUXILIARY) - set(METADATA)
-# The keys sign every release. These signed names admit only the June 2025 build.
+# The keys sign every release. Require a complete set from one build.
 JUNE = {('vbmeta', f'com.android.build.{part}.fingerprint'):
         b'motorola/fogona/fogona:13/U1TF34.100-35-14/98d43:user/release-keys'
         for part in ('boot', 'init_boot', 'vendor_boot', 'recovery', 'dtbo')}
 JUNE['vbmeta_system', 'com.android.build.system.fingerprint'] = (
     b'motorola/fogona_g/msi:14/U1TF34M.100-35-14/1082f4:user/release-keys')
+
+FEB = {('vbmeta', f'com.android.build.{part}.fingerprint'):
+       b'motorola/fogona/fogona:13/U1TFS34.100-35-14-1-14/fdc32:user/release-keys'
+       for part in ('boot', 'init_boot', 'vendor_boot', 'recovery', 'dtbo', 'vendor', 'vendor_dlkm', 'system_dlkm')}
+for table, part in (('vbmeta', 'product'), ('vbmeta_system', 'system'), ('vbmeta_system', 'system_ext')):
+    FEB[table, f'com.android.build.{part}.fingerprint'] = (
+        b'motorola/fogona_g/msi:14/U1TFS34M.100-35-14-1-14/406269:user/release-keys')
 
 
 def require(condition, message):
@@ -121,7 +128,11 @@ def analyze(directory, serial, firmware, stock=False):
     ref_key, ref_child, _, _, reference = chain(repair.factory_images(firmware))
     key, child, descriptors, names, source = chain(images)
     require((key, child) == (ref_key, ref_child), 'AVB keys differ from the pinned factory ZIP')
-    require_june(names)
+    if not stock and all(names.get(k) == [v] for k, v in FEB.items()):
+        build = repair.FEB_BUILD
+    else:
+        require_june(names)
+        build = repair.JUNE_BUILD
     hashes = [d for d in descriptors if isinstance(d, avb.AvbHashDescriptor)]
     lookup = {d.partition_name: d for d in hashes}
     require(len(hashes) == len(lookup) and set(lookup) == PAYLOADS | {'boot'},
@@ -130,7 +141,7 @@ def analyze(directory, serial, firmware, stock=False):
     source['payloads'] = {p: verify_payload(images[p], lookup[p], signed) for p in sorted(PAYLOADS | ({'boot'} if stock else set()))}
     source['boot_matches_stock_hash'] = hash_matches(images['boot'], lookup['boot'])
     return dict(serial=serial, factory_zip_sha256=repair.FACTORY_SHA256, reference=reference,
-                build=repair.JUNE_BUILD, slot_a=source, keys_match=True, scope='AVB auxiliaries only. No bootability verdict.')
+                build=build, slot_a=source, keys_match=True, scope='AVB auxiliaries only. No bootability verdict.')
 
 
 def main():

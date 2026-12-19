@@ -27,7 +27,8 @@ import xml.etree.ElementTree as ET
 ROOT = Path(__file__).resolve().parents[1]
 BOARD = ROOT / 'targets/moto-g-play-2024'
 FACTORY_SHA256 = '4526020e38b50bf4d4916c290b28fd38518c57c25cfe6d52ee28c1cedfc5d99f'
-JUNE_BUILD = 'U1TF34.100-35-14'  # the one other reviewed release, authenticated by fogona_recover
+JUNE_BUILD = 'U1TF34.100-35-14'
+FEB_BUILD = 'U1TFS34.100-35-14-1-14'
 # fogona_factory.firmware_digest of its 25 partitions, byte for byte the same on two phones.
 # It also covers the modem, DSP and other copies that the signature readers cannot check.
 JUNE_FIRMWARE_SHA256 = 'c1ee1319f1e7ac11a4c29d5fda0fa98b729d24fcfae601da86b72d71037d6d08'

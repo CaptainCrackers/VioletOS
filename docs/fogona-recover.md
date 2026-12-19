@@ -14,9 +14,24 @@ Every B firmware image is a copy of the same phone's A, so B starts on firmware 
 hardware already runs. The tool authenticates A first. It accepts an exact match with
 the pinned factory ZIP, or verifies each older image against the Motorola and Qualcomm
 keys in that ZIP. It never writes a different release beside A. An older A is therefore
-rebuilt at its own release. The reader recognises only the pinned release and the June 2025
-U1TF34.100-35-14 build, whose signed build names must match exactly. Any other release
-stops here and needs a reviewed reader first.
+rebuilt at its own release. The reader recognizes the pinned release, June 2025 `U1TF34.100-35-14`
+and February 2026 `U1TFS34.100-35-14-1-14`. Other builds stop for review.
+
+For the February build, use the same approved Violet release as the one running on A.
+Recovery verifies all eleven signed build fingerprints and the signed auxiliary payloads.
+It verifies the twelve bootloader images against the factory trust anchors and checks
+a digest of their full padded contents in `BOOTLOADERS` order. Review `historical_chains`
+in the plan. The observed Qualcomm `qupfw` certificate was expired at the build date.
+The verifier requires an exact pinned certificate chain for that exception and still
+checks the image signature.
+
+An older single-slot Violet can have `boot_b` marked unbootable with retries left
+(`0xb8`) and an old Violet image. Recovery accepts that starting state only for
+February firmware with an intact Violet B image and all 18 B bootloader and
+auxiliary partitions entirely blank. After writing the approved image, recovery
+requires the usual open flag (`0x3b`) before copying firmware. If Motorola leaves
+a different flag, keep A selected and review the new report. This route does not
+enable stock setup or certify a phone for handoff.
 
 Do not flash the factory ZIP's full recipe to fill B. It rewrites the GPT and `super`,
 which holds `violetdata`, erases radio state and user data, and writes only the active
@@ -147,6 +162,7 @@ These readers explain an authentication failure. They use saved backups and neve
 
 ```sh
 audit=build/recover-plan/before
+# For February add --build U1TFS34.100-35-14-1-14 to the MBN command.
 python3 tools/fogona_mbn_evidence.py --audit "$audit" --firmware "$factory_zip"
 # Put the same avbtool.py on PYTHONPATH.
 python3 tools/fogona_avb_evidence.py --audit "$audit" --serial "$serial" --firmware "$factory_zip"

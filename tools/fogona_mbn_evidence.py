@@ -92,7 +92,11 @@ def openssl(*args, data=None):
     return subprocess.run(['openssl', *args], input=data, stdout=subprocess.PIPE, check=True).stdout
 
 
-def verify(data, reference, directory):
+def verify(data, reference, directory, build=repair.JUNE_BUILD):
+    feb = build == repair.FEB_BUILD
+    check(feb or build == repair.JUNE_BUILD, 'Unsupported MBN build')
+    date = (2026, 2, 19) if feb else (2025, 6, 18)
+    when = datetime.datetime(*date, tzinfo=datetime.timezone.utc)
     parts, signers = parse(data)
     _, pinned = parse(reference)
     check(signers.keys() == pinned.keys(), 'Different signer set')
@@ -105,8 +109,6 @@ def verify(data, reference, directory):
               'Certificate differs from reference trust anchors')
         for filename, cert in zip(('leaf', 'issuer', 'root'), chain):
             (directory / filename).write_bytes(openssl('x509', '-inform', 'DER', data=cert))
-        # Reference date for the 98d43 cohort, 18 June 2025 UTC.
-        when = datetime.datetime(2025, 6, 18, tzinfo=datetime.timezone.utc)
         validation = subprocess.run(['openssl', 'verify', '-attime', str(int(when.timestamp())),
                                      '-CAfile', directory/'root', '-untrusted', directory/'issuer',
                                      directory/'leaf'], capture_output=True)
@@ -129,8 +131,10 @@ def verify(data, reference, directory):
             cursor = max(cursor, offset + size)
     check(cursor <= len(data)-1024 and data[cursor:-1024] == b'\xff' * (len(data)-1024-cursor),
           'Unexpected image padding')
-    label = re.fullmatch(rb'BEGIN BUILD SIGNATURE\0(MBM-3\.0-fogona-[0-9a-f]+-250618(?:-U1TF34\.100-35-14-98d43)?)\0END BUILD SIGNATURE\0+',
-                         data[-1024:])
+    suffix = (rb'260219(?:-U1TFS34\.100-35-14-1-14-fdc32)?' if feb else
+              rb'250618(?:-U1TF34\.100-35-14-98d43)?')
+    label = re.fullmatch(rb'BEGIN BUILD SIGNATURE\0(MBM-3\.0-fogona-[0-9a-f]+-' + suffix +
+                         rb')\0END BUILD SIGNATURE\0+', data[-1024:])
     check(label and not any(data[-896:]), 'Unexpected unsigned Motorola trailer')
     return dict(label=label[1].decode(), historical_chain=chain_results, verified_signatures=sorted(signers),
                 different_leaf=[n for n in signers if signers[n][2][0] != pinned[n][2][0]],
@@ -141,6 +145,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--audit', type=Path, required=True)
     parser.add_argument('--firmware', type=Path, required=True)
+    parser.add_argument('--build', choices=(repair.JUNE_BUILD, repair.FEB_BUILD), default=repair.JUNE_BUILD)
     args = parser.parse_args()
     report = json.loads((args.audit/'report.json').read_bytes())
     images = repair.factory_images(args.firmware)
@@ -149,9 +154,9 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         for part in repair.BOOTLOADERS:
             data = verified_backup(args.audit, report, entries[part + '_a'])
-            evidence[part] = verify(data, images[part], Path(tmp))
+            evidence[part] = verify(data, images[part], Path(tmp), args.build)
     print(json.dumps(dict(serial=report['serial'], authority='offline evidence only',
-                          historical_chain_date='2025-06-18', parts=evidence), indent=2))
+                          historical_chain_date='2026-02-19' if args.build == repair.FEB_BUILD else '2025-06-18', parts=evidence), indent=2))
 
 
 if __name__ == '__main__':

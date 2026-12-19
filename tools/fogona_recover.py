@@ -2,7 +2,7 @@
 """Rebuild a blank B slot on an existing Violet from the same phone's own A slot.
 
 For populated phones first set up for one slot. A may hold the pinned factory
-release or the June 2025 U1TF34.100-35-14 release. Others need a reviewed reader.
+release or a reviewed June 2025 or February 2026 build. Others need a reviewed reader.
 Three separate steps, each with a fresh full audit: plan, write, activate. The
 approved Violet image goes into B first, because Motorola marks B bootable
 again after any write to it. A, storage, radio state and GPT are never written.
@@ -87,6 +87,10 @@ COPIED = EXTRAS + tuple(part for part in FIRMWARE if part != 'abl') + ('abl',)
 # boot_b flags. An unused stock B has 0x00, and writes leave it there until set_active.
 # A B marked unbootable has 0x80, and any accepted B write turns that into 0x3b.
 NEVER, CLOSED, OPEN = 0x00, 0x80, 0x3b
+# Unbootable with retry bits retained. Only inspect() may authorize this starting state.
+CLOSED_RETRIES = 0xb8
+# Full padded images in BOOTLOADERS order, including unsigned Motorola trailers.
+FEB_BOOTLOADERS = '33d59bc90020bd1729b04771e664c0ed087f0cfee326668234091475af252cea'
 
 
 def trim(data):
@@ -107,7 +111,7 @@ def condition(data, wanted):
     return 'torn'
 
 
-def check_peer_state(report):
+def check_peer_state(report, *, legacy=False):
     """A must be the proven fallback. Returns boot_b's flag."""
     repair.check_slot_state(report)
     state = report['fastboot']
@@ -117,6 +121,8 @@ def check_peer_state(report):
         raise RepairError('Requires a successful, bootable, selected A.')
     if state['slot-successful:b'] != 'no':
         raise RepairError('B has booted successfully before. Use diagnosis, not a rebuild.')
+    if legacy and attr['boot_b'] == CLOSED_RETRIES:
+        return CLOSED_RETRIES
     if attr['boot_b'] not in (NEVER, CLOSED, OPEN):
         raise RepairError('Unexpected boot_b flags. Stop for recovery review.')
     return attr['boot_b']
@@ -143,14 +149,22 @@ def signatures(directory, report, firmware, avbtool, stock=False):
         exec(compile(source, 'avbtool.py', 'exec'), module.__dict__)
         mbn = importlib.import_module('fogona_mbn_evidence')
         avb = importlib.reload(importlib.import_module('fogona_avb_evidence'))
+        result = avb.analyze(directory, report['serial'], firmware, stock)
+        feb = result['build'] == repair.FEB_BUILD
+        cohort = hashlib.sha256()
         with tempfile.TemporaryDirectory() as tmp:
             for part in repair.BOOTLOADERS:
                 data = verified_backup(directory, report, entries[part + '_a'])
-                if data == reference[part].ljust(len(data), b'\0'):
+                cohort.update(data)
+                if not feb and data == reference[part].ljust(len(data), b'\0'):
                     found[part] = ['pinned release']
                     continue
-                found[part] = mbn.verify(data, reference[part], Path(tmp))['verified_signatures']
-        result = avb.analyze(directory, report['serial'], firmware, stock)
+                proof = mbn.verify(data, reference[part], Path(tmp), result['build'])
+                found[part] = proof['verified_signatures']
+                if feb:
+                    found.setdefault('historical_chains', {})[part] = proof['historical_chain']
+        if feb and (stock or cohort.hexdigest() != FEB_BOOTLOADERS):
+            raise RepairError('Unexpected February bootloader set or stock setup.')
     except Exception as exc:  # damaged input fails deep inside avbtool in many ways
         raise RepairError(f'A firmware could not be authenticated. {exc}') from exc
     found['avb_rollback_indices'] = result['slot_a']['rollback_indices']
@@ -174,7 +188,7 @@ def inspect(directory, report, serial, boot_image, authenticate, stock=False):
     if report['serial'] != serial or not stock and (
             report['storage'] != 'dedicated' or report.get('ownership') != 'violet'):
         raise RepairError('Requires the identified dedicated phone with Violet storage.')
-    flag = check_peer_state(report)
+    flag = check_peer_state(report, legacy=not stock)
     entries = {p['name']: p for p in report['parts'] + report['extras']}
     missing = sorted(set(ALL) - set(entries))
     if missing:
@@ -198,9 +212,15 @@ def inspect(directory, report, serial, boot_image, authenticate, stock=False):
         require_june(evidence)
     images, conditions, absent = {}, {}, []
     wanted = boot_image.ljust(len(data['boot_b']), b'\0')
+    feb = evidence.get('build') == repair.FEB_BUILD
+    if feb and not data['boot_a'].startswith(boot_image):
+        issues.append('February recovery requires the same approved Violet image as A')
+    if flag == CLOSED_RETRIES:
+        if not feb or not violet_boot(data['boot_b']) or any(any(data[p + '_b']) for p in FIRMWARE):
+            issues.append('Unexpected 0xb8 state: need February A, intact Violet B and blank B firmware')
     # With 0x00 no flag shows our writes. The approved image, always complete first, does.
     ours = flag == OPEN or data['boot_b'] == wanted
-    opened = ours and flag != CLOSED
+    opened = ours and flag not in (CLOSED, CLOSED_RETRIES)
     if not stock and flag == NEVER and not ours and (
             condition(data['boot_b'], wanted) == 'unknown' or any(data[f'{part}_b'].strip(b'\0') for part in COPIED)):
         issues.append('B holds data without the approved image')

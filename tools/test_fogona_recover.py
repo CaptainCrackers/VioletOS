@@ -131,6 +131,21 @@ class RebuildTests(Fixture):
         self.step('plan', 'plan')
         return self.step('write', 'write', 'plan/plan.json')
 
+    def test_retained_retry_bits_require_exact_legacy_layout(self):
+        self.flag_b = recover.CLOSED_RETRIES
+        self.assertFalse(self.step('plan', 'wrong-build')['writes'])
+        self.authentic = lambda *args: {'build': recover.repair.FEB_BUILD}
+        self.assertFalse(self.step('plan', 'other-image')['writes'])
+        self.media['boot_a'] = self.new.ljust(SIZE, b'\0')
+        self.media['tz_b'] = self.media['tz_a']
+        self.assertFalse(self.step('plan', 'nonblank')['writes'])
+        self.media['tz_b'] = bytes(SIZE)
+        with patch.dict(self.media, boot_b=bytes(SIZE)):
+            self.assertFalse(self.step('plan', 'empty')['writes'])
+        self.assertTrue(self.full_write()['readback_verified'])
+        self.assertEqual(self.flashed()[0], 'boot_b')
+        self.assertEqual(self.active, 'a')
+
     def test_plan_never_writes_and_orders_the_new_image_first(self):
         plan = self.step('plan', 'plan')
         self.assertEqual(self.flashed(), [])
@@ -440,6 +455,31 @@ class SourceAuthentication(unittest.TestCase):
         with self.assertRaisesRegex(RepairError, 'Unexpected avbtool'):
             self.run_signatures(b'x', __file__)
 
+    def test_february_bootloader_digest_is_required_even_after_signature_checks(self):
+        def analyze(*args):
+            return dict(slot_a=dict(rollback_indices=[1, 1], payloads={}), build=recover.repair.FEB_BUILD)
+
+        def verify(data, reference, directory, build):
+            self.assertEqual(build, recover.repair.FEB_BUILD)
+            return dict(verified_signatures=['oem'], historical_chain={'oem': 'verified'})
+
+        readers = dict(fogona_mbn_evidence=SimpleNamespace(verify=verify),
+                       fogona_avb_evidence=SimpleNamespace(analyze=analyze))
+        with tempfile.TemporaryDirectory() as folder, patch.dict(sys.modules), patch.object(
+                recover, 'importlib', SimpleNamespace(import_module=readers.__getitem__, reload=lambda m: m)):
+            tool = Path(folder) / 'avbtool.py'
+            tool.write_bytes(b'pass')
+            expected = recover.sha(b''.join((bytes([i + 1]) * 5000 + b'x').ljust(SIZE, b'\0')
+                                            for i in range(len(recover.repair.BOOTLOADERS))))
+            with patch.object(recover, 'AVBTOOL_SHA256', recover.sha(b'pass')), patch.object(
+                    recover, 'FEB_BOOTLOADERS', expected):
+                proof = self.run_signatures(b'x', tool)
+                self.assertEqual(set(proof['historical_chains']), set(recover.repair.BOOTLOADERS))
+                with self.assertRaisesRegex(RepairError, 'February'):
+                    self.run_signatures(b'y', tool)
+                with self.assertRaisesRegex(RepairError, 'stock'):
+                    self.run_signatures(b'x', tool, True)
+
     def test_stock_boot_check_reaches_the_avb_reader(self):
         asked = []
 
@@ -563,6 +603,15 @@ class SignedBuild(unittest.TestCase):
         self.analyze(flip('boot', 10), stock=False)  # Violet's own image is there during recover
         with self.assertRaisesRegex(ValueError, 'init_boot'):
             self.analyze(flip('init_boot', 10), stock=False)
+
+    def test_february_recovery_only_and_no_mixed_names(self):
+        self.names = dict(self.evidence.FEB)
+        self.assertEqual(self.analyze(stock=False)['build'], recover.repair.FEB_BUILD)
+        with self.assertRaisesRegex(ValueError, 'reviewed'):
+            self.analyze(stock=True)
+        for name in self.evidence.FEB:
+            with patch.dict(self.names, {name: b'unexpected'}), self.assertRaisesRegex(ValueError, 'reviewed'):
+                self.analyze(stock=False)
 
     def test_only_the_reviewed_june_names_are_accepted(self):
         good = dict(self.names)
