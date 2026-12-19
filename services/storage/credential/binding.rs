@@ -90,8 +90,8 @@ pub struct RuntimeCaller<'a> {
     pub cable: bool,
 }
 
-/// Initially allow only a direct installed/image entrypoint (the current
-/// Signal prototype is an ELF app). Helpers and programs from elsewhere do not
+/// The program path must be Runtime's canonical entrypoint root, resolved
+/// from the actual running executable. Helpers and programs from elsewhere do not
 /// inherit the app key. A same-name program with different bytes has a different
 /// binding. Supporting authenticated publisher upgrades is separate work.
 pub fn authorize(caller: RuntimeCaller<'_>, slot: &str) -> Result<Binding> {

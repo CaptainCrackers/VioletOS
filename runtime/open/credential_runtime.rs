@@ -14,7 +14,9 @@ impl Runtime {
         let app=self.apps[i].as_ref()?;
         let origin=match self.profile(i).origin {policy::Origin::Image=>Origin::Image,policy::Origin::Installed=>Origin::Installed,policy::Origin::Other=>Origin::Other};
         let context=RuntimeCaller{
-            owner:&app.owner,program_path:&app.path,digest:&app.digest,origin,pid,
+            // Resolve the actual running executable to the currently mounted
+            // canonical entrypoint. A libexec/helper keeps its own path.
+            owner:&app.owner,program_path:self.started_as(&app.path),digest:&app.digest,origin,pid,
             active_pid:self.foreground.and_then(|f|self.apps[f].as_ref().map(|a|a.pid)),
             focused:self.focused,locked:trusted_ui::locked(),covered:trusted_ui::covers(),
             asleep:self.power.asleep,storage_open:trusted_ui::opened(),cable:trusted_ui::credential_cable(),
