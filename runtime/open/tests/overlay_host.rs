@@ -589,3 +589,75 @@ fn a_mac_name_is_shortened_between_characters() {
     }
     assert_eq!(prompt_name("\u{e9}", 1), "");
 }
+
+#[test]
+fn an_overlay_too_large_or_with_no_room_is_an_error_not_a_panic() {
+    // The 11.8 MB "Miniatures" overlay: read a piece at a time into one
+    // buffer reserved for its size, never grown or copied.
+    let file: Vec<u8> = (0..11_835_368u32).map(|n| n as u8).collect();
+    let mut pieces = 0;
+    let got = read_overlay(file.len() as u64, MAX_OVERLAY_BYTES, |at, len| {
+        pieces += 1;
+        assert!(len <= 64 << 10, "a piece of {len} bytes");
+        let at = at as usize;
+        Some(file[at..(at + len).min(file.len())].to_vec())
+    })
+    .expect("read");
+    assert!(got == file && got.capacity() == file.len() && pieces > 100);
+    // Over 16 MiB: refused before anything is read or reserved.
+    let unread = |_: u64, _: usize| -> Option<Vec<u8>> { panic!("read") };
+    let big = read_overlay(MAX_OVERLAY_BYTES as u64 + 1, MAX_OVERLAY_BYTES, unread).unwrap_err();
+    assert!(big.contains("larger than"), "{big}");
+    // No room in the heap for it: the answer the Agent reports, not an abort.
+    let none = read_overlay(1 << 62, usize::MAX, unread).unwrap_err();
+    assert!(none.starts_with("not enough memory"), "{none}");
+    // A file that ends early (or a failed read) is not taken for the overlay.
+    assert!(read_overlay(1000, MAX_OVERLAY_BYTES, |at, _| Some(if at < 500 { vec![1; 10] } else { Vec::new() })).is_err());
+    assert!(read_overlay(1000, MAX_OVERLAY_BYTES, |_, _| None).is_err());
+    // The runtime reads the staged and the persisted overlay this way.
+    let source = include_str!("../overlay.rs");
+    assert!(!source.contains("d.to_vec()"), "an overlay copied whole into the heap");
+}
+
+/// An installed overlay the runtime cannot read at a start, because its heap has no room
+/// beside the programs and overlays already there or the read failed, is still the owner's:
+/// it is left out of that start and kept. Only one that is gone, or no longer what was
+/// installed, is dropped.
+#[test]
+fn an_overlay_that_cannot_be_read_now_is_kept_for_the_next_start() {
+    let base = [0x11u8; 32];
+    let key = test_key(0x5a);
+    let mut st = State::new(base);
+    st.enroll_key(key, "Studio Mac", true).unwrap();
+    let elf = valid_aarch64_pie();
+    let meta = make_signed_meta(&key, "home", Arch::Aarch64, base, 3, &elf);
+    let load = |st: &State, bytes: Result<Vec<u8>, &'static str>| st.load_persisted(&meta, bytes, Arch::Aarch64, true, test_sha256, mock_verify_der);
+
+    assert_eq!(load(&st, Ok(elf.clone())), Persisted::Mount(elf.clone()));
+    // What `read_overlay` says when the heap has no room, and when a read fails or ends early.
+    let unread = |_: u64, _: usize| -> Option<Vec<u8>> { panic!("read") };
+    let no_room = read_overlay(1 << 62, usize::MAX, unread).unwrap_err();
+    let failed = read_overlay(1000, MAX_OVERLAY_BYTES, |_, _| None).unwrap_err();
+    let short = read_overlay(1000, MAX_OVERLAY_BYTES, |at, _| Some(if at < 500 { vec![1; 10] } else { Vec::new() })).unwrap_err();
+    for why in [no_room, failed, short] {
+        assert_eq!(load(&st, Err(why)), Persisted::LeaveOut(why), "{why}");
+    }
+    // Gone, larger than any overlay, or not what was signed: dropped.
+    let large = read_overlay(MAX_OVERLAY_BYTES as u64 + 1, MAX_OVERLAY_BYTES, unread).unwrap_err();
+    assert_eq!(large, UNREAD_TOO_LARGE);
+    for why in [UNREAD_MISSING, UNREAD_TOO_LARGE] {
+        assert_eq!(load(&st, Err(why)), Persisted::Drop(why), "{why}");
+    }
+    let mut other = elf.clone();
+    *other.last_mut().unwrap() ^= 1;
+    assert_eq!(load(&st, Ok(other)), Persisted::Drop(OverlayError::Sha256Mismatch.as_str()));
+    st.revoke_key(true).unwrap();
+    assert_eq!(load(&st, Ok(elf.clone())), Persisted::Drop(OverlayError::NotEnrolled.as_str()));
+    // The runtime's load goes by this, and deletes only what is dropped.
+    let source = include_str!("../overlay.rs");
+    let at = source.find("pub fn overlay_load").expect("overlay_load");
+    let body = &source[at..at + source[at..].find("fn overlay_read").expect("overlay_read")];
+    assert!(body.contains("self.overlay.load_persisted("), "overlay_load decides by itself again");
+    let left = &body[body.find("Persisted::LeaveOut").expect("LeaveOut")..body.find("Persisted::Drop").expect("Drop")];
+    assert!(left.contains("continue;") && !left.contains("unlink") && !left.contains("active.remove"), "{left}");
+}

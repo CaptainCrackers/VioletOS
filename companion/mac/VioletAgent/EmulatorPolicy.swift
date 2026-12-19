@@ -56,6 +56,7 @@ enum UnifiedBuilderPolicy {
                 : ""
             instructions = baseInstructions
                 + " Prototype and visually verify ALL app and OS edits in the live bundled VioletOS Preview emulator first (regardless of whether the request came from a physical phone or the Mac). A writable VioletOS workspace is available at `\(osPath)`. You have unified user-app AND OS-edit capabilities: use `emulator_os_build_app` (emu-fast), `emulator_apps_hotswap`, `emulator_apps_rollback`, `emulator_os_reset` for built-in OS edits (e.g. `apps/open/home`, music, settings), `emulator_apps_build` and `emulator_apps_install` for workspace user apps, and `emulator_apps_launch`, `emulator_screenshot` (saves PNGs under screenshots/ inside this workspace), `emulator_ui_tree`, `emulator_ui_region_color`, `emulator_input_tap`, `emulator_input_swipe`, `emulator_input_home`, `emulator_logs`, `emulator_status`, and `emulator_apps_list` to verify visually."
+                + " Keep temporary probes and diagnostic values in logs. Only launch the finished interface in Preview, then verify it visually."
                 + physicalSafety
         } else if hasEmulator {
             let physicalSafety = hasPairedPhysicalPhone
@@ -63,6 +64,7 @@ enum UnifiedBuilderPolicy {
                 : ""
             instructions = baseInstructions
                 + " Prototype and visually verify built apps in the live bundled VioletOS Preview emulator first using `emulator_apps_launch`, `emulator_screenshot` (saves PNGs under screenshots/ inside this workspace), `emulator_ui_tree`, `emulator_ui_region_color`, `emulator_input_tap`, `emulator_input_swipe`, `emulator_input_home`, `emulator_logs`, `emulator_status`, and `emulator_apps_list` after `install_app`."
+                + " Keep temporary probes and diagnostic values in logs. Only launch the finished interface in Preview, then verify it visually."
                 + physicalSafety
         } else {
             instructions = baseInstructions

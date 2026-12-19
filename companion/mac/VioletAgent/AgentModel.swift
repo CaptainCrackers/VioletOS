@@ -20,65 +20,79 @@ struct Line: Identifiable {
 }
 
 final class AgentModel: ObservableObject {
-    /// Cloud typing remains available without local speech downloads. Each device
-    /// owns a separate thread, workspace and transcript rather than the Mac singleton.
-    lazy var typedChat: MacChat = {
-        let chat = MacChat(codexHome: codexHome, workspace: support.appendingPathComponent("typed-chat"))
-        chat.onConversationChanged = { [weak self] lines in self?.syncTypedChat(lines) }
-        // a turn typed on the Mac kept the phone's waiting: they go now
+    /// The answerer of a phone that keeps its own conversation (one that does not show the Mac's chats): what is
+    /// typed on it is answered by ChatGPT here when no voice worker runs. It has no window, keeps nothing in the
+    /// Mac's chats, and Inkling never answers in it. A phone that shows the Mac's chats is answered by the one
+    /// engine (MacChat.shared) and never uses this.
+    private(set) lazy var typedChat: MacChat = {
+        let chat = MacChat.forDevice(codexHome: codexHome, deviceSupport: support, appSupport: host.support)
         chat.onTurnEnded = { [weak self] in DispatchQueue.main.async { self?.drainHandsetTexts() } }
         return chat
     }()
 
-    private func syncTypedChat(_ lines: [MacChat.Line]) {
-        let source = ConversationLedger.sourceKey(for: self)
-        ChatStore.of(self).syncSource(key: source + ":typed", lines: lines.map { $0.source(source) })
+    /// What this phone said of itself in its last hello: whether it shows the Mac's chats, and its two install
+    /// switches. Kept in memory only: a build is delivered to a handset after its hello.
+    private(set) var peer = PhoneChats.Peer()
+
+    /// A chat message for this phone (PhoneChats.swift): only to one that shows the Mac's chats.
+    func sendChat(_ message: @autoclosure () -> [String: Any]) {
+        guard online, let message = peer.outgoing(message()) else { return }
+        link.send(message)
     }
 
-    var activeConversationContext: [SavedLine] {
-        DeviceCoexistence.conversationContext(sourceKey: ConversationLedger.sourceKey(for: self),
-                                             lines: ChatStore.of(self).unifiedLiveLines)
+    /// Puts an app that was written and checked on this Mac onto this device.
+    var macAppInstaller: MacChat.Installer {
+        { name, title, folder, builtBinary, done in
+            self.installMacApp(name: name, title: title, from: folder, builtBinary: builtBinary, done)
+        }
     }
 
-    func prepareTypedChat() {
-        guard !typedChat.inTurn else { return }
-        syncTypedChat(typedChat.lines)
-        typedChat.setConversationContext(handsetTexts.conversation != nil ? handsetContext : activeConversationContext)
-        let ledger = ConversationLedger.of(self)
-        let held = ledger.queueHeld
-        typedChat.take(ledger.takeQueued(), held: held)
+    /// Whether an app checked on this Mac can be installed on this device now, by the hand-off's own rule
+    /// (BuildHandOff.decide). When it cannot, the app waits and the hand-off installs it.
+    var readyForMacApp: Bool {
+        var facts = BuildHandOff.Facts()
+        facts.target = phone?.key
+        facts.targetIsEmulator = phone?.isEmulator == true
+        facts.online = online
+        facts.helloDone = phoneHelloDone
+        facts.attached = facts.targetIsEmulator && Emulator.shared.ramInspector.isAttached
+        if case .ready = BuildHandOff.decide(facts) { return true }
+        return false
     }
 
     /// What was said in the phone's own conversation, each line with when, so only its account hears it again.
     private var handsetContext: [SavedLine] { handsetTexts.said.map { SavedLine(user: $0.user, text: $0.text, at: $0.at) } }
 
-    /// Use the private cloud thread only when speech is unavailable. Startup of
-    /// an installed voice worker keeps its existing per-device route.
+    /// What is typed on a phone that keeps its own conversation is answered in the private cloud thread only when
+    /// speech is unavailable. Never a route of the Mac's window.
     var usesTypedChat: Bool {
         ChatSendRouter.usesTypedChat(chatGPT: backendKind == .codex, speech: speechEnabled,
                                      voiceModels: voiceModelsDownloaded, typedTurn: typedChat.inTurn)
     }
 
-    func activateVoiceConversation() {
-        guard backendKind == .codex else { return }
-        let held = typedChat.queueHeld  // before the pause, which holds what waits too
-        typedChat.pause()
-        moveTypedQueue(held: held)
-        (agent as? VoiceAgent)?.setConversation(voiceContext)
-    }
-
-    /// What waited for the typed chat waits for the phone's own agent.
-    private func moveTypedQueue(held: Bool) {
-        let waiting = typedChat.takeQueued()
-        if !waiting.isEmpty { ConversationLedger.of(self).take(waiting, held: held) }
-    }
-
     /// The conversation a voice worker starts with. Nothing said under another account goes to ChatGPT; the model on
     /// this Mac gets every line, with those marked for it to keep.
+    /// It is the Mac's current chat, or for a phone that keeps its own conversation, that conversation.
     private var voiceContext: [[String: Any]] {
-        host.modelChoices.voiceContext(handsetTexts.conversation != nil ? handsetContext.map { ($0.user, $0.text, $0.said) }
-                                           : activeConversationContext.map { ($0.user, $0.text, $0.said) },
-                                       onMac: backendKind != .codex)
+        let own = handsetTexts.conversation != nil && !peer.chats
+        let onMac = backendKind != .codex
+        // (a chat Inkling answers is not given to a voice assistant on ChatGPT)
+        let chat = MacLocalChatRule.voiceHearsChat(chatLocal: host.macChatAnswersLocally, voiceOnMac: onMac)
+            ? MacChat.shared.lines.suffix(80).map { ($0.user, $0.text, $0.saved.said) } : []
+        return host.modelChoices.voiceContext(own ? handsetContext.map { ($0.user, $0.text, $0.said) } : chat, onMac: onMac)
+    }
+
+    private var voiceContextTold = ""
+
+    /// The Mac's current chat changed (another chat, or new words in it): a voice worker that is free hears it.
+    /// One in the middle of a turn is left alone, and is told with the next change.
+    func chatContextChanged() {
+        guard let voice = agent as? VoiceAgent, voiceReady, textTurnStatus == .idle, !modelPickerReplyInFlight,
+              activeHandsetText == nil else { return }
+        let mark = "\(MacChat.shared.chatID ?? "")/\(MacChat.shared.lines.count)/\(MacChat.shared.lines.last?.id ?? "")/\(host.macChatAnswersLocally)"
+        guard mark != voiceContextTold else { return }
+        voiceContextTold = mark
+        voice.setConversation(voiceContext)
     }
 
     // MARK: the chosen model
@@ -140,22 +154,15 @@ final class AgentModel: ObservableObject {
         releaseHeld()
     }
 
-    /// What waited for a model that can answer goes: the phone's messages and the Mac's.
+    /// What waited for a model that can answer goes: the phone's messages.
     private func releaseHeld() {
         handsetHeld = false
         drainHandsetTexts()
-        ConversationLedger.of(self).release()
-    }
-
-    /// A message waiting in line here may go: a worker takes one at a time, and the phone's go first.
-    var takesFollowUp: Bool {
-        backendKind == .bro || (!modelPickerReplyInFlight && activeHandsetText == nil && (handsetHeld || handsetTexts.next == nil))
     }
 
     /// The next message would fail as the last one did: what waits in line stays there.
     private func holdQueues() {
         handsetHeld = true
-        ConversationLedger.of(self).hold()
     }
 
     /// This Mac signed in to ChatGPT, from here or from another chat: what waited for that goes once ChatGPT is ready.
@@ -163,7 +170,6 @@ final class AgentModel: ObservableObject {
         typedChat.signedInElsewhere()
         guard backendKind == .codex else { return }
         handsetHeld = false
-        ConversationLedger.of(self).releaseHold()
     }
 
     /// ChatGPT is ready on this Mac. A voice worker says by itself when it is; the typed chat starts with a message.
@@ -201,12 +207,13 @@ final class AgentModel: ObservableObject {
         (agent as? VoiceAgent)?.setConversation([])
     }
 
-    var hasConversation: Bool { !handsetTexts.history.isEmpty || !activeConversationContext.isEmpty }
+    /// something was said in this phone's own conversation
+    var hasConversation: Bool { !handsetTexts.history.isEmpty }
 
     /// The phone's saved conversation was said under another ChatGPT account: it ends, on the phone as well. One
     /// that Violet or Bro answers goes on; what was said in it before now is never given to the new account.
     func forgetHandsetWords() {
-        guard backendKind == .codex, !handsetTexts.history.isEmpty else { return }
+        guard backendKind == .codex, !peer.chats, !handsetTexts.history.isEmpty else { return }
         let scope = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         do {
             guard try handsetTexts.reset(scope) else { return }
@@ -247,7 +254,7 @@ final class AgentModel: ObservableObject {
     private func workerEnded() {
         modelPickerReplyInFlight = false
         answeringRoute = nil
-        replyText = [:]
+        clearReplies()
         abandonedHandsetReplyIDs = []
         tasks = PhoneTasks.ended(tasks)
     }
@@ -293,7 +300,13 @@ final class AgentModel: ObservableObject {
     private var modelProgressPath: URL?
     private var lastWrittenStatusData: Data?
     private let statusWriteQueue = DispatchQueue(label: "com.immortal.violet.agent.status-write", qos: .utility)
-    @Published private(set) var inklingStartupError: String?
+    /// Why Inkling is not answering, by kind. The cause itself (a status code, a port, an exception's
+    /// text) goes to the log and is never shown.
+    @Published private(set) var inklingFailure: LocalModelFailure.Kind?
+    /// The same, as one short line for the status label.
+    var inklingStartupError: String? { inklingFailure.map { LocalModelFailure.headline($0, modelName: "Inkling") } }
+    /// The sentence a failed voice start left in `speechState`; it stands until the state moves on.
+    private var voiceFailureSaid: String?
     var canCompose: Bool { voiceReady && (backendKind == .bro || voiceModelsDownloaded) }
     @Published private(set) var workspacePreparing = true
     @Published private(set) var workspaceReady = false
@@ -325,9 +338,7 @@ final class AgentModel: ObservableObject {
     @Published private(set) var codexSignIn: CodexSignIn = .checking
     @Published private(set) var codexConnectionMessage: String?
     @Published private(set) var showingCodexBuildOffer = false
-    @Published private(set) var githubSharingDismissed = false
     private let codexBuildOffersKey: String
-    private let githubSharingDismissedKey: String
     private lazy var codexBuildOffers: CodexBuildOffers = {
         guard let data = AgentIsolation.defaults.data(forKey: codexBuildOffersKey),
               let history = try? JSONDecoder().decode(CodexBuildOffers.self, from: data) else {
@@ -337,7 +348,9 @@ final class AgentModel: ObservableObject {
     }()
     @Published var speechState = "Starting Violet…"
     /// Active tasks (app builds and phone tasks), newest last, as reported by the voice bus.
-    @Published var tasks: [Int: [String: Any]] = [:]
+    @Published var tasks: [Int: [String: Any]] = [:] { didSet { tasksRevision &+= 1 } }
+    /// one more for each change of `tasks`: what is made from them (their cards in the chat) is kept until it moves
+    private(set) var tasksRevision = 0
     @Published var workspaceState = "Preparing the app workspace…"
     @Published var activity = "idle"
     enum TextTurnStatus: Equatable {
@@ -386,7 +399,16 @@ final class AgentModel: ObservableObject {
         }
         return .unavailable(deviceID: key)
     }
-    @Published var activeMirrorFrame: NSImage?
+    /// The phone's screen as the mirror last read it. It arrives about twice a second while the mirror is open, so
+    /// it is an object of its own that only the mirror watches (the whole window watches this model).
+    final class MirrorScreen: ObservableObject {
+        @Published var frame: NSImage?
+    }
+    let mirror = MirrorScreen()
+    var activeMirrorFrame: NSImage? {
+        get { mirror.frame }
+        set { mirror.frame = newValue }
+    }
     @Published var activeMirrorPackage: String?
     @Published var activeMirrorStatus = ""
     @Published var activeMirrorError: String?
@@ -423,9 +445,10 @@ final class AgentModel: ObservableObject {
     let modelSetupEnabled = !CommandLine.arguments.contains("--no-speech")
     var speechEnabled: Bool { modelSetupEnabled && !CommandLine.arguments.contains("--no-inference") }
     var voiceStartupError: String? {
-        if let inklingStartupError { return inklingStartupError }
+        if inklingFailure != nil { return nil }
         let text = speechState
-        return text.localizedCaseInsensitiveContains("failed") ||
+        if text == voiceFailureSaid { return text }
+        return LocalModelFailure.kind(text) != .other || text.localizedCaseInsensitiveContains("failed") ||
             text.localizedCaseInsensitiveContains("could not") ||
             text.localizedCaseInsensitiveContains("stopped") ? text : nil
     }
@@ -476,10 +499,14 @@ final class AgentModel: ObservableObject {
         /// The workspace is ready and the builder has the request.
         var writing = false
         var cancelled = false
+        /// when it last showed a sign of life: a step, a tool it called, or more from the owner
+        var seen = Date()
         var backend: (ok: Bool, text: String, url: String?, revision: Int?)?
         var install: (ok: Bool, text: String, title: String?)?
     }
     var buildingApp: Bool { building != nil }
+    /// The agent's task that is the build under way, if it is one (a mission's build is not a task).
+    var buildingTask: Int? { building.flatMap { $0.mission == nil && !$0.cancelled ? $0.task : nil } }
     private var building: Build?
     private var pendingBuildLink: (label: String, url: String)?
     private var builderReply = ""
@@ -511,6 +538,8 @@ final class AgentModel: ObservableObject {
     private var pythonAfterRestart: Bool { pythonRestartPeer != nil && pythonRestartPeer == phone?.key }
     @Published private(set) var phoneArch: String?
     @Published private(set) var phoneSupportsStagedOffers = false
+    /// The phone pulls what this Mac publishes to it (`offers_pull` in its hello; docs/offer-pull.md). Kept while it is away.
+    @Published private(set) var offersPull = false
     /// From its latest hello, kept while it is away.
     @Published private(set) var ownerOSPhone: OwnerOSPhone?
     @Published private(set) var phoneVersion: Int = 0
@@ -543,7 +572,34 @@ final class AgentModel: ObservableObject {
     /// assistant_turn carries only what the phone reported playing, which a late or
     /// lost play report over the relay cuts short or empties.
     /// Replies being spoken, by turn id, as the voice server streams them (`assistant_partial`).
+    /// Published at most every 80 ms (`replyLatest` has every word): a reply arrives a few characters at a time,
+    /// and the whole window is drawn again for each publish.
     @Published private(set) var replyText: [String: String] = [:]
+    private var replyLatest: [String: String] = [:]
+    private var replyFlush = StreamCoalescer()
+
+    /// More of a reply arrived: kept at once, shown with the next flush.
+    private func replyArrived(_ id: String, _ text: String) {
+        replyLatest[id] = text
+        guard replyFlush.changed() else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + StreamCoalescer.interval) { [weak self] in
+            guard let self, self.replyFlush.fire(), self.replyText != self.replyLatest else { return }
+            self.replyText = self.replyLatest
+        }
+    }
+
+    /// A reply is whole: its every word, taken from what arrived; the streamed copy goes at once.
+    private func takeReply(_ id: String) -> String? {
+        let full = replyLatest.removeValue(forKey: id)
+        if replyText[id] != nil { replyText.removeValue(forKey: id) }
+        return full
+    }
+
+    private func clearReplies() {
+        replyLatest = [:]
+        replyFlush.finish()
+        replyText = [:]
+    }
     /// The reply being written now, for the Mac to show as it arrives.
     var streamingReply: String? { replyText.values.first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } }
     /// The phone takes Violet's speech as µ-law (record 0x24, half the bytes of
@@ -583,8 +639,6 @@ final class AgentModel: ObservableObject {
         self.host = host
         let suffix = phone.key == host.legacyWorkspaceOwner ? "" : "." + phone.key
         codexBuildOffersKey = "codexBuildOffers" + suffix
-        githubSharingDismissedKey = "githubSharingDismissed" + suffix
-        githubSharingDismissed = AgentIsolation.defaults.bool(forKey: githubSharingDismissedKey)
         self.phone = phone
         support = directory
         missionStore = MissionBuildStore(directory: directory.appendingPathComponent("mission-builds"))
@@ -599,7 +653,7 @@ final class AgentModel: ObservableObject {
         link = PhoneLink(identity: host.identity) { [weak self] e in self?.on(e) }
         let fm = FileManager.default
         if let environment = VoiceAgent.environment(repo: repo, support: host.support) {
-            voiceModelsDownloaded = fm.fileExists(atPath: environment.appendingPathComponent(".violet-voice-models-ready").path)
+            voiceModelsDownloaded = SpeechInstalled.here(environment: environment, repo: repo)
         }
         modelInstallSnapshot = host.modelInstallSnapshot
         modelResourceSnapshot = host.modelResourceSnapshot
@@ -625,7 +679,8 @@ final class AgentModel: ObservableObject {
             probe = fresh
         }
 
-        let inklingSnap = nanoServer?.snapshot(probe: probe) ?? NanoServer.liveSnapshot(probe: probe)
+        var inklingSnap = nanoServer?.snapshot(probe: probe) ?? NanoServer.liveSnapshot(probe: probe)
+        if let inklingFailure { inklingSnap.failure = inklingFailure }
         let voiceAgent = agent as? VoiceAgent
         let broAgent = agent as? BroAgent
 
@@ -730,7 +785,8 @@ final class AgentModel: ObservableObject {
             appModel: appModelSnap,
             shield: shieldSnap,
             locomo: locomoSnap,
-            dictation: handsetDictation.statusSnapshot()
+            dictation: handsetDictation.statusSnapshot(),
+            mac: .here(chatGPTConnected: codexSignIn == .signedIn)
         )
         let updated = LocalModelInventory.build(input)
         sendChatModels()
@@ -837,6 +893,10 @@ final class AgentModel: ObservableObject {
     private var preparingWorkspace: Task<Bool, Never>?
 
     /// One at a time: after a stop the next build starts at once, and waits for a copy still being made.
+    /// The app workspace a build writes in, made from the template when it is not here yet (a fresh profile with
+    /// no phone and no voice never made it). The Mac's chat builds in it too.
+    @MainActor func workspaceForBuild() async -> Bool { await ensureWorkspace() }
+
     @MainActor private func ensureWorkspace() async -> Bool {
         if let preparingWorkspace { return await preparingWorkspace.value }
         let task = Task { await prepareWorkspace() }
@@ -934,10 +994,75 @@ final class AgentModel: ObservableObject {
         }
     }
 
+    func canRemoveModel(id: String) -> Bool { host.canRemoveModel(id: id) }
+    func removalExplanation(id: String) -> String { host.removalExplanation(id: id) }
+    func removeModel(id: String) { host.removeModel(id: id) }
+    func canRemovePart(id: String) -> Bool { host.canRemovePart(id: id) }
+    func partRemovalExplanation(id: String) -> String { host.partRemovalExplanation(id: id) }
+    func removePart(id: String) { host.removePart(id: id) }
+
+    /// What ModelRemovalStops decides from: this phone's backend and what it is doing.
+    var removalState: ModelRemovalStops.Phone {
+        ModelRemovalStops.Phone(backend: backendKind == .local ? .local : backendKind == .bro ? .bro : .chatGPT,
+                                buildingWithInkling: buildingWithInkling, chatGPTBuilds: useCodexBuilder)
+    }
+
+    /// Violet is running with `unit` now, and removing it stops her.
+    func stopsForRemoval(of unit: ModelInstallUnit) -> Bool {
+        (voiceReady || voiceStarting) && ModelRemovalStops.phone(unit, removalState).contains(.voice)
+    }
+
+    /// A ChatGPT account is connected and in use here.
+    var chatGPTConnected: Bool { !forceLocalInkling && activeLogin != nil }
+
+    /// An app is being built with Inkling right now.
+    var buildingWithInkling: Bool { building != nil && !useCodexBuilder }
+
+    /// Called only once the removal was checked and will go ahead. What stops, and in what order, is
+    /// ModelRemovalStops' to say.
+    func prepareForModelRemoval(_ unit: ModelInstallUnit) {
+        for stop in ModelRemovalStops.phone(unit, removalState) {
+            switch stop {
+            case .build:
+                // A build Inkling is writing ends as a stopped build, before its server goes: the task is
+                // closed, a mission returns to the list, and the voice server is told while it still runs.
+                guard let task = building?.task else { break }
+                log("build \(task): stopped, \(ModelRemovalCopy.name(unit)) is being removed")
+                interruptCurrentBuild()
+                if activity == "building" { setActivity("listening") }
+                agent.buildDone(task, status: "cancelled", result: "Stopped the build.")
+            case .voice:
+                resetVoiceBackend(to: backendKind)
+                modelStartupDetail = nil
+            case .builder:
+                localBuilder?.stop()
+                localBuilder = nil
+            case .appAnswers:
+                setAppBackend(nil, label: "")
+            case .inklingServer:
+                nanoServer?.stop()
+                nanoServer = nil
+            case .pauseLocalSetup, .phones, .speechDaemon:
+                break  // the host's
+            }
+        }
+    }
+
+    func modelRemoved(_ unit: ModelInstallUnit) {
+        if unit == .speechStack {
+            voiceModelsDownloaded = false
+            modelSetupMessage = nil
+        }
+        cachedInklingProbe = nil
+        // The status says what to install, not "Starting": nothing is starting.
+        if speechEnabled, backendKind == .local { _ = waitForLocalSetupIfNeeded() }
+        refreshLocalModels(forceProbe: true, notifyHost: false)
+    }
+
     func syncHostInstallSnapshot(_ snapshot: ModelInstallSnapshot) {
         modelInstallSnapshot = snapshot
         if let hint = localSetupHint, !voiceReady {
-            inklingStartupError = nil
+            inklingFailure = nil
             if nanoServer?.starting != true { voiceStarting = false }
             speechState = hint
             modelStartupDetail = hint
@@ -979,7 +1104,7 @@ final class AgentModel: ObservableObject {
             voiceModelsDownloaded = true
             modelSetupMessage = nil
         }
-        inklingStartupError = nil
+        inklingFailure = nil
         cachedInklingProbe = nil
         if backendKind == .local && !voiceReady {
             modelActionMessage = nil
@@ -1028,7 +1153,8 @@ final class AgentModel: ObservableObject {
                                                "VOICE_ENV": host.voiceEnvironmentTarget.path,
                                                "VOICE_PYTHON": python,
                                            ]) else {
-                modelSetupMessage = "Model setup failed. See model-setup.log."
+                log("speech setup failed; the cause is in model-setup.log")
+                modelSetupMessage = "Speech could not be installed. Try again."
                 return
             }
             voiceModelsDownloaded = true
@@ -1078,7 +1204,7 @@ final class AgentModel: ObservableObject {
     func retryInkling() {
         guard backendKind != .bro, speechEnabled else { return }
         modelActionMessage = nil
-        inklingStartupError = nil
+        inklingFailure = nil
         refreshLocalModels(forceProbe: true)
         if backendKind == .codex {
             if let activeLogin { startChatGPTVoice(login: activeLogin) }
@@ -1156,7 +1282,7 @@ final class AgentModel: ObservableObject {
         broUnpaired = false
         voiceReady = false
         voiceStarting = false
-        inklingStartupError = nil
+        inklingFailure = nil
         textTurnStatus = .idle
         backendKind = target
         if target == .local {
@@ -1196,7 +1322,6 @@ final class AgentModel: ObservableObject {
         guard target != backendKind else { return }
         modelNotice = nil
         handsetHeld = false
-        ConversationLedger.of(self).releaseHold()
         log("Switching voice backend from \(backendKind.rawValue) to \(target.rawValue)")
         resetVoiceBackend(to: target)
         switch target {
@@ -1210,10 +1335,8 @@ final class AgentModel: ObservableObject {
         case .codex:
             if started && speechEnabled && voiceModelsDownloaded { startVoiceModels() }
         }
-        // with a voice worker for ChatGPT, what waits in line is for that worker when it is ready
-        if target != .codex { typedChat.pause(); moveTypedQueue(held: false) }
+        if target != .codex { typedChat.pause() }
         else if usesTypedChat {
-            prepareTypedChat()
             drainHandsetTexts()  // no voice worker will come to say it is ready for the phone's messages
         }
         refreshLocalModels()
@@ -1239,17 +1362,13 @@ final class AgentModel: ObservableObject {
         target.onBuildUpdate = { task, instruction in
             guard let self = current(), self.building?.task == task else { return }
             self.log("build \(task): more from the owner: \(instruction)")
+            self.building?.seen = Date()
             if self.useCodexBuilder && self.building?.running == true { self.builder?.say(instruction) }
             else { self.building?.request += "\n" + instruction }
         }
         target.onBuildCancel = { task in
             guard let self = current(), self.building?.task == task else { return }
-            self.building?.cancelled = true
-            if self.useCodexBuilder, self.builder?.activeTurn != nil { self.builder?.interrupt() }
-            else {
-                self.reapBuilder()
-                self.buildEnded(false)
-            }
+            self.cancelBuilding()
         }
         target.onFailed = { [weak self, weak target] why in
             guard let self, let target, self.started, self.phone != nil, self.agent === target else { return }
@@ -1262,11 +1381,13 @@ final class AgentModel: ObservableObject {
             self.voiceStarting = false
             self.failHandsetTexts("The assistant stopped on your Mac. Try again after restarting it.")
             self.refreshVoiceInstructions()
+            self.voiceFailureSaid = why
             self.speechState = why
             self.log("\(label): \(why)")
             self.refreshLocalModels()
         }
         if let voice = target as? VoiceAgent {
+            voice.onDiagnostic = { [weak self] detail in self?.log("\(label): \(detail)") }
             voice.onStateChange = { [weak self, weak voice] in
                 guard let self, let voice, self.agent === voice else { return }
                 self.refreshLocalModels()
@@ -1330,17 +1451,6 @@ final class AgentModel: ObservableObject {
         refreshLocalModels()
     }
 
-    /// A typed turn from the Mac window (silent on the phone unless the phone opted in). False when it may not go:
-    /// the caller keeps the words.
-    @discardableResult
-    func userTurn(_ t: String) -> Bool {
-        guard canCompose else { return false }
-        guard modelDecision.canSend else { return false }
-        host.modelChoices.clearNotice()
-        agent.text(t, origin: .macText)
-        return true
-    }
-
     /// Give the agent a new name from the Mac window.
     func rename(_ name: String) {
         let n = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(24))
@@ -1348,61 +1458,10 @@ final class AgentModel: ObservableObject {
         agent.rename(n)
     }
 
-    /// Clears transient active-chat state when starting or deleting the unified current chat.
-    func clearActiveChatState() {
-        modelNotice = nil
-        handsetHeld = false
-        // a worker on an older Codex, or signed in as someone else, cannot open this chat: the new one brings its own
-        let replace = backendKind == .codex && agent is VoiceAgent && (needsNewChatFor != nil || workerAccountChanged)
-        needsNewChatFor = nil
-        workerAccountChanged = false
-        if replace, !handsetTypedPeer { restartForNewChat = true }
-        if handsetTypedPeer {
-            let scope = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-            do {
-                if try handsetTexts.reset(scope) {
-                    handsetTextTimeout?.cancel()
-                    activeHandsetText = nil
-                    handsetTextReplyID = nil
-                    link.send(["t": "new_conversation", "conversation_id": scope])
-                    resetVoiceBackend(to: backendKind)
-                    if backendKind == .bro { startBro() } else { startVoiceModels() }
-                }
-            } catch { log("Could not reset handset conversation: \(error.localizedDescription)") }
-        }
-        buildReceiptGeneration = UUID()
-        installedTaskApps.removeAll()
-        let wasActive = textTurnStatus != .idle
-            || !replyText.isEmpty
-            || !heard.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        heard = ""
-        replyText = [:]
-        pendingBuildLink = nil
-        textTurnStatus = .idle
-        typedChat.newChat()
-        if restartForNewChat {
-            restartForNewChat = false
-            resetVoiceBackend(to: backendKind)
-            startVoiceModels()
-        }
-        else if let voice = agent as? VoiceAgent { voice.setConversation([]) }
-        else if backendKind == .bro {
-            resetVoiceBackend(to: .bro)
-            if started && speechEnabled { startBro() }
-        }
-        if wasActive {
-            suppressInterruptedAssistantTurn = true
-            agent.interrupt()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-                self?.suppressInterruptedAssistantTurn = false
-            }
-        }
-        writeStatus()
-    }
-
-    private var restartForNewChat = false
     /// the worker refused a turn because another account is signed in
     private var workerAccountChanged = false
+    /// where the turn being answered came from (TurnOrigin): spoken on the device, typed on it, or a test's `--say`
+    private var turnOrigin = TurnOrigin.phone.rawValue
 
     /// An event on the active backend's bus.
     private func bus(_ m: [String: Any]) {
@@ -1449,7 +1508,7 @@ final class AgentModel: ObservableObject {
             }
             sayPending()
             drainHandsetTexts()
-            ConversationLedger.of(self).continueQueue()
+            chatContextChanged()
             refreshLocalModels()
         case "chat_model":
             acknowledgedModel = m["seq"] as? Int ?? acknowledgedModel
@@ -1467,7 +1526,6 @@ final class AgentModel: ObservableObject {
             modelNotice = modelDecision.notice(why)
             let unsent = m["unsent"] as? [String] ?? []
             for text in unsent { lines.removeLast { $0.user && $0.text == text } }
-            ConversationLedger.of(self).putBack(unsent)
             textTurnStatus = .idle
             if let active = activeHandsetText { finishHandsetText(active, error: why) } else { sendPhoneVoiceNotice(why) }
         case "status":
@@ -1507,13 +1565,17 @@ final class AgentModel: ObservableObject {
             let t = m["text"] as? String ?? ""
             heard = ""
             lines.append(Line(user: true, text: t))
-            if let active = activeHandsetText, m["origin"] as? String == TurnOrigin.phoneText.rawValue {
+            turnOrigin = m["origin"] as? String ?? TurnOrigin.phone.rawValue
+            if let active = activeHandsetText, turnOrigin == TurnOrigin.phoneText.rawValue {
                 handsetTextReplyID = "\(m["id"] ?? "")"
                 sendHandsetTranscript(user: true, text: t, final: true, messageID: active)
             } else {
                 // Bro answers each message by itself; a worker's reply is cut off by the next one
                 if backendKind != .bro, let active = activeHandsetText { finishHandsetText(active, error: "Reply interrupted. Please send again.") }
-                sendHandsetTranscript(user: true, text: t, final: true)
+                // (words typed on the Mac for this worker, a test's `--say`, are not the phone's to show)
+                if turnOrigin != TurnOrigin.macText.rawValue { sendHandsetTranscript(user: true, text: t, final: true) }
+                // spoken on this device: a line of the Mac's current chat
+                if turnOrigin == TurnOrigin.phone.rawValue { MacChat.shared.appendHeard(user: true, text: t, from: phone?.key) }
             }
             log("user: \(t)")
             if requestAt == nil || activity == "listening" {
@@ -1524,16 +1586,16 @@ final class AgentModel: ObservableObject {
         case "assistant_partial":
             if abandoned { break }
             let t = m["text"] as? String ?? ""
-            replyText["\(m["id"] ?? "")"] = t
-            sendHandsetTranscript(user: false, text: t, final: false, messageID: handsetMessageID(for: m))
+            replyArrived("\(m["id"] ?? "")", t)
+            if turnOrigin != TurnOrigin.macText.rawValue {
+                sendHandsetTranscript(user: false, text: t, final: false, messageID: handsetMessageID(for: m))
+            }
         case "assistant_turn":
-            // Bro says by its text status when it is free; a worker is free now
-            defer { if backendKind != .bro { ConversationLedger.of(self).continueQueue() } }
             modelPickerReplyInFlight = false
             answeringRoute = nil
             let beforeFailure = VoiceTurnFailure.words(m)
             let heardText = (beforeFailure ?? m["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let full = (replyText.removeValue(forKey: "\(m["id"] ?? "")") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let full = (takeReply("\(m["id"] ?? "")") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let interrupted = m["interrupted"] as? Bool ?? false
             if interrupted && suppressInterruptedAssistantTurn && beforeFailure == nil {
                 suppressInterruptedAssistantTurn = false
@@ -1560,9 +1622,13 @@ final class AgentModel: ObservableObject {
             } else if let messageID, let error = HandsetTextQueue.replyError(text: t, interrupted: interrupted) {
                 finishHandsetText(messageID, error: error)
             } else if !abandoned {
-                sendHandsetTranscript(user: false, text: t, final: true, messageID: messageID)
+                if turnOrigin != TurnOrigin.macText.rawValue || messageID != nil {
+                    sendHandsetTranscript(user: false, text: t, final: true, messageID: messageID)
+                }
                 if let messageID { finishHandsetText(messageID, reply: t) }
             }
+            // the answer to what was spoken on this device: a line of the Mac's current chat
+            if turnOrigin == TurnOrigin.phone.rawValue, messageID == nil { MacChat.shared.appendHeard(user: false, text: t, from: phone?.key) }
             log("agent: \(t)\(interrupted ? " (interrupted; heard: \"\(heardText)\")" : "")")
         case "task":
             if let t = m["task"] as? [String: Any], let id = t["id"] as? Int {
@@ -1571,12 +1637,14 @@ final class AgentModel: ObservableObject {
                     log("task \(id) (\(t["kind"] ?? "")): \(status) \((t["result"] as? String ?? "").prefix(160))")
                 }
                 tasks[id] = installedTaskApps[id]?.applying(to: t) ?? t
+                noteBuild(id)
             }
         case "assistant_name":
             let n = m["name"] as? String ?? agentName
             agentName = n
             updateProfile { $0.agentName = n }
-            link.send(["t": "hello", "name": Host.current().localizedName ?? "Mac", "agent_name": n, "shield": true, "typed_status": true])
+            link.send(["t": "hello", "name": Host.current().localizedName ?? "Mac", "agent_name": n, "shield": true, "typed_status": true,
+                       "chats": PhoneChats.version])
             log("the agent is now called \(n)")
         case "voice":
             updateProfile { $0.voice = m["voice"] as? String }
@@ -1585,7 +1653,7 @@ final class AgentModel: ObservableObject {
         case "inkling_unavailable":
             modelPickerReplyInFlight = false
             failHandsetTexts("The local model is unavailable. Check Violet on your Mac.")
-            inklingUnavailable()
+            inklingUnavailable(code: m["code"] as? String)
         case "error":
             let failure = VoiceTurnFailure(bus: m)
             if voiceReady, let failure {
@@ -1596,14 +1664,20 @@ final class AgentModel: ObservableObject {
                 break
             }
             // a worker that cannot start names its reason only by the code
-            let why = failure.flatMap { $0.why == .turnFailed ? nil : $0.sentence(for: $0.route ?? host.modelChoices.route(.voiceWorker)) }
-                ?? m["message"] as? String
+            var why = failure.flatMap { $0.why == .turnFailed ? nil : $0.sentence(for: $0.route ?? host.modelChoices.route(.voiceWorker)) }
+            // A failed start comes with the voice server's own plain sentence. Any other text is the cause: logged, not shown.
+            if why == nil, m["code"] as? String == "startup_failed", let said = m["message"] as? String,
+               LocalModelFailure.isPlainSentence(said) {
+                why = said
+            }
             modelPickerReplyInFlight = false
             failHandsetTexts(why ?? "The assistant could not finish this reply.")
-            log("Voice: \(m["message"] ?? "")")
+            log("Voice: \(m["message"] ?? "") (\(m["code"] ?? "no code"))")
             if !voiceReady {
                 voiceStarting = false
-                speechState = "Violet could not start: \(why ?? "")"
+                let said = why ?? "Violet could not start. Try again."
+                voiceFailureSaid = said
+                speechState = said
             } else {
                 sendPhoneVoiceNotice("Voice hit an error. Try again or check your Mac.")
             }
@@ -1746,21 +1820,57 @@ final class AgentModel: ObservableObject {
         refreshLocalModels()
     }
 
+    /// Stop on the card of the agent's build task that is under way: that one build ends as the voice server's own
+    /// cancel ends it. Nothing else is torn down (stopBuilder is for leaving the phone).
+    func cancelBuild(task: Int) {
+        guard let b = building, b.mission == nil, b.task == task else { return }
+        log("build \(task): stopped from the Mac")
+        cancelBuilding()
+    }
+
+    /// The builder's turn is interrupted and ends the build, or there is no turn and it ends here.
+    private func cancelBuilding() {
+        guard let id = building?.id, building?.cancelled == false else { return }
+        building?.cancelled = true
+        // (the card loses its Stop key at once)
+        tasksRevision &+= 1
+        objectWillChange.send()
+        if useCodexBuilder, builder?.activeTurn != nil {
+            builder?.interrupt()
+            // a builder that does not answer the interrupt is let go, so the build still ends
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.interruptGrace) { [weak self] in
+                guard let self, self.building?.id == id else { return }
+                self.reapBuilder()
+                self.buildEnded(false)
+            }
+        } else {
+            reapBuilder()
+            buildEnded(false)
+        }
+    }
+    private static let interruptGrace: TimeInterval = 5
+    /// how long a task's build may show no sign of life before it is taken for hung
+    private static let quietLimit: TimeInterval = 20 * 60
+
     func stopBuilder() {
         accountCheck?.stop()
         accountCheck = nil
-        if let current = building {
-            building = nil
-            if let mission = current.mission {
-                missionBook.interrupt(mission)
-                missionChanged(mission)
-            }
-            host.buildServices.builds.finish(current.id)
-        }
+        interruptCurrentBuild()
         reapBuilder()
         nanoServer?.stop()
         nanoServer = nil
         refreshLocalModels()
+    }
+
+    /// The build in flight is over, unfinished: its mission goes back to the list and its slot is freed.
+    private func interruptCurrentBuild() {
+        guard let current = building else { return }
+        building = nil
+        if let mission = current.mission {
+            missionBook.interrupt(mission)
+            missionChanged(mission)
+        }
+        host.buildServices.builds.finish(current.id)
     }
 
     /// Check the shared account with a short-lived connection. Only an actual
@@ -1859,6 +1969,7 @@ final class AgentModel: ObservableObject {
         builder.onProgress = { [weak self, weak builder] p in
             guard let self, let builder, self.builder === builder, let b = self.building else { return }
             self.log("builder: \(p)")
+            self.building?.seen = Date()
             if let m = b.mission {
                 var steps = self.missionSteps[m] ?? []
                 if steps.last != p { steps.append(p) }
@@ -1866,9 +1977,12 @@ final class AgentModel: ObservableObject {
             } else { self.agent.buildProgress(b.task, p) }
         }
         builder.onTool = { [weak self, weak builder] tool, args, done in
-            guard let self, let builder, self.builder === builder, self.building?.running == true else {
+            // (a build that was stopped installs and deploys nothing more while its turn winds down)
+            guard let self, let builder, self.builder === builder, self.building?.running == true,
+                  self.building?.cancelled == false else {
                 return done(["success": false, "contentItems": [["type": "inputText", "text": "The build ended."]]])
             }
+            self.building?.seen = Date()
             if tool == "get_github_app" {
                 let repo = args["repo"] as? String ?? ""
                 if let b = self.building { self.agent.buildProgress(b.task, "Fetching \(repo) from GitHub.") }
@@ -1995,7 +2109,7 @@ final class AgentModel: ObservableObject {
         if speechEnabled && backendKind == .local {
             agent.terminate()
             agent = VoiceAgent()
-            inklingStartupError = nil
+            inklingFailure = nil
             voiceReady = false
             voiceStarting = voiceModelsDownloaded && !downloadingVoiceModels
             speechState = "Starting Inkling 2 Mini…"
@@ -2028,23 +2142,28 @@ final class AgentModel: ObservableObject {
         refreshLocalModels()
     }
 
-    private func inklingUnavailable() {
+    /// `code` is what the voice server reports ("out_of_memory" or "unavailable"); the Inkling server's own
+    /// last error can also show memory or disk. Everything else is one plain sentence, and the cause is logged.
+    private func inklingUnavailable(code: String? = nil) {
         guard speechEnabled, backendKind == .local else { return }
         if localSetupHint != nil {
             _ = waitForLocalSetupIfNeeded()
             return
         }
-        let message = "Inkling 2 Mini is unavailable. Start the local model server, then retry."
+        let cause = nanoServer?.snapshot(probe: cachedInklingProbe?.value ?? InklingAssetProbe.inspect()).lastError
+        let kinds: [LocalModelFailure.Kind?] = [code == "out_of_memory" ? .memory : nil, cause.map(LocalModelFailure.kind), inklingFailure]
+        let kind = kinds.compactMap { $0 }.first { $0 != .other } ?? .other
+        let message = LocalModelFailure.headline(kind, modelName: "Inkling")
         agent.terminate()
         agent = VoiceAgent()
         nanoServer?.stop()
         voiceReady = false
         voiceStarting = false
         modelStartupDetail = nil
-        inklingStartupError = message
+        inklingFailure = kind
         speechState = message
         setActivity("idle")
-        log(message)
+        log("Inkling unavailable (\(code ?? "no code")): \(cause ?? "no cause recorded")")
         sendPhoneVoiceNotice("Inkling 2 Mini is unavailable. Check Violet on your Mac.")
         refreshLocalModels()
     }
@@ -2057,7 +2176,7 @@ final class AgentModel: ObservableObject {
         let message = localSetupHint ?? (voiceModelsDownloaded
             ? "Install Inkling 2 Mini in Settings → Models to start local chat."
             : "Install the local voice models in Settings → Models to start local chat.")
-        inklingStartupError = nil
+        inklingFailure = nil
         voiceStarting = false
         modelStartupDetail = message
         speechState = message
@@ -2084,7 +2203,7 @@ final class AgentModel: ObservableObject {
         startInklingServer { [weak self] server, ready in
             guard let self, self.backendKind == .local else { return }
             guard ready else {
-                self.codexState = "Local Inkling server unavailable on port \(server.port)"
+                self.codexState = "Inkling did not start. Open Settings → Models and choose Retry."
                 self.setAppBackend(nil, label: "")
                 self.runQueuedMission()
                 return
@@ -2092,9 +2211,12 @@ final class AgentModel: ObservableObject {
             let login = self.forceLocalInkling ? nil : self.activeLogin
             if login == nil {
                 self.setAppBackend(.chat(port: server.port), label: "Inkling 2 Mini (local)")
-                self.codexState = "Local Inkling 2 Mini ready (port \(server.port))"
+                self.codexState = "Local Inkling 2 Mini ready"
             }
-            self.startVoice(login: login, nanoPort: server.port)
+            // Voice unticked at setup: Inkling answers text, and no local voice server or speech daemon starts
+            if LocalWait.startsLocalVoice(record: self.host.onboarding.record, chatGPTVoice: login != nil) {
+                self.startVoice(login: login, nanoPort: server.port)
+            }
             self.runQueuedMission()
         }
     }
@@ -2109,6 +2231,7 @@ final class AgentModel: ObservableObject {
         }
         worker.onProgress = { [weak self, weak worker] detail in
             guard let self, let worker, self.localBuilder === worker, let task = self.building?.task else { return }
+            self.building?.seen = Date()
             self.agent.buildProgress(task, detail)
         }
         worker.onInstall = { [weak self, weak worker] name, title, path in
@@ -2725,6 +2848,8 @@ final class AgentModel: ObservableObject {
                 guard self.building?.id == build.id else { return }
                 self.building?.writing = true
                 self.limit(build.id, minutes: 15, writing: true, "The build reached its time limit.")
+                self.building?.seen = Date()
+                self.watchQuiet(build.id)
                 self.runBuild(build.id)
             }
         }
@@ -2745,6 +2870,24 @@ final class AgentModel: ObservableObject {
             self.builderReply = why
             self.buildEnded(false)
         }
+    }
+
+    /// A task's build has no fixed limit (a long one that keeps working is left to work): it ends when it has shown
+    /// no sign of life for twenty minutes, so one that hangs does not hold up every build behind it. Anything the
+    /// builder says and each word more from the owner moves the limit on, and a command or tool call still under
+    /// way is work, however long it takes (`BuilderLife`).
+    private func watchQuiet(_ id: UUID) {
+        guard let b = building, b.id == id, b.mission == nil else { return }
+        let left = BuilderLife.left(builder?.life, of: Self.quietLimit, seen: b.seen)
+        guard left <= 0 else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + left + 1) { [weak self] in self?.watchQuiet(id) }
+            return
+        }
+        log("build \(b.task): nothing from the builder for \(Int(Self.quietLimit / 60)) minutes")
+        builderReply = "The build stopped responding, so it was ended. Try it again."
+        // (a task's builder is kept for the next build: not one that hung)
+        reapBuilder()
+        if building?.id == id { buildEnded(false) }
     }
 
     private func runBuild(_ id: UUID) {
@@ -2807,10 +2950,6 @@ final class AgentModel: ObservableObject {
         showingCodexBuildOffer = false
     }
 
-    func dismissGitHubSharing() {
-        githubSharingDismissed = true
-        AgentIsolation.defaults.set(true, forKey: githubSharingDismissedKey)
-    }
 
     private static func stripURLs(_ text: String) -> String {
         guard let regex = try? NSRegularExpression(pattern: #"https?://[^\s)\]>]+"#) else { return text }
@@ -3056,6 +3195,8 @@ final class AgentModel: ObservableObject {
                 shield.setEnabled(false)
                 disconnectPublisher()
                 cutOffInstalls()
+                // An overlay on its way cannot finish now: it fails so it can be sent again, and the phone hears it at its hello.
+                if let key = phone?.key { host.promotionService.phoneLeft(key) }
                 if !overlayStatusWaiters.isEmpty {
                     let waiters = overlayStatusWaiters
                     overlayStatusWaiters.removeAll()
@@ -3080,7 +3221,7 @@ final class AgentModel: ObservableObject {
                 let locomoActive = Self.locomoFeatureEnabled && self.phone?.relay != PhoneLink.emulatorRelay && locomoApp != nil
                 var hello: [String: Any] = ["t": "hello", "name": Host.current().localizedName ?? "Mac",
                                             "agent_name": agentName, "shield": true, "locomo": locomoActive, "typed_status": true,
-                                            "llm": appModelAvailable]
+                                            "llm": appModelAvailable, "chats": PhoneChats.version]
                 if locomoActive {
                     hello["locomo_lan"] = LocomoServer.shared.urls
                     hello["locomo_token"] = locomoToken
@@ -3548,7 +3689,7 @@ final class AgentModel: ObservableObject {
                     self.modelPickerReplyInFlight = false
                     self.answeringRoute = nil
                     self.modelNotice = self.modelDecision.notice(final)
-                    let words = (self.replyText.removeValue(forKey: "") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let words = (self.takeReply("") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                     self.lines.append(Line(user: false, text: [words, final].filter { !$0.isEmpty }.joined(separator: "\n\n")))
                     self.handsetHeld = self.typedChat.lastFailure?.holdsQueue == true
                     self.finishHandsetText(turn.id, error: final)
@@ -3664,6 +3805,28 @@ final class AgentModel: ObservableObject {
         return true
     }
 
+    /// A binary record on the bulk queue (a published blob's `0x36` pieces).
+    func sendBulk(kind: UInt8, _ body: Data) -> Bool {
+        guard online else { return false }
+        link.send(kind: kind, body, bulk: true)
+        return true
+    }
+
+    /// The phone's owner removed an overlay: what of it has not left yet stays here. Its pieces carry no
+    /// offer id, so they go by where they sit: after its `overlay_install` (or from the front, once that left),
+    /// through its `overlay_install_end`.
+    private func dropOverlay(_ offerId: String) {
+        func names(_ t: String) -> (UInt8, Data) -> Bool {
+            { kind, body in
+                guard kind == 0x10, let o = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else { return false }
+                return o["t"] as? String == t && o["offer_id"] as? String == offerId
+            }
+        }
+        if link.dropBulkRun(from: names("overlay_install"), through: names("overlay_install_end")) {
+            log("overlay_install \(offerId.prefix(8)) dismissed: its pieces not yet sent stay here")
+        }
+    }
+
     /// What OwnerOSInstaller needs of this phone's link.
     var ownerOSLink: OwnerOSInstaller.Link {
         OwnerOSInstaller.Link(
@@ -3685,7 +3848,11 @@ final class AgentModel: ObservableObject {
 
     private func phoneMessage(_ o: [String: Any]) {
         switch o["t"] as? String {
-        case "accept_offer", "dismiss_offer", "offer_status":
+        case "accept_offer", "dismiss_offer", "offer_status", "blob_need":
+            if o["t"] as? String == "dismiss_offer", let id = o["offer_id"] as? String,
+               host.promotionService.promotion(id: id)?.kind == .osOverlay {
+                dropOverlay(id)
+            }
             let arch = phoneArch ?? phone?.architecture ?? "aarch64"
             host.promotionService.handlePhoneMessage(o, fromPhoneKey: phone?.key, targetArch: arch)
             if let key = phone?.key { host.ownerOS.receive(o, phoneKey: key) }
@@ -3731,7 +3898,13 @@ final class AgentModel: ObservableObject {
             MainActor.assumeIsolated { publisher.receive(peer: peer, id: id, proof: o["proof"] as? String) }
         case "hello":
             sendChatModels(force: true)
-            if o["typed_status"] as? Bool == true, let scope = o["conversation_id"] as? String {
+            peer = PhoneChats.Peer(hello: o)
+            if peer.chats {
+                // it shows the Mac's chats: it gets the list (and asks for what it lacks); its own conversation
+                // of before is not taken up
+                handsetTypedPeer = false
+                sendChat(host.chatList)
+            } else if o["typed_status"] as? Bool == true, let scope = o["conversation_id"] as? String {
                 handsetTypedPeer = true
                 if (try? handsetTexts.establish(scope)) == true {
                     replayHandsetTexts(ids: o["message_ids"] as? [String] ?? [])
@@ -3791,6 +3964,7 @@ final class AgentModel: ObservableObject {
                 }
             }
             if o["version"] != nil {
+                offersPull = o["offers_pull"] as? Int == 1
                 ownerOSPhone = OwnerOSPhone(hello: o)
                 phoneHello = true
                 let firstHello = helloWatch.heard()
@@ -3810,17 +3984,27 @@ final class AgentModel: ObservableObject {
                     )
                 }
                 deliverReadyMission()
-                // (an offer sent twice would take the owner's tap on the first one back)
-                if firstHello, phone?.isEmulator != true, let peer = phone?.key {
-                    let macName = Host.current().localizedName ?? "Your Mac"
-                    let baseVersion = o["version"] as? Int ?? 0
-                    host.promotionService.flushQueuedOffers(
-                        forPhoneKey: peer,
-                        macName: macName,
-                        baseVersion: baseVersion,
+                // A phone that pulls hears the whole list at each hello: it can be applied twice.
+                if offersPull, phone?.isEmulator != true, let peer = phone?.key {
+                    host.promotionService.pullHello(
+                        phoneKey: peer,
+                        macName: Host.current().localizedName ?? "Your Mac",
+                        baseVersion: o["version"] as? Int ?? 0,
                         phoneTries: ownerOSPhone?.tries == true,
                         osRefusal: ownerOSPhone?.refusal
                     )
+                }
+                // (an offer sent twice would take the owner's tap on the first one back)
+                if firstHello, phone?.isEmulator != true, let peer = phone?.key {
+                    if !offersPull {
+                        host.promotionService.flushQueuedOffers(
+                            forPhoneKey: peer,
+                            macName: Host.current().localizedName ?? "Your Mac",
+                            baseVersion: o["version"] as? Int ?? 0,
+                            phoneTries: ownerOSPhone?.tries == true,
+                            osRefusal: ownerOSPhone?.refusal
+                        )
+                    }
                     host.ownerOS.phoneReady(peer)
                 }
             }
@@ -3881,6 +4065,10 @@ final class AgentModel: ObservableObject {
             case "cancel": handsetDictation.cancel(id)
             default: break
             }
+        case "chat_need", "chat_say", "chat_stop":
+            MainActor.assumeIsolated { host.phoneChat(o, from: self) }
+        case "install_prefs":
+            peer.take(prefs: o)
         case "chat_models":
             sendChatModels(force: true, requestID: o["request_id"] as? String)
         case "select_chat_model":
@@ -3905,7 +4093,7 @@ final class AgentModel: ObservableObject {
                     // Replacing the worker also invalidates every queued callback from the old chat.
                     resetVoiceBackend(to: backendKind)
                     heard = ""
-                    replyText = [:]
+                    clearReplies()
                     if backendKind == .bro { startBro() }
                     else { startVoiceModels() }
                 }
@@ -4187,8 +4375,75 @@ final class AgentModel: ObservableObject {
         refreshLocalModels()
     }
 
+    /// A build this device's own agent ran (asked by voice, or in a phone that keeps its own conversation), as a
+    /// card in the Mac's current chat that says where it is.
+    private func noteBuild(_ id: Int) {
+        guard let task = tasks[id], let key = phone?.key, (task["kind"] as? String).map({ $0 == "build" }) ?? true else { return }
+        let goal = (task["goal"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !goal.isEmpty else { return }
+        let receipt = InstalledAppReceipt(task: task)
+        let detail = (task["detail"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let result = (task["result"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let stage: String, words: String
+        switch task["status"] as? String ?? "" {
+        case "running": stage = "building"; words = detail
+        case "done":
+            stage = "installed"
+            // (in Preview: the handset too when the Mac's "Auto install on Violet" switch says so; a card of this kind has
+            // no keys, so it does not ask)
+            words = cardSent.contains(id) ? "Ready. Tap Install on your Violet."
+                : phone?.isEmulator == true
+                ? BuildPlace.words(BuildPlace.Card(preview: .installed, handset: alsoSent[id] ?? .none, reason: alsoFailed[id] ?? ""))
+                : "On your Violet."
+        case "cancelled": stage = "stopped"; words = "Stopped."
+        case "failed": stage = "failed"; words = result.isEmpty ? detail : result
+        default: stage = "queued"; words = ""
+        }
+        MacChat.shared.noteDeviceBuild(id: "task-\(key)-\(id)", title: receipt?.title ?? (goal.prefix(1).uppercased() + goal.dropFirst()),
+                                       stage: stage, words: words, from: phone?.isEmulator == true ? nil : key)
+    }
+
+    /// the builds of this device's agent that went to the handset as a card with Install
+    private var cardSent: Set<Int> = []
+    /// Preview's builds that also went on the handset (the Mac's switch), and why one could not
+    private var alsoSent: [Int: BuildPlace.State] = [:]
+    private var alsoFailed: [Int: String] = [:]
+
     private func install(_ args: [String: Any], fromBuilder: Bool = false, _ done: @escaping (Bool, String) -> Void) {
         guard missionDelivery == nil else { return done(false, "Another app is being installed on this phone.") }
+        // asked on this handset: its own switch says whether the app installs or arrives as a card with Install
+        if fromBuilder, let key = phone?.key, phone?.isEmulator == false, host.physicalPhone?.key == key,
+           let name = args["name"] as? String,
+           BuildPlace.decide(host.buildPlaceFacts(.handset(key))).delivery == .card {
+            let title = args["title"] as? String ?? name
+            let path = (args["path"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let staged = host.promotionService.stage(kind: .app, targetName: name, title: title, summary: "Built by your agent",
+                                                     artifactPath: path.isEmpty ? nil : path, workspacePath: workspace.path)
+            if let task = building?.task { cardSent.insert(task) }
+            host.promoteDraftToPhysicalPhone(id: staged.id) { ok, text in
+                done(ok, ok ? "Ready. Tap Install on your Violet." : text)
+            }
+            return
+        }
+        // asked of Preview's own agent counts as asked on the Mac: with the switch on it goes on the handset too
+        var done = done
+        if fromBuilder, phone?.isEmulator == true, let task = building?.task, let name = args["name"] as? String,
+           BuildPlace.decide(host.buildPlaceFacts(.mac)).handset != nil {
+            let inPreview = done
+            done = { [weak self] ok, text in
+                inPreview(ok, text)
+                guard ok, let self else { return }
+                self.alsoSent[task] = .installing
+                self.noteBuild(task)
+                self.host.sendAppToPhysicalViolet(name: name, title: args["title"] as? String ?? name, fromWorkspace: self.workspace) { [weak self] sent, why in
+                    DispatchQueue.main.async {
+                        self?.alsoSent[task] = sent ? .installed : .failed
+                        self?.alsoFailed[task] = sent ? nil : why
+                        self?.noteBuild(task)
+                    }
+                }
+            }
+        }
         prepareInstall(args, fromBuilder: fromBuilder) { artifact, data, error in
             guard let artifact, let data else { return done(false, error) }
             let rawPath = (args["path"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -4523,10 +4778,8 @@ final class AgentModel: ObservableObject {
     private func send(name: String, title: String, data: Data, timeout: Double, request delivery: UUID? = nil, _ done: @escaping (Bool, String) -> Void) {
         guard installs[name] == nil else { return done(false, "an install for this app is already in progress") }
         let request = delivery ?? UUID()
-        // Raw DEFLATE halves a Rust program; the phone's link is the slow part.
-        let packed = (try? (data as NSData).compressed(using: .zlib) as Data) ?? data
-        let deflated = packed.count < data.count * 9 / 10
-        let wire = deflated ? packed : data
+        // (the bytes a published app's blob holds too)
+        let (wire, deflated) = BlobStore.appWire(data)
         // Bulk, in pieces of a dozen fragments: Violet's speech, stops and
         // replies go between them instead of waiting for the whole app.
         link.send(["t": "install", "name": name, "request": request.uuidString, "title": title, "size": wire.count, "bytes": data.count,
@@ -4878,9 +5131,10 @@ final class AgentModel: ObservableObject {
             let dw = obs["displayWidth"] as? Int ?? 720
             let dh = obs["displayHeight"] as? Int ?? 1600
             activeMirrorFrame = img
-            if let pkg { activeMirrorPackage = pkg }
-            activeMirrorError = nil
-            activeMirrorStatus = ""
+            // (said only when they change: each frame would otherwise draw the whole window again)
+            if let pkg, pkg != activeMirrorPackage { activeMirrorPackage = pkg }
+            if activeMirrorError != nil { activeMirrorError = nil }
+            if !activeMirrorStatus.isEmpty { activeMirrorStatus = "" }
             return (img, pkg, dw, dh, nil)
         }
         let err = obs["errorCode"] as? String ?? obs["reason"] as? String ?? "Screen unavailable"

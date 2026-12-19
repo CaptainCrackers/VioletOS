@@ -374,6 +374,16 @@ final class PhoneLink {
         bulkQueue.removeAll { unwanted($0.first ?? 0, $0.dropFirst()) }
     }
 
+    /// Forget what has not left yet of one stream sent in a row: from its first record (or the front, once that
+    /// left) through its last. Nothing goes unless its last record still waits. True when something went.
+    @discardableResult
+    func dropBulkRun(from first: (_ kind: UInt8, _ body: Data) -> Bool, through last: (_ kind: UInt8, _ body: Data) -> Bool) -> Bool {
+        guard let end = bulkQueue.lastIndex(where: { last($0.first ?? 0, $0.dropFirst()) }) else { return false }
+        let start = bulkQueue[...end].lastIndex(where: { first($0.first ?? 0, $0.dropFirst()) }) ?? bulkQueue.startIndex
+        bulkQueue.removeSubrange(start...end)
+        return true
+    }
+
     private func sendNow(_ plain: Data) {
         guard let s = session else { return }
         let sealed = s.seal(plain)

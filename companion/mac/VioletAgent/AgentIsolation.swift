@@ -6,6 +6,23 @@ import Darwin
 import Foundation
 
 enum AgentIsolation {
+    /// Where apps written on this Mac are built and checked: one folder for the whole app, beside `phones/` and
+    /// never inside a phone's own folder (the check refuses every folder under `phones/` that is not the active
+    /// phone's workspace: CapabilityPathValidator.validateWorkspacePath). A device's own chat builds here too.
+    static func macBuildsDirectory(support: URL) -> URL {
+        support.appendingPathComponent("mac-builds", isDirectory: true)
+    }
+
+    /// Where the speech models are read from. They are downloaded to the shared Hugging Face cache, as
+    /// they always were. One unreleased build put them inside the voice environment instead: a Mac that
+    /// installed with it still reads them from there, until Speech is removed or installed again.
+    static func speechCache(_ env: URL) -> [String: String] {
+        let home = env.appendingPathComponent("violet-models", isDirectory: true)
+        let hub = home.appendingPathComponent("hub", isDirectory: true)
+        guard FileManager.default.fileExists(atPath: hub.path) else { return [:] }
+        return ["HF_HOME": home.path, "HF_HUB_CACHE": hub.path]
+    }
+
     static func commandLineValue(_ flag: String, arguments: [String] = CommandLine.arguments) -> String? {
         if let idx = arguments.firstIndex(of: flag), idx + 1 < arguments.count {
             let value = arguments[idx + 1].trimmingCharacters(in: .whitespacesAndNewlines)
@@ -71,6 +88,19 @@ enum AgentIsolation {
             prof.isEmpty ? "Violet Agent" : "Violet Agent \(prof)",
             isDirectory: true
         )
+    }
+
+    /// Where ChatGPT's sign-in for this app is kept: `VIOLET_AGENT_CODEX_HOME`, or `Codex` in the support folder
+    /// (an isolated copy's own, otherwise the owner's). Worked out from the launch alone, never from the host
+    /// model, so a singleton the host model reads while it is being made can be made without it.
+    static func codexHome(
+        support: URL,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        applicationSupportBase: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    ) -> URL {
+        environment["VIOLET_AGENT_CODEX_HOME"].map { URL(fileURLWithPath: $0) }
+            ?? (isIsolated ? support : applicationSupportBase.appendingPathComponent("Violet Agent"))
+                .appendingPathComponent("Codex")
     }
 
     static func scopeTag(

@@ -25,21 +25,30 @@ private final class StartupExecutor: ModelInstallExecutor, @unchecked Sendable {
         snapshot.localVoiceGroup.detail = "Downloading speech detection…"
         precondition(!LocalModelStartup.canStart(snapshot: snapshot, speechInstalled: false, inklingInstalled: false))
         precondition(LocalModelStartup.waitHint(snapshot) == "Downloading speech detection…")
-        precondition(LocalModelStartup.speechDependencyWait(snapshot) == nil, "Speech still installing keeps real progress")
+        precondition(!LocalModelStartup.canWarmSpeech(snapshot, installed: true), "Speech still installing keeps real progress")
         snapshot.activeUnit = .inkling
         snapshot.queuedUnits = []
         snapshot.byModelID["voice-vad"] = ModelInstallState(modelID: "voice-vad", phase: .readyToStart)
         snapshot.byModelID["inkling-llm"] = ModelInstallState(modelID: "inkling-llm", phase: .downloading, detail: "Downloading Inkling checkpoint…")
         precondition(!LocalModelStartup.canStart(snapshot: snapshot, speechInstalled: true, inklingInstalled: false))
-        precondition(LocalModelStartup.speechDependencyWait(snapshot) != nil, "Installed Speech waits for its queued dependency without a failed-start message")
+        precondition(LocalModelStartup.canWarmSpeech(snapshot, installed: true), "Verified speech warms during Inkling download")
         precondition(LocalModelStartup.waitHint(snapshot) == "Downloading Inkling checkpoint…")
         precondition(!LocalModelStartup.canStart(snapshot: snapshot, speechInstalled: true, inklingInstalled: true), "Wait for installer verification even when files appeared")
         snapshot.activeUnit = nil
         precondition(LocalModelStartup.canStart(snapshot: snapshot, speechInstalled: true, inklingInstalled: true))
-        precondition(LocalModelStartup.waitHint(snapshot) == nil && LocalModelStartup.speechDependencyWait(snapshot) == nil)
+        precondition(LocalModelStartup.waitHint(snapshot) == nil && LocalModelStartup.canWarmSpeech(snapshot, installed: true))
         precondition(!LocalModelStartup.canStart(snapshot: snapshot, speechInstalled: true, inklingInstalled: false))
         precondition(!LocalModelStartup.canStart(snapshot: snapshot, speechInstalled: false, inklingInstalled: true))
-        precondition(LocalModelStartup.speechDependencyWait(ModelInstallSnapshot()) == nil, "Standalone Speech never invents an unqueued Inkling download")
+        precondition(LocalModelStartup.canWarmSpeech(ModelInstallSnapshot(), installed: true), "Standalone Speech never invents an unqueued Inkling download")
+        precondition(!LocalModelStartup.canWarmSpeech(snapshot, installed: false))
+        snapshot.queuedUnits = [.speechStack]
+        precondition(!LocalModelStartup.canWarmSpeech(snapshot, installed: true))
+        snapshot.queuedUnits = [.inkling]
+        precondition(LocalModelStartup.canWarmSpeech(snapshot, installed: true))
+        for phase in [ModelInstallPhase.verifying, .failed("verification"), .cancelled, .installing] {
+            snapshot.byModelID["voice-vad"] = ModelInstallState(modelID: "voice-vad", phase: phase)
+            precondition(!LocalModelStartup.canWarmSpeech(snapshot, installed: true))
+        }
         for speechFirst in [true, false] {
             let executor = StartupExecutor()
             let coordinator = ModelInstallCoordinator(executor: executor, dispatchToMain: { $0() })
@@ -48,10 +57,14 @@ private final class StartupExecutor: ModelInstallExecutor, @unchecked Sendable {
             coordinator.install(modelID: first.modelIDs[0])
             coordinator.install(modelID: second.modelIDs[0])
             executor.finish(first)
+            precondition(LocalModelStartup.canWarmSpeech(coordinator.snapshot,
+                installed: executor.installed.contains(.speechStack)) == speechFirst,
+                "Only completed speech is eligible before the queue drains")
             precondition(!LocalModelStartup.canStart(snapshot: coordinator.snapshot,
                 speechInstalled: executor.installed.contains(.speechStack), inklingInstalled: executor.installed.contains(.inkling)),
                 "Finishing only one download must not start a broken local conversation")
             executor.finish(second)
+            precondition(LocalModelStartup.canWarmSpeech(coordinator.snapshot, installed: true))
             precondition(LocalModelStartup.canStart(snapshot: coordinator.snapshot,
                 speechInstalled: executor.installed.contains(.speechStack), inklingInstalled: executor.installed.contains(.inkling)),
                 "Finishing both downloads makes automatic startup eligible in either order")

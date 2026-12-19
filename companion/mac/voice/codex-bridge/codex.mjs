@@ -1,10 +1,39 @@
 // Minimal Codex app-server stdio adapter for Violet voice & journal sessions.
 import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, renameSync, writeFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { EventEmitter } from 'node:events';
 import { researchConfig, verifyResearchMcp } from './life-research.mjs';
 import { supportsSessionPermissionsVersion, voiceSessionPermissions } from './session-permissions.mjs';
+
+// Match CodexDirectTools.swift. The bundled CLI lacks the code-mode host.
+// On first launch voice may reach Codex before typed chat creates its catalog.
+function directToolsArgs(bin) {
+  const home = process.env.CODEX_HOME;
+  if (!home || !process.env.VIOLET_CODEX_BIN) return [];
+  const file = join(home, 'violet-direct-tools-models.json');
+  if (!existsSync(file)) {
+    const tmp = file + '.' + process.pid + '.tmp';
+    try {
+      const listed = spawnSync(bin, ['debug', 'models'], {
+        encoding: 'utf8', timeout: 8000, maxBuffer: 16 * 1024 * 1024,
+      });
+      if (listed.status !== 0) return [];
+      const catalog = JSON.parse(listed.stdout);
+      if (!Array.isArray(catalog.models) || !catalog.models.some(m => m.tool_mode != null)) return [];
+      for (const model of catalog.models) model.tool_mode = null;
+      writeFileSync(tmp, JSON.stringify(catalog), { mode: 0o600, flag: 'wx' });
+      renameSync(tmp, file);
+    } catch {
+      if (!existsSync(file)) return [];
+    } finally {
+      try { rmSync(tmp, { force: true }); } catch {}
+    }
+  }
+  return ['-c', 'model_catalog_json=' + JSON.stringify(file)];
+}
 
 const refuse = (code, message) => Object.assign(Error(message), { code });
 
@@ -48,6 +77,7 @@ export class Codex extends EventEmitter {
     }
     this.clientVersion = version.stdout.trim().split(' ')[1];
     const providerArgs = [
+      ...directToolsArgs(bin),
       '-c', 'features.hooks=false',
       '-c', 'features.memories=false',
       '-c', 'features.apps=false',

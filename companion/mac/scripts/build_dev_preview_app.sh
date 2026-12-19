@@ -55,6 +55,11 @@ if [[ ! -f "$EMULATOR_IMAGE_DIR/qemu64.json" ]]; then
   echo "Run 'make qemu-image' or pass --image-dir <path>" >&2
   exit 1
 fi
+if ! cpio -it < "$EMULATOR_IMAGE_DIR/initfs.cpio" 2>/dev/null | grep -qx "bin/python3"; then
+  echo "ERROR: $EMULATOR_IMAGE_DIR/initfs.cpio has no bin/python3: the Preview phone could not run Python apps." >&2
+  echo "Build Python first (VIOLET_ARCH=aarch64 python3 tools/build_python.py python), then make qemu-image." >&2
+  exit 1
+fi
 if [[ "$BUNDLE_TOOLCHAIN" != "0" && ! -e "$TOOLCHAIN_CACHE" ]]; then
   echo "ERROR: Hermetic toolchain cache not found at $TOOLCHAIN_CACHE" >&2
   echo "Run '/usr/bin/python3 $SCRIPT_DIR/bundle_toolchain.py stage' or set VIOLET_TOOLCHAIN_CACHE (or pass VIOLET_BUNDLE_TOOLCHAIN=0 / --no-toolchain)" >&2
@@ -146,6 +151,9 @@ if [[ "$SIGN_IDENTITY" != "-" ]]; then
   SCAN_ARGS+=(--verify-signed)
 fi
 /usr/bin/python3 "$SCRIPT_DIR/scan_macos_bundle.py" "$OUT_APP" "${SCAN_ARGS[@]}"
+
+# The build, the typecheck and the host tests all pass on an app that ends at launch: start it once.
+/usr/bin/python3 "$SCRIPT_DIR/check_app_starts.py" "$OUT_APP"
 
 PLIST="$OUT_APP/Contents/Info.plist"
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST")"

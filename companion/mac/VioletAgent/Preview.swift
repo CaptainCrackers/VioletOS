@@ -5,6 +5,13 @@ import SwiftUI
 
 enum PreviewScreen: String, CaseIterable {
     case unpaired, home, working, done, pair, builder, built, chat, phone, missions, mission, pairing, apps, menus, models, buy
+    /// a chat as long as a full day's work: about two hundred messages and eight builds with hundreds of steps
+    case heavy
+    /// the page of an app that needs you, in that chat: its latest try failed, after a brief of a thousand characters
+    case failed
+    /// a build's card in the chat in each of its long forms: failed after a long brief, something done on the phone
+    /// that is no app, and one running with dozens of steps
+    case cards
 
     static var requested: PreviewScreen? {
         let args = CommandLine.arguments
@@ -17,7 +24,7 @@ struct PreviewRoot: View {
     let host: HostModel
     let first: PreviewScreen
     @State private var screen: PreviewScreen?
-    @State private var draft = ""
+    @State private var draft = DraftStore()
     @State private var state = PreviewRoot.working
     @State private var model = "codex"
     // the current chat began an hour ago; what the agent built before that stays in Builders
@@ -31,7 +38,7 @@ struct PreviewRoot: View {
             switch shown {
             case .unpaired, .pairing, .buy:
                 AgentShell(state: AgentWindow.unpaired, actions: ConversationActions(), chats: ChatStore(preview: []),
-                           draft: $draft, phone: nil, pair: { screen = .pair },
+                           draft: draft, phone: nil, pair: { screen = .pair },
                            start: shown == .buy ? .buyViolet : .current,
                            startTab: shown == .pairing ? .phone : .agent,
                            showBuyVioletOverride: true) { EmptyView() }
@@ -39,12 +46,12 @@ struct PreviewRoot: View {
                 MenusPreview()
             case .pair:
                 AgentShell(state: AgentWindow.unpaired, actions: ConversationActions(), chats: ChatStore(preview: []),
-                           draft: $draft, phone: nil, pair: {}, showBuyVioletOverride: true) { EmptyView() }
+                           draft: draft, phone: nil, pair: {}, showBuyVioletOverride: true) { EmptyView() }
                 Color.black.opacity(0.08).ignoresSafeArea()
                 PairSheet(host: host, close: { screen = .unpaired }, preview: true)
                     .clipShape(RoundedRectangle(cornerRadius: Violet.card, style: .continuous))
             default:
-                AgentShell(state: withModels(state), actions: actions, chats: chats, draft: $draft,
+                AgentShell(state: withModels(state), actions: actions, chats: chats, draft: draft,
                            phone: SidebarPhone(name: "Violet phone", online: true, state: shown == .working ? "building" : "here",
                                                working: shown == .working),
                            pair: {}, start: start, startTab: shown == .phone ? .phone : .agent,
@@ -86,6 +93,7 @@ struct PreviewRoot: View {
         switch shown {
         case .builder: return .builder("4")
         case .built: return .builder("8")
+        case .failed: return .builder("h-build7")
         case .chat: return .chat(Self.oldChats[0].id)
         case .missions: return .missions
         case .apps: return .apps
@@ -99,6 +107,8 @@ struct PreviewRoot: View {
         case .home: return ready
         case .done: return done
         case .mission: return mission
+        case .heavy, .failed: return heavy
+        case .cards: return cards
         default: return working
         }
     }
@@ -126,12 +136,8 @@ struct PreviewRoot: View {
         let send: (String) -> Void = { text in
             state.items.append(ConversationItem(id: UUID().uuidString, at: Date(), kind: .message(user: true, text: text, linkURL: nil, linkLabel: nil)))
             state.live = LiveRun(detail: "Thinking", started: Date(), steps: [])
-            if let m = Mission.all.first(where: { text.hasPrefix("Mission: \($0.name).") }) {
-                Task { @MainActor in await takeOn(m) }
-                return
-            }
             // a real answer from ChatGPT on this Mac when it can (not while photographing)
-            if Snapshot.directory == nil && MacChat.available {
+            if Snapshot.directory == nil && MacChat.available && !CommandLine.arguments.contains("--offline-preview") {
                 Task { @MainActor in
                     _ = await chatGPT(text)
                     if !state.queued.isEmpty { _ = actions.send(state.queued.removeFirst().text) }
@@ -155,8 +161,47 @@ struct PreviewRoot: View {
         }
         // the preview's builds are made up, step by step
         a.build = { title, _ in Task { @MainActor in await runBuild(title: title) } }
+        a.startSystemMission = { mission in
+            let id = UUID().uuidString
+            state.items.append(ConversationItem(id: id, at: Date(),
+                kind: .message(user: true, text: mission.request, linkURL: nil, linkLabel: nil)))
+            state.live = LiveRun(detail: "Planning", started: Date(), steps: [])
+            Task { @MainActor in
+                if Snapshot.directory == nil && MacChat.available && !CommandLine.arguments.contains("--offline-preview") {
+                    _ = await chatGPT(mission.request + "\n\n" + mission.planContext)
+                    return
+                }
+                try? await Task.sleep(for: .seconds(1.3))
+                guard state.live != nil, state.items.last?.id == id else { return }
+                state.live = nil
+                state.items.append(ConversationItem(id: id + "-reply", at: Date(),
+                    kind: .message(user: false, text: "I’ll start by checking how \(mission.name) works today.", linkURL: nil, linkLabel: nil)))
+                state.items.append(ConversationItem(id: id + "-plan", at: Date(),
+                    kind: .plan(["Review the issue and current behavior", "Make the change in Preview", "Verify the result with a test"])))
+            }
+            return true
+        }
+        a.startAppMission = { mission in
+            state.items.append(ConversationItem(id: UUID().uuidString, at: Date(),
+                kind: .message(user: true, text: mission.request, linkURL: nil, linkLabel: nil)))
+            Task { @MainActor in await runBuild(title: mission.appTitle) }
+            return true
+        }
+        a.retryBuild = { id in
+            guard let card = build(id) else { return false }
+            state.items.removeAll { $0.id == id }
+            Task { @MainActor in await runBuild(title: card.title) }
+            return true
+        }
         a.stopBuild = { id in
             update(id) { $0.status = .stopped; $0.canStop = false; $0.detail = "Stopped. Try again when you like."; $0.retryLabel = "try again" }
+        }
+        // (as the app does for a build it can only ask for again)
+        a.retryBuild = { id in
+            for item in state.items where item.id == id {
+                if case .build(let b) = item.kind { draft.add("Try building \(b.name) again") }
+            }
+            return false
         }
         a.approve = { id, _ in state.items.removeAll { $0.id == id } }
         a.deny = { id in state.items.removeAll { $0.id == id } }
@@ -175,6 +220,7 @@ struct PreviewRoot: View {
     static func answer(to text: String) -> String {
         let said = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = said.lowercased()
+        if lower.hasPrefix("help me create a new app") { return "What would you like your app to do?" }
         let quoted = said.count > 70 ? String(said.prefix(68)) + "…" : said
         if ["make", "build", "app", "game"].contains(where: lower.contains) {
             return "I’d start with one screen for “\(quoted)”, then build it for your phone and put it on Home. This is the preview, so nothing is built; paired with your phone, I would make it now."
@@ -201,7 +247,9 @@ struct PreviewRoot: View {
                     if !reply.isEmpty {
                         state.items.append(ConversationItem(id: id, at: Date(), kind: .message(user: false, text: reply, linkURL: nil, linkLabel: nil)))
                     }
-                    if let proposal {
+                    if let steps = MacChat.plan(final ?? "") {
+                        state.items.append(ConversationItem(id: id + "-plan", at: Date(), kind: .plan(steps)))
+                    } else if let proposal {
                         state.items.append(ConversationItem(id: id + "-build", at: Date(), kind: .proposal(title: proposal.title, brief: proposal.brief)))
                     }
                     done.resume(returning: reply)
@@ -233,38 +281,6 @@ struct PreviewRoot: View {
     private func build(_ id: String) -> BuildCardState? {
         if let item = state.items.first(where: { $0.id == id }), case .build(let b) = item.kind { return b }
         return nil
-    }
-
-    /// A mission taken on in the preview: an app is planned, built step by step and comes up on the phone; the
-    /// others get a plan and the prompt.
-    @MainActor private func takeOn(_ m: Mission) async {
-        let real = Snapshot.directory == nil && MacChat.available
-        if real {
-            // ChatGPT answers the mission itself; the build that follows is made up (no phone builds in the preview)
-            // (the build itself starts from the shell's Build: a made-up one here)
-            _ = await chatGPT(m.brief + " Answer in two or three sentences: what you will make, then that you start now. No BUILD line: it is already building.")
-            return
-        }
-        try? await Task.sleep(for: .seconds(1.2))
-        state.live = nil
-        guard m.kind == .apps else {
-            await say("Here is the plan for \(m.name.prefix(1).lowercased() + m.name.dropFirst()): read how the board brings it up today, write the driver as its own service, and prove it on the handset with one test. The prompt for Claude or Codex is in the mission; when the change is merged, the \(m.points) points are yours.")
-            return
-        }
-        var title = m.name
-        for p in ["A ", "An "] where title.hasPrefix(p) { title = String(title.dropFirst(p.count)) }
-        if title.hasSuffix(" app") { title = String(title.dropLast(4)) }
-        if m.name == "Whatever you want on it" { title = "Your app" }
-        title = title.prefix(1).uppercased() + title.dropFirst()
-        await say("Taking it on. Nothing in the store does this yet, so I’m making \(title): \(m.text.prefix(1).lowercased() + m.text.dropFirst()) Watch it come up on your phone.")
-    }
-
-    private static func appTitle(_ m: Mission) -> String {
-        var title = m.name
-        for p in ["A ", "An "] where title.hasPrefix(p) { title = String(title.dropFirst(p.count)) }
-        if title.hasSuffix(" app") { title = String(title.dropLast(4)) }
-        if m.name == "Whatever you want on it" { title = "Your app" }
-        return title.prefix(1).uppercased() + title.dropFirst()
     }
 
     /// What a builder writes for a small Violet app (made up, for the preview).
@@ -394,7 +410,7 @@ struct PreviewRoot: View {
             ConversationItem(id: "4", at: at(10), kind: .build(BuildCardState(
                 title: "Scorekeeper", status: .running, position: 3, detail: "Building it for your phone",
                 steps: ["Looked in the store", "Wrote it: 212 lines of Rust"],
-                seconds: nil, started: Date().addingTimeInterval(-19), canStop: true))),
+                seconds: nil, started: Date().addingTimeInterval(-19), canStop: true, code: sampleSource("Scorekeeper")))),
             ConversationItem(id: "5", at: at(20), kind: .approval(ApprovalState(
                 title: "Share Scorekeeper to the store?",
                 detail: "It becomes a public repository on your GitHub, tagged for the Violet store. Anyone can install it.",
@@ -416,7 +432,7 @@ struct PreviewRoot: View {
         var s = ready
         let m = Mission.named("A camera app")!
         s.items = history + [
-            ConversationItem(id: "m1", at: Date().addingTimeInterval(-40), kind: .message(user: true, text: m.brief, linkURL: nil, linkLabel: nil)),
+            ConversationItem(id: "m1", at: Date().addingTimeInterval(-40), kind: .message(user: true, text: m.request, linkURL: nil, linkLabel: nil)),
             ConversationItem(id: "m2", at: Date().addingTimeInterval(-38), kind: .message(user: false, text: "Taking it on. Nothing in the store does this yet, so I’m making Camera: an app to take, keep and show pictures. Watch it come up on your phone.", linkURL: nil, linkLabel: nil)),
             ConversationItem(id: "m3", at: Date().addingTimeInterval(-30), kind: .build(BuildCardState(
                 title: "Camera", status: .running, position: 2, detail: "Writing it",
@@ -441,6 +457,181 @@ struct PreviewRoot: View {
     }
 }
 
+// MARK: heavy
+
+/// `--preview heavy`: one chat shaped like a long day with the agent, to measure the window with and to look at.
+/// About two hundred messages (short spoken turns, long typed ones), eight builds whose names are the agent's own
+/// long briefs to the builder and whose steps are every tool the builder called, five of them failed revisions of
+/// one app, and fifty apps on the phone. Nothing is running, so what the window costs at rest is the chat itself.
+/// The same seed gives the same chat every time.
+extension PreviewRoot {
+    private struct Dice {
+        var seed: UInt64
+        mutating func roll(_ n: Int) -> Int {
+            seed = seed &* 6364136223846793005 &+ 1442695040888963407
+            return Int((seed >> 33) % UInt64(max(1, n)))
+        }
+        mutating func pick<T>(_ from: [T]) -> T { from[roll(from.count)] }
+    }
+
+    private static let heavyAsks = [
+        "the glass looks like plastic", "make the grass sway more gently", "can the sheep be a bit rounder",
+        "the clouds move too fast", "ok try it again", "use the scrawl style for the fonts too",
+        "the health bar should be bigger", "it still jumps when I lift my finger", "what happened to the last build",
+        "is it on the phone now", "make the sky darker at the top", "the drag over the grass should be softer",
+        "add a haptic when the shield is hit", "why did it stop", "show me", "that is better, keep going",
+        "the water should spread slower", "bring back the old colours", "two fingers should zoom", "open it",
+        "the title is cut off at the top", "can you check it actually installed", "the ink is too dark on the paper",
+        "make the brush follow my finger exactly",
+    ]
+    private static let heavyReplies = [
+        "On it. I’ll check the build.", "The palette update is building now.", "It’s installed. Open it from Home.",
+        "I see it. The easing was linear; I’m changing it to a spring.", "That build ended without a confirmed install, so I’m running it again.",
+        "Done. The grass leans a third as far and takes twice as long to come back.",
+        "I looked at the screen: the title sits under the status bar. Moving it down by one row.",
+        "The builder is still working through the touch tests.", "Yes. It opened and drew its first frame.",
+        "I’ll take that to the builder as one change, so nothing else moves.",
+    ]
+    private static let heavySentences = [
+        "The owner looked at the current revision on the phone and asked for one focused change.",
+        "Keep every other behaviour, the saved state and the layout exactly as they are.",
+        "Start from the installed source in the workspace, not from a new template.",
+        "The sky gradient must run from the deep blue at the top to the pale band at the horizon without banding.",
+        "Each sheep is drawn from soft overlapping circles with a darker face and four short legs.",
+        "A drag across the grass bends the blades near the finger and they spring back over about a second.",
+        "Two fingers pinch to zoom between one and three times, centred between the touches.",
+        "Do not add new dependencies; use the drawing and touch calls the app already uses.",
+        "Build it, install it in Preview, open it, and take a screenshot to confirm the change is visible.",
+        "Swipe across the field twice and take another screenshot to confirm the motion settles.",
+        "Report in one or two sentences what changed and whether the install was confirmed.",
+        "If the build fails, fix the cause and build again before reporting.",
+        "The paper texture stays under the ink and the wash spreads outward from where the brush lifts.",
+        "Text uses the scrawl face at the sizes already in the app, never smaller than the caption size.",
+    ]
+    private static let heavyTools = [
+        "calling emulator_screenshot", "calling emulator_screenshot", "calling emulator_screenshot", "calling emulator_screenshot",
+        "calling emulator_status", "calling emulator_status", "calling emulator_status",
+        "calling emulator_input_swipe", "calling emulator_input_swipe",
+        "Input dispatched; verify its effect in the new screenshot.", "Input dispatched; verify its effect in the new screenshot.",
+        "calling emulator_input_multitouch", "calling emulator_apps_install", "calling emulator_input_tap",
+        "calling emulator_apps_launch", "calling emulator_apps_build", "calling emulator_logs", "Observed screenshot.",
+        "running /bin/zsh -lc \"python3 - <<'PY'⏎from pathlib import Path⏎p=Path('apps/cloudsheep/src/main.rs')⏎s=p.read_text()⏎s=s.replace('sway",
+        "running /bin/zsh -lc \"cargo build --release --target aarch64-unknown-linux-musl -p cloudsheep 2>&1 | tail -20\"",
+        "editing apps/cloudsheep/src/main.rs",
+    ]
+
+    private static func heavyBrief(_ opening: String, length: Int, dice: inout Dice) -> String {
+        var text = opening
+        while text.count < length { text += " " + dice.pick(heavySentences) }
+        return text
+    }
+
+    private static func heavySteps(_ count: Int, app: String, dice: inout Dice) -> [String] {
+        var steps = (0..<count).map { _ in dice.pick(heavyTools) }
+        if count > 4 { steps[count - 2] = "Installing \(app) on the phone." }
+        return steps
+    }
+
+    static var cards: ConversationState {
+        var s = ready
+        let long = heavy.items
+        func card(_ id: String) -> BuildCardState? {
+            for item in long where item.id == id { if case .build(let b) = item.kind { return b } }
+            return nil
+        }
+        let began = Date().addingTimeInterval(-900)
+        var items: [ConversationItem] = [ConversationItem(id: "c-u", at: began, kind: .message(user: true, text: "Make the grass sway less, and draw me a dog while you are at it", linkURL: nil, linkLabel: nil))]
+        if let failed = card("h-build7") { items.append(ConversationItem(id: "h-build7", at: began.addingTimeInterval(60), kind: .build(failed))) }
+        if let drew = card("h-build4") { items.append(ConversationItem(id: "h-build4", at: began.addingTimeInterval(120), kind: .build(drew))) }
+        if var running = card("h-build6") {
+            running.status = .running
+            running.detail = "calling emulator_screenshot"
+            running.retryLabel = nil
+            running.seconds = nil
+            running.started = Date().addingTimeInterval(-312)
+            running.canStop = true
+            items.append(ConversationItem(id: "c-run", at: began.addingTimeInterval(180), kind: .build(running)))
+        }
+        s.items = items
+        return s
+    }
+
+    static var heavy: ConversationState {
+        var s = ready
+        var dice = Dice(seed: 20261214)
+        // the chat began 55 minutes ago (inside the preview's hour); what was built before it is the history
+        let began = Date().addingTimeInterval(-3300)
+        var items = history
+        var clock = 0.0
+        func at() -> Date { began.addingTimeInterval(clock) }
+        func say(_ user: Bool, _ text: String, _ id: String) {
+            clock += 14
+            items.append(ConversationItem(id: id, at: at(), kind: .message(user: user, text: text, linkURL: nil, linkLabel: nil)))
+        }
+        // the briefs open as the chat agent's real ones do: the app's name is somewhere in the first sentence
+        let sheep = "Revise the existing Cloud Sheep app, package cloudsheep, in its existing language."
+        let ink = "Revise the existing installed Ink & Water app (folder/package inkwater, Study No. 3)."
+        let failure = "The builder stopped before the install was confirmed.\nerror[E0308]: mismatched types in src/main.rs:412\n   --> apps/cloudsheep/src/main.rs:412:27\n    |\n412 |     let sway: f32 = grass.lean(touch) * 0.33_f64;\n    |               ---   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `f32`, found `f64`\nThe last screenshot still shows the earlier revision."
+        // (opening, title length, steps, status, on the phone, the app's name there). Two tries at Cloud Sheep fail,
+        // it builds, and two more fail: the last two are what needs you.
+        let builds: [(String, Int, Int, BuildCardState.Status, Bool, String?)] = [
+            (sheep, 1527, 200, .failed, false, nil),
+            ("Finish the existing Cloud Sheep (cloudsheep) grass revision.", 662, 120, .failed, false, nil),
+            (ink, 959, 90, .failed, false, nil),
+            ("Cloud Sheep", 0, 12, .done, true, "cloudsheep"),
+            ("Draw a nice picture of a dog directly on the current canvas in the open drawing app.", 300, 40, .done, false, nil),
+            ("Complete the pending verification and physical install of the Cloud Sheep (cloudsheep) revision.", 480, 20, .done, false, nil),
+            ("Fix two user-reported problems in the current installed Cloud Sheep (cloudsheep) revision, without changing anything else.", 1931, 70, .failed, false, nil),
+            ("Make a focused refinement to the existing Cloud Sheep (cloudsheep) app in Rust, starting from the installed source.", 1117, 50, .failed, false, nil),
+        ]
+        // 96 things you asked, each answered; a build's card stands after every twelfth
+        for turn in 0..<96 {
+            // one ask in six is long and typed, the rest are a few spoken words
+            var ask = dice.pick(heavyAsks)
+            if turn % 6 == 5 { let length = 300 + dice.roll(1000); ask = heavyBrief(ask + ".", length: length, dice: &dice) }
+            say(true, ask, "h-u\(turn)")
+            var reply = dice.pick(heavyReplies)
+            if turn % 4 == 3 { let length = 300 + dice.roll(700); reply = heavyBrief(reply, length: length, dice: &dice) }
+            say(false, reply, "h-a\(turn)")
+            if turn % 9 == 4 { let more = dice.pick(heavyReplies); say(false, more, "h-b\(turn)") }
+            guard turn % 12 == 6, turn / 12 < builds.count else { continue }
+            let b = builds[turn / 12]
+            clock += 20
+            let title = b.1 == 0 ? b.0 : heavyBrief(b.0, length: b.1, dice: &dice)
+            let failed = b.3 == .failed
+            let steps = heavySteps(b.2, app: b.0 == ink ? "Ink & Water" : "Cloud Sheep", dice: &dice)
+            let took = Double(90 + dice.roll(900))
+            var card = BuildCardState(
+                title: title, status: b.3, position: failed ? 3 : 4, detail: failed ? failure : "",
+                steps: steps, seconds: took, started: nil, retryLabel: failed ? "try again" : nil,
+                installed: b.4, appName: b.5)
+            // the drawing is something the agent did on the phone, not an app
+            if b.0.hasPrefix("Draw") { card.isApp = false; card.detail = "Drew the dog on the open canvas and checked it in a screenshot." }
+            items.append(ConversationItem(id: "h-build\(turn / 12)", at: at(), kind: .build(card)))
+        }
+        // a fourth app that needs you, so the sidebar has more than its three rows
+        clock += 20
+        items.append(ConversationItem(id: "h-tide", at: at(), kind: .build(BuildCardState(
+            title: "Tide clock", status: .failed, position: 3, detail: "It did not start on the phone.", steps: ["Wrote it", "Built it"],
+            seconds: 73, started: nil, retryLabel: "try again", installed: false))))
+        // one app written by the chat on this Mac, finished
+        clock += 20
+        items.append(ConversationItem(id: "h-mac", at: at(), kind: .build(BuildCardState(
+            title: "Tally", status: .done, position: 4, detail: "", steps: ["Wrote it: 96 lines of Python", "Checked it on this Mac"],
+            seconds: 41, started: nil, code: "# main.py\n" + sampleSource("Tally"), installed: true, appName: "tally", macPlan: true))))
+        say(false, "Tally is in Preview, with its own tile on Home. Cloud Sheep still needs you: the last revision ended without a confirmed install.", "h-last")
+        s.items = items
+        // the phone's own list: fifty apps made earlier
+        let names = ["Moon lander", "Habit tracker", "Scorekeeper", "Tide clock", "Dots", "Ink & Water", "Cloud Sheep", "Pocket piano",
+                     "Star map", "Breath", "Coin flip", "Metronome", "Field notes", "Dice", "Level"]
+        s.phoneApps = .synced(deviceID: "preview", apps: (0..<50).map { i in
+            let title = i < names.count ? names[i] : "\(names[i % names.count]) \(i / names.count + 1)"
+            return PhoneApp(name: title.lowercased().filter { $0.isLetter || $0.isNumber }, title: title, bytes: 200_000 + i * 1000,
+                            builtIn: false, runningOnPhone: false)
+        })
+        return s
+    }
+}
 
 /// `--preview menus`: the composer's two menus drawn in place, as their popovers show them, to look at and photograph.
 private struct MenusPreview: View {

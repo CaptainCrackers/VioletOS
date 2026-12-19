@@ -4,6 +4,17 @@
 // OnboardingView.swift draws it and runs what it decides.
 import Foundation
 
+/// Presentation preference chosen after models. Both paths retain the normal app.
+enum SetupWorkflow: CaseIterable, Hashable {
+    case violet, externalAgent
+
+    static let initial: Self = .violet
+
+    var title: String {
+        self == .violet ? "I don’t code" : "Codex, Claude Code, or other"
+    }
+}
+
 // MARK: the choice
 
 /// The models the user chose at first run. No choice (nil, wherever it is optional) is someone who was here before
@@ -27,10 +38,13 @@ struct OnboardingRecord: Codable, Equatable {
     var localPaused = false
     /// how much of "the local models are here" the user has seen in the sidebar: 1 installed, 2 chat ready
     var acknowledged = 0
-    /// a newly paired phone that is still owed its one new chat
-    var pendingChat: String?
-    /// phones that already had theirs
-    var greeted: [String] = []
+    /// the owner closed "Have a Violet? Connect it" at the top of the chat: it does not come back
+    var connectBannerDismissed = false
+    /// Voice was ticked at setup: the speech models were asked for, whatever the brain (nil: set up before Voice was a choice)
+    var voice: Bool?
+    /// the setup screen's ticks before Continue, so a quit and relaunch keeps them
+    var draftVoice: Bool?
+    var draftBrain: SetupPlan.Brain?
 
     init() {}
 
@@ -41,8 +55,27 @@ struct OnboardingRecord: Codable, Equatable {
         path = (try? c.decodeIfPresent(ModelPath.self, forKey: .path)) ?? nil
         localPaused = try c.decodeIfPresent(Bool.self, forKey: .localPaused) ?? false
         acknowledged = try c.decodeIfPresent(Int.self, forKey: .acknowledged) ?? 0
-        pendingChat = try c.decodeIfPresent(String.self, forKey: .pendingChat)
-        greeted = try c.decodeIfPresent([String].self, forKey: .greeted) ?? []
+        connectBannerDismissed = try c.decodeIfPresent(Bool.self, forKey: .connectBannerDismissed) ?? false
+        voice = try c.decodeIfPresent(Bool.self, forKey: .voice)
+        draftVoice = try? c.decodeIfPresent(Bool.self, forKey: .draftVoice)
+        draftBrain = try? c.decodeIfPresent(SetupPlan.Brain.self, forKey: .draftBrain)
+    }
+
+    /// A local install was asked for (setup, Install, Resume or Retry in Settings): only the units named count, so
+    /// Retry on Inkling with Voice off leaves Voice off.
+    mutating func requestedLocal(_ units: Set<ModelInstallUnit>, tooSmall: Bool) {
+        if path == .chatGPT, !tooSmall, units.contains(.inkling) { path = .both }
+        localPaused = false
+        // Speech installed from Settings later: Voice is wanted now
+        if units.contains(.speechStack) { voice = true }
+    }
+
+    /// Where setup ends: a new chat with Preview beside it, never the pairing page (the banner leads there).
+    static let firstPage = FirstPage.newChat
+
+    /// The banner at the top of the chat that leads to pairing: after setup, until a handset is paired or it is closed.
+    func showsConnectBanner(pairedHandsets: Int) -> Bool {
+        done && !connectBannerDismissed && pairedHandsets == 0
     }
 
     /// someone who was here before onboarding: done, nothing chosen, nothing to announce
@@ -52,6 +85,15 @@ struct OnboardingRecord: Codable, Equatable {
         r.acknowledged = 2
         return r
     }
+}
+
+/// The page the app opens on when setup ends.
+enum FirstPage: Equatable {
+    case newChat, violetPage
+
+    /// A new chat (setup ending, the sidebar, the shortcut or the menu) shows Preview and starts the emulator;
+    /// only made-up screens (previews, snapshots) leave it as it is.
+    static func newChatOpensPreview(madeUp: Bool) -> Bool { !madeUp }
 }
 
 /// Reads and writes the record. No file (nil) keeps it in memory only: fixtures and automation write nothing.
@@ -91,9 +133,14 @@ struct ExistingSignals: Equatable {
             return ((attributes?[.size] as? NSNumber)?.intValue ?? 0) > 2   // more than an empty JSON list
         }
         let phones = (try? fm.contentsOfDirectory(atPath: support.appendingPathComponent("phones").path)) ?? []
+        // the chats of this version, one `chats/<id>.json` each (not `chats/state.json`, which says only which chat
+        // is current and may be written before anyone said anything); and the files earlier versions kept theirs
+        // in, which are no longer read as chats but still say that someone was here
+        let chats = (try? fm.contentsOfDirectory(atPath: support.appendingPathComponent("chats").path)) ?? []
         return ExistingSignals(
             savedPhones: savedPhones,
-            macChat: holdsSomething("chats.json")
+            macChat: chats.contains { !$0.hasPrefix(".") && $0.hasSuffix(".json") && $0 != "state.json" }
+                || holdsSomething("chats.json")
                 || holdsSomething("mac-chat/current-chat.json")
                 || holdsSomething("mac-chat/chats.json"),
             phoneFolders: phones.contains { $0 != "emulator-socks" && !$0.hasPrefix(".") },
@@ -155,11 +202,12 @@ struct MacFacts: Equatable {
                         freeBytes: free, localInstalled: installed)
     }
 
-    /// `VIOLET_MAC_FIXTURE=supported|memory16|intel|lowdisk`: a Mac made up for previews and tests.
+    /// `VIOLET_MAC_FIXTURE=supported|memory32|memory16|intel|lowdisk`: a Mac made up for previews and tests.
     static func fixture(_ environment: [String: String]) -> MacFacts? {
         let gb: UInt64 = 1 << 30
         switch environment["VIOLET_MAC_FIXTURE"] {
         case "supported": return MacFacts(appleSilicon: true, memoryBytes: 64 * gb, freeBytes: 400_000_000_000)
+        case "memory32": return MacFacts(appleSilicon: true, memoryBytes: 32 * gb, freeBytes: 400_000_000_000)
         case "memory16": return MacFacts(appleSilicon: true, memoryBytes: 16 * gb, freeBytes: 400_000_000_000)
         case "intel": return MacFacts(appleSilicon: false, memoryBytes: 32 * gb, freeBytes: 400_000_000_000)
         case "lowdisk": return MacFacts(appleSilicon: true, memoryBytes: 64 * gb, freeBytes: 9_000_000_000)
@@ -179,13 +227,13 @@ enum LocalSupport: Equatable {
     /// Inkling 2 Mini alone takes about 21 GB of memory while it runs; with the voice models and the system beside
     /// it, 32 GB is the least that works.
     static let memoryGB = 32
-    /// About 21.3 decimal GB of model downloads, plus runtime and installer reserve.
+    /// About 21.2 decimal GB of model downloads, plus runtime and installer reserve.
     static let spaceGB = 24
     static let downloadSize = ModelInstallCatalog.downloadSize
 
     static func check(_ mac: MacFacts) -> LocalSupport {
         if !mac.appleSilicon { return .needsAppleSilicon }
-        let have = Int((Double(mac.memoryBytes) / Double(1 << 30)).rounded())
+        let have = MacGuidance.gigabytes(memory: mac.memoryBytes)
         if have < memoryGB { return .needsMemory(haveGB: have) }
         if mac.localInstalled { return .supported }
         if let free = mac.freeBytes, free < Int64(spaceGB) * 1_000_000_000 { return .needsSpace(freeGB: Int(free / 1_000_000_000)) }
@@ -194,16 +242,22 @@ enum LocalSupport: Equatable {
 
     var canInstall: Bool { self == .supported }
 
-    /// The limit in plain words, for under the choice.
-    var limitation: String? {
+    /// chip and memory allow the local models, whatever room the disk has (Settings → Models asks for the room
+    /// each download needs when it is pressed)
+    var canRun: Bool {
         switch self {
-        case .supported: return nil
-        case .needsAppleSilicon: return "Local models need a Mac with Apple silicon. ChatGPT works on this one."
-        case .needsMemory(let have):
-            return "Local models need \(Self.memoryGB) GB of memory. This Mac has \(have) GB, so ChatGPT is the way to chat here."
-        case .needsSpace(let free):
-            return "Local models need \(Self.spaceGB) GB free. This Mac has \(free) GB. Free some space, or use ChatGPT."
+        case .supported, .needsSpace: return true
+        case .needsAppleSilicon, .needsMemory: return false
         }
+    }
+}
+
+extension LocalModelFailure.Mac {
+    /// This Mac, for the advice in a failure message: its memory as LocalSupport counts it, against the
+    /// floor LocalSupport already knows. Below that floor "quit other apps" cannot help and is not said.
+    static func here(chatGPTConnected: Bool, memoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory) -> Self {
+        Self(memoryGB: MacGuidance.gigabytes(memory: memoryBytes), floorGB: LocalSupport.memoryGB,
+             chatGPTConnected: chatGPTConnected)
     }
 }
 
@@ -225,12 +279,19 @@ enum ChatGPTState: Equatable {
     var signedIn: Bool { if case .signedIn = self { return true } else { return false } }
 }
 
-/// The choice screen: what can be chosen, what the one button says, and the one line under the choices.
+/// The choice screen: what can be chosen, what the one button says, and the one line under the choices. Its
+/// sentences are MacGuidance's.
 struct OnboardingScreen: Equatable {
     var support: LocalSupport
     var chatGPT: ChatGPTState
     var pick: ModelPath?
     var localInstalled = false
+    /// this Mac's memory (0: not known)
+    var memoryGB = 0
+
+    var guidance: MacGuidance {
+        MacGuidance(support: support, memoryGB: memoryGB, installed: localInstalled, chatGPT: chatGPT)
+    }
 
     enum Primary: Equatable { case go, connect, cancel }
 
@@ -252,19 +313,13 @@ struct OnboardingScreen: Equatable {
         return [ModelPath.both, .chatGPT, .local].first(where: screen.available)
     }
 
-    func line(for path: ModelPath) -> String {
-        switch path {
-        case .local:
-            return localInstalled ? "Runs on this Mac. Private, no account. Already installed."
-                                  : "Runs on this Mac. Private, no account. A \(LocalSupport.downloadSize) download."
-        case .chatGPT:
-            if case .signedIn(let name) = chatGPT { return name.map { "Connected as \($0)." } ?? "Connected." }
-            return "Uses your ChatGPT plan. Ready as soon as you sign in."
-        case .both:
-            return localInstalled ? "ChatGPT for the harder turns, local models for the rest."
-                                  : "ChatGPT now. Local joins when its download finishes."
-        }
-    }
+    /// a tile's second line: its verdict for this Mac
+    func line(for path: ModelPath) -> String { guidance.tileLine(path) }
+
+    /// under the Local choice: what Local or Both downloads, with sizes (there whatever is chosen, so nothing moves)
+    var installList: [String] { guidance.installList }
+    /// the choice that stands downloads it
+    var downloadsList: Bool { guidance.downloads(for: pick) }
 
     var primary: Primary {
         if chatGPT == .waiting { return .cancel }
@@ -274,7 +329,8 @@ struct OnboardingScreen: Equatable {
 
     var primaryTitle: String {
         switch primary {
-        case .go: return "Continue"
+        // nothing can be chosen: the app still opens, to pair a phone and to set a model up later
+        case .go: return pick == nil ? "Continue anyway" : "Continue"
         case .connect: return "Connect ChatGPT"
         case .cancel: return "Cancel"
         }
@@ -286,17 +342,14 @@ struct OnboardingScreen: Equatable {
         var busy = false
     }
 
-    /// The one line under the choices: the sign-in while it is open, what went wrong with it, or this Mac's limit.
-    var message: Message? {
+    /// The one line under the choices, always filled: the sign-in while it is open, what went wrong with it, or
+    /// what you get with the choice that stands.
+    var message: Message {
         switch chatGPT {
         case .waiting: return Message(text: "Finish signing in to ChatGPT in your browser, then come back here.", busy: true)
         case .didNotFinish: return Message(text: "Sign-in didn’t finish. Try again.", problem: true)
-        case .unavailable:
-            let local = support.limitation.map { " " + $0 } ?? ""
-            return Message(text: "ChatGPT can’t connect from this copy of Violet Agent." + local)
-        default: break
+        default: return Message(text: guidance.summary(for: pick))
         }
-        return support.limitation.map { Message(text: $0) }
     }
 
     /// A way into the app when the only path left needs something the user may not have now.
@@ -314,6 +367,186 @@ struct OnboardingScreen: Equatable {
     var primaryEnabled: Bool { !(primary == .connect && chatGPT == .unknown) }
 }
 
+// MARK: the setup screen: Voice and Brain
+
+/// The first-run screen: Voice on the left, the brain on the right (Inkling on this Mac, ChatGPT under it), a total
+/// download at the bottom. What can be ticked, what each tick installs, and when Continue opens the app.
+struct SetupPlan: Equatable {
+    var mac: MacFacts
+    var chatGPT: ChatGPTState
+    /// the owner's ticks; `defaults(for:)` gives the first ones
+    var voice: Bool
+    var inkling: Bool
+    /// ChatGPT or Both picked in the Brain column
+    var chatGPTPicked: Bool = false
+
+    /// The Brain column: a straight choice of three.
+    enum Brain: String, Codable, Equatable {
+        case inkling, chatGPT, both, unselected
+        static let choices: [Brain] = [.inkling, .chatGPT, .both]
+    }
+    var brain: Brain {
+        if inklingOn { return chatGPTPicked ? .both : .inkling }
+        return chatGPTPicked ? .chatGPT : .unselected
+    }
+    mutating func pick(_ choice: Brain) {
+        inkling = choice == .inkling || choice == .both
+        chatGPTPicked = choice == .chatGPT || choice == .both
+    }
+
+    enum Fit: Equatable {
+        case fits
+        case installed
+        /// the plain reason it cannot be had here
+        case no(String)
+        var ok: Bool { if case .no = self { return false } else { return true } }
+    }
+
+    /// Speech alone: its files and the installer's reserve.
+    static let speechRoomBytes = ModelInstallCatalog.estimatedSpeechBytes + MacGuidance.reserveBytes
+    /// each card's own weights; the Python environment both start from is counted once, in the total
+    static let voiceSize = MacGuidance.size(ModelInstallCatalog.estimatedSpeechWeightsBytes)
+    static let inklingSize = MacGuidance.size(ModelInstallCatalog.estimatedInklingBytes)
+
+    private static func gb(_ bytes: Int64) -> Int { Int(bytes / 1_000_000_000) }
+
+    var voiceFit: Fit {
+        if !mac.appleSilicon { return .no("Needs a Mac with Apple silicon.") }
+        if mac.localInstalled { return .installed }
+        if let free = mac.freeBytes, free < Self.speechRoomBytes {
+            let need = Int((Double(Self.speechRoomBytes) / 1_000_000_000).rounded(.up))
+            return .no("Needs \(need) GB of free disk space. This Mac has \(Self.gb(free)) GB free.")
+        }
+        return .fits
+    }
+
+    var inklingFit: Fit {
+        switch LocalSupport.check(mac) {
+        case .supported: return mac.localInstalled ? .installed : .fits
+        case .needsAppleSilicon: return .no("Needs a Mac with Apple silicon.")
+        case .needsMemory(let have): return .no("Needs \(LocalSupport.memoryGB) GB of memory. This Mac has \(have) GB.")
+        case .needsSpace(let free): return .no("Needs \(LocalSupport.spaceGB) GB of free disk space. This Mac has \(free) GB free.")
+        }
+    }
+
+    /// The first ticks: each on where it fits.
+    static func defaults(mac: MacFacts, chatGPT: ChatGPTState) -> SetupPlan {
+        var plan = SetupPlan(mac: mac, chatGPT: chatGPT, voice: false, inkling: false)
+        plan.voice = plan.voiceFit.ok
+        plan.inkling = plan.inklingFit.ok
+        plan.chatGPTPicked = !plan.inkling
+        return plan
+    }
+
+    /// Inkling as it stands: ticked and possible here.
+    var inklingOn: Bool { inkling && inklingFit.ok }
+    var voiceOn: Bool { voice && voiceFit.ok }
+
+    /// What Continue downloads. Nothing of Voice when it is unticked; nothing already on this Mac.
+    var installs: Set<ModelInstallUnit> {
+        if mac.localInstalled { return [] }
+        var units: Set<ModelInstallUnit> = []
+        if voiceOn { units.insert(.speechStack) }
+        if inklingOn { units.insert(.inkling) }
+        return units
+    }
+
+    /// The weights of each pick, and the Python environment once when either is picked.
+    /// How the setup's picks reach the installer: both through the one queue (Speech, then Inkling), each alone by
+    /// itself. Inkling alone brings the Python environment and no speech weights.
+    enum InstallRequest: Equatable { case none, both, one(String) }
+    static func installRequest(_ units: Set<ModelInstallUnit>) -> InstallRequest {
+        switch (units.contains(.speechStack), units.contains(.inkling)) {
+        case (true, true): return .both
+        case (true, false): return .one("voice-vad")
+        case (false, true): return .one("inkling-llm")
+        case (false, false): return .none
+        }
+    }
+
+    var totalBytes: Int64 {
+        guard !installs.isEmpty else { return 0 }
+        return ModelInstallCatalog.estimatedEnvironmentBytes
+            + (installs.contains(.speechStack) ? ModelInstallCatalog.estimatedSpeechWeightsBytes : 0)
+            + (installs.contains(.inkling) ? ModelInstallCatalog.estimatedInklingBytes : 0)
+    }
+    var totalLine: String {
+        installs.isEmpty ? "Nothing to download" : "Total download: \(MacGuidance.size(totalBytes))"
+    }
+
+    /// What answers: kept as the record's path, which the rest of the app reads.
+    var path: ModelPath? {
+        switch brain {
+        case .inkling: return .local
+        case .chatGPT: return chatGPT.signedIn ? .chatGPT : nil
+        case .both: return chatGPT.signedIn ? .both : nil
+        case .unselected: return nil
+        }
+    }
+
+    enum Next { case disabled, signIn, finish }
+    var next: Next {
+        guard brain != .unselected, chatGPT != .waiting else { return .disabled }
+        if !chatGPTPicked || chatGPT.signedIn { return .finish }
+        return chatGPT == .unavailable ? .disabled : .signIn
+    }
+    var canContinue: Bool { next != .disabled }
+    var setupLater: Bool { !inklingFit.ok && chatGPT == .unavailable }
+
+    // the screen's words
+    static let title = "Construct Violet"
+    static let subtitle = "Violet uses your Mac to power its voice and chat."
+    static let voiceTitle = "Local"
+    static let voiceWhat = "Fast, local, real-time voice."
+    static let inklingWhat = "Local voice and text."
+    /// the speech models Voice downloads, and what each does
+    static let speechModels: [(name: String, does: String)] = [
+        ("Silero VAD", "hears when you speak"),
+        ("Nemotron Streaming ASR", "writes down what you say as you say it"),
+        ("Parakeet TDT", "checks the whole sentence when you finish"),
+        ("Smart-Turn", "knows when you stop talking"),
+        ("Phonon TTS", "speaks the answer"),
+    ]
+
+    /// Said only when something is wrong: why it doesn't fit (nil when it fits or is already here).
+    func fitProblem(_ fit: Fit) -> String? {
+        if case .no(let why) = fit { return why }
+        return nil
+    }
+
+    func fitLine(_ fit: Fit) -> String {
+        switch fit {
+        case .fits: return "Fits on this Mac."
+        case .installed: return "Already on this Mac."
+        case .no(let why): return why
+        }
+    }
+
+    static let chatGPTWhat = "ChatGPT voice and text."
+    static let bothWhat = "Local Inkling by default, ChatGPT for harder tasks."
+
+    var chatGPTLine: String {
+        switch chatGPT {
+        case .unavailable: return "This copy of Violet Agent can’t connect to ChatGPT."
+        case .signedIn(let who): return who.map { "Connected as \($0)." } ?? "Connected."
+        case .waiting: return "Finish signing in with your browser."
+        case .didNotFinish: return "Sign-in didn’t finish. Try again."
+        case .unknown, .signedOut: return "Uses your ChatGPT plan."
+        }
+    }
+
+    enum ChatGPTButton: Equatable { case signIn, cancel, none }
+    var chatGPTButton: ChatGPTButton {
+        switch chatGPT {
+        case .unavailable, .signedIn: return .none
+        case .waiting: return .cancel
+        case .signedOut, .didNotFinish, .unknown: return .signIn
+        }
+    }
+    /// the same words as the ChatGPT button in Settings → Models
+    var chatGPTButtonTitle: String { chatGPTButton == .cancel ? "Cancel" : chatGPT == .didNotFinish ? "Try again" : "Connect ChatGPT" }
+}
+
 // MARK: the sidebar's word on the local models
 
 /// What the sidebar says about the local models, above Settings. It only ever opens Settings → Models, where the
@@ -324,9 +557,10 @@ enum LocalModelsBadge: Equatable {
     case working(percent: Int?, step: String)
     case paused
     case failed
-    /// all here, and nothing paired to chat through yet
+    case inklingFailed
+    /// Installed and idle.
     case installed
-    /// all here, and the local chat is starting for the paired phone
+    /// all here, and the local chat is starting: for the paired phone, or on this Mac
     case starting
     case ready
 
@@ -369,7 +603,7 @@ enum LocalModelsBadge: Equatable {
         return measured ? min(1, have / total) : nil
     }
 
-    static func from(snapshot: ModelInstallSnapshot, record: OnboardingRecord, hasPhone: Bool, localChatRunning: Bool) -> LocalModelsBadge {
+    static func from(snapshot: ModelInstallSnapshot, record: OnboardingRecord, inkling: LocalModelState, startFailed: Bool = false) -> LocalModelsBadge {
         let group = snapshot.localVoiceGroup
         // anything arriving or broken shows, whoever started it and wherever
         if snapshot.activeUnit != nil || !snapshot.queuedUnits.isEmpty || group.phase.isActive {
@@ -377,27 +611,36 @@ enum LocalModelsBadge: Equatable {
             let percent = group.phase == .downloading ? overall(snapshot).map { Int(($0 * 100).rounded()) } : nil
             return .working(percent: percent, step: step)
         }
-        if case .failed = group.phase { return .failed }
-        if group.phase == .cancelled { return .paused }
+        // Older versions paused the entire setup after removing Speech. If only
+        // Inkling remains, report its actual state. A cancelled transfer still
+        // has its own phase and must continue to offer Resume.
+        let brain = snapshot.state(for: "inkling-llm")?.phase ?? .idle
+        let removedSpeech = record.localPaused && brain.isTerminalReady &&
+            ModelInstallUnit.speechStack.modelIDs.allSatisfy { (snapshot.state(for: $0)?.phase ?? .idle) == .idle }
+        let phase = record.voice == false || (removedSpeech && group.phase == .idle) ? brain : group.phase
+        if case .failed = phase { return .failed }
+        if phase == .cancelled { return .paused }
         // the rest is only for someone who chose the local models at setup
         guard record.done, record.path?.wantsLocal == true else { return .hidden }
-        guard group.phase.isTerminalReady else { return .paused }
-        // ready is said only when something can be said to it: the local chat runs through a paired phone or the emulator
-        if hasPhone, localChatRunning || group.phase == .readyToUse { return record.acknowledged >= 2 ? .hidden : .ready }
-        if hasPhone { return record.acknowledged >= 2 ? .hidden : .starting }
+        guard phase.isTerminalReady else { return .paused }
+        // A paired phone or a ChatGPT conversation says nothing about local startup.
+        if inkling == .running || inkling == .ready { return record.acknowledged >= 2 ? .hidden : .ready }
+        if inkling == .starting { return .starting }
+        if startFailed { return .inklingFailed }
         return record.acknowledged >= 1 ? .hidden : .installed
     }
 
     var title: String {
         switch self {
         case .ready: return "Local chat is ready"
+        case .inklingFailed: return "Inkling couldn’t start"
         default: return "Local models"
         }
     }
 
     var trailing: String? {
         switch self {
-        case .hidden, .ready: return nil
+        case .hidden, .ready, .inklingFailed: return nil
         case .working(let percent, let step): return percent.map { "\($0)%" } ?? step
         case .paused: return "Paused"
         case .failed: return "Needs you"
@@ -408,7 +651,7 @@ enum LocalModelsBadge: Equatable {
 
     var help: String {
         switch self {
-        case .installed: return "Local chat starts when your Violet or the emulator connects"
+        case .installed: return MacLocalModels.installedOnThisMac
         case .ready: return "Your agent now answers on this Mac"
         default: return "Open Settings → Models"
         }
@@ -428,6 +671,7 @@ enum LocalModelsBadge: Equatable {
         switch self {
         case .installed: return "Local models installed"
         case .ready: return "Local chat is ready"
+        case .inklingFailed: return "Inkling couldn’t start. Open Settings, Models for details."
         case .failed: return "The local models download needs you"
         default: return nil
         }
@@ -437,7 +681,6 @@ enum LocalModelsBadge: Equatable {
 /// What stands in the chat's place while the local models are the only path and cannot answer yet.
 enum LocalWait {
     static let downloading = "Local models are still downloading."
-    static let needsPhone = "Local chat runs through your Violet. Pair it, or start the emulator."
     static let starting = "Local chat is starting. You can type now and send when it’s ready."
     static let seeProgress = "See progress"
     static let paused = "The local models download is paused."
@@ -451,7 +694,20 @@ enum LocalWait {
         if case .failed = group.phase { return (stopped, openModels) }
         return (paused, openModels)
     }
-    static let startEmulator = "Start the emulator"
+
+    /// Whether a phone on the local backend whose speech models are missing starts their download by
+    /// itself. Not for Bro, not when ChatGPT alone was chosen at setup, and not once the user stopped the
+    /// download or removed Speech: then only Install in Settings → Models starts it again.
+    /// Whether the local backend starts its voice server (and the speech daemon under it) beside Inkling.
+    static func startsLocalVoice(record: OnboardingRecord?, chatGPTVoice: Bool) -> Bool {
+        chatGPTVoice || record?.voice != false
+    }
+
+    static func downloadsForPhone(record: OnboardingRecord?, setupEnabled: Bool, bro: Bool) -> Bool {
+        guard setupEnabled, !bro else { return false }
+        // Voice unticked at setup: a phone's or the emulator's local backend never fetches the speech weights by itself
+        return record?.path != .chatGPT && record?.localPaused != true && record?.voice != false
+    }
 
     /// Whether a launch takes the local download up again by itself: chosen at setup, not all here, not paused by
     /// the user, nothing arriving already, and this Mac able to run them.
@@ -463,35 +719,14 @@ enum LocalWait {
         // says so itself when the rest does not fit
         case .supported, .needsSpace: break
         }
-        let group = snapshot.localVoiceGroup
-        return !group.phase.isTerminalReady && snapshot.activeUnit == nil && snapshot.queuedUnits.isEmpty
-    }
-}
-
-// MARK: a newly paired phone's one chat
-
-/// Where the user is when the chat becomes ready.
-enum ShellSpot: Equatable { case violetTab, chatHome, elsewhere }
-
-enum NewChatRule {
-    enum Step: Equatable {
-        case nothing
-        /// the chat cannot answer yet (or the agent is in the middle of something): the phone keeps its claim
-        case wait
-        /// start the new chat; open it only where that does not take the user from what they are reading
-        case create(open: Bool)
+        return !resumeUnits(record: record, snapshot: snapshot).isEmpty
+            && snapshot.activeUnit == nil && snapshot.queuedUnits.isEmpty
     }
 
-    /// A phone gets its one new chat when its key was never saved before, it is a phone in the hand (the emulator
-    /// pairs itself in the middle of a build), and it has not had one.
-    static func owes(known: [String], greeted: [String], incoming: String, emulator: Bool) -> Bool {
-        !emulator && !known.contains(incoming) && !greeted.contains(incoming)
-    }
-
-    static func step(pending: String?, shown: String?, chatReady: Bool, busy: Bool, spot: ShellSpot) -> Step {
-        guard let pending, pending == shown else { return .nothing }
-        guard chatReady, !busy else { return .wait }
-        return .create(open: spot != .elsewhere)
+    /// What a resume carries on with: only what setup asked for (Voice unticked: Inkling alone), and not here yet.
+    static func resumeUnits(record: OnboardingRecord, snapshot: ModelInstallSnapshot) -> Set<ModelInstallUnit> {
+        let wanted: Set<ModelInstallUnit> = record.voice == false ? [.inkling] : Set(ModelInstallUnit.allCases)
+        return wanted.filter { unit in !unit.modelIDs.allSatisfy { snapshot.byModelID[$0]?.phase.isTerminalReady == true } }
     }
 }
 

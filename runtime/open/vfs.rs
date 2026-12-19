@@ -209,6 +209,10 @@ mod bridged {
         pub fn list(&self, path: &str) -> Vec<(String, bool)> {
             self.list_as(&Who::RUNTIME, path)
         }
+        /// At most `len` bytes of a file from `offset` (fileops.rs `read_at` on AArch32).
+        pub fn read_at(&self, path: &str, offset: u64, len: usize) -> Option<Vec<u8>> {
+            self.read_at_as(&Who::RUNTIME, path, offset, len)
+        }
         pub fn with<R>(&self, path: &str, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
             if bridged(path) {
                 return data::read(&Who::RUNTIME, path).map(|d| f(&d));

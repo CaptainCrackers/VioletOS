@@ -4,30 +4,152 @@
 // stop; the microphone key is the only control. In voice chat the composer is the voice: what you say appears in it
 // as you say it, and its row holds mute, what the agent is doing, and end.
 import AppKit
+import PhotosUI
+import UniformTypeIdentifiers
+import ImageIO
 import SwiftUI
 
 /// How far text sits in from the composer's edge; the conversation's text sits the same distance in from the column.
 let textInset: CGFloat = 18
 
+/// What is being written in a composer. It is an object, not a value in the view tree, so a keystroke redraws the
+/// composer (and the home ring, which pulses with it) and nothing else: every other view only holds the reference.
+final class DraftStore: ObservableObject {
+    @Published var text = ""
+
+    /// Puts words in the composer for the owner to read and send. What was already being written there is kept:
+    /// they go on a line of their own under it.
+    func add(_ words: String) {
+        // already waiting there (the key was pressed twice): not said twice
+        guard !text.contains(words) else { return }
+        text = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? words : text + "\n" + words
+    }
+
+    /// for a chat that can only be read: it has no composer, and what is written here is not kept
+    static let unused = DraftStore()
+}
+
+/// The system's own editor of the text field being typed in. A field that is given the focus selects all it holds,
+/// and a key handler only sees the whole text: the caret and the selection are the editor's.
+enum FieldEditor {
+    /// the editor at work on `text`, in whichever of the app's windows has it
+    private static func of(_ text: String) -> NSTextView? {
+        NSApp.windows.lazy.compactMap { $0.firstResponder as? NSTextView }.first { $0.string == text }
+    }
+
+    /// A draft that was given the focus is all selected, so the next key would replace it: the caret goes to its
+    /// end instead. A selection you made yourself (part of the text) is left alone.
+    static func caretToEnd(of text: String) {
+        guard !text.isEmpty else { return }
+        DispatchQueue.main.async {
+            guard let editor = of(text) else { return }
+            let all = (text as NSString).length
+            if editor.selectedRange() == NSRange(location: 0, length: all) {
+                editor.setSelectedRange(NSRange(location: all, length: 0))
+            }
+        }
+    }
+
+    /// A new line where the caret is (over what is selected); false when no editor holds `text`.
+    static func newLine(in text: String) -> Bool {
+        guard let editor = of(text) else { return false }
+        editor.insertText("\n", replacementRange: editor.selectedRange())
+        return true
+    }
+}
+
+/// Draw inside the conversation so macOS cannot flip a popover below the window.
+struct AttachmentTarget: PreferenceKey {
+    struct Target {
+        let bounds: Anchor<CGRect>
+        let dismiss: () -> Void
+        let photos: () -> Void
+        let files: () -> Void
+    }
+    static var defaultValue: Target? { nil }
+    static func reduce(value: inout Target?, nextValue: () -> Target?) {
+        if let next = nextValue() { value = next }
+    }
+}
+
+struct AttachmentChoices: View {
+    let target: AttachmentTarget.Target
+    var body: some View {
+        GeometryReader { geo in
+            let button = geo[target.bounds]
+            Color.clear.contentShape(Rectangle()).onTapGesture(perform: target.dismiss)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                option("Photos", icon: "photo.on.rectangle", action: target.photos)
+                option("Files", icon: "folder", action: target.files)
+            }
+            .buttonStyle(SidebarRow())
+            .padding(6).frame(width: 168)
+            .background(Violet.ground, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).strokeBorder(Violet.line))
+            .shadow(color: .black.opacity(0.14), radius: 14, y: 4)
+            .fixedSize()
+            .frame(height: max(0, button.minY - 8), alignment: .bottom)
+            .offset(x: max(8, min(button.minX, geo.size.width - 176)))
+            .onExitCommand(perform: target.dismiss)
+            .accessibilityIdentifier("composer.attachment_options")
+        }
+    }
+
+    private func option(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Image(systemName: icon).frame(width: 18)
+                Text(title)
+            }
+            .font(Violet.text(14)).foregroundStyle(Violet.ink)
+            .padding(.horizontal, 10)
+            .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+    }
+}
+
 struct Composer: View {
     let state: ConversationState
     var acceptsDraftWhileStarting: Bool = true
-    @Binding var draft: String
+    @ObservedObject var draft: DraftStore
     var focused: FocusState<Bool>.Binding
     @ObservedObject var dictation: Dictation
     @ObservedObject var voice: VoiceChat
     @Binding var files: [URL]
     @State private var dropping = false
+    @State private var choosing = false
+    @State private var photoPicker = false
+    @State private var photos: [PhotosPickerItem] = []
+    @State private var attachmentError: String?
+    @State private var importing = 0
+    private var allowsFiles: Bool { !state.readOnly && !voice.on && (state.canCompose || acceptsDraftWhileStarting) }
     let send: () -> Void
     let queue: () -> Void
     let pickModel: (String) -> Void
     let addModel: () -> Void
     let toggleDictation: () -> Void
+    /// stops the reply being written; with an empty composer the send key becomes Stop
+    var stop: (() -> Void)? = nil
+    /// said beside the files added to a message (a chat that reads only what is added to it)
+    var fileNote: String? = nil
+    /// an earlier chat's page: live voice takes this chat up first, so what is said lands in it
+    var takeUp: (() -> Void)? = nil
 
-    private var empty: Bool { draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && files.isEmpty }
+    private var empty: Bool { draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && files.isEmpty }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
+            if importing > 0 {
+                Label("Adding files…", systemImage: "paperclip").font(Violet.text(12))
+            }
+            if let attachmentError {
+                HStack {
+                    Text(attachmentError).foregroundStyle(Violet.problemInk)
+                    Button("Dismiss") { self.attachmentError = nil }.buttonStyle(.plain)
+                }.font(Violet.text(12))
+            }
             if !files.isEmpty {
                 ScrollView(.horizontal) {
                     HStack(spacing: 6) {
@@ -37,6 +159,11 @@ struct Composer: View {
                 }
                 .scrollIndicators(.never)
                 .transition(.resolve)
+                if let fileNote {
+                    Text(fileNote).font(Violet.text(11)).foregroundStyle(Violet.inkSoft)
+                        .padding(.horizontal, textInset).transition(.resolve)
+                        .accessibilityIdentifier("composer.file_note")
+                }
             }
             ZStack(alignment: .topLeading) {
                 if voice.on {
@@ -50,7 +177,7 @@ struct Composer: View {
                         .contentShape(Rectangle())
                         .onTapGesture { voice.interrupt() }
                 }
-                TextField("", text: $draft,
+                TextField("", text: $draft.text,
                           prompt: Text(dictation.listening ? "Listening" : "").italic(dictation.listening),
                           axis: .vertical)
                     .textFieldStyle(.plain)
@@ -61,13 +188,16 @@ struct Composer: View {
                     .foregroundStyle(dictation.listening ? Violet.inkSoft : Violet.ink)
                     .lineLimit(1...10)
                     .focused(focused)
-                    .disabled((!state.canCompose && !acceptsDraftWhileStarting) || voice.on)
+                    .onDrop(of: [.fileURL, .image], isTargeted: $dropping, perform: receiveDrop)
+                    .disabled((!state.canCompose && !acceptsDraftWhileStarting) || voice.on || voice.joining)
                     .opacity(voice.on ? 0 : 1)
                     // Return sends (or visibly explains why sending is blocked while preserving the draft);
                     // Cmd-Return queues it for when the agent is done; Shift-Return starts a new line.
                     .onKeyPress(.return, phases: .down) { press in
+                        if importing > 0 { return .handled }
                         if press.modifiers.contains(.shift) || press.modifiers.contains(.option) {
-                            draft.append("\n")
+                            // where the caret is, not at the end
+                            if !FieldEditor.newLine(in: draft.text) { draft.text.append("\n") }
                         } else if press.modifiers.contains(.command) {
                             queue()
                         } else {
@@ -91,19 +221,31 @@ struct Composer: View {
         }
         // 12 all round: the round keys sit concentric in the composer's corners (16 + 12 = 28)
         .padding(12)
-        // files dropped on the composer are added, as + does
-        .dropDestination(for: URL.self) { urls, _ in
-            let new = urls.filter { $0.isFileURL && !files.contains($0) }
-            guard !new.isEmpty, state.canCompose else { return false }
-            withAnimation(Violet.spring) { files.append(contentsOf: new) }
-            return true
-        } isTargeted: { over in withAnimation(Violet.hover) { dropping = over } }
+        .contentShape(Rectangle())
+        .onDrop(of: [.fileURL, .image], isTargeted: $dropping, perform: receiveDrop)
+        .photosPicker(isPresented: $photoPicker, selection: $photos, matching: .images)
+        .onChange(of: photos) { _, selection in
+            guard !selection.isEmpty else { return }
+            photos = []
+            attachmentError = nil
+            importing += 1
+            Task { @MainActor in
+                defer { importing -= 1 }
+                for photo in selection {
+                    do {
+                        guard let data = try await photo.loadTransferable(type: Data.self) else { throw CocoaError(.fileReadUnknown) }
+                        add([try await ComposerImport.saveImage(data)])
+                    } catch { attachmentError = "A photo could not be added. Try exporting it to Files." }
+                }
+            }
+        }
         .overlay(RoundedRectangle(cornerRadius: Violet.composer, style: .continuous)
             .strokeBorder(Violet.ink.opacity(dropping ? 0.5 : 0), style: StrokeStyle(lineWidth: 1.5, dash: [5, 4])))
         // Esc stops dictation or voice chat
         .onExitCommand {
-            if dictation.listening { withAnimation(Violet.spring) { dictation.stop() } }
-            else if voice.on { voice.end() }
+            if choosing { choosing = false }
+            else if dictation.listening { withAnimation(Violet.spring) { dictation.stop() } }
+            else if voice.on || voice.joining { voice.end() }
         }
         .background(RoundedRectangle(cornerRadius: Violet.composer, style: .continuous).fill(Violet.raised))
         .glass(radius: Violet.composer)
@@ -111,6 +253,10 @@ struct Composer: View {
         .shadow(color: .black.opacity(Look.current == .liquid ? 0.05 : 0), radius: 12)
         .contentShape(Rectangle())
         .onTapGesture { focused.wrappedValue = true }
+        // coming back to a draft (another page and back, Try again): the caret stands at its end, so typing goes
+        // on with it
+        .onChange(of: focused.wrappedValue) { _, now in if now { FieldEditor.caretToEnd(of: draft.text) } }
+        .onAppear { FieldEditor.caretToEnd(of: draft.text) }
         .animation(Violet.spring, value: files)
     }
 
@@ -118,19 +264,26 @@ struct Composer: View {
 
     private var keys: some View {
         HStack(spacing: 8) {
-            Menu {
-                Button("Photos and files…", systemImage: "paperclip") { pickFiles() }
-            } label: {
+            Button { choosing.toggle() } label: {
                 Image(systemName: "plus").font(.system(size: 14, weight: .medium)).frame(width: 32, height: 32)
             }
-            .menuStyle(.button)
             .buttonStyle(RoundKey(dark: false))
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .disabled(!state.canCompose || voice.on)
+            .disabled(!allowsFiles)
+            .anchorPreference(key: AttachmentTarget.self, value: .bounds) { bounds in
+                guard choosing && allowsFiles else { return nil }
+                return .init(bounds: bounds, dismiss: { choosing = false }, photos: {
+                    choosing = false
+                    DispatchQueue.main.async { photoPicker = true }
+                }, files: {
+                    choosing = false
+                    DispatchQueue.main.async { pickFiles() }
+                })
+            }
+            .onChange(of: choosing) { _, shown in if !shown { focused.wrappedValue = true } }
             .help("Add photos and files")
             .accessibilityIdentifier("composer.attach")
-            Spacer(minLength: 8)
+            voiceStatus
+            Spacer(minLength: 0)
             ModelPill(models: state.models, choices: state.modelOptions, inChat: !state.items.isEmpty, pick: pickModel, add: addModel)
                 .accessibilityIdentifier("composer.model_pill")
             if let thinking = state.thinking { ThinkingKey(thinking: thinking).transition(.opacity).accessibilityIdentifier("composer.thinking_pill") }
@@ -143,24 +296,77 @@ struct Composer: View {
                 }
             }
             .buttonStyle(MicKey(on: dictation.listening))
-            .disabled(!state.canCompose)
+            .disabled(!state.canCompose || voice.joining)
             .help(dictation.listening ? "Stop dictating" : "Dictate")
             .accessibilityLabel(dictation.listening ? "Stop dictating" : "Dictate")
             .accessibilityIdentifier("composer.dictate")
             // voice chat while the composer is empty; send as soon as there is something to send
-            Button {
-                if empty { voice.start() } else { send() }
-            } label: {
-                // voice chat wears the same five bars as dictation; send is an arrow
-                if empty { VoiceBars().transition(.opacity) } else { Image(systemName: "arrow.up").transition(.opacity) }
+            if voice.joining {
+                Button { voice.end() } label: {
+                    VoiceJoinSpinner()
+                }
+                .buttonStyle(ActionKey(tone: .live))
+                .accessibilityLabel("Connecting to voice chat. Cancel")
+                .accessibilityIdentifier("composer.voice.joining")
+                .help("Connecting to voice chat… Click to cancel")
+            } else if empty && stop == nil && voice.availability != .ready {
+                // Keep model, mic, and Send at fixed coordinates even with voice off.
+                Image(systemName: "arrow.up").font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(Violet.inkFaint)
+                    .frame(width: 32, height: 32)
+                    .background(Violet.round.fill(Violet.fill))
+                    .accessibilityHidden(true)
+            } else {
+                Button {
+                    VoiceChat.log("key: empty=\(empty) stop=\(stop != nil) canCompose=\(state.canCompose) dictating=\(dictation.listening)")
+                    if empty, let stop { stop() } else if empty { takeUp?(); voice.start() } else { send() }
+                } label: {
+                    // voice chat wears the same five bars as dictation; send is an arrow; a reply being written, a square
+                    if empty, stop != nil { Image(systemName: "stop.fill").transition(.opacity) }
+                    else if empty { VoiceBars().transition(.opacity) } else { Image(systemName: "arrow.up").transition(.opacity) }
+                }
+                .buttonStyle(ActionKey(tone: empty && stop == nil ? .live : .ink))
+                .disabled(importing > 0 || (empty && stop == nil && (!state.canCompose || dictation.listening)))
+                .help(empty ? (stop != nil ? "Stop the reply" : "Voice chat") : "Send (Return) · queue it for after (⌘Return)")
+                .accessibilityLabel(empty ? (stop != nil ? "Stop the reply" : "Voice chat") : "Send")
+                .accessibilityIdentifier("composer.send")
+                .accessibilityValue(empty ? (stop != nil ? "stop" : "voice") : "send")
+                .animation(Violet.spring, value: empty)
             }
-            .buttonStyle(ActionKey(tone: empty ? .live : .ink))
-            .disabled(empty && (!state.canCompose || dictation.listening))
-            .help(empty ? "Voice chat" : "Send (Return) · queue it for after (⌘Return)")
-            .accessibilityLabel(empty ? "Voice chat" : "Send")
-            .accessibilityIdentifier("composer.send")
-            .accessibilityValue(empty ? "voice" : "send")
-            .animation(Violet.spring, value: empty)
+        }
+    }
+
+    @ViewBuilder private var voiceStatus: some View {
+        let phase = voice.availability
+        if phase != .off && phase != .ready {
+            let label = phase.rawValue
+            let mark = Group {
+                if phase.busy { ProgressView().controlSize(.small) }
+                else { Image(systemName: phase == .retry ? "arrow.clockwise" : "info.circle") }
+            }.frame(width: 16, height: 16)
+            let badge = ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) {
+                    mark
+                    Text(label).font(Violet.text(12.5).weight(.medium))
+                }.fixedSize()
+                mark
+            }
+            .padding(.horizontal, 5)
+            .frame(height: 32)
+            .foregroundStyle(Violet.inkSoft)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(label)
+            if phase.busy {
+                badge.help(label).accessibilityIdentifier("composer.voice.progress")
+            } else {
+                Button {
+                    if phase == .retry { MacLiveVoice.prewarm(AppDelegate.shared) }
+                    else { ShellRouter.shared.pending = .models }
+                } label: { badge }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("composer.voice.action")
+                .help(phase == .retry ? "Retry voice" : "Open Settings → Models")
+            }
         }
     }
 
@@ -183,7 +389,7 @@ struct Composer: View {
     }
 
     private var voiceLine: String {
-        let said = voice.ears.text
+        let said = voice.said
         if !said.isEmpty && state.items.isEmpty { return said }
         switch voice.phase {
         case .listening: return voice.muted ? "Muted · unmute to talk" : (said.isEmpty ? "Talk to \(state.agentName)" : "Pause when you’re done")
@@ -193,13 +399,58 @@ struct Composer: View {
         }
     }
 
+    private func receiveDrop(_ providers: [NSItemProvider]) -> Bool {
+        guard allowsFiles else { return false }
+        attachmentError = nil
+        importing += 1
+        Task { @MainActor in
+            defer { importing -= 1 }
+            for provider in providers {
+                do { add([try await ComposerImport.receive(provider)]) }
+                catch { attachmentError = "Couldn’t read this item. Try adding it from Files." }
+            }
+        }
+        return !providers.isEmpty
+    }
+
     private func pickFiles() {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
         panel.prompt = "Add"
         guard panel.runModal() == .OK else { return }
-        withAnimation(Violet.spring) { files.append(contentsOf: panel.urls.filter { !files.contains($0) }) }
+        attachmentError = nil
+        add(panel.urls)
+    }
+
+    private func add(_ urls: [URL]) {
+        for url in urls {
+            let file = url.standardizedFileURL
+            guard file.isFileURL, (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+                  FileManager.default.isReadableFile(atPath: file.path) else {
+                attachmentError = "Choose a readable file or photo."
+                continue
+            }
+            if !files.contains(file) { files.append(file) }
+        }
+        focused.wrappedValue = true
+    }
+}
+
+/// Native progress indicators can disappear on a white live key in dark mode.
+private struct VoiceJoinSpinner: View {
+    @State private var rotating = false
+    var body: some View {
+        ZStack {
+            Circle().stroke(Violet.onLive.opacity(0.18), lineWidth: 2)
+            Circle().trim(from: 0, to: 0.68)
+                .stroke(Violet.onLive, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                .rotationEffect(.degrees(rotating ? 270 : -90))
+                .onAppear {
+                    withAnimation(.linear(duration: 0.8).repeatForever(autoreverses: false)) { rotating = true }
+                }
+        }
+        .frame(width: 16, height: 16)
     }
 }
 
@@ -361,7 +612,7 @@ struct ModelMenu: View {
                     }
                     // the chosen provider's models, one step in, opened under it
                     if hasModels, !folded, let choices {
-                        ModelRows(choices: choices, close: close)
+                        ModelChoiceRows(choices: choices, close: close)
                         .padding(.leading, 14)
                         .transition(.opacity.combined(with: .move(edge: .top)))
                     }
@@ -390,7 +641,7 @@ struct ModelMenu: View {
 }
 
 /// The chosen provider's models, what there is to know about them, and when the list was checked.
-private struct ModelRows: View {
+private struct ModelChoiceRows: View {
     let choices: ModelOptions
     let close: () -> Void
     /// more than this many scroll
@@ -607,5 +858,49 @@ struct VoiceBars: View {
             .frame(height: 15)
             .animation(.easeOut(duration: 0.08), value: level)
         }
+    }
+}
+
+// Finder usually vends file URLs. Photos and screenshot drags may supply only image bytes.
+private enum ComposerImport {
+    static func receive(_ provider: NSItemProvider) async throws -> URL {
+        if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
+           let data = try? await bytes(provider, UTType.fileURL.identifier),
+           let url = URL(dataRepresentation: data, relativeTo: nil), url.isFileURL,
+           FileManager.default.isReadableFile(atPath: url.path) { return url }
+        guard let type = provider.registeredTypeIdentifiers.first(where: { UTType($0)?.conforms(to: .image) == true })
+        else { throw CocoaError(.fileReadUnsupportedScheme) }
+        if let data = try? await bytes(provider, type) { return try await saveImage(data) }
+        // Providers such as Photos can vend a short-lived file in place of data.
+        let image: Data = try await withCheckedThrowingContinuation { continuation in
+            provider.loadFileRepresentation(forTypeIdentifier: type) { file, error in
+                guard let file else {
+                    continuation.resume(throwing: error ?? CocoaError(.fileReadUnknown))
+                    return
+                }
+                continuation.resume(with: Result { try Data(contentsOf: file) })
+            }
+        }
+        return try await saveImage(image)
+    }
+
+    private static func bytes(_ provider: NSItemProvider, _ type: String) async throws -> Data {
+        try await withCheckedThrowingContinuation { continuation in
+            provider.loadDataRepresentation(forTypeIdentifier: type) { data, error in
+                if let data { continuation.resume(returning: data) }
+                else { continuation.resume(throwing: error ?? CocoaError(.fileReadUnknown)) }
+            }
+        }
+    }
+
+    static func saveImage(_ data: Data) async throws -> URL {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let type = CGImageSourceGetType(source), let ext = UTType(type as String)?.preferredFilenameExtension
+        else { throw CocoaError(.fileReadCorruptFile) }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Violet-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let url = folder.appendingPathComponent("Photo").appendingPathExtension(ext)
+        try data.write(to: url, options: .atomic)
+        return url
     }
 }

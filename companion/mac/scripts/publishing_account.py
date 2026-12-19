@@ -30,8 +30,8 @@ def publishing_account(run=subprocess.run, gh=None):
             return {"state": "ready", "username": login}
         error = result.stderr.lower()
         if result.returncode == 4 or any(s in error for s in ("http 401", "bad credentials", "gh auth login", "not logged in")):
-            return {"state": "signed-out", "message": "GitHub CLI isn't signed in. Run gh auth login in Terminal."}
-    return {"state": "unavailable", "message": "Could not reach the GitHub account. Try Refresh."}
+            return {"state": "signed-out", "message": "GitHub isn't connected. Connect it in Violet Agent on the Mac: Settings, Models, GitHub."}
+    return {"state": "unavailable", "message": "Could not reach GitHub. Check the internet connection and try again."}
 
 
 if __name__ == "__main__":

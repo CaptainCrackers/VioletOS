@@ -129,6 +129,9 @@ struct ModelResourceContext: Equatable, Sendable {
     var shieldResourcesDirectory: URL?
     var environment: [String: String]
     var ttsRepo: String
+    /// The speech repositories the app downloads (speech_models.json): what Disk counts for the speech
+    /// models is what Remove Speech removes.
+    var speechDownloads: [SpeechModelDownload] = SpeechModelDownloads.standard
 
     // Runtime & process state for RAM attribution
     var inklingInstalled: Bool = false
@@ -303,13 +306,10 @@ final class FileSystemModelDiskScanner: ModelDiskScanner, @unchecked Sendable {
         list.append(("inkling-llm", inklingRoots))
 
         // 2. The 5 speech models: each attributed strictly to its own HuggingFace repo cache directory
-        let speechRepos: [(String, [String])] = [
-            ("voice-vad", ["mlx-community/silero-vad"]),
-            ("voice-asr-stream", ["mlx-community/nemotron-3.5-asr-streaming-0.6b"]),
-            ("voice-asr-final", ["mlx-community/parakeet-tdt-0.6b-v3"]),
-            ("voice-turn", ["mlx-community/smart-turn-v3"]),
-            ("voice-tts", [context.ttsRepo, "gradium/phonon-voices"]),
-        ]
+        let speechRepos: [(String, [String])] = ["voice-vad", "voice-asr-stream", "voice-asr-final", "voice-turn", "voice-tts"].map { id in
+            // VIOLET_TTS names another voice model: Disk counts the one in use.
+            (id, context.speechDownloads.filter { $0.id == id }.map { $0.repo == LocalModelInventory.defaultTTSRepo ? context.ttsRepo : $0.repo })
+        }
         for (modelID, repos) in speechRepos {
             let existing = repos
                 .map { ModelResourceContext.huggingFaceRepoCacheDirectory(repo: $0, hubCache: context.huggingFaceHubCache) }

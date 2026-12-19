@@ -6,7 +6,12 @@ import AppKit
 import Foundation
 
 enum MacAppBuild {
-    struct Result { let ok: Bool; let path: String?; let seconds: Double; let check: String; let error: String }
+    struct Result {
+        let ok: Bool; let path: String?; let seconds: Double; let check: String; let error: String
+        /// the check never ran (its folder or name was refused, or the build tool did not start): `error` says why,
+        /// for the log. Nothing in the app's source can fix it.
+        var couldNotRun = false
+    }
 
     /// a Python new enough for the build tools (hermetic toolchain first, then checkout venv, uv, or Homebrew)
     static var python: String? {
@@ -27,7 +32,7 @@ enum MacAppBuild {
         do {
             cleanName = try CapabilityPathValidator.validateAppName(name)
         } catch {
-            return Result(ok: false, path: nil, seconds: 0, check: "", error: error.localizedDescription)
+            return Result(ok: false, path: nil, seconds: 0, check: "", error: error.localizedDescription, couldNotRun: true)
         }
 
         let (supportDir, effectiveRepo, fallbackRepo) = await MainActor.run {
@@ -43,7 +48,7 @@ enum MacAppBuild {
             )
             validatedFolder = try CapabilityPathValidator.validateWorkspacePath(folder.path, context: ctx)
         } catch {
-            return Result(ok: false, path: nil, seconds: 0, check: "", error: error.localizedDescription)
+            return Result(ok: false, path: nil, seconds: 0, check: "", error: error.localizedDescription, couldNotRun: true)
         }
 
         let fm = FileManager.default
@@ -86,7 +91,7 @@ enum MacAppBuild {
                 p.standardOutput = out
                 p.standardError = out
                 do { try p.run() } catch {
-                    return done.resume(returning: Result(ok: false, path: nil, seconds: 0, check: "", error: error.localizedDescription))
+                    return done.resume(returning: Result(ok: false, path: nil, seconds: 0, check: "", error: error.localizedDescription, couldNotRun: true))
                 }
                 let data = out.fileHandleForReading.readDataToEndOfFile()
                 p.waitUntilExit()

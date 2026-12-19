@@ -116,9 +116,13 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
     static let width = 720, height = 1600
     static let ramSize: off_t = EmulatorRAMInspector.ramSize
 
+    @Published private(set) var previewBuilds = 0
     @Published private(set) var state: State = .off {
         didSet { syncInputChannelAccepting() }
     }
+    /// It runs, but its first set-up with this Mac (its Wi-Fi and the Mac's key) did not finish, so it is not linked
+    /// to this Mac until it is started again. Cleared at each launch.
+    @Published private(set) var setUpFailed = false
     private(set) var frame: CGImage?
     private final class WeakLayer {
         weak var layer: CALayer?
@@ -981,6 +985,12 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
         intentionalRestart = false
     }
 
+    /// Whether its saved set-up is the one made with this Mac key (false: it has none, or one made with another).
+    func isSetUp(forMacKey hex: String) -> Bool {
+        let folder = supportDirectory.appendingPathComponent("emulator", isDirectory: true)
+        return EmulatorProvisioner.loadState(in: folder)?.macPublicKeyHex == hex
+    }
+
     func reboot(accelOverride: EmulatorAccelPolicy? = nil) async throws {
         try await coordinator.lifecycleLane.run {
             try await self.rebootUnlocked(accelOverride: accelOverride)
@@ -1597,6 +1607,7 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
             accelFallbackReason = selection.fallbackReason
             bootMetrics = EmulatorBootMetrics(accel: chosenAccel.rawValue, firstFrameMs: nil, homeStartedMs: nil, bootHealthyMs: nil)
             awaitingProvisioning = needsProvisioning
+            if setUpFailed { setUpFailed = false }
             bootHealthyRecorded = false
             bootStartUptime = .now()
             setBootedOSDigest(launchedOSDigest)
@@ -1764,6 +1775,8 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
                         DispatchQueue.main.async {
                             guard let self, self.currentLaunchGeneration() == gen else { return }
                             self.awaitingProvisioning = false
+                            // said on the build that waits for it and in the panel (BuildHandOff), with the key that restarts it
+                            self.setUpFailed = true
                         }
                     }
                 }
@@ -4527,29 +4540,62 @@ extension Emulator {
             args.append("--offline")
         }
 
+        // The chat wrote what is built here, and can have written the build's own scripts: its builds run under
+        // its lock (ChatLock.lockedBuild), and name a result in their own folders.
+        let locked = try Self.lockedBuild(for: context, command: [pythonPath] + args, python: hermeticPython,
+                                          source: localRepo, own: true, outputs: [], environment: env)
         let res = try await Self.runSubprocess(
-            executableURL: URL(fileURLWithPath: pythonPath),
-            arguments: args,
+            executableURL: URL(fileURLWithPath: locked?.executable ?? pythonPath),
+            arguments: locked?.arguments ?? args,
             currentDirectoryURL: localRepo,
-            environment: env
+            environment: locked?.environment ?? env
         )
-        let parsed = Self.parseLastJSONLine(from: res.stdout)
+        var parsed = Self.parseLastJSONLine(from: res.stdout)
         guard res.exitCode == 0,
-              let parsed,
-              (parsed["ok"] as? Bool) != false,
-              let builtPath = parsed["path"] as? String,
+              (parsed?["ok"] as? Bool) != false,
+              var builtPath = parsed?["path"] as? String,
               !builtPath.isEmpty else {
             let tail = Self.tailSummary(res.stderr.isEmpty ? res.stdout : res.stderr)
             throw CapabilityError.internalError(
                 "Building built-in OS app '\(cleanName)' failed (exit \(res.exitCode))\(tail.isEmpty ? "." : ": \(tail)")"
             )
         }
+        if let locked {
+            guard let produced = locked.lock.produced(builtPath) else { throw CapabilityError.forbidden(ChatLock.buildOutside) }
+            builtPath = produced
+            parsed?["path"] = produced
+        }
+        guard let parsed else { throw CapabilityError.internalError("Building built-in OS app '\(cleanName)' gave no result.") }
 
-        let builtData = try Data(contentsOf: URL(fileURLWithPath: builtPath), options: .mappedIfSafe)
+        // (for the chat, read as any file it names is: not through a link put there after the check)
+        let builtData = locked == nil
+            ? try Data(contentsOf: URL(fileURLWithPath: builtPath), options: .mappedIfSafe)
+            : try CapabilityPathValidator.readValidatedFile(at: builtPath, maxBytes: 128 * 1024 * 1024,
+                                                            context: context.pathValidatorContext, label: "built app")
         if arch == "aarch64" {
             try EmulatorCPIO.validateAArch64ELF(builtData)
         }
         return try Self.encodeCapabilityJSONObject(parsed)
+    }
+
+    /// A build the chat asked for (typed or spoken), as it is started under the chat's lock; nil for the app's own
+    /// builds and the builder's, which run as before. Without the app's own toolchain and Codex there is no
+    /// locked build, and the chat's build is not run at all.
+    private static func lockedBuild(for context: CapabilityExecutionContext, command: [String], python: String?, source: URL, own: Bool,
+                                    outputs: [URL], sources: [URL] = [], environment: [String: String]) throws -> ChatLock.LockedBuild? {
+        guard context.caller == .macChat else { return nil }
+        guard python != nil, let toolchain = HermeticToolchain.shared.discover(support: context.supportDirectory),
+              let codex = Codex.lockedBinary() else {
+            throw CapabilityError.unavailable(ChatLock.buildUnavailable)
+        }
+        do {
+            return try ChatLock.lockedBuild(codex: codex, command: command, source: source, own: own, outputs: outputs, sources: sources,
+                                            toolchain: toolchain.url,
+                                            support: context.supportDirectory, signIn: AgentIsolation.codexHome(support: context.supportDirectory),
+                                            environment: environment)
+        } catch {
+            throw CapabilityError.unavailable(ChatLock.buildUnavailable)
+        }
     }
 
     private func executeAppsBuild(
@@ -4558,11 +4604,24 @@ extension Emulator {
     ) async throws -> Data {
         let cleanName = try CapabilityPathValidator.validateAppName(input.name)
         let rawWS = input.workspacePath?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let candidateWS: String? = (rawWS?.isEmpty == false)
-            ? rawWS
-            : (context.activeWorkspace?.path ?? snapshotHostMetadata().workspace?.path)
-        guard let candidateWS, !candidateWS.isEmpty else {
-            throw CapabilityError.unavailable("No managed emulator workspace is available.")
+        let candidateWS: String
+        if let rawWS, !rawWS.isEmpty {
+            candidateWS = rawWS
+        } else {
+            let snapshot = snapshotHostMetadata()
+            let active = context.activeWorkspace ?? (context.activePhoneKey == nil || context.activePhoneKey == snapshot.phoneKey ? snapshot.workspace : nil)
+            guard let folder = MacLocalBuildSteps.previewFolder(support: context.supportDirectory,
+                active: active, phoneKey: context.activePhoneKey, macChat: context.caller == .macChat) else {
+                throw CapabilityError.unavailable("Open Preview to finish setting up the app workspace.")
+            }
+            if !MacLocalBuildSteps.ready(folder) {
+                let host = await MainActor.run { AppDelegate.shared }
+                guard await host.buildServices.preparePreview(host: host, folder: folder),
+                      MacLocalBuildSteps.ready(folder) else {
+                    throw CapabilityError.unavailable("Preview couldn’t prepare the app workspace. Reopen Preview and retry the build.")
+                }
+            }
+            candidateWS = folder.path
         }
 
         let validatedWS = try CapabilityPathValidator.validateWorkspacePath(
@@ -4596,22 +4655,37 @@ extension Emulator {
         let hermeticPython = env["VIOLET_HOST_PYTHON"].flatMap { FileManager.default.isExecutableFile(atPath: $0) ? $0 : nil }
         let pythonPath = hermeticPython ?? Self.python(in: localRepo) ?? "/usr/bin/python3"
 
+        // Compilation runs out of process. Keep the last app's transient probe screens
+        // out of the Preview panel while building, without altering the emulator or logs.
+        await MainActor.run { self.previewBuilds += 1 }
+        defer { Task { @MainActor in self.previewBuilds -= 1 } }
+        // (as for a built-in app: the chat's builds run under its lock. The scripts are the chat's to write only
+        // when they are in the source it works on)
+        let buildArguments = [agentBuildScript.path, "build", cleanName, validatedWS.path]
+        let ownSource = context.localRepo.map { $0.standardizedFileURL == localRepo.standardizedFileURL } ?? false
+        let locked = try Self.lockedBuild(for: context, command: [pythonPath] + buildArguments, python: hermeticPython,
+                                          source: localRepo, own: ownSource, outputs: [validatedWS],
+                                          sources: repoCandidates.compactMap { $0 }, environment: env)
         let res = try await Self.runSubprocess(
-            executableURL: URL(fileURLWithPath: pythonPath),
-            arguments: [agentBuildScript.path, "build", cleanName, validatedWS.path],
-            currentDirectoryURL: localRepo,
-            environment: env
+            executableURL: URL(fileURLWithPath: locked?.executable ?? pythonPath),
+            arguments: locked?.arguments ?? buildArguments,
+            currentDirectoryURL: locked?.folder ?? localRepo,
+            environment: locked?.environment ?? env
         )
         let parsed = Self.parseLastJSONLine(from: res.stdout)
         guard res.exitCode == 0,
               let parsed,
               (parsed["ok"] as? Bool) == true,
-              let builtPath = parsed["path"] as? String,
+              var builtPath = parsed["path"] as? String,
               !builtPath.isEmpty else {
             let tail = Self.tailSummary(res.stderr.isEmpty ? res.stdout : res.stderr)
             throw CapabilityError.internalError(
                 "Building app '\(cleanName)' failed (exit \(res.exitCode))\(tail.isEmpty ? "." : ": \(tail)")"
             )
+        }
+        if let locked {
+            guard let produced = locked.lock.produced(builtPath) else { throw CapabilityError.forbidden(ChatLock.buildOutside) }
+            builtPath = produced
         }
 
         let explicitTitle = input.title?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -4766,6 +4840,11 @@ extension Emulator {
             guard let binaryData, bundleData == nil else {
                 throw CapabilityError.invalidArgument(
                     "'\(cleanName)' is a built-in ROM app in initfs.cpio; provide binaryPath or use /v1/os/initfs/patch."
+                )
+            }
+            if binaryData.starts(with: Data("#!".utf8)) {
+                throw CapabilityError.invalidArgument(
+                    "'\(cleanName)' is the name of an app built into the phone; a Python app needs a name of its own."
                 )
             }
             try EmulatorCPIO.validateAArch64ELF(binaryData)
@@ -5155,6 +5234,11 @@ struct PhonePanel: View {
 
     private var working: Bool { busy || phoneTwin.status.syncing }
 
+    /// it runs, and will not link to this Mac by itself: why (BuildHandOff)
+    private var linkNotice: BuildHandOff.Wait? {
+        BuildHandOff.panelNotice(host.buildHandOff, previewRunning: emulator.state == .running)
+    }
+
     private var subtitle: String {
         switch emulator.state {
         case .off: return "Off"
@@ -5162,6 +5246,7 @@ struct PhonePanel: View {
         case .starting: return "Starting…"
         case .failed: return "Couldn’t start"
         case .running:
+            if linkNotice != nil { return "Not connected to this Mac" }
             if phoneTwin.awaitingHandsetMirror { return "Waiting for your Violet" }
             if working { return "Updating Preview…" }
             if phoneTwin.status.pendingChange != nil { return "Changes on your phone" }
@@ -5208,6 +5293,17 @@ struct PhonePanel: View {
             }
             .frame(minHeight: 56)
 
+            // where builds asked for on this Mac go besides Preview (BuildPlace): shown with exactly one handset paired
+            if host.physicalPhone != nil {
+                Toggle("Auto install on Violet", isOn: $host.alsoHandset)
+                    .toggleStyle(.switch).controlSize(.small)
+                    .font(Violet.text(13)).foregroundStyle(Violet.ink)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .help("Builds also install on your Violet")
+                    .accessibilityIdentifier("phone_panel.also_handset")
+                    .padding(.bottom, 6)
+            }
+
             if let fallback = emulator.osStatus.bootState.lastFallbackReason, !emulator.watchdogBannerDismissed {
                 EmulatorFallbackBanner(reason: fallback) { emulator.watchdogBannerDismissed = true }
                     .padding(.bottom, 6)
@@ -5215,6 +5311,9 @@ struct PhonePanel: View {
             if let rollback = emulator.hotswapRollbackNotice {
                 EmulatorFallbackBanner(reason: rollback) { emulator.clearHotSwapNotice() }
                     .padding(.bottom, 6)
+            }
+            if let linkNotice {
+                PreviewLinkBanner(wait: linkNotice).padding(.bottom, 6)
             }
             EmulatorScreen(emulator: emulator, accessibilityScope: "phone_panel.preview")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -5278,7 +5377,7 @@ struct PhonePanel: View {
             }
             Divider()
             if emulator.state == .running && !phoneTwin.awaitingHandsetMirror && !host.requiresPhysicalPhoneSelection {
-                Button(typing ? "Hide Text Entry" : "Enter Text…") { typing.toggle() }
+                Button(typing ? "Hide Text Entry" : "Enter Text") { typing.toggle() }
                     .accessibilityIdentifier("phone_panel.keyboard")
                 Button(emulator.displayStatus.asleep ? "Wake Screen" : "Lock Screen") { powerKey() }
                     .accessibilityIdentifier("emulator.quick.power")
@@ -5295,10 +5394,10 @@ struct PhonePanel: View {
             .disabled(working)
             .accessibilityIdentifier("emulator.quick.start_stop")
             Divider()
-            Button("Developer Tools…") { showingControls = true }
+            Button("Developer Tools") { showingControls = true }
                 .accessibilityIdentifier("emulator.quick.controls")
             if phoneTwin.status.mode == .mirrored {
-                Button("Reset Preview…", role: .destructive) { confirmation = .reset }
+                Button("Reset Preview", role: .destructive) { confirmation = .reset }
                     .disabled(working || emulator.state != .running)
                     .accessibilityIdentifier("phone_twin.reset_stock")
             }
@@ -5385,7 +5484,7 @@ struct PreviewChanges: View {
                 .accessibilityValue(items.count == 1 ? "1 change" : "\(items.count) changes")
                 .accessibilityIdentifier("promotion.review")
                 .help("Choose what to send to your phone")
-                .popover(isPresented: $showingReview, arrowEdge: .leading) {
+                .popover(isPresented: $showingReview, arrowEdge: .bottom) {
                     PromotionStagingPopover(promotions: promotions, host: host,
                         close: { showingReview = false }, pair: {
                             showingReview = false
@@ -5441,7 +5540,7 @@ private struct PromotionStagingPopover: View {
                     } else {
                         Text("Pair your Violet to send apps and updates.")
                             .font(Violet.text(13)).foregroundStyle(.secondary)
-                        Button("Pair a Phone…", action: pair).buttonStyle(Pill(height: 30))
+                        Button("Pair a Phone", action: pair).buttonStyle(Pill(height: 30))
                             .accessibilityIdentifier("promotion.pair")
                     }
                 }
@@ -5470,7 +5569,7 @@ private struct PromotionStagingPopover: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(20).frame(width: 368, alignment: .leading)
+        .padding(16).frame(width: 316, alignment: .leading)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("promotion.review_panel")
         .alert(item: $removing) { item in
@@ -5508,11 +5607,13 @@ private struct PromotionStagingPopover: View {
         let bound = item.targetPhoneKey == nil || item.targetPhoneKey == host.physicalPhone?.key
         let failed = item.state == .failed || item.state == .rolledBack
         let ready = item.state == .staged || item.state == .wentBack || failed
-        let active = item.state == .promoting || busyID == item.id
+        // (what a phone pulls is never under way here: it can be removed while that phone has it, or is away)
+        let active = (item.state == .promoting && !item.pulled) || busyID == item.id
         let progress = promotions.progress[item.id]
         let sendingOS = item.kind == .osFull && item.state == .promoting
         let trying = promotions.isTrying(phoneKey: host.physicalPhone?.key)
-        let pending = promotions.activePromotions.contains { $0.state == .offered || $0.state == .promoting || $0.state == .queued }
+        // (an offer waiting on the phone does not hold the rest: sent, another takes its place on the phone's one card)
+        let pending = promotions.activePromotions.contains { $0.holdsSends }
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
                 Image(systemName: item.kind == .app ? "app.dashed" : "gearshape")
@@ -5526,7 +5627,7 @@ private struct PromotionStagingPopover: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 0)
-                if active {
+                if active || (item.state == .promoting && online) {
                     ProgressView().controlSize(.small)
                 } else if ready && bound, let phone = host.physicalPhone {
                     Button {
@@ -5541,7 +5642,7 @@ private struct PromotionStagingPopover: View {
                             notice = PromotionNotice(text: message, offerID: ok ? item.id : nil)
                         }
                     } label: {
-                        Text(online ? (failed ? "Retry" : "Send") : "Queue")
+                        Text(online ? (failed ? "Retry" : "Send") : "Send when connected")
                             .fixedSize().frame(height: 30)
                     }
                     .buttonStyle(PreviewActionStyle())
@@ -5562,7 +5663,8 @@ private struct PromotionStagingPopover: View {
                         : item.state == .trying ? "Remove from List. Your phone stays as it is." : "Remove from List")
                     .accessibilityLabel("Remove from List")
                     .accessibilityIdentifier("promotion.remove.\(item.id)")
-                } else if !active && item.state != .offered {
+                } else if !active {
+                    // (also an offer the phone has not answered: the owner is never stuck behind it)
                     Button { removing = item } label: {
                         Image(systemName: "minus.circle").font(.system(size: 15)).frame(width: 24, height: 28)
                     }
@@ -5618,9 +5720,12 @@ private struct PromotionStagingPopover: View {
                 ? "Waiting until you keep the system you are trying, or restart your phone"
                 : "Waiting for \(destination(item)) to connect"
         case .offered:
+            if item.build?.state == "building" { return "Building for \(destination(item))…" }
             return host.physicalTenant?.ownerOSPhone?.tries == true && item.canTry == true
                 ? "Choose Install or Try it first on \(destination(item))" : "Continue on \(destination(item))"
-        case .promoting: return promotions.progress[item.id]?.line(phone: destination(item)) ?? "Sending to \(destination(item))…"
+        case .promoting:
+            if item.pulled, !online { return "Waiting for \(destination(item)) to reconnect" }
+            return promotions.progress[item.id]?.line(phone: destination(item)) ?? "Sending to \(destination(item))…"
         case .awaitingRestart: return "Waiting for your phone to restart. Unlock it to \(item.asTry == true ? "try the system" : "finish")."
         case .trying: return "Trying it on \(destination(item)). A restart goes back."
         case .wentBack: return "Your phone went back to the system from before."
@@ -5644,6 +5749,8 @@ private struct EmulatorSurfaceView: NSViewRepresentable {
         private var windowObservers: [NSObjectProtocol] = []
         private var hasInitialSyncPresent = false
         private var isDetached = false
+        /// two-finger and wheel scrolling over the screen, as one finger dragging it
+        private var scrollInput: ScrollTouchInput?
 
         init(emulator: Emulator) {
             self.emulator = emulator
@@ -5680,6 +5787,15 @@ private struct EmulatorSurfaceView: NSViewRepresentable {
             super.viewDidMoveToWindow()
             removeWindowObservers()
             invalidateDisplayLink()
+            if scrollInput == nil, window != nil {
+                scrollInput = ScrollTouchInput(view: self, width: Emulator.width, height: Emulator.height) { [weak self] out in
+                    switch out {
+                    case .down(let x, let y), .move(let x, let y): self?.emulator?.touchPixel(x: x, y: y, down: true)
+                    case .up(let x, let y): self?.emulator?.touchPixel(x: x, y: y, down: false)
+                    }
+                }
+            }
+            scrollInput?.windowChanged(window)
 
             let scale = currentBackingScale()
             layer?.contentsScale = scale
@@ -5810,6 +5926,7 @@ private struct EmulatorSurfaceView: NSViewRepresentable {
             isDetached = true
             removeWindowObservers()
             invalidateDisplayLink()
+            scrollInput?.release()
             if let layer {
                 emulator?.detachSurface(layer)
             }
@@ -5939,6 +6056,13 @@ struct EmulatorScreen: View {
                     Color(white: 0.09)
                     if phoneTwin.awaitingHandsetMirror || host.requiresPhysicalPhoneSelection {
                         HandsetMirrorPending(scope: accessibilityScope)
+                    } else if emulator.previewBuilds > 0 && accessibilityScope == "phone_panel.preview" {
+                        VStack(spacing: 12) {
+                            AgentRing(mode: .build).frame(width: 56, height: 56)
+                            Text("Building the app").font(Violet.text(14)).foregroundStyle(Violet.ink)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Violet.ground)
                     } else if emulator.state == .running || emulator.frame != nil {
                         EmulatorSurfaceView(emulator: emulator)
                             .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .local)
@@ -5995,7 +6119,11 @@ struct EmulatorScreen: View {
                     } else {
                         ZStack {
                             if let home = Self.home { Image(nsImage: home).resizable().interpolation(.high).opacity(0.16) }
-                            idle.padding(18)
+                            // the words and the key on a plain patch of the dark screen: Home's own labels do not
+                            // read through them
+                            idle.padding(14)
+                                .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(Color(white: 0.09)))
+                                .padding(8)
                         }
                     }
                 }
@@ -6069,11 +6197,11 @@ struct EmulatorScreen: View {
                     Text("This checkout has no emulator built. Build it once (a few minutes), or choose a VioletOS folder that has one.")
                         .font(Violet.text(12.5)).foregroundStyle(.white.opacity(0.7)).multilineTextAlignment(.center)
                     Button("Build the emulator") { emulator.build() }.buttonStyle(Pill(kind: .raised, height: 32))
-                    Button("Choose a folder…") { emulator.choose() }.buttonStyle(Pill(height: 32)).environment(\.colorScheme, .dark)
+                    Button("Choose a folder") { emulator.choose() }.buttonStyle(Pill(height: 32)).environment(\.colorScheme, .dark)
                 } else {
                     Text("The optional local emulator needs a VioletOS source folder with the emulator built. Choose that folder, or pair a VioletOS phone.")
                         .font(Violet.text(12.5)).foregroundStyle(.white.opacity(0.7)).multilineTextAlignment(.center)
-                    Button("Choose a folder…") { emulator.choose() }.buttonStyle(Pill(kind: .raised, height: 32))
+                    Button("Choose a folder") { emulator.choose() }.buttonStyle(Pill(kind: .raised, height: 32))
                 }
             case .failed(let why):
                 Text(why).font(Violet.text(12)).foregroundStyle(.white.opacity(0.6)).multilineTextAlignment(.center).lineLimit(5)

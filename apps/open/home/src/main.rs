@@ -951,29 +951,65 @@ fn still_trying(offer: &mac_offer::Offer, kept: Option<&str>) -> bool {
     matches!(offer.state, mac_offer::OfferState::Trying(_)) && !offer.offer_id.is_empty() && kept == Some(offer.offer_id.as_str())
 }
 
-/// Suppresses an already-in-flight poll from resurrecting a `mac_offer` that the user
-/// just dismissed on Home before Agent's 100 ms `agent.cmd` poll processes `offer_dismiss`.
-fn filter_dismissed_offer(
-    offer: Option<mac_offer::Offer>,
-    dismissed: &mut Option<(String, String, Instant)>,
-) -> Option<mac_offer::Offer> {
-    const GRACE: Duration = Duration::from_millis(1500);
-    let Some(o) = offer.filter(|o| !still_trying(o, KEPT_NOW.lock().unwrap().as_deref())) else {
-        *dismissed = None;
-        return None;
-    };
-    if let Some((ref id, ref title, at)) = *dismissed {
-        let same = if !id.is_empty() && !o.offer_id.is_empty() {
-            *id == o.offer_id
-        } else {
-            *title == o.title
-        };
-        if same && at.elapsed() < GRACE {
-            return None;
-        }
-        *dismissed = None;
+/// The "From your Mac" card the owner put away with its ×. Only the Agent takes the offer down
+/// (`agent.offer`), and only while it runs: until it has, the card stays away, and Home tells it
+/// again every few seconds (a dead Agent reads nothing, and a later command in `agent.cmd`
+/// would have written over the first). It is forgotten once `agent.offer` names no offer, another
+/// offer, or this one in a state without its × (the restart, the trial).
+#[derive(Default)]
+struct Dismissal {
+    /// The offer's id (its title when it has none), and when Home last told the Agent.
+    offer: Option<(String, String, Instant)>,
+}
+
+impl Dismissal {
+    /// How often Home tells the Agent again while the offer is still published.
+    const AGAIN: Duration = Duration::from_secs(2);
+
+    /// The owner put `offer` away: the command for the Agent.
+    fn dismiss(&mut self, offer: &mac_offer::Offer, now: Instant) -> String {
+        self.offer = Some((offer.offer_id.clone(), offer.title.clone(), now));
+        Self::command(&offer.offer_id)
     }
-    Some(o)
+
+    /// `offer_dismiss=ID` names the offer, so that a command told again never puts away the next one.
+    /// (`=`, not a space: a setting is one word, or the runtime refuses it whole, runtime/open/device.rs `sys_set`)
+    fn command(id: &str) -> String {
+        if id.is_empty() { "offer_dismiss".into() } else { format!("offer_dismiss={id}") }
+    }
+
+    /// The offer to draw, and the command to tell the Agent again when it is time.
+    fn filter(&mut self, offer: Option<mac_offer::Offer>, now: Instant) -> (Option<mac_offer::Offer>, Option<String>) {
+        let Some(o) = offer else {
+            self.offer = None;
+            return (None, None);
+        };
+        if let Some((id, title, sent)) = &mut self.offer {
+            // (by its id when it has one: two offers can share a title, an app and a system both "Miniatures")
+            let same = if id.is_empty() { o.offer_id.is_empty() && *title == o.title } else { *id == o.offer_id };
+            if same && o.dismissible() {
+                if now.saturating_duration_since(*sent) < Self::AGAIN {
+                    return (None, None);
+                }
+                *sent = now;
+                return (None, Some(Self::command(id)));
+            }
+            self.offer = None;
+        }
+        (Some(o), None)
+    }
+}
+
+/// The offer Home draws: none for a system kept a moment ago, none for the one the owner put away
+/// (told to the Agent again when it is time).
+fn filter_dismissed_offer(offer: Option<mac_offer::Offer>, dismissed: &mut Dismissal, seq: &mut u32) -> Option<mac_offer::Offer> {
+    let offer = offer.filter(|o| !still_trying(o, KEPT_NOW.lock().unwrap().as_deref()));
+    let (offer, again) = dismissed.filter(offer, Instant::now());
+    if let Some(cmd) = again {
+        println!("home: mac_offer still dismissed -> {cmd}");
+        send_agent_cmd(seq, &cmd);
+    }
+    offer
 }
 
 /// (9 Dec) Home is told of the build on Home (build.rs): kept in its state, its picture begins
@@ -1064,7 +1100,7 @@ fn take_mac_offer(home: &mut bento::Home, s: &mut ui::State, offer: Option<mac_o
         s.offer_sheet = None;
     }
     s.mac_offer = offer;
-    let moved = mac_offer::show(s.mac_offer.as_ref());
+    let moved = mac_offer::show_set(s.mac_offer.as_ref(), &home.fonts);
     if moved {
         home.arrange_for(&s.apps, s);
     }
@@ -1224,7 +1260,7 @@ fn main() {
     };
     status_with_nonvisual(&mut s, false);
     update_card::show(s.update.as_ref());
-    mac_offer::show(s.mac_offer.as_ref());
+    mac_offer::show_set(s.mac_offer.as_ref(), &home.fonts);
     // (one installed before Home started is not announced)
     s.build = s.build.take().filter(|b| b.stage != violet::faceplate::building::Stage::Installed);
     build::show(s.build.as_ref());
@@ -1348,8 +1384,8 @@ fn main() {
     let mut rename_keys = false;
     // Home changed while the menu or the sheet stood over it: drawn whole once they are gone
     let mut owe_draw = false;
-    // Briefly suppresses in-flight poll results for a `mac_offer` the user just dismissed on Home.
-    let mut dismissed_offer: Option<(String, String, Instant)> = None;
+    // The `mac_offer` the owner put away on Home, until the Agent takes it down.
+    let mut dismissed_offer = Dismissal::default();
     // Home under the key at the foot while the key goes down after edit mode, without it
     let mut foot_under: Option<Canvas> = None;
     // the exact way edit mode has scrolled Home under a carried tile (Home is drawn at it on
@@ -1575,7 +1611,7 @@ fn main() {
                 installed = ui::apps(&catalog_raw);
                 // (9 Dec) the build on Home as it is now (the tiles stand under it)
                 let update_moved = take_update(&mut home, &mut s, read_update_banner());
-                let next_offer = filter_dismissed_offer(mac_offer::Offer::read(), &mut dismissed_offer);
+                let next_offer = filter_dismissed_offer(mac_offer::Offer::read(), &mut dismissed_offer, &mut cmd_seq);
                 let mac_offer_moved = take_mac_offer(&mut home, &mut s, next_offer);
                 let build_moved = take_build(&mut home, &mut s, violet::faceplate::building::read(), boot_at);
                 // (not for the tiles alone: their order can differ at each return)
@@ -1775,7 +1811,7 @@ fn main() {
                 installed = ui::apps(&std::fs::read_to_string("/apps/.home").unwrap_or_default());
                 // (9 Dec) an app installed: the build/offer on Home goes as the app arrives, read now
                 // rather than at the next poll (the tiles would jump up under the landing)
-                let next_offer = filter_dismissed_offer(mac_offer::Offer::read(), &mut dismissed_offer);
+                let next_offer = filter_dismissed_offer(mac_offer::Offer::read(), &mut dismissed_offer, &mut cmd_seq);
                 let moved = take_mac_offer(&mut home, &mut s, next_offer)
                     | take_build(&mut home, &mut s, violet::faceplate::building::read(), boot_at);
                 if !deferred_layout_reload && !layout_externally_updated {
@@ -2198,10 +2234,8 @@ fn main() {
                             Some(mac_offer::Act::Stay) => {
                                 violet::haptic("tick");
                                 println!("home: the Mac's system is kept");
-                                if let Some(o) = &s.mac_offer {
-                                    dismissed_offer = Some((o.offer_id.clone(), o.title.clone(), Instant::now()));
-                                }
-                                send_agent_cmd(&mut cmd_seq, "offer_dismiss");
+                                let cmd = s.mac_offer.as_ref().map_or_else(|| "offer_dismiss".into(), |o| dismissed_offer.dismiss(o, Instant::now()));
+                                send_agent_cmd(&mut cmd_seq, &cmd);
                                 if take_mac_offer(&mut home, &mut s, None) {
                                     drop_still(&mut flat, &mut stage);
                                     drop_landing(&mut landing, &mut stage);
@@ -2950,10 +2984,8 @@ fn main() {
                     if i == ui::MAC_OFFER_DISMISS && s.mac_offer.as_ref().is_none_or(|o| o.dismissible()) {
                         violet::haptic("tick");
                         println!("home: mac_offer dismissed");
-                        if let Some(o) = &s.mac_offer {
-                            dismissed_offer = Some((o.offer_id.clone(), o.title.clone(), Instant::now()));
-                        }
-                        send_agent_cmd(&mut cmd_seq, "offer_dismiss");
+                        let cmd = s.mac_offer.as_ref().map_or_else(|| "offer_dismiss".into(), |o| dismissed_offer.dismiss(o, Instant::now()));
+                        send_agent_cmd(&mut cmd_seq, &cmd);
                         if take_mac_offer(&mut home, &mut s, None) {
                             drop_still(&mut flat, &mut stage);
                             drop_landing(&mut landing, &mut stage);
@@ -3984,7 +4016,7 @@ fn main() {
             let build = s.build.clone();
             let prev_update = s.update.clone();
             let prev_mac_offer = s.mac_offer.clone();
-            let next_offer = filter_dismissed_offer(update.mac_offer, &mut dismissed_offer);
+            let next_offer = filter_dismissed_offer(update.mac_offer, &mut dismissed_offer, &mut cmd_seq);
             let had_sheet = s.offer_sheet.is_some();
             let mut moved = take_mac_offer(&mut home, &mut s, next_offer);
             if had_sheet && s.offer_sheet.is_none() {
@@ -5170,18 +5202,94 @@ mod preview {
         assert!(!super::layout_matches_canvas(&home, &s));
     }
 
-    #[test]
-    fn filter_dismissed_offer_suppresses_inflight_poll_and_allows_new_offer() {
-        let mut dismissed = Some((String::from("off-1"), String::from("Pomodoro"), std::time::Instant::now()));
-        let mut same = super::mac_offer::Offer::parse_setting("app|installing|20|Pomodoro").unwrap();
-        same.offer_id = "off-1".into();
-        assert!(super::filter_dismissed_offer(Some(same), &mut dismissed).is_none());
+    fn offer(setting: &str, id: &str) -> super::mac_offer::Offer {
+        let mut o = super::mac_offer::Offer::parse_setting(setting).unwrap();
+        o.offer_id = id.into();
+        o
+    }
 
-        let mut newer = super::mac_offer::Offer::parse_setting("app|ready|0|Timer").unwrap();
-        newer.offer_id = "off-2".into();
-        let kept = super::filter_dismissed_offer(Some(newer), &mut dismissed);
-        assert_eq!(kept.as_ref().map(|o| o.offer_id.as_str()), Some("off-2"));
-        assert!(dismissed.is_none());
+    #[test]
+    fn a_dismissed_card_stays_hidden_while_the_agent_still_publishes_it() {
+        let t0 = std::time::Instant::now();
+        let secs = |n: u64| t0 + std::time::Duration::from_secs(n);
+        let mut d = super::Dismissal::default();
+        let card = offer("os|installing|90|Miniatures", "AF9A");
+        assert_eq!(d.dismiss(&card, t0), "offer_dismiss=AF9A");
+        // (the Agent is dead: agent.offer stays as it was, for minutes)
+        assert_eq!(d.filter(Some(card.clone()), secs(1)), (None, None));
+        assert_eq!(d.filter(Some(card.clone()), secs(60 * 20)).0, None);
+        // another state of the same offer is still the offer put away
+        assert_eq!(d.filter(Some(offer("os|failed|0|Miniatures", "AF9A")), secs(60 * 20 + 1)).0, None);
+    }
+
+    #[test]
+    fn a_dismissed_card_is_told_to_the_agent_again_every_two_seconds() {
+        let t0 = std::time::Instant::now();
+        let ms = |n: u64| t0 + std::time::Duration::from_millis(n);
+        let mut d = super::Dismissal::default();
+        let card = offer("app|installing|20|Pomodoro", "off-1");
+        d.dismiss(&card, t0);
+        let again = |d: &mut super::Dismissal, at| d.filter(Some(card.clone()), at).1;
+        assert_eq!(again(&mut d, ms(500)), None);
+        assert_eq!(again(&mut d, ms(1999)), None);
+        assert_eq!(again(&mut d, ms(2000)).as_deref(), Some("offer_dismiss=off-1"));
+        assert_eq!(again(&mut d, ms(3000)), None);
+        assert_eq!(again(&mut d, ms(4000)).as_deref(), Some("offer_dismiss=off-1"));
+        // (each is sent with a new sequence number: send_agent_cmd)
+    }
+
+    #[test]
+    fn another_offer_or_none_ends_the_dismissal() {
+        let t0 = std::time::Instant::now();
+        let ms = |n: u64| t0 + std::time::Duration::from_millis(n);
+        let card = offer("os|installing|90|Miniatures", "seq-86");
+        // a new offer with the same title: shown at once, and nothing is told again
+        let mut d = super::Dismissal::default();
+        d.dismiss(&card, t0);
+        let next = offer("app|ready|0|Miniatures", "seq-87");
+        let (shown, again) = d.filter(Some(next.clone()), ms(2500));
+        assert_eq!(shown.map(|o| o.offer_id), Some("seq-87".into()));
+        assert_eq!(again, None);
+        assert!(d.offer.is_none());
+        // the Agent took it down (`-`), and a later card with the old id is the Mac's again
+        let mut d = super::Dismissal::default();
+        d.dismiss(&card, t0);
+        assert_eq!(d.filter(None, ms(100)), (None, None));
+        assert_eq!(d.filter(Some(card.clone()), ms(200)).0.map(|o| o.offer_id), Some("seq-86".into()));
+    }
+
+    #[test]
+    fn a_card_without_its_cross_shows_though_it_was_put_away() {
+        let t0 = std::time::Instant::now();
+        let ms = |n: u64| t0 + std::time::Duration::from_millis(n);
+        for setting in ["os|restart_ready|100|Miniatures", "os|trying|0|Miniatures", "os|trying|100|Miniatures"] {
+            let mut d = super::Dismissal::default();
+            d.dismiss(&offer("os|installing|90|Miniatures", "AF9A"), t0);
+            let (shown, again) = d.filter(Some(offer(setting, "AF9A")), ms(100));
+            assert!(shown.is_some(), "{setting}");
+            assert_eq!(again, None);
+            assert!(d.offer.is_none(), "{setting}");
+        }
+    }
+
+    #[test]
+    fn the_dismiss_naming_its_offer_is_one_word_the_runtime_takes() {
+        // (runtime/open/device.rs `sys_set`: `set KEY VALUE` with a VALUE of one word, at most 64
+        // bytes, else `error`; the Mac names its offers with a UUID)
+        let id = "6F9619FF-8B86-D011-B42D-00CF4FC964FF";
+        let cmd = super::Dismissal::default().dismiss(&offer("os|installing|90|Miniatures", id), std::time::Instant::now());
+        let value = format!("{}-{}:{cmd}", 99_999, 999_999);
+        assert!(!value.contains(char::is_whitespace) && value.len() <= 64, "{value}");
+        assert_eq!(cmd, format!("offer_dismiss={id}"));
+    }
+
+    #[test]
+    fn an_offer_without_an_id_is_known_by_its_title() {
+        let t0 = std::time::Instant::now();
+        let mut d = super::Dismissal::default();
+        assert_eq!(d.dismiss(&offer("app|failed|0|Timer", ""), t0), "offer_dismiss");
+        assert_eq!(d.filter(Some(offer("app|failed|0|Timer", "")), t0 + std::time::Duration::from_secs(5)).0, None);
+        assert!(d.filter(Some(offer("app|failed|0|Clock", "")), t0 + std::time::Duration::from_secs(6)).0.is_some());
     }
 
     #[test]

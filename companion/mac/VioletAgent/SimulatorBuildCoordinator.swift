@@ -290,12 +290,19 @@ final class SimulatorBuildCoordinator {
         host: HostModel
     ) {
         guard promotion.kind == .osOverlay else { return }
-        guard let buildArch = LocalMacOverlaySigner.buildArch(from: targetArch) else { return }
         let offerId = promotion.id
+        guard let buildArch = LocalMacOverlaySigner.buildArch(from: targetArch) else {
+            promotionService.overlayBuildFailed(id: offerId, message: "Unsupported physical phone architecture '\(targetArch)'.")
+            return
+        }
 
         prebuildLock.lock()
         if let existing = prebuiltBinaries[offerId], FileManager.default.fileExists(atPath: existing.path) {
             prebuildLock.unlock()
+            // Published to a phone that pulls: signed, stored and published again.
+            if promotionService.isPublished(offerId) {
+                return built(existing, offerId: offerId, buildArch: buildArch)
+            }
             _ = promotionService.sendPhoneJSON?(phoneKey, [
                 "t": "offer_status",
                 "offer_id": offerId,
@@ -321,7 +328,7 @@ final class SimulatorBuildCoordinator {
                     if Task.isCancelled { break }
                     await MainActor.run {
                         guard let self else { return }
-                        if let current = self.promotionService.promotion(id: offerId),
+                        if let current = self.promotionService.promotion(id: offerId), current.publishedTo == nil,
                            current.state == .offered || current.state == .promoting {
                             _ = self.promotionService.sendPhoneJSON?(phoneKey, [
                                 "t": "offer_status",
@@ -353,7 +360,9 @@ final class SimulatorBuildCoordinator {
                 self.inFlightPrebuilds.removeValue(forKey: offerId)
                 self.prebuildLock.unlock()
                 await MainActor.run {
-                    if self.promotionService.promotion(id: offerId)?.state == .offered {
+                    if self.promotionService.isPublished(offerId) {
+                        self.built(builtURL, offerId: offerId, buildArch: buildArch)
+                    } else if self.promotionService.promotion(id: offerId)?.state == .offered {
                         _ = self.promotionService.sendPhoneJSON?(phoneKey, [
                             "t": "offer_status",
                             "offer_id": offerId,
@@ -369,7 +378,9 @@ final class SimulatorBuildCoordinator {
                 self.inFlightPrebuilds.removeValue(forKey: offerId)
                 self.prebuildLock.unlock()
                 await MainActor.run {
-                    if self.promotionService.promotion(id: offerId)?.state == .offered {
+                    if self.promotionService.isPublished(offerId) {
+                        self.promotionService.overlayBuildFailed(id: offerId, message: error.localizedDescription)
+                    } else if self.promotionService.promotion(id: offerId)?.state == .offered {
                         self.promotionService.markFailed(id: offerId, error: error.localizedDescription)
                         _ = self.promotionService.sendPhoneJSON?(
                             phoneKey, PromotionService.endedPayload(offerId: offerId, reason: error.localizedDescription))
@@ -379,7 +390,19 @@ final class SimulatorBuildCoordinator {
         }
     }
 
+    /// A published overlay's ELF: checked, then signed for the phone and published with its blob.
+    private func built(_ url: URL, offerId: String, buildArch: String) {
+        do {
+            try PromotionService.validatePhysicalArtifact(url: url, profile: "release")
+            let elf = try Data(contentsOf: url)
+            promotionService.overlayBuilt(id: offerId, elf: elf, arch: LocalMacOverlaySigner.overlayArch(from: buildArch) ?? buildArch)
+        } catch {
+            promotionService.overlayBuildFailed(id: offerId, message: error.localizedDescription)
+        }
+    }
+
     /// Executes a phone-accepted promotion (`accept_offer`) — NEVER re-sends `staged_offer`.
+    /// A phone that pulls an app or overlay never comes here: PromotionService answers its accept itself.
     /// - `.app`: streams & installs live over PhoneLink via `host.sendAppToPhysicalViolet`.
     /// - `.osOverlay`: ensures P-256 key enrollment, builds `--release` ELF, signs canonical `VOVL1\0`
     ///   payload, and streams `overlay_install` + `0x30` chunks + `overlay_install_end`.
@@ -496,6 +519,8 @@ final class SimulatorBuildCoordinator {
                                 try? await Task.sleep(nanoseconds: 2_500_000_000)
                                 if Task.isCancelled { break }
                                 await MainActor.run {
+                                    // (not for an overlay removed, failed or ended on the phone meanwhile)
+                                    guard self.promotionService.stillSending(promotion.id) else { return }
                                     _ = self.promotionService.sendPhoneJSON?(phoneKey, [
                                         "t": "offer_status",
                                         "offer_id": promotion.id,
@@ -532,6 +557,11 @@ final class SimulatorBuildCoordinator {
 
                     // 5. Transition phone card inline to Installing and stream overlay_install -> 0x30 chunks -> overlay_install_end.
                     await MainActor.run {
+                        // Removed on the phone, or ended here, while it was built: none of it goes.
+                        guard self.promotionService.stillSending(promotion.id) else {
+                            done(false, self.promotionService.promotion(id: promotion.id)?.lastError ?? "Stopped on your phone.")
+                            return
+                        }
                         guard let tenant = host.tenants[phoneKey], tenant.online else {
                             done(false, "Violet phone went offline before the signed overlay could be streamed.")
                             return

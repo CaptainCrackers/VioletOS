@@ -1,0 +1,30 @@
+{
+  "version": "21",
+  "date": "17 December",
+  "features": [
+    {
+      "title": "Apps from your Mac",
+      "line": "An app you send waits on your Mac and the phone fetches it when it can.",
+      "phones": "both",
+      "mark": "build"
+    },
+    {
+      "title": "Carries on",
+      "line": "After a restart or a lost connection, it goes on from where it stopped.",
+      "phones": "both",
+      "mark": "plant"
+    },
+    {
+      "title": "Why it failed",
+      "line": "On Home, a failed install says what happened, in full.",
+      "phones": "both",
+      "mark": "notes"
+    },
+    {
+      "title": "Ready for your Mac",
+      "line": "If the Agent on your phone stops, it starts again by itself.",
+      "phones": "both",
+      "mark": "myviolet"
+    }
+  ]
+}

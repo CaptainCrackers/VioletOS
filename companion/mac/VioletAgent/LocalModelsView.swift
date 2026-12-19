@@ -4,6 +4,8 @@
 // install and run as one unit, so they are one row with one Disk and RAM total; the models
 // themselves sit behind its disclosure. A row's Disk and RAM come from the resource snapshot by
 // model id, so a model that gains measurements later shows them with no change here.
+// An installed model, and each model listed under Speech, shows a small Remove beside its description
+// while the pointer or the keyboard is on it (ModelRowItem.removal decides); it asks first.
 import AppKit
 import SwiftUI
 
@@ -38,20 +40,6 @@ private enum LocalModelsAccessibilityAnnouncer {
             ]
         )
     }
-}
-
-// MARK: - Actions Closure Bundle
-
-struct LocalModelsViewActions {
-    var onAction: (LocalModelAction) -> Void
-    var onInstallModel: (String) -> Void
-    var onInstallAll: () -> Void
-    var onCancelInstall: (String?) -> Void
-    var onResumeInstall: (String) -> Void
-    var onRetryInstall: (String) -> Void
-    var onStartModel: (String) -> Void
-    var canChooseBuilder: Bool
-    var onRefresh: () -> Void
 }
 
 // MARK: - Inline Progress Bar
@@ -180,310 +168,87 @@ struct ModelsStateWord: View {
 /// The ChatGPT account: connected, or the key that connects it. It is an account, not a model on this Mac,
 /// so it stands in a section of its own.
 struct ModelsAccountRow: View {
-    let connected: Bool
-    let connect: (() -> Void)?
-    var signOut: (() -> Void)? = nil
+    // The phone connection and the Mac profile's ChatGPT login are independent.
+    // Both surfaces observe the same owner, including its active browser handoff.
+    @ObservedObject private var chat = MacChat.shared
+    @State private var confirming = false
+    @AppStorage("chatGPT.wasConnected") private var wasConnected = false
+    var inPhone = false
+
+    private var preview: Bool { PreviewScreen.requested != nil }
+    private var connected: Bool { preview || chat.status == .ready }
+    private var waiting: Bool { chat.signInPhase == .waiting }
+    private var status: String {
+        if preview { return "Connected" }
+        if chat.signingOut { return "Disconnecting…" }
+        if waiting { return "Waiting for your browser" }
+        switch chat.status {
+        case .ready: return "Connected"
+        case .off, .starting: return "Checking connection…"
+        case .failed: return "Unavailable"
+        case .signIn: return "Not connected"
+        }
+    }
+
+    private var explanation: String {
+        if preview { return "you@example.com" }
+        if let issue = chat.signInProblem { return issue }
+        if waiting { return "Finish signing in in your browser, then come back here." }
+        if case .failed(let reason) = chat.status { return reason }
+        if connected { return chat.account ?? "Connected on this Mac" }
+        return "Use your ChatGPT plan for chat and app builds on this Mac."
+    }
 
     var body: some View {
-        HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("ChatGPT")
-                    .font(Violet.text(15).weight(.medium))
-                    .foregroundStyle(Violet.ink)
-                Text("Harder questions and app builds, on your ChatGPT plan")
-                    .font(Violet.text(13))
-                    .foregroundStyle(Violet.inkSoft)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("ChatGPT, harder questions and app builds, on your ChatGPT plan")
-            .accessibilityValue(connected ? "Connected" : "Not connected")
-
-            if connected {
-                ModelsStateWord(text: "Connected", ready: true)
-                    .accessibilityHidden(true)
-                if let signOut {
-                    Button("Sign out", action: signOut)
-                        .buttonStyle(Pill(kind: .raised, height: 28))
-                        .fixedSize()
-                        .accessibilityLabel("Sign out of ChatGPT")
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 10) {
+                        Text("ChatGPT").font(Violet.text(15).weight(.medium)).foregroundStyle(Violet.ink)
+                        ModelsStateWord(text: status, ready: connected && !chat.signingOut)
+                    }
+                    Text(explanation).font(Violet.text(13)).foregroundStyle(Violet.inkSoft)
+                        .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                 }
-            } else {
-                Button("Connect") { connect?() }
-                    .buttonStyle(Pill(kind: .dark, height: 28))
-                    .fixedSize()
-                    .disabled(connect == nil)
-                    .accessibilityLabel("Connect ChatGPT")
-                    .accessibilityHint("Signs in with your ChatGPT account")
+                Spacer(minLength: 0)
+                if connected && !waiting {
+                    Button("Disconnect") { confirming = true }
+                        .buttonStyle(Pill(height: 34)).fixedSize()
+                        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Violet.line).allowsHitTesting(false))
+                        .disabled(chat.signingOut || preview)
+                        .accessibilityIdentifier("account.disconnect")
+                        .confirmationDialog("Disconnect ChatGPT for this Mac and its paired phones?", isPresented: $confirming, titleVisibility: .visible) {
+                            Button("Disconnect", role: .destructive, action: chat.signOut)
+                            Button("Cancel", role: .cancel) {}
+                        } message: {
+                            Text("Active ChatGPT replies will stop. Your chats and local models stay here.")
+                        }
+                }
+            }
+            if waiting {
+                StudioActions {
+                    Button("Open browser", action: chat.reopenSignIn).buttonStyle(Pill(kind: .dark, height: 34))
+                    Button("Cancel", action: chat.cancelSignIn).buttonStyle(Pill(height: 34))
+                }
+            } else if chat.status == .starting && !connected {
+                ProgressView().controlSize(.small)
+            } else if !connected {
+                Button(chat.signInPhase == .failed ? "Try again" : wasConnected ? "Reconnect" : "Connect ChatGPT") {
+                    chat.signIn()
+                }.buttonStyle(Pill(kind: .dark, height: 34))
+                    .accessibilityIdentifier(inPhone ? "phone_details.signin_chatgpt" : "models.connect_chatgpt")
             }
         }
-        .padding(.horizontal, ModelsLayout.inset)
-        .padding(.vertical, 11)
-        .frame(minHeight: 56)
+        .padding(.horizontal, inPhone ? 0 : ModelsLayout.inset)
+        .padding(.vertical, inPhone ? 0 : 14)
         .modelsTile()
-    }
-}
-
-// MARK: - Row Model
-
-/// One of the models inside a unit (the five speech models), listed under its row.
-private struct ModelRowPart: Identifiable {
-    let id: String
-    let name: String
-    let purpose: String?
-    let diskBytes: Int64?
-}
-
-/// What a row shows, gathered from the inventory entry, the installer and the resource monitor.
-private struct ModelRowItem: Identifiable {
-    /// the row's identity in the list
-    let id: String
-    /// the model id its actions go to
-    let targetID: String
-    let name: String
-    let purpose: String?
-    let state: LocalModelState
-    let activeTask: String?
-    let detail: String?
-    let action: LocalModelAction?
-    let install: ModelInstallState?
-    /// the installer installs this row itself (Inkling, the speech unit); other rows only borrow its actions
-    let tracked: Bool
-    let diskBytes: Int64?
-    let ram: ModelRAMUsage?
-    let tooltip: String
-    /// installed by something outside the installer (the Locomo plugin)
-    let externallyInstalling: Bool
-    /// the model being fetched now, when the row stands for several
-    var activeItemName: String? = nil
-    var waitingDetail: String? = nil
-    var parts: [ModelRowPart] = []
-
-    var resourceTexts: [String] {
-        var out: [String] = []
-        if let diskBytes, diskBytes > 0 { out.append("Disk \(ModelByteFormat.compact(diskBytes))") }
-        switch ram {
-        case .measured(let bytes) where bytes > 0: out.append("RAM \(ModelByteFormat.compact(bytes))")
-        case .unknown: out.append("RAM —")
-        default: break
+        .onAppear {
+            if connected && !preview { wasConnected = true }
+            if chat.status == .off, PreviewScreen.requested == nil { chat.start() }
         }
-        return out
-    }
-
-    var spokenResources: [String] {
-        var out: [String] = []
-        if let diskBytes, diskBytes > 0 { out.append("Disk \(ModelByteFormat.compact(diskBytes))") }
-        switch ram {
-        case .measured(let bytes) where bytes > 0:
-            out.append(parts.isEmpty ? "RAM \(ModelByteFormat.compact(bytes))"
-                                     : "RAM \(ModelByteFormat.compact(bytes)) for all \(parts.count) models together")
-        case .unknown: out.append(ModelRAMUsage.unknown.accessibilityLabel)
-        default: break
-        }
-        return out
-    }
-}
-
-private struct ModelRowButton {
-    let title: String
-    /// the one dark key: what gets a stopped install going again
-    var primary = false
-    let label: String
-    let hint: String
-    var disabled = false
-    let run: () -> Void
-}
-
-/// A row's face: the line under its name, and its trailing slot (a state word or one key, never both).
-private struct ModelRowFace {
-    var line: String?
-    var lineIsProblem = false
-    var word: String?
-    var wordIsReady = false
-    /// the state as VoiceOver says it
-    var spoken: String
-    var button: ModelRowButton?
-    var bar = false
-    var indeterminate = true
-}
-
-extension ModelRowItem {
-    private var phase: ModelInstallPhase { install?.phase ?? .idle }
-
-    private var nonEmptyDetail: String? {
-        guard let detail, !detail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-        return detail
-    }
-
-    /// What to say when the row is off and nothing here can change that.
-    private var restingLine: String? {
-        switch (id, state) {
-        case ("violet-shield", .off): return "Turn on in the phone's Settings › Phone Link"
-        case ("handset-dictation", .off): return "Asks for permission the first time you dictate"
-        case ("phone-app-llm", .paused): return "Off for this phone"
-        case ("phone-app-llm", .unavailable): return Self.needsInkling
-        case ("local-builder", .off) where detail?.hasPrefix("Inactive") == true: return "Builds go to ChatGPT"
-        case ("local-builder", _): return Self.needsInkling
-        default: return nonEmptyDetail ?? purpose
-        }
-    }
-
-    private var pausedLine: String {
-        guard let progress = install?.progress, let percent = progress.percent else { return "Paused" }
-        if let bytes = progress.formattedBytes { return "Paused at \(percent)% · \(bytes)" }
-        return "Paused at \(percent)%"
-    }
-
-    func face(_ actions: LocalModelsViewActions) -> ModelRowFace {
-        if let waitingDetail, state != .ready && state != .running {
-            return ModelRowFace(line: waitingDetail, word: "Waiting", spoken: "Waiting")
-        }
-        if externallyInstalling {
-            return ModelRowFace(line: nonEmptyDetail ?? "Installing…", spoken: "Installing", bar: true)
-        }
-        switch phase {
-        case .queued:
-            return ModelRowFace(line: "Waiting to install", spoken: "Queued", button: cancelButton(actions))
-        case .preparing:
-            return ModelRowFace(line: "Preparing…", spoken: "Preparing", button: cancelButton(actions), bar: true)
-        case .downloading:
-            return ModelRowFace(line: activeItemName.map { "Downloading \($0)" } ?? "Downloading…", spoken: "Downloading",
-                                button: cancelButton(actions), bar: true,
-                                indeterminate: install?.progress?.fraction == nil)
-        case .verifying:
-            return ModelRowFace(line: "Verifying…", spoken: "Verifying", button: cancelButton(actions), bar: true)
-        case .installing:
-            return ModelRowFace(line: "Installing…", spoken: "Installing", button: cancelButton(actions), bar: true)
-        case .cancelling:
-            return ModelRowFace(line: "Cancelling…", spoken: "Cancelling", button: cancelButton(actions, disabled: true))
-        case .failed(let reason):
-            let said = [install?.errorMessage, reason].compactMap { $0 }.first { !$0.isEmpty } ?? "The installation failed."
-            let kept = install?.hasResumableData == true
-            return ModelRowFace(
-                line: kept ? "\(said) The download so far is kept." : said, lineIsProblem: true, spoken: "Failed",
-                button: ModelRowButton(title: "Retry", primary: true, label: "Retry \(name)",
-                                       hint: kept ? "Tries again and continues the download from where it stopped" : "Tries installing \(name) again",
-                                       run: { actions.onRetryInstall(targetID) }))
-        case .cancelled:
-            return install?.canResume == true ? pausedFace(actions) : missingFace(actions)
-        case .readyToStart:
-            return installedFace(actions, startable: true)
-        case .readyToUse:
-            return installedFace(actions, startable: false)
-        case .idle:
-            return idleFace(actions)
-        }
-    }
-
-    private func cancelButton(_ actions: LocalModelsViewActions, disabled: Bool = false) -> ModelRowButton? {
-        guard disabled || install?.canCancel == true else { return nil }
-        return ModelRowButton(title: "Cancel", label: "Cancel \(name)", hint: "Stops the installation and keeps what has downloaded",
-                              disabled: disabled, run: { actions.onCancelInstall(targetID) })
-    }
-
-    private var readyFace: ModelRowFace {
-        let spoken: String
-        if state == .running { spoken = activeTask.map { "In use, \($0)" } ?? "In use" } else { spoken = "Ready" }
-        return ModelRowFace(line: purpose, word: "Ready", wordIsReady: true, spoken: spoken)
-    }
-
-    private func missingFace(_ actions: LocalModelsViewActions) -> ModelRowFace {
-        ModelRowFace(line: purpose, spoken: "Not installed",
-                     button: ModelRowButton(title: "Install", label: "Install \(name)", hint: "Downloads and installs \(name)",
-                                            run: { actions.onInstallModel(targetID) }))
-    }
-
-    private func pausedFace(_ actions: LocalModelsViewActions) -> ModelRowFace {
-        ModelRowFace(line: pausedLine, spoken: "Paused",
-                     button: ModelRowButton(title: "Resume", primary: true, label: "Resume \(name)",
-                                            hint: "Continues the download from where it stopped",
-                                            run: { actions.onResumeInstall(targetID) }))
-    }
-
-    private func startButton(_ actions: LocalModelsViewActions, title: String = "Start") -> ModelRowButton {
-        ModelRowButton(title: title, label: "\(title) \(name)", hint: "Starts \(name) so it is ready to use",
-                       run: { actions.onStartModel(targetID) })
-    }
-
-    private func offFace(line: String? = nil) -> ModelRowFace {
-        let said = line ?? restingLine
-        let word = state == .paused ? "Paused" : state == .unavailable ? "Unavailable" : "Off"
-        // "Needs Inkling 2 Mini" already says why it cannot be used: no second word for it
-        return ModelRowFace(line: said, word: said == Self.needsInkling ? nil : word, spoken: word)
-    }
-
-    private static let needsInkling = "Needs Inkling 2 Mini"
-
-    /// Installed. Usable, starting, or stopped with the key that starts it.
-    private func installedFace(_ actions: LocalModelsViewActions, startable: Bool) -> ModelRowFace {
-        let canStart = startable && (action == .startVoiceModels || action == .retryInkling)
-        switch state {
-        case .running, .ready:
-            return readyFace
-        case .starting:
-            return ModelRowFace(line: purpose, word: "Starting…", spoken: "Starting")
-        case .unavailable where nonEmptyDetail != nil:
-            // it is on disk and did not start: say why, and offer the start again
-            var face = ModelRowFace(line: nonEmptyDetail, lineIsProblem: true, spoken: "Did not start")
-            if canStart { face.button = startButton(actions, title: "Retry") } else { face.word = "Unavailable" }
-            return face
-        case .paused:
-            return offFace()
-        default:
-            if canStart {
-                return ModelRowFace(line: purpose, spoken: "Installed, not running", button: startButton(actions))
-            }
-            return startable ? offFace() : readyFace
-        }
-    }
-
-    /// The installer has nothing to say: the inventory's own state and action decide.
-    private func idleFace(_ actions: LocalModelsViewActions) -> ModelRowFace {
-        switch state {
-        case .running, .ready:
-            return readyFace
-        case .starting:
-            return ModelRowFace(line: purpose, word: "Starting…", spoken: "Starting")
-        case .downloading:
-            return ModelRowFace(line: nonEmptyDetail ?? "Downloading…", spoken: "Downloading", bar: true)
-        case .paused:
-            return offFace()
-        case .unavailable, .off:
-            break
-        }
-        guard let action else { return offFace() }
-        if tracked {
-            switch action {
-            case .installInkling, .installVoiceModels:
-                return install?.canResume == true ? pausedFace(actions) : missingFace(actions)
-            case .startVoiceModels:
-                return ModelRowFace(line: purpose, spoken: "Installed, not running", button: startButton(actions))
-            case .retryInkling:
-                if state == .off {
-                    return ModelRowFace(line: purpose, spoken: "Installed, not running", button: startButton(actions))
-                }
-                return ModelRowFace(line: nonEmptyDetail ?? purpose, lineIsProblem: nonEmptyDetail != nil, spoken: "Did not start",
-                                    button: startButton(actions, title: "Retry"))
-            case .installLocomo, .importInkling, .openInklingFolder:
-                break
-            }
-        }
-        switch action {
-        case .installLocomo:
-            let failed = state == .unavailable && nonEmptyDetail != nil
-            return ModelRowFace(
-                line: failed ? nonEmptyDetail : purpose, lineIsProblem: failed, spoken: failed ? "Failed" : "Not installed",
-                button: ModelRowButton(title: failed ? "Retry" : "Install", primary: failed,
-                                       label: "\(failed ? "Retry" : "Install") \(name)", hint: "Installs the optional \(name) plugin",
-                                       run: { actions.onAction(.installLocomo) }))
-        case .importInkling, .openInklingFolder:
-            return ModelRowFace(line: purpose, spoken: "Off",
-                                button: ModelRowButton(title: action.label, label: "\(action.label) \(name)", hint: "",
-                                                       run: { actions.onAction(action) }))
-        case .installInkling, .retryInkling, .installVoiceModels, .startVoiceModels:
-            // a row that only depends on Inkling: Inkling's own row holds the key
-            return offFace(line: Self.needsInkling)
+        .onChange(of: chat.status) { _, status in
+            if status == .ready { wasConnected = true }
+            if status == .off, PreviewScreen.requested == nil { chat.start() }
         }
     }
 }
@@ -494,8 +259,17 @@ private struct ModelRowView: View {
     let item: ModelRowItem
     let compact: Bool
     let actions: LocalModelsViewActions
-    @Binding var partsShown: Bool
     @AppStorage(AppBuilderChoice.preferenceKey, store: AgentIsolation.defaults) private var localBuilds = false
+    @State private var partsShown = false
+    /// the removal being confirmed, the row's own or one of its parts'
+    @State private var asking: ModelRowRemoval?
+    /// read once when Remove is clicked: it measures what would be removed
+    @State private var removalText = ""
+    /// where the pointer is: the row, and within it one of the models listed under it
+    @State private var hovering = false
+    @State private var hoveredPart: String?
+    /// the Remove key the keyboard is on: the row's id, or a part's
+    @FocusState private var focusedRemove: String?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -513,13 +287,11 @@ private struct ModelRowView: View {
 
     var body: some View {
         let face = rowFace
+        let removal = item.removal(actions)
         VStack(alignment: .leading, spacing: 9) {
             HStack(alignment: .center, spacing: 12) {
-                words(face)
+                words(face, removal)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                if !compact, !item.resourceTexts.isEmpty {
-                    resources
-                }
                 if showsBuilderSwitch {
                     Toggle("Local App Builder", isOn: $localBuilds)
                         .toggleStyle(.switch)
@@ -527,8 +299,16 @@ private struct ModelRowView: View {
                         .help("Use Inkling 2 Mini for new app builds on this Mac. Chat stays on your selected assistant.")
                         .onChange(of: localBuilds) { _, _ in actions.onRefresh() }
                 } else {
-                    slot(face)
+                    slot(face).fixedSize(horizontal: true, vertical: false)
                 }
+            }
+            if face.lineIsProblem, let line = face.line {
+                Text(line)
+                    .font(Violet.text(13))
+                    .foregroundStyle(Violet.problemInk)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .accessibilityLabel("\(item.name): \(line)")
             }
             if face.bar {
                 LocalModelProgressBar(progress: item.install?.progress, indeterminate: face.indeterminate,
@@ -541,17 +321,49 @@ private struct ModelRowView: View {
         .padding(.horizontal, ModelsLayout.inset)
         .padding(.vertical, 11)
         .frame(minHeight: 56)
+        // The row's height follows the spring while what it discloses is laid out at once where it will
+        // end: cut to the row, the models under Speech come into view as the card grows, never below it.
+        .clipped()
         .contentShape(Rectangle())
+        .onHover { hovering = $0 }
         .help(item.tooltip)
+        .alert(asking?.title ?? "", isPresented: Binding(get: { asking != nil }, set: { if !$0 { asking = nil } }),
+               presenting: asking) { removal in
+            Button("Cancel", role: .cancel) {}
+            Button(ModelRowRemoval.word, role: .destructive, action: removal.run)
+        } message: { _ in
+            Text(removalText)
+        }
+    }
+
+    private func ask(_ removal: ModelRowRemoval) {
+        removalText = removal.explanation()
+        asking = removal
+    }
+
+    /// The small Remove beside a description. It keeps its place and is only painted while the pointer is on
+    /// its row or the keyboard is on it, so the keyboard and VoiceOver reach it without a pointer.
+    private func removeKey(_ removal: ModelRowRemoval, id: String, pointerHere: Bool) -> some View {
+        let shown = pointerHere || focusedRemove == id
+        return Button(ModelRowRemoval.word) { ask(removal) }
+            .buttonStyle(.borderless)
+            .font(Violet.text(12))
+            .foregroundStyle(shown ? Violet.inkSoft : Color.clear)
+            .allowsHitTesting(shown)
+            .focused($focusedRemove, equals: id)
+            .fixedSize()
+            .accessibilityLabel(removal.label)
+            .accessibilityHint(ModelRowRemoval.hint)
+            .accessibilityIdentifier("remove-model-\(id)")
     }
 
     // the name, the line under it and, in a narrow window, Disk and RAM under that
     @ViewBuilder
-    private func words(_ face: ModelRowFace) -> some View {
+    private func words(_ face: ModelRowFace, _ removal: ModelRowRemoval?) -> some View {
         let label = [item.name, item.purpose].compactMap { $0 }.joined(separator: ", ")
         let value = spokenValue(face)
         VStack(alignment: .leading, spacing: 2) {
-            if item.parts.isEmpty {
+            if item.parts.isEmpty && item.resourceTexts.isEmpty {
                 nameText
             } else {
                 Button {
@@ -568,21 +380,31 @@ private struct ModelRowView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(label)
-                .accessibilityValue("\(value), \(partsShown ? "models shown" : "models hidden")")
-                .accessibilityHint("Shows or hides the \(item.parts.count) models it is made of")
+                .accessibilityValue("\(value), \(partsShown ? "details shown" : "details hidden")")
+                .accessibilityHint("Show or hide components and resource use")
             }
-            if let line = face.line {
-                Text(line)
-                    .font(Violet.text(13))
-                    .foregroundStyle(face.lineIsProblem ? Violet.problemInk : Violet.inkSoft)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityHidden(!item.parts.isEmpty)
+            let line = face.lineIsProblem ? nil : face.line
+            if line != nil || removal != nil {
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    if let line {
+                        Text(line)
+                            .font(Violet.text(13))
+                            .foregroundStyle(Violet.inkSoft)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityHidden(!item.parts.isEmpty)
+                    }
+                    // while a part has the pointer, only that part's Remove shows
+                    if let removal { removeKey(removal, id: item.id, pointerHere: hovering && hoveredPart == nil) }
+                }
             }
-            if compact, !item.resourceTexts.isEmpty {
+            if partsShown, !item.resourceTexts.isEmpty {
                 resources.padding(.top, 1)
             }
         }
-        .modifier(RowWordsAccessibility(combined: item.parts.isEmpty, label: label, value: value))
+        .modifier(RowWordsAccessibility(combined: item.parts.isEmpty && item.resourceTexts.isEmpty, label: label, value: value))
+        .accessibilityActions {
+            if let removal { Button(removal.label) { ask(removal) } }
+        }
     }
 
     private var nameText: some View {
@@ -620,6 +442,7 @@ private struct ModelRowView: View {
     private var partsList: some View {
         VStack(alignment: .leading, spacing: 7) {
             ForEach(item.parts) { part in
+                let removal = item.removal(of: part, actions)
                 HStack(alignment: .firstTextBaseline, spacing: 10) {
                     Group {
                         if let purpose = part.purpose {
@@ -630,7 +453,10 @@ private struct ModelRowView: View {
                     }
                     .font(Violet.text(13))
                     .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    // the words take the width first, so Remove and the spacer never wrap them early
+                    .layoutPriority(1)
+                    if let removal { removeKey(removal, id: part.id, pointerHere: hoveredPart == part.id) }
+                    Spacer(minLength: 0)
                     if let bytes = part.diskBytes, bytes > 0 {
                         Text(ModelByteFormat.compact(bytes))
                             .font(Violet.text(12.5).monospacedDigit())
@@ -638,9 +464,16 @@ private struct ModelRowView: View {
                             .fixedSize()
                     }
                 }
+                .contentShape(Rectangle())
+                .onHover { inside in
+                    if inside { hoveredPart = part.id } else if hoveredPart == part.id { hoveredPart = nil }
+                }
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel([part.name, part.purpose].compactMap { $0 }.joined(separator: ", "))
                 .accessibilityValue(part.diskBytes.flatMap { $0 > 0 ? "Disk \(ModelByteFormat.compact($0))" : nil } ?? "")
+                .accessibilityActions {
+                    if let removal { Button(removal.label) { ask(removal) } }
+                }
             }
         }
         .padding(.top, 9)
@@ -694,30 +527,20 @@ struct LocalModelsListView: View {
     var heading: String? = nil
 
     @State private var width: CGFloat = 640
-    @AppStorage("models.speechPartsShown") private var speechPartsShown = false
-
-    private var speechDependencyWait: String? {
-        if entries.contains(where: { $0.id == "bro-voice" && ($0.state == .ready || $0.state == .running || $0.state == .starting) }) {
-            return nil
-        }
-        return LocalModelStartup.speechDependencyWait(installSnapshot)
-    }
 
     private var compact: Bool { width < ModelsLayout.compactBelow }
 
     /// A fixed order, so nothing moves when a model starts: what you talk to first, then what builds on it.
     private var groups: [LocalModelCategoryGroup] {
-        let order: [LocalModelCategory] = [.localVoice, .appBuilding, .safetyAndSystem, .music, .broVoice]
-        return LocalModelsSummary(entries: entries).groupedByPurpose.sorted {
+        let order: [LocalModelCategory] = [.localVoice, .appBuilding, .safetyAndSystem, .broVoice]
+        return LocalModelsSummary(entries: entries.filter { $0.id != "locomo-music" }).groupedByPurpose.sorted {
             (order.firstIndex(of: $0.category) ?? order.count) < (order.firstIndex(of: $1.category) ?? order.count)
         }
     }
 
     /// What a start, an import or the Locomo plugin has to say, when no row is saying it already.
     private var message: String? {
-        guard let msg = actionMessage, !msg.isEmpty else { return nil }
-        if installSnapshot.localVoiceGroup.phase.isActive { return nil }
-        if case .failed = installSnapshot.localVoiceGroup.phase { return nil }
+        guard let msg = actionMessage, !msg.isEmpty, !msg.localizedCaseInsensitiveContains("locomo") else { return nil }
         return msg
     }
 
@@ -746,6 +569,7 @@ struct LocalModelsListView: View {
                     .font(Violet.text(12.5))
                     .foregroundStyle(Violet.inkSoft)
                     .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
                     .padding(.bottom, 2)
             }
 
@@ -791,8 +615,7 @@ struct LocalModelsListView: View {
 
             VStack(spacing: 0) {
                 ForEach(Array(rows.enumerated()), id: \.element.id) { index, item in
-                    ModelRowView(item: item, compact: compact, actions: actions,
-                                 partsShown: item.parts.isEmpty ? .constant(false) : $speechPartsShown)
+                    ModelRowView(item: item, compact: compact, actions: actions)
                     if index < rows.count - 1 {
                         Rectangle().fill(Violet.line).frame(height: 1)
                             .padding(.leading, ModelsLayout.inset)
@@ -830,138 +653,28 @@ struct LocalModelsListView: View {
     // MARK: rows
 
     private func items(for group: LocalModelCategoryGroup) -> [ModelRowItem] {
-        let speech = group.entries.filter { Self.isSpeechPart($0) }
-        var out: [ModelRowItem] = []
-        var speechPlaced = false
-        for entry in group.entries {
-            if Self.isSpeechPart(entry) {
-                // the five stand where the first of them stood
-                if !speechPlaced, let unit = speechItem(speech) { out.append(unit) }
-                speechPlaced = true
-            } else {
-                out.append(item(for: entry))
-            }
-        }
-        return out
-    }
-
-    private static func isSpeechPart(_ entry: LocalModelEntry) -> Bool {
-        ModelInstallUnit.speechStack.modelIDs.contains(entry.id)
-    }
-
-    private func item(for entry: LocalModelEntry) -> ModelRowItem {
-        let usage = resourceSnapshot.entry(for: entry.id)
-        var tips = [entry.identifier, entry.backend]
-        if let task = entry.activeTask { tips.append(task) }
-        if let detail = installSnapshot.state(for: entry.id)?.detail ?? entry.detail { tips.append(detail) }
-        return ModelRowItem(
-            id: entry.id,
-            targetID: entry.id,
-            name: entry.name,
-            purpose: Self.purpose(for: entry.id),
-            state: entry.state,
-            activeTask: entry.activeTask,
-            detail: entry.detail,
-            action: entry.action,
-            install: installSnapshot.state(for: entry.id),
-            tracked: ModelInstallUnit.inkling.modelIDs.contains(entry.id),
-            diskBytes: usage?.disk.bytes,
-            ram: usage?.ram,
-            tooltip: tips.joined(separator: " · "),
-            externallyInstalling: locomoInstalling && entry.id == "locomo-music",
-            waitingDetail: ModelInstallUnit.speechStack.modelIDs.contains(entry.id)
-                ? speechDependencyWait : nil
-        )
-    }
-
-    /// The five speech models as the one thing they are: one install, one process, one Disk and RAM total.
-    private func speechItem(_ parts: [LocalModelEntry]) -> ModelRowItem? {
-        guard let first = parts.first else { return nil }
-        // the model the installer is working on (or failed on) speaks for the unit
-        let lead = parts.max { Self.rank(installSnapshot.state(for: $0.id)?.phase) < Self.rank(installSnapshot.state(for: $1.id)?.phase) } ?? first
-        let install = installSnapshot.state(for: lead.id)
-
-        let states = parts.map(\.state)
-        let state: LocalModelState
-        if states.contains(.running) { state = .running }
-        else if states.contains(.starting) { state = .starting }
-        else if states.contains(.downloading) { state = .downloading }
-        else if states.contains(.unavailable) { state = .unavailable }
-        else if states.contains(.paused) { state = .paused }
-        else if states.allSatisfy({ $0 == .ready }) { state = .ready }
-        else { state = .off }
-        let speaker = parts.first { $0.state == state } ?? first
-
-        let disks = parts.compactMap { resourceSnapshot.entry(for: $0.id)?.disk.bytes }
-        let rams = parts.compactMap { resourceSnapshot.entry(for: $0.id)?.ram }
-        let ram: ModelRAMUsage?
-        if let total = resourceSnapshot.sharedSpeechRAM, total > 0 {
-            // one process holds all five: its footprint is the total
-            ram = .measured(total)
-        } else if rams.contains(.shared) || rams.contains(.unknown) {
-            ram = .unknown
-        } else {
-            ram = nil
-        }
-
-        return ModelRowItem(
-            id: "speech",
-            targetID: lead.id,
-            name: "Speech",
-            purpose: "Hears you and speaks replies",
-            state: state,
-            activeTask: parts.first { $0.state == .running }?.activeTask,
-            detail: speaker.detail,
-            action: lead.action ?? first.action,
-            install: install,
-            tracked: true,
-            diskBytes: disks.isEmpty ? nil : disks.reduce(0, +),
-            ram: ram,
-            tooltip: parts.map { "\($0.name): \($0.identifier)" }.joined(separator: "\n"),
-            externallyInstalling: false,
-            activeItemName: install?.phase == .downloading ? lead.name : nil,
-            waitingDetail: speechDependencyWait,
-            parts: parts.map {
-                ModelRowPart(id: $0.id, name: $0.name, purpose: Self.purpose(for: $0.id),
-                             diskBytes: resourceSnapshot.entry(for: $0.id)?.disk.bytes)
-            }
-        )
-    }
-
-    private static func rank(_ phase: ModelInstallPhase?) -> Int {
-        switch phase {
-        case .failed: return 9
-        case .cancelling: return 8
-        case .downloading: return 7
-        case .installing: return 6
-        case .verifying: return 5
-        case .preparing: return 4
-        case .queued: return 3
-        case .cancelled: return 2
-        case .idle, .readyToStart, .readyToUse, nil: return 0
-        }
-    }
-
-    private static func purpose(for id: String) -> String? {
-        switch id {
-        case "inkling-llm": return "Answers and reasons"
-        case "voice-vad": return "Detects speech"
-        case "voice-asr-stream": return "Live transcription"
-        case "voice-asr-final": return "Final transcript"
-        case "voice-turn": return "Detects turn end"
-        case "voice-tts": return "Speaks replies"
-        case "local-builder": return "Builds apps without ChatGPT"
-        case "phone-app-llm": return "Answers apps on your phone"
-        case "violet-shield": return "Safety checks for your phone"
-        case "handset-dictation": return "Dictation for your phone"
-        case "locomo-music": return "Makes music, an optional plugin"
-        case "bro-voice": return "Live voice through Bro"
-        default: return nil
-        }
+        ModelRows.items(for: group.entries, installSnapshot: installSnapshot, resourceSnapshot: resourceSnapshot,
+                        locomoInstalling: locomoInstalling)
     }
 }
 
 // MARK: - Agent & Host Wrapper Views
+
+/// The one line at the top of Settings → Models, always shown: whether the local models run on this Mac
+/// (MacGuidance.modelsPageLine, the same rules and words as setup).
+struct ModelsGuidanceLine: View {
+    @ObservedObject var host: HostModel
+    /// the line says whether ChatGPT is connected: it follows the sign-in
+    @ObservedObject private var chat = MacChat.shared
+
+    var body: some View {
+        Text(host.modelsGuidanceLine)
+            .font(Violet.text(12.5)).lineSpacing(2)
+            .foregroundStyle(Violet.inkSoft)
+            .fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
+    }
+}
 
 struct AgentModelDetailsView: View {
     @ObservedObject var model: AgentModel
@@ -982,7 +695,13 @@ struct AgentModelDetailsView: View {
                 onRetryInstall: model.retryInstall,
                 onStartModel: model.startModel,
                 canChooseBuilder: model.codexSignIn == .signedIn,
-                onRefresh: { model.refreshLocalModels(forceProbe: true) }
+                onRefresh: { model.refreshLocalModels(forceProbe: true) },
+                onRemoveModel: model.removeModel,
+                canRemoveModel: model.canRemoveModel,
+                removalExplanation: model.removalExplanation,
+                onRemovePart: model.removePart,
+                canRemovePart: model.canRemovePart,
+                partRemovalExplanation: model.partRemovalExplanation
             )
         )
         .onAppear {
@@ -1020,7 +739,13 @@ struct HostLocalModelsView: View {
                 onRetryInstall: host.retryInstall,
                 onStartModel: host.startModel,
                 canChooseBuilder: host.tenants.values.contains { $0.codexSignIn == .signedIn },
-                onRefresh: { host.refreshLocalModels(forceProbe: true) }
+                onRefresh: { host.refreshLocalModels(forceProbe: true) },
+                onRemoveModel: host.removeModel,
+                canRemoveModel: host.canRemoveModel,
+                removalExplanation: host.removalExplanation,
+                onRemovePart: host.removePart,
+                canRemovePart: host.canRemovePart,
+                partRemovalExplanation: host.partRemovalExplanation
             ),
             scrolls: scrolls,
             heading: heading

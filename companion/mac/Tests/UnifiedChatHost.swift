@@ -1,10 +1,11 @@
-// Pure-Foundation host tests for the unified Violet Agent chat architecture:
-// 1. One-time migration & deduplication from legacy phones/*/chats.json + mac-chat/* into <support>/chats.json
-// 2. Multi-source live turn merging (Mac, emulator, physical Violet) and relaunch persistence without duplicates
-// 3. New chat archiving & clean cross-device reset
-// 4. Rename & delete on both saved chats AND active current chat
-// 5. Reopen/resume deduplication preserving custom title & mission
-// 6. UnifiedBuilderPolicy tool exposure, canModifyOS auto-detection (local checkout & os-workspace),
+// Pure-Foundation host tests of the Mac's chats (VioletAgent/UnifiedChatStore.swift) and of the builder policy:
+// 1. A chat is one file, chats/<id>.json: it round-trips, its lines only grow, a damaged file is skipped and left.
+// 2. Files of earlier versions (chats.json, mac-chat/current-chat.json, phones/*/typed-chat, phones/*/chats.json)
+//    are neither read nor deleted; mac-chat/waiting-builds.json becomes cards once.
+// 3. Each chat keeps its model; a new chat starts on the one picked last.
+// 4. Each chat keeps its own files folder, chats/<id>/, for as long as it is: not shared, not cleared by New chat,
+//    deleted with the chat.
+// 5. UnifiedBuilderPolicy tool exposure, canModifyOS auto-detection (local checkout & os-workspace),
 //    and Preview-first / physical-Violet promotion-safety instructions
 import Foundation
 
@@ -16,15 +17,13 @@ enum UnifiedChatHost {
     }
 
     static func main() throws {
-        try testLegacyMigrationAndDeduplication()
-        try testLegacyMigrationPreservesIndependentMetadata()
-        try testEmptyFolderAndLegacyDistantPastMigration()
-        try testMultiSourceLiveTurnMergingAndRelaunch()
-        try testNewChatArchivingAndEmptyNoOp()
-        try testRenameAndDeleteSavedAndCurrentChats()
-        try testReopenAndMacResumeDeduplication()
-        try testWhenItWasSaidSurvives()
-        try testWordsTakenBackLeaveNoChat()
+        try testRecordRoundTripsAndLinesOnlyGrow()
+        try testDamagedFileIsSkippedAndLeft()
+        try testEarlierFilesAreNotReadNorDeleted()
+        try testEarlierWaitingBuildsBecomeCardsOnce()
+        try testEachChatKeepsItsModel()
+        try testEachChatKeepsItsOwnFolder()
+        try testRenameDeleteAndTheCurrentChatAcrossRelaunch()
         try testUnifiedBuilderPolicyAndOSWorkspaceDetection()
         print("UnifiedChatHost: all tests passed")
     }
@@ -47,473 +46,261 @@ enum UnifiedChatHost {
         return url
     }
 
-    // Legacy on-disk structures matching pre-unification phones/*/chats.json & mac-chat/current-chat.json
-    private struct LegacySavedBlob: Codable {
-        var chats: [ChatRecord]
-        var since: Date
-        var mission: String?
-        var live: ChatRecord?
+    private static func line(_ id: String, _ text: String, user: Bool = true, at: Double = 1_750_000_000) -> ChatFile.Line {
+        ChatFile.Line(id: id, user: user, text: text, at: Date(timeIntervalSince1970: at))
     }
 
-    private struct LegacyMacLine: Codable {
-        let id: String
-        let user: Bool
-        let text: String
-        let at: Date
+    private static func write(_ text: String, _ url: URL) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(text.utf8).write(to: url)
     }
 
-    // MARK: - 1. Migration & Dedup
+    private static func read(_ url: URL) -> String? { try? String(contentsOf: url, encoding: .utf8) }
 
-    private static func testLegacyMigrationAndDeduplication() throws {
-        let fm = FileManager.default
-        let support = try makeTempDir(tag: "migrate")
-        defer { try? fm.removeItem(at: support) }
+    // MARK: - 1. One file a chat
 
-        let emuKey = String(repeating: "a", count: 64)
-        let physKey = String(repeating: "b", count: 64)
-        let emuDir = support.appendingPathComponent("phones/\(emuKey)", isDirectory: true)
-        let physDir = support.appendingPathComponent("phones/\(physKey)", isDirectory: true)
-        let macDir = support.appendingPathComponent("mac-chat", isDirectory: true)
-        try fm.createDirectory(at: emuDir, withIntermediateDirectories: true)
-        try fm.createDirectory(at: physDir, withIntermediateDirectories: true)
-        try fm.createDirectory(at: macDir, withIntermediateDirectories: true)
-
-        let now = Date()
-        let idA = UUID()
-        let idB = UUID()
-        let idB_dup = UUID()
-        let idC = UUID()
-        let idD = UUID()
-
-        let recA_plain = ChatRecord(
-            id: idA,
-            title: "Build counter",
-            started: now.addingTimeInterval(-600),
-            ended: now.addingTimeInterval(-500),
-            lines: [SavedLine(user: true, text: "build counter"), SavedLine(user: false, text: "done")]
-        )
-        let recA_sameID_richer = ChatRecord(
-            id: idA,
-            title: "Tap Counter",
-            started: now.addingTimeInterval(-600),
-            ended: now.addingTimeInterval(-490),
-            lines: [SavedLine(user: true, text: "build counter"), SavedLine(user: false, text: "done")],
-            mission: "m-counter"
-        )
-        let recB_plain = ChatRecord(
-            id: idB,
-            title: "Build a timer",
-            started: now.addingTimeInterval(-400),
-            ended: now.addingTimeInterval(-300),
-            lines: [SavedLine(user: true, text: "build timer"), SavedLine(user: false, text: "timer ready")]
-        )
-        let recB_contentDup_richer = ChatRecord(
-            id: idB_dup,
-            title: "My Custom Timer",
-            started: now.addingTimeInterval(-405),
-            ended: now.addingTimeInterval(-295),
-            lines: [SavedLine(user: true, text: "build timer"), SavedLine(user: false, text: "timer ready")],
-            mission: "m-timer"
-        )
-        let recC = ChatRecord(
-            id: idC,
-            title: "Battery check",
-            started: now.addingTimeInterval(-350),
-            ended: now.addingTimeInterval(-250),
-            lines: [SavedLine(user: true, text: "check battery"), SavedLine(user: false, text: "85%")]
-        )
-        let recD = ChatRecord(
-            id: idD,
-            title: "Mac chat note",
-            started: now.addingTimeInterval(-450),
-            ended: now.addingTimeInterval(-420),
-            lines: [SavedLine(user: true, text: "mac note"), SavedLine(user: false, text: "noted")]
-        )
-
-        let emuLive = ChatRecord(
-            id: UUID(),
-            title: "Edit home screen",
-            started: now.addingTimeInterval(-120),
-            ended: now.addingTimeInterval(-60),
-            lines: [SavedLine(user: true, text: "edit home screen"), SavedLine(user: false, text: "editing in Preview")],
-            mission: "m-home"
-        )
-        let physLive = ChatRecord(
-            id: UUID(),
-            title: "Phone question",
-            started: now.addingTimeInterval(-180),
-            ended: now.addingTimeInterval(-150),
-            lines: [SavedLine(user: true, text: "what time is it"), SavedLine(user: false, text: "3pm")]
-        )
-
-        let encoder = JSONEncoder()
-        try encoder.encode(LegacySavedBlob(
-            chats: [recA_plain, recB_plain],
-            since: now.addingTimeInterval(-200),
-            mission: "m-home",
-            live: emuLive
-        )).write(to: emuDir.appendingPathComponent("chats.json"))
-
-        try encoder.encode(LegacySavedBlob(
-            chats: [recA_sameID_richer, recB_contentDup_richer, recC],
-            since: now.addingTimeInterval(-280),
-            mission: nil,
-            live: physLive
-        )).write(to: physDir.appendingPathComponent("chats.json"))
-
-        try encoder.encode(LegacySavedBlob(
-            chats: [recD],
-            since: .distantPast,
-            mission: nil,
-            live: nil
-        )).write(to: macDir.appendingPathComponent("chats.json"))
-
-        try encoder.encode([
-            LegacyMacLine(id: "mac-1", user: true, text: "unpaired mac question", at: now.addingTimeInterval(-220)),
-            LegacyMacLine(id: "mac-2", user: false, text: "mac answer", at: now.addingTimeInterval(-210)),
-        ]).write(to: macDir.appendingPathComponent("current-chat.json"))
-
-        let store = ChatStore(folder: support)
-        let unifiedFile = support.appendingPathComponent("chats.json")
-        try check(fm.fileExists(atPath: unifiedFile.path), "unified <support>/chats.json must be written on migration")
-
-        // Newest live thread (`emuLive`) stays active; older distinct live threads (`physLive`, `mac-chat/current-chat.json`)
-        // are archived into `chats` so ZERO history is lost.
-        try check(store.live?.title == "Edit home screen", "newest legacy live must remain active live")
-        try check(store.mission == "m-home", "winning live mission must be preserved")
-        try check(store.chats.count == 6, "expected 4 deduped saved chats + 2 older live threads, got \(store.chats.count)")
-
-        // Verify richer duplicate resolution (recA_sameID_richer & recB_contentDup_richer).
-        let mergedA = store.chats.first { $0.id == idA }
-        try check(mergedA?.mission == "m-counter" && mergedA?.title == "Tap Counter", "same-ID dedup must keep richer record")
-        let timerMatches = store.chats.filter { $0.lines.first?.text == "build timer" }
-        try check(timerMatches.count == 1, "content-signature dedup must collapse duplicate records")
-        try check(timerMatches.first?.title == "My Custom Timer" && timerMatches.first?.mission == "m-timer",
-                  "content dedup must preserve richer custom title and mission")
-
-        // Verify strict descending chronological order by `ended`.
-        for i in 1..<store.chats.count {
-            try check(store.chats[i - 1].ended >= store.chats[i].ended, "chats must be sorted newest ended first")
-        }
-        try check(store.since >= now.addingTimeInterval(-201), "unified since should reflect latest legacy since")
-
-        // Deleting a migrated chat MUST stay deleted on reload (one-time migration).
-        store.delete(idD)
-        try check(store.chats.count == 5, "delete must remove migrated chat")
-        let reloaded = ChatStore(folder: support)
-        try check(reloaded.chats.count == 5, "deleted migrated chat must NOT resurrect on reload")
-        try check(!reloaded.chats.contains(where: { $0.id == idD }), "deleted chat ID must remain absent")
-    }
-
-    private static func testLegacyMigrationPreservesIndependentMetadata() throws {
-        for sameID in [false, true] {
-            for reversed in [false, true] {
-                let support = try makeTempDir(tag: "independent-metadata")
-                defer { try? FileManager.default.removeItem(at: support) }
-                let folder = support.appendingPathComponent("phones/synthetic")
-                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                let date = Date(timeIntervalSince1970: 1_790_000_000)
-                let lines = [SavedLine(user: true, text: "build timer"), SavedLine(user: false, text: "timer ready")]
-                let custom = ChatRecord(id: UUID(), title: "My renamed timer", started: date, ended: date, lines: lines)
-                let mission = ChatRecord(id: sameID ? custom.id : UUID(), title: ChatStore.title("build timer"),
-                    started: date, ended: date.addingTimeInterval(1), lines: lines, mission: "m-timer")
-                let legacy = LegacySavedBlob(chats: reversed ? [mission, custom] : [custom, mission], since: date, mission: nil)
-                try JSONEncoder().encode(legacy).write(to: folder.appendingPathComponent("chats.json"))
-                let migrated = ChatStore(folder: support)
-                try check(migrated.chats.count == 1, "duplicate copies must migrate into one chat")
-                try check(migrated.chats.first?.title == custom.title && migrated.chats.first?.mission == "m-timer",
-                          "migration must preserve independent custom title and mission for same/different IDs in either input order")
-                try check(migrated.chats.first?.lines == lines, "metadata merging must preserve messages")
-                let reloaded = ChatStore(folder: support)
-                try check(reloaded.chats == migrated.chats, "merged metadata must survive relaunch")
-            }
-        }
-    }
-
-    private static func testEmptyFolderAndLegacyDistantPastMigration() throws {
-        let fm = FileManager.default
-        let emptySupport = try makeTempDir(tag: "empty")
-        defer { try? fm.removeItem(at: emptySupport) }
-
-        let emptyStore = ChatStore(folder: emptySupport)
-        try check(emptyStore.chats.isEmpty && emptyStore.live == nil && emptyStore.since == .distantPast,
-                  "fresh empty support dir must start clean")
-        try check(!fm.fileExists(atPath: emptySupport.appendingPathComponent("chats.json").path),
-                  "empty store with no legacy files should not eagerly write chats.json")
-
-        // Legacy store with archived chats and `since == .distantPast`: unified `since` advances past latest `ended`.
-        let legacySupport = try makeTempDir(tag: "distant-past")
-        defer { try? fm.removeItem(at: legacySupport) }
-        let phoneDir = legacySupport.appendingPathComponent("phones/" + String(repeating: "c", count: 64), isDirectory: true)
-        try fm.createDirectory(at: phoneDir, withIntermediateDirectories: true)
-        let pastEnded = Date().addingTimeInterval(-120)
-        try JSONEncoder().encode(LegacySavedBlob(
-            chats: [ChatRecord(id: UUID(), title: "Old", started: pastEnded.addingTimeInterval(-30), ended: pastEnded,
-                               lines: [SavedLine(user: true, text: "hi")])],
-            since: .distantPast,
-            mission: nil,
-            live: nil
-        )).write(to: phoneDir.appendingPathComponent("chats.json"))
-
-        let migrated = ChatStore(folder: legacySupport)
-        try check(migrated.chats.count == 1, "archived chat migrated")
-        try check(migrated.since > .distantPast, "since must advance past .distantPast when archived chats exist")
-    }
-
-    // MARK: - 2. Multi-Source Live Merging & Relaunch Persistence
-
-    /// A chat taken up again is dated anew, put away, merged and opened by the next launch: when each line was first
-    /// said, and so whose ChatGPT account it belongs to, stays with it.
-    private static func testWhenItWasSaidSurvives() throws {
-        let support = try makeTempDir(tag: "said")
-        defer { try? FileManager.default.removeItem(at: support) }
-        let before = Date().addingTimeInterval(-1000), boundary = before.addingTimeInterval(500)
-        func old(_ lines: [SavedLine]) -> [SavedLine] { lines.filter { $0.text == "old words" } }
-        func check(_ lines: [SavedLine], _ what: String) throws {
-            try Self.check(!old(lines).isEmpty && old(lines).allSatisfy { ($0.said ?? .distantPast) < boundary }, "\(what): \(lines)")
-        }
-        // dated anew by MacChat.resume, beside a new line
-        let now = Date().addingTimeInterval(1)
-        let again = UnifiedChatSourceLine(id: "r1", user: true, text: "old words", at: now, sourceKey: "mac", saidAt: before)
-        let new = UnifiedChatSourceLine(id: "n1", user: true, text: "new words", at: now.addingTimeInterval(1), sourceKey: "mac")
-        ChatStore(folder: support).syncSource(key: "mac", lines: [again, new])
-        let store = ChatStore(folder: support)
-        try check(store.unifiedLiveLines, "the next launch")
-        try Self.check(store.unifiedLiveLines.last?.said == new.at, "a new line was said when it is dated")
-        // the window's own copies, put away with it
-        let shown = store.unifiedLiveLines.enumerated().map { i, l in
-            SavedLine(user: l.user, text: l.text, at: now.addingTimeInterval(5), lineID: "persisted-x-\(i)", saidAt: l.said ?? .distantPast)
-        }
-        store.newChat(fromLines: shown + [SavedLine(user: true, text: "old words", at: now, lineID: "elsewhere", saidAt: before)])
-        try check(store.chats[0].lines, "put away")
-        try check(ChatStore(folder: support).chats[0].lines, "and saved")
-        try check(DeviceCoexistence.conversationContext(sourceKey: "mac", lines: store.chats[0].lines), "what an agent is given")
-        // one line kept in two places was said when the older says
-        let a = SavedLine(user: true, text: "old words", at: before), b = SavedLine(user: true, text: "old words", at: now)
-        try check(ChatStore.mergeLines(base: [a], incoming: [b]), "merged")
-        try check(ChatStore.mergeArchiveLines(base: [a], incoming: [SavedLine(user: true, text: "old words", at: now, lineID: "z")]), "merged by id")
-        // lines saved before this was kept say nothing of it
-        let legacy = try JSONDecoder().decode(SavedLine.self, from: Data(#"{"user":true,"text":"hi"}"#.utf8))
-        try Self.check(legacy.said == nil, "nobody knows when")
-    }
-
-    /// The first message of a chat, shown and then taken back because nobody got it, is not kept as said.
-    private static func testWordsTakenBackLeaveNoChat() throws {
-        let support = try makeTempDir(tag: "takenback")
+    private static func testRecordRoundTripsAndLinesOnlyGrow() throws {
+        let support = try makeTempDir(tag: "record")
         defer { try? FileManager.default.removeItem(at: support) }
         let store = ChatStore(folder: support)
-        func line(_ id: String) -> UnifiedChatSourceLine { .init(id: id, user: true, text: "first", at: Date(), sourceKey: "mac") }
-        store.syncSource(key: "mac", lines: [line("1")])
-        store.syncSource(key: "mac", lines: [])
-        try check(store.live == nil && store.unifiedLiveLines.isEmpty, "nothing stands as sent")
+        try check(store.currentID == nil && store.chats.isEmpty && store.live == nil, "a new Mac has no chat")
+        let id = store.newChat()
+        try check(ChatStore.validID(id), "a chat's id is a lowercase UUID")
+        try check(!FileManager.default.fileExists(atPath: support.appendingPathComponent("chats/\(id).json").path),
+                  "an empty chat leaves no file")
+        var phoned = line("2", "from the phone")
+        phoned.via = "phone"; phoned.from = "key"; phoned.mid = String(repeating: "a", count: 32)
+        store.setLines([line("1", "Make me a timer"), phoned, line("3", "Here it is.", user: false)], chat: id)
+        let card = ChatFile.Card(id: "b1", title: "Timer", name: "timer", stage: "installed", preview: .installed,
+                                 words: "Ready in Preview.", at: Date(timeIntervalSince1970: 1_750_000_100))
+        store.setCards([card], chat: id)
+        try check(store.file(id)?.cardsRev == 1, "a change to the cards counts one")
+        store.setCards([card], chat: id)
+        try check(store.file(id)?.cardsRev == 1, "the same cards again change nothing")
+
         let again = ChatStore(folder: support)
-        try check(again.live == nil, "nor after a relaunch")
-        again.syncSource(key: "mac", lines: [line("2")])
-        try check(again.live?.lines.count == 1, "sent again, it stands once: \(String(describing: again.live?.lines))")
-        // a chat with anything else in it stays
-        let next = ChatStore(folder: support)
-        next.syncSource(key: "mac", lines: [])
-        next.syncSource(key: "mac", lines: [line("2")])
-        next.syncSource(key: "mac", lines: [])
-        try check(next.live?.lines.count == 1, "what was there at launch stays")
+        // (a time read back may differ in its last binary digit: kept as seconds since 1970, made as since 2001)
+        func plain(_ f: ChatFile?) -> ChatFile? {
+            guard var f else { return nil }
+            f.started = Date(timeIntervalSince1970: (f.started.timeIntervalSince1970 * 1000).rounded())
+            f.updated = Date(timeIntervalSince1970: (f.updated.timeIntervalSince1970 * 1000).rounded())
+            return f
+        }
+        try check(plain(again.file(id)) == plain(store.file(id)), "a record round-trips")
+        try check(again.currentID == id && again.live?.lines.map(\.text) == ["Make me a timer", "from the phone", "Here it is."],
+                  "the current chat is the same after a relaunch")
+        try check(again.file(id)?.lines[1].via == "phone" && again.file(id)?.lines[1].mid == phoned.mid, "where a line came from is kept")
+        try check(again.file(id)?.title == "Make me a timer", "the first words name it")
+
+        // a line that was written keeps its words; lines are added after it
+        again.setLines([line("1", "Changed"), phoned, line("3", "Here it is.", user: false), line("4", "Thanks")], chat: id)
+        try check(again.file(id)?.lines.map(\.text) == ["Make me a timer", "from the phone", "Here it is.", "Thanks"],
+                  "lines only grow, and a line never changes once written")
     }
 
-    private static func testMultiSourceLiveTurnMergingAndRelaunch() throws {
-        let fm = FileManager.default
-        let support = try makeTempDir(tag: "multisource")
-        defer { try? fm.removeItem(at: support) }
-
-        let physKey = String(repeating: "d", count: 64)
-        let physSource = "physical:\(physKey)"
+    private static func testDamagedFileIsSkippedAndLeft() throws {
+        let support = try makeTempDir(tag: "damaged")
+        defer { try? FileManager.default.removeItem(at: support) }
         let store = ChatStore(folder: support)
-        let base = Date().addingTimeInterval(-60)
+        let id = store.newChat()
+        store.setLines([line("1", "kept")], chat: id)
+        let damaged = support.appendingPathComponent("chats/0a0a0a0a-0000-4000-8000-000000000001.json")
+        try write("{ not json", damaged)
+        let misnamed = support.appendingPathComponent("chats/not-a-chat.json")
+        try write(String(data: try Data(contentsOf: support.appendingPathComponent("chats/\(id).json")), encoding: .utf8)!, misnamed)
+        let again = ChatStore(folder: support)
+        try check(again.newestFirst.map(\.id) == [id], "a damaged or misnamed file is skipped")
+        try check(read(damaged) == "{ not json" && read(misnamed) != nil, "and left where it is")
+    }
 
-        let p1 = UnifiedChatSourceLine(id: "p1", user: true, text: "Hey Bro, check home", at: base.addingTimeInterval(1), sourceKey: physSource)
-        let p2 = UnifiedChatSourceLine(id: "p2", user: false, text: "Checking Preview", at: base.addingTimeInterval(2), sourceKey: physSource)
-        let m1 = UnifiedChatSourceLine(id: "m1", user: true, text: "Add a weather widget", at: base.addingTimeInterval(3), sourceKey: "mac")
-        let e1 = UnifiedChatSourceLine(id: "e1", user: false, text: "Built and verified in Preview", at: base.addingTimeInterval(4), sourceKey: "emulator")
-        let p3 = UnifiedChatSourceLine(id: "p3", user: true, text: "yes", at: base.addingTimeInterval(5), sourceKey: physSource)
-        let m2 = UnifiedChatSourceLine(id: "m2", user: true, text: "yes", at: base.addingTimeInterval(6), sourceKey: "mac")
+    // MARK: - 2. Earlier versions
 
-        store.syncSource(key: physSource, lines: [p1, p2, p3])
-        store.syncSource(key: "mac", lines: [m1, m2])
-        store.syncSource(key: "emulator", lines: [e1])
-        // Re-syncing repeatedly must never duplicate any line, including repeated `"yes"` turns.
-        store.syncSource(key: physSource, lines: [p1, p2, p3])
-        store.syncSource(key: "mac", lines: [m1, m2])
-
-        let expected = [
-            "Hey Bro, check home",
-            "Checking Preview",
-            "Add a weather widget",
-            "Built and verified in Preview",
-            "yes",
-            "yes",
+    private static func testEarlierFilesAreNotReadNorDeleted() throws {
+        let support = try makeTempDir(tag: "earlier")
+        defer { try? FileManager.default.removeItem(at: support) }
+        let old: [String: String] = [
+            "chats.json": #"{"chats":[{"id":"3F2504E0-4F89-11D3-9A0C-0305E82C3301","title":"Old","started":0,"ended":1,"lines":[{"user":true,"text":"old words"}]}]}"#,
+            "mac-chat/current-chat.json": #"[{"id":"m1","user":true,"text":"old mac words","at":0}]"#,
+            "mac-chat/chats.json": #"[]"#,
+            "phones/abc/typed-chat/current-chat.json": #"[{"id":"p1","user":true,"text":"old phone words","at":0}]"#,
+            "phones/abc/chats.json": #"{"chats":[]}"#,
         ]
-        try check(store.live?.lines.map(\.text) == expected, "interleaved multi-source lines must merge chronologically: \(store.live?.lines.map(\.text) ?? [])")
+        for (name, text) in old { try write(text, support.appendingPathComponent(name)) }
+        let store = ChatStore(folder: support)
+        try check(store.chats.isEmpty && store.live == nil && store.newestFirst.isEmpty, "old chats are not carried over")
+        let id = store.newChat()
+        store.setLines([line("1", "new words")], chat: id)
+        store.newChat()
+        _ = ChatStore(folder: support)
+        for (name, text) in old { try check(read(support.appendingPathComponent(name)) == text, "\(name) is left as it was") }
+    }
 
-        // Relaunch from disk + simulated SQLite `.distantPast` restore + `MacChat` reload.
+    private static func testEarlierWaitingBuildsBecomeCardsOnce() throws {
+        let support = try makeTempDir(tag: "waiting")
+        defer { try? FileManager.default.removeItem(at: support) }
+        let built = support.appendingPathComponent("mac-builds/timer-ab12cd/target/python/timer")
+        try write("#!/usr/bin/env python3\n", built)
+        struct Waiting: Encodable {
+            var id: String, title: String, brief: String, name: String, started: Date, ended: Date?
+            var folder: String, built: String, steps: [String], phoneKey: String?, previewOnly: Bool?
+        }
+        let preview = "a1b2c3", handset = "d4e5f6"
+        let waiting = [
+            Waiting(id: "w1", title: "Timer", brief: "A timer", name: "timer", started: Date(timeIntervalSince1970: 1_750_000_000), ended: nil,
+                    folder: support.appendingPathComponent("mac-builds/timer-ab12cd").path, built: built.path, steps: [], phoneKey: nil, previewOnly: nil),
+            Waiting(id: "w2", title: "Gone", brief: "", name: "gone", started: Date(), ended: nil, folder: "/nowhere", built: "/nowhere/gone",
+                    steps: [], phoneKey: nil, previewOnly: true),
+            // on its way to a handset when the app quit: the handset's, never Preview's
+            Waiting(id: "w3", title: "Handset's", brief: "", name: "timer", started: Date(), ended: nil,
+                    folder: support.appendingPathComponent("mac-builds/timer-ab12cd").path, built: built.path, steps: [], phoneKey: handset, previewOnly: nil),
+        ]
+        // in 1.3.9 the window showed Preview's own chat whenever Preview was paired: most waiting apps are there
+        let inPreview = [
+            Waiting(id: "p1", title: "Notes", brief: "Notes", name: "notes", started: Date(timeIntervalSince1970: 1_750_000_050), ended: nil,
+                    folder: support.appendingPathComponent("mac-builds/timer-ab12cd").path, built: built.path, steps: [], phoneKey: preview, previewOnly: nil),
+        ]
+        let previewFile = support.appendingPathComponent("phones/\(preview)/typed-chat/waiting-builds.json")
+        try FileManager.default.createDirectory(at: previewFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(inPreview).write(to: previewFile)
+        let handsetFile = support.appendingPathComponent("phones/\(handset)/typed-chat/waiting-builds.json")
+        try FileManager.default.createDirectory(at: handsetFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode([Waiting(id: "h1", title: "Phone's", brief: "", name: "timer", started: Date(), ended: nil,
+                                          folder: "/x", built: built.path, steps: [], phoneKey: handset, previewOnly: nil)]).write(to: handsetFile)
+        let file = support.appendingPathComponent("mac-chat/waiting-builds.json")
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(waiting).write(to: file)   // as the version before this one wrote it
+        let before = try Data(contentsOf: file)
+
+        let store = ChatStore(folder: support)
+        try check(store.newestFirst.isEmpty && !FileManager.default.fileExists(atPath: support.appendingPathComponent("chats/state.json").path),
+                  "reading the chats writes nothing")
+        // with Preview's key not known (its keys unread), only the Mac's own chat is read, and Preview's waits
+        try check(store.takeEarlierBuilds(previewKey: nil), "the Mac's own are taken")
+        try check(store.newestFirst.first?.cards.map(\.id) == ["w1"], "only what was for Preview")
         let relaunched = ChatStore(folder: support)
-        try check(relaunched.live?.lines.map(\.text) == expected, "relaunched live must preserve all 6 lines")
-
-        relaunched.syncSource(key: physSource, lines: [
-            UnifiedChatSourceLine(id: "sqlite-1", user: true, text: "Hey Bro, check home", at: .distantPast, sourceKey: physSource),
-            UnifiedChatSourceLine(id: "sqlite-2", user: false, text: "Checking Preview", at: .distantPast, sourceKey: physSource),
-        ])
-        relaunched.syncSource(key: "mac", lines: [m1, m2])
-        let p4 = UnifiedChatSourceLine(id: "p4", user: false, text: "Shipped to Preview", at: base.addingTimeInterval(7), sourceKey: physSource)
-        relaunched.syncSource(key: physSource, lines: [
-            UnifiedChatSourceLine(id: "sqlite-1", user: true, text: "Hey Bro, check home", at: .distantPast, sourceKey: physSource),
-            UnifiedChatSourceLine(id: "sqlite-2", user: false, text: "Checking Preview", at: .distantPast, sourceKey: physSource),
-            p4,
-        ])
-        try check(relaunched.live?.lines.map(\.text) == expected + ["Shipped to Preview"],
-                  "SQLite .distantPast + MacChat reload + new turn must not duplicate: \(relaunched.live?.lines.map(\.text) ?? [])")
+        try check(relaunched.takeEarlierBuilds(previewKey: preview), "Preview's own are taken when its key is known")
+        try check(relaunched.newestFirst.flatMap { $0.cards.map(\.id) }.sorted() == ["p1", "w1"], "each once, and none of a handset's")
+        try check(relaunched.currentID == nil, "the chat they are in is not made the current one")
+        try check(!ChatStore(folder: support).takeEarlierBuilds(previewKey: preview), "and they are looked for once")
+        for file in relaunched.newestFirst { relaunched.delete(UUID(uuidString: file.id)!) }
+        try check(ChatStore(folder: support).newestFirst.isEmpty, "deleted, they do not come back")
+        // a fresh look on a Mac where they were read: the chat is the same card again
+        try FileManager.default.removeItem(at: support.appendingPathComponent("chats"))
+        let fresh = ChatStore(folder: support)
+        fresh.takeEarlierBuilds(previewKey: nil)
+        let chat = fresh.newestFirst.first
+        try check(chat?.title == "Earlier builds" && chat?.cards.map(\.id) == ["w1"], "each that can still be installed is a card in a chat")
+        try check(chat?.cards.first?.stage == "waiting" && chat?.cards.first?.preview == .waiting && chat?.cards.first?.built == built.path,
+                  "and it waits, with its checked file")
+        try check((try? Data(contentsOf: file)) == before, "the old file is left")
+        try check((try? Data(contentsOf: previewFile)) != nil && (try? Data(contentsOf: handsetFile)) != nil, "and so are the devices'")
     }
 
-    // MARK: - 3. New Chat Archiving & Reset
+    // MARK: - 3. A model for each chat
 
-    private static func testNewChatArchivingAndEmptyNoOp() throws {
-        let fm = FileManager.default
-        let support = try makeTempDir(tag: "newchat")
-        defer { try? fm.removeItem(at: support) }
-
+    private static func testEachChatKeepsItsModel() throws {
+        let support = try makeTempDir(tag: "model")
+        defer { try? FileManager.default.removeItem(at: support) }
         let store = ChatStore(folder: support)
-        let t0 = Date()
-        store.syncSource(key: "physical:abc", lines: [
-            UnifiedChatSourceLine(id: "u1", user: true, text: "Make a habit tracker", at: t0.addingTimeInterval(1), sourceKey: "physical:abc"),
-        ])
-        store.syncSource(key: "mac", lines: [
-            UnifiedChatSourceLine(id: "a1", user: false, text: "Prototyping in Preview", at: t0.addingTimeInterval(2), sourceKey: "mac"),
-        ])
-        store.takeOn("m-apps", missionTitle: "Habit Tracker")
+        try check(store.currentModel == nil, "nothing picked: as this Mac was set up")
+        let first = store.newChat()
+        store.setModel(.local)
+        store.setLines([line("1", "on Inkling")], chat: first)
+        try check(store.currentModel == .local && store.file(first)?.model == .local, "the pick is this chat's")
+        let second = store.newChat()
+        try check(store.currentModel == .local, "a new chat starts on the model picked last")
+        let chatGPT = ChatModelPick(kind: "chatgpt", model: "gpt-x", effort: "high")
+        store.setModel(chatGPT)
+        store.setLines([line("2", "on ChatGPT")], chat: second)
+        try check(store.file(first)?.model == .local && store.file(second)?.model == chatGPT, "each chat keeps its own")
+        store.makeCurrent(first)
+        try check(store.currentModel == .local, "going back, the old chat's model is the one it had")
+        store.setModel(chatGPT)
+        try check(store.file(first)?.model == chatGPT, "a Local chat may go to ChatGPT")
+        store.setModel(.local)
+        try check(store.file(first)?.model == .local, "and back")
+        let again = ChatStore(folder: support)
+        try check(again.file(first)?.model == .local && again.file(second)?.model == chatGPT && again.modelForNewChat == .local,
+                  "kept across a relaunch, and the next new chat starts on the last pick")
 
-        let persistedID = store.live?.id.uuidString ?? "live"
-        let uiLines = [
-            SavedLine(user: true, text: "Make a habit tracker", at: t0.addingTimeInterval(1), lineID: "persisted-\(persistedID)-0"),
-            SavedLine(user: false, text: "Prototyping in Preview", at: t0.addingTimeInterval(2), lineID: "a1"),
-        ]
-        store.newChat(fromLines: uiLines, startedAt: t0.addingTimeInterval(1), missionTitle: "Habit Tracker")
-
-        try check(store.chats.count == 1, "newChat must archive unified thread")
-        try check(store.chats[0].lines.count == 2, "newChat must not duplicate persisted/live lines")
-        try check(store.chats[0].title == "Habit Tracker" && store.chats[0].mission == "m-apps", "mission metadata archived")
-        try check(store.live == nil && store.mission == nil && store.currentTitleOverride == nil, "active state cleared")
-        try check(store.since > t0, "since advanced past prior turns")
-
-        // Calling newChat when empty must be a no-op.
-        store.newChat(fromLines: [])
-        try check(store.chats.count == 1, "empty newChat must not archive empty record")
-
-        // New turns after newChat start a fresh active thread and archive via newChatFromLive().
-        let t1 = store.since.addingTimeInterval(0.05)
-        store.syncSource(key: "emulator", lines: [
-            UnifiedChatSourceLine(id: "e2", user: true, text: "Fresh chat prompt", at: t1, sourceKey: "emulator"),
-        ])
-        try check(store.live?.lines.map(\.text) == ["Fresh chat prompt"], "post-newChat turn starts fresh live")
-        store.newChatFromLive()
-        try check(store.chats.count == 2 && store.chats[0].title == "Fresh chat prompt", "newChatFromLive archives fresh thread")
-        try check(ChatStore(folder: support).chats.count == 2, "archived chats persist across reload")
+        // nothing picked: the model that answered its first line is the chat's, and a later sign-in moves nothing
+        let fresh = try makeTempDir(tag: "model-pinned")
+        defer { try? FileManager.default.removeItem(at: fresh) }
+        let unpicked = ChatStore(folder: fresh)
+        let chat = unpicked.newChat()
+        try check(unpicked.currentModel == nil, "a chat nobody picked for")
+        unpicked.fix(.local, chat: chat)
+        unpicked.setLines([line("1", "private words")], chat: chat)
+        try check(unpicked.file(chat)?.model == .local && unpicked.currentModel == .local, "its first line fixes it on who answered")
+        unpicked.fix(chatGPT, chat: chat)
+        try check(unpicked.file(chat)?.model == .local, "and it is not changed by what would answer now")
+        try check(unpicked.modelForNewChat == .local, "a new chat starts on it, until the owner picks")
+        try check(ChatStore(folder: fresh).file(chat)?.model == .local, "kept on disk")
+        let next = unpicked.newChat()
+        try check(unpicked.file(next)?.model == .local, "the next chat starts on it")
     }
 
-    // MARK: - 4. Rename & Delete (Saved AND Current)
+    // MARK: - 4. A folder for each chat
 
-    private static func testRenameAndDeleteSavedAndCurrentChats() throws {
+    private static func testEachChatKeepsItsOwnFolder() throws {
+        let support = try makeTempDir(tag: "folders")
+        defer { try? FileManager.default.removeItem(at: support) }
         let fm = FileManager.default
-        let support = try makeTempDir(tag: "renamedel")
-        defer { try? fm.removeItem(at: support) }
-
         let store = ChatStore(folder: support)
-        let t0 = Date().addingTimeInterval(-30)
-        store.syncSource(key: "mac", lines: [
-            UnifiedChatSourceLine(id: "m1", user: true, text: "Redesign the lock screen", at: t0, sourceKey: "mac"),
-        ])
-
-        store.renameCurrent(to: "   ")
-        try check(store.currentTitleOverride == nil, "blank renameCurrent must be ignored")
-
-        store.renameCurrent(to: "  Home Screen Redesign  ")
-        try check(store.currentTitleOverride == "Home Screen Redesign", "renameCurrent updates currentTitleOverride")
-        try check(store.live?.title == "Home Screen Redesign", "renameCurrent updates live title")
-
-        let reloaded1 = ChatStore(folder: support)
-        try check(reloaded1.currentTitleOverride == "Home Screen Redesign" && reloaded1.live?.title == "Home Screen Redesign",
-                  "current title override must survive reload")
-
-        reloaded1.newChatFromLive()
-        try check(reloaded1.chats.count == 1 && reloaded1.chats[0].title == "Home Screen Redesign",
-                  "archiving must preserve renamed current title")
-
-        let savedID = reloaded1.chats[0].id
-        reloaded1.rename(savedID, to: "Lock Screen Notes")
-        try check(reloaded1.chats[0].title == "Lock Screen Notes", "saved chat rename works")
-
-        // Start a second active chat, rename it, then discard it via deleteCurrent().
-        let t1 = reloaded1.since
-        reloaded1.syncSource(key: "physical:xyz", lines: [
-            UnifiedChatSourceLine(id: "p1", user: true, text: "Throwaway question", at: t1, sourceKey: "physical:xyz"),
-        ])
-        reloaded1.renameCurrent(to: "Temp Active Chat")
-        try check(reloaded1.live != nil, "active chat present before deleteCurrent")
-
-        Thread.sleep(forTimeInterval: 0.01)
-        reloaded1.deleteCurrent()
-        try check(reloaded1.live == nil && reloaded1.currentTitleOverride == nil && reloaded1.mission == nil,
-                  "deleteCurrent clears active chat state")
-        try check(reloaded1.chats.count == 1, "deleteCurrent must NOT archive discarded active chat")
-        try check(reloaded1.since > t1, "deleteCurrent advances since")
-        // Re-syncing the old pre-delete line must NOT resurrect the deleted active chat.
-        reloaded1.syncSource(key: "physical:xyz", lines: [
-            UnifiedChatSourceLine(id: "p1", user: true, text: "Throwaway question", at: t1, sourceKey: "physical:xyz"),
-        ])
-        try check(reloaded1.live == nil, "pre-delete line must not resurrect active chat")
-
-        let reloaded2 = ChatStore(folder: support)
-        try check(reloaded2.live == nil && reloaded2.chats.count == 1 && reloaded2.chats[0].title == "Lock Screen Notes",
-                  "deleteCurrent and saved rename persist across reload")
-
-        reloaded2.delete(savedID)
-        try check(reloaded2.chats.isEmpty && ChatStore(folder: support).chats.isEmpty,
-                  "saved chat delete persists across reload")
+        let a = store.newChat()
+        guard let aFolder = store.folder(of: a) else { throw Failure(message: "a chat has a folder") }
+        try check(aFolder.standardizedFileURL.path == support.appendingPathComponent("chats/\(a)").standardizedFileURL.path, "chats/<id>/")
+        try write("picture", aFolder.appendingPathComponent("attachments/one.png"))
+        store.setLines([line("1", "look at this")], chat: a)
+        let b = store.newChat()
+        try check(store.folder(of: b) != aFolder, "each chat has its own")
+        try check(read(aFolder.appendingPathComponent("attachments/one.png")) == "picture", "New chat clears nothing of the chat before")
+        try write("other", store.folder(of: b)!.appendingPathComponent("scratch/x.txt"))
+        store.setLines([line("2", "another")], chat: b)
+        store.makeCurrent(a)
+        try check(read(store.folder(of: a)!.appendingPathComponent("attachments/one.png")) == "picture", "reopened, its files are there")
+        try check(store.folder(of: "../a") == nil && store.folder(of: "A0A0A0A0-0000-4000-8000-000000000001") == nil,
+                  "only a chat's own id names a folder")
+        store.delete(UUID(uuidString: b)!)
+        try check(!fm.fileExists(atPath: support.appendingPathComponent("chats/\(b)").path)
+                  && !fm.fileExists(atPath: support.appendingPathComponent("chats/\(b).json").path), "deleting a chat deletes its folder")
+        try check(fm.fileExists(atPath: aFolder.appendingPathComponent("attachments/one.png").path), "and no other")
+        // a chat left with nothing said in it goes, with what was put in its folder
+        let c = store.newChat()
+        try write("unsent", store.folder(of: c)!.appendingPathComponent("attachments/u.txt"))
+        store.makeCurrent(a)
+        try check(!fm.fileExists(atPath: support.appendingPathComponent("chats/\(c)").path), "an empty chat left behind goes whole")
     }
 
-    // MARK: - 5. Reopen & Mac Resume Deduplication
+    // MARK: rename, delete, and the current chat across a relaunch
 
-    private static func testReopenAndMacResumeDeduplication() throws {
-        let fm = FileManager.default
-        let support = try makeTempDir(tag: "reopen")
-        defer { try? fm.removeItem(at: support) }
-
+    private static func testRenameDeleteAndTheCurrentChatAcrossRelaunch() throws {
+        let support = try makeTempDir(tag: "rename")
+        defer { try? FileManager.default.removeItem(at: support) }
         let store = ChatStore(folder: support)
-        let t0 = Date().addingTimeInterval(-30)
-        store.syncSource(key: "mac", lines: [
-            UnifiedChatSourceLine(id: "r1", user: true, text: "First question", at: t0, sourceKey: "mac"),
-            UnifiedChatSourceLine(id: "r2", user: false, text: "First answer", at: t0.addingTimeInterval(1), sourceKey: "mac"),
-            UnifiedChatSourceLine(id: "r3", user: true, text: "Second question", at: t0.addingTimeInterval(2), sourceKey: "mac"),
-        ])
-        store.takeOn("m-custom", missionTitle: "Default Mission")
-        store.renameCurrent(to: "Custom Session")
-        store.newChatFromLive(missionTitle: "Default Mission")
-        let customID = store.chats[0].id
-
-        let reopened = store.reopen(customID, missionTitle: "Default Mission")
-        try check(reopened != nil, "reopen must return archived record")
-        try check(store.chats.isEmpty, "reopen removes record from saved list")
-        try check(store.live?.lines.count == 3, "reopen restores lines into active live")
-        try check(store.currentTitleOverride == "Custom Session", "reopen preserves custom title")
-        try check(store.mission == "m-custom", "reopen preserves mission")
-
-        // Simulate `MacChat.resume(r.lines)` + one new follow-up message.
-        let now = store.since.addingTimeInterval(0.01)
-        store.syncSource(key: "mac", lines: [
-            UnifiedChatSourceLine(id: "new-r1", user: true, text: "First question", at: now.addingTimeInterval(0.001), sourceKey: "mac"),
-            UnifiedChatSourceLine(id: "new-r2", user: false, text: "First answer", at: now.addingTimeInterval(0.002), sourceKey: "mac"),
-            UnifiedChatSourceLine(id: "new-r3", user: true, text: "Second question", at: now.addingTimeInterval(0.003), sourceKey: "mac"),
-            UnifiedChatSourceLine(id: "new-follow", user: true, text: "continue", at: now.addingTimeInterval(1.0), sourceKey: "mac"),
-        ])
-        try check(store.live?.lines.map(\.text) == ["First question", "First answer", "Second question", "continue"],
-                  "reopened MacChat.resume must not duplicate leading reopened block")
+        var told = 0
+        store.onChanged = { told += 1 }
+        let first = store.newChat()
+        try check(told == 1, "a phone that follows the current chat is told of a new one")
+        store.setLines([line("1", "First thread")], chat: first)
+        store.renameCurrent(to: "Pinned Notes")
+        let second = store.newChat()
+        try check(store.chats.map(\.title) == ["Pinned Notes"], "the chat before is listed under its name")
+        store.rename(UUID(uuidString: first)!, to: "Archived Notes")
+        try check(ChatStore(folder: support).file(first)?.title == "Archived Notes" && ChatStore(folder: support).file(first)?.titled == true,
+                  "a rename is kept")
+        // a chat with nothing said yet stays the current one across a relaunch (its folder is the same chat's)
+        try write("x", store.folder(of: second)!.appendingPathComponent("attachments/a.txt"))
+        let relaunched = ChatStore(folder: support)
+        try check(relaunched.currentID == second && relaunched.live == nil, "the empty current chat is still the current one")
+        store.setLines([line("2", "Throwaway")], chat: second)
+        store.deleteCurrent()
+        try check(store.currentID == nil && store.live == nil && store.chats.map(\.title) == ["Archived Notes"], "deleting the current chat")
+        store.delete(UUID(uuidString: first)!)
+        let reloaded = ChatStore(folder: support)
+        try check(reloaded.chats.isEmpty && reloaded.live == nil && reloaded.newestFirst.isEmpty, "both are gone for good")
     }
+
 
     // MARK: - 6. Unified Builder Policy + OS Workspace Detection
 

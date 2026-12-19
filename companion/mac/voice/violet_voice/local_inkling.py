@@ -189,10 +189,14 @@ VIOLET_LOCAL_TOOLS = [
     }},
     {"type": "function", "function": {
         "name": "share_app",
-        "description": "Publish a built app to GitHub when the owner asks to share it.",
+        "description": (
+            "Publish a built app to GitHub when the owner asks to share it. The first call shares nothing and returns "
+            "a question for the owner; call again with confirmed true only after they said yes."
+        ),
         "parameters": {"type": "object", "properties": {
             "name": {"type": "string"},
             "description": {"type": "string"},
+            "confirmed": {"type": "boolean"},
         }, "required": ["name"]},
     }},
     {"type": "function", "function": {
@@ -232,6 +236,35 @@ def _models_healthy(port: int, model: str, timeout: float = 2.0) -> bool:
             return model in ids or bool(ids)
     except Exception:
         return False
+
+
+def _runtime_failure(port: int) -> str:
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/violet/runtime-error",
+                                     headers={"Authorization": "Bearer local"})
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=2) as response:
+            state = json.load(response)
+        if state.get("code") == "metal_out_of_memory":
+            return state.get("error") or "Inkling ran out of GPU memory."
+    except Exception:
+        pass
+    return ""
+
+
+def _stream_error(error) -> str:
+    return error.get("message", "Inkling reported a streaming error") if isinstance(error, dict) else str(error)
+
+
+def _failure_detail(exc: Exception) -> str:
+    if isinstance(exc, urllib.error.HTTPError):
+        try:
+            body = json.loads(exc.read(65536))
+            error = body.get("error", {})
+            return error.get("message", "") if isinstance(error, dict) else str(error)
+        except Exception:
+            return ""
+    return str(exc)
 
 
 def _chat_completion(port: int, payload: dict, timeout: float = 60.0, max_busy_retries: int = 8) -> dict:
@@ -287,7 +320,7 @@ def _chat_stream(port: int, payload: dict, on_delta: Callable[[str], None], canc
                     except ValueError:
                         continue
                     if chunk.get("error"):
-                        raise RuntimeError("Inkling reported a streaming error")
+                        raise RuntimeError(_stream_error(chunk["error"]))
                     delta = (chunk.get("choices") or [{}])[0].get("delta") or {}
                     text_part = delta.get("content")
                     if text_part:
@@ -316,8 +349,17 @@ class InklingBusy(RuntimeError):
     """The single inference slot is occupied, but the worker is healthy."""
 
 
+def _is_memory_failure(detail: str) -> bool:
+    text = detail.lower()
+    return "insufficient memory" in text or "out of memory" in text or "out of gpu memory" in text
+
+
 class InklingUnavailable(RuntimeError):
-    pass
+    """Inkling cannot answer. ``code`` is all the Mac app is told; the detail is for the log."""
+
+    def __init__(self, detail: str = "", code: str | None = None):
+        super().__init__(detail)
+        self.code = code or ("out_of_memory" if _is_memory_failure(detail) else "unavailable")
 
 
 class LocalInklingChat:
@@ -352,33 +394,60 @@ class LocalInklingChat:
                         for row in (history or [])[-2 * MAX_HISTORY_TURNS:]]
         self._lock = threading.Lock()
 
+    def _system_prompt(self) -> str:
+        sys_prompt = self.system()
+        if self.local_only:
+            sys_prompt += (
+                "\nReply in 1 short spoken sentence with plain words (no markdown, no lists, no follow-up questions). "
+                "When the user names an app to open, edit, or publish, call open_app, build_app, or share_app directly without calling list_apps first. "
+                "Only say an app build started after build_app returns ok. "
+                "Before calling remove_app, ask for spoken confirmation without calling any tool."
+            )
+        return sys_prompt
+
     def start(self) -> None:
         self.ready.clear()
         started = time.monotonic()
+        # The check is also the first turn's head start: Inkling keeps this system prompt in its cache, so the
+        # first spoken turn prefills only what was said (~0.1 s, not ~1.3 s for the whole prompt).
+        try:
+            system = self._system_prompt()
+        except Exception:
+            system = ""
         startup_prompt = {
             "model": self.model,
-            "messages": [{"role": "user", "content": "Say ok."}],
+            "messages": ([{"role": "system", "content": system}] if system else [])
+                        + [{"role": "user", "content": "Say ok."}],
             "temperature": 0.0,
             "max_tokens": 8,
+            "reasoning_effort": "none",
         }
         try:
             try:
                 response = _chat_completion(self.port, startup_prompt, timeout=45.0)
             except urllib.error.HTTPError as exc:
                 if exc.code in (429, 503) and _models_healthy(self.port, self.model):
+                    failure = _runtime_failure(self.port)
+                    if failure:
+                        raise InklingUnavailable(failure, code="out_of_memory") from exc
                     # Shared single-slot Inkling server is alive and busy serving another tenant.
                     self.log(f"[violet] Inkling on port {self.port} is busy (HTTP {exc.code}) but healthy; marking ready")
                     self.ready.set()
                     return
                 if exc.code != 502:
                     raise
+                detail = _failure_detail(exc)
+                if "Metal: Insufficient Memory" in detail:
+                    raise InklingUnavailable(detail, code="out_of_memory") from exc
                 # The adapter discards the failed native session. Try once with a fresh worker.
-                self.log("[violet] Inkling startup check failed; retrying with a fresh worker")
+                self.log(f"[violet] Inkling startup check failed ({detail or 'no detail'}); retrying with a fresh worker")
                 response = _chat_completion(self.port, startup_prompt, timeout=45.0)
             if not isinstance(response["choices"][0]["message"], dict):
                 raise ValueError("Inkling returned an invalid chat response")
+        except InklingUnavailable:
+            raise
         except Exception as exc:
-            raise InklingUnavailable("Inkling 2 Mini did not respond to its startup check") from exc
+            raise InklingUnavailable(_failure_detail(exc) or "Inkling 2 Mini did not respond to its startup check") from exc
         self.ready.set()
         self.log(f"[violet] Inkling 2 Mini ready on port {self.port} in {time.monotonic() - started:.1f}s")
 
@@ -428,14 +497,7 @@ class LocalInklingChat:
         if not self.ready.is_set():
             raise InklingUnavailable("Inkling 2 Mini is not ready")
         with self._lock:
-            sys_prompt = self.system()
-            if self.local_only:
-                sys_prompt += (
-                    "\nReply in 1 short spoken sentence with plain words (no markdown, no lists, no follow-up questions). "
-                    "When the user names an app to open, edit, or publish, call open_app, build_app, or share_app directly without calling list_apps first. "
-                    "Only say an app build started after build_app returns ok. "
-                    "Before calling remove_app, ask for spoken confirmation without calling any tool."
-                )
+            sys_prompt = self._system_prompt()
             retry_app = self.local_only and self.tool_executor is not None and bool(_APP_RETRY_RE.search(text))
             if retry_app:
                 sys_prompt += ("\nThe owner explicitly asked to retry an app build. Call build_app with the full app "
@@ -465,6 +527,9 @@ class LocalInklingChat:
                     payload["parallel_tool_calls"] = False
                 elif tools:
                     payload["tools"] = tools
+                else:
+                    # spoken at once: Inkling answers without thinking first (inkling_server.py prefills the answer)
+                    payload["reasoning_effort"] = "none"
                 try:
                     if not tools and not retry_app:
                         content, tool_calls = self._stream_reply(payload, on_piece, cancelled)
@@ -508,9 +573,13 @@ class LocalInklingChat:
                         return ""
                     if isinstance(exc, urllib.error.HTTPError) and exc.code in (429, 503):
                         if _models_healthy(self.port, self.model):
+                            failure = _runtime_failure(self.port)
+                            if failure:
+                                self.ready.clear()
+                                raise InklingUnavailable(failure, code="out_of_memory") from exc
                             raise InklingBusy from exc
                     self.ready.clear()
-                    raise InklingUnavailable("Inkling 2 Mini could not complete the turn") from exc
+                    raise InklingUnavailable(_failure_detail(exc) or "Inkling 2 Mini could not complete the turn") from exc
 
                 if tool_calls:
                     if not self.local_only or self.tool_executor is None:

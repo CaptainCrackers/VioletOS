@@ -2,8 +2,9 @@
 app store's topic, under the owner's own GitHub account (the `gh` CLI's sign-in).
 
 The builder can't do this itself: it runs in Codex's workspace-write sandbox,
-which has no network. The voice server calls share_app from the conversation;
-this runs on the Mac, outside that sandbox.
+which has no network. The voice server calls share_app from the conversation,
+and the Mac app runs this file (`python3 -m scripts.share`, see the end) once the
+owner pressed "Share publicly"; both run on the Mac, outside that sandbox.
 
 The client stays at the repository root. A full-stack app also carries
 `backend_url.txt` (pointing to its published Chariot backend), a `server/`
@@ -15,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -28,8 +30,29 @@ HTTPS_URL = re.compile(r"^https://[a-zA-Z0-9.-]+(?::[0-9]{1,5})?(?:/[a-zA-Z0-9._
 CHARIOT_URL = re.compile(r"https://(?:agent-[0-9a-f]{32}|a[0-9a-f]{40})\.apps\.chariots\.sh(?:/[a-zA-Z0-9._~-]+)*")
 
 
+NO_GIT = "Sharing needs Apple\u2019s developer tools. In Terminal, run xcode-select --install, then share again."
+INDEX = ".violet-published-files.json"
+
+
 class ShareError(Exception):
     pass
+
+
+def find_git(path=None, run=subprocess.run):
+    """A git that runs, or None. On a Mac without Apple's developer tools /usr/bin/git is a stub that only puts up
+    the system's offer to install them, so it is never started there."""
+    for directory in dict.fromkeys([*(path if path is not None else os.environ.get("PATH", "")).split(os.pathsep), *GH_DIRS]):
+        git = os.path.join(directory, "git")
+        if not directory or not os.path.isfile(git) or not os.access(git, os.X_OK):
+            continue
+        if os.path.realpath(git) != "/usr/bin/git":
+            return git
+        try:
+            if run(["/usr/bin/xcode-select", "-p"], capture_output=True, timeout=10).returncode == 0:
+                return git
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return None
 
 
 def _copy_source(src: Path, dst: Path, *, skip_names=frozenset()):
@@ -79,7 +102,7 @@ def _resolve_backend_url(src: Path, server: Path, language: str):
 
 def update_sources(staged, work):
     """Replace only files previously exported by Violet. Keep other repository content."""
-    index = work / ".violet-published-files.json"
+    index = work / INDEX
     if index.is_symlink():
         raise ShareError("The repository source index must be a regular file.")
     try:
@@ -104,15 +127,17 @@ def update_sources(staged, work):
     index.write_text(json.dumps(current, indent=2) + "\n")
 
 
-def share_app(workspace, name, description="", run=subprocess.run, gh=None, *, namespace=""):
-    """Publish the app sources; returns {"ok": True, "url": ..., "repository": ..., "topic": ...} or {"ok": False, "reason": ...}."""
+def share_app(workspace, name, description="", run=subprocess.run, gh=None, *, namespace="", git=None):
+    """Publish the app sources; returns {"ok": True, "url": ..., "repository": ..., "topic": ...} or {"ok": False, "reason": ...}.
+    "listed" is False when the repository is public but could not be given the store's topic."""
     try:
-        return _share(Path(workspace).resolve(), str(name).strip(), str(description or "").strip(), run, gh or find_gh(), namespace)
+        return _share(Path(workspace).resolve(), str(name).strip(), str(description or "").strip(), run, gh or find_gh(),
+                      namespace, git or find_git())
     except (ShareError, OSError, UnicodeError, subprocess.TimeoutExpired) as e:
         return {"ok": False, "reason": str(e)}
 
 
-def _share(workspace, name, description, run, gh, namespace):
+def _share(workspace, name, description, run, gh, namespace, git_path):
     if namespace and not re.fullmatch(r"[0-9a-f]{12,64}", namespace):
         raise ShareError("Invalid phone publishing namespace.")
     if not NAME.fullmatch(name):
@@ -142,8 +167,11 @@ def _share(workspace, name, description, run, gh, namespace):
         raise ShareError(f"The backend for {name} needs a worker.mjs, Rust Cargo.toml or legacy server.py.")
     if gh is None:
         raise ShareError("The GitHub CLI isn't installed on the Mac (brew install gh, then gh auth login).")
+    if git_path is None:
+        raise ShareError(NO_GIT)
+    # (git's own folder first: gh runs git too, and must find this one, not the stub)
     env = {**os.environ, "GH_HOST": "github.com", "GH_PROMPT_DISABLED": "1", "GIT_TERMINAL_PROMPT": "0",
-           "PATH": os.pathsep.join([os.path.dirname(gh), os.environ.get("PATH", ""), *GH_DIRS])}
+           "PATH": os.pathsep.join([os.path.dirname(gh), os.path.dirname(git_path), os.environ.get("PATH", ""), *GH_DIRS])}
 
     def sh(*args, cwd=None, check=True):
         r = run(list(args), cwd=cwd, env=env, capture_output=True, text=True, timeout=90)
@@ -151,6 +179,14 @@ def _share(workspace, name, description, run, gh, namespace):
             detail = (r.stderr or r.stdout or "").strip().splitlines()
             raise ShareError(f"{os.path.basename(args[0])} {args[1]} failed: {detail[-1] if detail else r.returncode}")
         return r
+
+    def ours():
+        """A repository without the store's topic is still Violet's when an earlier share made it and stopped short:
+        it carries Violet's list of the files it put there, or it is empty (made, and nothing uploaded)."""
+        if sh(gh, "api", f"repos/{repo}/contents/{INDEX}", "--jq", ".path", check=False).returncode == 0:
+            return True
+        empty = sh(gh, "repo", "view", repo, "--json", "isEmpty", "--jq", ".isEmpty", check=False)
+        return empty.returncode == 0 and empty.stdout.strip() == "true"
 
     account = publishing_account(run, gh)
     if account["state"] != "ready":
@@ -163,7 +199,7 @@ def _share(workspace, name, description, run, gh, namespace):
     git = ["git", "-c", f"user.name={owner}", "-c", f"user.email={owner}@users.noreply.github.com"]
     metadata = sh(gh, "repo", "view", repo, "--json", "repositoryTopics", "--jq", ".repositoryTopics[]?.name", check=False)
     exists = metadata.returncode == 0
-    if exists and TOPIC not in metadata.stdout.splitlines():
+    if exists and TOPIC not in metadata.stdout.splitlines() and not ours():
         raise ShareError(f"{repo} already exists and is not a published VioletOS app.")
     with tempfile.TemporaryDirectory(prefix="violet-share-") as tmp:
         work = Path(tmp).resolve() / repo_name
@@ -195,11 +231,62 @@ def _share(workspace, name, description, run, gh, namespace):
         if changed:
             sh(*git, "commit", "-q", "-m", f"{'Update' if exists else 'Add'} {title}", cwd=work)
         if not exists:
-            sh(gh, "repo", "create", repo, "--public", "--description", description, "--source", str(work), "--push")
+            try:
+                sh(gh, "repo", "create", repo, "--public", "--description", description, "--source", str(work), "--push")
+            except (ShareError, subprocess.TimeoutExpired) as e:
+                # gh makes the repository, then uploads: stopped in between, the name is taken on GitHub
+                try:
+                    made = sh(gh, "repo", "view", repo, "--json", "name", "--jq", ".name", check=False).returncode == 0
+                except (OSError, subprocess.TimeoutExpired):
+                    made = False
+                if made:
+                    raise ShareError(f"github.com/{repo} was made, but the code didn\u2019t upload. Share again to finish.") from e
+                raise
         elif changed:
-            sh("git", "push", "-q", "origin", "HEAD", cwd=work)
-    sh(gh, "repo", "edit", repo, "--add-topic", TOPIC)
+            # gh's sign-in is the credential, as it is for gh's own pushes: an owner who connected GitHub
+            # in the app has no git credential of their own for github.com
+            sh("git", "-c", "credential.helper=", "-c", f"credential.helper=!{shlex.quote(gh)} auth git-credential",
+               "push", "-q", "origin", "HEAD", cwd=work)
+    # The code is public from here on, whatever happens to the topic: the answer says so either way.
+    listed = False
+    for _ in range(2):
+        try:
+            listed = sh(gh, "repo", "edit", repo, "--add-topic", TOPIC, check=False).returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        if listed:
+            break
     url = f"https://github.com/{repo}"
-    return {"ok": True, "repository": repo, "url": url, "topic": TOPIC,
+    return {"ok": True, "repository": repo, "url": url, "topic": TOPIC if listed else None, "listed": listed,
             "updated": exists, "unchanged": exists and not changed,
-            "note": "Public. The app store lists it once GitHub's search indexes it, usually within minutes."}
+            "note": ("Public. The app store lists it once GitHub's search indexes it, usually within minutes." if listed
+                     else "Public on GitHub, but not in the app store yet. Share it again to list it.")}
+
+
+CONFIRMATION = "Sharing makes the app public: it needs the owner's confirmation first."
+
+
+def main(argv=None):
+    """The Mac app's entry: one line of JSON, share_app's answer. It refuses without --owner-confirmed, which
+    the app passes only after the owner pressed "Share publicly" for this app."""
+    import argparse
+    import sys
+
+    parser = argparse.ArgumentParser(prog="scripts.share")
+    parser.add_argument("--workspace", required=True)
+    parser.add_argument("--name", required=True)
+    parser.add_argument("--description", default="")
+    parser.add_argument("--namespace", default="")
+    parser.add_argument("--owner-confirmed", action="store_true")
+    args = parser.parse_args(argv)
+    if not args.owner_confirmed:
+        print(json.dumps({"ok": False, "reason": CONFIRMATION}))
+        return 2
+    result = share_app(args.workspace, args.name, args.description, namespace=args.namespace)
+    print(json.dumps(result))
+    sys.stdout.flush()
+    return 0 if result.get("ok") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

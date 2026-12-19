@@ -137,7 +137,11 @@ def main() -> int:
                 ax.wait_for("phone_panel", timeout_s=5.0)
             report["axPerturbation"] = run_window_perturbation(
                 ax,
-                required_ids=["composer.input", "topbar.phone_panel_toggle", "phone_panel", "sidebar.nav.apps"],
+                required_ids=[
+                    "composer.input", "topbar.phone_panel_toggle", "phone_panel",
+                    "sidebar.nav.chat", "sidebar.nav.missions", "sidebar.nav.apps", "sidebar.chats_heading",
+                    "sidebar.nav.violet_tab", "sidebar.nav.settings",
+                ],
             )
 
     failures = 0

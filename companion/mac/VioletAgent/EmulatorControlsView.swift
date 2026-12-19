@@ -240,7 +240,7 @@ struct EmulatorQuickControlsRow: View {
                             Label("Copy Screenshot", systemImage: "doc.on.doc")
                         }
                         Button { screenshotOptions = false; saveScreenshot() } label: {
-                            Label("Save Screenshot…", systemImage: "arrow.down.to.line")
+                            Label("Save Screenshot", systemImage: "arrow.down.to.line")
                         }
                     }
                     .buttonStyle(Pill(height: 30)).padding(10)
@@ -740,14 +740,14 @@ struct EmulatorControlsView: View {
             }
 
             HStack(spacing: 8) {
-                Button("Hot-Swap ELF…") {
+                Button("Hot-Swap ELF") {
                     pickHotSwapELF(triggerSwapImmediately: true)
                 }
                 .buttonStyle(Pill(kind: .raised, height: 28))
                 .disabled(busy || hotswapInFlight || !diagnostics.vhspReady)
                 .accessibilityIdentifier("emulator.controls.hotswap.apply")
 
-                Button(hotswapWatchedURL == nil ? "Watch ELF…" : "Change Watched ELF…") {
+                Button(hotswapWatchedURL == nil ? "Watch ELF" : "Change Watched ELF") {
                     pickHotSwapELF(triggerSwapImmediately: false)
                 }
                 .buttonStyle(Pill(kind: .plain, height: 28))
@@ -897,7 +897,7 @@ struct EmulatorControlsView: View {
             }
 
             HStack(spacing: 8) {
-                Button("Apply initfs.cpio / OS Image…") { pickAndApplyOS() }
+                Button("Apply initfs.cpio / OS Image") { pickAndApplyOS() }
                     .buttonStyle(Pill(kind: .raised, height: 28))
                     .disabled(busy)
                     .accessibilityIdentifier("emulator.controls.apply_os")
@@ -927,7 +927,7 @@ struct EmulatorControlsView: View {
 
                 Spacer()
 
-                Button("Factory Reset Disk…") { confirmFactoryReset = true }
+                Button("Factory Reset Disk") { confirmFactoryReset = true }
                     .buttonStyle(Pill(kind: .plain, height: 28))
                     .disabled(busy)
                     .accessibilityIdentifier("emulator.controls.factory_reset")

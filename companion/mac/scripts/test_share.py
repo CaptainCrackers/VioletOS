@@ -24,6 +24,11 @@ class FakeGitHub:
         self.signed_in, self.repos, self.calls = signed_in, set(existing), []
         self.contents = {}
         self.pushed = {}  # repo -> files at the root of what was pushed
+        self.untagged = set()  # repositories that exist without the store's topic
+        self.indexed = set()   # ... that carry Violet's list of the files it published
+        self.empty = set()     # ... that hold nothing
+        self.topic_failures = 0  # how many `repo edit --add-topic` calls fail from now
+        self.upload_fails = False  # `repo create --push` makes the repository and then fails
 
     def __call__(self, args, cwd=None, env=None, **kw):
         self.calls.append(args)
@@ -33,12 +38,19 @@ class FakeGitHub:
             sub = args[1:3]
             if sub[0] == "auth":
                 return ok if self.signed_in else SimpleNamespace(returncode=1, stdout="", stderr="not logged in")
+            if sub[0] == "api" and args[2].startswith("repos/"):
+                found = args[2].split("/contents/")[0][len("repos/"):] in self.indexed
+                return SimpleNamespace(returncode=0 if found else 1, stdout="", stderr="" if found else "HTTP 404")
             if sub[0] == "api":
                 if not self.signed_in:
                     return SimpleNamespace(returncode=4, stdout="", stderr="not logged in")
                 return SimpleNamespace(returncode=0, stdout="owner\n", stderr="")
             if sub == ["repo", "view"]:
-                return SimpleNamespace(returncode=0, stdout="violetos\n", stderr="") if args[3] in self.repos else SimpleNamespace(returncode=1, stdout="", stderr="not found")
+                if args[3] not in self.repos:
+                    return SimpleNamespace(returncode=1, stdout="", stderr="not found")
+                if "isEmpty" in args:
+                    return SimpleNamespace(returncode=0, stdout="true\n" if args[3] in self.empty else "false\n", stderr="")
+                return SimpleNamespace(returncode=0, stdout="" if args[3] in self.untagged else "violetos\n", stderr="")
             if sub == ["repo", "clone"]:
                 dst = Path(args[4])
                 subprocess.run(["git", "init", "-q", "-b", "main", str(dst)], check=True)
@@ -51,19 +63,40 @@ class FakeGitHub:
                 self.contents = {str(p.relative_to(src)): p.read_bytes() for p in src.rglob("*")
                                  if ".git" not in p.parts and p.is_file()}
                 self.repos.add(args[3])
+                self.untagged.add(args[3])
+                if self.upload_fails:
+                    self.empty.add(args[3])
+                    return SimpleNamespace(returncode=1, stdout="", stderr="error: failed to push some refs")
+                self.indexed.add(args[3])
                 self.pushed[args[3]] = sorted(p.name for p in src.iterdir() if not p.name.startswith("."))
                 return ok
             if sub == ["repo", "edit"]:
+                if self.topic_failures:
+                    self.topic_failures -= 1
+                    return SimpleNamespace(returncode=1, stdout="", stderr="error connecting to api.github.com")
+                self.untagged.discard(args[3])
                 return ok
             raise AssertionError(f"unexpected gh {args}")
-        if args[:2] == ["git", "push"]:
+        if args[0] == "git" and "push" in args:
+            # the push signs in with gh, never with a credential of git's own
+            assert args[1:4] == ["-c", "credential.helper=", "-c"] and args[5] == "push", args
+            assert args[4].startswith("credential.helper=!") and args[4].endswith("gh auth git-credential"), args
             self.pushed["owner/" + Path(cwd).name] = sorted(p.name for p in Path(cwd).iterdir() if not p.name.startswith("."))
+            self.empty.discard("owner/" + Path(cwd).name)
+            self.indexed.add("owner/" + Path(cwd).name)
             return ok
         return subprocess.run(args, cwd=cwd, env=env, **kw)
 
 
 class ShareTest(unittest.TestCase):
     def setUp(self):
+        # The developer-tools check (xcode-select) is faked as installed: the host running the tests may have none.
+        from scripts import share
+        real = share.find_git
+        tools_installed = lambda args, **kw: SimpleNamespace(returncode=0)
+        fake = patch("scripts.share.find_git", lambda path=None, run=None: real(path, run=run or tools_installed))
+        fake.start()
+        self.addCleanup(fake.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.ws = Path(self.tmp.name)
         app = self.ws / "python" / "wifispeed"
@@ -184,13 +217,103 @@ class ShareTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "regular source"):
             unpack(archive, self.ws / "other")
 
+    def test_the_apps_entry_refuses_without_the_owners_confirmation(self):
+        from scripts import share
+        out = io.StringIO()
+        with patch("scripts.share.share_app") as publish, patch("sys.stdout", out):
+            code = share.main(["--workspace", str(self.ws), "--name", "wifispeed"])
+        publish.assert_not_called()
+        self.assertEqual(code, 2)
+        self.assertEqual(json.loads(out.getvalue()), {"ok": False, "reason": share.CONFIRMATION})
+
+    def test_the_apps_entry_shares_once_confirmed_and_prints_one_json_line(self):
+        from scripts import share
+        answer = {"ok": True, "repository": "owner/wifispeed-aabbcc001122", "url": "https://github.com/owner/wifispeed-aabbcc001122"}
+        out = io.StringIO()
+        with patch("scripts.share.share_app", return_value=answer) as publish, patch("sys.stdout", out):
+            code = share.main(["--workspace", str(self.ws), "--name", "wifispeed", "--namespace", "aabbcc001122", "--owner-confirmed"])
+        publish.assert_called_once_with(str(self.ws), "wifispeed", "", namespace="aabbcc001122")
+        self.assertEqual((code, json.loads(out.getvalue())), (0, answer))
+        self.assertEqual(out.getvalue().count("\n"), 1)
+        out = io.StringIO()
+        with patch("scripts.share.share_app", return_value={"ok": False, "reason": "no"}), patch("sys.stdout", out):
+            self.assertEqual(share.main(["--workspace", str(self.ws), "--name", "wifispeed", "--owner-confirmed"]), 1)
+        self.assertEqual(json.loads(out.getvalue())["reason"], "no")
+
+    def test_public_without_the_topic_says_public_and_the_next_share_lists_it(self):
+        gh = FakeGitHub()
+        gh.topic_failures = 2  # the network went between the upload and the topic, and on the one retry
+        r = share_app(self.ws, "wifispeed", run=gh, gh="/x/gh")
+        self.assertEqual((r["ok"], r["url"], r["listed"], r["topic"]), (True, "https://github.com/owner/wifispeed", False, None), r)
+        self.assertEqual(r["note"], "Public on GitHub, but not in the app store yet. Share it again to list it.")
+        self.assertEqual(sum(c[1:3] == ["repo", "edit"] for c in gh.calls), 2)
+        # once is enough when the retry goes through
+        other = FakeGitHub()
+        other.topic_failures = 1
+        self.assertTrue(share_app(self.ws, "wifispeed", run=other, gh="/x/gh")["listed"])
+        # the repository is there without the topic: Violet knows its own by the list of files it put there
+        self.assertIn("owner/wifispeed", gh.untagged)
+        (self.ws / "python/wifispeed/main.py").write_text("print('again')\n")
+        r = share_app(self.ws, "wifispeed", run=gh, gh="/x/gh")
+        self.assertTrue(r["ok"] and r["updated"] and r["listed"], r)
+        self.assertNotIn("owner/wifispeed", gh.untagged)
+        self.assertEqual(sum(c[1:3] == ["repo", "create"] for c in gh.calls), 1)
+
+    def test_made_but_not_uploaded_says_so_and_the_next_share_finishes(self):
+        gh = FakeGitHub()
+        gh.upload_fails = True
+        r = share_app(self.ws, "wifispeed", run=gh, gh="/x/gh")
+        self.assertEqual(r, {"ok": False, "reason": "github.com/owner/wifispeed was made, but the code didn\u2019t upload. Share again to finish."})
+        gh.upload_fails = False
+        clone = FakeGitHub.__call__
+
+        def empty_clone(fake, args, cwd=None, env=None, **kw):  # an empty repository clones to nothing but .git
+            if os.path.basename(args[0]) == "gh" and args[1:3] == ["repo", "clone"]:
+                fake.calls.append(args)
+                subprocess.run(["git", "init", "-q", "-b", "main", args[4]], check=True)
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            return clone(fake, args, cwd=cwd, env=env, **kw)
+
+        with patch.object(FakeGitHub, "__call__", empty_clone):
+            r = share_app(self.ws, "wifispeed", run=gh, gh="/x/gh")
+        self.assertTrue(r["ok"] and r["listed"], r)
+        self.assertEqual(gh.pushed["owner/wifispeed"], ["app.txt", "main.py", "manifest.txt"])
+        self.assertEqual(sum(c[1:3] == ["repo", "create"] for c in gh.calls), 1)
+
+    def test_a_repository_that_is_not_violets_is_left_alone(self):
+        gh = FakeGitHub(existing={"owner/wifispeed"})
+        gh.untagged.add("owner/wifispeed")  # no topic, no list of Violet's files, and not empty
+        r = share_app(self.ws, "wifispeed", run=gh, gh="/x/gh")
+        self.assertEqual(r, {"ok": False, "reason": "owner/wifispeed already exists and is not a published VioletOS app."})
+        self.assertFalse(any(c[1:3] in (["repo", "clone"], ["repo", "create"], ["repo", "edit"]) or "push" in c for c in gh.calls))
+
+    def test_without_git_nothing_is_started(self):
+        from scripts import share
+        gh = FakeGitHub()
+        with patch("scripts.share.find_git", return_value=None):
+            r = share_app(self.ws, "wifispeed", run=gh, gh="/x/gh")
+        self.assertEqual(r, {"ok": False, "reason": share.NO_GIT})
+        self.assertEqual(gh.calls, [])
+        # /usr/bin/git on a Mac without Apple's developer tools only offers to install them: it is not a git
+        tools = lambda code: lambda args, **kw: SimpleNamespace(returncode=code)
+        with patch("scripts.share.GH_DIRS", ()):
+            if os.path.exists("/usr/bin/git"):
+                self.assertIsNone(share.find_git("/usr/bin", run=tools(2)))
+                self.assertEqual(share.find_git("/usr/bin", run=tools(0)), "/usr/bin/git")
+            own = self.ws / "bin dir"
+            own.mkdir()
+            (own / "git").write_text("#!/bin/sh\n")
+            (own / "git").chmod(0o755)
+            self.assertEqual(share.find_git(os.pathsep.join(["/usr/bin", str(own)]), run=tools(2)), str(own / "git"))
+            self.assertIsNone(share.find_git(str(self.ws), run=tools(0)))
+
     def test_refusals(self):
         def reason(name, **kw):
             return share_app(self.ws, name, **{"run": FakeGitHub(), "gh": "/x/gh", **kw})["reason"]
         self.assertIn("Rust app", reason("stopwatch"))
         self.assertIn("no app named", reason("nothere"))
         self.assertIn("not an app name", reason("../etc"))
-        self.assertIn("isn't signed in", reason("wifispeed", run=FakeGitHub(signed_in=False)))
+        self.assertIn("isn't connected", reason("wifispeed", run=FakeGitHub(signed_in=False)))
         r = share_app(self.ws, "wifispeed", run=FakeGitHub(), gh=None)
         if not r["ok"]:  # this Mac may have a real gh, found on PATH; only a missing one is checked here
             self.assertIn("isn't installed", r["reason"])

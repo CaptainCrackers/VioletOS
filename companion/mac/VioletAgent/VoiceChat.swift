@@ -7,6 +7,8 @@ import Combine
 import SwiftUI
 
 final class VoiceChat: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
+    /// the window's voice chat (AgentView): it outlives the page, which a new chat replaces
+    static let shared = VoiceChat()
     enum Phase: Equatable { case off, listening, thinking, speaking }
 
     @Published private(set) var phase: Phase = .off {
@@ -54,16 +56,126 @@ final class VoiceChat: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     }
 
     var on: Bool { phase != .off }
+    @Published private(set) var joining = false
 
-    func start() {
-        guard phase == .off else { return }
+    enum Availability: String, CaseIterable {
+        case off = ""
+        case queued = "Voice queued"
+        case preparing = "Preparing voice…"
+        case downloading = "Downloading voice…"
+        case installing = "Installing voice…"
+        case warming = "Warming up voice…"
+        case paused = "Voice paused"
+        case unavailable = "Voice unavailable"
+        case retry = "Retry voice"
+        case ready = "Voice chat"
+
+        // Preparing the environment installs dependencies before any weights arrive.
+        // Keep the transfer label between files as each one is verified.
+        static func installation(previous: Self, active: Bool, queued: Bool, phases: [ModelInstallPhase]) -> Self? {
+            if active {
+                if previous == .installing { return .installing }
+                if phases.contains(.downloading) { return .downloading }
+                if previous == .downloading {
+                    return !phases.isEmpty && phases.allSatisfy({ $0 == .verifying }) ? .installing : .downloading
+                }
+                return .preparing
+            }
+            if queued { return .queued }
+            if phases.contains(where: { if case .failed = $0 { return true }; return false }) { return .unavailable }
+            if phases.contains(.cancelled) { return .paused }
+            return nil
+        }
+
+        var busy: Bool {
+            switch self {
+            case .preparing, .downloading, .installing, .warming: return true
+            default: return false
+            }
+        }
+    }
+
+    @Published private(set) var availability: Availability = .off
+    func show(_ value: Availability) {
+        guard availability != value else { return }
+        availability = value
+        Self.log("availability: " + String(describing: value))
+    }
+
+    /// the live voice server (the phone's own voice) when its speech models are on this Mac; Dictation otherwise
+    private var live: LiveVoice?
+    /// what the live voice hears you saying now
+    @Published private(set) var liveHeard = ""
+    /// what you are saying, as whichever ears are on hear it
+    var said: String { live != nil ? liveHeard : ears.text }
+    /// the live microphone's loudness, 0…1
+    @Published private(set) var liveLevel: Double = 0
+    /// how loud you are, as whichever ears are on hear it
+    var level: Double { live != nil ? liveLevel : ears.level }
+
+    /// the waveform key's trail in host.log (set by the app)
+    static var log: (String) -> Void = { _ in }
+
+    func start(continuing session: LiveVoice? = nil) {
+        guard session != nil || availability == .ready || rehearsing else { return }
+        guard phase == .off, !joining else { return Self.log("start: already \(phase)") }
         muted = false
         problem = nil
         restarts = []
+        if startLive(continuing: session) { return Self.log("start: live voice") }
+        guard rehearsing || Self.makeLive == nil else { return }
+        Self.log("start: Dictation (no live voice)")
         listen()
     }
 
+    /// A missing live session must never silently switch the user to dictation.
+    static var makeLive: (() -> LiveVoice?)?
+
+    private func startLive(continuing session: LiveVoice?) -> Bool {
+        guard !rehearsing else { Self.log("live: rehearsing"); return false }
+        guard let voice = session ?? Self.makeLive?() else { Self.log("live: none made"); return false }
+        voice.onPhase = { [weak self, weak voice] p in
+            guard let self, let voice, self.live === voice else { return }
+            guard p != .off else { return }
+            self.joining = false
+            self.phase = p
+        }
+        voice.onHeard = { [weak self] t in self?.liveHeard = t }
+        voice.onLevel = { [weak self, weak voice] l in
+            guard let self, let voice, self.live === voice else { return }
+            self.liveLevel = l
+        }
+        voice.onEnded = { [weak self, weak voice] in
+            guard let self, let voice, self.live === voice else { return }
+            self.end()
+        }
+        voice.onSpoken = { [weak self] in self?.spoken += 1 }
+        voice.onFailed = { [weak self, weak voice] why in
+            Self.log("live failed: \(why)")
+            guard let self, let voice, self.live === voice else { return }
+            self.live = nil
+            self.joining = false
+            self.problem = why
+            self.phase = .off
+        }
+        live = voice
+        joining = true
+        guard voice.start() else {
+            live = nil
+            joining = false
+            Self.log("live: did not start")
+            return false
+        }
+        return true
+    }
+
     func end() {
+        if on { Self.log("end: from \(Thread.callStackSymbols.dropFirst().prefix(4).map { String($0.split(separator: " ", omittingEmptySubsequences: true).dropFirst(3).prefix(1).joined()) }.joined(separator: " < "))") }
+        joining = false
+        live?.end()
+        live = nil
+        liveHeard = ""
+        liveLevel = 0
         phase = .off
         pause?.cancel()
         waiting?.cancel()
@@ -74,6 +186,7 @@ final class VoiceChat: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     /// Stops the agent mid-sentence and listens to you.
     func interrupt() {
         guard phase == .speaking else { return }
+        if let live { live.interrupt(); return }
         mouth.stopSpeaking(at: .immediate)
         listen()
     }
@@ -94,6 +207,7 @@ final class VoiceChat: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
     func toggleMute() {
         muted.toggle()
+        if let live { live.setMuted(muted); return }
         if muted { pause?.cancel(); ears.cancel() } else if phase == .listening { ears.start() }
     }
 
@@ -150,11 +264,11 @@ final class VoiceChat: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     }
 
     /// What was said got no answer: the talk ends, and the chat shows why.
-    func unanswered() { if phase == .thinking { end() } }
+    func unanswered() { if live == nil, phase == .thinking { end() } }
 
     /// The agent's reply to what was said: spoken aloud, then it listens again.
     func reply(_ text: String) {
-        guard phase == .thinking else { return }
+        guard live == nil, phase == .thinking else { return }
         waiting?.cancel()
         problem = nil
         phase = .speaking
@@ -176,4 +290,20 @@ final class VoiceChat: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     func speechSynthesizer(_ s: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
         DispatchQueue.main.async { if self.phase == .speaking { self.listen() } }
     }
+}
+
+/// The phone's live voice run for this Mac (MacLiveVoice.swift). Phase `.off` while it starts.
+protocol LiveVoice: AnyObject {
+    var onPhase: (VoiceChat.Phase) -> Void { get set }
+    var onHeard: (String) -> Void { get set }
+    var onSpoken: () -> Void { get set }
+    var onFailed: (String) -> Void { get set }
+    /// the microphone's loudness, 0…1, while it listens
+    var onLevel: (Double) -> Void { get set }
+    /// the talk ended without a fault (another chat, another brain, the Mac went to sleep)
+    var onEnded: () -> Void { get set }
+    func start() -> Bool
+    func end()
+    func setMuted(_ on: Bool)
+    func interrupt()
 }

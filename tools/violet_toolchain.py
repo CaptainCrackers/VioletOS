@@ -84,7 +84,11 @@ def _env(env=None):
 
 def _is_exe(path) -> bool:
     p = Path(path)
-    return p.is_file() and os.access(str(p), os.X_OK)
+    try:
+        return p.is_file() and os.access(str(p), os.X_OK)
+    except OSError:
+        # (a place this process may not look at, as under the build sandbox, holds no tool for it)
+        return False
 
 
 def _is_toolchain_root(path) -> bool:

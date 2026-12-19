@@ -1329,7 +1329,9 @@ impl Runtime {
 
     /// Start the Home app, if there is one. It stays running; "home" shows it.
     /// `agent`: also the paired agent behind it (at first focus; not after a
-    /// contained fault, mod.rs `recover`, where it may be running still).
+    /// contained fault, mod.rs `recover`, where it may be running still: if
+    /// it is not, mod.rs `keep_agent` starts it the same way, once the
+    /// supervisor's quiet period is over).
     pub fn start_home(&mut self, agent: bool) {
         if self.fs.stat(super::HOME_APP).is_none() {
             return;
@@ -2705,6 +2707,9 @@ impl Runtime {
             r = full;
         }
         let on_screen = self.focused && self.foreground == Some(i) && self.app_shown();
+        // (focused aside, it would have been shown: a frame the screen then lacks)
+        let whole_dropped = !self.focused && !self.power.asleep && self.foreground == Some(i) && self.app_shown() && !super::trusted_ui::covers()
+            && r.width as usize >= WIDTH && r.height as usize >= HEIGHT;
         let Some(s) = self.apps[i].as_mut().and_then(|a| a.surface.as_mut()) else { return };
         if r.buffer_index > 1 {
             return;
@@ -2713,6 +2718,9 @@ impl Runtime {
         s.has_frame = true;
         s.presents = s.presents.wrapping_add(1);
         if !on_screen {
+            if whole_dropped {
+                crate::log!("present: the whole frame of the app in front dropped (not focused)");
+            }
             s.pending = None;
             s.copy = None;
             self.on_hotswap_flushed(i);

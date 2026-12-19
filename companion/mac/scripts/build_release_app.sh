@@ -94,6 +94,12 @@ EMULATOR_CACHE="${VIOLET_EMULATOR_CACHE:-$REPO_ROOT/build/emulator-cache}"
 EMULATOR_IMAGE_DIR="${VIOLET_EMULATOR_IMAGE_DIR:-$REPO_ROOT/build/sel4/qemu-aarch64}"
 TOOLCHAIN_CACHE="${VIOLET_TOOLCHAIN_CACHE:-$REPO_ROOT/build/toolchain/staged}"
 
+if ! cpio -it < "$EMULATOR_IMAGE_DIR/initfs.cpio" 2>/dev/null | grep -qx "bin/python3"; then
+  echo "ERROR: $EMULATOR_IMAGE_DIR/initfs.cpio has no bin/python3: the Preview phone could not run Python apps." >&2
+  echo "Build Python first (VIOLET_ARCH=aarch64 python3 tools/build_python.py python), then make qemu-image." >&2
+  exit 1
+fi
+
 ASM_ARGS=(
   --built-app "$BUILT_APP"
   --out-app "$OUT_APP"
@@ -123,4 +129,6 @@ fi
 
 echo "Assembling clean Release app via single-pass APFS clone..."
 /usr/bin/python3 "$SCRIPT_DIR/assemble_release_app.py" assemble "${ASM_ARGS[@]}"
+# The build, the typecheck and the host tests all pass on an app that ends at launch: start it once.
+/usr/bin/python3 "$SCRIPT_DIR/check_app_starts.py" "$OUT_APP"
 echo "Staged clean Release app at: $OUT_APP"

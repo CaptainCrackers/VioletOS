@@ -22,9 +22,14 @@ enum LocalModelStartup {
         }
     }
 
-    static func speechDependencyWait(_ snapshot: ModelInstallSnapshot) -> String? {
-        guard snapshot.activeUnit == .inkling || snapshot.queuedUnits.contains(.inkling),
-              snapshot.state(for: "voice-vad")?.phase.isTerminalReady == true else { return nil }
-        return "Waiting for Inkling 2 Mini to finish installing."
+    /// Speech can serve ChatGPT while Inkling downloads. Never open a speech stack
+    /// that is queued for replacement, partially installed or failed verification.
+    static func canWarmSpeech(_ snapshot: ModelInstallSnapshot, installed: Bool) -> Bool {
+        guard installed, snapshot.activeUnit != .speechStack,
+              !snapshot.queuedUnits.contains(.speechStack) else { return false }
+        return ModelInstallUnit.speechStack.modelIDs.allSatisfy { id in
+            guard let phase = snapshot.state(for: id)?.phase else { return true }
+            return phase == .idle || phase.isTerminalReady
+        }
     }
 }

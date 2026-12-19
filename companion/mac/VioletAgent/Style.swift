@@ -156,14 +156,14 @@ struct Pill: ButtonStyle {
                 .lineLimit(1)
                 .padding(.horizontal, studio ? 16 : 13)
                 .frame(height: height)
-                .foregroundStyle(kind == .dark && !studio ? Violet.onKey : Violet.ink)
+                .foregroundStyle(kind == .dark ? Violet.onKey : Violet.ink)
                 // The hover lives in the key's own fill, with its own animation: an animation on the whole key would
                 // re-time its words whenever the key moved under the pointer (a list opening), and they would trail.
                 .background {
                     ZStack {
                         shape.fill(fill)
-                        // Studio: a tile that steps one tone darker under the pointer (no black keys with words)
-                        if studio && hover { shape.fill(Violet.hoverTint) }
+                        // Studio: a tile that steps one tone darker under the pointer
+                        if studio && hover && kind != .dark { shape.fill(Violet.hoverTint) }
                     }
                     .animation(Violet.hover, value: hover)
                 }
@@ -184,12 +184,10 @@ struct Pill: ButtonStyle {
         }
 
         private var fill: Color {
-            // studio: every key with words is the same grey tile (black 6%), which reads on the page and on a tile
-            if studio { return Violet.fill }
             switch kind {
             case .plain: return Look.current == .studio ? Violet.fill : (hover ? Violet.raised : Violet.fill)
             case .raised: return Look.current == .studio ? Violet.raised : (hover ? Violet.fillHover : Violet.raised)
-            case .dark: return Violet.key
+            case .dark: return Violet.key.opacity(hover ? 0.86 : 1)
             }
         }
     }
@@ -277,7 +275,6 @@ private final class StyleDefaultsCache {
     private var _look: Look = .studio
     private var _keyTone: KeyTone = .black
     private var _theme: Theme = .aluminium
-    private var _texture: Texture = .none
     private var observer: NSObjectProtocol?
 
     private init() {
@@ -293,22 +290,19 @@ private final class StyleDefaultsCache {
 
     private func reload() {
         let d = AgentIsolation.defaults
-        let l = Look(rawValue: d.string(forKey: "look") ?? "") ?? .studio
+        let l = Look.studio
         let k = KeyTone(rawValue: d.string(forKey: "keyTone") ?? "") ?? .black
         let th = Theme(rawValue: d.string(forKey: "theme") ?? "") ?? .aluminium
-        let tx = Texture(rawValue: d.string(forKey: "texture") ?? "") ?? .none
         lock.lock()
         _look = l
         _keyTone = k
         _theme = th
-        _texture = tx
         lock.unlock()
     }
 
     var look: Look { lock.lock(); defer { lock.unlock() }; return _look }
     var keyTone: KeyTone { lock.lock(); defer { lock.unlock() }; return _keyTone }
     var theme: Theme { lock.lock(); defer { lock.unlock() }; return _theme }
-    var texture: Texture { lock.lock(); defer { lock.unlock() }; return _texture }
 }
 
 /// The look: Liquid (rounded, Liquid Glass) or Violet (the brand's: tight corners, solid surfaces, hairlines).
@@ -412,78 +406,5 @@ enum Theme: String, CaseIterable, Identifiable {
         guard let p = palette else { return Color(white: 0.969) }
         let hex = darkFirst ? p.ground.1 : p.ground.0
         return Color(red: Double((hex >> 16) & 0xff) / 255, green: Double((hex >> 8) & 0xff) / 255, blue: Double(hex & 0xff) / 255)
-    }
-}
-
-
-/// A texture over the ground, drawn in code (taste/grounds): grain, per-pixel noise as in the dark photographs, or
-/// pile, short vertical runs as in felt and velvet. White where the noise is above zero, black below, at a few percent.
-enum Texture: String, CaseIterable, Identifiable {
-    case none, grain, pile
-    var id: String { rawValue }
-    var name: String { self == .none ? "None" : rawValue.capitalized }
-    static var current: Texture { StyleDefaultsCache.shared.texture }
-
-    /// strength, light and dark (taste/grounds: grain .02 / .035, pile .025 / .05)
-    func alpha(dark: Bool) -> CGFloat {
-        switch self {
-        case .none: return 0
-        case .grain: return dark ? 0.035 : 0.02
-        case .pile: return dark ? 0.05 : 0.025
-        }
-    }
-
-    private static var tiles: [String: NSImage] = [:]
-
-    /// a 256-pixel tile, made once, drawn at the screen's pixel size so each value is one device pixel
-    func tile(dark: Bool) -> NSImage? {
-        guard self != .none else { return nil }
-        let key = "\(rawValue)-\(dark)"
-        if let t = Self.tiles[key] { return t }
-        let size = 256
-        var seed: UInt64 = self == .pile ? 7 : 3
-        func r() -> Double { seed = (seed * 16807) % 2147483647; return Double(seed) / 2147483647 }
-        var v = [Double](repeating: 0, count: size * size)
-        if self == .pile {
-            for x in 0..<size {
-                var y = 0
-                while y < size {
-                    let run = 2 + Int(r() * 3), n = r() * 2 - 1
-                    var k = 0
-                    while k < run && y < size { v[y * size + x] = n; k += 1; y += 1 }
-                }
-            }
-        } else {
-            for i in 0..<v.count { v[i] = r() * 2 - 1 }
-        }
-        let a = Double(alpha(dark: dark))
-        var px = [UInt8](repeating: 0, count: size * size * 4)
-        for i in 0..<v.count {
-            let n = v[i], w: UInt8 = n > 0 ? 255 : 0, al = UInt8(min(255, abs(n) * a * 255))
-            // premultiplied
-            let c = UInt8((Double(w) * Double(al)) / 255)
-            px[i * 4] = c; px[i * 4 + 1] = c; px[i * 4 + 2] = c; px[i * 4 + 3] = al
-        }
-        guard let provider = CGDataProvider(data: Data(px) as CFData),
-              let cg = CGImage(width: size, height: size, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: size * 4,
-                               space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                               bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
-                               provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent) else { return nil }
-        let scale = NSScreen.main?.backingScaleFactor ?? 2
-        let image = NSImage(cgImage: cg, size: NSSize(width: CGFloat(size) / scale, height: CGFloat(size) / scale))
-        Self.tiles[key] = image
-        return image
-    }
-}
-
-/// The texture over the whole window, under the pointer's reach (it takes no clicks).
-struct TextureLayer: View {
-    @Environment(\.colorScheme) private var scheme
-    var body: some View {
-        if let tile = Texture.current.tile(dark: scheme == .dark) {
-            Image(nsImage: tile).resizable(resizingMode: .tile).interpolation(.none)
-                .allowsHitTesting(false)
-                .ignoresSafeArea()
-        }
     }
 }

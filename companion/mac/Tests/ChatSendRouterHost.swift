@@ -5,12 +5,119 @@ import Foundation
 @main
 enum ChatSendRouterHost {
     static func main() throws {
+        precondition(AgentActivity.title("Build Podcasts for the owner's VioletOS phone. Follow RSS feeds.") == "Podcasts")
+        precondition(AgentActivity.summary("running /bin/zsh -lc 'cargo build'") == "Building the app")
+        precondition(AgentActivity.summary("calling emulator_apps_build") == "Building the app")
+        precondition(AgentActivity.summary("running /bin/zsh -lc pwd") == "Thinking")
+        precondition(AgentActivity.summary("Loading model weights") == "Loading")
+        precondition(AppBuildProgress.stage(position: 0, detail: "Queued", mac: true, hasCode: false) == 0)
+        precondition(AppBuildProgress.stage(position: 2, detail: "Fixing it", mac: true, hasCode: false) == 1)
+        precondition(AppBuildProgress.stage(position: 3, detail: "Checking it on this Mac", mac: true, hasCode: true) == 2)
+        precondition(AppBuildProgress.stage(position: 3.6, detail: "", mac: true, hasCode: true) == 3)
+        precondition(AppBuildProgress.stage(position: 1, detail: "calling emulator_apps_build", mac: false, hasCode: false) == 2)
+        precondition(AgentActivity.header(detail: "Thinking", writing: false, planning: false) == "Thinking")
+        precondition(AgentActivity.header(detail: "Thinking", writing: true, planning: true) == "Writing")
+        precondition(AgentActivity.header(detail: "calling emulator_apps_build", writing: false, planning: true) == "Building the app")
+        precondition(AgentActivity.header(detail: "Loading chat", writing: false, planning: false) == "Loading")
+        for suffix in ["\nP", "\nPL", "\nPLA", "\nPLAN", "\nPLAN: Read | Write", "\n   BUI", "\nBUILD: Timer"] {
+            precondition(MacChatProposalPolicy.streamingText("Here you go." + suffix) == "Here you go.")
+        }
+        precondition(MacChatProposalPolicy.streamingText("Build a timer") == "Build a timer")
+        let regular = PinnedBuildLayout(height: 430, count: 2, hasProblem: false)
+        precondition(regular.visible == 2 && !regular.compact)
+        let compact = PinnedBuildLayout(height: 235, count: 2, hasProblem: false)
+        precondition(compact.visible == 2 && compact.compact)
+        let crowded = PinnedBuildLayout(height: 360, count: 50, hasProblem: true)
+        precondition(crowded.visible > 0 && crowded.visible * 38 + 34 + 140 + 32 <= 360)
+        precondition(PinnedBuildLayout(height: 120, count: 2, hasProblem: true).visible == 0)
+        precondition(MissionSelection.parse("Build mission #195", afterCards: false) == .issue(195))
+        precondition(MissionSelection.parse("Please start the File Safety mission.", afterCards: false) == .title("file safety"))
+        precondition(MissionSelection.parse("Build Sample Chopper", afterCards: true) == .title("sample chopper"))
+        precondition(MissionSelection.parse("Could you build the second one?", afterCards: true) == .visible(1))
+        precondition(MissionSelection.parse("Start the third mission", afterCards: true) == .visible(2))
+        precondition(MissionSelection.parse("build the first one", afterCards: false) == nil)
+        precondition(MissionSelection.parse("How should I build mission #195?", afterCards: true) == nil)
+        precondition(MissionSelection.parse("Don't build #195", afterCards: true) == nil)
+        precondition(MissionSelection.parse("Show more app missions", afterCards: true) == nil)
+        precondition(MissionSelection.parse("What is the status of mission #195?", afterCards: false) == nil)
+        precondition(MissionQuery.parse("What missions are available?") == .all)
+        precondition(MissionQuery.parse("different missions") == .all)
+        precondition(MissionQuery.parse("What missions can I start?") == .all)
+        precondition(MissionQuery.parse("Show me different app missions that I could build") == .apps)
+        precondition(MissionQuery.parse("Start building this mission") == nil)
+        precondition(MissionQuery.parse("Do you have missions?") == .all)
+        precondition(MissionQuery.parse("Security missions please") == .security)
+        precondition(MissionQuery.parse("Other missions please", following: .apps) == .apps)
+        precondition(MissionQuery.parse("What else?", following: .security) == .security)
+        precondition(MissionQuery.parse("Can I see more?", following: .apps) == .apps)
+        precondition(MissionQuery.parse("What about OS ones?", following: .apps) == .os)
+        precondition(MissionQuery.parse("What else?") == nil)
+        precondition(MissionQuery.parse("What else can my app do?", following: .apps) == nil)
+        precondition(MissionQuery.parse("What's the status of this mission?", following: .apps) == nil)
+        precondition(MissionQuery.parse("Build the next mission", following: .apps) == nil)
+        let page = MissionPage(category: .apps, page: 1)
+        precondition(page.offset(in: 7) == 3 && page.offset(in: 3) == 0)
+        precondition(MissionPage(id: page.id("key")) == page)
+        precondition(MissionPage(id: "catalog/os/key")?.page == 0)
+        precondition(MissionPage(id: "catalog/") == nil)
+        // New app pressed again with nothing said since leads back to the chat it started
+        precondition(NewAppChat.untouched(said: [NewAppChat.ask], made: false))
+        precondition(!NewAppChat.untouched(said: [], made: false), "an empty chat is not one New app started")
+        precondition(!NewAppChat.untouched(said: [NewAppChat.ask, "A timer"], made: false), "the owner answered: it is theirs")
+        precondition(!NewAppChat.untouched(said: ["Hello", NewAppChat.ask], made: false))
+        precondition(!NewAppChat.untouched(said: [NewAppChat.ask], made: true), "something was made in it")
+        // a message refused after it was let through: the reason the chat gives now, not the notice drawn before it
+        let pictures = "Inkling on this Mac reads words, not pictures. Take the picture out and send again."
+        precondition(SendRefusal.says(fresh: pictures, notice: nil, canCompose: true, hint: "") == pictures)
+        precondition(SendRefusal.says(fresh: pictures, notice: "An older notice.", canCompose: true, hint: "") == pictures,
+                     "what was drawn before the send does not hide why")
+        precondition(SendRefusal.says(fresh: nil, notice: "An older notice.", canCompose: true, hint: "") == "An older notice.")
+        precondition(SendRefusal.says(fresh: " ", notice: nil, canCompose: false, hint: "Sign in first.") == "Sign in first.")
+        precondition(SendRefusal.says(fresh: nil, notice: nil, canCompose: true, hint: "") == ChatSendRouter.defaultBlockedReason,
+                     "only with nothing said anywhere is it the general sentence")
+        // a mission taken on where it cannot start says why under its name, once the composer is ready
+        let talks = "Missions and writing apps need ChatGPT. Inkling on this Mac only talks."
+        precondition(FirstTurnBanner.says(blocked: talks, failed: false, canCompose: true, hint: "") == talks)
+        precondition(FirstTurnBanner.says(blocked: talks, failed: true, canCompose: true, hint: "") == talks,
+                     "it was never tried: it did not fail")
+        precondition(FirstTurnBanner.says(blocked: talks, failed: false, canCompose: false, hint: "Inkling is starting.") == "Inkling is starting.",
+                     "while the composer waits, its own reason stands")
+        precondition(FirstTurnBanner.says(blocked: nil, failed: true, canCompose: true, hint: "") == FirstTurnBanner.couldNotStart)
+        precondition(FirstTurnBanner.says(blocked: nil, failed: false, canCompose: false, hint: "Sign in to ChatGPT.") == "Sign in to ChatGPT.")
+        // the keys under a page lead somewhere or are not there
+        precondition(MissionPage.keys(page: 0, of: 1) == (false, nil), "one page: no keys")
+        precondition(MissionPage.keys(page: 0, of: 3) == (false, "More missions"), "the first page has no way back")
+        precondition(MissionPage.keys(page: 1, of: 3) == (true, "More missions"))
+        precondition(MissionPage.keys(page: 2, of: 3) == (true, "Back to first"), "the last page leads to the first, and says so")
+        precondition(MissionPage(id: "catalog/apps/key/-1") == nil)
+        precondition(MissionPage(id: "catalog/apps/key/9999999999999999999999") == nil)
+        precondition(MissionQuery.parse("Give me some app missions") == .apps)
+        precondition(MissionQuery.parse("Start the OS mission") == nil)
+        precondition(MissionQuery.parse("Which missions can I build?") == .all)
+        precondition(MissionQuery.parse("Build the mission and show me a plan") == nil)
+        precondition(MissionQuery.parse("Mission #195 · Sample Chopper. Give me a plan.") == nil)
+        precondition(MissionQuery.parse("Mission: A camera app. Show pictures.") == nil)
+        precondition(MissionQuery.parse("Please retry the selected app mission") == nil)
+        precondition(MissionQuery.parse("What is a good app name?") == nil)
+        let json = #"""
+        [
+          {"number":1,"state":"open","title":"Timer","body":"## Summary\r\nMeasure time.\r\n\r\n## Points\r\n250","labels":[{"name":"mission"},{"name":"mission:app"}]},
+          {"number":2,"state":"closed","title":"Old","labels":["mission","mission:os"]},
+          {"number":3,"state":"open","title":"PR","pull_request":{},"labels":["mission","mission:app"]},
+          {"number":4,"state":"open","title":"Check","labels":["mission","mission:security"]}
+        ]
+        """#
+        let issues = try JSONDecoder().decode([MissionIssue].self, from: Data(json.utf8))
+        precondition(issues.compactMap(\.category) == [.apps, .security])
+        precondition(issues[0].section("Summary") == "Measure time." && issues[0].points == 250)
+
         try testSendReadinessAndDraftPreservation()
-        testFollowUps()
         testWhoAnswersTyping()
         try testAllThreeMissionStartersMoreChoicesAndCustomIdea()
         try testSharedNanoServerTransient429Policy()
         try testMacChatProposalSuppressionPolicy()
+        testStreamCoalescer()
+        testChatWindow()
         print("ChatSendRouterHost: all tests passed")
     }
 
@@ -30,6 +137,10 @@ enum ChatSendRouterHost {
             composeHint: ""
         )
         precondition(withFile == .send(text: "Check this\n\nFiles on this Mac:\n- /tmp/spec.txt"))
+        // a chat that reads only its own folder is sent copies there, and is told that they were added to it
+        let added = ChatSendRouter.decide(draft: " ", filePaths: ["/chat/attachments/spec.txt", "/chat/attachments/spec 2.txt"],
+                                          added: true, canCompose: true, composeHint: "")
+        precondition(added == .send(text: "Files added to this chat:\n- /chat/attachments/spec.txt\n- /chat/attachments/spec 2.txt"))
 
         // Unavailable/unconfigured provider: visibly explains what is needed AND preserves user's exact draft.
         let originalDraft = "Build an offline timer with lap splits"
@@ -61,41 +172,8 @@ enum ChatSendRouterHost {
         precondition(ready.canCompose && ChatSendRouter.decide(draft: originalDraft, canCompose: ready.canCompose, composeHint: ready.hint) == .send(text: originalDraft))
     }
 
-    /// What waits in line while a phone's agent works, when that agent's last message did not run.
-    private static func testFollowUps() {
-        var line = FollowUps()
-        line.messages = [QueuedMessage(text: "two"), QueuedMessage(text: "three")]
-        precondition(line.next(busy: true) == nil)
-        precondition(line.next(busy: false)?.text == "two")
-        line.hold()
-        precondition(line.next(busy: false) == nil && line.messages.count == 2, "nothing goes by itself and nothing is lost")
-        line.putBack(["one"])
-        precondition(line.messages.map(\.text) == ["one", "two", "three"], "words never sent go first")
-        line.release()
-        precondition(line.next(busy: false)?.text == "one", "a new choice lets them go")
-        line.hold()
-        precondition(line.takeAll().count == 3 && !line.held && line.messages.isEmpty, "another agent takes them, not the hold")
-        line.hold()
-        precondition(!line.held, "an empty line is not held, so a later message goes")
-        line.putBack(["unsent"])
-        precondition(line.next(busy: false) == nil, "put back, they wait for a choice")
-        line.putBack(["unsent too"])
-        precondition(line.messages.map(\.text) == ["unsent", "unsent too"], "one by one, they keep their order")
-        line = FollowUps()
-        line.take([QueuedMessage(text: "moved")], held: true)
-        precondition(line.next(busy: false) == nil, "what waited for a choice in the other chat waits here too")
-        line.release()
-        line.take([QueuedMessage(text: "more")], held: false)
-        precondition(line.next(busy: false)?.text == "moved" && line.messages.count == 2, "after a new choice they go, in order")
-    }
-
+    /// Who answers what is typed on a phone that keeps its own conversation (a phone on system 20).
     private static func testWhoAnswersTyping() {
-        for shown in [true, false] { for chatGPT in [true, false] {
-            precondition(ChatSendRouter.newChatEnds(shown: shown, chatGPT: chatGPT, accountChanged: false), "a new chat is every phone's")
-        } }
-        precondition(!ChatSendRouter.newChatEnds(shown: false, chatGPT: false, accountChanged: true), "one for a new account is not for the others")
-        precondition(ChatSendRouter.newChatEnds(shown: true, chatGPT: false, accountChanged: true)
-                     && ChatSendRouter.newChatEnds(shown: false, chatGPT: true, accountChanged: true))
         func typed(_ chatGPT: Bool, speech: Bool = true, models: Bool = true, turn: Bool = false) -> Bool {
             ChatSendRouter.usesTypedChat(chatGPT: chatGPT, speech: speech, voiceModels: models, typedTurn: turn)
         }
@@ -118,7 +196,7 @@ enum ChatSendRouterHost {
             MissionStarterItem(id: "os-bt", name: "Bluetooth on Violet", text: "Headphones and keyboards.", brief: "Mission: Bluetooth on Violet", points: 650, kind: .os),
             MissionStarterItem(id: "os-phones", name: "Violet on more phones", text: "Bring it to more handsets.", brief: "Mission: Violet on more phones", points: 500, kind: .os),
             // .security (3)
-            MissionStarterItem(id: "sec-vboot", name: "Verified boot on the handset", text: "Start only signed software.", brief: "Mission: Verified boot on the handset", points: 600, kind: .security),
+            MissionStarterItem(id: "sec-vboot", name: "Verified boot on the phone", text: "Start only signed software.", brief: "Mission: Verified boot on the phone", points: 600, kind: .security),
             MissionStarterItem(id: "sec-crypt", name: "Encrypted storage", text: "Encrypted with your key.", brief: "Mission: Encrypted storage", points: 550, kind: .security),
             MissionStarterItem(id: "sec-policy", name: "Rules for what an app may do", text: "Checked by the system.", brief: "Mission: Rules for what an app may do", points: 450, kind: .security),
         ]
@@ -220,5 +298,64 @@ enum ChatSendRouterHost {
         let suppressed = MacChatProposalPolicy.split(withPlanAndBuild, suppressProposal: true)
         precondition(suppressed.text == "Done!")
         precondition(suppressed.proposal == nil)
+    }
+
+    /// Streamed words reach the window once per interval, however many arrive; the whole message drops the flush owed.
+    private static func testStreamCoalescer() {
+        var flush = StreamCoalescer()
+        precondition(!flush.pending)
+        // the first words ask for one flush; the hundred that follow ride on it
+        precondition(flush.changed(), "The first words must schedule a flush")
+        for _ in 0..<100 { precondition(!flush.changed(), "Words arriving before the flush must not schedule another") }
+        precondition(flush.fire(), "The flush has words to publish")
+        precondition(!flush.pending)
+        // a timer left over fires with nothing to publish
+        precondition(!flush.fire(), "A second fire has nothing to publish")
+        // words after a flush schedule the next one
+        precondition(flush.changed())
+        // the message arrived whole and was published at once: the flush still owed publishes nothing
+        flush.finish()
+        precondition(!flush.fire(), "A flush owed for a finished message must not publish stale words")
+        // and the next message streams again
+        precondition(flush.changed())
+        precondition(StreamCoalescer.interval > 0 && StreamCoalescer.interval <= 0.1, "Streaming must stay at ten or more updates a second")
+    }
+
+    /// A long chat is drawn from its latest items, whatever its length; a short one whole.
+    private static func testChatWindow() {
+        // a chat that fits in a page, or runs a few items over, is drawn whole
+        for count in [0, 1, 40, 59] { precondition(ChatWindow.start(count: count, pages: 1) == 0, "\(count) items must be drawn whole") }
+        // a long one from its latest items: never more than a page and a step, never less than a page
+        for count in 60...600 {
+            let drawn = count - ChatWindow.start(count: count, pages: 1)
+            precondition(drawn >= ChatWindow.page && drawn < ChatWindow.page + ChatWindow.step, "\(count) items drew \(drawn)")
+        }
+        // the owner's day: 203 items, 43 of them drawn
+        precondition(ChatWindow.start(count: 203, pages: 1) == 160)
+        // rows leave the top in groups as new items arrive, not one for each
+        precondition(ChatWindow.start(count: 204, pages: 1) == 160 && ChatWindow.start(count: 219, pages: 1) == 160)
+        precondition(ChatWindow.start(count: 220, pages: 1) == 180)
+        // each "Show earlier" draws a page more, down to the first item
+        precondition(ChatWindow.start(count: 203, pages: 2) == 120)
+        precondition(ChatWindow.start(count: 203, pages: 5) == 0 && ChatWindow.start(count: 203, pages: 99) == 0)
+        precondition(ChatWindow.start(count: 203, pages: 0) == 160, "No pages means the first page")
+        // read back up, the first item drawn stays while items arrive: nothing being read leaves
+        precondition(ChatWindow.first(held: nil, count: 79) == 20 && ChatWindow.first(held: nil, count: 80) == 40)
+        precondition(ChatWindow.first(held: 20, count: 80) == 20 && ChatWindow.first(held: 20, count: 400) == 20)
+        // a chat drawn whole when the reader went up stays whole
+        precondition(ChatWindow.first(held: 0, count: 60) == 0)
+        // what is held is never past the latest page (a chat that was cleared and began again)
+        precondition(ChatWindow.first(held: 160, count: 12) == 0 && ChatWindow.first(held: -3, count: 203) == 0)
+        // "Show earlier" draws a page more above what is held, down to the first item
+        precondition(ChatWindow.earlier(than: 160) == 120 && ChatWindow.earlier(than: 20) == 0)
+        // back at the end nothing is held: the latest page again, however far up the reader had gone
+        precondition(ChatWindow.first(held: nil, count: 203) == 160)
+        // going to an earlier chapter draws it and everything after it
+        for index in [0, 1, 39, 100, 159, 160, 202] {
+            let pages = ChatWindow.pages(toShow: index, count: 203)
+            precondition(ChatWindow.start(count: 203, pages: pages) <= index, "Item \(index) must be drawn with \(pages) pages")
+            precondition(pages == 1 || ChatWindow.start(count: 203, pages: pages - 1) > index, "No more pages than needed for \(index)")
+        }
+        precondition(ChatWindow.pages(toShow: 500, count: 203) == 1)
     }
 }

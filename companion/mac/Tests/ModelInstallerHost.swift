@@ -362,8 +362,8 @@ enum ModelInstallerHost {
         assert(!allMissing.requiredModelIDs.contains("locomo-music"), "Locomo Music must remain optional/excluded")
         assert(allMissing.excludedOptionalNames.contains("Locomo Music"))
         assert(allMissing.buttonTitle == "Install All (6)", "got \(allMissing.buttonTitle)")
-        assert(allMissing.scopeSubtitle.contains("Locomo Music"))
-        assert(allMissing.scopeSubtitle.contains("21.3 GB"), "fresh install estimates include all current speech models")
+        assert(!allMissing.scopeSubtitle.contains("Locomo Music"), "Optional music plugins are hidden from Models")
+        assert(allMissing.scopeSubtitle.contains("21.2 GB"), "fresh install estimates include all current speech models")
         assert(ModelInstallCatalog.estimatedInklingBytes == 17_335_000_000)
         assert(ModelInstallCatalog.estimatedSpeechBytes == 3_900_000_000)
         assert(allMissing.canInstall)
@@ -517,6 +517,9 @@ enum ModelInstallerHost {
         let selected = try String(contentsOf: output, encoding: .utf8)
         assert(selected == helper.path,
                "The live executor must pass the bundled speech interpreter into setup.sh")
+        var st = stat()
+        assert(lstat(support.appendingPathComponent(ModelAssetRemover.speechRecord).path, &st) == 0 && st.st_mode & S_IFMT == S_IFREG,
+               "Starting a speech download records that the speech models in the shared cache are this app's")
     }
 
 }

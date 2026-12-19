@@ -538,6 +538,23 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
                         .trail(Trail::Switch(if st.screen_access { 1.0 } else { 0.0 })),
                     if st.screen_pair_ready { Act::ScreenAccess(!st.screen_access) } else { Act::None },
                 )]),
+                // where a build goes is one choice for the whole handset, whichever device asked
+                rows(Some("Installing"), vec![
+                    switch(
+                        "Install apps when ready",
+                        Some("Apps and changes to an app install once built and checked"),
+                        "agentAutoApps",
+                        "on",
+                        "off",
+                    ),
+                    switch(
+                        "Install system changes without asking",
+                        Some("Off: each system change shows a card with Install"),
+                        "agentAutoSystem",
+                        "on",
+                        "off",
+                    ),
+                ]),
                 rows(Some("Voice replies"), vec![
                     switch(
                         "Speak replies to Mac messages",
@@ -3452,7 +3469,7 @@ mod tests {
             (Page::Colours, &["presets", "ground", "box"]),
             (Page::Display, &["appearance", "theme"]),
             (Page::Home, &["home", "searchBar", "topEdge", "dots", "join", "icons", "motion", "searchMove"]),
-            (Page::Agent, &["agentSpeakMac", "agentLook", "edgeRows"]),
+            (Page::Agent, &["agentAutoApps", "agentAutoSystem", "agentSpeakMac", "agentLook", "edgeRows"]),
             (Page::Sound, &["haptics", "reduce"]),
         ];
         for (at, keys) in table {
@@ -3698,13 +3715,23 @@ mod tests {
         assert_eq!(rows.iter().map(|(r, _)| r.label.as_str()).collect::<Vec<_>>(), ["Pair with your Mac", "Relay"]);
         assert_eq!((&rows[0].1, rows[1].0.value.as_deref()), (&Act::OpenAgent, Some("relay.chariots.sh")));
         assert!(matches!(&parts[2], Part::Rows { label: Some("Screen sharing"), .. }));
-        let Part::Rows { label: voice_label, rows: voice_rows, .. } = &parts[3] else { panic!() };
+        // "Installing" above "Voice replies": apps install by themselves unless turned off, system
+        // changes ask unless turned on
+        let Part::Rows { label: install_label, rows: install_rows, .. } = &parts[3] else { panic!() };
+        assert_eq!(*install_label, Some("Installing"));
+        assert_eq!(install_rows.iter().map(|(r, _)| r.label.as_str()).collect::<Vec<_>>(), ["Install apps when ready", "Install system changes without asking"]);
+        assert_eq!(install_rows[0].0.caption.as_deref(), Some("Apps and changes to an app install once built and checked"));
+        assert_eq!(install_rows[1].0.caption.as_deref(), Some("Off: each system change shows a card with Install"));
+        assert_eq!((&install_rows[0].0.trail, &install_rows[1].0.trail), (&Trail::Switch(1.0), &Trail::Switch(0.0)), "apps on, system changes off, until the owner says otherwise");
+        assert!(matches!(install_rows[0].1, Act::Switch { key: "agentAutoApps", on: "on", off: "off" }));
+        assert!(matches!(install_rows[1].1, Act::Switch { key: "agentAutoSystem", on: "on", off: "off" }));
+        let Part::Rows { label: voice_label, rows: voice_rows, .. } = &parts[4] else { panic!() };
         assert_eq!(*voice_label, Some("Voice replies"));
         assert_eq!(voice_rows[0].0.label, "Speak replies to Mac messages");
         assert_eq!(voice_rows[0].0.trail, Trail::Switch(0.0), "off by default for new and existing installs");
         assert!(matches!(voice_rows[0].1, Act::Switch { key: "agentSpeakMac", on: "on", off: "off" }));
-        assert!(matches!(&parts[4], Part::Rows { label: Some("Summon"), .. }));
-        assert!(matches!(&parts[5], Part::Rows { label: Some("Voice animation"), .. }));
+        assert!(matches!(&parts[5], Part::Rows { label: Some("Summon"), .. }));
+        assert!(matches!(&parts[6], Part::Rows { label: Some("Voice animation"), .. }));
         let paired = page(Page::Agent, &Status { agent_paired: true, ..st.clone() });
         let Part::Rows { rows, lamps, .. } = &paired[1] else { panic!() };
         assert_eq!((rows[0].0.label.as_str(), lamps[0]), ("Your Mac", Lamp::On));

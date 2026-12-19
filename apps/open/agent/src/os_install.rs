@@ -197,7 +197,7 @@ impl OsInstall {
         let from = field(&info, "running").ok_or("This phone has only one system slot")?;
         let mut whole = manifest.clone();
         whole.resize(SECTOR, 0);
-        phone.stage(&whole).map_err(|e| format!("The phone could not store the build. {e}"))?;
+        phone.stage(&whole).map_err(|e| crate::pull::unnumbered(&format!("The phone could not store the build. {e}")))?;
         if !phone.sys("update manifest").starts_with("ok") {
             return Err(refusal(Some(8)).into());
         }
@@ -342,7 +342,7 @@ impl OsInstall {
     fn pull(&mut self, now: Instant, link: Link, phone: &mut dyn Phone) -> Result<(), String> {
         while self.wants.front().is_some_and(Want::whole) {
             let w = self.wants.pop_front().unwrap();
-            phone.stage(&w.data).map_err(|e| format!("The phone could not store the build. {e}"))?;
+            phone.stage(&w.data).map_err(|e| crate::pull::unnumbered(&format!("The phone could not store the build. {e}")))?;
             if !phone.sys(&format!("update write {}", w.first)).starts_with("ok") {
                 return Err(refusal(Some(8)).into());
             }
@@ -456,6 +456,8 @@ pub struct Record {
     pub as_try: bool,
     /// And it ran well: back in the system from before, the phone did what was asked.
     pub tried: bool,
+    /// Its card came from the Mac's list (`offer_list`), at this gen (`StagedOffer::listed`).
+    pub gen: Option<u64>,
 }
 
 impl Record {
@@ -473,6 +475,7 @@ impl Record {
             kept: false,
             as_try: i.as_try,
             tried: false,
+            gen: None,
         }
     }
 
@@ -495,15 +498,20 @@ impl Record {
             kept: v["kept"] == true,
             as_try: v["try"] == true,
             tried: v["tried"] == true,
+            gen: v["gen"].as_u64(),
         })
     }
 
     fn json(&self) -> Value {
-        json!({
+        let mut v = json!({
             "offer_id": self.offer_id, "title": self.title, "mac_name": self.mac_name,
             "slot": self.slot.to_string(), "base": self.base, "outcome": self.outcome.word(),
             "told": self.told, "linked": self.linked, "kept": self.kept, "try": self.as_try, "tried": self.tried,
-        })
+        });
+        if let Some(gen) = self.gen {
+            v["gen"] = gen.into();
+        }
+        v
     }
 
     /// The file's records, at most one for each slot.
@@ -551,6 +559,9 @@ impl Record {
             accepted: true,
             can_try: false,
             as_try: self.as_try,
+            tell_failed: false,
+            pull: None,
+            listed: self.gen,
         }
     }
 
@@ -858,7 +869,8 @@ impl crate::Agent {
             println!("agent: os_install {}: the next start is slot {}", i.offer_id, if i.from == 'a' { 'b' } else { 'a' });
             (self.sys_hook)(&format!("set {RESTART_KEY} 1"));
             // (the record of the system that runs stays: this one may not start)
-            let new = Record::of(&i);
+            let mut new = Record::of(&i);
+            new.gen = self.staged_offer.as_ref().filter(|o| o.offer_id == new.offer_id).and_then(|o| o.listed);
             self.os_records.retain(|r| r.slot != new.slot);
             self.os_records.push(new);
             self.save_os_records();
@@ -1014,6 +1026,8 @@ impl crate::Agent {
         if let Some(held) = self.staged_offer.take() {
             self.next_offer.get_or_insert(held);
         }
+        // (Home takes a setting without its file for an offer that ended, mac_offer.rs `joined`)
+        card.persist_tmp();
         self.offer_pub = Some(card.compact_setting());
         self.staged_offer = Some(card);
     }
@@ -1026,6 +1040,12 @@ impl crate::Agent {
         }
         self.say_os_install();
         self.say_os_results();
+        // (an app or overlay that stopped while it was away: main.rs `stop_install`)
+        self.tell_install_failed();
+        // (or that the owner asked for while it was away, or just before the link went)
+        if !self.accept_waiting() {
+            self.say_accepted_again();
+        }
         // (a tap while the Mac was away never reached it; `again`: one that did counts once)
         let tapped = self.staged_offer.as_ref().filter(|o| o.raw_kind == "os_full" && o.accepted && o.state == "building" && self.os_install.is_none());
         if let Some(o) = tapped {
@@ -1063,11 +1083,18 @@ impl crate::Agent {
         if let Some(i) = self.os_records.iter().position(untold) {
             let r = self.os_records.remove(i);
             self.save_os_records();
+            let gen = self.staged_offer.as_ref().and_then(|o| o.listed).or(r.gen);
             self.clear_staged_offer();
-            self.send_json(json!({"t": "dismiss_offer", "offer_id": r.offer_id, "kind": "os_full"}));
+            let mut said = json!({"t": "dismiss_offer", "offer_id": r.offer_id, "kind": "os_full"});
+            // (one from the Mac's list: not put back by it while the Mac has not heard, pull.rs)
+            if let Some(gen) = gen {
+                self.remember_done(&r.offer_id, "dismissed", "", gen);
+                said["gen"] = gen.into();
+            }
+            self.send_json(said);
             return true;
         }
-        let Some(offer) = self.staged_offer.as_ref().filter(|o| o.went_back() || o.state == "unreachable") else { return false };
+        let Some(offer) = self.staged_offer.clone().filter(|o| o.went_back() || o.state == "unreachable") else { return false };
         let of = if offer.state == "unreachable" { Outcome::Installed } else { Outcome::RolledBack };
         if let Some(i) = self.os_records.iter().position(|r| r.outcome == of && r.offer_id == offer.offer_id) {
             if of == Outcome::Installed {
@@ -1078,6 +1105,10 @@ impl crate::Agent {
             self.save_os_records();
         }
         self.clear_staged_offer();
+        if let Some(gen) = offer.listed {
+            self.remember_done(&offer.offer_id, "dismissed", "", gen);
+            self.send_json(json!({"t": "dismiss_offer", "offer_id": offer.offer_id, "kind": "os_full", "gen": gen}));
+        }
         true
     }
 
@@ -1268,6 +1299,13 @@ mod tests {
         assert_eq!(p.count("update ask"), 1);
         assert_eq!(i.stand().state, "restart_ready");
         assert_eq!(Record::of(&i).slot, 'b');
+        // A card from the Mac's list keeps its gen in the record, and a card made from it again has it
+        // (put away, it goes into the done list: pull.rs).
+        let mut r = Record::of(&i);
+        assert_eq!(Record::read(&Record::write(&[r.clone()]))[0].gen, None);
+        r.gen = Some(4);
+        let back = Record::read(&Record::write(&[r]));
+        assert_eq!((back[0].gen, back[0].card().listed), (Some(4), Some(4)));
     }
 
     #[test]
@@ -1980,6 +2018,32 @@ mod tests {
         b.a.on_json(json!({"t": "staged_offer", "offer_id": "app-1", "kind": "app", "title": "Timer"}));
         assert_eq!(b.refused("app-1").unwrap(), "The phone is installing a system. Try again after that");
         assert!(b.card() == "approving" && b.a.next_offer.is_none() && b.a.os_install.is_some());
+    }
+
+    /// Sent again on the Mac (a higher gen in its list) while this send is on its way to the slot,
+    /// or waits for its restart: the card does not start over, and what is in the slot stays.
+    #[test]
+    fn a_system_sent_again_does_not_start_over_one_on_its_way_or_waiting_for_its_restart() {
+        let list = |gen: u64| json!({"t": "offer_list", "mac_name": "Studio Mac", "items": [{"offer_id": "o1", "kind": "os_full", "title": "My system", "build": "ready", "gen": gen}]});
+        let mut b = Bench::new();
+        b.a.on_json(list(1));
+        b.a.handle_agent_cmd("offer_accept");
+        b.phone.lock().unwrap().answer = "allowed".into();
+        let image = image(300);
+        b.a.on_json(message("o1", &image));
+        assert!(b.a.os_install.is_some());
+        let before = b.card();
+        assert_ne!(before, "ready");
+        b.a.on_json(list(2));
+        let cur = b.a.staged_offer.as_ref().unwrap();
+        assert_eq!((cur.state.as_str(), cur.accepted, cur.listed), (before.as_str(), true, Some(2)), "on its way");
+        assert!(b.a.os_install.is_some());
+        b.said();
+        assert_eq!(b.run(&image, 20).last().map(String::as_str), Some("restart_ready"));
+        b.a.on_json(list(3));
+        let cur = b.a.staged_offer.as_ref().unwrap();
+        assert_eq!((cur.state.as_str(), cur.accepted, cur.listed), ("restart_ready", true, Some(3)), "waiting for its restart");
+        assert!(b.a.os_restart_waits());
     }
 
     #[test]

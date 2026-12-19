@@ -106,7 +106,7 @@ final class RingEngine {
         // thinking: three soft comets chase each other round, a third of the circle apart, each a bright head with a
         // long tail fading behind it (the head's front edge is sharp, its tail long, as a thing in motion leaves it)
         let heads = (0..<3).map { k in t * 2.6 + Double(k) * tau / 3 }
-        let every = size < 48 ? 2 : 1
+        let every = size < 48 && thinkMix < 0.01 && loadMix < 0.01 ? 2 : 1
         // Resolve the dynamic colour once per frame and batch grain ellipses into 16 opacity buckets
         // so RenderBox issues at most 16 fill ops instead of 306–522 individual colour-resolved ops.
         let resolved = g.resolve(.color(colour))
@@ -166,6 +166,30 @@ final class RingEngine {
     }
 }
 
+/// Keep the same space for the live mark as a reply starts, streams and settles.
+struct ReplyMark: View {
+    let current: Bool
+    let mode: RingEngine.Mode
+    var pulse = 0
+    var engine: RingEngine?
+    var name: String?
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if current {
+                AgentRing(mode: mode, pulse: pulse, engine: engine, keepMoving: true)
+                    .frame(width: 28, height: 28)
+            } else {
+                Image(systemName: "circle.dotted").font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(Violet.inkSoft).frame(width: 28, height: 28)
+            }
+            if let name { Text(name).font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft) }
+        }
+        .accessibilityHidden(true)
+        .padding(.leading, textInset - 5)
+    }
+}
+
 /// The ring as a view. Give it an engine to share one ring between places (it then keeps its motion as it moves).
 struct AgentRing: View {
     var mode: RingEngine.Mode = .idle
@@ -175,30 +199,47 @@ struct AgentRing: View {
     var level: Double? = nil
     var colour: Color = Violet.ink
     var engine: RingEngine? = nil
+    /// Only the current reply keeps breathing. History uses static dots.
+    var keepMoving = false
     @State private var own = RingEngine()
     @State private var idlePaused = true
     @Environment(\.accessibilityReduceMotion) private var still
+    @ObservedObject private var sight = RingSight.shared
+    /// drawn off screen for a picture (--snapshot): its window is never in view, and the ring moves all the same
+    private static let photographed = Snapshot.directory != nil
+
+    /// How often it is drawn. At rest it settles at 30 frames a second (then stops); at work, 60, and 30 for a small
+    /// ring beside a line of text, where more cannot be seen.
+    static func interval(_ mode: RingEngine.Mode, side: Double) -> Double {
+        mode == .idle || side <= 44 ? 1.0 / 30 : 1.0 / 60
+    }
 
     var body: some View {
         let e = engine ?? own
-        let isPaused = still ? (mode == .idle) : (mode == .idle && idlePaused)
-        // Active modes cap at 60 fps; `.idle` settles smoothly at 30 fps and pauses cleanly at rest (0 fps).
-        TimelineView(.animation(minimumInterval: mode == .idle ? 1.0 / 30 : 1.0 / 60, paused: isPaused)) { timeline in
-            Canvas { g, size in
-                e.mode = mode
-                if let level { e.push(level) }
-                if !isPaused {
-                    e.step(to: timeline.date)
-                    if mode == .idle && e.isSettledIdle && !idlePaused {
-                        DispatchQueue.main.async { idlePaused = true }
+        // nobody can see it (the app is hidden, or its windows are covered or in the Dock): it stands still, as
+        // drawn. A window that is in view keeps its rings turning, also behind a popover or beside another app.
+        let away = !sight.visible && !Self.photographed
+        let isPaused = away || still || (!keepMoving && mode == .idle && idlePaused)
+        GeometryReader { geo in
+            TimelineView(.animation(minimumInterval: Self.interval(mode, side: min(geo.size.width, geo.size.height)), paused: isPaused)) { timeline in
+                Canvas { g, size in
+                    e.mode = mode
+                    if let level { e.push(level) }
+                    if !isPaused {
+                        e.step(to: timeline.date)
+                        if !keepMoving && mode == .idle && e.isSettledIdle && !idlePaused {
+                            DispatchQueue.main.async { idlePaused = true }
+                        }
                     }
+                    // a small ring (beside a line of text) draws its dots a fifth finer, so it reads as light as the text
+                    let side = min(size.width, size.height)
+                    e.draw(&g, centre: CGPoint(x: size.width / 2, y: size.height / 2), size: side, colour: colour,
+                           fine: side <= 44 ? (mode == .idle ? 0.8 : 0.72) : min(1, 0.8 + 0.2 * (side - 44) / 46))
                 }
-                // a small ring (beside a line of text) draws its dots a fifth finer, so it reads as light as the text
-                let side = min(size.width, size.height)
-                e.draw(&g, centre: CGPoint(x: size.width / 2, y: size.height / 2), size: side, colour: colour,
-                       fine: side <= 44 ? 0.8 : min(1, 0.8 + 0.2 * (side - 44) / 46))
             }
         }
+        // back in view: it goes on from now, not from when it was last seen
+        .onChange(of: away) { _, now in if !now { e.resetClock() } }
         .onChange(of: mode) { _, next in
             if next != .idle {
                 e.resetClock()
@@ -209,7 +250,8 @@ struct AgentRing: View {
         }
         // a typed or spoken word is a small pulse; a real voice level comes in through `level`
         .onChange(of: pulse) { _, _ in
-            e.resetClock()
+            // A fast stream can deliver more pulses than frames. Keep the clock moving.
+            if idlePaused { e.resetClock() }
             idlePaused = false
             e.push(0.18 + Double.random(in: 0...0.12))
         }
@@ -220,6 +262,21 @@ struct AgentRing: View {
             }
         }
         .accessibilityHidden(true)
+    }
+}
+
+/// Whether any of the app's windows can be seen, as AppKit reports it: the rings rest while none can.
+final class RingSight: ObservableObject {
+    static let shared = RingSight()
+    @Published private(set) var visible = true
+    private var watch: NSObjectProtocol?
+
+    private init() {
+        watch = NotificationCenter.default.addObserver(forName: NSApplication.didChangeOcclusionStateNotification,
+                                                       object: nil, queue: .main) { [weak self] _ in
+            let seen = NSApp.occlusionState.contains(.visible)
+            if self?.visible != seen { self?.visible = seen }
+        }
     }
 }
 

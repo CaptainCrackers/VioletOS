@@ -61,6 +61,8 @@ run_step() {
   return "$rc"
 }
 
+label="Speech"
+[[ "${VIOLET_ENVIRONMENT_ONLY:-}" == "1" ]] && label="Inkling"
 if [[ ! -x "$python" ]]; then
   echo "Speech runtime missing. Update Violet and retry." >&2
   exit 1
@@ -78,14 +80,19 @@ fi
 
 # A cancelled venv creation may leave a valid interpreter without pip.
 if [[ ! -x "$env/bin/python" ]] || ! "$env/bin/python" -B -m pip --version >/dev/null 2>&1; then
-  emit_progress "preparing" "Preparing Speech" "Setting up the local speech tools…" 1
+  emit_progress "preparing" "Preparing $label" "Setting up the local Python tools…" 1
   run_step "$python" -B -m venv "$env"
 fi
 
-emit_progress "installing" "Installing Speech" "Installing speech packages…" 1
+emit_progress "installing" "Installing $label" "Installing the Python packages…" 1
 run_step "$env/bin/python" -B -m pip install --disable-pip-version-check --only-binary=:all: -q -r "$here/requirements.txt"
 
 # Detect native extension loading failures before downloading models or marking Speech ready.
 run_step "$env/bin/python" -B -c 'import mlx.core, numpy, soundfile, cryptography.hazmat.bindings._rust'
+if [[ "${VIOLET_ENVIRONMENT_ONLY:-}" == "1" ]]; then
+  # Inkling without Voice: the environment, and none of the speech weights.
+  echo "Violet Python environment ready: $env"
+  exit 0
+fi
 run_step "$env/bin/python" -B "$here/violet_voice/download_models.py"
 echo "Violet voice environment ready: $env"

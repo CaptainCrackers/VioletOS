@@ -3,6 +3,7 @@ import os
 import socket
 import sys
 import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -107,16 +108,103 @@ class ModelDaemonTests(unittest.TestCase):
         key = "aabbcc001122"
         bridge = Mock()
         bridge.call.side_effect = [{"ok": False}, {"ok": True, "namespace": key}]
-        worker = SimpleNamespace(bridge=bridge)
+        chat = SimpleNamespace(conversation="c1", reply_origin="phone", owner_turn=(1, "share my game"))
+        worker = SimpleNamespace(bridge=bridge, sessions={"conversation": chat})
         args = {"name": "game", "description": "A game"}
-        with patch.dict(os.environ, VIOLET_WORKSPACE="/test/phone/workspace"), patch("scripts.share.share_app") as publish:
-            reply, _ = VioletConductor._conversation_tool(worker, "share_app", args)
-            self.assertFalse(reply["ok"])
+        account = {"state": "ready", "username": "owner"}
+
+        def call(arguments, caller=None):
+            return VioletConductor._conversation_tool(worker, "share_app", arguments, caller=caller)[0]
+
+        def owner(words, session=chat):
+            session.owner_turn = (session.owner_turn[0] + 1, words)
+
+        with patch.dict(os.environ, VIOLET_WORKSPACE="/test/phone/workspace"), patch("scripts.share.share_app") as publish, \
+                patch("scripts.share.publishing_account", return_value=account):
+            self.assertFalse(call(args)["ok"])
             publish.assert_not_called()
-            VioletConductor._conversation_tool(worker, "share_app", args)
+            # allowed, and still nothing public: the first call only returns the question for the owner
+            reply = call({**args, "confirmed": True})
+            self.assertEqual((reply["ok"], reply["needs_confirmation"]), (False, True))
+            self.assertEqual(reply["ask_owner"], "Share game publicly? It puts the app's code on GitHub under owner. "
+                             "Anyone can see and install it. You can delete it on GitHub later.")
+            publish.assert_not_called()
+            bridge.call.side_effect = None
+            bridge.call.return_value = {"ok": True, "namespace": key}
+            # the model cannot answer its own question: confirmed in the turn that asked shares nothing
+            self.assertTrue(call({**args, "confirmed": True})["needs_confirmation"])
+            self.assertTrue(call({**args, "confirmed": True})["needs_confirmation"])
+            publish.assert_not_called()
+            # the owner said yes, and the model asks again without confirmed: nothing
+            owner("yes")
+            self.assertTrue(call(args)["needs_confirmation"])
+            publish.assert_not_called()
+            # a yes for another app is not a yes for this one
+            owner("yes")
+            self.assertTrue(call({"name": "other", "confirmed": True})["needs_confirmation"])
+            publish.assert_not_called()
+            # the owner's next turn said something else, or no
+            for words in ("what's the weather", "no, don't", "not yet"):
+                call(args)
+                owner(words)
+                self.assertTrue(call({**args, "confirmed": True})["needs_confirmation"], words)
+            # a question left unanswered is not answered by a later yes
+            owner("share game")
+            call(args)
+            owner("what time is it")
+            owner("yes")
+            self.assertTrue(call({**args, "confirmed": True})["needs_confirmation"])
+            # nor by a yes in another chat, or typed on the phone when it was asked aloud
+            for change in ({"conversation": "c2"}, {"reply_origin": "phone_text"}):
+                call(args)
+                other = SimpleNamespace(**{**vars(chat), **change, "owner_turn": (chat.owner_turn[0] + 1, "yes")})
+                self.assertTrue(call({**args, "confirmed": True}, caller=other)["needs_confirmation"], change)
+            # nor after it went stale
+            call(args)
+            owner("yes")
+            with patch("violet_voice.share_question.time.monotonic", return_value=time.monotonic() + 301):
+                self.assertTrue(call({**args, "confirmed": True})["needs_confirmation"])
+            publish.assert_not_called()
+            # asked, then the owner's yes in their next turn: shared
+            owner("share game")
+            call(args)
+            owner("Yes, go ahead.")
+            call({**args, "confirmed": True})
             publish.assert_called_once_with("/test/phone/workspace", "game", "A game", namespace=key)
-        self.assertEqual(bridge.call.call_count, 2)
+            # one yes shares once
+            self.assertTrue(call({**args, "confirmed": True})["needs_confirmation"])
+            publish.assert_called_once()
+            # in the Mac chat nothing is shared this way, whatever was said: the Mac has its key
+            mac = SimpleNamespace(conversation="c1", reply_origin="mac_text", owner_turn=(1, "share game to the store"))
+            self.assertEqual(call(args, caller=mac)["tell_owner"], "Press More, then Share to the Store, on the app's card.")
+            mac.owner_turn = (2, "yes")
+            reply = call({**args, "confirmed": True}, caller=mac)
+            self.assertEqual((reply["ok"], "needs_confirmation" in reply), (False, False))
+            publish.assert_called_once()
         bridge.call.assert_called_with("publishing_allowed", {})
+
+    def test_share_yes_is_the_owners_own_word(self):
+        from violet_voice import share_question
+
+        for words in ("yes", "Yeah.", "ok", "Sure, share it", "do it", "go ahead", "please", "Yes please publish it"):
+            self.assertTrue(share_question.said_yes(words), words)
+        for words in ("", "no", "No thanks", "don\u2019t", "wait", "not now", "what does public mean?", "cancel", "yes... no",
+                      # ordinary follow-up questions are not a yes, however polite
+                      "What do you mean?", "What do you mean", "Tell me more first, please", "do you think it's ready",
+                      "is that right", "fine print", "go back", "Yes, but what does public mean",
+                      "share it with my friend only after I check the code first"):
+            self.assertFalse(share_question.said_yes(words), words)
+
+    def test_share_says_to_connect_github_when_it_is_not(self):
+        bridge = Mock()
+        bridge.call.return_value = {"ok": True, "namespace": ""}
+        worker = SimpleNamespace(bridge=bridge, sessions={"conversation": SimpleNamespace(
+            conversation="c1", reply_origin="phone", owner_turn=(1, "share game"))})
+        signed_out = {"state": "signed-out", "message": "GitHub isn't connected. Connect it in Violet Agent on the Mac: Settings, Models, GitHub."}
+        with patch("scripts.share.share_app") as publish, patch("scripts.share.publishing_account", return_value=signed_out):
+            reply, _ = VioletConductor._conversation_tool(worker, "share_app", {"name": "game", "confirmed": True})
+        self.assertEqual(reply, {"ok": False, "error": signed_out["message"]})
+        publish.assert_not_called()
 
     def test_restarting_one_worker_restores_only_its_history(self):
         a = LocalInklingChat(lambda: "", history=[{"user": True, "text": "A only"}])

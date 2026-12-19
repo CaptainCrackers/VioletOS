@@ -8,7 +8,7 @@ import urllib.request
 import json
 from pathlib import Path
 
-from . import instructions
+from . import instructions, share_question
 from .codex_conductor import CodexConductor, PhoneTaskError, TaskAnnouncement, tool
 from .local_inkling import InklingBusy, InklingUnavailable
 from .tasks import Task
@@ -78,13 +78,16 @@ VIOLET_TOOLS = [
         "description": (
             "Publish an app built for the phone as a public GitHub repository under the owner's account, "
             "with the topic that lists it in the VioletOS app store; sharing it again pushes its current code. "
-            "Only when the owner asked to share or publish that app."
+            "Only when the owner asked to share or publish that app. The first call shares nothing: it returns the "
+            "question to ask the owner. Call again with confirmed true only in the owner's next turn, after they said yes "
+            "to that question; any other call asks again. In the Mac chat it shares nothing and says where the key is."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "name": {"type": "string", "description": "The app's folder name"},
                 "description": {"type": "string", "description": "One line for the repository, optional"},
+                "confirmed": {"type": "boolean", "description": "True only after the owner said yes to making this app public"},
             },
             "required": ["name"],
             "additionalProperties": False,
@@ -96,7 +99,7 @@ VIOLET_POLICY = """
 You run on the owner's Mac and talk to them through their VioletOS phone.
 Phone tasks use one visible app at a time, screenshots and touch. The phone has on-screen keys and no Back button.
 open_app opens an installed app. list_apps reports apps and room left. Call remove_app only for apps the owner agreed to remove.
-Only when the owner explicitly asks to publish or share an app, use share_app. Confirm it is published on GitHub without reading raw URLs aloud.
+Only when the owner explicitly asks to publish or share an app, use share_app. It first returns a question: ask the owner that question aloud, and call share_app again with confirmed true only after they say yes. If it answers with tell_owner, say that and nothing more about sharing. Confirm it is published on GitHub without reading raw URLs aloud.
 A build has installed an app only when its task reports installation. Never read raw URLs aloud; tell the owner any link is in the companion app.
 For a status question, read list_tasks and answer about the requested task. If it is unclear which task the owner means, ask.
 Use update_task with the running build’s ID only when the owner requests a change to that build.
@@ -217,11 +220,13 @@ class VioletConductor(CodexConductor):
                               text="Violet is busy. Try again shortly.")
                 self.bus.emit("status", state="listening")
             return
-        except InklingUnavailable:
+        except InklingUnavailable as exc:
             if said["utterance"] is not None:
                 said["utterance"].cancel()
             if not s.cancelled.is_set():
-                self.bus.emit("inkling_unavailable")
+                # The Mac app is told the code only; the cause is for voice.log.
+                print(f"[violet] Inkling unavailable ({exc.code}): {exc}", flush=True)
+                self.bus.emit("inkling_unavailable", code=exc.code)
             return
         if reply is None:
             if said["utterance"] is not None:
@@ -427,11 +432,34 @@ class VioletConductor(CodexConductor):
             permission = self.bridge.call("publishing_allowed", {})
             if permission.get("ok") is not True:
                 return {"ok": False, "error": "Publishing is disabled for this phone."}, None
-            from scripts.share import share_app
+            from scripts import share
 
+            # Nothing is made public on the first call: it answers with the question to put to the owner, the same
+            # one the Mac app asks before its "Share publicly" key. Only a call for the same app, marked confirmed,
+            # in the owner's next turn of the same chat, where they said yes, shares it (share_question.py).
+            app = str(a.get("name", "")).strip()
+            session = caller or self.sessions["conversation"]
+            if session.reply_origin == "mac_text":  # on the Mac the yes is a key, never a model's reading of a line
+                return {"ok": False, "reason": share_question.ON_THE_MAC_WHY, "tell_owner": share_question.ON_THE_MAC}, None
+            asked, self._share_asked = getattr(self, "_share_asked", None), None
+            turn, words = session.owner_turn
+            here = (session.conversation, session.reply_origin)
+            if a.get("confirmed") is not True or not share_question.answered(asked, app, here, turn, words):
+                account = share.publishing_account()
+                if account.get("state") != "ready":
+                    return {"ok": False, "error": account.get("message", "GitHub isn't connected.")}, None
+                self._share_asked = share_question.Asked(app, here, turn)
+                return {
+                    "ok": False,
+                    "needs_confirmation": True,
+                    "ask_owner": (
+                        f"Share {app} publicly? It puts the app's code on GitHub under {account['username']}. "
+                        "Anyone can see and install it. You can delete it on GitHub later."
+                    ),
+                }, None
             workspace = os.environ.get("VIOLET_WORKSPACE") or WORKSPACE
-            return share_app(workspace, a.get("name", ""), a.get("description", ""),
-                             namespace=permission.get("namespace", "")), None
+            return share.share_app(workspace, app, a.get("description", ""),
+                                   namespace=permission.get("namespace", "")), None
         if name == "find_apps":
             return github_search(a.get("query", "")), None
         if name in ("open_app", "list_apps", "remove_app"):

@@ -94,6 +94,36 @@ impl Runtime {
                 self.close_for_memory(v);
             }
         }
+        self.keep_agent(now);
+    }
+    /// mod.rs `keep_agent`: the paired agent, started again behind Home
+    /// when it has ended (lifecycle.rs `Keeper`). The decision is the shipped
+    /// one (`lifecycle::agent_wanted`); this phone has no hot swap, overlay,
+    /// runtime heap or store check to stand in the way, and Home is up.
+    fn keep_agent(&mut self, now: u64) {
+        let running = self.apps.iter().flatten().any(|a| a.path == INSTALLER);
+        let mut keep = core::mem::take(&mut self.life.agent);
+        let said = keep.tick(now, running, super::contain::STATE.recovered(), || {
+            lifecycle::agent_wanted(&lifecycle::AgentFacts {
+                home_tried: true,
+                ui_opened: super::trusted_ui::opened(),
+                swapping: false,
+                pressure: self.life.pressure,
+                heap_free: true,
+                checking: false,
+                installed: self.fs.stat(INSTALLER).is_some(),
+                paired: self.fs.contents("/data/agent").is_some_and(|d| d.split(|&b| b == b'\n').any(|l| l.starts_with(b"peer "))),
+            })
+        });
+        self.life.agent = keep;
+        match said {
+            lifecycle::Keep::Start => match self.launch(INSTALLER, None) {
+                Ok(_) => crate::log!("restarted the agent in the background"),
+                Err(e) => crate::log!("could not restart the agent: {}", e),
+            },
+            lifecycle::Keep::GiveUp => crate::log!("agent: ended again and again, left down until it is opened"),
+            lifecycle::Keep::Nothing => {}
+        }
     }
     pub fn update_pressure(&mut self) -> Pressure {
         let was = self.life.pressure;
@@ -205,5 +235,85 @@ impl Runtime {
     /// Home, Settings or the Agent from the image asked (they open apps for the user).
     fn system_caller(&self, c: usize) -> bool {
         self.subject(c).role & super::shield::ROLE_CORE != 0
+    }
+}
+
+/// Recovery's view of the runtime (mod.rs `impl contain::Host for Runtime`):
+/// a fault while serving an app closes it with status 134.
+impl super::contain::Host for Runtime {
+    fn slots(&self) -> usize {
+        self.app_limit()
+    }
+    fn present(&self, i: usize) -> bool {
+        self.apps.get(i).is_some_and(Option::is_some)
+    }
+    fn close(&mut self, i: usize) {
+        if let Some(app) = self.apps[i].as_ref() {
+            crate::log!("runtime fault {}: closed {} (pid {})", super::contain::STATE.recovered(), app.name, app.pid);
+        }
+        self.end(i, 134);
+    }
+    fn revoke(&mut self, _i: usize) {}
+    fn home(&mut self) -> &mut Option<usize> {
+        &mut self.home
+    }
+    fn front(&mut self) -> &mut Option<usize> {
+        &mut self.foreground
+    }
+    fn home_tried(&self) -> bool {
+        super::trusted_ui::opened()
+    }
+    fn start_home(&mut self) {
+        if let Ok(i) = self.launch(super::HOME_APP, None) {
+            self.home = Some(i);
+            self.set_foreground(Some(i));
+        }
+    }
+    fn show_home(&mut self) {
+        let home = self.home;
+        self.set_foreground(home);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::open::{contain, INSTALLER};
+    use crate::world::*;
+
+    fn agents(w: &World) -> Vec<u32> {
+        w.rt.apps.iter().flatten().filter(|a| a.path == INSTALLER).map(|a| a.pid).collect()
+    }
+
+    #[test]
+    fn a_runtime_fault_while_serving_the_paired_agent_starts_it_again() {
+        let mut w = World::boot(Image::new());
+        assert!(w.rt.fs.replace("/data/agent", b"peer mac\n", 0), "paired");
+        let agent = w.start(INSTALLER, None).expect("the agent starts behind Home");
+        let pid = agents(&w)[0];
+        // The runtime faults while serving the Agent (an overlay arriving):
+        // recovery closes it as a crashed app, status 134 (mod.rs `recover`).
+        assert_eq!(contain::recover(&mut w.rt, Some(agent)), contain::Verdict::Close(agent));
+        assert!(agents(&w).is_empty());
+        assert!(w.rt.home.is_some_and(|h| w.running(h)), "Home stays");
+        // Not at once: a second fault on the same work must not use up the
+        // supervisor's warm restarts (three in ten seconds, open_recover.h).
+        w.advance_secs(10);
+        assert!(agents(&w).is_empty(), "started again within the supervisor's quiet period");
+        w.advance_secs(10);
+        let now = agents(&w);
+        assert_eq!(now.len(), 1, "the paired agent is not running again");
+        assert_ne!(now[0], pid);
+        assert_eq!(w.logged("restarted the agent in the background"), 1);
+        // Behind Home, not in front of it.
+        assert_eq!(w.rt.foreground, w.rt.home);
+    }
+
+    #[test]
+    fn an_unpaired_agent_that_ends_stays_down() {
+        let mut w = World::boot(Image::new());
+        let agent = w.start(INSTALLER, None).expect("starts");
+        w.rt.end(agent, 0);
+        w.advance_secs(120);
+        assert!(agents(&w).is_empty());
     }
 }

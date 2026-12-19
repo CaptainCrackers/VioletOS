@@ -3,6 +3,57 @@
 // builds apps there with the workspace-write sandbox and no approvals.
 import Foundation
 
+/// Whether a builder or writer still works, from what its app server says. Anything it says about the thread is a
+/// sign of life: a step that starts or ends, a command's output, the words of its answer or of its thinking. A
+/// command or tool call that has started and not ended is work under way, however long it says nothing (a
+/// first `cargo build` can take half an hour): only silence with nothing under way is a hang.
+struct BuilderLife {
+    /// when the app server last said anything about the thread
+    private(set) var heard = Date()
+    private var steps: Set<String> = []
+    private var calls = 0
+
+    /// a command, an edit or a tool call has started and not ended
+    var working: Bool { !steps.isEmpty || calls > 0 }
+
+    /// A notification about the thread.
+    mutating func note(_ method: String, _ params: [String: Any], at now: Date = Date()) {
+        heard = now
+        let item = params["item"] as? [String: Any]
+        switch method {
+        case "item/started":
+            if let id = item?["id"] as? String,
+               ["commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall"].contains(item?["type"] as? String ?? "") {
+                steps.insert(id)
+            }
+        case "item/completed":
+            if let id = item?["id"] as? String { steps.remove(id) }
+        case "turn/completed":
+            steps.removeAll()
+            calls = 0
+        default:
+            break
+        }
+    }
+
+    /// A tool call this app answers began, or was answered.
+    mutating func call(began: Bool, at now: Date = Date()) {
+        heard = now
+        calls = max(0, calls + (began ? 1 : -1))
+    }
+
+    /// How long until it may be taken for hung: `limit` after the last sign of life (`other` is one from
+    /// elsewhere, such as a word from the owner). With a step under way, a whole `limit` from now.
+    func left(of limit: TimeInterval, other: Date = .distantPast, now: Date = Date()) -> TimeInterval {
+        working ? limit : max(heard, other).addingTimeInterval(limit).timeIntervalSince(now)
+    }
+
+    /// The same for whoever watches a build: its builder's life, or with no builder yet, `seen` alone.
+    static func left(_ life: BuilderLife?, of limit: TimeInterval, seen: Date, now: Date = Date()) -> TimeInterval {
+        life?.left(of: limit, other: seen, now: now) ?? seen.addingTimeInterval(limit).timeIntervalSince(now)
+    }
+}
+
 final class Codex {
     var onDelta: (String, String) -> Void = { _, _ in }       // item id, text
     var onMessage: (String, String) -> Void = { _, _ in }     // item id, full text
@@ -11,6 +62,22 @@ final class Codex {
     var onLog: (String) -> Void = { _ in }
     /// What the thread is doing: a command it runs or a file it changes.
     var onProgress: (String) -> Void = { _ in }
+    struct PlanItem: Equatable {
+        enum Status: String { case pending, inProgress, completed }
+        let step: String
+        let status: Status
+
+        static func decode(_ plan: [[String: Any]]) -> [Self] {
+            plan.compactMap { item in
+                guard let step = item["step"] as? String, !step.isEmpty,
+                      let raw = item["status"] as? String, let status = Status(rawValue: raw) else { return nil }
+                return PlanItem(step: step, status: status)
+            }
+        }
+    }
+    var onPlan: ([PlanItem]) -> Void = { _ in }
+    /// The signs of life of the thread, for whoever ends a build that hangs.
+    private(set) var life = BuilderLife()
     /// A turn ended (true when it completed rather than failed or was interrupted).
     var onTurnEnd: (Bool) -> Void = { _ in }
     /// OpenAI answered with another model than the one asked: from, to.
@@ -63,6 +130,7 @@ final class Codex {
 
     private var permissionArguments: [String] {
         if isAppAnswerer { return AppQuestionPermissions.arguments }
+        if let lock { return lock.arguments }
         guard isBuilder else { return [] }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.withoutEscapingSlashes]
@@ -77,6 +145,10 @@ final class Codex {
         return ["--strict-config", "-c", "default_permissions=\"\(Self.builderPermissions)\"", "-c", profile]
     }
     private let sandbox: String
+    /// The typed chat and the app writer run under a lock on what they may read (ChatLock.swift), checked when
+    /// their thread starts. Without one they do not start.
+    private let lock: ChatLock?
+    private var needsLock: Bool { label == "chat" || label == "writer" }
     /// how hard it thinks: low, medium, high, xhigh or max (nil: the model has no levels); a change applies from the next turn
     var effort: String?
     let label: String
@@ -87,7 +159,8 @@ final class Codex {
     /// false: the standard tier, for answers that should take their time rather than come at once
     private var fast = true
 
-    init(_ label: String, workspace: URL, instructions: String, tools: [[String: Any]], sandbox: String = "workspace-write", effort: String? = "low", fast: Bool = true) {
+    init(_ label: String, workspace: URL, instructions: String, tools: [[String: Any]], sandbox: String = "workspace-write", effort: String? = "low", fast: Bool = true, lock: ChatLock? = nil) {
+        self.lock = lock
         self.fast = fast
         self.label = label
         self.workspace = workspace
@@ -124,7 +197,7 @@ final class Codex {
         return (override + installed + onPath).first { $0.hasPrefix("/") && fm.isExecutableFile(atPath: $0) }
     }
 
-    private static func bundledBinary() -> String? {
+    static func bundledBinary() -> String? {
         #if arch(arm64)
         let architecture = "aarch64"
         #else
@@ -137,8 +210,18 @@ final class Codex {
         return nil
     }
 
-    static func cloudBinary() -> String? {
-        return binary() ?? bundledBinary()
+    /// Sign-in, the picker, voice and locked chat must use the same permission-capable
+    /// client. A standalone installation is only a fallback for unbundled builds.
+    static func cloudBinary(environment: [String: String] = ProcessInfo.processInfo.environment,
+                            bundled: String? = bundledBinary(), installed: () -> String? = { binary() }) -> String? {
+        if let bundled { return bundled }
+        if let named = environment["PIXEL_CODEX_BIN"], named.hasPrefix("/"), FileManager.default.isExecutableFile(atPath: named) { return named }
+        return installed()
+    }
+
+    static func lockedBinary(environment: [String: String] = ProcessInfo.processInfo.environment,
+                             bundled: String? = bundledBinary(), installed: () -> String? = { binary() }) -> String? {
+        cloudBinary(environment: environment, bundled: bundled, installed: installed)
     }
 
     private static let launchQueue = DispatchQueue(label: "violet.codex.launch", qos: .userInitiated)
@@ -147,11 +230,19 @@ final class Codex {
     /// `accountOnly` ends at the sign-in check; `listOnly` ends with every page of the account's models in `available`.
     func start(login: CodexLogin, accountOnly: Bool = false, listOnly: Bool = false, account: @escaping (Bool) -> Void, ready: @escaping (String?) -> Void) {
         stopped = false
+        if needsLock, lock == nil {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.stopped else { return }
+                ready(ChatLock.failure)
+            }
+            return
+        }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: login.binary)
         p.arguments = ["app-server"] + permissionArguments
         p.currentDirectoryURL = workspace
         var env = AgentSetupTool.withoutChariot(login.environment)
+        if let lock { env = lock.applied(to: env) }
         if let architecture { env["VIOLET_ARCH"] = architecture }
         p.environment = env
         let inPipe = Pipe(), outPipe = Pipe()
@@ -178,7 +269,16 @@ final class Codex {
                 asked?.done(nil, "Codex stopped")
             }
         }
+        let directTools = needsLock || isBuilder
+        let listing = AgentSetupTool.withoutChariot(login.environment)
         Self.launchQueue.async { [weak self] in
+            // the chat, the writer and the builder get their tools directly, not inside code mode (CodexDirectTools.swift)
+            if directTools {
+                let catalog = CodexDirectTools.ready(home: login.home) { timeout in
+                    CodexDirectTools.listed(binary: login.binary, environment: listing, timeout: timeout)
+                }
+                p.arguments = (p.arguments ?? []) + CodexDirectTools.arguments(catalog)
+            }
             do {
                 try p.run()
             } catch {
@@ -277,6 +377,27 @@ final class Codex {
             params["permissions"] = Self.builderPermissions
             params["runtimeWorkspaceRoots"] = expectedRoots
         }
+        if needsLock {
+            guard let lock else { return ready(ChatLock.failure) }
+            params.removeValue(forKey: "sandbox")
+            params.merge(lock.thread) { _, locked in locked }
+            // the settings Codex runs with are read back, and the thread's answer names the profile in force:
+            // with either one wrong there is no thread
+            return call("config/read", ["cwd": workspace.path, "includeLayers": false]) { [weak self] read, _ in
+                guard let self else { return }
+                self.call("thread/start", params) { [weak self] r, err in
+                    guard let self else { return }
+                    if let err { return ready(err) }
+                    guard lock.verified(config: read?["config"] as? [String: Any], started: r) else {
+                        self.onLog("Codex \(self.label): the lock is not in force")
+                        return ready(ChatLock.failure)
+                    }
+                    self.thread = (r?["thread"] as? [String: Any])?["id"] as? String
+                    self.onLog("Codex \(self.label): \(self.model), \(self.tier), \(lock.id)")
+                    ready(self.thread == nil ? "Codex did not start a thread" : nil)
+                }
+            }
+        }
         call("thread/start", params) { [weak self] r, err in
             guard let self else { return }
             if let err { return ready(err) }
@@ -362,9 +483,12 @@ final class Codex {
 
     /// A user turn, or more input for the turn in progress. `refused`: that turn took no more, so the caller, who
     /// keeps account of its turns, sends the words again; without it they start a turn of their own here.
-    func say(_ text: String, refused: (() -> Void)? = nil) {
+    func say(_ text: String, images: [String] = [], refused: (() -> Void)? = nil) {
         guard let thread else { return }
-        let input: [[String: Any]] = [["type": "text", "text": text]]
+        // Only URLs explicitly selected or dropped in this turn are sent as image inputs.
+        // Never parse paths from a prompt or an earlier transcript.
+        var input: [[String: Any]] = [["type": "text", "text": text]]
+        input += images.map { ["type": "localImage", "path": $0] }
         if let turn = activeTurn {
             call("turn/steer", ["threadId": thread, "expectedTurnId": turn, "input": input]) { [weak self] _, err in
                 guard err != nil, let self else { return }
@@ -387,6 +511,7 @@ final class Codex {
             onLog("Codex \(label): requested \(model), \(effort ?? "no level"), \(tier)")
         }
         if isBuilder { params["permissions"] = Self.builderPermissions }
+        if let lock { params["permissions"] = lock.id }
         call("turn/start", params) { [weak self] r, err in
             if let err {
                 self?.onLog("Codex \(self?.label ?? "") turn failed\(self?.modelPerTurn == true ? "" : ": " + err)")
@@ -444,7 +569,9 @@ final class Codex {
         if let id = e["id"] {
             // A request from the server: tool calls are ours; anything else is refused.
             if !isAppAnswerer, method == "item/tool/call", let tool = p["tool"] as? String {
+                life.call(began: true)
                 onTool(tool, p["arguments"] as? [String: Any] ?? [:]) { [weak self] result in
+                    self?.life.call(began: false)
                     self?.write(["id": id, "result": result])
                 }
             } else {
@@ -455,7 +582,13 @@ final class Codex {
         if isAppAnswerer {
             guard asking != nil, let thread, p["threadId"] as? String == thread else { return }
         } else if let t = p["threadId"] as? String, t != thread { return }
+        // (only what names this thread: word of the account or of a server starting says nothing about its work)
+        if let method, let thread, p["threadId"] as? String == thread { life.note(method, p) }
         switch method {
+        case "turn/plan/updated":
+            guard let plan = p["plan"] as? [[String: Any]],
+                  activeTurn == nil || activeTurn == p["turnId"] as? String else { return }
+            onPlan(PlanItem.decode(plan))
         case "item/agentMessage/delta":
             if let item = p["itemId"] as? String, let delta = p["delta"] as? String { onDelta(item, delta) }
         case "item/started":

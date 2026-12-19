@@ -282,13 +282,15 @@ pub struct Closed {
     pub at_s: u64,
 }
 
-/// The runtime's lifecycle book: pressure, when it last looked, recent closings.
+/// The runtime's lifecycle book: pressure, when it last looked, recent
+/// closings, and the paired agent's keep-alive.
 #[derive(Default)]
 pub struct Book {
     pub pressure: Pressure,
     pub last_ns: u64,
     pub closed: Vec<Closed>,
     pub total_closed: u32,
+    pub agent: Keeper,
 }
 
 impl Book {
@@ -306,6 +308,133 @@ impl Book {
         for (n, c) in self.closed.iter().enumerate() {
             let _ = write!(out, "{}{}:{}:{}@{}", if n == 0 { " last=" } else { "," }, clean(&c.name), c.reason.replace(' ', "_"), c.kib, c.at_s);
         }
+    }
+}
+
+/// Exit status of an app closed because the runtime faulted while working
+/// for it (mod.rs `impl contain::Host`, SIGABRT's 128 + 6).
+pub const EXIT_RUNTIME_FAULT: i32 = 134;
+/// How long the paired agent stays down before it is started again: the
+/// first time, the second, the third, and every time after.
+pub const KEEP_BACKOFF_NS: [u64; 4] = [2_000_000_000, 5_000_000_000, 15_000_000_000, 60_000_000_000];
+/// After a runtime fault, longer than the supervisor's quiet period (10 s,
+/// open_recover.h): a start that faults again then counts as a new fault,
+/// not the next of three in a row, which would stop every app.
+pub const KEEP_AFTER_FAULT_NS: u64 = 15_000_000_000;
+/// Starts within KEEP_WINDOW_NS before the agent is left down.
+pub const KEEP_STARTS: usize = 4;
+pub const KEEP_WINDOW_NS: u64 = 600_000_000_000;
+/// Starts after a runtime fault, until it has stayed up a while.
+pub const KEEP_FAULT_STARTS: u8 = 2;
+/// Warm restarts since boot (contain.rs `recovered`) past which an agent
+/// the runtime faulted for is not started again: the supervisor allows 8
+/// (OPEN_WARM_TOTAL), and the last ones are kept for every other app.
+pub const KEEP_WARM_MAX: u32 = 6;
+/// Up this long, the agent gets its tries back.
+pub const KEEP_STABLE_NS: u64 = 120_000_000_000;
+/// Not wanted when due (unpaired, a swap of it in progress): asked again this much later.
+pub const KEEP_RECHECK_NS: u64 = 10_000_000_000;
+
+/// What the runtime knows when the paired agent is down and due (`agent_wanted`).
+#[derive(Clone, Copy, Debug)]
+pub struct AgentFacts {
+    /// Home was started (the phone is up), and the system's own screens are open.
+    pub home_tried: bool,
+    pub ui_opened: bool,
+    /// Another build of the agent is being put in its place (a hot swap or an overlay, pending
+    /// or on probation): that one's start is the swap's, not the keeper's.
+    pub swapping: bool,
+    pub pressure: Pressure,
+    /// The runtime's own heap has more than its low mark free.
+    pub heap_free: bool,
+    /// The store is checking the agent's files (an install or update of it).
+    pub checking: bool,
+    pub installed: bool,
+    pub paired: bool,
+}
+
+/// Is the agent to be started again now? mod.rs `keep_agent` asks this, and nothing else
+/// decides it: only a paired, installed agent, on a phone that is up with memory to spare,
+/// and never in the middle of a swap or a check of it.
+pub fn agent_wanted(f: &AgentFacts) -> bool {
+    f.home_tried && f.ui_opened && !f.swapping && f.pressure == Pressure::Normal && f.heap_free && !f.checking && f.installed && f.paired
+}
+
+/// What the keeper says this second.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Keep {
+    Nothing,
+    /// Start the agent in the background (behind Home, as at first focus).
+    Start,
+    /// It ended too often: leave it down until the owner opens it (or a restart).
+    GiveUp,
+}
+
+/// The paired agent's keep-alive: it runs behind Home for the Mac, so when
+/// it ends (its own fault, a runtime fault closing it, a close for memory,
+/// a clean exit) it is started again, later each time, and left down when
+/// it keeps ending. mod.rs `keep_agent` asks once a second.
+#[derive(Default)]
+pub struct Keeper {
+    /// When it was first seen running this time.
+    up_since: Option<u64>,
+    /// When it is started again, once it was seen down.
+    due: Option<u64>,
+    /// It ended last with EXIT_RUNTIME_FAULT.
+    fault: bool,
+    /// When it was started again, within KEEP_WINDOW_NS.
+    starts: Vec<u64>,
+    fault_starts: u8,
+    gave_up: bool,
+}
+
+impl Keeper {
+    /// The agent ended with `status` (mod.rs `reap`).
+    pub fn ended(&mut self, status: Option<i32>) {
+        self.fault = status == Some(EXIT_RUNTIME_FAULT);
+    }
+    /// The decision at `now`. `wanted` (paired, installed, no swap of it
+    /// pending) is asked only while the agent is down and its wait is over:
+    /// the pairing is a file bridge call on AArch64. `warm_used`: warm
+    /// restarts of the runtime since boot.
+    pub fn tick(&mut self, now: u64, running: bool, warm_used: u32, wanted: impl FnOnce() -> bool) -> Keep {
+        if running {
+            self.due = None;
+            self.gave_up = false;
+            let up = *self.up_since.get_or_insert(now);
+            if now.saturating_sub(up) >= KEEP_STABLE_NS {
+                self.starts.clear();
+                self.fault_starts = 0;
+            }
+            return Keep::Nothing;
+        }
+        self.up_since = None;
+        if self.gave_up {
+            return Keep::Nothing;
+        }
+        self.starts.retain(|&t| now.saturating_sub(t) < KEEP_WINDOW_NS);
+        let mut wait = KEEP_BACKOFF_NS[self.starts.len().min(KEEP_BACKOFF_NS.len() - 1)];
+        if self.fault {
+            wait = wait.max(KEEP_AFTER_FAULT_NS);
+        }
+        let due = *self.due.get_or_insert(now.saturating_add(wait));
+        if now < due {
+            return Keep::Nothing;
+        }
+        if !wanted() {
+            self.due = Some(now.saturating_add(KEEP_RECHECK_NS));
+            return Keep::Nothing;
+        }
+        self.due = None;
+        if self.starts.len() >= KEEP_STARTS || self.fault && (self.fault_starts >= KEEP_FAULT_STARTS || warm_used >= KEEP_WARM_MAX) {
+            self.gave_up = true;
+            return Keep::GiveUp;
+        }
+        self.starts.push(now);
+        if self.fault {
+            self.fault_starts += 1;
+        }
+        Keep::Start
     }
 }
 
@@ -585,6 +714,185 @@ mod tests {
     #[test]
     fn a_new_app_is_not_reported_in_front() {
         assert_eq!(Life::default().state, State::Visible);
+    }
+
+    /// One second of the runtime's tick: what the keeper says, with the agent
+    /// `running` or not and `wanted` (paired, installed, no swap) or not.
+    fn keep(k: &mut Keeper, at: u64, running: bool, wanted: bool) -> Keep {
+        k.tick(at, running, 0, || wanted)
+    }
+    /// The first second from `from` on at which the keeper starts the agent (within `limit` s).
+    fn next_start(k: &mut Keeper, from: u64, limit: u64) -> Option<u64> {
+        (from..from + limit).find(|&s| keep(k, s * S, false, true) == Keep::Start)
+    }
+
+    /// Each fact alone keeps the agent down, and all of them together start it.
+    #[test]
+    fn the_agent_is_started_again_only_when_every_fact_allows_it() {
+        let all = AgentFacts { home_tried: true, ui_opened: true, swapping: false, pressure: Pressure::Normal, heap_free: true, checking: false, installed: true, paired: true };
+        assert!(agent_wanted(&all));
+        let not: [(&str, AgentFacts); 9] = [
+            ("before Home was started", AgentFacts { home_tried: false, ..all }),
+            ("before the system's screens are open", AgentFacts { ui_opened: false, ..all }),
+            ("in the middle of a swap of the agent", AgentFacts { swapping: true, ..all }),
+            ("with app memory low", AgentFacts { pressure: Pressure::Low, ..all }),
+            ("with app memory critical", AgentFacts { pressure: Pressure::Critical, ..all }),
+            ("with the runtime's heap low", AgentFacts { heap_free: false, ..all }),
+            ("while the store checks it", AgentFacts { checking: true, ..all }),
+            ("when it is not installed", AgentFacts { installed: false, ..all }),
+            ("when no Mac is paired", AgentFacts { paired: false, ..all }),
+        ];
+        for (when, facts) in &not {
+            assert!(!agent_wanted(facts), "started {when}");
+        }
+        // A keeper asked with them starts the agent, or does not.
+        let mut k = Keeper::default();
+        k.ended(Some(139));
+        assert!((0..30).all(|s| k.tick(s * S, false, 0, || agent_wanted(&not[2].1)) == Keep::Nothing));
+        assert!((30..60).any(|s| k.tick(s * S, false, 0, || agent_wanted(&all)) == Keep::Start));
+    }
+
+    /// mod.rs is not built for a host, so what it does with the keeper is read from its
+    /// source: every second's tick asks it, a reaped agent is told to it, the decision is
+    /// `agent_wanted`'s with every fact filled in, and a command Home left for the agent that
+    /// ended is gone before its successor starts (a stale "talk" would open the microphone).
+    #[test]
+    fn the_runtime_asks_the_keeper_and_decides_by_agent_wanted() {
+        let source = include_str!("mod.rs");
+        let from = |what: &str| &source[source.find(what).unwrap_or_else(|| panic!("mod.rs has no `{what}`"))..];
+        let upto = |text: &'static str, what: &str| &text[..text.find(what).unwrap_or_else(|| panic!("no `{what}` after it"))];
+        // (the tick: after pressure is known, once a second)
+        let tick = upto(from("fn lifecycle_tick("), "\n    fn keep_agent(");
+        assert!(tick.contains("self.keep_agent(now);"), "the tick no longer asks the keeper");
+        // (reap: the agent's end is the keeper's to know)
+        let reap = from("// The paired agent is started again behind Home (`keep_agent`).");
+        assert!(upto(reap, "\n        }").contains("self.life.agent.ended(app.exit_code);"), "a reaped agent is not told to the keeper");
+        let keep = upto(from("\n    fn keep_agent("), "\n    fn update_pressure(");
+        let facts = upto(&keep[keep.find("lifecycle::agent_wanted(").expect("keep_agent decides by itself again")..], "self.life.agent = keep;");
+        for fact in ["home_tried: self.home_tried", "ui_opened: trusted_ui::opened()", "swapping,", "pressure: self.life.pressure", "heap_free: heap::HEAP.stats().1 >= heap::LOW_BYTES",
+            "checking: self.store.checking(\"agent\").is_some()", "installed: self.fs.stat(appstore::INSTALLER).is_some()", "paired: self.agent_paired()"] {
+            assert!(facts.contains(fact), "keep_agent does not say `{fact}`");
+        }
+        for swap in ["self.hotswap.pending", "self.hotswap.probation", "self.overlay.pending", "self.overlay.probation"] {
+            assert!(keep.contains(swap), "a swap through `{swap}` is not seen");
+        }
+        let start = &keep[keep.find("lifecycle::Keep::Start =>").expect("Start")..];
+        let (forget, launch) = (start.find("self.ephemeral_settings.remove(\"agent.cmd\");"), start.find("self.launch(appstore::INSTALLER"));
+        assert!(forget.is_some() && forget < launch, "the agent that starts hears a command left for the one that ended");
+    }
+
+    #[test]
+    fn the_paired_agent_is_started_again_with_backoff() {
+        let mut k = Keeper::default();
+        assert_eq!(keep(&mut k, 0, true, true), Keep::Nothing);
+        // It ends (an app fault, a clean exit): again after 2 s, then 5, 15 and 60.
+        k.ended(Some(139));
+        assert_eq!(next_start(&mut k, 10, 100), Some(12));
+        for (died, wait) in [(13, 5), (20, 15), (40, 60)] {
+            assert_eq!(keep(&mut k, (died - 1) * S, true, true), Keep::Nothing);
+            k.ended(Some(0));
+            assert_eq!(next_start(&mut k, died, 200), Some(died + wait), "after a death at {} s", died);
+        }
+    }
+
+    /// A keeper that started the agent KEEP_STARTS times in its first two minutes.
+    fn looping() -> Keeper {
+        let mut k = Keeper::default();
+        let mut at = 0;
+        for _ in 0..KEEP_STARTS {
+            k.ended(Some(139));
+            at = next_start(&mut k, at, 100).expect("started again") + 1;
+        }
+        assert!(at < 120);
+        k
+    }
+
+    #[test]
+    fn a_crash_loop_is_left_down_until_the_agent_is_opened() {
+        let mut k = Keeper::default();
+        let mut at = 0;
+        for _ in 0..KEEP_STARTS {
+            k.ended(Some(139));
+            at = next_start(&mut k, at, 100).expect("started again");
+            at += 1;
+        }
+        // The fifth death within ten minutes: given up once, then nothing.
+        k.ended(Some(139));
+        let gave = (at..at + 100).find(|&s| keep(&mut k, s * S, false, true) != Keep::Nothing).expect("an answer");
+        assert_eq!(keep(&mut k, gave * S, false, true), Keep::Nothing, "given up once");
+        assert_eq!(next_start(&mut k, gave + 1, 3600), None, "started again after giving up");
+        // The owner opens it within those ten minutes; it ends soon after: still down.
+        let mut k = looping();
+        assert_eq!(keep(&mut k, 200 * S, true, true), Keep::Nothing);
+        k.ended(Some(139));
+        assert!((201..400).all(|s| keep(&mut k, s * S, false, true) != Keep::Start));
+        // Opened again once the ten minutes are over, it is looked after again.
+        assert_eq!(keep(&mut k, 900 * S, true, true), Keep::Nothing);
+        k.ended(Some(139));
+        assert_eq!(next_start(&mut k, 901, 100), Some(903));
+    }
+
+    #[test]
+    fn an_agent_that_stays_up_gets_its_tries_back() {
+        let mut k = Keeper::default();
+        let mut at = 0;
+        for _ in 0..KEEP_STARTS {
+            k.ended(Some(139));
+            at = next_start(&mut k, at, 100).expect("started again") + 1;
+        }
+        // Up two minutes: the count starts over.
+        for s in at..at + KEEP_STABLE_NS / S + 1 {
+            assert_eq!(keep(&mut k, s * S, true, true), Keep::Nothing);
+        }
+        at += KEEP_STABLE_NS / S + 1;
+        k.ended(Some(139));
+        assert_eq!(next_start(&mut k, at, 100), Some(at + 2), "the backoff starts over too");
+    }
+
+    #[test]
+    fn the_keeper_waits_out_the_supervisors_quiet_period_after_a_runtime_fault() {
+        let mut k = Keeper::default();
+        // Closed by a fault in the runtime (134): not within the supervisor's
+        // 10 s, so a repeat fault does not count as one of three in a row.
+        k.ended(Some(EXIT_RUNTIME_FAULT));
+        let first = next_start(&mut k, 0, 100).expect("started again");
+        assert!(first * S > 10 * S, "{} s", first);
+        k.ended(Some(EXIT_RUNTIME_FAULT));
+        let second = next_start(&mut k, first + 1, 100).expect("a second try");
+        assert!((second - first - 1) * S > 10 * S);
+        // A third runtime fault: two tries are enough, it stays down.
+        k.ended(Some(EXIT_RUNTIME_FAULT));
+        assert_eq!(next_start(&mut k, second + 1, 3600), None);
+        // Nor after a fault when the boot's warm restarts are nearly used up.
+        let mut k = Keeper::default();
+        k.ended(Some(EXIT_RUNTIME_FAULT));
+        assert!((0..100).all(|s| k.tick(s * S, false, KEEP_WARM_MAX, || true) != Keep::Start));
+        // A clean exit is still started again then (it faulted nothing).
+        let mut k = Keeper::default();
+        k.ended(Some(0));
+        assert!((0..100).any(|s| k.tick(s * S, false, KEEP_WARM_MAX, || true) == Keep::Start));
+    }
+
+    #[test]
+    fn the_keeper_starts_nothing_unwanted_and_asks_only_when_due() {
+        // Unpaired, not installed, or an agent swap pending: never started.
+        let mut k = Keeper::default();
+        k.ended(Some(0));
+        assert!((0..600).all(|s| keep(&mut k, s * S, false, false) == Keep::Nothing));
+        // Wanted again (the swap is over): started soon after.
+        assert!(next_start(&mut k, 600, KEEP_RECHECK_NS / S + 1).is_some());
+        // While it runs the question (a file bridge call for the pairing) is never asked.
+        let mut asked = 0;
+        for s in 700..800 {
+            assert_eq!(k.tick(s * S, true, 0, || { asked += 1; true }), Keep::Nothing);
+        }
+        assert_eq!(asked, 0);
+        // Down, it is asked once when the wait is over, not every second.
+        k.ended(Some(0));
+        for s in 800..860 {
+            k.tick(s * S, false, 0, || { asked += 1; false });
+        }
+        assert!(asked >= 1 && asked <= 60 / (KEEP_RECHECK_NS / S) + 1, "asked {} times", asked);
     }
 
     #[test]

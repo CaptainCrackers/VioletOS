@@ -17,6 +17,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
+        // Retire persisted interface variants before the first frame. Keep appearance and ground.
+        let defaults = AgentIsolation.defaults
+        defaults.removeObject(forKey: "look")
+        defaults.removeObject(forKey: "texture")
         Violet.registerFonts()
     }
 
@@ -95,7 +99,7 @@ struct LocomoView: View {
         Form {
             Section("Locomo Music") {
                 Text(model.locomoStatus)
-                Button("Enable One-Tap Generation…") { LocomoSetup.requestAccessibility() }
+                Button("Enable One-Tap Generation") { LocomoSetup.requestAccessibility() }
                 Button("Remove Plugin", action: remove)
                     .disabled(model.locomoRunning)
             }

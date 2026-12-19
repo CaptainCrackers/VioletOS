@@ -1764,8 +1764,16 @@ enum CapabilityPathValidator {
         let supportDirectory: URL
         let activeWorkspace: URL?
         let activePhoneKey: String?
+        /// the caller's own folder for screenshots, when it has one
+        let screenshotDirectory: URL?
+        /// For a caller that reads only its own folders (the typed chat): the only folders a file it names may
+        /// lie in. nil: any file the rules below do not refuse.
+        let readRoots: [URL]?
 
-        init(supportDirectory: URL, activeWorkspace: URL? = nil, activePhoneKey: String? = nil) {
+        init(supportDirectory: URL, activeWorkspace: URL? = nil, activePhoneKey: String? = nil, screenshotDirectory: URL? = nil,
+             readRoots: [URL]? = nil) {
+            self.readRoots = readRoots?.map(\.standardizedFileURL)
+            self.screenshotDirectory = screenshotDirectory?.standardizedFileURL
             self.supportDirectory = supportDirectory.standardizedFileURL
             self.activeWorkspace = activeWorkspace?.standardizedFileURL
             self.activePhoneKey = activePhoneKey?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1795,8 +1803,19 @@ enum CapabilityPathValidator {
         let expanded = try sanitizeRawPath(rawPath, label: label)
         try rejectLeafSymlink(at: expanded, label: label)
 
-        let canonical = try resolveExistingCanonicalPath(expanded, label: label)
-        try rejectDeniedPath(canonicalPath: canonical, context: context, label: label)
+        let canonical: String
+        if let roots = context.readRoots {
+            // (the same answer for a file that is not there and one that is: nothing is learned of what lies outside)
+            guard let resolved = try? resolveExistingCanonicalPath(expanded, label: label),
+                  isInside(resolved, roots: roots, context: context) else {
+                throw CapabilityPathError.forbidden("\(label) must be a file in this chat's own folders. Ask the owner to add the file with the + button.")
+            }
+            canonical = resolved
+            try rejectDeniedPath(canonicalPath: canonical, context: context, label: label, own: roots)
+        } else {
+            canonical = try resolveExistingCanonicalPath(expanded, label: label)
+            try rejectDeniedPath(canonicalPath: canonical, context: context, label: label)
+        }
 
         var st = Darwin.stat()
         guard Darwin.lstat(canonical, &st) == 0 else {
@@ -1840,6 +1859,11 @@ enum CapabilityPathValidator {
         }
         guard (st.st_mode & S_IFMT) == S_IFREG else {
             throw CapabilityPathError.invalidPath("Expected a regular file for \(label).")
+        }
+        // (the file opened is the one that was checked: a folder on the way was not changed for a link meanwhile)
+        var opened = [CChar](repeating: 0, count: Int(PATH_MAX))
+        guard Darwin.fcntl(fd, F_GETPATH, &opened) == 0, String(cString: opened).lowercased() == url.path.lowercased() else {
+            throw CapabilityPathError.forbidden("Cannot open \(label): \(url.path)")
         }
         guard st.st_size <= Int64(maxBytes) else {
             throw CapabilityPathError.payloadTooLarge("File for \(label) exceeds \(maxBytes) bytes.")
@@ -1885,14 +1909,16 @@ enum CapabilityPathValidator {
         }
 
         let canonicalTarget = try canonicalizeTargetPath(expanded, label: "outputPath")
-        try rejectDeniedPath(canonicalPath: canonicalTarget, context: context, label: "outputPath")
+        // (the caller's own screenshots folder is its own wherever it lies, in a paired phone's folder too)
+        try rejectDeniedPath(canonicalPath: canonicalTarget, context: context, label: "outputPath",
+                             own: context.screenshotDirectory.map { [$0] } ?? [])
 
         let lowerTarget = canonicalTarget.lowercased()
         let allowedRoots = screenshotAllowedRoots(context: context)
         let allowed = allowedRoots.contains { matchesPrefix(lowerTarget, rootLower: $0) }
         guard allowed else {
             throw CapabilityPathError.forbidden(
-                "Screenshot outputPath must be inside temporaryDirectory, supportDir/screenshots/, or activeWorkspace/screenshots/."
+                "Screenshot outputPath must be inside temporaryDirectory, supportDir/screenshots/, activeWorkspace/screenshots/, or the caller's own screenshots folder."
             )
         }
         return URL(fileURLWithPath: canonicalTarget)
@@ -2068,10 +2094,24 @@ enum CapabilityPathValidator {
         if let ws = context.activeWorkspace {
             roots.append(canonicalizeRootPath(ws.appendingPathComponent("screenshots", isDirectory: true).path))
         }
+        if let own = context.screenshotDirectory {
+            roots.append(canonicalizeRootPath(own.path))
+        }
         return roots
     }
 
-    private static func rejectDeniedPath(canonicalPath: String, context: Context, label: String) throws {
+    /// Whether a file lies in one of `roots`, and not in a part of the app's own folder that none of them names:
+    /// a root around the app's folder (a developer's checkout with the app's folder in it) does not open it.
+    private static func isInside(_ canonicalPath: String, roots: [URL], context: Context) -> Bool {
+        let lower = canonicalPath.lowercased()
+        let around = roots.map { canonicalizeRootPath($0.path) }.filter { lower != $0 && matchesPrefix(lower, rootLower: $0) }
+        guard let innermost = around.map(\.count).max() else { return false }
+        let support = canonicalizeRootPath(context.supportDirectory.path)
+        return !matchesPrefix(lower, rootLower: support) || innermost > support.count
+    }
+
+    /// `own`: folders that are the caller's own, so the rule about other phones' folders does not apply in them.
+    private static func rejectDeniedPath(canonicalPath: String, context: Context, label: String, own: [URL] = []) throws {
         let lower = canonicalPath.lowercased()
         let home = NSHomeDirectory()
         let deniedRoots: [String] = [
@@ -2092,6 +2132,8 @@ enum CapabilityPathValidator {
                 throw CapabilityPathError.forbidden("Access to sensitive path is forbidden for \(label).")
             }
         }
+
+        if own.contains(where: { matchesPrefix(lower, rootLower: canonicalizeRootPath($0.path)) }) { return }
 
         // Block sibling `phones/<otherKey>` directories inside supportDirectory.
         let phonesRoot = canonicalizeRootPath(context.supportDirectory.appendingPathComponent("phones", isDirectory: true).path)

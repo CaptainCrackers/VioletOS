@@ -161,6 +161,9 @@ impl Runtime {
         if trusted_ui::screen_share_app_gone(pid) {
             let _ = self.fs.unlink("/tmp/.agent-screen", false);
         }
+        if self.apps[i].as_ref().is_some_and(|app| app.path == super::INSTALLER) {
+            self.life.agent.ended(Some(status));
+        }
         if self.apps[i].as_ref().is_some_and(|app| !app.new_hash && app.path == super::INSTALLER) {
             trusted_ui::call(super::snapshot::process_ended(pid));
             let _ = self.fs.unlink(super::snapshot::PATH, false);

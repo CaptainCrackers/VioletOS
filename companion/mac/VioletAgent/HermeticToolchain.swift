@@ -1649,7 +1649,10 @@ struct UserAppWorkspaceHelper {
             }
             return String(scalar)
         }.joined()
-        let customized = source.replacingOccurrences(of: #"violet::header(c, &fonts, "Stopwatch");"#,
+        let customized = source
+            .replacingOccurrences(of: #"const TITLE: &str = "Stopwatch";"#, with: "const TITLE: &str = \"\(literal)\";")
+            // Support an older bundled workspace during an upgrade.
+            .replacingOccurrences(of: #"violet::header(c, &fonts, "Stopwatch");"#,
                                                     with: "violet::header(c, &fonts, \"\(literal)\");")
         try Data(customized.utf8).write(to: main, options: .atomic)
         try fm.moveItem(at: staging, to: folder)

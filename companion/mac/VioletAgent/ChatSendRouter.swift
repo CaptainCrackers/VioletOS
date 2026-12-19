@@ -17,13 +17,15 @@ enum ChatSendRouter {
     static func decide(
         draft: String,
         filePaths: [String] = [],
+        /// the paths are copies in the chat's own folder (ChatLock.swift), not the files where they lie
+        added: Bool = false,
         canCompose: Bool,
         composeHint: String
     ) -> ChatSendDecision {
         var text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         if !filePaths.isEmpty {
             let listing = filePaths.map { "- " + $0 }.joined(separator: "\n")
-            text += (text.isEmpty ? "" : "\n\n") + "Files on this Mac:\n" + listing
+            text += (text.isEmpty ? "" : "\n\n") + (added ? "Files added to this chat:\n" : "Files on this Mac:\n") + listing
         }
         guard !text.isEmpty else { return .ignoreEmpty }
         guard canCompose else {
@@ -36,16 +38,11 @@ enum ChatSendRouter {
         return .send(text: text)
     }
 
-    /// ChatGPT answers in the private typed chat only while the phone's voice worker cannot: speech is off or its
-    /// models are not here, or a reply typed there is still being written.
+    /// For a phone that keeps its own conversation (one that does not show the Mac's chats): ChatGPT answers what
+    /// is typed on it in that phone's private thread only while its voice worker cannot, because speech is off or
+    /// its models are not here, or a reply there is still being written. Never a route of the Mac's window.
     static func usesTypedChat(chatGPT: Bool, speech: Bool, voiceModels: Bool, typedTurn: Bool) -> Bool {
         chatGPT && (!speech || !voiceModels || typedTurn)
-    }
-
-    /// New chat on the Mac begins the phones' conversations anew. After a change of ChatGPT account it is asked for
-    /// to continue with ChatGPT: another phone, which Violet or Bro answers, then keeps its own.
-    static func newChatEnds(shown: Bool, chatGPT: Bool, accountChanged: Bool) -> Bool {
-        shown || chatGPT || !accountChanged
     }
 
     enum MacProviderStatus: Equatable {
@@ -80,40 +77,13 @@ struct QueuedMessage: Identifiable, Equatable {
     let text: String
     /// it was sent, and the agent never got it
     var takenBack = false
-}
-
-extension Array where Element == QueuedMessage {
-    /// Words the agent never got wait at the front, after those taken back before them.
-    mutating func takeBack(_ texts: [String]) {
-        insert(contentsOf: texts.map { QueuedMessage(text: $0, takenBack: true) }, at: prefix(while: \.takenBack).count)
-    }
-}
-
-/// The messages waiting for a phone's agent, and whether they may go by themselves.
-struct FollowUps: Equatable {
-    var messages: [QueuedMessage] = []
-    /// they wait for a new choice of model, or an explicit send
-    private(set) var held = false
-
-    /// The last message failed in a way the next one would too. Nothing in line: nothing to hold.
-    mutating func hold() { if !messages.isEmpty { held = true } }
-    mutating func release() { held = false }
-    /// The one that goes now by itself.
-    func next(busy: Bool) -> QueuedMessage? { held || busy ? nil : messages.first }
-    /// Words the agent never got wait at the front, for a choice that can take them.
-    mutating func putBack(_ texts: [String]) {
-        messages.takeBack(texts)
-        hold()
-    }
-    /// From the chat that answered until now; `held`: they waited there for a choice, and still do.
-    mutating func take(_ more: [QueuedMessage], held: Bool) {
-        messages += more
-        if held { hold() }
-    }
-    mutating func takeAll() -> [QueuedMessage] {
-        defer { self = FollowUps() }
-        return messages
-    }
+    var images: [String] = []
+    /// Reference material for this turn only. Keep the visible request short.
+    var missionContext: String? = nil
+    /// where it was said ("mac", or "phone": typed in a phone's Agent app, with that phone's key and its own id)
+    var via = "mac"
+    var from: String? = nil
+    var mid: String? = nil
 }
 
 extension RangeReplaceableCollection where Self: BidirectionalCollection {
@@ -273,6 +243,16 @@ enum MacChatProposalPolicy {
         invokedTools.contains { tool in
             buildInstallTools.contains(tool.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
         }
+    }
+
+    /// Hold incomplete control-line prefixes until they are ordinary prose or a card.
+    static func streamingText(_ text: String) -> String {
+        let last = text.lastIndex(of: "\n").map { text.index(after: $0) } ?? text.startIndex
+        let tail = text[last...].trimmingCharacters(in: .whitespaces).uppercased()
+        if !tail.isEmpty, "PLAN:".hasPrefix(tail) || "BUILD:".hasPrefix(tail) {
+            return split(String(text[..<last])).text
+        }
+        return split(text).text
     }
 
     static func split(
@@ -486,4 +466,344 @@ enum HandsetModelPickerPolicy {
         guard !busy else { return "Try again when the reply or task ends." }
         return nil
     }
+}
+
+/// Words that stream in reach the window at most once every `interval`: the first change asks for one flush, and
+/// the changes that follow ride on it. The caller keeps the latest words itself and publishes them when the flush
+/// fires; a message that completes is published at once and `finish()` drops the flush still owed.
+struct StreamCoalescer {
+    static let interval = 0.08
+    private(set) var pending = false
+
+    /// Words arrived. True when a flush must be scheduled (none is waiting).
+    mutating func changed() -> Bool {
+        if pending { return false }
+        pending = true
+        return true
+    }
+
+    /// A scheduled flush fires. True when there is something to publish.
+    mutating func fire() -> Bool {
+        defer { pending = false }
+        return pending
+    }
+
+    /// The message is whole and was published: a flush still waiting has nothing left to do.
+    mutating func finish() { pending = false }
+}
+
+/// How much of a chat is drawn. Everything drawn is laid out and kept up to date as words arrive, so a chat of a
+/// whole day would cost a whole day's rows for every word; it is drawn from its latest page of items, and a key at
+/// its top (or going to an earlier chapter) draws a page more.
+enum ChatWindow {
+    /// items in a page
+    static let page = 40
+    /// the first item drawn moves in steps of this many, so rows leave the top in groups, not one for each new item
+    static let step = 20
+
+    /// The place of the first item drawn. A chat that fits, or nearly, is drawn whole.
+    static func start(count: Int, pages: Int) -> Int {
+        let over = count - page * max(1, pages)
+        guard over >= step else { return 0 }
+        return over / step * step
+    }
+
+    /// The first item drawn. At the end of the chat (nothing held) that is the latest page's; while the reader is
+    /// away from the end the first item stays the one held, and what arrives is drawn after it.
+    static func first(held: Int?, count: Int) -> Int {
+        max(0, min(held ?? .max, start(count: count, pages: 1)))
+    }
+
+    /// The first item drawn after "Show earlier": a page more.
+    static func earlier(than first: Int) -> Int { max(0, first - page) }
+
+    /// The fewest pages that draw the item at `index` (and all after it).
+    static func pages(toShow index: Int, count: Int) -> Int {
+        var pages = 1
+        while start(count: count, pages: pages) > max(0, index) { pages += 1 }
+        return pages
+    }
+}
+
+/// Short summaries for the transcript. Keep the source events for Details.
+enum AgentActivity {
+    static func title(_ request: String) -> String {
+        var name = String(request.split(whereSeparator: \.isNewline).first ?? "").trimmingCharacters(in: .whitespaces)
+        for prefix in ["Mission: ", "Build ", "Create ", "Make "] where name.lowercased().hasPrefix(prefix.lowercased()) {
+            name.removeFirst(prefix.count)
+        }
+        for separator in [" for ", ". ", " that ", " with ", " so ", " — ", ": ", ", "] {
+            if let end = name.range(of: separator, options: .caseInsensitive) { name = String(name[..<end.lowerBound]) }
+        }
+        name = name.trimmingCharacters(in: CharacterSet(charactersIn: " .\"“”"))
+        guard !name.isEmpty, !technical(name) else { return "New app" }
+        return name.count > 44 ? String(name.prefix(43)) + "…" : name
+    }
+
+    static func technical(_ text: String) -> Bool {
+        let word = text.lowercased()
+        return ["running ", "calling ", "/bin/", "/users/", "emulator_", "tool:", "&&", "shell_command", "ok(("].contains { word.contains($0) }
+    }
+
+    enum Phase: Int, CaseIterable {
+        case prepare, write, build, check, install
+        var title: String {
+            switch self {
+            case .prepare: return "Reviewing the request"
+            case .write: return "Writing the app"
+            case .build: return "Building the app"
+            case .check: return "Checking the app"
+            case .install: return "Installing the app"
+            }
+        }
+    }
+
+    static func phase(_ text: String) -> Phase? {
+        let s = text.lowercased()
+        func has(_ words: String...) -> Bool { words.contains { s.contains($0) } }
+        if has("install the", "apps_install", "installing", "installed in", "installed on") { return .install }
+        if s == "building" || has("building it", "build the app", "build app", "apps_build", "cargo build", "building the app", "compiling", "agent_build.py") { return .build }
+        if has("verify", "test the", "validate", "cargo test", "cargo check", "screenshot", "emulator_tap", "apps_open", "testing", "checking the app") { return .check }
+        if has("write the", "implement", "apply_patch", "writing", "wrote ", "cat >", "patching", "editing") { return .write }
+        if has("looked in the store", "plan the", "review the", "emulator_status", "reading", "reviewing", "planning", "inspecting", "pwd;", "skill.md") { return .prepare }
+        return nil
+    }
+
+    static func header(detail: String?, writing: Bool, planning: Bool) -> String {
+        if writing { return "Writing" }
+        let label = summary(detail ?? "")
+        if label == "Thinking" && detail?.lowercased() == "thinking" { return "Thinking" }
+        if label == "Thinking" && planning { return "Planning" }
+        if label == "Thinking" && detail == nil { return "Loading" }
+        return label
+    }
+
+    static func summary(_ text: String, fallback: String = "Thinking") -> String {
+        let s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.lowercased().hasPrefix("loading") { return "Loading" }
+        if s.lowercased().hasPrefix("building it") { return Phase.build.title }
+        if technical(s) || s.count > 75 || s.contains("\n") { return phase(s)?.title ?? fallback }
+        if ["", "working", "thinking", "running"].contains(s.lowercased()) { return fallback }
+        return s.prefix(1).uppercased() + s.dropFirst()
+    }
+}
+
+/// Stable build stages, in the same order on the build page and in conversation.
+/// The chat that the New app key starts: it opens with one canned ask. Pressed again while the owner has said
+/// nothing else there, the key leads back to that chat, not to another one like it.
+/// What stands under the composer when a message that was let through did not go after all. The window was drawn
+/// before the send, so the notice it holds is from before it: the reason the chat gives now comes first.
+enum SendRefusal {
+    /// `fresh`: what the chat says now, read after the refusal. `notice`, `hint`: as the window was last drawn.
+    static func says(fresh: String?, notice: String?, canCompose: Bool, hint: String) -> String {
+        func said(_ text: String?) -> String? {
+            let t = (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return t.isEmpty ? nil : t
+        }
+        return said(fresh) ?? said(canCompose ? notice : hint) ?? ChatSendRouter.defaultBlockedReason
+    }
+}
+
+/// The banner over a chat whose first turn (a mission, New app) has not gone yet: what it says.
+enum FirstTurnBanner {
+    static let couldNotStart = "The agent couldn’t start. Check your connection."
+    /// `blocked`: why this turn cannot start here at all (a mission where Inkling answers). It is said once the
+    /// composer is ready; until then the composer's own reason stands (the models are still starting).
+    static func says(blocked: String?, failed: Bool, canCompose: Bool, hint: String) -> String {
+        if let blocked, canCompose { return blocked }
+        return failed ? couldNotStart : hint
+    }
+}
+
+enum NewAppChat {
+    static let ask = "Help me create a new app. Ask me one question at a time."
+    /// `said`: the owner's own messages in the current chat, in order. `made`: it holds a build, a proposal or an
+    /// approval, which is more than the key's own question.
+    static func untouched(said: [String], made: Bool) -> Bool { !made && said == [ask] }
+}
+
+enum AppBuildProgress {
+    static func stage(position: Double, detail: String, mac: Bool, hasCode: Bool) -> Int {
+        if position >= 3.5 { return 3 }
+        if detail.hasPrefix("Fixing") { return 1 }
+        if position >= 3 { return 2 }
+        if !mac {
+            switch AgentActivity.phase(detail) {
+            case .install: return 3
+            case .check, .build: return 2
+            case .write: return 1
+            case .prepare, nil: break
+            }
+        }
+        return hasCode || position >= 2 ? 1 : 0
+    }
+}
+
+/// GitHub's REST API supplies label objects, while the bundled export uses strings.
+struct MissionIssue: Decodable {
+    struct Label: Decodable {
+        let name: String
+        init(from decoder: Decoder) throws {
+            let value = try decoder.singleValueContainer()
+            if let text = try? value.decode(String.self) { name = text }
+            else { name = try value.decode(Named.self).name }
+        }
+        private struct Named: Decodable { let name: String }
+    }
+    let number: Int
+    let title: String
+    let state: String
+    let body: String?
+    let labels: [Label]
+    let pull_request: PullRequest?
+    struct PullRequest: Decodable {}
+    var category: MissionStarterKind? {
+        guard number > 0, state == "open", pull_request == nil, !title.isEmpty,
+              labels.contains(where: { $0.name == "mission" }) else { return nil }
+        for label in labels {
+            switch label.name {
+            case "mission:app": return .apps
+            case "mission:os": return .os
+            case "mission:security": return .security
+            default: break
+            }
+        }
+        return nil
+    }
+
+    func section(_ name: String) -> String {
+        let lines = (body ?? "").split(whereSeparator: \.isNewline)
+        guard let header = lines.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces) == "## " + name }) else { return "" }
+        return lines.dropFirst(header + 1).prefix { !$0.hasPrefix("## ") }.joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    var points: Int { max(0, Int(section("Points").prefix(while: \.isNumber)) ?? 0) }
+}
+
+/// Heights include row insets. Leave the Chats heading and at least two history rows.
+struct PinnedBuildLayout {
+    let visible: Int
+    let compact: Bool
+
+    init(height: Double, count: Int, hasProblem: Bool) {
+        let room = max(0, height - 140 - (hasProblem ? 32 : 0))
+        compact = room < Double(count * 68)
+        visible = !compact || room >= Double(count * 38) ? count : max(0, Int((room - 34) / 38))
+    }
+}
+
+/// Resolve only explicit build requests. A question or an ambiguous choice
+/// must never start a build. Ordinals refer to the cards actually on screen.
+enum MissionSelection: Equatable {
+    case issue(Int), visible(Int), title(String)
+
+    static func parse(_ text: String, afterCards: Bool) -> Self? {
+        var words = text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: ".!?"))
+            .split(whereSeparator: \.isWhitespace).map(String.init)[...]
+        if words.first == "please" { words = words.dropFirst() }
+        if ["can", "could", "would"].contains(words.first), words.dropFirst().first == "you" {
+            words = words.dropFirst(2)
+        }
+        if words.first == "please" { words = words.dropFirst() }
+        guard let verb = words.first, ["build", "start", "implement"].contains(verb) else { return nil }
+        words = words.dropFirst()
+        if words.first == "the" { words = words.dropFirst() }
+        if words.last == "please" { words = words.dropLast() }
+        let qualified = words.first == "mission" || words.last == "mission"
+        if words.first == "mission" { words = words.dropFirst() }
+        if words.last == "mission" { words = words.dropLast() }
+        if words.count == 1, let word = words.first, word.hasPrefix("#") || qualified,
+           let number = Int(word.hasPrefix("#") ? word.dropFirst() : word[...]), number > 0 {
+            return .issue(number)
+        }
+        guard !words.isEmpty, afterCards || qualified else { return nil }
+        let target = words.joined(separator: " ")
+        if afterCards {
+            let ordinal = words.last == "one" && words.count > 1 ? words.dropLast().joined(separator: " ") : target
+            if let index = ["first", "second", "third"].firstIndex(of: ordinal) { return .visible(index) }
+            if let index = ["1st", "2nd", "3rd"].firstIndex(of: ordinal) { return .visible(index) }
+        }
+        return .title(target)
+    }
+}
+
+enum MissionQuery: String {
+    case all, apps, os, security
+
+    static func parse(_ text: String, following previous: Self? = nil) -> Self? {
+        let line = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let words = Set(line.split { !$0.isLetter }.map(String.init))
+        let discovery = words.contains("missions") && !words.isDisjoint(with: ["what", "which", "different", "available", "other", "some", "list", "suggest", "recommend", "browse", "any"])
+        // A chosen issue, implementation brief or follow-up about its state goes to the agent.
+        guard !line.contains("mission:"), !line.contains("/issues/"),
+              !(line.contains("#") && line.contains(where: \.isNumber)),
+              (discovery || !words.contains("start")),
+              words.isDisjoint(with: ["implement", "finish", "continue", "debug", "fix", "run",
+                                      "retry", "rebuild", "chosen", "selected", "progress", "status", "stop", "cancel"]) else { return nil }
+        let explicit = !words.isDisjoint(with: ["mission", "missions"])
+        let next = !words.isDisjoint(with: ["another", "other", "others", "different", "more", "else", "next", "alternatives"])
+        let category: Self?
+        if words.contains("security") { category = .security }
+        else if words.contains("os") || words.contains("system") { category = .os }
+        else if words.contains("app") || words.contains("apps") { category = .apps }
+        else { category = nil }
+
+        if !explicit {
+            // Short references apply only directly after a set of cards.
+            guard let previous, !words.isEmpty, next || category != nil,
+                  words.isSubset(of: ["what", "how", "about", "can", "could", "you", "i", "see", "show", "give", "me",
+                                      "please", "some", "any", "a", "few", "ones", "one", "choices", "options", "ideas",
+                                      "another", "other", "others", "different", "more", "else", "next", "alternatives",
+                                      "the", "only", "now", "and", "for", "instead", "apps", "app", "os", "system", "security"])
+            else { return nil }
+            return category ?? previous
+        }
+        if words.contains("build"), !discovery && (!words.contains("missions") || !words.isDisjoint(with: ["this", "that", "the"])) { return nil }
+        if words.contains("mission"), !words.contains("missions"), !next,
+           !words.isDisjoint(with: ["this", "that", "my", "the", "current"]) { return nil }
+        guard words.count == 1 || next || (words.count == 2 && category != nil)
+                || (words.contains("missions") && !words.isDisjoint(with: ["are", "all", "have", "there", "want", "try", "looking", "offer", "new", "cool", "please"]))
+                || !words.isDisjoint(with: ["show", "any", "list", "suggest", "what", "which", "recommend", "available",
+                                           "give", "find", "open", "ideas", "browse", "pick", "some", "explore", "see", "choose"])
+        else { return nil }
+        if words.contains("all") { return category ?? .all }
+        return category ?? (next ? previous : nil) ?? .all
+    }
+}
+
+/// Page metadata travels with the chat line. Older saved cards had no page number.
+struct MissionPage: Equatable {
+    static let size = 3
+    let category: MissionQuery
+    let page: Int
+
+    init(category: MissionQuery, page: Int) {
+        self.category = category
+        self.page = max(0, page)
+    }
+
+    init?(id: String) {
+        let parts = id.split(separator: "/", omittingEmptySubsequences: false)
+        guard (3...4).contains(parts.count), parts[0] == "catalog", !parts[2].isEmpty,
+              let category = MissionQuery(rawValue: String(parts[1])) else { return nil }
+        let page = parts.count == 4 ? Int(parts[3]) : 0
+        guard let page, page >= 0, page < 100_000 else { return nil }
+        self.init(category: category, page: page)
+    }
+
+    func id(_ key: String) -> String { "catalog/\(category.rawValue)/\(key)/\(page)" }
+    static func savedID(_ id: String?) -> String? {
+        guard let id, id.hasPrefix("catalog-question/") || MissionPage(id: id) != nil else { return nil }
+        return id
+    }
+
+    static func pageCount(_ count: Int) -> Int { max(1, (count + size - 1) / size) }
+
+    /// The keys under a page of choices, each there only when it leads somewhere: back when a page comes before
+    /// this one, and on when there is more than one page (from the last page it leads to the first, and says so).
+    static func keys(page: Int, of pages: Int) -> (back: Bool, on: String?) {
+        (pages > 1 && page > 0, pages > 1 ? (page + 1 < pages ? "More missions" : "Back to first") : nil)
+    }
+    func offset(in count: Int) -> Int { (page % Self.pageCount(count)) * Self.size }
 }

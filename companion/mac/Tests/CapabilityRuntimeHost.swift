@@ -156,6 +156,21 @@ enum CapabilityRuntimeHost {
             activePhoneKey: "emu_key"
         )
 
+        // The check of an app written on this Mac (MacAppBuild.run) names no phone and no workspace. The folder a
+        // chat builds in passes it, whichever chat: the app's own mac-builds (AgentIsolation.macBuildsDirectory),
+        // which is also where a device's own chat builds (MacChat.forDevice). A folder inside the device's own
+        // folder, where such a chat once built, is refused.
+        let macCheck = CapabilityPathValidator.Context(supportDirectory: support, activeWorkspace: nil, activePhoneKey: nil)
+        let chatBuild = AgentIsolation.macBuildsDirectory(support: support).appendingPathComponent("pixelstudio-440c75", isDirectory: true)
+        let inPhone = support.appendingPathComponent("phones/emu_key/mac-builds/pixelstudio-440c75", isDirectory: true)
+        try FileManager.default.createDirectory(at: chatBuild, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: inPhone, withIntermediateDirectories: true)
+        let passed = try CapabilityPathValidator.validateWorkspacePath(chatBuild.path, context: macCheck)
+        try check(passed.lastPathComponent == "pixelstudio-440c75", "a build folder in the app's mac-builds passes the Mac's check")
+        var refusedInPhone = ""
+        do { _ = try CapabilityPathValidator.validateWorkspacePath(inPhone.path, context: macCheck) } catch { refusedInPhone = error.localizedDescription }
+        try check(refusedInPhone.contains("paired phone directories"), "a build folder inside a phone's folder is refused, got '\(refusedInPhone)'")
+
         // Valid app names vs invalid.
         try check(CapabilityPathValidator.validateAppName("hello_1-a") == "hello_1-a", "Valid app name rejected")
         for bad in ["", "too_long_app_name", "BadCase", "../evil", "a/b", ".", ".."] {
@@ -231,6 +246,109 @@ enum CapabilityRuntimeHost {
             do { _ = try CapabilityPathValidator.writeScreenshotPNG(Data([1]), to: outsideShot, context: ctx) } catch { threwOutside = true }
             try check(threwOutside, "Screenshot outside allowed directories must be rejected: \(outsideShot.path)")
         }
+
+        // A caller that reads only its own folder (the typed chat): its screenshots are saved there, whatever path
+        // it asked for, and nobody else's context allows that folder.
+        let ownShots = root.appendingPathComponent("mac-chat/screenshots", isDirectory: true)
+        try FileManager.default.createDirectory(at: ownShots, withIntermediateDirectories: true)
+        for asked: [String: Any] in [[:], ["outputPath": "/tmp/elsewhere.png", "format": "png"], ["outputPath": NSHomeDirectory() + "/Desktop/x.png"]] {
+            let args = CapabilityCoordinator.screenshotArguments(asked, saveIn: ownShots)
+            let path = args["outputPath"] as? String ?? ""
+            try check(URL(fileURLWithPath: path).deletingLastPathComponent().path == ownShots.path && path.hasSuffix(".png")
+                      && args["format"] as? String == "json", "A chat's screenshot goes to its own folder, got \(path)")
+        }
+        let kept = CapabilityCoordinator.screenshotArguments(["outputPath": "/tmp/asked.png", "format": "png"], saveIn: nil)
+        try check(kept["outputPath"] as? String == "/tmp/asked.png" && kept["format"] as? String == "png", "Other callers keep the path they asked for")
+        let byDefault = CapabilityCoordinator.screenshotArguments([:], saveIn: nil)
+        try check((byDefault["outputPath"] as? String ?? "").contains("violet-emu-shot-") && byDefault["format"] as? String == "json",
+                  "Other callers keep the temporary folder by default")
+        let ownCtx = CapabilityPathValidator.Context(supportDirectory: ctx.supportDirectory, activeWorkspace: ctx.activeWorkspace,
+                                                     activePhoneKey: ctx.activePhoneKey, screenshotDirectory: ownShots)
+        let ownShot = URL(fileURLWithPath: CapabilityCoordinator.screenshotArguments([:], saveIn: ownShots)["outputPath"] as! String)
+        let writtenOwn = try CapabilityPathValidator.writeScreenshotPNG(Data([0x89, 0x50, 0x4E, 0x47]), to: ownShot, context: ownCtx)
+        try check(FileManager.default.fileExists(atPath: writtenOwn.path), "The chat's own screenshot must be created")
+
+        // A paired phone's own typed chat: its screenshots folder lies in that phone's folder, while the tools act
+        // for Preview's phone (or, with Preview off, for none). The folder is the chat's own either way.
+        let pairedChat = support.appendingPathComponent("phones/phys_key/typed-chat", isDirectory: true)
+        let pairedShots = pairedChat.appendingPathComponent("screenshots", isDirectory: true)
+        try FileManager.default.createDirectory(at: pairedShots, withIntermediateDirectories: true)
+        for activeKey in ["emu_key", nil] {
+            let paired = CapabilityExecutionContext(caller: .macChat, supportDirectory: support, activeWorkspace: activeKey == nil ? nil : activeWS,
+                                                    activePhoneKey: activeKey, screenshotDirectory: pairedShots,
+                                                    ownFolders: [pairedChat.appendingPathComponent("attachments"), pairedChat.appendingPathComponent("scratch")])
+            let shot = URL(fileURLWithPath: CapabilityCoordinator.screenshotArguments([:], saveIn: pairedShots)["outputPath"] as! String)
+            let saved = try CapabilityPathValidator.writeScreenshotPNG(Data([0x89, 0x50, 0x4E, 0x47]), to: shot, context: paired.pathValidatorContext)
+            try check(FileManager.default.fileExists(atPath: saved.path), "A paired phone's chat saves its screenshot (Preview's phone: \(activeKey ?? "none"))")
+            // (and the other phone's folder stays closed to a path it names itself)
+            var refused = false
+            do { _ = try CapabilityPathValidator.writeScreenshotPNG(Data([1]), to: otherPhoneWS.appendingPathComponent("screenshots/x.png"), context: paired.pathValidatorContext) } catch { refused = true }
+            try check(refused, "Another folder of the paired phone is still refused for a screenshot")
+        }
+
+        // The chat names files to the tools by path, and the app reads them with its own rights: only a file in
+        // the chat's own folders, in the source it works on or in a workspace where the app builds is read.
+        let chatFolder = support.appendingPathComponent("mac-chat", isDirectory: true)
+        let checkout = root.appendingPathComponent("VioletOS", isDirectory: true)
+        let outsideDocs = root.appendingPathComponent("home/Documents", isDirectory: true)
+        for folder in [chatFolder.appendingPathComponent("attachments"), chatFolder.appendingPathComponent("scratch"),
+                       checkout.appendingPathComponent("build"), outsideDocs, pairedChat.appendingPathComponent("scratch")] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        func file(_ url: URL) throws -> URL { try Data("x".utf8).write(to: url); return url }
+        let savedChat = try file(chatFolder.appendingPathComponent("current-chat.json"))
+        let taxes = try file(outsideDocs.appendingPathComponent("taxes.pdf"))
+        let added = try file(chatFolder.appendingPathComponent("attachments/Report.pdf"))
+        let scratched = try file(chatFolder.appendingPathComponent("scratch/note.txt"))
+        let built = try file(checkout.appendingPathComponent("build/home"))
+        let builtApp = try file(activeWS.appendingPathComponent("app.bin"))
+        let builtMac = try file(macBuildsWS.appendingPathComponent("main.py"))
+        let chat = CapabilityExecutionContext(caller: .macChat, supportDirectory: support, activeWorkspace: activeWS, localRepo: checkout,
+                                              activePhoneKey: "emu_key", screenshotDirectory: ownShots,
+                                              ownFolders: [checkout, chatFolder.appendingPathComponent("attachments"), chatFolder.appendingPathComponent("scratch")])
+        func reads(_ path: String, _ context: CapabilityExecutionContext) -> String {
+            do { _ = try CapabilityPathValidator.readValidatedFile(at: path, maxBytes: 1024 * 1024, context: context.pathValidatorContext, label: "sourcePath"); return "read" }
+            catch { return error.localizedDescription }
+        }
+        for own in [added, scratched, built, builtApp, builtMac, writtenOwn] {
+            try check(reads(own.path, chat) == "read", "The chat's own file is read: \(own.path) (\(reads(own.path, chat)))")
+        }
+        let linkToTaxes = chatFolder.appendingPathComponent("scratch/link.pdf"), folderLink = chatFolder.appendingPathComponent("scratch/docs")
+        try FileManager.default.createSymbolicLink(at: linkToTaxes, withDestinationURL: taxes)
+        try FileManager.default.createSymbolicLink(at: folderLink, withDestinationURL: outsideDocs)
+        let outside = [taxes.path, NSHomeDirectory() + "/.zshrc", NSHomeDirectory() + "/Documents", savedChat.path,
+                       support.appendingPathComponent("phones/phys_key/typed-chat/current-chat.json").path,
+                       linkToTaxes.path, folderLink.appendingPathComponent("taxes.pdf").path, slashTmpFile.path, varFile.path,
+                       pairingKeys.path, codexSecret.path, siblingFile.path, "/etc/hosts"]
+        _ = try file(support.appendingPathComponent("phones/phys_key/typed-chat/current-chat.json"))
+        for path in outside {
+            try check(reads(path, chat) != "read", "A file outside the chat's folders is not read for it: \(path)")
+        }
+        // (nothing is learned of what lies outside: a file that is there and one that is not are refused alike)
+        try check(reads(taxes.path, chat) == reads(outsideDocs.appendingPathComponent("not-there.pdf").path, chat), "A refusal does not say whether the file exists")
+        // a chat with no folders named (the spoken one) still reads what the app built for it, and nothing else
+        let spoken = CapabilityExecutionContext(caller: .macChat, supportDirectory: support, activeWorkspace: activeWS, localRepo: checkout, activePhoneKey: "emu_key")
+        try check(reads(built.path, spoken) == "read" && reads(builtApp.path, spoken) == "read" && reads(taxes.path, spoken) != "read"
+                  && reads(added.path, spoken) != "read", "A chat with no folders of its own reads only what was built")
+        // a paired phone's chat: a temporary file in its own scratch folder, while the tools act for Preview's phone
+        let pairedNote = try file(pairedChat.appendingPathComponent("scratch/app.bin"))
+        let pairedContext = CapabilityExecutionContext(caller: .macChat, supportDirectory: support, activeWorkspace: activeWS, activePhoneKey: "emu_key",
+                                                       screenshotDirectory: pairedShots, ownFolders: [pairedChat.appendingPathComponent("scratch")])
+        try check(reads(pairedNote.path, pairedContext) == "read", "A paired phone's chat reads its own scratch file: \(reads(pairedNote.path, pairedContext))")
+        try check(reads(support.appendingPathComponent("phones/phys_key/typed-chat/current-chat.json").path, pairedContext) != "read", "and not its saved words")
+        // a developer's checkout with the app's own folder inside it: the checkout does not open that folder
+        let nestedSupport = checkout.appendingPathComponent("build/support", isDirectory: true)
+        try FileManager.default.createDirectory(at: nestedSupport.appendingPathComponent("mac-chat/attachments"), withIntermediateDirectories: true)
+        let nestedSaved = try file(nestedSupport.appendingPathComponent("mac-chat/current-chat.json"))
+        let nestedAdded = try file(nestedSupport.appendingPathComponent("mac-chat/attachments/a.txt"))
+        let nested = CapabilityExecutionContext(caller: .macChat, supportDirectory: nestedSupport, localRepo: checkout,
+                                                ownFolders: [checkout, nestedSupport.appendingPathComponent("mac-chat/attachments")])
+        try check(reads(built.path, nested) == "read" && reads(nestedAdded.path, nested) == "read" && reads(nestedSaved.path, nested) != "read",
+                  "The app's folder inside the source stays closed to the tools too")
+        // the app itself and the builder are as they were
+        let app = CapabilityExecutionContext(caller: .ui, supportDirectory: support, activeWorkspace: activeWS, activePhoneKey: "emu_key")
+        try check(reads(slashTmpFile.path, app) == "read" && app.readRoots == nil
+                  && CapabilityExecutionContext(caller: .unifiedBuilder, supportDirectory: support).readRoots == nil, "Other callers read as before")
 
         // Workspace validation.
         _ = try CapabilityPathValidator.validateWorkspacePath(activeWS.path, context: ctx)

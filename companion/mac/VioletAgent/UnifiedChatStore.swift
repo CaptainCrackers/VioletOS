@@ -1,6 +1,19 @@
-// Unified conversation store shared across the Mac app, bundled VioletOS emulator,
-// and any paired physical Violet phone(s). Kept in `<support>/chats.json`, with a
-// one-time deduplicated migration from legacy `phones/*/chats.json` and `mac-chat/*`.
+// The Mac's chats. A chat is words between the owner and one model, plus the build cards it started. It lives on
+// this Mac and belongs to no device: Preview and a paired phone are places an app installs, and a phone's Agent
+// app is a window onto these same chats (PhoneChats.swift).
+//
+// On disk, under the app's support folder:
+//   chats/<id>.json    one chat (ChatFile), written whole on each change
+//   chats/<id>/        that chat's own files (ChatFolders: what was added to its messages, its screenshots, its
+//                      temporary files), kept as long as the chat is; its ChatGPT reads this folder and no other's
+//   chats/state.json   which chat is the current one, and the model the last new chat was started on (written
+//                      with the first change, never by reading: a Mac where nothing was said has none)
+// The list is made at launch by reading chats/*.json. A file that does not decode is skipped and left alone.
+//
+// One owner per state: this store owns the records; MacChat.shared (the one engine) tells it each change of the
+// current chat's lines and of any chat's cards, and `onChanged` tells whoever shows the chats elsewhere (a phone).
+// Files of earlier versions (chats.json, mac-chat/current-chat.json, phones/*/typed-chat, phones/*/chats.json) are
+// neither read nor deleted.
 // Foundation + Combine only so standalone host tests can compile it directly.
 import Combine
 import Foundation
@@ -16,14 +29,7 @@ struct SavedLine: Codable, Equatable {
     /// Nil when nobody knows: such a line is never taken for this account's once the account has changed.
     var said: Date? { saidAt ?? at }
 
-    init(
-        user: Bool,
-        text: String,
-        at: Date? = nil,
-        sourceKey: String? = nil,
-        lineID: String? = nil,
-        saidAt: Date? = nil
-    ) {
+    init(user: Bool, text: String, at: Date? = nil, sourceKey: String? = nil, lineID: String? = nil, saidAt: Date? = nil) {
         self.user = user
         self.text = text
         self.at = at
@@ -31,25 +37,80 @@ struct SavedLine: Codable, Equatable {
         self.lineID = lineID
         self.saidAt = saidAt
     }
+}
 
-    /// One line kept in two places was said when the older of them says.
-    static func firstSaid(_ a: Date?, _ b: Date?) -> Date? { [a, b].compactMap { $0 }.min() }
+/// Which model answers a chat.
+struct ChatModelPick: Codable, Equatable {
+    /// "chatgpt", or "local" (Inkling on this Mac)
+    var kind: String
+    var model: String? = nil
+    var effort: String? = nil
 
-    func matchesContent(_ other: SavedLine) -> Bool {
-        user == other.user && text == other.text
+    static let local = ChatModelPick(kind: "local")
+    var isLocal: Bool { kind == "local" }
+    /// as a phone's list names it
+    var label: String { isLocal ? "Inkling" : "ChatGPT" }
+}
+
+/// One chat as it is kept in `chats/<id>.json`.
+struct ChatFile: Codable, Equatable {
+    struct Line: Codable, Equatable {
+        var id: String
+        var user: Bool
+        var text: String
+        var at: Date
+        /// "mac", "phone" (typed in a phone's Agent app) or "voice" (spoken on a device)
+        var via: String = "mac"
+        /// the device's key, for a line that came from one
+        var from: String? = nil
+        /// the phone's own id for a line it typed
+        var mid: String? = nil
+        var proposal: String? = nil, brief: String? = nil
+        var plan: [String]? = nil
+        var saidAt: Date? = nil
     }
+
+    struct Card: Codable, Equatable {
+        var id: String
+        var title: String
+        var name: String = ""
+        /// queued, building, checking, waiting, installing, installed, failed, stopped
+        var stage: String
+        /// "mac", or the key of the phone that asked
+        var asked: String = "mac"
+        var mission = false, system = false
+        var preview: BuildPlace.State = .none
+        var handset: BuildPlace.State = .none
+        /// the one sentence the card shows (BuildPlace.words)
+        var words = ""
+        var at: Date
+        var folder: String? = nil
+        var built: String? = nil
+        var brief: String? = nil
+        /// the card of the try that Try again put this one in the place of (it no longer stands on its own)
+        var replaces: String? = nil
+    }
+
+    var version = 1
+    var id: String
+    var title = "New chat"
+    /// the owner named it (or a mission did): the title no longer follows its first words
+    var titled = false
+    var started: Date
+    var updated: Date
+    /// nil: answered as this Mac was set up, until the owner picks
+    var model: ChatModelPick? = nil
+    var mission: String? = nil
+    var lines: [Line] = []
+    var cards: [Card] = []
+    /// one more for every change to `cards`
+    var cardsRev = 0
+
+    var uuid: UUID { UUID(uuidString: id) ?? UUID() }
+    var empty: Bool { lines.isEmpty && cards.isEmpty && mission == nil && !titled }
 }
 
-struct UnifiedChatSourceLine: Equatable {
-    let id: String
-    let user: Bool
-    let text: String
-    let at: Date
-    let sourceKey: String
-    /// when it was first said, when that is not `at`
-    var saidAt: Date? = nil
-}
-
+/// A chat as the sidebar lists it and an earlier chat's page draws it.
 struct ChatRecord: Codable, Identifiable, Equatable {
     let id: UUID
     var title: String
@@ -61,39 +122,38 @@ struct ChatRecord: Codable, Identifiable, Equatable {
 }
 
 final class ChatStore: ObservableObject {
+    /// the chats that are not the current one, newest first
     @Published private(set) var chats: [ChatRecord] = []
-    /// Active (not-yet-archived) unified conversation across Mac, emulator, and physical Violet.
+    /// the current chat, once something was said in it
     @Published private(set) var live: ChatRecord? = nil
-    /// The current chat holds what was said since this moment.
+    /// when the current chat became the current one: the page's identity
     @Published private(set) var since: Date = .distantPast
     /// The mission the current chat has taken on.
     @Published private(set) var mission: String?
-    /// Custom title assigned to the active current chat via Rename.
+    /// the title the current chat was given by hand
     @Published private(set) var currentTitleOverride: String? = nil
+    /// the current chat's id (nil: none yet; the first words make one)
+    @Published private(set) var currentID: String?
 
-    private let file: URL?
-    private var restoredLiveLines: [SavedLine] = []
-    private var reopenedLineCount: Int = 0
-    private var sourceLines: [String: [UnifiedChatSourceLine]] = [:]
+    /// every chat this Mac holds, by id
+    private(set) var files: [String: ChatFile] = [:]
+    private var lastModel: ChatModelPick?
+    private let folder: URL?
+    /// something a phone shows changed: a chat was made, renamed, deleted or made current, a line or a card changed
+    var onChanged: (() -> Void)?
 
-    private struct Saved: Codable {
-        var chats: [ChatRecord]
-        var since: Date
-        var mission: String?
-        var live: ChatRecord? = nil
-        var currentTitleOverride: String? = nil
+    private struct State: Codable {
+        var version = 1
+        var current: String?
+        var lastModel: ChatModelPick?
+        /// the apps that waited in the version before this one were looked for (once)
+        var earlier: Bool?
     }
-
-    private struct LegacyMacLine: Decodable {
-        let id: String
-        let user: Bool
-        let text: String
-        let at: Date
-    }
+    private var earlierTaken = false
 
     private static var supportStores: [String: ChatStore] = [:]
 
-    /// One unified store per Application Support directory.
+    /// One store per Application Support directory.
     static func forSupport(_ support: URL) -> ChatStore {
         let key = support.standardizedFileURL.path
         if let existing = supportStores[key] { return existing }
@@ -102,507 +162,246 @@ final class ChatStore: ObservableObject {
         return store
     }
 
-    static var shared: ChatStore {
-        forSupport(AgentIsolation.effectiveSupportDirectory())
+    static var shared: ChatStore { forSupport(AgentIsolation.effectiveSupportDirectory()) }
+
+    private static func coder() -> (JSONEncoder, JSONDecoder) {
+        let e = JSONEncoder(), d = JSONDecoder()
+        e.dateEncodingStrategy = .secondsSince1970
+        d.dateDecodingStrategy = .secondsSince1970
+        e.outputFormatting = [.sortedKeys]
+        return (e, d)
     }
 
-    init(folder: URL?) {
-        let unifiedFile = folder?.appendingPathComponent("chats.json")
-        self.file = unifiedFile
-        guard let folder, let unifiedFile else { return }
-
-        if FileManager.default.fileExists(atPath: unifiedFile.path) {
-            if let data = try? Data(contentsOf: unifiedFile),
-               let saved = try? JSONDecoder().decode(Saved.self, from: data) {
-                chats = Self.sortChronologically(saved.chats)
-                since = saved.since
-                mission = saved.mission
-                live = saved.live
-                currentTitleOverride = saved.currentTitleOverride
-                restoredLiveLines = saved.live?.lines ?? []
-            }
-            return
+    /// `folder`: the app's support folder (nil: kept in memory).
+    init(folder support: URL?) {
+        folder = support?.appendingPathComponent("chats", isDirectory: true)
+        guard support != nil, let folder else { return }
+        let fm = FileManager.default
+        let (_, decoder) = Self.coder()
+        for name in (try? fm.contentsOfDirectory(atPath: folder.path)) ?? [] where name.hasSuffix(".json") && name != "state.json" {
+            guard let data = try? Data(contentsOf: folder.appendingPathComponent(name)),
+                  let file = try? decoder.decode(ChatFile.self, from: data),
+                  file.id + ".json" == name, Self.validID(file.id) else { continue }
+            files[file.id] = file
         }
-
-        migrateLegacyStores(in: folder)
+        let stateFile = folder.appendingPathComponent("state.json")
+        if let data = try? Data(contentsOf: stateFile), let state = try? decoder.decode(State.self, from: data) {
+            lastModel = state.lastModel
+            earlierTaken = state.earlier == true
+            if let id = state.current, Self.validID(id) {
+                // (a chat in which nothing was said yet has no file, but may have a folder: it is the same chat)
+                if files[id] == nil { files[id] = ChatFile(id: id, started: Date(), updated: Date(), model: lastModel) }
+                currentID = id
+            }
+        }
+        // (nothing is written here: reading the chats leaves a Mac where nothing was said as it was, which is how
+        // setup knows a first launch)
+        since = Date()
+        publish()
     }
 
     /// For the preview: made-up chats, kept in memory.
     init(preview chats: [ChatRecord], since: Date = .distantPast) {
-        self.file = nil
-        self.chats = Self.sortChronologically(chats)
+        folder = nil
+        for record in chats {
+            let id = record.id.uuidString.lowercased()
+            files[id] = ChatFile(id: id, title: record.title, titled: true, started: record.started, updated: record.ended,
+                                 mission: record.mission,
+                                 lines: record.lines.enumerated().map { i, l in
+                                     ChatFile.Line(id: l.lineID ?? "\(id)-\(i)", user: l.user, text: l.text,
+                                                   at: l.at ?? record.started.addingTimeInterval(Double(i)), saidAt: l.saidAt)
+                                 })
+        }
         self.since = since
+        publish()
     }
 
-    // MARK: - Migration
+    /// 36 characters, lowercase: a UUID as this store and a phone write it.
+    static func validID(_ id: String) -> Bool {
+        id.count == 36 && id == id.lowercased() && UUID(uuidString: id) != nil
+    }
 
-    private func migrateLegacyStores(in support: URL) {
-        let fm = FileManager.default
-        var foundLegacy = false
-        var legacySinces: [Date] = []
-        var importedRecords: [ChatRecord] = []
-        var liveCandidates: [(record: ChatRecord, since: Date, mission: String?)] = []
+    static func newID() -> String { UUID().uuidString.lowercased() }
 
-        func ingestSaved(at url: URL) {
-            guard fm.fileExists(atPath: url.path) else { return }
-            foundLegacy = true
-            guard let data = try? Data(contentsOf: url),
-                  let saved = try? JSONDecoder().decode(Saved.self, from: data) else {
-                return
-            }
-            legacySinces.append(saved.since)
-            importedRecords.append(contentsOf: saved.chats)
-            if let legacyLive = saved.live, Self.hasMeaningfulLines(legacyLive.lines) {
-                liveCandidates.append((legacyLive, saved.since, saved.mission))
-            }
+    /// The folder that holds this chat's own files (nil: kept in memory, or not a chat's id). It is the chat's for
+    /// as long as the chat is, and goes when the chat is deleted.
+    func folder(of id: String) -> URL? {
+        guard let folder, Self.validID(id) else { return nil }
+        return folder.appendingPathComponent(id, isDirectory: true)
+    }
+
+    /// Where every chat keeps its records and its files (nil: kept in memory).
+    var chatsFolder: URL? { folder }
+
+    // MARK: reading
+
+    var current: ChatFile? { currentID.flatMap { files[$0] } }
+
+    func file(_ id: String) -> ChatFile? { files[id] }
+
+    /// Every chat, newest first: what a phone's list shows.
+    var newestFirst: [ChatFile] {
+        files.values.sorted { a, b in a.updated != b.updated ? a.updated > b.updated : a.id < b.id }
+    }
+
+    /// The model that answers the current chat (nil: as this Mac was set up, nothing picked yet).
+    var currentModel: ChatModelPick? { current?.model ?? (currentID == nil ? lastModel : nil) }
+
+    /// the model a new chat starts on
+    var modelForNewChat: ChatModelPick? { lastModel }
+
+    // MARK: the current chat's words and every chat's cards
+
+    /// The engine's lines of the chat it holds. Lines only grow, and one that was written keeps its words; the one
+    /// exception is a message the model never got, which the engine takes back from the end.
+    func setLines(_ lines: [ChatFile.Line], chat id: String) {
+        guard var file = files[id] else { return }
+        var kept = lines
+        // what was written stays as written (a card under a line may still come and go)
+        for i in kept.indices where i < file.lines.count && file.lines[i].id == kept[i].id {
+            kept[i].text = file.lines[i].text
+            kept[i].at = file.lines[i].at
         }
+        guard kept != file.lines else { return }
+        let grew = kept.count != file.lines.count || zip(kept, file.lines).contains { $0.id != $1.id }
+        file.lines = kept
+        if grew { file.updated = max(Date(), file.updated) }
+        if !file.titled { file.title = Self.title(for: file) }
+        files[id] = file
+        write(file)
+        publish()
+        onChanged?()
+    }
 
-        let phonesDir = support.appendingPathComponent("phones", isDirectory: true)
-        if let entries = try? fm.contentsOfDirectory(atPath: phonesDir.path) {
-            for entry in entries.sorted() where !entry.hasPrefix(".") && entry != "emulator-socks" {
-                let candidate = phonesDir
-                    .appendingPathComponent(entry, isDirectory: true)
-                    .appendingPathComponent("chats.json")
-                ingestSaved(at: candidate)
-            }
-        }
+    func setCards(_ cards: [ChatFile.Card], chat id: String) {
+        guard var file = files[id], file.cards != cards else { return }
+        file.cards = cards
+        file.cardsRev += 1
+        file.updated = max(Date(), file.updated)
+        files[id] = file
+        write(file)
+        publish()
+        onChanged?()
+    }
 
-        ingestSaved(at: support.appendingPathComponent("mac-chat/chats.json"))
+    // MARK: new, reopen, rename, delete
 
-        let macCurrentURL = support.appendingPathComponent("mac-chat/current-chat.json")
-        if fm.fileExists(atPath: macCurrentURL.path) {
-            foundLegacy = true
-            if let data = try? Data(contentsOf: macCurrentURL),
-               let rawLines = try? JSONDecoder().decode([LegacyMacLine].self, from: data) {
-                let nonEmpty = rawLines.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-                if let first = nonEmpty.first, let last = nonEmpty.last {
-                    let savedLines = nonEmpty.map {
-                        SavedLine(user: $0.user, text: $0.text, at: $0.at, sourceKey: "mac", lineID: $0.id)
-                    }
-                    let firstText = (savedLines.first(where: \.user) ?? savedLines[0]).text
-                    let record = ChatRecord(
-                        id: UUID(),
-                        title: Self.title(firstText),
-                        started: first.at,
-                        ended: last.at,
-                        lines: savedLines,
-                        mission: nil
-                    )
-                    liveCandidates.append((record, .distantPast, nil))
-                }
-            }
-        }
-
-        guard foundLegacy else { return }
-
-        var dedupedChats = Self.deduplicateRecords(importedRecords)
-        let savedSignatures = Set(dedupedChats.map { Self.contentSignature($0.lines) })
-        let savedIDs = Set(dedupedChats.map(\.id))
-
-        var distinctLive: [(record: ChatRecord, since: Date, mission: String?)] = []
-        var seenLiveSignatures = Set<String>()
-        var seenLiveIDs = Set<UUID>()
-        let sortedLive = liveCandidates.sorted { a, b in
-            if a.record.ended != b.record.ended { return a.record.ended > b.record.ended }
-            if a.record.started != b.record.started { return a.record.started > b.record.started }
-            return a.record.id.uuidString < b.record.id.uuidString
-        }
-        for candidate in sortedLive {
-            let sig = Self.contentSignature(candidate.record.lines)
-            guard !sig.isEmpty else { continue }
-            guard !savedIDs.contains(candidate.record.id), !savedSignatures.contains(sig) else { continue }
-            guard !seenLiveIDs.contains(candidate.record.id), !seenLiveSignatures.contains(sig) else { continue }
-            seenLiveIDs.insert(candidate.record.id)
-            seenLiveSignatures.insert(sig)
-            distinctLive.append(candidate)
-        }
-
-        if let newest = distinctLive.first {
-            live = newest.record
-            restoredLiveLines = newest.record.lines
-            mission = newest.mission ?? newest.record.mission
-            if distinctLive.count > 1 {
-                dedupedChats.append(contentsOf: distinctLive.dropFirst().map(\.record))
-                dedupedChats = Self.deduplicateRecords(dedupedChats)
-            }
-        }
-
-        chats = Self.sortChronologically(dedupedChats)
-
+    /// A new chat becomes the current one, on the model last picked. The one that was current is kept (one in
+    /// which nothing was said is not).
+    @discardableResult
+    func newChat(id: String? = nil) -> String {
+        leaveCurrent()
         let now = Date()
-        let maxLegacySince = legacySinces.filter { $0 > .distantPast && $0 <= now }.max()
-        if let maxLegacySince {
-            since = maxLegacySince
-        } else if let latestEnded = chats.map(\.ended).filter({ $0 <= now }).max() {
-            since = latestEnded
-        } else {
-            since = .distantPast
-        }
-
-        save()
+        let made = ChatFile(id: id.flatMap { Self.validID($0) && files[$0] == nil ? $0 : nil } ?? Self.newID(),
+                            started: now, updated: now, model: lastModel)
+        files[made.id] = made
+        currentID = made.id
+        since = now
+        // (written with its first words, a card or a mission: an empty chat leaves no file)
+        saveState()
+        publish()
+        // a phone that follows the current chat shows the new one
+        onChanged?()
+        return made.id
     }
 
-    // MARK: - Live Multi-Source Sync
-
-    /// Synchronizes live lines from one named source (`"mac"`, `"emulator"`, `"physical:<key>"`, etc.)
-    /// into the single unified `live` conversation and persists to `<support>/chats.json`.
-    func syncSource(
-        key: String,
-        lines raw: [UnifiedChatSourceLine],
-        missionTitleResolver: ((String) -> String?)? = nil
-    ) {
-        let filtered = raw.filter {
-            $0.at >= since && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }
-        if sourceLines[key] == filtered && !(filtered.isEmpty && live == nil) {
-            // Fast path when this source is unchanged; still allow initial sync if needed.
-            if sourceLines[key] != nil { return }
-        }
-        let emptied = filtered.isEmpty && !(sourceLines[key] ?? []).isEmpty
-        sourceLines[key] = filtered
-        // its only words were taken back unsent: nothing of this chat was said
-        if emptied, live != nil, combinedLiveLines().lines.isEmpty {
-            live = nil
-            save()
-            return
-        }
-        recomputeLive(missionTitleResolver: missionTitleResolver)
-    }
-
-    /// Legacy convenience wrapper syncing a single untagged source into the unified live conversation.
-    func syncLive(lines raw: [(user: Bool, text: String, at: Date)]) {
-        let mapped = raw.enumerated().map { idx, entry in
-            UnifiedChatSourceLine(
-                id: "default-\(idx)-\(entry.at.timeIntervalSince1970)",
-                user: entry.user,
-                text: entry.text,
-                at: entry.at,
-                sourceKey: "default"
-            )
-        }
-        syncSource(key: "default", lines: mapped)
-    }
-
-    /// Read-only snapshot of the chronologically merged live lines across all active sources since `since`.
-    var unifiedLiveLines: [SavedLine] {
-        combinedLiveLines().lines
-    }
-
-    private func recomputeLive(missionTitleResolver: ((String) -> String?)? = nil) {
-        let combined = combinedLiveLines()
-        guard !combined.lines.isEmpty,
-              let first = combined.lines.first(where: \.user) ?? combined.lines.first else {
-            return
-        }
-        let resolvedTitle = currentTitleOverride
-            ?? mission.flatMap { missionTitleResolver?($0) }
-            ?? Self.title(first.text)
-        let started = combined.started ?? Date()
-        let ended = combined.ended ?? started
-        let updated = ChatRecord(
-            id: live?.id ?? UUID(),
-            title: resolvedTitle,
-            started: started,
-            ended: ended,
-            lines: combined.lines,
-            mission: mission
-        )
-        guard updated != live else { return }
-        live = updated
-        save()
-    }
-
-    private func combinedLiveLines() -> (lines: [SavedLine], started: Date?, ended: Date?) {
-        var seenSourceLineKeys = Set<String>()
-        var activeLines: [UnifiedChatSourceLine] = []
-        for sourceKey in sourceLines.keys.sorted() {
-            for line in sourceLines[sourceKey] ?? [] {
-                guard line.at >= since else { continue }
-                guard !line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
-                let dedupKey = "\(line.sourceKey)::\(line.id)"
-                if seenSourceLineKeys.insert(dedupKey).inserted {
-                    activeLines.append(line)
-                }
-            }
-        }
-
-        let distantPastLines = activeLines.filter { $0.at == .distantPast }
-        let timestampedLines = activeLines
-            .filter { $0.at > .distantPast }
-            .sorted {
-                if $0.at != $1.at { return $0.at < $1.at }
-                if $0.sourceKey != $1.sourceKey { return $0.sourceKey < $1.sourceKey }
-                return $0.id < $1.id
-            }
-
-        var result = restoredLiveLines
-        if !distantPastLines.isEmpty {
-            let incomingPast = distantPastLines.map {
-                SavedLine(user: $0.user, text: $0.text, at: nil, sourceKey: $0.sourceKey, lineID: $0.id, saidAt: $0.saidAt)
-            }
-            result = Self.mergeLines(base: result, incoming: incomingPast)
-        }
-
-        // If a reopened chat was also loaded into MacChat (`sourceKey == "mac"` via `MacChat.resume`),
-        // strip the matching leading reopened block from `"mac"` so reopened lines are not duplicated.
-        var filteredTimestamped = timestampedLines
-        if reopenedLineCount > 0, restoredLiveLines.count >= reopenedLineCount {
-            let reopenedBlock = Array(restoredLiveLines.prefix(reopenedLineCount))
-            let macTimestamped = filteredTimestamped.filter { $0.sourceKey == "mac" }
-            if macTimestamped.count >= reopenedBlock.count,
-               zip(macTimestamped.prefix(reopenedBlock.count), reopenedBlock).allSatisfy({
-                   $0.user == $1.user && $0.text == $1.text
-               }) {
-                let replayedIDs = Set(macTimestamped.prefix(reopenedBlock.count).map(\.id))
-                filteredTimestamped.removeAll { $0.sourceKey == "mac" && replayedIDs.contains($0.id) }
-            }
-        }
-
-        var existingIDs = Set(result.compactMap(\.lineID))
-        var legacyIndicesBySig: [String: [Int]] = [:]
-        for (idx, line) in result.enumerated() where line.lineID == nil {
-            let sig = "\(line.user ? "U" : "A"):\(line.text)"
-            legacyIndicesBySig[sig, default: []].append(idx)
-        }
-
-        for line in filteredTimestamped {
-            if existingIDs.contains(line.id) {
-                continue
-            }
-            let sig = "\(line.user ? "U" : "A"):\(line.text)"
-            if var indices = legacyIndicesBySig[sig], !indices.isEmpty {
-                let matchIdx = indices.removeFirst()
-                legacyIndicesBySig[sig] = indices
-                result[matchIdx].lineID = line.id
-                result[matchIdx].saidAt = SavedLine.firstSaid(result[matchIdx].said, line.saidAt)
-                if result[matchIdx].at == nil { result[matchIdx].at = line.at }
-                if result[matchIdx].sourceKey == nil { result[matchIdx].sourceKey = line.sourceKey }
-                existingIDs.insert(line.id)
-                continue
-            }
-            existingIDs.insert(line.id)
-            result.append(SavedLine(
-                user: line.user,
-                text: line.text,
-                at: line.at,
-                sourceKey: line.sourceKey,
-                lineID: line.id,
-                saidAt: line.saidAt
-            ))
-        }
-
-        let withoutAt = result.filter { $0.at == nil }
-        let withAt = result.filter { $0.at != nil }.sorted { ($0.at ?? .distantPast) < ($1.at ?? .distantPast) }
-        let finalLines = withoutAt + withAt
-
-        let started = live?.started ?? filteredTimestamped.first?.at ?? timestampedLines.first?.at
-        let ended = filteredTimestamped.last?.at ?? live?.ended
-        return (finalLines, started, ended)
-    }
-
-    // MARK: - Archive / Reopen / Rename / Delete
-
-    /// Archives the current unified chat under its title (if non-empty) and starts a fresh empty chat.
-    func newChat(fromLines rawLines: [SavedLine], startedAt: Date? = nil, missionTitle: String? = nil) {
-        let nonEmptyIncoming = rawLines.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        let combinedCurrent = combinedLiveLines()
-        let baseLines = combinedCurrent.lines.isEmpty ? (live?.lines ?? []) : combinedCurrent.lines
-        let merged = Self.mergeArchiveLines(base: baseLines, incoming: nonEmptyIncoming)
-
-        if let first = merged.first(where: \.user) ?? merged.first {
-            let title = currentTitleOverride ?? missionTitle ?? Self.title(first.text)
-            let fallbackStart = startedAt == .distantPast ? Date() : startedAt
-            let started = live?.started ?? combinedCurrent.started ?? fallbackStart ?? Date()
-            let ended = Date()
-            let record = ChatRecord(
-                id: UUID(),
-                title: title,
-                started: started,
-                ended: ended,
-                lines: merged,
-                mission: mission
-            )
-            chats.insert(record, at: 0)
-            chats = Self.sortChronologically(chats)
-        }
-        resetActiveState(since: Date())
-        save()
-    }
-
-    /// Archives the currently tracked live conversation (for callers outside SwiftUI views) and starts fresh.
-    func newChatFromLive(missionTitle: String? = nil) {
-        let combined = combinedLiveLines()
-        newChat(fromLines: combined.lines, startedAt: combined.started, missionTitle: missionTitle)
-    }
-
-    /// Reopens an archived chat as the active current chat (removing it from the saved list).
-    func reopen(_ id: UUID, missionTitle: String? = nil) -> ChatRecord? {
-        guard let i = chats.firstIndex(where: { $0.id == id }) else { return nil }
-        let record = chats.remove(at: i)
+    @discardableResult
+    func makeCurrent(_ id: String) -> ChatFile? {
+        guard let file = files[id] else { return nil }
+        guard id != currentID else { return file }
+        leaveCurrent()
+        currentID = id
         since = Date()
-        mission = record.mission
-        let defaultTitle: String = {
-            if let missionTitle { return missionTitle }
-            if let first = record.lines.first(where: \.user) ?? record.lines.first {
-                return Self.title(first.text)
-            }
-            return record.title
-        }()
-        currentTitleOverride = (record.title != defaultTitle && !record.title.isEmpty) ? record.title : nil
-        live = record
-        restoredLiveLines = record.lines
-        reopenedLineCount = record.lines.count
-        sourceLines.removeAll()
-        save()
-        return record
+        saveState()
+        publish()
+        onChanged?()
+        return file
+    }
+
+    private func leaveCurrent() {
+        guard let id = currentID, let file = files[id], file.empty else { return }
+        files[id] = nil
+        remove(id)
     }
 
     /// The current chat takes on a mission.
     func takeOn(_ missionID: String, missionTitle: String? = nil) {
-        mission = missionID
-        if var active = live {
-            active.mission = missionID
-            if currentTitleOverride == nil, let missionTitle, !missionTitle.isEmpty {
-                active.title = missionTitle
-            }
-            live = active
-        }
-        save()
+        let id = currentID ?? newChat()
+        guard var file = files[id] else { return }
+        file.mission = missionID
+        if !file.titled, let missionTitle, !missionTitle.isEmpty { file.title = missionTitle }
+        files[id] = file
+        write(file)
+        publish()
+        onChanged?()
     }
 
-    func rename(_ id: UUID, to title: String) {
-        let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty, let i = chats.firstIndex(where: { $0.id == id }) else { return }
-        chats[i].title = t
-        save()
-    }
+    func rename(_ id: UUID, to title: String) { rename(id.uuidString.lowercased(), to: title) }
 
-    /// Renames the currently active chat (persisting across relaunches and archiving).
+    /// Renames the current chat.
     func renameCurrent(to title: String) {
+        let id = currentID ?? newChat()
+        rename(id, to: title)
+    }
+
+    private func rename(_ id: String, to title: String) {
         let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty else { return }
-        currentTitleOverride = t
-        if var active = live {
-            active.title = t
-            live = active
-        }
-        save()
+        guard !t.isEmpty, var file = files[id] else { return }
+        file.title = t
+        file.titled = true
+        files[id] = file
+        write(file)
+        publish()
+        onChanged?()
     }
 
-    func delete(_ id: UUID) {
-        chats.removeAll { $0.id == id }
-        save()
-    }
+    func delete(_ id: UUID) { delete(id.uuidString.lowercased()) }
 
-    /// Deletes/discards the currently active chat WITHOUT archiving it to saved history.
+    /// Deletes the current chat. The next words start a new one.
     func deleteCurrent() {
-        resetActiveState(since: Date())
-        save()
+        guard let id = currentID else { return }
+        delete(id)
     }
 
-    private func resetActiveState(since newSince: Date) {
-        live = nil
-        restoredLiveLines = []
-        reopenedLineCount = 0
-        sourceLines.removeAll()
-        currentTitleOverride = nil
-        mission = nil
-        since = newSince
+    private func delete(_ id: String) {
+        guard files[id] != nil else { return }
+        files[id] = nil
+        remove(id)
+        if currentID == id {
+            currentID = nil
+            since = Date()
+            saveState()
+        }
+        publish()
+        onChanged?()
     }
 
-    // MARK: - Helpers
-
-    /// Merges base lines with incoming lines without duplicating overlapping prefixes/suffixes.
-    static func mergeLines(base: [SavedLine], incoming: [SavedLine]) -> [SavedLine] {
-        guard !base.isEmpty else { return incoming }
-        guard !incoming.isEmpty else { return base }
-        if incoming.count >= base.count,
-           zip(incoming.prefix(base.count), base).allSatisfy({ $0.matchesContent($1) }) {
-            let enrichedPrefix = zip(base, incoming.prefix(base.count)).map { b, inc in
-                SavedLine(
-                    user: b.user,
-                    text: b.text,
-                    at: inc.at ?? b.at,
-                    sourceKey: inc.sourceKey ?? b.sourceKey,
-                    lineID: inc.lineID ?? b.lineID,
-                    saidAt: SavedLine.firstSaid(b.said, inc.said)
-                )
-            }
-            return enrichedPrefix + incoming.dropFirst(base.count)
-        }
-        if base.count >= incoming.count,
-           zip(base.prefix(incoming.count), incoming).allSatisfy({ $0.matchesContent($1) }) {
-            return base
-        }
-        let maxOverlap = min(base.count, incoming.count)
-        for overlap in stride(from: maxOverlap, through: 1, by: -1) {
-            if zip(base.suffix(overlap), incoming.prefix(overlap)).allSatisfy({ $0.matchesContent($1) }) {
-                return base + incoming.dropFirst(overlap)
-            }
-        }
-        return base + incoming
+    /// A chat nobody picked a model for keeps the one that answers its first line: a later sign-in or sign-out never
+    /// moves its words to the other model; only the owner's pick changes it. The first such model is also the one a
+    /// new chat starts on, until the owner picks.
+    func fix(_ model: ChatModelPick, chat id: String) {
+        guard var file = files[id], file.model == nil else { return }
+        file.model = model
+        files[id] = file
+        // (an empty chat is written with its first line)
+        if !file.empty { write(file) }
+        if lastModel == nil { lastModel = model; saveState() }
     }
 
-    /// Merges multi-source/UI archive lines against `base`, preventing duplication by `lineID`,
-    /// `"persisted-..."` UI prefixes, or un-ID'd legacy content entries while preserving chronological order.
-    static func mergeArchiveLines(base: [SavedLine], incoming: [SavedLine]) -> [SavedLine] {
-        guard !base.isEmpty else { return incoming }
-        guard !incoming.isEmpty else { return base }
-        if incoming.allSatisfy({ $0.lineID == nil }) {
-            return mergeLines(base: base, incoming: incoming)
+    /// The owner picked who answers the current chat: it is this chat's from now on, and a new chat starts on it.
+    func setModel(_ pick: ChatModelPick) {
+        lastModel = pick
+        if let id = currentID, var file = files[id], file.model != pick {
+            file.model = pick
+            files[id] = file
+            if !file.empty { write(file) }
         }
-
-        var result = base
-        var knownIDs = Set(result.compactMap(\.lineID))
-        var availableByContent: [String: Int] = [:]
-        var unIDdIndicesByContent: [String: [Int]] = [:]
-        for (idx, line) in result.enumerated() {
-            let sig = "\(line.user ? "U" : "A"):\(line.text)"
-            availableByContent[sig, default: 0] += 1
-            if line.lineID == nil {
-                unIDdIndicesByContent[sig, default: []].append(idx)
-            }
-        }
-
-        for line in incoming {
-            let sig = "\(line.user ? "U" : "A"):\(line.text)"
-            if let id = line.lineID {
-                if knownIDs.contains(id) {
-                    continue
-                }
-                if id.hasPrefix("persisted-") {
-                    if let count = availableByContent[sig], count > 0 {
-                        availableByContent[sig] = count - 1
-                        continue
-                    }
-                } else if var indices = unIDdIndicesByContent[sig], !indices.isEmpty {
-                    let matchIdx = indices.removeFirst()
-                    unIDdIndicesByContent[sig] = indices
-                    result[matchIdx].lineID = id
-                    result[matchIdx].saidAt = SavedLine.firstSaid(result[matchIdx].said, line.saidAt)
-                    if result[matchIdx].at == nil { result[matchIdx].at = line.at }
-                    if result[matchIdx].sourceKey == nil { result[matchIdx].sourceKey = line.sourceKey }
-                    knownIDs.insert(id)
-                    availableByContent[sig] = max(0, (availableByContent[sig] ?? 1) - 1)
-                    continue
-                }
-                knownIDs.insert(id)
-                availableByContent[sig, default: 0] += 1
-                result.append(line)
-            } else {
-                if let count = availableByContent[sig], count > 0 {
-                    availableByContent[sig] = count - 1
-                    continue
-                }
-                availableByContent[sig, default: 0] += 1
-                result.append(line)
-            }
-        }
-
-        let withoutAt = result.filter { $0.at == nil }
-        let withAt = result.filter { $0.at != nil }.sorted { ($0.at ?? .distantPast) < ($1.at ?? .distantPast) }
-        return withoutAt + withAt
+        saveState()
+        publish()
+        onChanged?()
     }
+
+    // MARK: helpers
 
     static func title(_ text: String) -> String {
         let words = text.split(separator: " ").prefix(7).joined(separator: " ")
@@ -610,98 +409,109 @@ final class ChatStore: ObservableObject {
         return trimmed.prefix(1).uppercased() + trimmed.dropFirst()
     }
 
-    private static func hasMeaningfulLines(_ lines: [SavedLine]) -> Bool {
-        lines.contains { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    private static func title(for file: ChatFile) -> String {
+        if file.mission != nil, file.title != "New chat" { return file.title }
+        guard let first = file.lines.first(where: \.user) ?? file.lines.first else { return file.title }
+        let made = title(first.text)
+        return made.isEmpty ? "New chat" : made
     }
 
-    private static func contentSignature(_ lines: [SavedLine]) -> String {
-        let meaningful = lines.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        guard !meaningful.isEmpty else { return "" }
-        return meaningful
-            .map { "\($0.user ? "U" : "A"):\($0.text.trimmingCharacters(in: .whitespacesAndNewlines))" }
-            .joined(separator: "\u{1E}")
+    static func record(_ file: ChatFile) -> ChatRecord {
+        ChatRecord(id: file.uuid, title: file.title, started: file.started, ended: file.updated,
+                   lines: file.lines.map { SavedLine(user: $0.user, text: $0.text, at: $0.at, lineID: $0.id, saidAt: $0.saidAt) },
+                   mission: file.mission)
     }
 
-    private static func deduplicateRecords(_ records: [ChatRecord]) -> [ChatRecord] {
-        var byID: [UUID: ChatRecord] = [:]
-        var sigToID: [String: UUID] = [:]
-        var orderedIDs: [UUID] = []
-
-        func customTitle(_ record: ChatRecord) -> String? {
-            let first = record.lines.first(where: \.user) ?? record.lines.first
-            let defaultTitle = first.map { Self.title($0.text) } ?? ""
-            return !record.title.isEmpty && record.title != defaultTitle ? record.title : nil
-        }
-
-        func isRicher(_ candidate: ChatRecord, than existing: ChatRecord) -> Bool {
-            if (candidate.mission != nil) != (existing.mission != nil) {
-                return candidate.mission != nil
-            }
-            let candCustomTitle = customTitle(candidate) != nil
-            let existCustomTitle = customTitle(existing) != nil
-            if candCustomTitle != existCustomTitle {
-                return candCustomTitle
-            }
-            if candidate.ended != existing.ended {
-                return candidate.ended > existing.ended
-            }
-            return candidate.lines.count > existing.lines.count
-        }
-
-        // Different legacy copies may each carry useful metadata. Choosing the copy
-        // with a mission must not discard the title its owner gave the other copy.
-        func merged(_ existing: ChatRecord, _ candidate: ChatRecord) -> ChatRecord {
-            let candidateWins = isRicher(candidate, than: existing)
-            let preferred = candidateWins ? candidate : existing
-            let other = candidateWins ? existing : candidate
-            return ChatRecord(
-                id: existing.id,
-                title: customTitle(preferred) ?? customTitle(other) ?? preferred.title,
-                started: min(existing.started, candidate.started),
-                ended: max(existing.ended, candidate.ended),
-                lines: preferred.lines,
-                mission: preferred.mission ?? other.mission
-            )
-        }
-
-        for record in records {
-            let sig = contentSignature(record.lines)
-            guard !sig.isEmpty else { continue }
-            if let existing = byID[record.id] {
-                byID[record.id] = merged(existing, record)
-                continue
-            }
-            if let existingID = sigToID[sig], let existing = byID[existingID] {
-                byID[existingID] = merged(existing, record)
-                continue
-            }
-            byID[record.id] = record
-            sigToID[sig] = record.id
-            orderedIDs.append(record.id)
-        }
-
-        return orderedIDs.compactMap { byID[$0] }
+    private func publish() {
+        let now = current
+        let others = newestFirst.filter { $0.id != currentID && !$0.empty }.map(Self.record)
+        if others != chats { chats = others }
+        let shown = now.flatMap { $0.lines.isEmpty ? nil : Self.record($0) }
+        if shown != live { live = shown }
+        if mission != now?.mission { mission = now?.mission }
+        let override = now.flatMap { $0.titled ? $0.title : nil }
+        if override != currentTitleOverride { currentTitleOverride = override }
     }
 
-    static func sortChronologically(_ records: [ChatRecord]) -> [ChatRecord] {
-        records.sorted { a, b in
-            if a.ended != b.ended { return a.ended > b.ended }
-            if a.started != b.started { return a.started > b.started }
-            return a.id.uuidString < b.id.uuidString
-        }
+    private func write(_ file: ChatFile) {
+        guard let folder else { return }
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try? Self.coder().0.encode(file).write(to: folder.appendingPathComponent(file.id + ".json"), options: .atomic)
     }
 
-    private func save() {
-        guard let file else { return }
-        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? JSONEncoder().encode(
-            Saved(
-                chats: chats,
-                since: since,
-                mission: mission,
-                live: live,
-                currentTitleOverride: currentTitleOverride
-            )
-        ).write(to: file, options: .atomic)
+    /// The chat's record and its own files go.
+    private func remove(_ id: String) {
+        guard let folder, Self.validID(id) else { return }
+        try? FileManager.default.removeItem(at: folder.appendingPathComponent(id + ".json"))
+        if let files = self.folder(of: id) { try? FileManager.default.removeItem(at: files) }
+    }
+
+    private func saveState() {
+        guard let folder else { return }
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try? Self.coder().0.encode(State(current: currentID, lastModel: lastModel, earlier: earlierTaken ? true : nil))
+            .write(to: folder.appendingPathComponent("state.json"), options: .atomic)
+    }
+
+    /// A checked app that waited to be installed, as the version before this one kept it.
+    private struct EarlierWaiting: Decodable {
+        var id: String, title: String, brief: String, name: String
+        var started: Date
+        var folder: String, built: String
+        var previewOnly: Bool?
+        /// the device it was for (nil: none was paired)
+        var phoneKey: String?
+    }
+
+    /// Looked for once, when this build first runs with Preview's key known: each app that waited for Preview in
+    /// the version before this one (in the Mac's own chat, or in Preview's, which the window showed whenever
+    /// Preview was paired) and whose checked file is still there waits again, as a card in a chat of its own. One
+    /// that was for a handset is not put into Preview. The old files are left where they are. True when such a
+    /// chat was made.
+    /// `previewKey`: Preview's key (nil: not known now; then only the Mac's own chat is read, and it is looked for
+    /// again at the next launch if Preview's chat may hold some).
+    @discardableResult
+    func takeEarlierBuilds(previewKey: String?) -> Bool {
+        guard let folder, !earlierTaken else { return false }
+        let support = folder.deletingLastPathComponent()
+        let fm = FileManager.default
+        var sources = [support.appendingPathComponent("mac-chat/waiting-builds.json")]
+        let previewFile = previewKey.flatMap { key -> URL? in
+            guard !key.isEmpty, !key.contains("/"), !key.hasPrefix(".") else { return nil }
+            return support.appendingPathComponent("phones/\(key)/typed-chat/waiting-builds.json")
+        }
+        if let previewFile { sources.append(previewFile) }
+        let phones = (try? fm.contentsOfDirectory(atPath: support.appendingPathComponent("phones").path)) ?? []
+        let unread = previewKey == nil && phones.contains {
+            fm.fileExists(atPath: support.appendingPathComponent("phones/\($0)/typed-chat/waiting-builds.json").path)
+        }
+        let known = Set(files.values.flatMap { $0.cards.map(\.id) })
+        var seen = Set<String>()
+        var cards: [ChatFile.Card] = []
+        for source in sources {
+            guard let data = try? Data(contentsOf: source),
+                  let waiting = try? JSONDecoder().decode([EarlierWaiting].self, from: data) else { continue }
+            for w in waiting where (w.phoneKey == nil || w.phoneKey == previewKey) && fm.fileExists(atPath: w.built)
+                && !known.contains(w.id) && seen.insert(w.id).inserted {
+                cards.append(ChatFile.Card(id: w.id, title: w.title, name: w.name, stage: "waiting", mission: w.previewOnly == true,
+                                           preview: .waiting, at: w.started, folder: w.folder, built: w.built, brief: w.brief))
+            }
+        }
+        if !unread { earlierTaken = true }
+        guard !cards.isEmpty else {
+            // (a Mac with no such file has nothing to remember: it is looked for again, and nothing is written)
+            if earlierTaken, sources.contains(where: { fm.fileExists(atPath: $0.path) }) { saveState() }
+            return false
+        }
+        let now = Date()
+        var file = ChatFile(id: Self.newID(), title: "Earlier builds", titled: true, started: now, updated: now)
+        file.cards = cards
+        file.cardsRev = 1
+        files[file.id] = file
+        write(file)
+        saveState()
+        publish()
+        onChanged?()
+        return true
     }
 }

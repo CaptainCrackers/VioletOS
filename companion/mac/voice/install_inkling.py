@@ -639,7 +639,9 @@ def main() -> int:
         return 1
     except Exception as exc:
         resumable = _has_partial_files(stage)
-        msg = f"Inkling installation failed: {exc}"
+        # Plain words for the row; the cause is for inkling-install.log.
+        msg = "Inkling could not be installed. Try again."
+        print(f"{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
         reporter.emit(
             phase="failed",
             title="Inkling installation failed",

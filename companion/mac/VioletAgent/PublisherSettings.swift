@@ -54,9 +54,9 @@ struct PublisherSettings: View {
                 Button("Show workspace usage") { run { try await model.publisher.usage() } }
                 TextField("Backend app key", text: $key)
                 TextField("Expected revision (optional)", text: $revision)
-                Button("Publish JavaScript module…") { pick = true }
+                Button("Publish JavaScript module") { pick = true }
                     .disabled(!validKey || !validRevision)
-                Button("Retire backend…", role: .destructive) { retire = true }.disabled(!validKey || !validRevision)
+                Button("Retire backend", role: .destructive) { retire = true }.disabled(!validKey || !validRevision)
                 if !message.isEmpty { Text(message).textSelection(.enabled) }
             }
             .disabled(busy || !model.publisherAvailable)

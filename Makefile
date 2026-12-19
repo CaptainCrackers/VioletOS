@@ -24,6 +24,12 @@ $(MUSL64):
 # supervisor, services and apps, with verified boot, in build/sel4/qemu-aarch64.
 qemu-image: setup $(MUSL64)
 	$(PYTHON) tools/build_sel4.py qemu
+# The OS image the Mac app bundles for its Preview phone: the qemu image with the
+# Studio look and Scrawl icons as the new-phone default (look.rs, EMULATOR_STUDIO_BASE),
+# in build/sel4/mac-emulator. Tests keep build/sel4/qemu-aarch64 and its classic look.
+.PHONY: mac-emulator-image
+mac-emulator-image: setup $(MUSL64)
+	VIOLET_EMULATOR_STUDIO_DEFAULT=1 $(PYTHON) tools/build_sel4.py qemu --out build/sel4/mac-emulator
 # The 32-bit (AArch32) QEMU system, build/sel4/qemu.
 qemu32-image: setup
 	$(PYTHON) tools/build_sel4.py qemu32

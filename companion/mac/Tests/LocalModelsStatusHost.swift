@@ -1,9 +1,17 @@
-// Compile alongside VioletAgent/LocalModelsStatus.swift and run the resulting host executable.
+// Compile alongside VioletAgent/LocalModelsStatus.swift and LocalModelRows.swift (the rows as the view draws them)
+// and run the resulting host executable.
 import Foundation
 
 @main
 enum LocalModelsStatusHost {
     static func main() throws {
+        testFailureKinds()
+        testMemoryAdviceIsTrueForThisMac()
+        testDiskAndOtherMessages()
+        testNoJargonReachesTheRows()
+        testTheAppsOwnSentencesAreKept()
+        testSpeechMemoryEvidence()
+        testResourceFailures()
         try testFullLocalStackRunning()
         try testVoiceDownloadAndStartupStages()
         try testBroModeAndConditionalVisibility()
@@ -13,6 +21,407 @@ enum LocalModelsStatusHost {
         try testHostMergeAndSummary()
         try testPurposeGrouping()
         print("LocalModelsStatus inventory, probes and state mappings passed")
+    }
+
+    private static func same<T: Equatable>(_ got: T, _ expected: T, _ what: String, line: UInt = #line) {
+        if got != expected { fatalError("line \(line): \(what)\n  expected: \(expected)\n  got:      \(got)") }
+    }
+
+    // MARK: failure messages
+
+    private static let metal = "Inkling ran out of GPU memory (Metal: Insufficient Memory)."
+    private static let node = "Violet Agent could not find Node.js on this Mac. Install the latest Violet Agent, then try again."
+    /// Causes as the servers, the probes and Python give them. None of this may reach a row or the status label.
+    private static let rawCauses = [
+        "Inkling server stopped (status 9)",
+        "Timed out waiting for 127.0.0.1:8080",
+        "<urlopen error [Errno 61] Connection refused>",
+        "Voice server stopped (status 1); see voice.log",
+        "native inference or tool protocol failed",
+        "'choices'",
+        "startup failed: RuntimeError; check Codex ChatGPT login",
+        metal,
+        "Violet cannot safely remove this model folder: /Users/me/Library/Application Support/Violet Agent/Inkling",
+        "connection refused",
+        "timed out",
+        "Local Inkling voice startup failed: FileNotFoundError. See voice.log.",
+        "Could not start shared voice models: The operation couldn’t be completed. (NSPOSIXErrorDomain error 2.)",
+    ]
+    private static let jargon = ["status ", "127.0.0.1", "Errno", ".log", "Metal", "/Users/", "Error", "Exception", "urlopen", "Codex", "'choices'"]
+
+    private static let bigConnected = LocalModelFailure.Mac(memoryGB: 64, floorGB: 32, chatGPTConnected: true)
+    private static let bigAlone = LocalModelFailure.Mac(memoryGB: 32, floorGB: 32, chatGPTConnected: false)
+    private static let smallConnected = LocalModelFailure.Mac(memoryGB: 16, floorGB: 32, chatGPTConnected: true)
+    private static let smallAlone = LocalModelFailure.Mac(memoryGB: 24, floorGB: 32, chatGPTConnected: false)
+
+    private static let noActions = LocalModelsViewActions(
+        onAction: { _ in }, onInstallModel: { _ in }, onInstallAll: {}, onCancelInstall: { _ in },
+        onResumeInstall: { _ in }, onRetryInstall: { _ in }, onStartModel: { _ in }, onRefresh: {})
+
+    /// The row an owner sees for `id` ("speech" for the five speech models), from the same code the view draws.
+    private static func face(_ id: String, _ input: LocalModelsInput, install: ModelInstallSnapshot = ModelInstallSnapshot()) -> ModelRowFace {
+        let rows = ModelRows.items(for: LocalModelInventory.build(input), installSnapshot: install)
+        guard let row = rows.first(where: { $0.id == id }) else { fatalError("no row \(id) in \(rows.map(\.id))") }
+        return row.face(noActions)
+    }
+
+    private static func installed(_ mac: LocalModelFailure.Mac = bigConnected) -> LocalModelsInput {
+        var input = LocalModelsInput()
+        input.inkling.checkpointInstalled = true
+        input.inkling.runtimeInstalled = true
+        input.speech.environmentInstalled = true
+        input.speech.modelsDownloaded = true
+        input.mac = mac
+        return input
+    }
+
+    private static func failedInstall(_ said: String) -> ModelInstallSnapshot {
+        var snapshot = ModelInstallSnapshot()
+        for id in ModelInstallUnit.allCases.flatMap(\.modelIDs) {
+            snapshot.byModelID[id] = ModelInstallState(modelID: id, phase: .failed(said), errorMessage: said, canRetry: true)
+        }
+        return snapshot
+    }
+
+    private static func testFailureKinds() {
+        for phrase in LocalModelFailure.memoryPhrases {
+            same(LocalModelFailure.kind("worker: \(phrase.uppercased()) at step 3"), .memory, phrase)
+        }
+        for phrase in LocalModelFailure.diskPhrases {
+            same(LocalModelFailure.kind("write failed: \(phrase.uppercased())"), .disk, phrase)
+        }
+        same(LocalModelFailure.memoryPhrases.count, 7, "the memory phrases")
+        same(LocalModelFailure.diskPhrases.count, 7, "the disk phrases")
+        // A generic load failure is not evidence of low memory or a full disk.
+        for other in ["model failed to load", "connection refused", "memory", "disk", "space", ""] {
+            same(LocalModelFailure.kind(other), .other, other)
+        }
+        same(LocalModelFailure.kind(metal), .memory, "the Metal error")
+        same(LocalModelFailure.kind("[Errno 28] No space left on device"), .disk, "errno 28")
+    }
+
+    /// Memory advice has to be true for this Mac: no "quit other apps" below the floor, and ChatGPT only
+    /// as something to use when it is connected.
+    private static func testMemoryAdviceIsTrueForThisMac() {
+        let advice = " Local chat and voice need both models. Quit other apps and retry, "
+        let small16 = "This Mac does not have enough memory for the local models: it has 16 GB and they need 32 GB."
+        let small24 = "This Mac does not have enough memory for the local models: it has 24 GB and they need 32 GB."
+        let cases: [(LocalModelFailure.Mac, (String) -> String, (String, String) -> String)] = [
+            (bigConnected,
+             { "There wasn’t enough memory to run \($0)." + advice + "or use ChatGPT for text chat." },
+             { "\($0) ran out of memory while \($1) was running." + advice + "or use ChatGPT for text chat." }),
+            (bigAlone,
+             { "There wasn’t enough memory to run \($0)." + advice + "or connect ChatGPT in Settings." },
+             { "\($0) ran out of memory while \($1) was running." + advice + "or connect ChatGPT in Settings." }),
+            (smallConnected, { _ in small16 + " Use ChatGPT here." }, { _, _ in small16 + " Use ChatGPT here." }),
+            (smallAlone, { _ in small24 + " Connect ChatGPT in Settings to chat here." },
+             { _, _ in small24 + " Connect ChatGPT in Settings to chat here." }),
+        ]
+        for (mac, alone, alongside) in cases {
+            same(LocalModelFailure.message(.memory, modelName: "Inkling", mac: mac), alone("Inkling"), "\(mac)")
+            same(LocalModelFailure.message(.memory, modelName: "Speech", alongside: "Inkling", mac: mac), alongside("Speech", "Inkling"), "\(mac)")
+
+            // Inkling's row, alone and with Speech loaded beside it.
+            var input = installed(mac)
+            input.inkling.lastError = metal
+            same(face("inkling-llm", input).line, alone("Inkling"), "Inkling alone, \(mac)")
+            input.speech.daemonRunning = true
+            same(face("inkling-llm", input).line, alongside("Inkling", "Speech"), "Inkling beside Speech, \(mac)")
+            // the voice server's code says the same without any text
+            input.inkling.lastError = nil
+            input.inkling.failure = .memory
+            same(face("inkling-llm", input).line, alongside("Inkling", "Speech"), "Inkling by its code, \(mac)")
+
+            // Speech's row, alone and with Inkling running beside it.
+            input = installed(mac)
+            input.speech.startupError = "Speech ran out of memory."
+            same(face("speech", input).line, alone("Speech"), "Speech alone, \(mac)")
+            input.inkling.ready = true
+            same(face("speech", input).line, alongside("Speech", "Inkling"), "Speech beside Inkling, \(mac)")
+
+            for line in [alone("Inkling"), alongside("Speech", "Inkling")] {
+                same(line.contains("Quit other apps"), !mac.belowFloor, "quit other apps only where it can help: \(line)")
+                same(line.contains("retry"), !mac.belowFloor, "no retry advice below the floor: \(line)")
+                same(line.contains("use ChatGPT") || line.contains("Use ChatGPT"), mac.chatGPTConnected, "ChatGPT is offered for use only when connected: \(line)")
+            }
+        }
+        // The floor is the caller's to give. With none known, nothing is claimed about this Mac's size.
+        let unknown = LocalModelFailure.Mac(memoryGB: 8, floorGB: 0, chatGPTConnected: false)
+        same(unknown.belowFloor, false, "no floor known")
+        same(LocalModelFailure.Mac(memoryGB: 32, floorGB: 32).belowFloor, false, "at the floor")
+        same(LocalModelFailure.Mac(memoryGB: 31, floorGB: 32).belowFloor, true, "just below it")
+    }
+
+    /// The four shapes (memory, memory alongside, disk, other) on both rows, and the short line for the status label.
+    private static func testDiskAndOtherMessages() {
+        same(LocalModelFailure.message(.disk, modelName: "Inkling"), "Inkling needs more free disk space. Free space on this Mac, then retry.", "disk")
+        same(LocalModelFailure.message(.other, modelName: "Inkling"), "Inkling did not start. Try again.", "other")
+        same(LocalModelFailure.message("connection refused", modelName: "Inkling"), "Inkling did not start. Try again.", "a cause is never returned")
+        same(LocalModelFailure.headline(.memory, modelName: "Inkling"), "Inkling ran out of memory.", "status label")
+        same(LocalModelFailure.headline(.disk, modelName: "Inkling"), "Inkling needs more free disk space.", "status label")
+        same(LocalModelFailure.headline(.other, modelName: "Inkling"), "Inkling did not start.", "status label")
+
+        var input = installed()
+        input.inkling.lastError = "OSError: [Errno 28] No space left on device"
+        same(face("inkling-llm", input).line, "Inkling needs more free disk space. Free space on this Mac, then retry.", "Inkling, disk")
+        input = installed()
+        input.speech.startupError = "No space left on device"
+        same(face("speech", input).line, "Speech needs more free disk space. Free space on this Mac, then retry.", "Speech, disk")
+        input = installed()
+        input.speech.setupError = "Not enough free disk space to download voice models. Free up space and retry."
+        same(face("speech", input).line, "Speech needs more free disk space. Free space on this Mac, then retry.", "Speech install, disk")
+    }
+
+    /// No exception class, errno, port, status code, path or log file name reaches a row or the status label.
+    private static func testNoJargonReachesTheRows() {
+        let memoryLine = { (name: String) in
+            "There wasn’t enough memory to run \(name). Local chat and voice need both models. Quit other apps and retry, or use ChatGPT for text chat."
+        }
+        for raw in rawCauses {
+            let memory = raw == metal
+            var lines: [String] = []
+
+            // Inkling's row: by the server's own last error, with nothing known and with the installer saying "ready to start".
+            var input = installed()
+            input.inkling.lastError = raw
+            let ready = ModelInstallSnapshot(byModelID: ["inkling-llm": ModelInstallState(modelID: "inkling-llm", phase: .readyToStart)])
+            for install in [ModelInstallSnapshot(), ready] {
+                let row = face("inkling-llm", input, install: install)
+                same(row.line, memory ? memoryLine("Inkling") : "Inkling did not start. Try again.", "Inkling row for \(raw)")
+                same(row.lineIsProblem, true, "it reads as a problem")
+                same(row.spoken, "Did not start", "VoiceOver")
+                same(row.button?.title, "Retry", "the row offers Retry")
+                lines.append(row.line ?? "")
+            }
+            lines.append(LocalModelFailure.headline(LocalModelFailure.kind(raw), modelName: "Inkling"))
+
+            // Speech's row: the voice server did not start.
+            input = installed()
+            input.speech.startupError = raw
+            var row = face("speech", input)
+            same(row.line, memory ? memoryLine("Speech") : "Speech did not start. Try again.", "Speech start for \(raw)")
+            same(row.button?.title, "Retry", "the row offers Retry")
+            same(row.spoken, "Did not start", "VoiceOver")
+            lines.append(row.line ?? "")
+
+            // Speech's row: the install said this.
+            input = installed()
+            input.speech.setupError = raw
+            row = face("speech", input)
+            same(row.line, "Speech could not be installed. Try again.", "Speech setup for \(raw)")
+            lines.append(row.line ?? "")
+
+            // The row of a failed install, for both units.
+            input = LocalModelsInput()
+            for (id, name) in [("speech", "Speech"), ("inkling-llm", "Inkling 2 Mini")] {
+                row = face(id, input, install: failedInstall(raw))
+                same(row.line, "\(name) could not be installed. Try again.", "\(name) install for \(raw)")
+                same(row.spoken, "Failed", "VoiceOver")
+                same(row.button?.title, "Retry", "the row offers Retry")
+                lines.append(row.line ?? "")
+            }
+
+            for line in lines {
+                for word in jargon where line.contains(word) {
+                    fatalError("“\(word)” reached the owner from “\(raw)”: \(line)")
+                }
+            }
+        }
+    }
+
+    /// Sentences the app wrote itself are kept as they are: the missing Node, a sign-in, the installer's own.
+    private static func testTheAppsOwnSentencesAreKept() {
+        let kept = [
+            node,
+            "Speech stopped unexpectedly. Try starting it again.",
+            "Speech could not start. Try again.",
+            "The voice models could not start. Try again.",
+            "Violet could not start. Try again.",
+        ]
+        for sentence in kept {
+            var input = installed()
+            input.speech.startupError = sentence
+            let row = face("speech", input)
+            same(row.line, sentence, "kept on the Speech row")
+            same(row.button?.title, "Retry", "with Retry")
+        }
+        let installer = [
+            "Unable to reach Hugging Face to download voice models. Check your internet connection and retry.",
+            "The voice models could not be downloaded. Try again.",
+            "A voice model file failed verification. Retry to download it again.",
+            "The speech installer is missing a component. Update Violet and try again.",
+            "Speech could not be installed. Try again.",
+        ]
+        for sentence in installer {
+            same(face("speech", LocalModelsInput(), install: failedInstall(sentence)).line, sentence, "the installer's sentence")
+            var kept = failedInstall(sentence)
+            for id in ModelInstallUnit.speechStack.modelIDs { kept.byModelID[id]?.hasResumableData = true }
+            same(face("speech", LocalModelsInput(), install: kept).line, sentence + " The download so far is kept.", "with what is kept")
+        }
+        same(face("inkling-llm", LocalModelsInput(), install: failedInstall("Not enough free disk space for Inkling 2 Mini. Free up space and retry.")).line,
+             "Inkling 2 Mini needs more free disk space. Free space on this Mac, then retry.", "a full disk during install")
+        for technical in rawCauses + ["Traceback (most recent call last):", "Exit code 1.", "See http://127.0.0.1:8080."] where technical != metal {
+            same(LocalModelFailure.isPlainSentence(technical), false, technical)
+        }
+        // An exception's class name alone makes a sentence technical: nothing else in these would.
+        for named in ["The voice server raised ValueError.", "Startup ended with a TimeoutException.", "It reported ConnectionFailure."] {
+            same(LocalModelFailure.isPlainSentence(named), false, named)
+            for line in [LocalModelFailure.startMessage(named, modelName: "Speech"), LocalModelFailure.installMessage(named, modelName: "Speech")] {
+                same(["ValueError", "Exception", "Failure"].filter(line.contains), [], "a class name in the row: \(line)")
+            }
+        }
+        same(LocalModelFailure.isPlainSentence("The voice server did not start. Try again."), true, "the same without a class name is plain")
+    }
+
+    /// Speech memory evidence is judged line by line: Inkling's line is Inkling's failure, and it does not
+    /// hide a speech failure on another line.
+    private static func testSpeechMemoryEvidence() {
+        for marker in LocalModelFailure.speechMemoryMarkers {
+            same(LocalModelFailure.speechMemoryEvidence("libmlx: \(marker.uppercased()) while loading"), true, marker)
+        }
+        same(LocalModelFailure.speechMemoryMarkers.count, 4, "the markers")
+        same(LocalModelFailure.speechMemoryEvidence("The voice models ran out of memory."), true, "the voice server's own sentence")
+        same(LocalModelFailure.speechMemoryEvidence(metal), false, "Inkling's failure is not Speech's")
+        same(LocalModelFailure.speechMemoryEvidence("[violet] Inkling unavailable (out_of_memory): \(metal)"), false, "nor as the voice server logs it")
+        same(LocalModelFailure.speechMemoryEvidence("\(metal)\nRuntimeError: [METAL] Command buffer execution failed: Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)"),
+             true, "an Inkling line does not hide a speech line after it")
+        same(LocalModelFailure.speechMemoryEvidence("[malloc] failed to allocate 4096 bytes\n\(metal)"), true, "nor one before it")
+        for unrelated in ["", "connection reset by peer", "tts: RuntimeError: voice not found", "memory", "ConnectionResetError: [Errno 54]"] {
+            same(LocalModelFailure.speechMemoryEvidence(unrelated), false, unrelated)
+        }
+    }
+
+    private static func testResourceFailures() {
+        var input = LocalModelsInput()
+        input.inkling.checkpointInstalled = true
+        input.inkling.runtimeInstalled = true
+        input.inkling.lastError = metal
+        input.speech.speechEnabled = false
+        let failed = entry("inkling-llm", in: LocalModelInventory.build(input))
+        precondition(failed.state == .unavailable, "A crash must remain visible after inference disables itself")
+        input.speech.daemonRunning = true
+        precondition(entry("inkling-llm", in: LocalModelInventory.build(input)).detail?.contains("while Speech was running") == true)
+        precondition(entry("voice-vad", in: LocalModelInventory.build(input)).detail?.contains("ran out") != true)
+        input.inkling.ready = true
+        precondition(entry("inkling-llm", in: LocalModelInventory.build(input)).state == .running,
+                     "A recovered server takes priority over its previous error")
+        input.speech.modelsDownloaded = true
+        input.speech.speechEnabled = true
+        input.speech.setupError = "No space left on device"
+        precondition(entry("voice-vad", in: LocalModelInventory.build(input)).action == .startVoiceModels)
+        input.speech.setupError = ""
+        input.speech.startupError = "No space left on device"
+        let speech = entry("voice-vad", in: LocalModelInventory.build(input))
+        precondition(speech.state == .unavailable)
+        precondition(speech.detail?.contains("free disk space") == true, "An empty setup error must not hide startup failure")
+
+        // Inkling installed, Speech not, and nothing has failed: Inkling's row is not a failure.
+        input = LocalModelsInput()
+        input.inkling.checkpointInstalled = true
+        input.inkling.runtimeInstalled = true
+        let waiting = entry("inkling-llm", in: LocalModelInventory.build(input))
+        precondition(waiting.state != .unavailable, "Inkling without Speech is installed, not failed")
+        same(face("inkling-llm", input).lineIsProblem, false, "and its row says nothing is wrong")
+        same(face("speech", input).spoken, "Not installed", "Speech can be installed again")
+        same(face("speech", input).button?.title, "Install", "with its key")
+        // Inkling runs on the Python environment, not the speech weights: Speech removed, Inkling still startable.
+        let alone = face("inkling-llm", input)
+        same(alone.button?.title, "Start", "Inkling without Speech offers Start")
+        same(alone.word, nil, "and no Needs Speech in its place")
+        for phase in [ModelInstallPhase.downloading, .queued, .cancelled, .failed("x")] {
+            var arriving = ModelInstallSnapshot()
+            for id in ModelInstallUnit.speechStack.modelIDs { arriving.byModelID[id] = ModelInstallState(modelID: id, phase: phase) }
+            same(face("inkling-llm", input, install: arriving).word, nil, "Speech \(phase): Inkling not held back")
+        }
+        // Inkling not downloaded (a ChatGPT-only setup): Install, never Start or Needs Speech
+        same(face("inkling-llm", LocalModelsInput()).button?.title, "Install", "Inkling not here: Install")
+        // with Speech installed, Start is back
+        input.speech.environmentInstalled = true
+        input.speech.modelsDownloaded = true
+        let startable = face("inkling-llm", input)
+        same(startable.button?.title, "Start", "both installed: Inkling offers Start")
+        same(startable.word, nil, "and no word in its place")
+        same(face("speech", input).button?.title, "Start", "Speech's own Start is never held back")
+        testRemoveOnEachRow()
+    }
+
+    /// The small Remove beside a description: which rows have one, what its confirmation says, and where it goes.
+    private static func testRemoveOnEachRow() {
+        var asked: [String] = []
+        var removable: Set<String> = ["inkling-llm", "local-builder", "phone-app-llm", "violet-shield"]
+        var removableParts = Set(ModelInstallUnit.speechStack.modelIDs)
+        var actions = noActions
+        // the host's answers: what is on disk and may be removed
+        actions.canRemoveModel = { removable.contains($0) || ModelInstallUnit.speechStack.modelIDs.contains($0) && removable.contains("speech") }
+        actions.canRemovePart = { removableParts.contains($0) }
+        actions.removalExplanation = { "whole \($0)" }
+        actions.partRemovalExplanation = { "part \($0)" }
+        actions.onRemoveModel = { asked.append("model \($0)") }
+        actions.onRemovePart = { asked.append("part \($0)") }
+        removable.insert("speech")
+        func rows(_ input: LocalModelsInput, _ install: ModelInstallSnapshot = ModelInstallSnapshot()) -> [ModelRowItem] {
+            ModelRows.items(for: LocalModelInventory.build(input), installSnapshot: install)
+        }
+        func row(_ id: String, _ all: [ModelRowItem]) -> ModelRowItem { all.first { $0.id == id }! }
+
+        let all = rows(installed())
+        // Inkling and Speech hold downloaded files: each has Remove, for the whole of it.
+        let inkling = row("inkling-llm", all).removal(actions)
+        same(inkling?.title, "Remove Inkling 2 Mini?", "Inkling's confirmation is named for it")
+        same(inkling?.label, "Remove Inkling 2 Mini", "and so is the key, for VoiceOver")
+        same(inkling?.explanation(), "whole inkling-llm", "it says what the host says about the whole model")
+        let speech = row("speech", all)
+        same(speech.removal(actions)?.title, "Remove Speech?", "Speech as one")
+        same(ModelRowRemoval.word, "Remove", "one small word, no ellipsis")
+        // Each model listed under Speech has its own, for its own files.
+        same(speech.parts.map(\.id), ModelInstallUnit.speechStack.modelIDs.filter { id in speech.parts.contains { $0.id == id } },
+             "the parts are Speech's models")
+        same(speech.parts.count, 5, "all five")
+        for part in speech.parts {
+            let removal = speech.removal(of: part, actions)
+            same(removal?.title, "Remove \(part.name)?", "\(part.id) is named in its confirmation")
+            same(removal?.explanation(), "part \(part.id)", "\(part.id): the confirmation is the part's")
+            removal?.run()
+        }
+        speech.removal(actions)?.run()
+        inkling?.run()
+        same(asked.prefix(5).map { $0 }, speech.parts.map { "part \($0.id)" }, "a part's Remove removes that part")
+        same(asked.suffix(2).allSatisfy { $0.hasPrefix("model ") } && asked.last == "model inkling-llm", true,
+             "a row's Remove removes the whole model")
+        let vad = speech.parts.first { $0.id == "voice-vad" }!
+        same(vad.name + " · " + (vad.purpose ?? ""), "Silero VAD · Detects speech", "the row the owner named")
+
+        // A row with no files of its own has none, whatever the host would answer.
+        for id in ["local-builder", "phone-app-llm", "violet-shield"] {
+            if let other = all.first(where: { $0.id == id }) { same(other.removal(actions) == nil, true, "\(id) has no Remove") }
+        }
+        same(row("inkling-llm", all).removal(of: vad, actions) == nil, true, "a part is removed from its own row only")
+
+        // The host says no (files outside the app's own folder, nothing on disk): the row shows nothing.
+        removable.remove("inkling-llm")
+        removableParts.remove("voice-vad")
+        same(row("inkling-llm", all).removal(actions) == nil, true, "Inkling the app may not remove: no Remove")
+        same(speech.removal(of: vad, actions) == nil, true, "a part that is not there: no Remove")
+        same(speech.removal(of: speech.parts.last!, actions) != nil, true, "the other parts keep theirs")
+        removable.insert("inkling-llm")
+        removableParts.insert("voice-vad")
+
+        // During an install or a download nothing is offered; stopped or failed, what was downloaded can go.
+        for phase in [ModelInstallPhase.queued, .preparing, .downloading, .verifying, .installing, .cancelling] {
+            var busy = ModelInstallSnapshot()
+            for id in ModelInstallUnit.speechStack.modelIDs + ["inkling-llm"] { busy.byModelID[id] = ModelInstallState(modelID: id, phase: phase) }
+            let during = rows(installed(), busy)
+            same(row("speech", during).removal(actions) == nil, true, "Speech \(phase): no Remove")
+            same(row("speech", during).removal(of: vad, actions) == nil, true, "nor on its parts")
+            same(row("inkling-llm", during).removal(actions) == nil, true, "Inkling \(phase): no Remove")
+        }
+        for phase in [ModelInstallPhase.cancelled, .failed("x"), .readyToStart, .readyToUse] {
+            var stopped = ModelInstallSnapshot()
+            for id in ModelInstallUnit.speechStack.modelIDs { stopped.byModelID[id] = ModelInstallState(modelID: id, phase: phase) }
+            same(row("speech", rows(installed(), stopped)).removal(of: vad, actions) != nil, true, "Speech \(phase): a part can go")
+        }
+        // By default (a preview, a test) nothing can be removed.
+        same(speech.removal(noActions) == nil && speech.removal(of: vad, noActions) == nil, true, "no host, no Remove")
     }
 
     private static func entry(_ id: String, in entries: [LocalModelEntry]) -> LocalModelEntry {

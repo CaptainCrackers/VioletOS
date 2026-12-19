@@ -30,6 +30,8 @@ enum ModelSelectionHost {
 
     static func main() throws {
         if CommandLine.arguments.contains("app-server") { return FakeCodex.serve() }
+        // the fake Codex: `codex debug models` (CodexDirectTools) answers at once with no catalog
+        if CommandLine.arguments.dropFirst().first == "debug" { exit(1) }
         parsing()
         chatGPTMatrix()
         broMatrix()
@@ -310,6 +312,11 @@ enum ModelSelectionHost {
         c = b.open()
         same(c.pick, ModelRoute(model: "gpt-6.1-terra", effort: "low"), "kept over a restart")
         same(c.catalog?.models.count, 2, "with the list")
+        c.signedIn(ada, client: "x/0.171.0")
+        check(c.catalog == nil, "a different client invalidates even a fresh list")
+        let before = b.fetches.count
+        c.refreshModels(.stale)
+        same(b.fetches.count, before + 1, "refresh after switching clients does not wait ten minutes")
         for path in [ChatPath.voiceWorker, .typedChat] { same(c.route(path).model, "gpt-6.1-terra", "a pick holds on every path") }
     }
 
@@ -515,7 +522,8 @@ enum ModelSelectionHost {
         check(list().1 != nil, "a partial list is a failed one")
         try fm.removeItem(at: home.appendingPathComponent("second-page-fails"))
 
-        let chat = Codex("chat", workspace: home, instructions: "", tools: [], sandbox: "read-only", effort: "high", fast: false)
+        let chat = Codex("chat", workspace: home, instructions: "", tools: [], effort: "high", fast: false,
+                         lock: .chat(ChatFolders(chat: home, work: nil)))
         chat.modelPerTurn = true
         chat.use(model: "gpt-gone")
         var ended: [Bool] = [], rerouted: [String] = [], ready = false
@@ -564,7 +572,8 @@ private enum FakeCodex {
                 else if FileManager.default.fileExists(atPath: home.appendingPathComponent("second-page-fails").path) {
                     send(["id": id, "error": ["code": -32000, "message": "no"]])
                 } else { reply(["data": [model("gpt-6.2-sol", false)]]) }
-            case "thread/start": reply(["thread": ["id": "t"]])
+            case "config/read": reply(["config": FakeLockedCodex.config()])
+            case "thread/start": reply(FakeLockedCodex.started(p).merging(["thread": ["id": "t"]]) { $1 })
             case "turn/start":
                 let asked = p["model"] as? String ?? "none"
                 log += "\(asked) \(p["effort"] as? String ?? "none") \(p["serviceTierForTurn"] as? String ?? "none")\n"

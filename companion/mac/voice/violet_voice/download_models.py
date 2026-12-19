@@ -13,18 +13,11 @@ from huggingface_hub import snapshot_download
 from tqdm import tqdm
 
 if __package__:
+    from .speech_models import MODELS
     from .voice_catalog import VOICES, VOICE_REPO, VOICE_REVISION, verify_voice_file
 else:
+    from speech_models import MODELS
     from voice_catalog import VOICES, VOICE_REPO, VOICE_REVISION, verify_voice_file
-
-MODELS = (
-    ("voice-vad", "mlx-community/silero-vad", "Downloading Silero VAD", 2, None),
-    ("voice-turn", "mlx-community/smart-turn-v3", "Downloading Smart-Turn v3", 2, None),
-    ("voice-asr-stream", "mlx-community/nemotron-3.5-asr-streaming-0.6b", "Downloading Nemotron Streaming ASR", 2, None),
-    ("voice-asr-final", "mlx-community/parakeet-tdt-0.6b-v3", "Downloading Parakeet TDT 0.6B v3", 2, None),
-    ("voice-tts", "gradium/phonon-31m-en", "Downloading Phonon 31M TTS", 3, ["*.json", "*.safetensors", "*.jinja", "tokenizer.model"]),
-    ("voice-tts", VOICE_REPO, "Downloading Phonon voices", 3, [f"voices/{voice}.safetensors" for voice in VOICES.values()]),
-)
 
 
 class _Cancelled(Exception):
@@ -43,7 +36,7 @@ def _classify_exception(exc: Exception) -> tuple[str, str]:
         return ("Hugging Face returned an error while downloading voice models. Retry in a moment.", "http_error")
     if any(tok in text for tok in ("checksum", "sha256", "etag", "corrupt")):
         return ("A voice model file failed verification. Retry to download it again.", "checksum")
-    return (f"Voice model download failed: {exc}", "unknown")
+    return ("The voice models could not be downloaded. Try again.", "unknown")  # the cause goes to stderr, in main
 
 
 def main() -> int:
@@ -189,7 +182,7 @@ def main() -> int:
             error=message,
             error_code=code,
         )
-        print(message, file=sys.stderr, flush=True)
+        print(f"{message} [{code}] {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
         return 1
 
 

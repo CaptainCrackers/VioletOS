@@ -1,5 +1,5 @@
 // Chats and builders: SwiftUI/AgentState adapters over UnifiedChatStore.swift.
-// All Mac, emulator, and physical Violet turns live in one unified chat store at <support>/chats.json.
+// The chats themselves are files under <support>/chats (UnifiedChatStore.swift).
 import Foundation
 import SwiftUI
 
@@ -15,33 +15,6 @@ enum AgentPlace: Hashable {
 }
 
 extension ChatStore {
-    /// Unified store shared by all devices under the host's Application Support folder.
-    static func of(_ model: AgentModel) -> ChatStore {
-        forSupport(model.host.support)
-    }
-
-    /// Puts what was said in the current unified chat away under its title, and starts an empty one.
-    func newChat(from items: [ConversationItem]) {
-        let itemLines: [SavedLine] = items.compactMap { item in
-            if case .message(let user, let text, _, _) = item.kind {
-                return SavedLine(
-                    user: user,
-                    text: text,
-                    at: item.at == .distantPast ? nil : item.at,
-                    sourceKey: nil,
-                    lineID: item.id,
-                    saidAt: item.saidAt
-                )
-            }
-            return nil
-        }
-        newChat(
-            fromLines: itemLines,
-            startedAt: items.first?.at,
-            missionTitle: mission.flatMap(Mission.named)?.name
-        )
-    }
-
     /// What the current chat is called: its first words.
     static func title(of items: [ConversationItem]) -> String? {
         for item in items {
@@ -56,11 +29,13 @@ extension ChatRecord {
     var state: ConversationState {
         var s = ConversationState()
         s.readOnly = true
+        s.putAway = true
         s.mission = mission.flatMap(Mission.named)
         s.canCompose = false
         s.online = true
         s.items = lines.enumerated().map { i, line in
-            ConversationItem(id: "\(id)-\(i)", at: started.addingTimeInterval(Double(i)),
+            // (a line keeps the moment it was said; one without is placed after the chat's start)
+            ConversationItem(id: MissionPage.savedID(line.lineID) ?? "\(id)-\(i)", at: line.at ?? started.addingTimeInterval(Double(i)),
                              kind: .message(user: line.user, text: line.text, linkURL: nil, linkLabel: nil))
         }
         return s
@@ -70,7 +45,7 @@ extension ChatRecord {
 /// A builder in the sidebar: a build or task, its title and where it is.
 struct BuilderSummary: Identifiable, Equatable {
     let id: String
-    let build: BuildCardState
+    var build: BuildCardState
     /// True when this entry is backed by the paired phone's last cached inventory while the phone is offline.
     var isOfflineCached: Bool = false
     /// Which device this app/build belongs to (Emulator vs Physical Violet).
@@ -79,12 +54,25 @@ struct BuilderSummary: Identifiable, Equatable {
     var canOpen: Bool = true
     /// Original un-scoped build/entry ID (for stop/retry on the owning device).
     var rawID: String? = nil
+    /// how many times this app was tried since it last built, when this is a build that failed or was stopped
+    var tries = 1
+    /// the builds it stands for (itself and the earlier tries): dismissing it dismisses them
+    var stands: [String] = []
+    var sourceWorkspace: URL? = nil
+
+    /// The sidebar displays a compact copy. Details and retry keep the original request.
+    var sidebarSummary: BuilderSummary {
+        var summary = self
+        summary.build.title = build.name
+        return summary
+    }
 
     var stage: String {
         switch build.status {
         case .queued: return "Waiting"
-        case .running: return build.detail.isEmpty ? "Building" : build.detail
-        case .done: return build.installed ? "Installed" : "Built"
+        case .running: return build.activity
+        // (one that waits: the views that know the hand-off decision say it in its words, BuildHandOffContext.stage)
+        case .done: return build.installed ? "Installed" : build.waitsToInstall ? BuildHandOff.waiting(nil) : "Built"
         case .failed: return "Needs you"
         case .stopped: return "Stopped"
         }
@@ -103,7 +91,7 @@ struct BuilderSummary: Identifiable, Equatable {
 
     static func from(_ items: [ConversationItem]) -> [BuilderSummary] {
         items.compactMap { item in
-            if case .build(let b) = item.kind { return BuilderSummary(id: item.id, build: b) }
+            if case .build(let b) = item.kind, b.isApp { return BuilderSummary(id: item.id, build: b) }
             return nil
         }
         .sorted { ($0.build.status == .running ? 0 : 1) < ($1.build.status == .running ? 0 : 1) }
@@ -118,7 +106,8 @@ struct BuilderSummary: Identifiable, Equatable {
         var byID: [String: BuildCardState] = [:]
         var inputs: [YourAppsCatalog.BuildInput] = []
         for item in items {
-            guard case .build(let card) = item.kind else { continue }
+            // something else the agent did on the phone has its card in the chat; only apps stand here
+            guard case .build(let card) = item.kind, card.isApp else { continue }
             byID[item.id] = card
             let status: YourAppsCatalog.BuildStatus
             switch card.status {
@@ -134,23 +123,28 @@ struct BuilderSummary: Identifiable, Equatable {
                 appName: card.appName,
                 status: status,
                 installed: card.installed,
-                deviceID: card.deviceID
+                deviceID: card.deviceID,
+                app: card.app,
+                earlier: card.earlier
             ))
         }
 
         let snapshot = YourAppsCatalog.reconcile(builds: inputs, inventory: inventory, workspace: workspace)
+        let standing = Dictionary(YourAppsCatalog.needsYou(inputs).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         let builders: [BuilderSummary] = snapshot.entries.compactMap { entry in
             switch entry {
             case .build(let id, let matchedApp):
                 guard var card = byID[id] else { return nil }
                 if let matchedApp {
                     card.appName = matchedApp.name
-                    if card.status == .done { card.installed = true }
+                    // (a new version that still waits to be installed is not the copy that is on the device)
+                    if card.status == .done, !card.waitsToInstall { card.installed = true }
                     if card.file == nil {
                         card.file = YourAppsCatalog.localShareFile(for: matchedApp.name, in: workspace)
                     }
                 }
-                return BuilderSummary(id: id, build: card, isOfflineCached: snapshot.isOfflineCached && matchedApp != nil)
+                return BuilderSummary(id: id, build: card, isOfflineCached: snapshot.isOfflineCached && matchedApp != nil,
+                                      tries: standing[id]?.tries ?? 1, stands: standing[id]?.ids ?? [id], sourceWorkspace: workspace)
             case .installed(let app, let file):
                 let card = BuildCardState(
                     title: PhoneAppCatalog.displayLabel(for: app),
@@ -168,7 +162,7 @@ struct BuilderSummary: Identifiable, Equatable {
                     file: file,
                     deviceID: inventory.deviceID
                 )
-                return BuilderSummary(id: entry.id, build: card, isOfflineCached: snapshot.isOfflineCached)
+                return BuilderSummary(id: entry.id, build: card, isOfflineCached: snapshot.isOfflineCached, sourceWorkspace: workspace)
             }
         }
         return (builders, snapshot)
@@ -185,11 +179,11 @@ struct BuilderSummary: Identifiable, Equatable {
         physicalInventory: PhoneAppInventory,
         physicalWorkspace: URL?
     ) -> (builders: [BuilderSummary], snapshot: CoexistingAppsCatalog.Snapshot) {
-        func buildInputs(from items: [ConversationItem]) -> (inputs: [YourAppsCatalog.BuildInput], cardsByID: [String: BuildCardState]) {
+        func buildInputs(from items: [ConversationItem]) -> (inputs: [YourAppsCatalog.BuildInput], cardsByID: [String: BuildCardState], standing: [String: YourAppsCatalog.Standing]) {
             var cardsByID: [String: BuildCardState] = [:]
             var inputs: [YourAppsCatalog.BuildInput] = []
             for item in items {
-                guard case .build(let card) = item.kind else { continue }
+                guard case .build(let card) = item.kind, card.isApp else { continue }
                 cardsByID[item.id] = card
                 let status: YourAppsCatalog.BuildStatus
                 switch card.status {
@@ -204,10 +198,12 @@ struct BuilderSummary: Identifiable, Equatable {
                     title: card.title,
                     appName: card.appName,
                     status: status,
-                    installed: card.installed
+                    installed: card.installed,
+                    app: card.app,
+                    earlier: card.earlier
                 ))
             }
-            return (inputs, cardsByID)
+            return (inputs, cardsByID, Dictionary(YourAppsCatalog.needsYou(inputs).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a }))
         }
 
         let emuParsed = buildInputs(from: emulatorItems)
@@ -236,13 +232,14 @@ struct BuilderSummary: Identifiable, Equatable {
         var builders: [BuilderSummary] = []
         for item in snapshot.items {
             let cardsByID = item.origin.isEmulator ? emuParsed.cardsByID : physParsed.cardsByID
+            let standing = item.origin.isEmulator ? emuParsed.standing : physParsed.standing
             let workspace = item.origin.isEmulator ? emulatorWorkspace : physicalWorkspace
             switch item.entry {
             case .build(let rawID, let matchedApp):
                 guard var card = cardsByID[rawID] else { continue }
                 if let matchedApp {
                     card.appName = matchedApp.name
-                    card.installed = true
+                    if !card.waitsToInstall { card.installed = true }
                     if card.file == nil {
                         card.file = YourAppsCatalog.localShareFile(for: matchedApp.name, in: workspace)
                     }
@@ -253,7 +250,10 @@ struct BuilderSummary: Identifiable, Equatable {
                     isOfflineCached: item.isOfflineCached,
                     origin: item.origin,
                     canOpen: item.canOpen,
-                    rawID: rawID
+                    rawID: rawID,
+                    tries: standing[rawID]?.tries ?? 1,
+                    stands: standing[rawID]?.ids ?? [rawID],
+                    sourceWorkspace: workspace
                 ))
             case .installed(let app, let file):
                 let card = BuildCardState(
@@ -272,7 +272,7 @@ struct BuilderSummary: Identifiable, Equatable {
                     isOfflineCached: item.isOfflineCached,
                     origin: item.origin,
                     canOpen: item.canOpen,
-                    rawID: item.rawEntryID
+                    rawID: item.rawEntryID, sourceWorkspace: workspace
                 ))
             }
         }

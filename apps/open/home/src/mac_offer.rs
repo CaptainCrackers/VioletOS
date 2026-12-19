@@ -16,6 +16,8 @@ use violet::{Canvas, Color, Rect, H, W};
 /// Compact card height (logical pt) when ready/failed vs while showing the 3 pt progress bar.
 pub const HEIGHT: f32 = 76.0;
 pub const HEIGHT_PROGRESS: f32 = 86.0;
+/// What a second line of words under the title adds to the card.
+const SECOND_LINE: f32 = 18.0;
 const RADIUS: f32 = st::ROW_RADIUS;
 const BORDER_W: f32 = 1.5;
 const ICON_X: f32 = 18.0;
@@ -87,6 +89,13 @@ pub struct Offer {
     pub can_try: bool,
     /// The owner asked for that.
     pub as_try: bool,
+    /// An app or overlay the phone pulls from the Mac's list (the Agent's pull.rs): while it
+    /// installs, its summary is only what it waits for ("Waiting for the connection…", "Unlock to
+    /// approve your Mac"), not what the item is.
+    pub pulled: bool,
+    /// One a Mac pushed that the owner asked for while no Mac heard it (the Agent's pull.rs
+    /// `accept_later`): its summary is what it waits for too.
+    pub waits: bool,
 }
 
 /// What a tap on the card does.
@@ -215,6 +224,8 @@ impl Offer {
             accepted: false,
             can_try: false,
             as_try: false,
+            pulled: false,
+            waits: false,
         })
     }
 
@@ -248,17 +259,27 @@ impl Offer {
         self.accepted = v["accepted"] == true;
         self.can_try = self.whole && v["can_try"] == true;
         self.as_try = v["try"] == true;
+        self.pulled = v["pull"].is_object();
+        self.waits = v["waits"] == true;
         self
     }
 
     /// Read the active offer from `agent.offer` + `/tmp/.agent-offer.json`.
     pub fn read() -> Option<Self> {
-        let raw = violet::sys("get agent.offer");
-        let parsed = Self::parse_setting(&raw)?;
-        if let Ok(json) = std::fs::read_to_string(OFFER_TMP_PATH) {
-            Some(parsed.merge_tmp_json(&json))
-        } else {
-            Some(parsed)
+        Self::joined(&violet::sys("get agent.offer"), std::fs::read_to_string(OFFER_TMP_PATH))
+    }
+
+    /// The offer the Agent's two records tell together. It writes the file before it names an offer
+    /// in the setting and takes the setting down before the file (its `clear_staged_offer`), so a
+    /// setting that still names an offer whose file is gone is one the Agent has ended: no card.
+    /// (17 Dec: such a card stood at "Installing… 89%" with no Mac's name for over 80 s after its
+    /// app was on Home.) A file that cannot be read for another reason leaves the setting's card.
+    fn joined(setting: &str, file: std::io::Result<String>) -> Option<Self> {
+        let parsed = Self::parse_setting(setting)?;
+        match file {
+            Ok(json) => Some(parsed.merge_tmp_json(&json)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => Some(parsed),
         }
     }
 
@@ -303,7 +324,7 @@ impl Offer {
                 }
             }
             OfferState::Installing(pct) => {
-                if self.whole && !self.summary.is_empty() {
+                if (self.whole || self.pulled || self.waits) && !self.summary.is_empty() {
                     self.summary.clone()
                 } else if pct > 0 {
                     format!("Installing\u{2026} {pct}%")
@@ -337,8 +358,35 @@ impl Offer {
         }
     }
 
-    /// The subtitle as the card has room for it. A failure's reason is not cut: it stands alone, or
-    /// its first sentence does, and the sheet says more of it.
+    /// The words under the title as the card sets them: one line, or two for a failure whose reason one
+    /// line cannot hold ("Failed · The connection was lost" / "before it finished"). Nothing is cut.
+    fn lines(&self, f: &Typography, w: f32) -> Vec<String> {
+        let fits = |s: &str| f.width(sub_style(), s) <= w;
+        // (an app's card has no sheet to say the rest: all of it on two lines before its first sentence alone on one)
+        let whole_first = self.tap() != Tap::Sheet && !fits(&self.subtitle()) && !fits(&self.summary);
+        if self.state == OfferState::Failed && !self.summary.is_empty() && (whole_first || self.reason_line(fits).is_none()) {
+            let two = parts::wrap(f, sub_style(), &self.subtitle(), w);
+            if two.len() == 2 && two.iter().all(|l| fits(l)) {
+                return two;
+            }
+        }
+        vec![self.line(fits)]
+    }
+
+    /// The card's height with its words set: a failure's reason on two lines makes it that much taller.
+    fn height_set(&self, f: &Typography, w: f32) -> f32 {
+        self.height() + if self.lines(f, w).len() > 1 { SECOND_LINE } else { 0.0 }
+    }
+
+    /// A failure's reason on one line: with "Failed" before it, alone, or its first sentence. None when
+    /// none of them fits.
+    fn reason_line(&self, fits: impl Fn(&str) -> bool) -> Option<String> {
+        let first = self.summary.split(". ").next().unwrap_or_default();
+        [self.subtitle(), self.summary.clone(), format!("Failed \u{00B7} {first}"), first.into()].into_iter().find(|s| fits(s))
+    }
+
+    /// The subtitle as one line has room for it. A failure's reason is not cut: it stands alone, or
+    /// its first sentence does, and the sheet says more of it; a card with no sheet says what a tap does.
     fn line(&self, fits: impl Fn(&str) -> bool) -> String {
         let all = self.subtitle();
         if self.state == OfferState::Ready && !self.summary.is_empty() {
@@ -353,9 +401,7 @@ impl Offer {
         if self.state != OfferState::Failed || self.summary.is_empty() || fits(&all) {
             return all;
         }
-        let first = self.summary.split(". ").next().unwrap_or_default();
-        let shorter = [self.summary.clone(), format!("Failed \u{00B7} {first}"), first.into()].into_iter().find(|s| fits(s));
-        shorter.unwrap_or_else(|| if self.tap() == Tap::Sheet { "Failed \u{00B7} Tap to see why".into() } else { all })
+        self.reason_line(&fits).unwrap_or_else(|| if self.tap() == Tap::Sheet { "Failed \u{00B7} Tap to see why".into() } else { "Failed \u{00B7} Tap to try again".into() })
     }
 }
 
@@ -373,6 +419,14 @@ pub fn shown() -> bool {
 pub fn show(offer: Option<&Offer>) -> bool {
     KEEPS.with(|k| k.set(offer.is_some_and(Offer::keeps)));
     let next = offer.map_or(0.0, Offer::height);
+    let prev = RESERVED.with(|r| r.replace(next));
+    (prev - next).abs() > 0.5
+}
+
+/// `show` with the card's words set in `f`: the room held is the room its lines take.
+pub fn show_set(offer: Option<&Offer>, f: &Typography) -> bool {
+    KEEPS.with(|k| k.set(offer.is_some_and(Offer::keeps)));
+    let next = offer.map_or(0.0, |o| o.height_set(f, words_w(rest(0.0))));
     let prev = RESERVED.with(|r| r.replace(next));
     (prev - next).abs() > 0.5
 }
@@ -540,13 +594,18 @@ pub fn draw(
     let text_w = words_w(r);
     let eyebrow_style = Style { size: 10.5, line: 14.0, tracking_em: 0.06, ..st::text_style() };
     let title_style = title_style();
-    let line = offer.line(|s| f.width(sub_style(), s) <= text_w);
+    // two lines only on a card that was given the room for them (`show_set`)
+    let tall = (r.y1 - r.y0) as f32 / s >= offer.height() + SECOND_LINE - 0.5;
+    let lines = if tall { offer.lines(f, text_w) } else { vec![offer.line(|s| f.width(sub_style(), s) <= text_w)] };
     let hand = crate::hand::words(crate::hand::Card::Mac).filter(|_| matches!(offer.tap(), Tap::Accept | Tap::Sheet));
-    let (title, line) = hand.unwrap_or((offer.title.as_str(), line.as_str()));
+    let (title, line) = hand.unwrap_or((offer.title.as_str(), lines[0].as_str()));
 
     parts::clip(cv, f, eyebrow_style, &offer.eyebrow(), x0 + WORDS_X, y0 + 11.0, text_w, st::SOFT);
     parts::clip(cv, f, title_style, title, x0 + WORDS_X, y0 + 26.0, text_w, st::INK);
     parts::clip(cv, f, sub_style(), line, x0 + WORDS_X, y0 + 46.0, text_w, st::SOFT);
+    if let (None, Some(second)) = (hand, lines.get(1)) {
+        parts::clip(cv, f, sub_style(), second, x0 + WORDS_X, y0 + 46.0 + SECOND_LINE, text_w, st::SOFT);
+    }
 
     // Right-edge 40x40 pt dismiss target, or Keep
     if offer.keeps() {
@@ -921,6 +980,57 @@ mod tests {
         }
     }
 
+    /// An install the link dropped under (the Agent's `LINK_LOST`): the card says why in full, on two
+    /// lines, and is that much taller. An app's card has no sheet to say more.
+    #[test]
+    fn a_lost_connection_is_read_whole_on_the_card() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                let _ = show(None);
+            }
+        }
+        let _reset = Reset;
+        let f = Typography::load();
+        let agent = include_str!("../../agent/src/main.rs");
+        let why = agent.split("const LINK_LOST: &str = \"").nth(1).and_then(|s| s.split('"').next()).unwrap();
+        assert_eq!(why, "The connection was lost before it finished");
+        assert_eq!(agent.matches("stop_transfers(LINK_LOST)").count(), 2, "both ways the link drops say it");
+        assert!(!agent.contains("Your Mac went away"), "the phone's own Wi-Fi may be what dropped");
+
+        let w = words_w(rest(0.0));
+        let fits = |s: &str| f.width(sub_style(), s) <= w;
+        for setting in ["app|failed|0|Timer", "os|failed|0|My~system"] {
+            let mut o = offer(setting, false, false);
+            o.summary = why.into();
+            assert!(!fits(&o.subtitle()) && !fits(why), "one line cannot hold it");
+            let lines = o.lines(&f, w);
+            assert_eq!(lines, ["Failed \u{00B7} The connection was lost", "before it finished"], "{setting}");
+            assert!(lines.iter().all(|l| fits(l) && parts::one_line_text(&f, sub_style(), l, w) == *l), "no line is cut");
+            assert_eq!(o.height_set(&f, w), HEIGHT + SECOND_LINE);
+            // Home holds the room for both lines, and gives it back when the card goes
+            assert!(show_set(Some(&o), &f));
+            assert_eq!((room(), rest(0.0).height() as f32 / fp::SCALE), (HEIGHT + SECOND_LINE + layout::SEAM, HEIGHT + SECOND_LINE));
+            assert!(show_set(None, &f) && room() == 0.0);
+            // on one line (a card not given the room) nothing is cut either: it says what a tap does
+            let one = o.line(fits);
+            assert!(fits(&one) && one.starts_with("Failed \u{00B7} Tap to "), "{one}");
+        }
+        // what fits one line stays on one, and the card stays its usual height
+        let mut short = offer("app|failed|0|Timer", false, false);
+        for (why, line) in [("The build was not allowed", "Failed \u{00B7} The build was not allowed"), ("", "Couldn\u{2019}t install \u{00B7} Tap to retry")] {
+            short.summary = why.into();
+            assert_eq!((short.lines(&f, w), short.height_set(&f, w)), (vec![line.to_string()], HEIGHT));
+        }
+        // a reason that two lines cannot hold either: an app's card says what a tap does, and is not taller
+        short.summary = "The system is too big for your phone: 99.0 MB, and there is room for 95.0 MB, so nothing was installed here".into();
+        assert_eq!((short.lines(&f, w), short.height_set(&f, w)), (vec!["Failed \u{00B7} Tap to try again".to_string()], HEIGHT));
+        // only a failure wraps
+        let mut ready = offer("app|ready|0|Timer", false, false);
+        ready.summary = "Settings with another search text and a longer story".into();
+        assert_eq!(ready.height_set(&f, w), HEIGHT);
+    }
+
     #[test]
     fn every_failure_fits_the_card_and_the_sheet() {
         let f = Typography::load();
@@ -935,7 +1045,7 @@ mod tests {
         let said: Vec<&str> = code.flat_map(|l| l.split('"').skip(1).step_by(2)).filter(|s| s.starts_with(char::is_uppercase) && s.contains(' ')).collect();
         assert!(said.len() > 20 && said.contains(&"The build was not allowed"));
         for s in said {
-            o.summary = s.replace("{e}", "No space left on device (os error 28)");
+            o.summary = s.replace("{e}", "No space left on device");
             let line = o.line(fits);
             assert!(fits(&line) && !line.contains("Tap to see why"), "{s}: {line}");
             assert_eq!(set(&o).join(" "), o.summary, "the sheet has all of it");
@@ -1020,6 +1130,105 @@ mod tests {
             assert_eq!(sheet.under(&f, room).join(" "), sheet.words().1);
         }
         assert!(!offer("os|ready|0|My~system", true, false).merge_tmp_json(r#"{"raw_kind":"os_overlay","can_try":true}"#).can_try, "only a whole system");
+    }
+
+    /// An app or overlay the phone pulls says what it waits for while it installs; one a Mac
+    /// pushed keeps its percent, as its summary is what the item is.
+    #[test]
+    fn a_pulled_item_that_waits_says_what_for() {
+        let f = Typography::load();
+        let card = |pull: bool, summary: &str| {
+            let mut v = serde_json::json!({"offer_id": "o1", "mac_name": "Studio Mac", "raw_kind": "os_overlay", "accepted": true, "summary": summary});
+            if pull {
+                v["pull"] = serde_json::json!({"phase": "accepted"});
+            }
+            let o = Offer::parse_setting("os|installing|40|Miniatures").unwrap().merge_tmp_json(&v.to_string());
+            show(Some(&o));
+            let r = rest(40.0);
+            let line = o.subtitle();
+            assert!(f.width(sub_style(), &line) <= words_w(r), "{line}");
+            line
+        };
+        // (the Agent's pull.rs `WAITING` and `UNLOCK`)
+        for waits in ["Waiting for the connection\u{2026}", "Unlock to approve your Mac"] {
+            assert_eq!(card(true, waits), waits);
+        }
+        assert_eq!(card(true, ""), "Installing\u{2026} 40%");
+        assert_eq!(card(false, "Little figures on the lock screen"), "Installing\u{2026} 40%");
+        let _ = show(None);
+    }
+
+    /// (17 Dec, a Moto G Play 2024 on 21: "pd" was on Home, and its card stood at "Installing… 89%"
+    /// under "FROM YOUR MAC" with no Mac's name for over 80 s.) That card is the setting read without
+    /// its file: the Agent had ended the offer and removed the file, and the setting still named it.
+    #[test]
+    fn a_card_whose_file_the_agent_removed_is_gone() {
+        let file = serde_json::json!({"offer_id": "o1", "mac_name": "Big\u{2019}s Mac Studio", "raw_kind": "app", "accepted": true, "pull": {"phase": "downloading"}}).to_string();
+        let gone = || Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        let on = Offer::joined("app|installing|89|pd", Ok(file.clone())).unwrap();
+        assert_eq!((on.eyebrow(), on.subtitle()), ("FROM YOUR MAC \u{00B7} BIG\u{2019}S MAC STUDIO".into(), "Installing\u{2026} 89%".into()));
+        assert_eq!(Offer::joined("app|installing|89|pd", gone()), None, "ended: no card with half of what it says");
+        for setting in ["app|ready|0|pd", "app|failed|0|pd", "os|installing|40|My~system", "os|restart_ready|100|My~system"] {
+            assert_eq!(Offer::joined(setting, gone()), None, "{setting}");
+        }
+        // no offer is none, whatever is left of a file
+        assert_eq!((Offer::joined("-", Ok(file.clone())), Offer::joined("", gone())), (None, None));
+        // a file that is there and cannot be read (the Agent is writing it) leaves the card: it does not blink
+        let busy = Offer::joined("app|installing|89|pd", Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)));
+        assert_eq!(busy.map(|o| o.subtitle()), Some("Installing\u{2026} 89%".into()));
+        assert_eq!(Offer::joined("app|installing|89|pd", Ok(String::new())).map(|o| o.title), Some("pd".into()));
+        // the Agent takes the setting down before the file, so that this is the only order Home can see
+        let agent = include_str!("../../agent/src/main.rs");
+        let clear = agent.split("fn clear_staged_offer").nth(1).unwrap();
+        let (set, files) = (clear.find("set {OFFER_KEY} -").unwrap(), clear.find("StagedOffer::clear_files()").unwrap());
+        assert!(set < files, "the setting first");
+    }
+
+    /// (17 Dec: with the Mac closed, a tap on a failed card showed "Installing…" and an empty bar
+    /// for over two minutes.) A pushed item the owner asked for while no Mac heard it says what it
+    /// waits for, in the words of a pulled one.
+    #[test]
+    fn a_pushed_item_nobody_heard_the_yes_for_says_it_waits() {
+        let f = Typography::load();
+        let pull = include_str!("../../agent/src/pull.rs");
+        let waiting = pull.split("pub const WAITING: &str = \"").nth(1).and_then(|s| s.split('"').next()).unwrap();
+        // (true whichever side is away: the phone's own Wi-Fi may be what is off)
+        assert_eq!(waiting, "Waiting for the connection\u{2026}");
+        assert!(!pull.split("mod tests").next().unwrap().contains("Waiting for your Mac"));
+        let card = |waits: bool, state: &str| {
+            let v = serde_json::json!({"offer_id": "o1", "mac_name": "Studio Mac", "raw_kind": "app", "accepted": true, "summary": waiting, "waits": waits});
+            Offer::parse_setting(&format!("app|{state}|0|Timer")).unwrap().merge_tmp_json(&v.to_string())
+        };
+        let o = card(true, "installing");
+        assert_eq!((o.subtitle(), o.height(), o.tap(), o.dismissible()), (waiting.to_string(), HEIGHT_PROGRESS, Tap::Nothing, true));
+        show(Some(&o));
+        assert!(f.width(sub_style(), &o.subtitle()) <= words_w(rest(0.0)), "it fits the card");
+        let _ = show(None);
+        // one the Mac has heard is installing, as before
+        assert_eq!(card(false, "installing").subtitle(), "Installing\u{2026}");
+    }
+
+    /// (17 Dec: the card said "No space left on device (os error 28)".) The Agent's words for a
+    /// phone out of room are read whole on an app's card, which has no sheet, and have no number.
+    #[test]
+    fn out_of_room_is_said_in_plain_words_and_read_whole() {
+        let f = Typography::load();
+        let pull = include_str!("../../agent/src/pull.rs");
+        let why = pull.split("pub const OUT_OF_ROOM: &str = \"").nth(1).and_then(|s| s.split('"').next()).unwrap();
+        assert_eq!(why, "Your phone is out of room. Remove an app, then try again.");
+        let w = words_w(rest(0.0));
+        let fits = |s: &str| f.width(sub_style(), s) <= w;
+        let mut o = offer("app|failed|0|Timer", false, false);
+        o.summary = why.into();
+        let lines = o.lines(&f, w);
+        assert_eq!(lines, ["Failed \u{00B7} Your phone is out of room.", "Remove an app, then try again."]);
+        assert!(lines.iter().all(|l| fits(l)) && !lines.concat().contains("os error"));
+        assert_eq!(o.height_set(&f, w), HEIGHT + SECOND_LINE);
+        assert_eq!(o.tap(), Tap::Accept, "a tap tries again");
+        // a system's card has a sheet for the rest: its first sentence on one line, as before
+        let mut os = offer("os|failed|0|My~system", true, true);
+        os.summary = "Restart the phone first. Another build waits to start".into();
+        assert_eq!((os.lines(&f, w), os.height_set(&f, w)), (vec!["Failed \u{00B7} Restart the phone first".to_string()], HEIGHT));
     }
 
     #[test]

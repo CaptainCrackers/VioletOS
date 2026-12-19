@@ -59,32 +59,6 @@ enum AgentSetupTool {
            FileManager.default.isExecutableFile(atPath: binary.path) { return binary.path }
         return executable("gh")
     }
-
-    /// Launch the CLI's interactive device flow in Terminal so the user can see its code.
-    static func signInToGitHub() async throws {
-        guard let gh = githubCLI else { throw CocoaError(.fileNoSuchFile) }
-        let file = FileManager.default.temporaryDirectory
-            .appendingPathComponent("violet-github-\(UUID().uuidString).command")
-        func quote(_ value: String) -> String {
-            "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
-        }
-        let config = ProcessInfo.processInfo.environment["GH_CONFIG_DIR"]
-            .map { "export GH_CONFIG_DIR=\(quote($0))\n" } ?? ""
-        let script = """
-        #!/bin/sh
-        trap '/bin/rm -f -- "$0"' EXIT
-        \(config)\(quote(gh)) auth login --hostname github.com --web
-        """ + "\n"
-        do {
-            try script.write(to: file, atomically: true, encoding: .utf8)
-            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
-            let terminal = URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app")
-            _ = try await NSWorkspace.shared.open([file], withApplicationAt: terminal, configuration: .init())
-        } catch {
-            try? FileManager.default.removeItem(at: file)
-            throw error
-        }
-    }
 }
 
 struct AgentModalPanel<Content: View>: View {
@@ -133,12 +107,6 @@ struct AdvancedAgentOptions: View {
 
             Divider()
 
-            HStack {
-                Text("GitHub").fontWeight(.semibold)
-                Spacer()
-                GitHubSetupButton()
-            }
-
             ChariotStatusRow(model: model)
 
             Divider()
@@ -148,7 +116,7 @@ struct AdvancedAgentOptions: View {
                 .font(.callout)
                 .foregroundStyle(.secondary)
             if !model.codexInstalled {
-                Button(installing ? "Installing Codex…" : "Install Codex") { installCodex() }
+                Button(installing ? "Installing Codex" : "Install Codex") { installCodex() }
                     .disabled(installing)
             } else if model.codexSignIn == .inBrowser {
                 Text(ChatGPTSignIn.handoff).font(.callout).foregroundStyle(.secondary)
@@ -157,7 +125,7 @@ struct AdvancedAgentOptions: View {
                     Button("Open the browser again", action: model.signInToCodex)
                 }
             } else if model.codexSignIn == .required {
-                Button(model.codexConnectionMessage.map { $0.hasSuffix("Try again.") } == true ? "Try again" : "Sign in with ChatGPT…",
+                Button(model.codexConnectionMessage.map { $0.hasSuffix("Try again.") } == true ? "Try again" : "Sign in with ChatGPT",
                        action: model.signInToCodex)
             } else if !signedIn {
                 Text(model.codexState).font(.caption).foregroundStyle(.secondary)
@@ -376,128 +344,6 @@ private enum FirstAppExample: CaseIterable {
         case .plants: "Make an app that tracks when I water my plants."
         case .score: "Make me a scorekeeper for game night."
         case .packing: "Make me a checklist for a weekend trip."
-        }
-    }
-}
-
-struct GitHubSharingCard: View {
-    var dismiss: (() -> Void)?
-
-    var body: some View {
-        AgentSetupCard(title: "Share your app",
-                       detail: "Publish your app’s code so others can find it and build on it.",
-                       glyph: .share,
-                       dismissLabel: "Dismiss GitHub suggestion",
-                       dismiss: dismiss) {
-            GitHubSetupButton(tileWall: true)
-        }
-    }
-}
-
-struct AgentSetupCard<Actions: View>: View {
-    let title: String
-    let detail: String
-    let glyph: TileWallGlyph
-    let dismissLabel: LocalizedStringKey
-    let dismiss: (() -> Void)?
-    @ViewBuilder let actions: Actions
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .top, spacing: 8) {
-                Text(title)
-                    .font(.title3.weight(.medium))
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityAddTraits(.isHeader)
-                Spacer(minLength: 0)
-                if let dismiss {
-                    Circle().fill(TileWall.signal)
-                        .frame(width: 8, height: 8)
-                        .padding(.top, 6)
-                        .accessibilityHidden(true)
-                    Button(dismissLabel, systemImage: "xmark", action: dismiss)
-                        .labelStyle(.iconOnly)
-                        .buttonStyle(.borderless)
-                }
-            }
-            Text(detail)
-                .font(.callout)
-                .foregroundStyle(TileWall.muted)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 4)
-            HStack(alignment: .bottom, spacing: 8) {
-                glyph.frame(width: 43, height: 43)
-                Spacer(minLength: 0)
-                actions
-            }
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(TileWall.tile, in: TileWall.shape)
-    }
-}
-
-struct GitHubSetupButton: View {
-    @ObservedObject private var accounts = CompanionAccounts.shared
-    @State private var showingSetup = false
-    @State private var signInMessage: String?
-    var tileWall = false
-
-    var body: some View {
-        Group {
-            if tileWall {
-                setupButton.buttonStyle(TileWallButton())
-            } else {
-                setupButton.buttonStyle(.bordered)
-            }
-        }
-        .sheet(isPresented: $showingSetup) {
-            AgentModalPanel(title: accounts.github.username == nil ? "Set up GitHub" : "Share with GitHub") {
-                VStack(alignment: .leading, spacing: 10) {
-                    if let username = accounts.github.username {
-                        Label("Connected as \(username)", systemImage: "checkmark.circle")
-                        Text("Ask Violet to share an app you’ve made.")
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Text("Connect your GitHub account to publish and share your app’s source code.")
-                            .foregroundStyle(.secondary)
-                        if AgentSetupTool.githubCLI != nil {
-                            Button("Sign in to GitHub…", action: signInToGitHub)
-                        } else {
-                            Text("GitHub CLI is unavailable.").foregroundStyle(.secondary)
-                        }
-                        if let message = signInMessage ?? accounts.github.message {
-                            Text(message).font(.caption).foregroundStyle(.secondary)
-                        }
-                    }
-                    Button("Refresh status") { Task { await accounts.refreshGitHub() } }
-                        .buttonStyle(.borderless)
-                }
-            }
-            .task { await accounts.refreshGitHub() }
-        }
-    }
-
-    private var setupButton: some View {
-        Button {
-            showingSetup = true
-        } label: {
-            if accounts.github.username != nil {
-                Label("GitHub connected", systemImage: "checkmark.circle")
-            } else {
-                Text("Set up GitHub")
-            }
-        }
-    }
-
-    private func signInToGitHub() {
-        Task {
-            do {
-                try await AgentSetupTool.signInToGitHub()
-                signInMessage = "Finish signing in in Terminal, then refresh status."
-            } catch {
-                signInMessage = "Couldn’t open GitHub sign-in. \(error.localizedDescription)"
-            }
         }
     }
 }

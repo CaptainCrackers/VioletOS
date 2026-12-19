@@ -16,8 +16,12 @@ final class MemoryDefaults: UserDefaults {
 final class AppDelegate {
     struct Phone { let key: String }
     struct Tenant { let workspace: URL? }
-    final class Onboarding { func connectedChatGPT() {} }
+    final class Onboarding { func connectedChatGPT() {}; var tooSmallForLocal: Bool { false } }
     struct Services { let builds = HostJobQueue() }
+    /// a send to a phone that is still open, and the file it installs
+    struct Promotion { let artifactPath: String? }
+    final class Promotions { var activePromotions: [Promotion] = [] }
+    let promotionService = Promotions()
 
     static let shared = AppDelegate()
     static var home = URL(fileURLWithPath: "/nonexistent")
@@ -29,10 +33,11 @@ final class AppDelegate {
     var codexHome: URL { Self.home }
     var support: URL { Self.home }
     var repo: URL { Self.home }
-    var workspaceTemplate: URL { Self.home }
+    /// (not there: a build's folder is made empty, not copied from the folder it lies in)
+    var workspaceTemplate: URL { Self.home.appendingPathComponent("template") }
     var effectiveLocalRepo: URL? { nil }
     var shownPhone: Phone? { nil }
-    var emulatorTenant: Tenant? { nil }
+    var emulatorTenant: Tenant? = nil
     var emulatorPhone: Phone? { nil }
     func log(_ line: String) {}
     func chatGPTConnected(_ account: ChatGPTAccount, client: String?) { modelChoices.signedIn(account, client: client) }
@@ -48,6 +53,8 @@ struct CapabilityExecutionContext {
     var localRepo: URL?
     var activePhoneKey: String?
     var isEmulatorTarget: Bool
+    var screenshotDirectory: URL?
+    var ownFolders: [URL] = []
 }
 final class Emulator {
     final class Coordinator {
@@ -70,8 +77,12 @@ enum ChatGPTFixture { case signedOut, signedIn, succeeds, cancels, fails, missin
     static func from(_ e: [String: String]) -> ChatGPTFixture? { nil }
 }
 enum MacAppBuild {
-    struct Built { var ok = false; var path: String?; var error = "" }
-    static func run(_ name: String, in folder: URL) async -> Built { Built() }
+    struct Built { var ok = false; var path: String?; var error = ""; var couldNotRun = false }
+    /// what the check on this Mac answers next
+    static var next = Built()
+    /// what the check on this Mac says of an app (what was set to come next, until a test says otherwise)
+    static var result: (_ name: String, _ folder: URL) -> Built = { _, _ in next }
+    static func run(_ name: String, in folder: URL) async -> Built { result(name, folder) }
 }
 enum AppBuildDeployPipeline {
     struct Synced { let binaryURL: URL }
@@ -82,7 +93,9 @@ struct BuildCardState {
     var title: String, status: Status, position: Double, detail: String, steps: [String]
     var seconds: Double?, started: Date?, canStop = false, retryLabel: String?
     var code: String?, installed = true, appName: String?, file: URL?, deviceID: String?
-    var macPlan = false
+    var macPlan = false, waitsToInstall = false, superseded = false, previewOnly = false
+    var earlier: [String] = []
+    var chat: String?, place = "", placeKeys: [String] = []
 }
 struct ConversationItem {
     enum Kind {
@@ -97,6 +110,7 @@ struct ConversationItem {
 final class Dictation: ObservableObject {
     @Published var listening = false
     @Published var text = ""
+    @Published var level: Double = 0
     @Published var problem: String?
     func start() { text = ""; listening = true }
     func cancel() { text = ""; listening = false }
