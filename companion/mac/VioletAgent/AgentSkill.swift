@@ -4,7 +4,9 @@ import Foundation
 struct AgentSkill {
     static func prompt(support: URL, checkout: URL) -> String {
         """
-        Set up Violet for this and future chats. Work only in the Violet locations below. Leave unrelated projects untouched. Ask for access if needed. Read the official skill at \(support.appendingPathComponent("agent-skills/violet/SKILL.md").path). Install it as your personal Violet skill using your supported skill location, preserving existing instructions. If skills are unavailable, save reusable instructions and explain how to use them. Violet is preparing the source at \(checkout.path). Wait for the download, use that checkout as your working directory, verify its version and read README.md and companion/mac/README.md. If Quick start is still on screen, ask me to click Next. Otherwise open Violet if needed. Verify the Preview connection for support directory \(support.path). Prepare app, OS and Mac development as described in the skill. Keep credentials private and existing permissions intact. Report what works, then ask what I'd like to make.
+        Set up Violet for this and future chats. Install the Violet skill from \(support.appendingPathComponent("agent-skills/violet").path) in your personal skills folder, including SKILL.md and connection.md. If you use a different format, adapt the guide for future chats.
+
+        Violet is preparing the VioletOS and Mac app sources at \(checkout.path). Get ready to build apps and games, modify VioletOS and work on the Mac app. Open Violet Agent if needed and check Preview using \(support.path). Tell me what's ready and ask what I'd like to make.
         """
     }
 
@@ -22,7 +24,7 @@ struct AgentSkill {
         App source revision: \(source)
         Initial support directory: \(support.path)
 
-        Rediscover and confirm the intended running profile on each new session. Treat these values as hints if the app was updated or moved. Never copy control tokens or account credentials into skills, prompts or logs.
+        Use these details to find this installation if Violet is closed or multiple copies are running.
         """
         try config.write(to: folder.appendingPathComponent("connection.md"), atomically: true, encoding: .utf8)
         try skill.write(to: folder.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
@@ -36,36 +38,58 @@ struct AgentSkill {
 
     # Violet
 
-    Read the adjacent connection.md, discover the current app and intended profile, and verify its version. When installing this skill, copy both files into the agent's supported personal skill directory so new chats can discover it. Preserve existing skills and configuration. Verify discovery in a new chat when the agent supports that check. If discovery requires a restart, say so.
+    Follow the user's existing development workflow and tool permissions. When a choice has a material consequence the user hasn't already agreed to, explain the specific impact and confirm that choice. For example, resetting Preview storage can erase saved apps. An ordinary Preview reboot is part of testing.
 
-    ## Connect
+    ## Find the project and Preview
 
-    Check for a running Violet Agent first. If needed, open it using the verified bundle path or resolve its bundle identifier if it moved. If the recorded profile is stale, rediscover the live connection. Ask which copy to use only when the target is ambiguous. If launching is unavailable, ask the user to open it. Respect existing permissions. Never assume Violet's ChatGPT sign-in also signs in another coding app.
+    VioletOS, its built-in apps and the Mac app share https://github.com/Immortal-Protocols/VioletOS.git. Quick start prepares a checkout in the background. Use the user's existing project or the prepared sources. If the download failed, clone the repo into a free development folder. The root README.md and AGENTS.md cover the build and tests.
 
-    Locate the source checkout prepared by Violet setup. If setup is still downloading it, wait before cloning. Read README.md, AGENTS.md and companion/mac/README.md. VioletOS and the Mac app share https://github.com/Immortal-Protocols/VioletOS.git. If absent, clone into an available development folder. Prefer the app's recorded source revision. Preserve existing edits and report incompatible tooling instead of resetting a checkout.
+    For Preview work, use the running Violet Agent or open the app listed in the adjacent connection.md with `open "$APP"`. That file also gives the support directory and source revision for this installation. If the app moved or the profile changed, resolve the current target. When multiple copies match, check which one the user means.
 
-    From that checkout run python3 tools/violet_emu.py ctl --support-dir SUPPORT capabilities and status, substituting the confirmed support path. Use that exact support path for every command. The CLI reads the private local control manifest itself. Never display or embed its token. Prefer bundled tools and the matching source version. Read command --help and capability errors before assuming a workflow exists. Diagnose startup problems with ctl logs host and ctl logs runtime.
+    From the VioletOS checkout, set SUPPORT to that profile's support directory. Define this shell helper for the examples below.
 
-    ## Build apps
+    ```sh
+    violet_ctl() { python3 tools/violet_emu.py ctl --support-dir "$SUPPORT" "$@"; }
+    violet_ctl capabilities
+    violet_ctl status
+    ```
 
-    Prefer Rust. Read SUPPORT/agent-workspace-template/AGENTS.md and its example. If the template is still being prepared, wait for setup or report the actual error. Copy the shipped template into SUPPORT/mac-builds/external only if absent. Preserve existing files and apps. Edit apps/NAME in that writable workspace.
+    The CLI handles authentication. Keep control tokens and credentials out of prompts, skills and logs. If Preview is stopped, use `violet_ctl start`. If onboarding is blocking Preview, finish the other setup work and tell the user that Next opens Preview. For startup errors, try `violet_ctl logs host` and `violet_ctl logs runtime`.
 
-    Run ctl apps build NAME --workspace WORKSPACE. On success, use the returned artifact path with ctl apps install NAME ARTIFACT --title TITLE --launch. These are subcommands after the full python3 tools/violet_emu.py ctl --support-dir SUPPORT prefix. Keep builds within the managed workspace. Use the current build result, not a stale artifact.
+    ## Make an app or game
 
-    Use ctl status, wake, screenshot OUTPUT.png, tap X Y and apps launch NAME. Check the app is in front and the screen awake. If screenOff stays true or focused stays false, retry Wake from Preview and verify again before tapping. Ask before a disruptive restart. Inspect an actual screenshot before choosing coordinates. Verify visible changes after tapping. A successful input response alone does not prove the app handled it. Confirm installed apps remain available after an ordinary Preview restart when persistence matters.
+    Start from the user's code, assets or an example in `$SUPPORT/agent-workspace-template`. The template's AGENTS.md describes the bundled builder's app formats and device APIs. Projects can live anywhere. For Preview's build command, stage the app in a managed workspace, such as the active workspace or a copy of the template under mac-builds. For example, set NAME to the app's directory name and TITLE to its display name.
 
-    ## Modify VioletOS
+    ```sh
+    WORKSPACE="$SUPPORT/mac-builds/external"
+    mkdir -p "$SUPPORT/mac-builds"
+    if [ ! -e "$WORKSPACE" ]; then
+        ditto "$SUPPORT/agent-workspace-template" "$WORKSPACE"
+    fi
+    ```
 
-    Check the active image with ctl os status. For a built-in app, run ctl os build-app NAME --no-patch --no-reboot first. This prepares the writable sources without changing the running emulator. Confirm the root from the returned artifact path before editing apps/open/NAME. A bundled install normally uses SUPPORT/os-workspace. A development build may use a checkout instead. Do not assume the separately downloaded source is active. Run ctl os build-app NAME to apply the edit to Preview, then launch and verify the visible result. Read command help and the returned build status.
+    For Rust, copy `apps/example` (Stopwatch) to `apps/$NAME` in the workspace and set the Cargo.toml package name to match. For Python, copy `python/tally` to `python/$NAME` and edit main.py. Set the display name in app.txt. For an existing project, sync the relevant files into the corresponding staging directory before building. Keep editing the original sources. Set LANGUAGE to rust or python.
 
-    For kernel, services or broader OS changes, follow the repository's AArch64 build instructions, then inspect ctl os apply --help to apply the resulting image and initfs to Preview. Verify the actual booted version and normal restart behavior. Keep physical phone changes explicit. Follow the selected board guide and obtain authorization before flashing a phone. Preserve Android and user data as the board guide requires.
+    ```sh
+    violet_ctl apps build "$NAME" --workspace "$WORKSPACE" --language "$LANGUAGE"
+    # Set ARTIFACT to the path field from the successful build.
+    violet_ctl apps install "$NAME" "$ARTIFACT" --title "$TITLE" --launch
+    ```
 
-    ## Modify Violet Agent for Mac
+    For quick iterations, try `violet_ctl apps hotswap "$NAME" "$ARTIFACT"`. To reopen an installed app, use `violet_ctl apps launch "$NAME"`. Check the screen with `violet_ctl screenshot "$SUPPORT/screenshots/preview.png"`. Use `violet_ctl wake` if asleep, `violet_ctl tap X Y` or `violet_ctl swipe X1 Y1 X2 Y2` to interact, and a second screenshot to check the result. If input appears ignored, check focus and screen state with `violet_ctl status`.
 
-    Prepare the Mac sources by reading companion/mac/README.md and the relevant code. Use an isolated development branch or worktree without discarding existing changes. Build a separate development Preview following the Mac guide and test its real launcher, window controls, chat and emulator paths. Check required tools and disk space before a large build. Run the repository's checks appropriate to the change. Do not publish or replace the regular app unless requested.
+    ## Change VioletOS
 
-    ## Future chats
+    `violet_ctl os status` identifies the active image. For a built-in app, `violet_ctl os build-app "$NAME" --no-patch --no-reboot` prepares its sources. The returned artifact path helps locate the active source tree, usually `$SUPPORT/os-workspace` for a bundled app or the checkout for a development build. Edit `apps/open/$NAME` there or bring in changes from your own repo. Run `violet_ctl os build-app "$NAME"` to apply the change, then open the app and test it.
 
-    Rediscover the running app, version and profile each time. Open it when possible, confirm the connection, and continue from the user's actual request. Keep the skill references current after updates. Report evidence from real builds, screenshots and interaction honestly. Preserve credentials and existing tool permissions. Ask before deleting saved work, flashing physical hardware or publishing changes unless already authorized.
+    For kernel or service changes, follow the checkout's AArch64 build guide. Use `violet_ctl os apply --help` for image and initfs options. Check the booted version and test a normal restart.
+
+    ## Try it on a phone
+
+    Pair through Violet in the sidebar. For a supported OS build from a checkout, Preview's Review & Send prepares the phone build. Match the confirmation code on the phone. See companion/mac/README.md for requirements and docs/developing-on-your-violet.md for trials and device-specific installation. The phone and Preview are separate targets.
+
+    ## Change Violet Agent for Mac
+
+    The Swift app is in companion/mac/VioletAgent. From companion/mac, run `xcodegen generate` and `open VioletAgent.xcodeproj` to build and run in Xcode. For a separate test app with a bundled emulator, use `bash companion/mac/scripts/build_dev_preview_app.sh --skip-dmg` from the repo root. See companion/mac/README.md for dependencies and tests. Launch the build and exercise the changed flow. For distribution, see companion/mac/UPDATER.md.
     """
 }
