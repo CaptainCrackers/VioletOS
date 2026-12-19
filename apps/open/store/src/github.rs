@@ -306,7 +306,7 @@ pub mod json {
         }
         pub fn as_u64(&self) -> Option<u64> {
             match self {
-                Val::Num(n) if *n >= 0.0 => Some(*n as u64),
+                Val::Num(n) if *n >= 0.0 && n.fract() == 0.0 => Some(*n as u64),
                 _ => None,
             }
         }
@@ -496,7 +496,11 @@ pub mod json {
 
     pub fn parse(bytes: &[u8]) -> Result<Val, String> {
         let mut p = Parser { b: bytes, i: 0 };
-        p.parse_val()
+        let value = p.parse_val()?;
+        if p.peek().is_some() {
+            return Err("trailing data after JSON value".into());
+        }
+        Ok(value)
     }
 
     pub fn push_escaped(out: &mut String, s: &str) {
@@ -793,6 +797,44 @@ pub fn prepare_python_program(raw: &[u8], manifest: Option<&str>) -> Option<Vec<
 
 // ---------------------------------------------------------------- GitHub JSON parsing & asset picking
 
+// The search response nests owner.login, while the local cache stores owner directly.
+// Both must agree with the repository used for the actual install.
+fn listing_identity(item: &json::Val, cached: bool) -> Option<(&str, &str, &str, String)> {
+    let full = item.get("full_name")?.as_str()?;
+    if normalize_repo(full)?.as_str() != full {
+        return None;
+    }
+    let (owner, name) = full.split_once('/')?;
+    if let Some(field) = item.get("name") {
+        if !field.as_str()?.eq_ignore_ascii_case(name) {
+            return None;
+        }
+    }
+    if let Some(field) = item.get("owner") {
+        let login = if cached { field } else { field.get("login")? };
+        if !login.as_str()?.eq_ignore_ascii_case(owner) {
+            return None;
+        }
+    }
+    let id = derive_pkg_id(full, name)?;
+    if cached && item.get("pkg_id").is_some_and(|field| field.as_str() != Some(&id)) {
+        return None;
+    }
+    Some((full, owner, name, id))
+}
+
+fn valid_download_url(url: &str) -> bool {
+    let Some((host, path)) = url.strip_prefix("https://").and_then(|s| s.split_once('/')) else {
+        return false;
+    };
+    !host.is_empty()
+        && host.split('.').all(|label| {
+            !label.is_empty() && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        && !path.is_empty()
+        && !path.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
 pub fn parse_search_json(bytes: &[u8]) -> Result<Vec<RemoteRepo>, String> {
     let root = json::parse(bytes).map_err(|_| "Malformed GitHub JSON".to_string())?;
     let items = root
@@ -801,26 +843,11 @@ pub fn parse_search_json(bytes: &[u8]) -> Result<Vec<RemoteRepo>, String> {
         .ok_or_else(|| "Missing items in GitHub response".to_string())?;
     let mut out = Vec::with_capacity(items.len());
     for item in items {
-        let Some(full_name) = item.get("full_name").and_then(|v| v.as_str()) else {
+        let Some((full_name, owner, name, pkg_id)) = listing_identity(item, false) else {
             continue;
         };
-        let Some((owner_fallback, name_fallback)) = full_name.split_once('/') else {
-            continue;
-        };
-        let name = item
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or(name_fallback)
-            .to_string();
-        let owner = item
-            .get("owner")
-            .and_then(|o| o.get("login"))
-            .and_then(|v| v.as_str())
-            .unwrap_or(owner_fallback)
-            .to_string();
-        let Some(pkg_id) = derive_pkg_id(full_name, &name) else {
-            continue;
-        };
+        let owner = owner.to_string();
+        let name = name.to_string();
         let description = item
             .get("description")
             .and_then(|v| v.as_str())
@@ -885,7 +912,7 @@ pub fn pick_release_asset(
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             let size = a.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
-            if name.is_empty() || url.is_empty() || size == 0 {
+            if name.is_empty() || !valid_download_url(url) || size == 0 {
                 continue;
             }
             let lower = name.to_ascii_lowercase();
@@ -1003,33 +1030,11 @@ pub fn decode_cache(raw: &str) -> Vec<RemoteRepo> {
     };
     let mut out = Vec::with_capacity(items.len());
     for item in items {
-        let Some(full_name) = item.get("full_name").and_then(|v| v.as_str()) else {
+        let Some((full_name, owner, name, pkg_id)) = listing_identity(&item, true) else {
             continue;
         };
-        let Some((owner_fb, name_fb)) = full_name.split_once('/') else {
-            continue;
-        };
-        let name = item
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or(name_fb)
-            .to_string();
-        let owner = item
-            .get("owner")
-            .and_then(|v| v.as_str())
-            .unwrap_or(owner_fb)
-            .to_string();
-        let Some(pkg_id) = item
-            .get("pkg_id")
-            .and_then(|v| v.as_str())
-            .map(String::from)
-            .or_else(|| derive_pkg_id(full_name, &name))
-        else {
-            continue;
-        };
-        if is_reserved_pkg(&pkg_id) {
-            continue;
-        }
+        let owner = owner.to_string();
+        let name = name.to_string();
         let description = item
             .get("description")
             .and_then(|v| v.as_str())
@@ -1727,6 +1732,47 @@ mod tests {
         assert_eq!(derive_pkg_id("x/store", "store"), None);
         assert_eq!(derive_pkg_id("x/python", "python"), None);
         assert_eq!(derive_pkg_id("x/agent", "agent"), None);
+    }
+
+    #[test]
+    fn invalid_listings_do_not_hide_a_valid_neighbor() {
+        let rows = r#"[
+            {"full_name":"missing-owner"},
+            {"full_name":"demo/a/b","name":"a"},
+            {"full_name":"demo/notes","owner":{"login":"someone-else"}},
+            {"full_name":"demo/notes","name":"different"},
+            {"full_name":"demo/notes","name":123},
+            {"full_name":"demo/clock","name":"clock"}
+        ]"#;
+        let search = format!(r#"{{"items":{rows}}}"#);
+        for repos in [parse_search_json(search.as_bytes()).unwrap(), decode_cache(rows)] {
+            assert_eq!(repos.len(), 1);
+            assert_eq!(repos[0].full_name, "demo/clock");
+        }
+        assert!(decode_cache(r#"[{"full_name":"demo/clock","pkg_id":"other"}]"#).is_empty());
+    }
+
+    #[test]
+    fn invalid_release_entries_do_not_mask_an_installable_asset() {
+        let releases = br#"[
+            {"assets":[
+                {"name":"clock-aarch64.vbdl","size":1.5,"browser_download_url":"https://example.com/bad.vbdl"},
+                {"name":"clock-aarch64.elf","size":120,"browser_download_url":"missing-scheme"},
+                {"name":"clock-aarch64.elf","size":120,"browser_download_url":"https://example.com/bad\nlink"},
+                {"name":"clock-aarch64.elf","size":120,"browser_download_url":"https:///empty-host"}
+            ]},
+            {"assets":[{"name":"clock.elf","size":256,"browser_download_url":"https://example.com/clock.elf"}]}
+        ]"#;
+        let asset = pick_release_asset(releases, "clock", TargetArch::Aarch64).unwrap().unwrap();
+        assert_eq!(asset.url, "https://example.com/clock.elf");
+    }
+
+    #[test]
+    fn incomplete_or_trailing_metadata_is_rejected() {
+        for bad in [b"{".as_slice(), br#"{"items":[]} extra"#] {
+            assert!(parse_search_json(bad).is_err());
+        }
+        assert!(pick_release_asset(b"[]oops", "clock", TargetArch::Aarch64).is_err());
     }
 
     #[test]
