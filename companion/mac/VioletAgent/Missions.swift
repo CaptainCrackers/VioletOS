@@ -298,7 +298,7 @@ struct MissionsPage: View {
                         .frame(width: 36, height: 36)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(me).font(Violet.text(15)).foregroundStyle(Violet.ink)
-                        Text("You · not on the board yet: your first merged mission puts you here")
+                        Text("You · no recorded score yet")
                             .font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
                     }
                     Spacer()
