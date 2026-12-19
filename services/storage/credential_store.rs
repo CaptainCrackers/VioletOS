@@ -3,8 +3,8 @@
 //! volume key, a Display-badged verified unlock and the Runtime-badged
 //! principal can authorize credential wrapping/unwrapping.
 //!
-//! The existing Sentinel Sealer is reused directly. No new cipher is invented,
-//! and the volume key and the wrapping master never leave this service.
+//! The heapless adapter implements the existing Sentinel vss1 format using
+//! Storage cryptography. The volume key and wrapping master stay in Storage.
 
 use super::super::crypt::{self, VolumeKey, Secret};
 use super::credential::{self, binding::{Binding, Refusal, Result}, wire, KEY_BYTES, SEALED_BYTES};
@@ -199,4 +199,29 @@ pub fn serve(window:&mut [u8], len:usize, epoch:u32, badge:Badge, volume:Option<
         Err(error)=>proto::reply(window,if error==Refusal::Invalid{-22}else{-13},epoch,0,0,false),
     }
     true
+}
+
+#[cfg(test)]
+#[path = "../../system/sentinel/seal.rs"]
+mod sentinel_reference;
+
+#[cfg(test)]
+#[test]
+fn fixed_credential_codec_matches_shipped_sentinel() {
+    let master=[0x37;32];
+    let key=core::array::from_fn(|i| (i*5+1) as u8);
+    let binding=Binding::from_runtime("vaultproof",&[0x42;32],credential::Origin::Installed,"test-slot").unwrap();
+    let label=binding.label();
+    let label_text=core::str::from_utf8(label.as_bytes()).unwrap();
+    let fixed=FixedSealer(Secret::new(&master));
+    let reference=sentinel_reference::Sealer::new(master);
+    let sealed=fixed.seal(label.as_bytes(),&key);
+    assert_eq!(reference.seal(label_text,&key).as_bytes(),&sealed);
+    assert_eq!(reference.open(label_text,core::str::from_utf8(&sealed).unwrap()).unwrap(),key);
+    assert_eq!(fixed.open(label.as_bytes(),&sealed).unwrap().expose(),&key);
+    for i in 5..sealed.len() {
+        let mut changed=sealed;
+        changed[i]=if changed[i]==b'a'{b'b'}else{b'a'};
+        assert!(fixed.open(label.as_bytes(),&changed).is_none());
+    }
 }
