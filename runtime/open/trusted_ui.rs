@@ -1345,3 +1345,9 @@ impl Runtime {
         }
     }
 }
+
+/// Fresh Display gate; the PID is obtained from the trapped app by Runtime.
+pub fn credential_display_ready(pid:u32)->bool {
+    pid!=0 && call(Message::new(EXECUTE, SCREEN_VAULT_QUERY, 0).with_arg(pid)).op==OK
+}
+pub fn credential_cable()->bool { st().usb || cable_touched(sys::now_ns()) }

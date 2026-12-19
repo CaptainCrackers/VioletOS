@@ -426,3 +426,8 @@ pub fn update(step: u32, path: &str, w: &[u32]) -> Result<(Message, u32), i32> {
 mod volume;
 #[cfg(target_os = "none")]
 pub use volume::{log_rate, unlock, AppWindow};
+
+#[cfg(target_os = "none")]
+pub fn wipe_credential_window() { window(|win| { for b in win { unsafe { core::ptr::write_volatile(b,0) } } }); }
+#[cfg(target_os = "none")]
+pub use volume::credential_call;

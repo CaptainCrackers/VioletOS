@@ -749,6 +749,9 @@ pub struct Display {
     off: bool,
     /// The key block's state has been read.
     started: bool,
+    /// Storage credential gate acknowledged; only a real Display unlock opens it.
+    vault_ready: bool,
+    vault_lock_confirmed: bool,
     /// The overlay as last switched to (drawn and armed), and whether it
     /// must be drawn again.
     shown: Mode,
@@ -878,6 +881,8 @@ impl Display {
             focused: false,
             off: false,
             started: false,
+            vault_ready: false,
+            vault_lock_confirmed: false,
             shown: Mode::App,
             dirty: true,
             clear: false,
@@ -1091,10 +1096,11 @@ impl Display {
     /// blank before the screen goes off.
     fn runtime(&mut self, hw: &mut impl Board, m: Message) -> Message {
         let now = hw.now_ns();
-        if self.idle(now) {
+        if self.idle(hw, now) {
             self.settle(hw, now);
         }
         if m.op == EXECUTE && m.key == POWER {
+            self.close_credential_vault(hw);
             self.comp.clear(hw);
             self.comp.scene.set_power(false);
             self.off = true;
@@ -1138,7 +1144,7 @@ impl Display {
         self.start(hw, now);
         // Whatever it calls (a client that only presents still meets it),
         // and the lock screen covers its rows before the request is served.
-        if self.idle(now) {
+        if self.idle(hw, now) {
             self.settle(hw, now);
         }
         // Reading a frozen image does not drive animation or touch handling.
@@ -1229,12 +1235,21 @@ impl Display {
                 _ => Message::error(INVALID),
             },
             SCREEN_LOCK => {
+                if self.ui.pass.is_set() { self.close_credential_vault(hw); }
                 self.clear_snapshot();
                 let mut r = Message::result(0);
                 r.arg = self.ui.pass.lock() as u32;
                 self.revoke_screen_share(true);
                 self.check_fp(hw, now);
                 r
+            }
+            SCREEN_VAULT_QUERY => {
+                let p=&self.ui.pass;
+                if self.vault_ready && p.opened && !p.locked && p.step.is_none()
+                    && self.focused && !self.off && self.ui.mode()==Mode::App
+                    && self.front_pid!=0 && self.front_pid==m.arg && m.value==0 {
+                    Message::result(0)
+                } else { Message::error(DENIED) }
             }
             SCREEN_FP => {
                 if self.ui.pass.locked || self.ui.pass.step.is_some() {
@@ -1335,9 +1350,10 @@ impl Display {
     /// The idle lock: no touch for trusted::AUTO_LOCK_NS. Run on every
     /// request and on Display's own timer, not only when the Open Runtime
     /// syncs.
-    fn idle(&mut self, now: u64) -> bool {
+    fn idle(&mut self, hw: &mut impl Board, now: u64) -> bool {
         let locked = self.started && self.ui.pass.idle(now, self.touched_ns);
         if locked {
+            self.close_credential_vault(hw);
             self.clear_snapshot();
             self.events |= EV_IDLE;
             self.revoke_screen_share(true);
@@ -1353,7 +1369,7 @@ impl Display {
         if !self.started {
             return;
         }
-        let _ = self.idle(now);
+        let _ = self.idle(hw, now);
         if self.ui.mode() != Mode::App {
             self.system_touches(hw, now);
         }
@@ -1506,6 +1522,8 @@ impl Display {
         self.started = true;
         let info = key_call(hw, vfsproto::UNLOCK, &[0; vfsproto::ENTROPY]);
         self.disk = info.is_some();
+        self.vault_ready = info.as_ref().is_some_and(|i| i.state==State::Open && !i.pin_set);
+        self.vault_lock_confirmed = false;
         self.ui.pass.boot(info, now);
     }
 
@@ -1523,7 +1541,7 @@ impl Display {
     fn bluetooth(&mut self, hw: &mut impl Board, m: Message) -> Message {
         let now = hw.now_ns();
         self.start(hw, now);
-        if self.idle(now) {
+        if self.idle(hw, now) {
             self.settle(hw, now);
         }
         let r = match m.key {
@@ -1567,6 +1585,7 @@ impl Display {
     fn sync(&mut self, hw: &mut impl Board, m: &Message, now: u64) -> Message {
         let asleep = m.value & SYNC_ASLEEP != 0;
         if asleep {
+            self.close_credential_vault(hw);
             self.clear_snapshot();
             self.ui.pass.lock();
             self.revoke_screen_share(true);
@@ -1601,7 +1620,7 @@ impl Display {
             self.ui.studio = m.tail[7] & 2 != 0 && cfg!(band_over_app);
         }
         self.work(hw, now);
-        let _ = self.idle(now);
+        let _ = self.idle(hw, now);
         Message::result(0)
     }
 
@@ -1996,10 +2015,14 @@ impl Display {
         }
         let start = hw.now_ns();
         let kek = self.kek;
-        let mut vault = KeyBlock { hw, kek };
+        let mut vault = KeyBlock { hw, kek, opened_credential:false };
         let mut acts = 0;
         while self.ui.pass.busy() && vault.hw.now_ns().saturating_sub(start) < SLICE_NS {
             acts |= self.ui.pass.work(500, now, &mut vault);
+        }
+        if vault.opened_credential && !self.ui.pass.locked {
+            self.vault_ready=true;
+            self.vault_lock_confirmed=false;
         }
         if acts != 0 && self.ui.pass.note == "WRONG PASSCODE" {
             self.events |= EV_WRONG;
@@ -2267,7 +2290,28 @@ impl Display {
 
     /// After every request: overlays coming and going (covering the client
     /// or giving its rows back), an answered prompt, and the drawing.
+    /// Lock acknowledgement travels on Display's independent Storage key window.
+    fn close_credential_vault(&mut self, hw:&mut impl Board) {
+        self.vault_ready=false;
+        if self.vault_lock_confirmed {return;}
+        self.vault_lock_confirmed=credential_lock(hw);
+    }
+    fn sync_credential_vault(&mut self, hw:&mut impl Board) {
+        if self.ui.pass.locked || self.off {
+            self.close_credential_vault(hw);
+        } else if self.focused && self.ui.pass.opened && !self.ui.pass.is_set()
+            && !self.vault_ready && self.vault_lock_confirmed {
+            // In a no-passcode setup Display independently reauthenticates
+            // the volume when the screen wakes. PIN/biometric unlocks do not
+            // take this path: only the actual PIN key-block call opens it.
+            self.vault_lock_confirmed=false;
+            self.vault_ready=key_call(hw,vfsproto::UNLOCK,&[0;vfsproto::ENTROPY])
+                .is_some_and(|i|i.state==State::Open && !i.pin_set);
+        }
+    }
+
     fn settle<B: Board>(&mut self, hw: &mut B, now: u64) {
+        self.sync_credential_vault(hw);
         self.check_fp(hw, now);
         if self.snapshot.state != SnapshotState::Idle && !self.snapshot_valid(now) {
             self.clear_snapshot();
@@ -3471,6 +3515,7 @@ fn mix_px(a: u32, b: u32, t: f32) -> u32 {
 struct KeyBlock<'a, B: Board> {
     hw: &'a mut B,
     kek: [u8; 16],
+    opened_credential: bool,
 }
 impl<B: Board> Vault for KeyBlock<'_, B> {
     fn unlock(&mut self, secret: &[u8; 32]) -> Info {
@@ -3478,6 +3523,7 @@ impl<B: Board> Vault for KeyBlock<'_, B> {
         data[vfsproto::ENTROPY..].copy_from_slice(secret);
         let r = key_call(self.hw, vfsproto::UNLOCK, &data);
         trusted::wipe(&mut data);
+        self.opened_credential = r.as_ref().is_some_and(|i| i.state==State::Open);
         r.unwrap_or(closed())
     }
     fn set(&mut self, old: Option<&[u8; 32]>, new: Option<&trusted::NewSecret>) -> Info {
@@ -3509,6 +3555,17 @@ fn closed() -> Info {
 
 /// One request to the key block (vfsproto.rs UNLOCK or SETPIN). None:
 /// Storage has no disk at all, so nothing was ever kept.
+fn credential_lock(hw:&mut impl Board)->bool {
+    let r=vfsproto::Req{op:0x42,..vfsproto::Req::default()};
+    let Some(n)=vfsproto::encode(hw.key_window(),&r,b"",b"",b"",b"") else{return false};
+    let code=hw.key_send(n);
+    let win=hw.key_window();
+    let a=vfsproto::answer(win);
+    let valid=code==OK && a.status==0 && a.len==0 && !a.more;
+    trusted::wipe(&mut win[..n.max(vfsproto::REPLY)]);
+    valid
+}
+
 pub fn key_call(hw: &mut impl Board, op: u32, data: &[u8]) -> Option<Info> {
     let r = vfsproto::Req { op, ..vfsproto::Req::default() };
     let Some(n) = vfsproto::encode(hw.key_window(), &r, b"", b"", b"", data) else { return Some(closed()) };
