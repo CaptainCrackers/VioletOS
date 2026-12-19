@@ -33,6 +33,10 @@ enum AgentDraftHost {
                             precondition(url.absoluteString.hasPrefix(target == .codex ? "codex://new?" : "claude://code/new?"))
                         })
                     precondition(opened == (installed && target != .other))
+                    let guidance = target.feedback(copied: copied)
+                    precondition(guidance.contains("⌘V") && guidance.contains("Copied"))
+                    precondition(target == .other || guidance.contains(target.rawValue))
+                    precondition(!target.feedback(copied: false).contains("⌘V"))
                     precondition(copied && board.string(forType: .string) == prompt)
                 }
             }

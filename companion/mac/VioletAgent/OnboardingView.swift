@@ -308,9 +308,6 @@ struct OnboardingView: View {
                 Text("Quick start")
                     .font(Violet.display(36)).tracking(-0.6)
                     .padding(.bottom, 10)
-                Text("Send your agent a prompt to set up Violet.")
-                    .font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
-                    .padding(.bottom, 24)
                 AgentHandoffButtons()
                 HStack {
                     Button("Back") { quickStart = false }

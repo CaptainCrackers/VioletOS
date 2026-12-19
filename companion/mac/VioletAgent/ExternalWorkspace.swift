@@ -127,7 +127,7 @@ final class ExternalWorkspace: ObservableObject {
         }
         let prompt = AgentSkill.prompt(support: support, checkout: checkout.folder)
         let copied = AgentDraft.share(agent, text: prompt, folder: ready ? checkout.folder : nil)
-        feedback = copied ? "✓ Prompt copied" : "Couldn’t copy. Try again."
+        feedback = agent.feedback(copied: copied)
     }
 }
 
@@ -136,6 +136,12 @@ struct AgentHandoffButtons: View {
 
     var body: some View {
         VStack(spacing: 10) {
+            Text("Choose an agent to copy the setup prompt.\nNo prompt? Paste in a new chat with ⌘V.")
+                .font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("handoff.instructions")
+                .padding(.bottom, 10)
             ForEach(CodingAgent.allCases, id: \.self) { agent in
                 Button {
                     workspace.handoff(agent)
@@ -153,6 +159,7 @@ struct AgentHandoffButtons: View {
             }
             Text(workspace.feedback.isEmpty ? " " : workspace.feedback)
                 .font(Violet.text(13)).foregroundStyle(Violet.inkSoft)
+                .multilineTextAlignment(.center)
                 .accessibilityIdentifier("handoff.feedback")
         }
         .onAppear { workspace.clearFeedback() }

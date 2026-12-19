@@ -1,6 +1,14 @@
 import AppKit
 enum CodingAgent: String, CaseIterable {
     case codex = "Codex", claude = "Claude", other = "Other"
+
+    func feedback(copied: Bool) -> String {
+        guard copied else { return "Couldn’t copy. Try again." }
+        switch self {
+        case .other: return "✓ Copied. Paste in your agent with ⌘V."
+        case .codex, .claude: return "✓ Copied. No prompt in \(rawValue)? Press ⌘V."
+        }
+    }
 }
 
 enum AgentDraft {
