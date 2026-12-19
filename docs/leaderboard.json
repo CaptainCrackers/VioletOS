@@ -1,13 +1,13 @@
 {
   "schema_version": "1.0.0",
   "rubric_version": "1.0.0",
-  "generated_at": "2026-12-19T10:56:03Z",
+  "generated_at": "2026-12-19T20:47:20Z",
   "season_days": 90,
   "season_start": "2026-09-20",
   "season_end": "2026-12-19",
-  "total_contributors": 3,
-  "total_entries": 175,
-  "total_points": 35642,
+  "total_contributors": 4,
+  "total_entries": 176,
+  "total_points": 35762,
   "contributors": [
     {
       "name": "nskpaun",
@@ -141,6 +141,32 @@
         "community_builder"
       ],
       "rank": 3
+    },
+    {
+      "name": "ConProgramming",
+      "handle": "ConProgramming",
+      "display_name": "ConProgramming",
+      "url": "https://github.com/ConProgramming",
+      "points": 120,
+      "season_points": 120,
+      "n": 1,
+      "pr_count": 0,
+      "direct_commit_count": 0,
+      "app_count": 1,
+      "areas": ["app"],
+      "made": [
+        "Converter"
+      ],
+      "first": "dec 2026",
+      "stamps": [
+        {"id": "first_pr", "name": "First PR", "category": "milestone"},
+        {"id": "shipped", "name": "Shipped", "category": "apps"}
+      ],
+      "stamp_ids": [
+        "first_pr",
+        "shipped"
+      ],
+      "rank": 4
     }
   ]
 }
