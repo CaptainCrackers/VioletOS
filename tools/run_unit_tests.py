@@ -1821,6 +1821,7 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
         ("ChatLockHost", [va / "AppModel.swift", va / "AppModelCodex.swift", va / "ChatLock.swift", va / "Codex.swift", va / "CodexDirectTools.swift", va / "CodexLogin.swift", ts / "ChatLockFake.swift", ts / "ChatLockHost.swift"], REPO / "build/tests/companion-chat-lock/host", 8),
         # Real commands under the chat's lock, run by the Codex the app ships; without that binary (CI) it skips itself.
         ("ChatLockProbeHost", [va / "ChatLock.swift", ts / "ChatLockProbeHost.swift"], REPO / "build/tests/companion-chat-lock/probe", 8),
+        ("LeaderboardHost", [va / "LeaderboardData.swift", ts / "LeaderboardHost.swift"], REPO / "build/tests/companion-missions/leaderboard", 12),
         ("AppSlugHost", [va / "AppSlug.swift", ts / "AppSlugHost.swift"], REPO / "build/tests/companion-store/app-slug", 12),
         ("ChatSendRouterHost", [va / "ChatSendRouter.swift", ts / "ChatSendRouterHost.swift"], REPO / "build/tests/companion-store/chat-send-router", 12),
         ("HandsetTextQueueAdversarialHost", [va / "ChatSendRouter.swift", ts / "HandsetTextQueueAdversarialHost.swift"], REPO / "build/tests/companion-store/handset-text-queue", 12),
