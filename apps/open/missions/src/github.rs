@@ -999,19 +999,17 @@ mod tests {
     fn parses_repo_docs_leaderboard_json() {
         let raw = include_bytes!("../../../../docs/leaderboard.json");
         let board = parse_leaderboard_json(raw).expect("docs/leaderboard.json must parse");
-        assert_eq!(board.len(), 3);
-        assert_eq!(board[0].handle, "nskpaun");
-        assert_eq!(board[0].points, 26_176);
-        assert_eq!(board[0].rank, 1);
-        assert!(board[0].stamps.iter().any(|s| s == "Red Team"));
-
-        assert_eq!(board[1].handle, "wonderdawg");
-        assert_eq!(board[1].points, 8_686);
-        assert_eq!(board[1].rank, 2);
-
-        assert_eq!(board[2].handle, "Leanderlorenzo");
-        assert_eq!(board[2].points, 630);
-        assert_eq!(board[2].rank, 3);
+        let index = json::parse(raw).unwrap();
+        let total: u64 = board.iter().map(|c| u64::from(c.points)).sum();
+        assert!(!board.is_empty());
+        assert_eq!(index.get("total_contributors").and_then(|v| v.as_u64()), Some(board.len() as u64));
+        assert_eq!(index.get("total_points").and_then(|v| v.as_u64()), Some(total));
+        assert!(board.windows(2).all(|pair| pair[0].points >= pair[1].points));
+        for (i, row) in board.iter().enumerate() {
+            assert_eq!(row.rank as usize, i + 1);
+            assert!(!row.handle.is_empty());
+        }
+        assert!(board.iter().any(|c| c.stamps.iter().any(|s| s == "Red Team")));
     }
 
     #[test]
