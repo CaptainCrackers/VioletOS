@@ -42,6 +42,8 @@ use violet::{
 pub enum Action {
     System(Section),
     OpenAgent,
+    VpnOpen,
+    VpnStop,
     UnpairAgent,
     Sound,
     Brightness(u8),
@@ -161,6 +163,8 @@ enum Act {
     SavePreset,
     DropPreset(String),
     OpenAgent,
+    VpnOpen,
+    VpnStop,
     AskUnpairAgent,
     TryAgent,
     /// Hand the search that found nothing to the agent: "Add a setting: …".
@@ -392,6 +396,18 @@ const JOIN: &[&str] = &["dots", "chosen", "slots", "strokes", "lines"];
 const MAY_KEYS: [&str; pages::MAY.len()] = ["may:net", "may:location", "may:mic", "may:camera", "may:bluetooth", "may:install-apps"];
 
 /// The pages. Each is a function of the settings and the handset's state.
+fn vpn_rows(st: &Status) -> Vec<(Row, Act)> {
+    let value = match st.vpn.as_str() {
+        "off" => "Off", "starting" => "Starting", "routing" => "Routing", "locked" => "Locked",
+        _ => return Vec::new(),
+    };
+    let mut rows = vec![(Row::new("WireGuard").icon("shield").value(value).trail(Trail::Chevron), Act::VpnOpen)];
+    if st.vpn != "off" {
+        rows.push((Row::new("Disconnect VPN").caption("Restore the ordinary network route"), Act::VpnStop));
+    }
+    rows
+}
+
 fn page(page: Page, st: &Status) -> Vec<Part> {
     let s = &fp::look().settings;
     let nav = |label: &str, icon: &'static str, value: String, to: Act| (Row::new(label).icon(icon).value(value).trail(Trail::Chevron), to);
@@ -424,6 +440,7 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
                         nav("Hotspot", "link", "Off".into(), Act::Open(Page::Hotspot)),
                         (Row::new("Flight mode").icon("plane").trail(Trail::Switch(0.0)), Act::Flight),
                 ]);
+                rows.extend(vpn_rows(st));
             }
             out.extend(root_rest(st));
             out
@@ -439,6 +456,7 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
             // VioletOS has no hotspot and no flight mode yet: the rows say so and do nothing
             network_rows.push((Row::new("Hotspot").icon("link").value("Unavailable"), Act::None));
             network_rows.push((Row::new("Flight mode").icon("plane").value("Unavailable"), Act::None));
+            network_rows.extend(vpn_rows(st));
             [
             Part::Rows {
                 lamps: Vec::new(),
@@ -3059,6 +3077,11 @@ impl Menu {
                 None
             }
             Act::OpenAgent => Some(Action::OpenAgent),
+            Act::VpnOpen => Some(Action::VpnOpen),
+            Act::VpnStop => {
+                self.dialog = Some((Dialog::new("Disconnect WireGuard?", "New network traffic will use the ordinary internet route.", "Disconnect", Tone::Fault), Action::VpnStop));
+                None
+            }
             Act::AskUnpairAgent => {
                 self.dialog = Some((Dialog::new(
                     "Unpair this Mac?",

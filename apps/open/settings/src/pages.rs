@@ -169,6 +169,7 @@ pub struct Status {
     /// The application whose page is open (Settings › Applications › one), and what it may use.
     pub uses: Option<Uses>,
     pub wifi: String,
+    pub vpn: String,
     pub usb_phase: Option<u32>,
     pub bt_on: bool,
     pub bt_open: bool,

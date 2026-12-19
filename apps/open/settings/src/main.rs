@@ -65,6 +65,7 @@ fn status() -> Status {
         uses: None,
         usb_phase: st.get("usb_phase").and_then(|s| s.parse().ok()),
         wifi: wifi::App::summary(),
+        vpn: violet::sys("vpn status").trim().into(),
         bt_on: bt.get("on").is_some_and(|v| v == "1"),
         bt_open: bt.get("open").is_some_and(|v| v == "1"),
         bt_bonds: bt.get("bonds").and_then(|v| v.parse().ok()).unwrap_or(0),
@@ -205,6 +206,14 @@ impl App {
                 } else {
                     self.menu.tell("Could not unpair", "Try again in a moment");
                 }
+            }
+            Action::VpnOpen => {
+                let answer = violet::sys("open /apps/wireguard");
+                if answer.trim().starts_with("error") { self.menu.tell("WireGuard is unavailable", ""); }
+            }
+            Action::VpnStop => {
+                if violet::sys("vpn stop").trim() != "ok" { self.menu.tell("Could not disconnect VPN", ""); }
+                self.refresh();
             }
             Action::Sound => self.refresh(),
             Action::Shield(on) => {
