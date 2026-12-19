@@ -33,7 +33,18 @@ final class MacLiveVoice: LiveVoice {
 
     /// Starts the waiting server once the speech models are loaded (and Inkling, for a chat that answers on this
     /// Mac). Called whenever the Mac's models change; does nothing while a fitting one waits.
+    static func refreshWarmup(_ host: HostModel) {
+        let models = host.macModels!
+        let waiting = warm.map { $0.matches(host) && !$0.serverReady } ?? false
+        VoiceChat.shared.updateWarmup(
+            installing: host.hostDownloadingVoiceModels && !models.speechLoaded,
+            loading: models.speech == .starting,
+            waitingForServer: models.speech == .ready && (waiting ||
+                (host.macChatAnswersLocally && models.inklingStarting)))
+    }
+
     static func prewarm(_ host: HostModel) {
+        defer { refreshWarmup(host) }
         guard host.macModels.speech == .ready,
               VoiceAgent.environment(repo: host.repo, support: host.support) != nil, active == nil else { return }
         if host.macChatAnswersLocally && !host.macModels.inklingReady { return }
@@ -206,7 +217,10 @@ final class MacLiveVoice: LiveVoice {
             guard let self else { return }
             guard self.running else {
                 // a waiting server that died: the next press starts its own
-                if MacLiveVoice.warm === self { MacLiveVoice.warm = nil }
+                if MacLiveVoice.warm === self {
+                    MacLiveVoice.warm = nil
+                    MacLiveVoice.refreshWarmup(self.host)
+                }
                 self.booted = false
                 self.serverReady = false
                 return
@@ -221,6 +235,7 @@ final class MacLiveVoice: LiveVoice {
         case .ready:
             VoiceChat.log("server ready, running=\(running)")
             serverReady = true
+            if MacLiveVoice.warm === self { MacLiveVoice.refreshWarmup(host) }
             if running { listen() }
         case .heard(let t): onHeard(t)
         case .user(let t):

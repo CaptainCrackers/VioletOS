@@ -300,21 +300,40 @@ struct Composer: View {
             .accessibilityLabel(dictation.listening ? "Stop dictating" : "Dictate")
             .accessibilityIdentifier("composer.dictate")
             // voice chat while the composer is empty; send as soon as there is something to send
-            Button {
-                VoiceChat.log("key: empty=\(empty) stop=\(stop != nil) canCompose=\(state.canCompose) dictating=\(dictation.listening)")
-                if empty, let stop { stop() } else if empty { takeUp?(); voice.start() } else { send() }
-            } label: {
-                // voice chat wears the same five bars as dictation; send is an arrow; a reply being written, a square
-                if empty, stop != nil { Image(systemName: "stop.fill").transition(.opacity) }
-                else if empty { VoiceBars().transition(.opacity) } else { Image(systemName: "arrow.up").transition(.opacity) }
+            if empty && stop == nil && voice.warming {
+                // A status, not a disabled button. Send and Stop keep their usual actions.
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 7) {
+                        ProgressView().controlSize(.small)
+                        Text("Warming up voice…").font(Violet.text(12.5).weight(.medium))
+                    }
+                    .fixedSize().padding(.horizontal, 12)
+                    ProgressView().controlSize(.small).frame(width: 32)
+                }
+                .frame(height: 32)
+                .foregroundStyle(Violet.inkSoft)
+                .background(Violet.pill.fill(Violet.fill))
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Warming up voice")
+                .accessibilityIdentifier("composer.voice.warming")
+                .help("Warming up voice…")
+            } else {
+                Button {
+                    VoiceChat.log("key: empty=\(empty) stop=\(stop != nil) canCompose=\(state.canCompose) dictating=\(dictation.listening)")
+                    if empty, let stop { stop() } else if empty { takeUp?(); voice.start() } else { send() }
+                } label: {
+                    // voice chat wears the same five bars as dictation; send is an arrow; a reply being written, a square
+                    if empty, stop != nil { Image(systemName: "stop.fill").transition(.opacity) }
+                    else if empty { VoiceBars().transition(.opacity) } else { Image(systemName: "arrow.up").transition(.opacity) }
+                }
+                .buttonStyle(ActionKey(tone: empty && stop == nil ? .live : .ink))
+                .disabled(importing > 0 || (empty && stop == nil && (!state.canCompose || dictation.listening)))
+                .help(empty ? (stop != nil ? "Stop the reply" : "Voice chat") : "Send (Return) · queue it for after (⌘Return)")
+                .accessibilityLabel(empty ? (stop != nil ? "Stop the reply" : "Voice chat") : "Send")
+                .accessibilityIdentifier("composer.send")
+                .accessibilityValue(empty ? (stop != nil ? "stop" : "voice") : "send")
+                .animation(Violet.spring, value: empty)
             }
-            .buttonStyle(ActionKey(tone: empty && stop == nil ? .live : .ink))
-            .disabled(importing > 0 || (empty && stop == nil && (!state.canCompose || dictation.listening)))
-            .help(empty ? (stop != nil ? "Stop the reply" : "Voice chat") : "Send (Return) · queue it for after (⌘Return)")
-            .accessibilityLabel(empty ? (stop != nil ? "Stop the reply" : "Voice chat") : "Send")
-            .accessibilityIdentifier("composer.send")
-            .accessibilityValue(empty ? (stop != nil ? "stop" : "voice") : "send")
-            .animation(Violet.spring, value: empty)
         }
     }
 

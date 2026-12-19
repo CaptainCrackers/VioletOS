@@ -57,6 +57,13 @@ final class VoiceChat: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
     var on: Bool { phase != .off }
 
+    @Published private(set) var warming = false
+
+    func updateWarmup(installing: Bool, loading: Bool, waitingForServer: Bool) {
+        let pending = installing || loading || waitingForServer
+        if warming != pending { warming = pending }
+    }
+
     /// the live voice server (the phone's own voice) when its speech models are on this Mac; Dictation otherwise
     private var live: LiveVoice?
     /// what the live voice hears you saying now
@@ -72,6 +79,7 @@ final class VoiceChat: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     static var log: (String) -> Void = { _ in }
 
     func start() {
+        guard !warming || rehearsing else { return }
         guard phase == .off else { return Self.log("start: already \(phase)") }
         muted = false
         problem = nil

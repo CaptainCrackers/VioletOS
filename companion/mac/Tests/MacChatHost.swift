@@ -1431,6 +1431,12 @@ enum MacChatHost {
         defer { VoiceChat.makeLive = before }
         check(VoiceChat.shared === VoiceChat.shared, "one voice chat for the window")
         let voice = VoiceChat.shared
+        for (installing, loading, waiting) in [(true, false, false), (false, true, false), (false, false, true)] {
+            voice.updateWarmup(installing: installing, loading: loading, waitingForServer: waiting)
+            voice.start()
+            check(voice.warming && !voice.on, "voice waits through download, model and server warmup")
+        }
+        voice.updateWarmup(installing: false, loading: false, waitingForServer: false)
         voice.start()
         check(voice.on, "the waveform key starts the live voice")
         live.onLevel(0.5)

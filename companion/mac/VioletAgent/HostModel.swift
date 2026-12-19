@@ -247,6 +247,7 @@ final class HostModel: ObservableObject {
             self.modelInstallSnapshot = snapshot
             self.installingInkling = snapshot.activeUnit == .inkling || snapshot.queuedUnits.contains(.inkling)
             self.hostDownloadingVoiceModels = snapshot.activeUnit == .speechStack || snapshot.queuedUnits.contains(.speechStack)
+            MacLiveVoice.refreshWarmup(self)
             self.syncInstallerStateToTenants(snapshot)
             self.refreshLocalModels()
         }
