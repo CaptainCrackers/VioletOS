@@ -21,7 +21,7 @@ struct AgentWindow: View {
                 MacConversation(chat: .shared, pair: { pairing = true })
             }
         }
-        .frame(minWidth: 760, minHeight: 560)
+        .frame(minWidth: onboarding.needed ? 760 : 340, minHeight: 560)
         .ignoresSafeArea()
         .modifier(WhatsNewPresentation(controller: host.whatsNew, onboarding: onboarding.needed, pairing: pairing))
         .preferredColorScheme(appearance.scheme)

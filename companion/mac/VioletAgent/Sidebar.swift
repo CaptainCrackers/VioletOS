@@ -144,17 +144,25 @@ struct AgentShell<PhonePage: View>: View {
     @AppStorage("ringPlace") private var ringPlace: RingPlace = .above
     @AppStorage("keyTone") private var keyTone: KeyTone = .black
     @AppStorage("theme") private var theme: Theme = .aluminium
+    @ObservedObject private var workspace = ExternalWorkspace.shared
     @State private var phonePanel = false
     @State private var fitsBothPanels = false
     @State private var previewRequested = false
     @State private var composerFocusRequest = 0
     @State private var coexistingMemo = CoexistingAppsMemo()
     /// the phone beside the conversation; the Violet phone tab already shows the phone itself, so not there
+    private var chatCollapsed: Bool {
+        guard workspace.chatHidden, tab == .agent else { return false }
+        switch place {
+        case .current, .chat: return true
+        default: return false
+        }
+    }
     private var panelShown: Bool {
-        phonePanel && tab == .agent && place != .settings && place != .buyViolet
+        !chatCollapsed && phonePanel && tab == .agent && place != .settings && place != .buyViolet
             && (fitsBothPanels || !sidebar || previewRequested)
     }
-    private var sidebarShown: Bool { sidebar && (fitsBothPanels || !panelShown) }
+    private var sidebarShown: Bool { sidebar && (chatCollapsed || fitsBothPanels || !panelShown) }
     @ObservedObject private var host = AppDelegate.shared
     @ObservedObject private var dismissed = DismissedBuilds.shared
 
@@ -393,7 +401,9 @@ struct AgentShell<PhonePage: View>: View {
     private func layout(_ current: ConversationState, _ catalog: CoexistingAppsMemo.Value) -> some View {
         HStack(spacing: 0) { shell(current, catalog) }
             .background(Violet.ground)
+            .frame(minWidth: chatCollapsed ? (sidebarShown ? 588 : 340) : 760)
             .background(WindowChrome())
+            .background(PreviewWindowFit(width: chatCollapsed ? (sidebarShown ? 588 : 340) : nil))
             .onGeometryChange(for: Bool.self) { $0.size.width >= 1008 } action: { wide in
                 fitsBothPanels = wide
             }
@@ -414,6 +424,7 @@ struct AgentShell<PhonePage: View>: View {
         .onAppear {
             place = start
             tab = startTab
+            if workspace.chatHidden { preparePreview() }
             if start == .current, startTab == .agent, router.pending == nil,
                PreviewScreen.requested == nil, Snapshot.directory == nil,
                !onboarding.fixture.fresh {
@@ -422,10 +433,14 @@ struct AgentShell<PhonePage: View>: View {
             if CommandLine.arguments.contains("--emulator") { phonePanel = true }
             go(router.pending)
         }
+        .onChange(of: workspace.chatHidden) { _, hidden in
+            if hidden { preparePreview() }
+        }
         .onChange(of: router.pending) { _, request in go(request) }
         .onChange(of: phonePanel) { _, now in router.panel = now }
         // talking, you open an earlier chat: the talk goes with you, so what you say lands in the chat on screen
         .onChange(of: place) { _, now in
+            if case .chat = now { workspace.setChatHidden(false) }
             guard case .chat(let id) = now, VoiceChat.shared.on, actions.reopen != nil,
                   let record = chats.chats.first(where: { $0.id == id }) else { return }
             VoiceChat.log("live: follows the opened chat \(id.uuidString.prefix(8))")
@@ -484,7 +499,9 @@ struct AgentShell<PhonePage: View>: View {
             ZStack(alignment: .top) {
                 Group {
                     switch tab {
-                    case .agent: content(current, catalog).id(place).id(place == .settings || place == .buyViolet ? "" : stamp)
+                    case .agent:
+                        if chatCollapsed { externalPreview }
+                        else { content(current, catalog).id(place).id(place == .settings || place == .buyViolet ? "" : stamp) }
                     case .phone: phoneTab(catalog.builders).id(stamp)
                     }
                 }
@@ -549,8 +566,20 @@ struct AgentShell<PhonePage: View>: View {
                 .transition(.opacity)
             }
             Spacer(minLength: 8)
+            if tab == .agent && (place == .current || isChatPlace) {
+                Button {
+                    workspace.setChatHidden(!workspace.chatHidden)
+                    if workspace.chatHidden { preparePreview() }
+                } label: {
+                    Label(chatCollapsed ? "Show chat" : "Hide chat", systemImage: "bubble.left")
+                }
+                .buttonStyle(GlassPill())
+                .help(chatCollapsed ? "Show Violet chat  ⌃⌘C" : "Hide Violet chat  ⌃⌘C")
+                .keyboardShortcut("c", modifiers: [.command, .control])
+                .accessibilityIdentifier("topbar.chat_toggle")
+            }
             // the phone beside the chat, opened and closed from here; the panel's own key closes it too
-            if tab == .agent && place != .settings && place != .buyViolet {
+            if !chatCollapsed && tab == .agent && place != .settings && place != .buyViolet {
                 Button { if panelShown { hidePhone() } else { showPhone() } } label: { Image(systemName: "iphone") }
                     .buttonStyle(PanelKey(on: panelShown))
                     .help(panelShown ? "Hide Preview" : "Show Preview")
@@ -559,6 +588,52 @@ struct AgentShell<PhonePage: View>: View {
                     .accessibilityAddTraits(panelShown ? .isSelected : [])
             }
         }
+    }
+
+    private var isChatPlace: Bool {
+        if case .chat = place { return true }
+        return false
+    }
+
+    @State private var showingQuickStart = false
+
+    private var externalPreview: some View {
+        VStack(spacing: 0) {
+            PhonePanel(emulator: Emulator.shared,
+                       close: { workspace.setChatHidden(false) },
+                       pair: { tab = .phone })
+                .frame(maxWidth: .infinity)
+            if workspace.external {
+                VStack(spacing: 10) {
+                    Text(workspace.status)
+                        .font(Violet.text(12.5))
+                        .foregroundStyle(Violet.inkSoft)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("external.workspace.status")
+                    HStack(spacing: 8) {
+                        Button("Quick start") { showingQuickStart = true }
+                            .popover(isPresented: $showingQuickStart) {
+                                AgentHandoffButtons().padding(18)
+                            }
+                        if workspace.failed {
+                            Button("Try again") { workspace.prepare() }
+                                .accessibilityIdentifier("external.workspace.retry")
+                        }
+                        if workspace.ready {
+                            Button("Show source") { workspace.reveal() }
+                                .accessibilityIdentifier("external.workspace.reveal")
+                        }
+                    }
+                    .buttonStyle(GlassPill())
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 14)
+            }
+        }
+        .padding(.top, 52)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+
     }
 
     // MARK: places
@@ -768,7 +843,7 @@ struct AgentShell<PhonePage: View>: View {
     private func toggle() {
         let show = !sidebarShown
         withAnimation(Violet.glide) {
-            if !fitsBothPanels { previewRequested = false }
+            if !fitsBothPanels && !chatCollapsed { previewRequested = false }
             sidebar = show
         }
     }
@@ -979,6 +1054,7 @@ struct AgentShell<PhonePage: View>: View {
     }
 
     private func newChat() {
+        workspace.setChatHidden(false)
         waitingForAgent = nil
         firstTurnFailed = false
         missionTurns.removeAll()
@@ -1561,4 +1637,43 @@ struct ConnectVioletBanner: View {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("chat.connect_banner")
     }
+}
+
+// Size only this window and only on a layout change. Keep its right edge beside the coding app.
+private struct PreviewWindowFit: NSViewRepresentable {
+    let width: CGFloat?
+
+    final class Anchor: NSView {
+        var target: CGFloat? { didSet { if target != oldValue { schedule() } } }
+        private var previousWidth: CGFloat?
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            schedule()
+        }
+
+        private func schedule() {
+            DispatchQueue.main.async { [weak self] in self?.fit() }
+        }
+
+        private func fit() {
+            guard let window, !window.styleMask.contains(.fullScreen), !window.inLiveResize,
+                  let bounds = window.screen?.visibleFrame else { return }
+            var frame = window.frame
+            let width: CGFloat
+            if let target {
+                if previousWidth == nil { previousWidth = frame.width >= 760 ? frame.width : 980 }
+                width = target
+            } else if let previousWidth {
+                width = min(previousWidth, bounds.width)
+                self.previousWidth = nil
+            } else { return }
+            guard abs(frame.width - width) > 1 else { return }
+            frame.origin.x = max(bounds.minX, min(frame.maxX - width, bounds.maxX - width))
+            frame.size.width = width
+            window.setFrame(frame, display: true)
+        }
+    }
+
+    func makeNSView(context: Context) -> Anchor { Anchor() }
+    func updateNSView(_ view: Anchor, context: Context) { view.target = width }
 }

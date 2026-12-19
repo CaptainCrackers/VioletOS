@@ -1,4 +1,4 @@
-// First-run setup as it is drawn: one screen that asks which models to use, then the app. Nothing here asks for a
+// First-run setup asks which models to use, then where to build. Nothing here asks for a
 // phone: setup ends on the Violet tab, where pairing already is, and Missions and the emulator are open from there.
 // The rules are in Onboarding.swift.
 import AppKit
@@ -176,6 +176,10 @@ struct OnboardingView: View {
     @AppStorage("theme") private var theme: Theme = .aluminium
     /// the user asked to connect ChatGPT: setup ends when it is signed in
     @State private var connecting = false
+    @State private var choosingWorkflow = false
+    @State private var quickStart = false
+    @State private var workflow = SetupWorkflow.initial
+    @State private var deferredModels = false
 
 
     private var chatGPT: ChatGPTState {
@@ -194,6 +198,46 @@ struct OnboardingView: View {
 
     var body: some View {
         let plan = plan
+        Group {
+            if choosingWorkflow {
+                workflowChoice
+            } else {
+                modelChoice(plan)
+            }
+        }
+        .frame(width: 600)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .id("\(keyTone.rawValue)-\(theme.rawValue)")
+        .background(Violet.ground)
+        .background(WindowChrome())
+        .preferredColorScheme(appearance.scheme)
+        .onAppear { chat.start(); onboarding.refreshSupport() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in onboarding.refreshSupport() }
+        .onReceive(NotificationCenter.default.publisher(for: Snapshot.show)) { note in
+            guard onboarding.fixture.fresh,
+                  let scene = (note.object as? String).flatMap(OnboardingFixture.Scene.init) else { return }
+            switch scene {
+            case .choose: choosingWorkflow = false
+            case .connecting, .failed:
+                if self.plan.chatGPTButton == .signIn { signIn() }
+            case .violet, .missions, .models, .home:
+                guard self.plan.next == .finish, let path = self.plan.path else { return }
+                onboarding.complete(path, voice: self.plan.voiceOn, installs: self.plan.installs)
+                ShellRouter.shared.pending = ShellRequest(scene: scene)
+            }
+        }
+        .onChange(of: chatGPT) { _, now in
+            guard connecting else { return }
+            if now.signedIn {
+                connecting = false
+                if onboarding.needed && self.plan.next == .finish { finish(self.plan) }
+            } else if now == .didNotFinish || now == .signedOut {
+                connecting = false
+            }
+        }
+    }
+
+    private func modelChoice(_ plan: SetupPlan) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(spacing: 10) {
                 Text(SetupPlan.title)
@@ -236,7 +280,7 @@ struct OnboardingView: View {
                 Text(plan.totalLine).font(Violet.text(12.5).monospacedDigit()).foregroundStyle(Violet.inkSoft)
                 Spacer()
                 if plan.setupLater {
-                    Button("Set up later") { onboarding.complete(nil, voice: false, installs: []) }
+                    Button("Set up later") { deferredModels = true; choosingWorkflow = true }
                         .buttonStyle(Pill(height: 34))
                 } else if plan.chatGPT == .waiting {
                     Button("Cancel sign-in") { connecting = false; chat.cancelSignIn() }
@@ -251,36 +295,96 @@ struct OnboardingView: View {
             }
             .padding(.top, 18)
         }
-        .frame(width: 600)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        // the same ground, chrome and look as the app this gives way to
-        .id("\(keyTone.rawValue)-\(theme.rawValue)")
-        .background(Violet.ground)
-        .background(WindowChrome())
-        .preferredColorScheme(appearance.scheme)
-        // no conversation is up yet to ask ChatGPT whether this Mac is signed in
-        .onAppear { chat.start(); onboarding.refreshSupport() }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in onboarding.refreshSupport() }
-        .onReceive(NotificationCenter.default.publisher(for: Snapshot.show)) { note in
-            // a snapshot's scenes: the sign-in opened, or setup finished with what is chosen and the app at a place
-            guard onboarding.fixture.fresh, let scene = (note.object as? String).flatMap(OnboardingFixture.Scene.init) else { return }
-            switch scene {
-            case .choose: break
-            case .connecting, .failed: if self.plan.chatGPTButton == .signIn { signIn() }
-            case .violet, .missions, .models, .home:
-                guard self.plan.canContinue else { return }
-                finish(self.plan)
-                ShellRouter.shared.pending = ShellRequest(scene: scene)
+    }
+
+    private var workflowChoice: some View {
+        VStack(spacing: 0) {
+            if quickStart {
+                CodingSetupDoodle()
+                    .stroke(Violet.ink, style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
+                    .frame(width: 410, height: 166)
+                    .accessibilityHidden(true)
+                    .padding(.bottom, 24)
+                Text("Quick start")
+                    .font(Violet.display(36)).tracking(-0.6)
+                    .padding(.bottom, 10)
+                Text("Send your agent a prompt to set up Violet.")
+                    .font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
+                    .padding(.bottom, 24)
+                AgentHandoffButtons()
+                HStack {
+                    Button("Back") { quickStart = false }
+                        .accessibilityIdentifier("setup.workflow.back")
+                    Spacer()
+                    Button("Next") {
+                        workflow = .externalAgent
+                        finishWorkflow()
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .accessibilityIdentifier("setup.workflow.open")
+                }
+                .buttonStyle(Pill(height: 40))
+                .padding(.top, 18)
+            } else {
+                Text("Where do you like to code?")
+                    .font(Violet.display(36)).tracking(-0.6)
+                    .accessibilityAddTraits(.isHeader)
+                    .padding(.bottom, 34)
+                workflowRow(SetupWorkflow.externalAgent.title, icon: "chevron.left.forwardslash.chevron.right",
+                            id: "setup.workflow.external") {
+                    workflow = .externalAgent
+                    quickStart = true
+                    ExternalWorkspace.shared.prepare()
+                }
+                .padding(.bottom, 12)
+                workflowRow(SetupWorkflow.violet.title, icon: "ellipsis.bubble", id: "setup.workflow.violet") {
+                    workflow = .violet
+                    finishWorkflow()
+                }
+                HStack {
+                    Button("Back") { choosingWorkflow = false; deferredModels = false }
+                        .accessibilityIdentifier("setup.workflow.back")
+                    Spacer()
+                }
+                .buttonStyle(Pill(height: 40))
+                .padding(.top, 32)
             }
         }
-        .onChange(of: chatGPT) { _, now in
-            guard connecting else { return }
-            if now.signedIn {
-                connecting = false
-                if onboarding.needed && self.plan.next == .finish { finish(self.plan) }
-            } else if now == .didNotFinish || now == .signedOut {
-                connecting = false
+        .foregroundStyle(Violet.ink)
+        .frame(width: 534)
+    }
+
+    private func workflowRow(_ title: String, icon: String, id: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 20) {
+                Image(systemName: icon).font(.system(size: 28, weight: .light)).frame(width: 44)
+                Text(title).font(Violet.text(17).weight(.medium))
+                Spacer()
+                Image(systemName: "chevron.right").font(.system(size: 12, weight: .light))
+                    .foregroundStyle(Violet.inkSoft)
             }
+            .padding(22)
+            .frame(maxWidth: .infinity, minHeight: 90)
+            .background(Violet.line, in: RoundedRectangle(cornerRadius: 18))
+            .contentShape(RoundedRectangle(cornerRadius: 18))
+        }
+        .buttonStyle(PressScale())
+        .accessibilityIdentifier(id)
+    }
+
+    private func finishWorkflow() {
+        guard onboarding.needed else { return }
+        if deferredModels {
+            if workflow == .externalAgent { ExternalWorkspace.shared.selectExternal() }
+            onboarding.complete(nil, voice: false, installs: [])
+        } else {
+            let chosen = plan
+            guard let path = chosen.path, chosen.next == .finish else {
+                choosingWorkflow = false
+                return
+            }
+            if workflow == .externalAgent { ExternalWorkspace.shared.selectExternal() }
+            onboarding.complete(path, voice: chosen.voiceOn, installs: chosen.installs)
         }
     }
 
@@ -290,8 +394,8 @@ struct OnboardingView: View {
         case .disabled: return
         case .signIn: signIn()
         case .finish:
-            guard let path = plan.path else { return }
-            onboarding.complete(path, voice: plan.voiceOn, installs: plan.installs)
+            guard plan.path != nil else { return }
+            choosingWorkflow = true
         }
     }
 
@@ -344,7 +448,7 @@ struct OnboardingView: View {
         .buttonStyle(PressScale())
         .disabled(!enabled)
         .opacity(problem ? 0.6 : 1)
-        .accessibilityLabel("\(title), \(size). \(what) \(line ?? "")")
+        .accessibilityLabel([title, size, what, line ?? ""].filter { !$0.isEmpty }.joined(separator: ", "))
         .accessibilityAddTraits(on ? .isSelected : [])
     }
 
@@ -544,5 +648,43 @@ struct SidebarModelsItem: View {
         }
         .frame(height: 3)
         .animation(Violet.spring, value: fraction)
+    }
+}
+
+
+// The agent window alongside Violet's narrow sidebar and emulator.
+private struct CodingSetupDoodle: Shape {
+    func path(in rect: CGRect) -> Path {
+        var p = Path()
+        func line(_ points: [CGPoint]) {
+            guard let first = points.first else { return }
+            p.move(to: first)
+            for point in points.dropFirst() { p.addLine(to: point) }
+        }
+        p.addRoundedRect(in: CGRect(x: 47, y: 9, width: 175, height: 145), cornerSize: CGSize(width: 10, height: 10))
+        p.addRoundedRect(in: CGRect(x: 272, y: 9, width: 102, height: 145), cornerSize: CGSize(width: 10, height: 10))
+        line([CGPoint(x: 48, y: 29), CGPoint(x: 221, y: 28)])
+        line([CGPoint(x: 272, y: 29), CGPoint(x: 373, y: 28)])
+        line([CGPoint(x: 292, y: 29), CGPoint(x: 291, y: 153)])
+        for x in [58, 65, 72, 282, 289, 296] {
+            p.addEllipse(in: CGRect(x: CGFloat(x), y: 18, width: 1.5, height: 1.5))
+        }
+        line([CGPoint(x: 115, y: 72), CGPoint(x: 94, y: 91), CGPoint(x: 115, y: 108)])
+        line([CGPoint(x: 143, y: 63), CGPoint(x: 126, y: 117)])
+        line([CGPoint(x: 153, y: 72), CGPoint(x: 175, y: 90), CGPoint(x: 154, y: 109)])
+        line([CGPoint(x: 232, y: 84), CGPoint(x: 246, y: 82), CGPoint(x: 263, y: 85)])
+        line([CGPoint(x: 255, y: 77), CGPoint(x: 263, y: 85), CGPoint(x: 253, y: 90)])
+        for y in [42, 50, 58] {
+            line([CGPoint(x: 278, y: y), CGPoint(x: 286, y: y)])
+        }
+        p.addRoundedRect(in: CGRect(x: 304, y: 38, width: 58, height: 106), cornerSize: CGSize(width: 12, height: 12))
+        line([CGPoint(x: 327, y: 43), CGPoint(x: 339, y: 43)])
+        line([CGPoint(x: 325, y: 138), CGPoint(x: 341, y: 138)])
+        p.move(to: CGPoint(x: 334, y: 74))
+        p.addCurve(to: CGPoint(x: 349, y: 92), control1: CGPoint(x: 345, y: 74), control2: CGPoint(x: 350, y: 83))
+        p.addCurve(to: CGPoint(x: 331, y: 107), control1: CGPoint(x: 348, y: 102), control2: CGPoint(x: 341, y: 108))
+        p.addCurve(to: CGPoint(x: 317, y: 89), control1: CGPoint(x: 322, y: 106), control2: CGPoint(x: 316, y: 99))
+        p.addCurve(to: CGPoint(x: 334, y: 74), control1: CGPoint(x: 318, y: 79), control2: CGPoint(x: 325, y: 73))
+        return p.applying(CGAffineTransform(scaleX: rect.width / 420, y: rect.height / 166))
     }
 }

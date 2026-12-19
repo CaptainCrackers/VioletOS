@@ -25,6 +25,10 @@ struct OnboardingHost {
     }
 
     static func main() throws {
+        check(SetupWorkflow.initial == .violet, "new setup keeps Violet as the default workspace")
+        check(SetupWorkflow.allCases.count == 2, "both workspace choices are available")
+        check(SetupWorkflow.externalAgent.title.contains("Codex"), "external choice identifies coding tools")
+
         // who sees setup
         let nobody = ExistingSignals()
         var done = OnboardingRecord(); done.done = true

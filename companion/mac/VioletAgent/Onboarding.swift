@@ -4,6 +4,17 @@
 // OnboardingView.swift draws it and runs what it decides.
 import Foundation
 
+/// Presentation preference chosen after models. Both paths retain the normal app.
+enum SetupWorkflow: CaseIterable, Hashable {
+    case violet, externalAgent
+
+    static let initial: Self = .violet
+
+    var title: String {
+        self == .violet ? "I don’t code" : "Codex, Claude Code, or other"
+    }
+}
+
 // MARK: the choice
 
 /// The models the user chose at first run. No choice (nil, wherever it is optional) is someone who was here before
