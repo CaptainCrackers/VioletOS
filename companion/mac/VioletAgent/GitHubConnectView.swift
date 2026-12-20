@@ -27,11 +27,11 @@ extension GitHubShares {
 
     /// "Share to the Store" on a build: puts the question for that app. The workspace and the repository's name are
     /// the ones the voice side's share_app uses for the same phone.
-    func ask(_ build: BuildCardState) {
+    func ask(_ build: BuildCardState, workspace: URL? = nil) {
         let host = AppDelegate.shared
         let tenant = build.deviceID.flatMap { host.tenants[$0] } ?? (build.deviceID == nil ? host.emulatorTenant : nil)
         var request = GitHubShareRequest(id: Self.key(device: build.deviceID, app: build.appName ?? build.title),
-                                         title: build.name, appName: build.appName, workspace: tenant?.workspace)
+                                         title: build.name, appName: build.appName, workspace: workspace ?? tenant?.workspace)
         if let phone = tenant?.phone {
             request.namespace = phone.key == host.legacyWorkspaceOwner ? "" : String(phone.key.prefix(12))
             if phone.allowPublishing == false { request.blocked = GitHubWords.sharingOff }
