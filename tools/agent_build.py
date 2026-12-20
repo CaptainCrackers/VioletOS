@@ -429,7 +429,7 @@ def build(work, name):
     is_rust = (rust_app / "Cargo.toml").is_file()
     is_c = (rust_app / "phone.c").is_file()
     if sum((is_python, is_rust, is_c)) > 1:
-        raise SystemExit("Keep only one entry point per app")
+        raise SystemExit("keep only one language and one entry point per app")
     if is_python and is_rust:
         raise SystemExit(f"Both python/{name} and apps/{name} exist; keep only one language for {name}")
     app = python_app if is_python else rust_app
