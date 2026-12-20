@@ -12,7 +12,7 @@ struct MissionLeaderboard: View {
 
     // MARK: leaders
 
-    /// The top three, everyone on request, and you.
+    /// The top four, everyone on request, and you.
     private var leaders: some View {
         let people = board.people
         let mine = people.firstIndex { $0.name.caseInsensitiveCompare(me) == .orderedSame }
@@ -20,8 +20,8 @@ struct MissionLeaderboard: View {
             HStack(alignment: .firstTextBaseline) {
                 Text("Leaderboard").accessibilityAddTraits(.isHeader).font(Violet.text(20).weight(.semibold)).foregroundStyle(Violet.ink)
                 Spacer()
-                if people.count > 3 {
-                    Button(everyone ? "Show the top three" : "See everyone") {
+                if people.count > 4 {
+                    Button(everyone ? "Show the top four" : "See everyone") {
                         withAnimation(.spring(response: 0.38, dampingFraction: 0.88)) { everyone.toggle() }
                     }
                     .buttonStyle(.plain).font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
@@ -29,7 +29,7 @@ struct MissionLeaderboard: View {
             }
             .padding(.bottom, 16)
             VStack(spacing: 10) {
-                ForEach(Array(people.prefix(everyone ? 50 : 3).enumerated()), id: \.element.id) { i, p in
+                ForEach(Array(people.prefix(everyone ? 50 : 4).enumerated()), id: \.element.id) { i, p in
                     LeaderRow(rank: i + 1, person: p)
                         .transition(.opacity)
                 }

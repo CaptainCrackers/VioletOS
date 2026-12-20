@@ -185,7 +185,7 @@ final class Leaderboard: ObservableObject {
     }
 }
 
-/// Missions: who has built Violet (the leaderboard: the top three, then you) and what is open to build, on one page.
+/// Missions: who has built Violet (the leaderboard: the top four, then you) and what is open to build, on one page.
 /// Selecting a mission starts the work in Violet.
 struct MissionsPage: View {
     let takeOn: (Mission) -> Void
