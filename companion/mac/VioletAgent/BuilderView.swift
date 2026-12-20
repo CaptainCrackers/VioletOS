@@ -588,14 +588,8 @@ struct AppsPage: View {
                     Text("No apps here yet.").font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
                 }
             } else {
-                LazyVGrid(columns: posterColumns, alignment: .leading, spacing: Phi.s8) {
-                    ForEach(apps) { app in
-                        AppPoster(title: app.title, subtitle: app.builtIn ? "Built in" : app.maker, package: app.package,
-                                  screenshot: DirectoryArt.shots(for: app.package).first,
-                                  action: actionLabel(app), busy: busy(app), open: { shownApp = app }, act: { act(app) })
-                            .accessibilityIdentifier("apps.directory.\(app.id)")
-                    }
-                }
+                DirectoryPosterGrid(items: apps, identifier: "apps.directory", actionLabel: actionLabel,
+                                    busy: busy, open: { shownApp = $0 }, act: act)
             }
         }
     }
@@ -675,6 +669,27 @@ struct ShotView: View {
     }
 }
 
+struct DirectoryPosterGrid: View {
+    let items: [DirectoryApp]
+    let identifier: String
+    let actionLabel: (DirectoryApp) -> String
+    let busy: (DirectoryApp) -> Bool
+    let open: (DirectoryApp) -> Void
+    let act: (DirectoryApp) -> Void
+
+    var body: some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: Phi.s8), count: 4),
+                  alignment: .leading, spacing: Phi.s8) {
+            ForEach(items) { app in
+                AppPoster(title: app.title, subtitle: app.builtIn ? "Built in" : app.maker, package: app.package,
+                          screenshot: DirectoryArt.shots(for: app.package).first,
+                          action: actionLabel(app), busy: busy(app), open: { open(app) }, act: { act(app) })
+                    .accessibilityIdentifier("\(identifier).\(app.id)")
+            }
+        }
+    }
+}
+
 /// Real app screens with a compact caption and a separate, always-visible install/open key.
 private struct AppPoster: View {
     let title: String
@@ -708,7 +723,7 @@ private struct AppPoster: View {
             VStack(alignment: .leading, spacing: Phi.s8) {
                 Button(action: open) {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(title).font(Violet.text(14).weight(.medium)).foregroundStyle(Violet.ink).lineLimit(2)
+                        Text(title).font(Violet.text(14).weight(.medium)).foregroundStyle(Violet.ink).lineLimit(2, reservesSpace: true)
                         Text(subtitle).font(Violet.text(12)).foregroundStyle(Violet.inkSoft).lineLimit(1)
                     }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                 }.buttonStyle(.plain)
@@ -739,18 +754,17 @@ private struct Chip: ButtonStyle {
 
 /// The app at the top of the directory, on a card split in the golden ratio: the words take the long part, the
 /// app's own screens the short one.
-private struct FeaturedApp: View {
+struct FeaturedApp: View {
     let app: DirectoryApp
     let action: String
     var busy = false
     let open: () -> Void
     let act: () -> Void
-    /// the column (700 less its insets) over φ²
-    private static let short: CGFloat = 254
+    @State private var screenCount = 0
     private static let height: CGFloat = 233
 
     var body: some View {
-        let shots = Array(DirectoryArt.shots(for: app.package).prefix(2))
+        let shots = Array(DirectoryArt.shots(for: app.package).prefix(screenCount))
         HStack(alignment: .top, spacing: 0) {
             VStack(alignment: .leading, spacing: 0) {
                 Caps("Featured")
@@ -775,22 +789,25 @@ private struct FeaturedApp: View {
             .padding(.vertical, Phi.s21)
             .padding(.leading, Phi.s34)
             .frame(maxWidth: .infinity, alignment: .leading)
-            // the app's own screens, standing on the card's foot; its icon, large, when the page has none
-            Group {
-                if shots.isEmpty {
-                    AppMark(package: app.package, size: 144).frame(maxHeight: .infinity)
-                } else {
-                    HStack(alignment: .top, spacing: Phi.s13) {
-                        ForEach(Array(shots.enumerated()), id: \.offset) { i, shot in
-                            ShotView(image: shot, width: 89).padding(.top, i == 0 ? Phi.s34 : Phi.s13)
-                        }
+            if !shots.isEmpty {
+                HStack(alignment: .top, spacing: Phi.s13) {
+                    ForEach(Array(shots.enumerated()), id: \.offset) { i, shot in
+                        ShotView(image: shot, width: 89).padding(.top, i == 0 ? Phi.s34 : Phi.s13)
                     }
-                    .frame(height: Self.height, alignment: .top)
                 }
+                .frame(height: Self.height, alignment: .top)
+                .frame(width: shots.count == 2 ? 254 : 144)
+            } else if screenCount == 2 {
+                AppMark(package: app.package, size: 144).frame(width: 254)
             }
-            .frame(width: Self.short)
         }
-        .frame(minHeight: Self.height)
+        .padding(.trailing, screenCount == 0 ? Phi.s21 : 0)
+        .frame(maxWidth: .infinity, minHeight: Self.height)
+        // Reserve 300 points for the icon, title, description and action before adding artwork.
+        .onGeometryChange(for: Int.self) { geometry in
+            let width = geometry.size.width
+            return width >= 554 ? 2 : width >= 444 ? 1 : 0
+        } action: { screenCount = $0 }
         .background(RoundedRectangle(cornerRadius: Violet.card, style: .continuous).fill(Violet.raised))
         .clipShape(RoundedRectangle(cornerRadius: Violet.card, style: .continuous))
     }
