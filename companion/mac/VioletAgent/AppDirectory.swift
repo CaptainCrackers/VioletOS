@@ -72,7 +72,7 @@ enum AppDirectory {
     /// The app's name on the phone: 1 to 12 of a-z, 0-9, - and _, never one the system keeps.
     static func derivePackage(fullName: String, repoName: String) -> String? {
         let repo = repoName.lowercased()
-        let byFullName = ["ladybirdbrowser/ladybird": "ladybird", "nskpaun/skybreak-arena": "skybreak", "nskpaun/violet-app-store": "app-store"]
+        let byFullName = ["ladybirdbrowser/ladybird": "ladybird", "nskpaun/skybreak-arena": "skybreak", "nskpaun/violet-app-store": "violet-repos"]
         let byRepo = [
             "skybreak-arena": "skybreak", "violetos-moonlander": "moonlander", "violetos-hypernova": "hypernova",
             "violetos-orbit": "orbit", "violetos-stack": "stack", "violetos-bastion": "bastion",
@@ -102,7 +102,8 @@ enum AppDirectory {
         case "moonlander": return "Moon Lander"
         case "violetcity": return "Violet City"
         case "wifispeed": return "WifiSpeed"
-        case "app-store": return "Violet App Store"
+        case "app-store", "violet-repos": return "Violet App Store"
+        case "pixelstudio": return "Pixel Studio"
         default: break
         }
         var rest = Substring(repoName)
@@ -179,17 +180,18 @@ enum AppDirectory {
     }
 
     /// The Apps page's list for a kind and a search: shared apps in GitHub's order, then the built-in ones, without
-    /// the featured app and without games. A shared app that Violet already comes with is shown once, as built in.
+    /// the featured app unless searching, and without games. A shared app that Violet already comes with is shown once, as built in.
     static func listing(shared: [DirectoryApp], builtIn: [DirectoryApp], category: Category, query: String,
                         featured: DirectoryApp? = nil) -> [DirectoryApp] {
-        var apps = Self.shared(shared, builtIn: builtIn, games: false).filter { $0.id != featured?.id } + builtIn.filter { $0.kind != .games }
+        let words = query.lowercased().split(whereSeparator: { $0.isWhitespace })
+        var apps = Self.shared(shared, builtIn: builtIn, games: false)
+            .filter { !words.isEmpty || $0.id != featured?.id } + builtIn.filter { $0.kind != .games }
         switch category {
         case .all: break
         case .tools: apps.removeAll { $0.kind != .tools }
         case .media: apps.removeAll { $0.kind != .media }
         case .builtIn: apps.removeAll { !$0.builtIn }
         }
-        let words = query.lowercased().split(separator: " ")
         if !words.isEmpty {
             apps.removeAll { app in
                 let hay = [app.title, app.maker, app.blurb, app.package].joined(separator: " ").lowercased()
@@ -282,7 +284,12 @@ final class AppDirectoryStore: ObservableObject {
         self.cache = cache
         self.fetch = fetch
         if let cache, let data = try? Data(contentsOf: cache), let saved = try? JSONDecoder().decode([DirectoryApp].self, from: data) {
-            apps = saved
+            apps = saved.map { app in
+                var app = app
+                if app.repo.lowercased() == "nskpaun/violet-app-store" { app.package = "violet-repos" }
+                if app.package == "pixelstudio" { app.title = "Pixel Studio" }
+                return app
+            }
         }
     }
 

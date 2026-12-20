@@ -776,6 +776,17 @@ final class PromotionService: ObservableObject {
             if isPhoneOnline, published.publishedTo == phoneKey, published.blob?.python == true { ensurePhoneFont?(phoneKey) }
             return published
         }
+        // The phone can accept immediately. Resolve and validate the same program the
+        // transfer will send before showing an install card, including when queued.
+        // Pull offers perform this check while making their published blob above.
+        if let item = promotion(id: id), item.kind == .app, let appProgram {
+            do {
+                _ = try appProgram(item, phoneKey)
+            } catch {
+                markFailed(id: id, error: error.localizedDescription)
+                throw error
+            }
+        }
         let prep: Result<(StagedPromotion, [String: Any]?), PromotionSafetyError> = mutateStore {
             guard let idx = lockedItems.firstIndex(where: { $0.id == id }) else {
                 return (false, .failure(.promotionNotFound("Staged promotion '\(id)' was not found.")))

@@ -29,6 +29,9 @@ enum AppDirectoryHost {
         precondition(AppDirectory.deriveTitle(repoName: "violetos-moonlander", package: "moonlander") == "Moon Lander")
         precondition(AppDirectory.deriveTitle(repoName: "violetos-tea_timer", package: "tea_timer") == "Tea Timer")
         precondition(AppDirectory.deriveTitle(repoName: "pocket-notes", package: "pocket-notes") == "Pocket Notes")
+        precondition(AppDirectory.derivePackage(fullName: "nskpaun/violet-app-store", repoName: "violet-app-store") == "violet-repos")
+        precondition(AppDirectory.deriveTitle(repoName: "violet-app-store", package: "violet-repos") == "Violet App Store")
+        precondition(AppDirectory.deriveTitle(repoName: "pixelstudio-dfff724b0692", package: "pixelstudio") == "Pixel Studio")
         precondition(AppDirectory.classify(repoName: "brick-drop", package: "brick-drop", blurb: "A puzzle", topics: []) == .games)
         precondition(AppDirectory.classify(repoName: "loop-pad", package: "loop-pad", blurb: "Four audio tracks", topics: []) == .media)
         precondition(AppDirectory.classify(repoName: "trailhead", package: "trailhead", blurb: "Offline hiking maps", topics: []) == .tools)
@@ -75,6 +78,10 @@ enum AppDirectoryHost {
         precondition(list(.tools) == ["jo/tea-timer", "builtin:notes"], "the featured app stays at the top, not in the list")
         precondition(list(.media) == ["dev/loop-pad"])
         precondition(list(.builtIn) == ["builtin:notes"])
+        precondition(list(.all, "trailhead") == ["maya/trailhead"], "search must find the featured app")
+        precondition(list(.tools, "hiking") == ["maya/trailhead"])
+        precondition(list(.media, "hiking").isEmpty, "search still honors category")
+        precondition(list(.all, " \t\n ") == list(.all), "whitespace alone keeps the normal layout")
         precondition(list(.all, "  DEV metronome ") == ["dev/loop-pad"])
         precondition(list(.all, "violet") == ["builtin:notes"])
         precondition(list(.all, "blocks").isEmpty, "a game is not found on the Apps page")
@@ -122,6 +129,13 @@ enum AppDirectoryHost {
         await store.refresh(now: t0.addingTimeInterval(601))
         precondition(calls == 2 && store.apps.count == 5, "a failed refresh keeps the last list")
         guard case .failed(let message) = store.status, message.hasPrefix("Showing the last list") else { preconditionFailure("\(store.status)") }
+        let staleCache = dir.appendingPathComponent("old-directory.json")
+        let stale = [DirectoryApp(repo: "nskpaun/violet-app-store", owner: "nskpaun", package: "app-store", title: "Violet App Store", blurb: "", kind: .tools, updated: nil),
+                     DirectoryApp(repo: "wonderdawg/pixelstudio-dfff724b0692", owner: "wonderdawg", package: "pixelstudio", title: "Pixelstudio Dfff724b069", blurb: "", kind: .tools, updated: nil)]
+        try JSONEncoder().encode(stale).write(to: staleCache)
+        let migrated = AppDirectoryStore(cache: staleCache) { throw AppDirectory.Malformed() }
+        precondition(migrated.apps[0].package == "violet-repos", "offline cached entries use the installed package ID")
+        precondition(migrated.apps[1].title == "Pixel Studio")
         let reopened = AppDirectoryStore(cache: cache) { throw AppDirectory.Malformed() }
         precondition(reopened.apps == store.apps, "the last list is read back from disk")
         await store.refresh(force: true, now: t0.addingTimeInterval(602))

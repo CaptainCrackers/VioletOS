@@ -952,6 +952,16 @@ private struct HomeTile: View {
     }
 }
 
+/// An explicit edit request must never open a different app's source.
+enum AppStudioSelection {
+    static func choose(available: [String], requested: String?, current: String) -> String {
+        if let requested {
+            return available.contains(requested) ? requested : ""
+        }
+        return available.contains(current) ? current : (available.first ?? "")
+    }
+}
+
 /// Studio App Editor sheet: create a Rust app or edit an existing workspace app's `src/main.rs`,
 /// build it with the hermetic toolchain via `tools/agent_build.py`, install it onto the running
 /// emulator via `Emulator.shared.installApp(...)`, and open it directly on the emulator.
@@ -1018,6 +1028,9 @@ struct AppStudioSheet: View {
                     HStack(spacing: 10) {
                         if !apps.isEmpty {
                             Picker("App", selection: $selectedAppName) {
+                                if selectedAppName.isEmpty {
+                                    Text("Select a project").tag("")
+                                }
                                 ForEach(apps) { app in
                                     Text("\(app.title) (\(app.name))").tag(app.name)
                                 }
@@ -1121,7 +1134,11 @@ struct AppStudioSheet: View {
             creatingNewApp = startInNewAppMode
             loadWorkspace()
         }
-        .onChange(of: selectedAppName) { _, _ in
+        .onChange(of: selectedAppName) { _, name in
+            if !name.isEmpty {
+                statusMessage = nil
+                statusIsError = false
+            }
             loadSelectedSource()
         }
     }
@@ -1153,10 +1170,11 @@ struct AppStudioSheet: View {
         guard let ws = workspaceURL else { return }
         let found = UserAppWorkspaceHelper.apps(in: ws)
         apps = found
-        if let target, found.contains(where: { $0.name == target }) {
-            selectedAppName = target
-        } else if !found.contains(where: { $0.name == selectedAppName }) {
-            selectedAppName = found.first?.name ?? ""
+        selectedAppName = AppStudioSelection.choose(
+            available: found.map(\.name), requested: target, current: selectedAppName)
+        if let target, selectedAppName.isEmpty {
+            statusMessage = "Source for \(target) isn't in this workspace. Choose its source workspace before editing."
+            statusIsError = true
         }
         loadSelectedSource()
     }

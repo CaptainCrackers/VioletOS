@@ -706,8 +706,8 @@ struct AgentShell<PhonePage: View>: View {
                      open: { place = .builder($0) },
                      openApp: { openPairedApp($0) },
                      openBuilderApp: { openBuilderApp($0) },
-                     get: { draft.add(AppDirectory.installRequest(for: $0)); place = .current },
-                     share: { draft.add("Share \($0.build.title) to the store"); place = .current },
+                     get: { showDirectoryDraft(AppDirectory.installRequest(for: $0)) },
+                     share: { showDirectoryDraft("Share \($0.build.title) to the store") },
                      studioWorkspace: host.emulatorTenant?.studioWorkspaceURL,
                      missions: { place = .missions })
         case .games:
@@ -715,7 +715,7 @@ struct AgentShell<PhonePage: View>: View {
                       installed: Set(state.phoneApps.apps.map(\.name)),
                       canOpenOnPhone: coexistingApps.canOpenOnPhone,
                       openApp: { openPairedApp($0) },
-                      get: { draft.add(AppDirectory.installRequest(for: $0)); place = .current })
+                      get: { showDirectoryDraft(AppDirectory.installRequest(for: $0)) })
         case .buyViolet:
             BuyVioletPage(openVioletTab: { tab = .phone })
         case .settings:
@@ -1062,6 +1062,13 @@ struct AgentShell<PhonePage: View>: View {
             }
         }
         return a
+    }
+
+    private func showDirectoryDraft(_ request: String) {
+        workspace.setChatHidden(false)
+        draft.add(request)
+        place = .current
+        composerFocusRequest += 1
     }
 
     private func newChat() {

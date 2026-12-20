@@ -20,6 +20,7 @@ private func check(_ cond: Bool, _ msg: String) throws {
 }
 
 private func runAll() throws {
+    try testAppOfferPreflight()
     let fm = FileManager.default
     let tmp = fm.temporaryDirectory.appendingPathComponent("violet-promo-test-\(UUID().uuidString)", isDirectory: true)
     try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
@@ -1731,4 +1732,27 @@ private func pullHandOvers() throws {
 private func unwrap<T>(_ value: T?, _ msg: String) throws -> T {
     guard let value else { throw TestFailure(msg) }
     return value
+}
+
+// A failed native artifact must never become an offer the user can approve.
+private func testAppOfferPreflight() throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("offer-preflight-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let service = PromotionService(supportDirectory: directory)
+    var messages: [[String: Any]] = []
+    service.sendPhoneJSON = { _, message in messages.append(message); return true }
+    service.appProgram = { _, _ in throw PromotionSafetyError.releaseBuildFailed("Rebuild with --release.") }
+    for online in [true, false] {
+        let draft = service.stage(kind: .app, targetName: "skybreak", title: "Skybreak", summary: "Checked in Preview")
+        do {
+            _ = try service.offerToPhone(id: draft.id, phoneKey: "phone", macName: "Mac", isPhoneOnline: online)
+            throw TestFailure("Invalid program was offered")
+        } catch is PromotionSafetyError {}
+        try check(service.promotion(id: draft.id)?.state == .failed, "Preflight failure is shown on the Mac")
+        try check(messages.allSatisfy { $0["t"] as? String != "staged_offer" }, "No unusable phone install card")
+    }
+    service.appProgram = { _, _ in Data([1, 2, 3]) }
+    let good = service.stage(kind: .app, targetName: "skybreak", title: "Skybreak", summary: "Native build")
+    let offered = try service.offerToPhone(id: good.id, phoneKey: "phone", macName: "Mac", isPhoneOnline: true)
+    try check(offered.state == .offered && messages.last?["t"] as? String == "staged_offer", "Valid native app can still be offered")
 }
