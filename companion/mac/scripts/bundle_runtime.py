@@ -61,6 +61,7 @@ COMPANION_SCRIPTS = (
     "publishing_account.py",
     "github_source.py",
     "share.py",
+    "publish_release.py",
 )
 
 # Minimal build & relay & USB tools + hermetic-toolchain build helpers (all required)
