@@ -47,6 +47,9 @@ enum GitHubApps {
                   let info = try JSONSerialization.jsonObject(with: meta) as? [String: Any] else {
                 return (false, "GitHub has no public repository \(repo).")
             }
+            guard (info["full_name"] as? String)?.lowercased() == repo.lowercased() else {
+                return (false, "GitHub redirected this listing to a different repository.")
+            }
             let topics = info["topics"] as? [String] ?? []
             guard topics.contains(topic) else {
                 return (false, "\(repo) is not tagged with the \(topic) topic, so it is not a VioletOS app.")
@@ -77,7 +80,7 @@ enum GitHubApps {
             unpack.arguments = ["-I", sourceHelper.path, archive.path, dest.path]
             try unpack.run()
             unpack.waitUntilExit()
-            guard unpack.terminationStatus == 0 else { return (false, "Could not unpack regular app sources from \(repo).") }
+            guard unpack.terminationStatus == 0 else { return (false, "The archive is too large or contains unsupported files. Violet couldn’t extract \(repo).") }
             complete = true
             destination?(dest)
             let files = listing(dest)

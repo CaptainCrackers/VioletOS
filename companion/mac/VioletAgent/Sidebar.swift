@@ -136,6 +136,7 @@ struct AgentShell<PhonePage: View>: View {
     }
     @State private var waitingForAgent: FirstTurn?
     @State private var firstTurnFailed = false
+    @State private var modFailure: String?
     @State private var retryProblem = false
     /// the mission list asked for in a made-up window, which has no chat to keep it
     @State private var missionTurns: [ConversationItem] = []
@@ -459,6 +460,9 @@ struct AgentShell<PhonePage: View>: View {
         .onChange(of: actions.missionBlock == nil) { _, free in
             if free && !firstTurnFailed { sendFirstTurn() }
         }
+        .alert("Couldn’t start Mod", isPresented: Binding(get: { modFailure != nil }, set: { if !$0 { modFailure = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: { Text(modFailure ?? "") }
         .alert("Couldn’t start this build again", isPresented: $retryProblem) {
             Button("OK", role: .cancel) {}
         } message: { Text("Ask for it again in its chat.") }
@@ -1023,24 +1027,20 @@ struct AgentShell<PhonePage: View>: View {
                         }
                     guard chats.currentID == id else { return }
                     guard result.ok, fetched != nil else {
-                        DirectoryInstall.shared.notice = result.text
-                        firstTurnFailed = true
-                        waitingForAgent = turn
+                        modFailure = result.text
                         return
                     }
                 }
                 guard await host.buildServices.prepareMod(host: host, chat: chat) else {
                     guard chats.currentID == id else { return }
-                    firstTurnFailed = true
-                    waitingForAgent = turn
+                    modFailure = "Violet couldn’t prepare a private workspace for " + request.title + "."
                     return
                 }
                 guard chats.currentID == id else { return }
                 prepared.prepare(support: Emulator.shared.supportDirectory,
                                  checkout: host.emulatorTenant?.repo ?? host.repo, privateWorkspace: folder, fetched: fetched)
                 if fetched != nil && prepared.privateSource == nil {
-                    DirectoryInstall.shared.notice = prepared.sourceNotice
-                    firstTurnFailed = true
+                    modFailure = prepared.sourceNotice
                     return
                 }
                 // Preparing must never send this request into a different chat.
