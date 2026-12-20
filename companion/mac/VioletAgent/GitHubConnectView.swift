@@ -179,6 +179,7 @@ private struct GitHubShareSheet: View {
     let request: GitHubShareRequest
     @ObservedObject var account: GitHubAccount
     @ObservedObject var shares: GitHubShares
+    @State private var releaseCopied = false
 
     private var cancel: some View {
         Button(GitHubWords.cancel) {
@@ -210,6 +211,14 @@ private struct GitHubShareSheet: View {
                         .font(Violet.text(15).weight(.medium)).foregroundStyle(Violet.ink)
                         .accessibilityIdentifier("share.result.github")
                     words(GitHubWords.notListed)
+                    Button(releaseCopied ? "Instructions copied" : "Copy release instructions") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(GitHubShares.releasePrompt(request, repository: url), forType: .string)
+                        releaseCopied = true
+                    }
+                    .buttonStyle(Pill(height: 34))
+                    .accessibilityIdentifier("share.result.release_instructions")
+                    words("Paste these into your coding agent to prepare and test an installable release.")
                 case .failed(let reason):
                     words("Couldn’t share your app.")
                     words(reason)

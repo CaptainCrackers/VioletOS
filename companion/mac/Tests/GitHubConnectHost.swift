@@ -199,6 +199,9 @@ enum GitHubConnectHostTest {
                                          appName: "game", workspace: workspace, namespace: "aabbcc001122")
         let sharer = Sharer()
         // not connected: the question can be put, and confirming shares nothing
+        let prompt = GitHubShares.releasePrompt(request, repository: URL(string: "https://github.com/owner/game")!)
+        precondition(prompt.contains(workspace.path) && prompt.contains("python/game") && prompt.contains("apps/game"))
+        precondition(prompt.contains("game-violet-aarch64.elf") && prompt.contains("Python-only") && prompt.contains("non-draft"))
         let shares = GitHubShares(sharer: sharer, account: c)
         precondition(!shares.confirm(), "nothing asked, nothing shared")
         shares.ask(request)
