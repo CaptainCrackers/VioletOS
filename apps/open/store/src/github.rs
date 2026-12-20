@@ -69,6 +69,7 @@ pub struct RemoteRepo {
 pub enum AssetKind {
     Elf,
     Vbdl,
+    Python,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -765,8 +766,20 @@ pub fn prepare_python_program(raw: &[u8], manifest: Option<&str>) -> Option<Vec<
     if raw.is_empty() || raw.len() > MAX_ELF_BYTES {
         return None;
     }
+    // The installer consumes the existing VMF1 envelope, so validate source and
+    // metadata separately and keep the original capability trailer intact.
+    if raw.ends_with(b"VMF1") {
+        if raw.len() < 6 || manifest.is_some() { return None; }
+        let end = raw.len() - 6;
+        let len = u16::from_le_bytes([raw[end], raw[end + 1]]) as usize;
+        let start = end.checked_sub(len)?;
+        std::str::from_utf8(&raw[start..end]).ok()?;
+        let mut program = prepare_python_program(&raw[..start], None)?;
+        program.extend_from_slice(&raw[start..]);
+        return (program.len() <= MAX_ELF_BYTES).then_some(program);
+    }
     let text = std::str::from_utf8(raw).ok()?;
-    if text.trim_start().starts_with('<') {
+    if text.contains('\0') || text.trim_start().starts_with('<') {
         return None;
     }
     let normalized = if let Some(rest) = text.strip_prefix("#!/usr/bin/env python3") {
@@ -922,7 +935,10 @@ pub fn pick_release_asset(
             let lower = name.to_ascii_lowercase();
             let Some(rest) = lower.strip_prefix(&pkg_lower) else { continue };
             if !rest.starts_with(['-', '_', '.']) { continue; }
-            let kind = if lower.ends_with(".vbdl") {
+            let kind = if lower == format!("{pkg_lower}-violet.py") {
+                if size > MAX_ELF_BYTES as u64 { continue; }
+                AssetKind::Python
+            } else if lower.ends_with(".vbdl") {
                 if size > MAX_BUNDLE_BYTES as u64 {
                     continue;
                 }
@@ -949,6 +965,7 @@ pub fn pick_release_asset(
                 continue;
             }
             match arch {
+                _ if kind == AssetKind::Python => {},
                 TargetArch::Aarch64 if !is_arm64 => continue,
                 TargetArch::Armv7 if !is_arm32 => continue,
                 _ => {}
@@ -1270,82 +1287,6 @@ pub fn format_install_error(raw: &str) -> String {
     }
 }
 
-fn resolve_default_branch(repo: &str, known_branch: Option<&str>) -> String {
-    if let Some(branch) = known_branch.map(str::trim).filter(|b| !b.is_empty()) {
-        return branch.to_string();
-    }
-    let url = format!("https://api.github.com/repos/{repo}");
-    if let Ok(resp) = http_get_follow(
-        &url,
-        &[
-            ("User-Agent", "VioletOS"),
-            ("Accept", "application/vnd.github+json"),
-        ],
-    ) {
-        if resp.status == 200 {
-            if let Ok(val) = json::parse(&resp.body) {
-                if let Some(branch) = val
-                    .get("default_branch")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|b| !b.is_empty())
-                {
-                    return branch.to_string();
-                }
-            }
-        }
-    }
-    "main".to_string()
-}
-
-fn fetch_raw_text(repo: &str, branch: &str, file: &str) -> Option<String> {
-    let url = format!("https://raw.githubusercontent.com/{repo}/{branch}/{file}");
-    let resp = http_get_follow(&url, &[("User-Agent", "VioletOS")]).ok()?;
-    if resp.status != 200 {
-        return None;
-    }
-    let text = String::from_utf8(resp.body).ok()?;
-    if text.trim_start().starts_with('<') {
-        return None;
-    }
-    Some(text)
-}
-
-enum PreparedPayload {
-    Ready { bytes: Vec<u8>, title: String },
-    NoRelease,
-    Error(String),
-}
-
-fn try_python_fallback(
-    repo: &str,
-    known_branch: Option<&str>,
-    initial_title: &str,
-    progress: &impl Fn(InstallStage),
-) -> PreparedPayload {
-    let branch = resolve_default_branch(repo, known_branch);
-    let main_url = format!("https://raw.githubusercontent.com/{repo}/{branch}/main.py");
-    progress(InstallStage::Downloading);
-    let py_resp = match http_get_follow(&main_url, &[("User-Agent", "VioletOS")]) {
-        Ok(r) => r,
-        Err(_) => return PreparedPayload::NoRelease,
-    };
-    if py_resp.status != 200 || prepare_python_program(&py_resp.body, None).is_none() {
-        return PreparedPayload::NoRelease;
-    }
-    let mut title = initial_title.to_string();
-    if let Some(app_txt) = fetch_raw_text(repo, &branch, "app.txt") {
-        if let Some(line) = app_txt.lines().map(str::trim).find(|l| !l.is_empty()) {
-            title = clean_title(line, &title);
-        }
-    }
-    let manifest_txt = fetch_raw_text(repo, &branch, "manifest.txt");
-    match prepare_python_program(&py_resp.body, manifest_txt.as_deref()) {
-        Some(bytes) => PreparedPayload::Ready { bytes, title },
-        None => PreparedPayload::Error("Python app exceeds 8 MiB limit".into()),
-    }
-}
-
 fn read_chunk_exact_or_eof<R: Read>(reader: &mut R, buf: &mut Vec<u8>, cap: usize) -> Result<(), String> {
     buf.clear();
     let mut tmp = [0u8; 8192];
@@ -1593,13 +1534,24 @@ fn install_or_update_from_github(
                     message: format!("Download returned HTTP {}", bin_resp.status),
                 };
             }
-            if let Err(why) = verify_elf(&bin_resp.body, arch) {
+            if bin_resp.body.len() as u64 != asset.size {
+                return InstallOutcome::Error { key: key.to_string(), message: "Download size does not match the published release".into() };
+            }
+            let verified = if asset.kind == AssetKind::Python {
+                prepare_python_program(&bin_resp.body, None).ok_or("Invalid Python app release")
+            } else {
+                verify_elf(&bin_resp.body, arch).map(|_| bin_resp.body)
+            };
+            let payload = match verified {
+                Ok(payload) => payload,
+                Err(why) => {
                 return InstallOutcome::Error {
                     key: key.to_string(),
                     message: why.into(),
                 };
-            }
-            (bin_resp.body, default_title)
+                }
+            };
+            (payload, default_title)
         }
         Ok(None) => {
             return InstallOutcome::NoRelease {
@@ -1805,6 +1757,24 @@ mod tests {
         }
         for flag in ["draft", "prerelease"] {
             let raw = format!(r#"[{{"{}":true,"assets":[{{"name":"clock-aarch64.elf","size":120,"browser_download_url":"https://github.com/a/b/releases/download/v1/a"}}]}}]"#, flag);
+            assert!(pick_release_asset(raw.as_bytes(), "clock", TargetArch::Aarch64).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn published_python_releases_are_portable_and_require_the_exact_name() {
+        for arch in [TargetArch::Aarch64, TargetArch::Armv7] {
+            let raw = br#"[{"assets":[{"name":"clock-violet.py","size":120,"browser_download_url":"https://github.com/a/b/releases/download/v1/clock-violet.py"}]}]"#;
+            assert_eq!(pick_release_asset(raw, "clock", arch).unwrap().unwrap().kind, AssetKind::Python);
+        }
+        for name in ["clock.py", "other-violet.py", "clockwork-violet.py", "clock-debug-violet.py"] {
+            let raw = format!(r#"[{{"assets":[{{"name":"{name}","size":120,"browser_download_url":"https://github.com/a/b/releases/download/v1/a"}}]}}]"#);
+            assert!(pick_release_asset(raw.as_bytes(), "clock", TargetArch::Aarch64).unwrap().is_none());
+        }
+        let huge = format!(r#"[{{"assets":[{{"name":"clock-violet.py","size":{},"browser_download_url":"https://github.com/a/b/releases/download/v1/a"}}]}}]"#, MAX_ELF_BYTES + 1);
+        assert!(pick_release_asset(huge.as_bytes(), "clock", TargetArch::Aarch64).unwrap().is_none());
+        for flag in ["draft", "prerelease"] {
+            let raw = format!(r#"[{{"{flag}":true,"assets":[{{"name":"clock-violet.py","size":120,"browser_download_url":"https://github.com/a/b/releases/download/v1/a"}}]}}]"#);
             assert!(pick_release_asset(raw.as_bytes(), "clock", TargetArch::Aarch64).unwrap().is_none());
         }
     }
@@ -2021,6 +1991,14 @@ mod tests {
 
     #[test]
     fn prepares_python_programs_and_rejects_bad_inputs() {
+        let source = b"#!/bin/python3\nprint(1)\n";
+        // Length 128 contains a non-UTF8 byte in the envelope, not in the source.
+        let wrapped = wrap_vmf1(source, &"a".repeat(127)).unwrap();
+        assert_eq!(prepare_python_program(&wrapped, None), Some(wrapped));
+        assert!(prepare_python_program(b"#!/bin/python3\n\xff", None).is_none());
+        assert!(prepare_python_program(b"#!/bin/python3\nprint(1)\0", None).is_none());
+        assert!(prepare_python_program(b"VMF1", None).is_none());
+        assert!(prepare_python_program(b"#!/bin/python3\n\xff\xffVMF1", None).is_none());
         let valid = b"#!/bin/python3\nprint(1)\n";
         assert_eq!(prepare_python_program(valid, None).as_deref(), Some(valid.as_slice()));
 
