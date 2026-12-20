@@ -53,6 +53,23 @@ The window is your agent ([Sidebar.swift](VioletAgent/Sidebar.swift), [AgentView
 
 Building from a checkout on an iCloud-synced Desktop: codesign refuses the Finder information iCloud adds to new bundle folders, so give `xcodebuild` a `-derivedDataPath` outside it. Without `build/shield`, xcodegen still lists the Core ML packages and the build fails; run `make shield-train` first, or generate from a copy of `project.yml` without those three entries.
 
+## Mod an app or game
+
+**Mod** sits beside Get, Open and Play on Apps and Games, including featured apps, cards and details. It starts a separate chat that asks what you want to change, preserving the composer draft. An active reply or pending first message must finish before another Mod starts. Directory downloads and installs keep running.
+
+Each request reserves a new package ID and a name such as **Chess Mod**, **Chess Mod 2**. Available local or built-in sources are copied to a separate `mod-sources/ID` folder, without saves, build outputs, hidden files, known credential files or links. The copy gets its own Cargo identity, app title and attribution record. Missing or remote sources are identified in the first request so the agent can obtain the exact editable source after you describe the change.
+
+The request directs the agent to audit and separate storage paths, preserve credit, leave the original and its update source alone, and install only in Preview. The source-copy operation enforces file isolation and identity changes; this is not a new sandbox around the agent's later tools. The agent must verify storage isolation and both apps in Preview before reporting success.
+
+Host checks for the source copy and request preparation:
+
+```sh
+swiftc companion/mac/VioletAgent/ModSource.swift companion/mac/Tests/ModSourceHost.swift -o /tmp/violet-mod-source-test
+/tmp/violet-mod-source-test
+swiftc companion/mac/VioletAgent/ModSource.swift companion/mac/VioletAgent/ModRequest.swift companion/mac/Tests/ModRequestHost.swift -o /tmp/violet-mod-request-test
+/tmp/violet-mod-request-test
+```
+
 ## One handset per app instance
 
 The Mac can keep a local emulator and one physical Violet connected. The same physical pairing owns the connection indicator, Home sync and Send destination. A phone going offline never selects another phone.

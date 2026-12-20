@@ -124,10 +124,12 @@ struct AgentShell<PhonePage: View>: View {
     /// Wait across provider startup without turning a button press into an editable draft.
     private enum FirstTurn {
         case newApp
+        case mod(ModRequest)
         case mission(Mission)
         var title: String {
             switch self {
             case .newApp: return "New app"
+            case .mod(let request): return "Mod " + request.title
             case .mission(let m): return m.name
             }
         }
@@ -710,13 +712,14 @@ struct AgentShell<PhonePage: View>: View {
                      share: { GitHubShares.shared.ask($0.build, workspace: $0.sourceWorkspace) },
                      studioWorkspace: host.emulatorTenant?.studioWorkspaceURL,
                      missions: { place = .missions },
-                     newApp: startNewApp)
+                     newApp: startNewApp,
+                     mod: startMod, canMod: canStartMod)
         case .games:
             GamesPage(directory: directory,
                       installed: Set(state.phoneApps.apps.map(\.name)),
                       canOpenOnPhone: coexistingApps.canOpenOnPhone,
                       openApp: { openPairedApp($0) },
-                      get: installFromDirectory)
+                      get: installFromDirectory, mod: startMod, canMod: canStartMod)
         case .buyViolet:
             BuyVioletPage(openVioletTab: { tab = .phone })
         case .settings:
@@ -947,6 +950,19 @@ struct AgentShell<PhonePage: View>: View {
         return NewAppChat.untouched(said: said, made: made)
     }
 
+    private var canStartMod: Bool {
+        waitingForAgent == nil && current.streaming == nil && current.live == nil
+    }
+
+    private func startMod(_ request: ModRequest) {
+        guard canStartMod else { return }
+        let unfinished = draft.text
+        var request = request
+        request.prepare(support: Emulator.shared.supportDirectory, checkout: host.emulatorTenant?.repo ?? Emulator.shared.supportDirectory.appendingPathComponent("os-workspace"))
+        begin(.mod(request))
+        draft.text = unfinished
+    }
+
     private func startNewApp() {
         // The first request uses send directly. Keep the owner's unfinished words in
         // the composer so starting an app never submits or discards their draft.
@@ -987,6 +1003,8 @@ struct AgentShell<PhonePage: View>: View {
         switch turn {
         case .newApp:
             started = actions.send(NewAppChat.ask)
+        case .mod(let request):
+            started = actions.send(request.prompt)
         case .mission(let m):
             if m.kind == .apps, !m.openEnded, let launch = actions.startAppMission {
                 started = launch(m)

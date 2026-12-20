@@ -329,6 +329,8 @@ struct AppsPage: View {
     var studioWorkspace: URL? = nil
     let missions: () -> Void
     var newApp: () -> Void = {}
+    var mod: (ModRequest) -> Void = { _ in }
+    var canMod = true
     @Environment(\.showPhone) private var showPhone
     @State private var reviewedSend: ReviewedAppSend?
     @State private var showingSendReview = false
@@ -453,6 +455,7 @@ struct AppsPage: View {
             }
         }
         .animation(Violet.hover, value: boxShown)
+        .environment(\.modApp, ModAction(enabled: canMod, run: mod))
         // `--preview apps --preview-box PACKAGE`: the page with that app's box open, to photograph it
         .onAppear {
             let args = CommandLine.arguments
@@ -504,7 +507,7 @@ struct AppsPage: View {
                     ForEach(shown) { b in
                         AppPoster(title: b.build.name, subtitle: b.stage, package: b.build.appName ?? b.build.title,
                                   screenshot: DirectoryArt.projectShot(b), action: mineAction(b).label,
-                                  open: { shownMine = b }, act: { mineAction(b).run() })
+                                  open: { shownMine = b }, act: { mineAction(b).run() }, modRequest: ModRequest(b))
                             .contextMenu { mineMenu(b) }
                     }
                 }
@@ -703,12 +706,14 @@ struct DirectoryPosterGrid: View {
     let act: (DirectoryApp) -> Void
 
     var body: some View {
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: Phi.s8), count: 4),
+        // 126 points for both actions plus the caption's 26 points of padding.
+        // Keep four posters at the normal column width, fewer when the window is narrow.
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 152), spacing: Phi.s8)],
                   alignment: .leading, spacing: Phi.s8) {
             ForEach(items) { app in
                 AppPoster(title: app.title, subtitle: app.builtIn ? "Built in" : app.maker, package: app.package,
                           screenshot: DirectoryArt.shots(for: app).first,
-                          action: actionLabel(app), busy: busy(app), open: { open(app) }, act: { act(app) })
+                          action: actionLabel(app), busy: busy(app), open: { open(app) }, act: { act(app) }, modRequest: ModRequest(app))
                     .accessibilityIdentifier("\(identifier).\(app.id)")
             }
         }
@@ -725,6 +730,7 @@ private struct AppPoster: View {
     var busy = false
     let open: () -> Void
     let act: () -> Void
+    var modRequest: ModRequest? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -752,8 +758,7 @@ private struct AppPoster: View {
                         Text(subtitle).font(Violet.text(12)).foregroundStyle(Violet.inkSoft).lineLimit(1)
                     }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                 }.buttonStyle(.plain)
-                Button(action, action: act).buttonStyle(Pill(height: 30)).disabled(busy)
-                    .accessibilityLabel(action + " " + title)
+                CatalogActions(action: action, busy: busy, request: modRequest, compact: true, act: act)
             }.padding(Phi.s13)
         }
         .background(Violet.raised)
@@ -807,9 +812,7 @@ struct FeaturedApp: View {
                     .lineLimit(2)
                     .padding(.top, Phi.s13)
                 Spacer(minLength: Phi.s21)
-                Button(action, action: act).buttonStyle(Pill(height: Phi.s34))
-                .disabled(busy)
-                    .accessibilityLabel(action + " " + app.title)
+                CatalogActions(action: action, busy: busy, request: ModRequest(app), height: Phi.s34, act: act)
             }
             .padding(.vertical, Phi.s21)
             .padding(.leading, Phi.s34)
@@ -868,12 +871,11 @@ struct DirectoryAppSheet: View {
                 }
                 .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
-                Button(action, action: act).buttonStyle(Pill(height: Phi.s34))
-                .disabled(busy)
-                    .keyboardShortcut(.defaultAction)
-                    .accessibilityIdentifier("apps.sheet.action")
                 CloseKey(close: close)
             }
+            CatalogActions(action: action, busy: busy, request: ModRequest(app), height: Phi.s34, beforeMod: close, actionIdentifier: "apps.sheet.action", act: act)
+                .accessibilityIdentifier("apps.sheet.actions")
+                .padding(.top, Phi.s21)
             ViewThatFits(in: .vertical) {
                 about
                 ScrollView { about }.scrollIndicators(.never)
@@ -946,13 +948,16 @@ struct YourAppSheet: View {
                 Spacer(minLength: 0)
                 CloseKey(close: close)
             }
-            HStack(spacing: Phi.s8) {
+            VStack(alignment: .leading, spacing: Phi.s8) {
+              HStack(spacing: Phi.s8) {
                 if let openLabel {
                     Button(openLabel, action: open).buttonStyle(Pill(height: Phi.s34)).disabled(!canOpen)
                         .accessibilityIdentifier("apps.mine.open")
                 }
+                ModButton(request: ModRequest(builder), before: close)
                 Button(running ? "Follow the build" : "Keep building", action: keepBuilding).buttonStyle(Pill(height: Phi.s34))
                     .accessibilityIdentifier("apps.mine.keepBuilding")
+              }
                 if build.installed, build.appName != nil, !running {
                     GitHubPublicationActions(build: build, share: share).buttonStyle(Pill(height: Phi.s34))
                         .accessibilityIdentifier("apps.mine.share")

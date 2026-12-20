@@ -9,6 +9,8 @@ struct GamesPage: View {
     var openApp: ((String) -> Void)? = nil
     @ObservedObject private var install = DirectoryInstall.shared
     var get: (DirectoryApp) -> Void = { _ in }
+    var mod: (ModRequest) -> Void = { _ in }
+    var canMod = true
     @Environment(\.showPhone) private var showPhone
     @State private var shown: DirectoryApp?
 
@@ -75,6 +77,7 @@ struct GamesPage: View {
             }
         }
         .animation(Violet.hover, value: shown != nil)
+        .environment(\.modApp, ModAction(enabled: canMod, run: mod))
     }
 
     private func onPhone(_ app: DirectoryApp) -> Bool { install.present(app, fallback: installed) }
