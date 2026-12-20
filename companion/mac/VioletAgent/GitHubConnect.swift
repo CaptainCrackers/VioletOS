@@ -48,12 +48,12 @@ enum GitHubWords {
     static let connectToShare = "Connect GitHub to share apps"
     static func shareQuestion(_ app: String) -> String { "Share \(app) publicly?" }
     static func shareDetail(_ name: String) -> String {
-        "This puts the app’s code on GitHub under \(name). Anyone can see and install it. You can delete it on GitHub later."
+        "This puts the app’s code on GitHub under \(name). Anyone can see and download the code. You can delete it on GitHub later."
     }
     static let sharePublicly = "Share publicly"
     static let sharing = "Sharing…"
     static let shared = "Shared."
-    static let notListed = "Not in the Store yet. Share again to list it."
+    static let notListed = "A compatible downloadable release is needed before this app appears in the Store."
     static let needsDeveloperTools = "Sharing needs Apple’s developer tools. In Terminal, run xcode-select --install, then share again."
     static func shareFailed(_ reason: String) -> String { "Couldn’t share. \(reason)" }
     static let notAnApp = "This app can’t be shared from here."
@@ -316,7 +316,8 @@ final class GitHubAccount: ObservableObject {
 // MARK: - Sharing
 
 /// An app the owner asked to share, as the question is put to them.
-struct GitHubShareRequest: Identifiable, Equatable {
+struct GitHubShareRequest: Identifiable, Equatable, Codable {
+    var releaseRepository: URL? = nil
     /// the build's card: `GitHubShares.key`
     let id: String
     /// the app's name as the owner reads it
@@ -352,7 +353,14 @@ struct GitHubShareResult: Equatable {
 
 /// Makes the public repository. `done` is called once, on the main queue.
 protocol GitHubSharing {
+    func publish(workspace: URL, name: String, namespace: String, repository: URL, done: @escaping (GitHubShareResult) -> Void)
     func share(workspace: URL, name: String, namespace: String, done: @escaping (GitHubShareResult) -> Void)
+}
+
+extension GitHubSharing {
+    func publish(workspace: URL, name: String, namespace: String, repository: URL, done: @escaping (GitHubShareResult) -> Void) {
+        done(GitHubShareResult(ok: false, reason: "Release publishing is unavailable."))
+    }
 }
 
 /// share.py, run as the voice side runs it (scripts.share's share_app), with the gh the app carries.
@@ -380,6 +388,12 @@ struct GitHubShareScript: GitHubSharing {
     }
 
     func share(workspace: URL, name: String, namespace: String, done: @escaping (GitHubShareResult) -> Void) {
+        perform(workspace: workspace, name: name, namespace: namespace, repository: nil, done: done)
+    }
+    func publish(workspace: URL, name: String, namespace: String, repository: URL, done: @escaping (GitHubShareResult) -> Void) {
+        perform(workspace: workspace, name: name, namespace: namespace, repository: repository, done: done)
+    }
+    private func perform(workspace: URL, name: String, namespace: String, repository: URL?, done: @escaping (GitHubShareResult) -> Void) {
         let python = python()
         if python.hasPrefix("/usr/bin/"), !developerTools() {
             return DispatchQueue.main.async { done(GitHubShareResult(ok: false, reason: GitHubWords.needsDeveloperTools)) }
@@ -389,6 +403,10 @@ struct GitHubShareScript: GitHubSharing {
         // --owner-confirmed: the entry refuses without it, and only GitHubShares.confirm() gets here
         process.arguments = ["-E", "-s", "-B", "-m", "scripts.share", "--workspace", workspace.path, "--name", name,
                              "--namespace", namespace, "--owner-confirmed"]
+        if let repository {
+            process.arguments = ["-E", "-s", "-B", "-m", "scripts.publish_release", "--workspace", workspace.path,
+                                 "--name", name, "--namespace", namespace, "--repository", repository.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")), "--owner-confirmed"]
+        }
         process.currentDirectoryURL = directory()
         var environment = environment
         environment["VIOLET_GH_BIN"] = gh
@@ -430,10 +448,45 @@ final class GitHubShares: ObservableObject {
         }
     }
 
+    static func releasePrompt(_ request: GitHubShareRequest, repository: URL) -> String {
+        let root = request.workspace?.path ?? "the Violet workspace"
+        let app = request.appName ?? request.title
+        return """
+        Prepare an installable VioletOS release for \(request.title).
+        Sources are in \(root), app directory apps/\(app) (Rust) or python/\(app) (Python).
+        Public repository: \(repository.absoluteString).
+        Inspect the project and Violet's bundled build instructions. Preserve the current app and unrelated files.
+        Build a native Linux AArch64 VioletOS program using the supported Violet toolchain. A macOS binary, simulator build, Preview VBDL or source archive is not a phone release.
+        For Python-only projects, determine whether the supported phone runtime can package it as a self-contained native release. If it cannot, port the app to Rust while preserving its behavior, then build the native program. Explain any material behavior changes before publishing.
+        Test the exact artifact in Violet Agent Preview through install, launch and real interaction. Inspect its ELF format and AArch64 architecture.
+        Publish a non-draft GitHub release in the repository above with the tested program named \(app)-violet-aarch64.elf, executable permissions, checksums, and clear release notes. Keep the violetos topic.
+        Verify the public download and confirm Violet's Apps/Games release filter accepts it. Report the repository, release link and test result. Ask before changes with material ramifications. Do not claim success until the downloadable release is available.
+        """
+    }
+
     /// the question on screen now ("Share X publicly?")
     @Published var asking: GitHubShareRequest?
+    @Published var presented: GitHubShareRequest?
     @Published private(set) var states: [String: State] = [:]
 
+    private(set) var releaseHandoffs: [String: GitHubShareRequest] = [:]
+    func rememberHandoff(_ request: GitHubShareRequest, repository: URL) -> String {
+        let prompt = Self.releasePrompt(request, repository: repository)
+        var bound = request
+        bound.releaseRepository = repository
+        releaseHandoffs[prompt] = bound
+        return prompt
+    }
+    func askRelease(_ request: GitHubShareRequest, repository: URL) {
+        var bound = request
+        bound.releaseRepository = repository
+        ask(bound)
+    }
+    func takesRelease(_ text: String) -> Bool {
+        guard let request = releaseHandoffs[text.trimmingCharacters(in: .whitespacesAndNewlines)] else { return false }
+        ask(request)
+        return true
+    }
     private let sharer: GitHubSharing
     private let account: GitHubAccount
 
@@ -447,12 +500,14 @@ final class GitHubShares: ObservableObject {
 
     /// Puts the question. Sharing is not started.
     func ask(_ request: GitHubShareRequest) {
+        presented = request
         guard states[request.id] != .sharing else { return }
+        states.removeValue(forKey: request.id)
         asking = request
         account.refresh()
     }
 
-    func cancel() { asking = nil }
+    func cancel() { asking = nil; presented = nil }
 
     /// "Share publicly" was pressed for the question on screen. False when there is nothing that may be shared:
     /// no question, an app that cannot be shared, or no GitHub account connected.
@@ -462,13 +517,18 @@ final class GitHubShares: ObservableObject {
               account.name != nil, states[request.id] != .sharing else { return false }
         asking = nil
         states[request.id] = .sharing
-        sharer.share(workspace: workspace, name: name, namespace: request.namespace) { [weak self] result in
+        let finished: (GitHubShareResult) -> Void = { [weak self] result in
             guard let self else { return }
             if result.ok, let url = result.url {
                 self.states[request.id] = result.listed ? .shared(url) : .sharedUnlisted(url)
             } else {
                 self.states[request.id] = .failed(result.reason ?? "Try again.")
             }
+        }
+        if let repository = request.releaseRepository {
+            sharer.publish(workspace: workspace, name: name, namespace: request.namespace, repository: repository, done: finished)
+        } else {
+            sharer.share(workspace: workspace, name: name, namespace: request.namespace, done: finished)
         }
         return true
     }

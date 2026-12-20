@@ -27,11 +27,11 @@ extension GitHubShares {
 
     /// "Share to the Store" on a build: puts the question for that app. The workspace and the repository's name are
     /// the ones the voice side's share_app uses for the same phone.
-    func ask(_ build: BuildCardState) {
+    func ask(_ build: BuildCardState, workspace: URL? = nil) {
         let host = AppDelegate.shared
         let tenant = build.deviceID.flatMap { host.tenants[$0] } ?? (build.deviceID == nil ? host.emulatorTenant : nil)
         var request = GitHubShareRequest(id: Self.key(device: build.deviceID, app: build.appName ?? build.title),
-                                         title: build.name, appName: build.appName, workspace: tenant?.workspace)
+                                         title: build.name, appName: build.appName, workspace: workspace ?? tenant?.workspace)
         if let phone = tenant?.phone {
             request.namespace = phone.key == host.legacyWorkspaceOwner ? "" : String(phone.key.prefix(12))
             if phone.allowPublishing == false { request.blocked = GitHubWords.sharingOff }
@@ -44,6 +44,7 @@ extension GitHubShares {
     /// question is put and the words are not sent.
     /// False for anything else, which goes to the chat as before.
     func takes(_ text: String, items: [ConversationItem]) -> Bool {
+        if takesRelease(text) { return true }
         let builds = items.compactMap { item -> BuildCardState? in
             guard case .build(let build) = item.kind, build.isApp, build.status == .done, build.appName != nil else { return nil }
             return build
@@ -179,6 +180,7 @@ private struct GitHubShareSheet: View {
     let request: GitHubShareRequest
     @ObservedObject var account: GitHubAccount
     @ObservedObject var shares: GitHubShares
+    @State private var releaseCopied = false
 
     private var cancel: some View {
         Button(GitHubWords.cancel) {
@@ -196,14 +198,56 @@ private struct GitHubShareSheet: View {
     }
 
     var body: some View {
-        if let blocked = request.blocked {
+        if let state = shares.states[request.id] {
+            GitHubSheet(heading: request.title) {
+                switch state {
+                case .sharing:
+                    HStack(spacing: 12) {
+                        ProgressView().controlSize(.small)
+                        words(request.releaseRepository == nil ? "Sharing on GitHub…" : "Building and publishing release…")
+                    }
+                case .shared(let url), .sharedUnlisted(let url):
+                    words(request.releaseRepository == nil ? "Your app’s code is public on GitHub." : "Your downloadable release is ready.")
+                    Link("View on GitHub", destination: url)
+                        .font(Violet.text(15).weight(.medium)).foregroundStyle(Violet.ink)
+                        .accessibilityIdentifier("share.result.github")
+                    if request.releaseRepository == nil {
+                        Button("Create downloadable release") { shares.askRelease(request, repository: url) }
+                            .buttonStyle(Pill(kind: .dark, height: 34))
+                            .accessibilityIdentifier("share.result.create_release")
+                        words(GitHubWords.notListed)
+                    Button(releaseCopied ? "Instructions copied" : "Copy release instructions") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(shares.rememberHandoff(request, repository: url), forType: .string)
+                        releaseCopied = true
+                    }
+                    .buttonStyle(Pill(height: 34))
+                    .accessibilityIdentifier("share.result.release_instructions")
+                    words("Paste these into your coding agent to prepare and test an installable release.")
+                    }
+                case .failed(let reason):
+                    words("Couldn’t share your app.")
+                    words(reason)
+                }
+            } keys: {
+                Button(state == .sharing ? "Close" : "Done") { shares.cancel() }
+                    .buttonStyle(Pill(height: 34))
+                    .accessibilityIdentifier("share.result.close")
+                if case .failed = state {
+                    Button("Try again") { shares.ask(request) }
+                        .buttonStyle(Pill(kind: .dark, height: 34))
+                        .accessibilityIdentifier("share.result.retry")
+                }
+            }
+            .interactiveDismissDisabled(state == .sharing)
+        } else if let blocked = request.blocked {
             GitHubSheet(heading: request.title) { words(blocked) } keys: { cancel }
         } else if let name = account.name {
-            GitHubSheet(heading: GitHubWords.shareQuestion(request.title)) {
-                words(GitHubWords.shareDetail(name))
+            GitHubSheet(heading: request.releaseRepository == nil ? GitHubWords.shareQuestion(request.title) : "Publish a release of \(request.title)?") {
+                words(request.releaseRepository == nil ? GitHubWords.shareDetail(name) : "Build this project, open it in Preview, and publish its source and native download under \(name).")
             } keys: {
                 cancel
-                Button(GitHubWords.sharePublicly) { shares.confirm() }
+                Button(request.releaseRepository == nil ? GitHubWords.sharePublicly : "Build and publish") { shares.confirm() }
                     .buttonStyle(Pill(kind: .dark, height: 34))
                     .accessibilityIdentifier("share.publicly")
             }
@@ -236,7 +280,7 @@ private struct GitHubShareSheetHost: ViewModifier {
     @ObservedObject private var shares = GitHubShares.shared
 
     func body(content: Content) -> some View {
-        content.sheet(item: $shares.asking, onDismiss: GitHubAccount.shared.cancelSignIn) { request in
+        content.sheet(item: $shares.presented, onDismiss: GitHubAccount.shared.cancelSignIn) { request in
             GitHubShareSheet(request: request, account: .shared, shares: shares)
                 .preferredColorScheme(scheme)
         }
@@ -268,7 +312,7 @@ struct GitHubShareLine: View {
                             Text(GitHubWords.shared).foregroundStyle(Violet.inkSoft)
                             Link((url.host ?? "") + url.path, destination: url).foregroundStyle(Violet.ink).underline()
                         }
-                        if state == .sharedUnlisted(url) { Text(GitHubWords.notListed).foregroundStyle(Violet.inkSoft) }
+                        Text(GitHubWords.notListed).foregroundStyle(Violet.inkSoft)
                     }
                 case .failed:
                     Text(state.words).foregroundStyle(Violet.problemInk)

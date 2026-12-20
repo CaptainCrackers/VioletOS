@@ -707,7 +707,7 @@ struct AgentShell<PhonePage: View>: View {
                      openApp: { openPairedApp($0) },
                      openBuilderApp: { openBuilderApp($0) },
                      get: installFromDirectory,
-                     share: { showDirectoryDraft("Share \($0.build.title) to the store") },
+                     share: { GitHubShares.shared.ask($0.build, workspace: $0.sourceWorkspace) },
                      studioWorkspace: host.emulatorTenant?.studioWorkspaceURL,
                      missions: { place = .missions },
                      newApp: startNewApp)

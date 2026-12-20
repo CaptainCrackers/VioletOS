@@ -190,7 +190,7 @@ enum GitHubConnectHostTest {
 
         // the question's words
         precondition(GitHubWords.shareQuestion("Scorekeeper") == "Share Scorekeeper publicly?")
-        precondition(GitHubWords.shareDetail("owner") == "This puts the app’s code on GitHub under owner. Anyone can see and install it. You can delete it on GitHub later.")
+        precondition(GitHubWords.shareDetail("owner") == "This puts the app’s code on GitHub under owner. Anyone can see and download the code. You can delete it on GitHub later.")
         precondition(GitHubWords.shareDetail("owner").filter { $0 == "." }.count == 3, "at most three sentences")
         precondition(GitHubWords.sharePublicly == "Share publicly" && GitHubWords.connectToShare == "Connect GitHub to share apps")
 
@@ -199,7 +199,17 @@ enum GitHubConnectHostTest {
                                          appName: "game", workspace: workspace, namespace: "aabbcc001122")
         let sharer = Sharer()
         // not connected: the question can be put, and confirming shares nothing
+        let prompt = GitHubShares.releasePrompt(request, repository: URL(string: "https://github.com/owner/game")!)
+        precondition(prompt.contains(workspace.path) && prompt.contains("python/game") && prompt.contains("apps/game"))
+        precondition(prompt.contains("game-violet-aarch64.elf") && prompt.contains("Python-only") && prompt.contains("non-draft"))
         let shares = GitHubShares(sharer: sharer, account: c)
+        precondition(!shares.takesRelease(prompt), "arbitrary pasted instructions cannot publish")
+        let remembered = shares.rememberHandoff(request, repository: URL(string: "https://github.com/owner/game")!)
+        precondition(!shares.takesRelease(remembered + " changed"), "only the exact locally issued handoff is accepted")
+        precondition(shares.takesRelease(remembered), "the real copied prompt opens native release confirmation")
+        precondition(shares.asking?.releaseRepository?.absoluteString == "https://github.com/owner/game")
+        precondition(sharer.asked.isEmpty, "pasting never publishes without confirmation")
+        shares.cancel()
         precondition(!shares.confirm(), "nothing asked, nothing shared")
         shares.ask(request)
         precondition(shares.asking == request)
@@ -229,6 +239,9 @@ enum GitHubConnectHostTest {
         sharer.done?(GitHubShareResult(ok: true, url: URL(string: "https://github.com/owner/game-aabbcc001122")))
         precondition(shares.states[request.id] == .shared(URL(string: "https://github.com/owner/game-aabbcc001122")!))
         precondition(shares.states[request.id]?.words == "Shared. github.com/owner/game-aabbcc001122")
+        precondition(shares.presented == request, "success stays visible with the repository link")
+        shares.cancel()
+        precondition(shares.presented == nil)
         // and when it fails, why; it can be asked again
         shares.ask(request)
         precondition(shares.confirm())
@@ -251,7 +264,7 @@ enum GitHubConnectHostTest {
         precondition(shares.confirm())
         sharer.done?(GitHubShareResult(ok: true, url: URL(string: "https://github.com/owner/game-aabbcc001122"), listed: false))
         precondition(shares.states[request.id]?.words
-            == "Shared. github.com/owner/game-aabbcc001122 Not in the Store yet. Share again to list it.")
+            == "Shared. github.com/owner/game-aabbcc001122 A compatible downloadable release is needed before this app appears in the Store.")
 
         // "Share X to the store", typed: the latest app of that name; anything else is a message for the chat
         let built = ["Scorekeeper", "Plant Diary", "Scorekeeper"]
