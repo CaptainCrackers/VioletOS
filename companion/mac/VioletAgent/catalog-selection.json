@@ -3,17 +3,23 @@
     {
       "title": "Arrakis",
       "package": "arrakis",
-      "kind": "games"
+      "kind": "games",
+      "owner": "Leanderlorenzo",
+      "artwork": "leanderlorenzo-arrakis"
     },
     {
       "title": "Synth",
       "package": "synth",
-      "kind": "media"
+      "kind": "media",
+      "owner": "Leanderlorenzo",
+      "artwork": "leanderlorenzo-synth"
     },
     {
       "title": "MAD MAX",
       "package": "madmax",
-      "kind": "games"
+      "kind": "games",
+      "owner": "Leanderlorenzo",
+      "artwork": "leanderlorenzo-madmax"
     },
     {
       "title": "Pluck",
@@ -23,47 +29,65 @@
     {
       "title": "Dead Air",
       "package": "hurlink",
-      "kind": "games"
+      "kind": "games",
+      "owner": "Leanderlorenzo",
+      "artwork": "leanderlorenzo-hurlink"
     },
     {
       "title": "Sketch",
       "package": "sketch",
-      "kind": "tools"
+      "kind": "tools",
+      "owner": "nskpaun",
+      "artwork": "nskpaun-sketch"
     },
     {
       "title": "Mulholland Drive",
       "package": "mulholland",
-      "kind": "games"
+      "kind": "games",
+      "owner": "Leanderlorenzo",
+      "artwork": "leanderlorenzo-mulholland"
     },
     {
       "title": "Scanner",
       "package": "scanner",
-      "kind": "tools"
+      "kind": "tools",
+      "owner": "Leanderlorenzo",
+      "artwork": "leanderlorenzo-scanner"
     },
     {
       "title": "Sunslip",
       "package": "sunslip",
-      "kind": "games"
+      "kind": "games",
+      "owner": "Leanderlorenzo",
+      "artwork": "leanderlorenzo-sunslip"
     },
     {
       "title": "Roadkill",
       "package": "roadkill",
-      "kind": "games"
+      "kind": "games",
+      "owner": "Leanderlorenzo",
+      "artwork": "leanderlorenzo-roadkill"
     },
     {
       "title": "Typewriter",
       "package": "typewriter",
-      "kind": "tools"
+      "kind": "tools",
+      "owner": "Leanderlorenzo",
+      "artwork": "leanderlorenzo-typewriter"
     },
     {
       "title": "Night Shift",
       "package": "nightshift",
-      "kind": "games"
+      "kind": "games",
+      "owner": "Leanderlorenzo",
+      "artwork": "leanderlorenzo-nightshift"
     },
     {
       "title": "Dead West",
       "package": "highmoon",
-      "kind": "games"
+      "kind": "games",
+      "owner": "Leanderlorenzo",
+      "artwork": "leanderlorenzo-highmoon"
     },
     {
       "title": "Moon Lander",
@@ -88,12 +112,16 @@
     {
       "title": "Out Of Office",
       "package": "outofoffice",
-      "kind": "games"
+      "kind": "games",
+      "owner": "Leanderlorenzo",
+      "artwork": "leanderlorenzo-outofoffice"
     },
     {
       "title": "Sandwake",
       "package": "sandwake",
-      "kind": "games"
+      "kind": "games",
+      "owner": "Leanderlorenzo",
+      "artwork": "leanderlorenzo-sandwake"
     },
     {
       "title": "Ink and Water",

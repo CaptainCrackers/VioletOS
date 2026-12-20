@@ -361,7 +361,7 @@ struct AppsPage: View {
         return selection.applyBuiltIns(system)
     }
     private var featured: DirectoryApp? {
-        AppDirectory.featured(shared: directory.apps, builtIn: Self.builtIn, pictured: { !DirectoryArt.shots(for: $0.package).isEmpty })
+        AppDirectory.featured(shared: directory.apps, builtIn: Self.builtIn, pictured: { !DirectoryArt.shots(for: $0).isEmpty })
     }
 
     var body: some View {
@@ -647,6 +647,19 @@ enum DirectoryArt {
     }
 
     /// The app's screenshots, in the order to show them; empty when the page has none of it.
+    /// Approved galleries use image 1 for the card crop and image 2 for the full screen.
+    static func detailShots(for app: DirectoryApp) -> [NSImage] {
+        let shots = shots(for: app)
+        let approved = DirectorySelection.load(beside: nil)?.entries.contains { $0.matches(app) && $0.artwork != nil } ?? false
+        return approved ? Array(shots.dropFirst()) : shots
+    }
+
+    static func shots(for app: DirectoryApp) -> [NSImage] {
+        let selection = DirectorySelection.load(beside: nil)
+        let artwork = selection?.entries.first(where: { $0.matches(app) })?.artwork
+        return shots(for: artwork ?? app.package)
+    }
+
     static func shots(for package: String) -> [NSImage] {
         if let known = cache[package] { return known }
         let found = (1...3).compactMap { n in
@@ -682,7 +695,7 @@ struct DirectoryPosterGrid: View {
                   alignment: .leading, spacing: Phi.s8) {
             ForEach(items) { app in
                 AppPoster(title: app.title, subtitle: app.builtIn ? "Built in" : app.maker, package: app.package,
-                          screenshot: DirectoryArt.shots(for: app.package).first,
+                          screenshot: DirectoryArt.shots(for: app).first,
                           action: actionLabel(app), busy: busy(app), open: { open(app) }, act: { act(app) })
                     .accessibilityIdentifier("\(identifier).\(app.id)")
             }
@@ -764,7 +777,7 @@ struct FeaturedApp: View {
     private static let height: CGFloat = 233
 
     var body: some View {
-        let shots = Array(DirectoryArt.shots(for: app.package).prefix(screenCount))
+        let shots = Array(DirectoryArt.shots(for: app).prefix(screenCount))
         HStack(alignment: .top, spacing: 0) {
             VStack(alignment: .leading, spacing: 0) {
                 Caps("Featured")
@@ -861,7 +874,7 @@ struct DirectoryAppSheet: View {
 
     private var about: some View {
         VStack(alignment: .leading, spacing: 0) {
-            let shots = DirectoryArt.shots(for: app.package)
+            let shots = DirectoryArt.detailShots(for: app)
             if !shots.isEmpty {
                 HStack(alignment: .top, spacing: Phi.s13) {
                     // three across the box: its 476 inside, less two gaps, over three

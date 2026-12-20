@@ -294,7 +294,19 @@ enum AppDirectory {
 
 /// The bundled list is the default. A local review file can override it without changing the shared cache.
 struct DirectorySelection: Codable {
-    struct Entry: Codable { var title: String; var package: String; var kind: DirectoryApp.Kind }
+    struct Entry: Codable {
+        var title: String; var package: String; var kind: DirectoryApp.Kind
+        var owner: String? = nil
+        var artwork: String? = nil
+        func matches(_ app: DirectoryApp) -> Bool {
+            if let owner {
+                return !app.builtIn && owner.lowercased() == app.owner.lowercased()
+                    && package == app.package
+            }
+            return DirectorySelection.key(app.package) == DirectorySelection.key(package)
+                || DirectorySelection.key(app.title) == DirectorySelection.key(title)
+        }
+    }
     var entries: [Entry]
     var builtIns: [Entry]? = nil
     static let systemPackages: Set<String> = ["home", "agent", "myviolet", "music", "recorder", "compass", "calculator", "notes", "maps", "health", "chess", "arcade", "ladybird", "pixels", "store", "missions", "settings"]
@@ -311,7 +323,7 @@ struct DirectorySelection: Codable {
     func apply(_ apps: [DirectoryApp]) -> [DirectoryApp] {
         entries.compactMap { entry in
             guard var app = apps.first(where: {
-                Self.key($0.package) == Self.key(entry.package) || Self.key($0.title) == Self.key(entry.title)
+                entry.matches($0)
             }), app.release != nil,
                   builtIns == nil || !Self.systemPackages.contains(app.package) else { return nil }
             app.title = entry.title
@@ -474,8 +486,7 @@ final class AppDirectoryStore: ObservableObject {
             let selection = DirectorySelection.load(beside: cache)
             let candidates = discovered.filter { app in
                 selection.map { selection in
-                    selection.entries.contains { DirectorySelection.key($0.package) == DirectorySelection.key(app.package)
-                        || DirectorySelection.key($0.title) == DirectorySelection.key(app.title) }
+                    selection.entries.contains { $0.matches(app) }
                 } ?? true
             }
             let pending = candidates.filter { force || checked[$0.id].map { now.timeIntervalSince($0.checkedAt) >= 600 || now < $0.checkedAt } ?? true }
