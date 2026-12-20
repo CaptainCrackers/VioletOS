@@ -658,7 +658,10 @@ enum DirectoryArt {
                 if let image = NSImage(contentsOf: workspace.appendingPathComponent(path)) { return image }
             }
         }
-        return shots(for: package).first
+        if let shot = shots(for: package).first { return shot }
+        let matches = DirectorySelection.load(beside: nil)?.entries.filter { $0.package == package }
+        guard matches?.count == 1, let artwork = matches?.first?.artwork else { return nil }
+        return shots(for: artwork).first
     }
 
     /// The app's screenshots, in the order to show them; empty when the page has none of it.

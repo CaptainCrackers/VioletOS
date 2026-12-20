@@ -1007,11 +1007,14 @@ struct AgentShell<PhonePage: View>: View {
             let folder = ChatFolders(chat: chat, work: nil).scratch.appendingPathComponent("mod-workspace", isDirectory: true)
             Task { @MainActor in
                 var prepared = request
-                if await host.buildServices.prepareMod(host: host, folder: folder) {
+                if await host.buildServices.prepareMod(host: host, chat: chat) {
                     prepared.prepare(support: Emulator.shared.supportDirectory,
                                      checkout: host.emulatorTenant?.repo ?? host.repo, privateWorkspace: folder)
                 } else {
-                    prepared.sourceNotice = "Could not prepare the private Mod build workspace. Report this setup failure; do not request folder access."
+                    guard chats.currentID == id else { return }
+                    firstTurnFailed = true
+                    waitingForAgent = turn
+                    return
                 }
                 // Preparing must never send this request into a different chat.
                 guard chats.currentID == id else { return }

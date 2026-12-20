@@ -31,7 +31,11 @@ final class HostBuildServices: ObservableObject {
     }
 
     /// A fresh build workspace lives inside the requesting chat's existing writable scratch root.
-    @MainActor func prepareMod(host: HostModel, folder: URL) async -> Bool {
+    @MainActor func prepareMod(host: HostModel, chat: URL) async -> Bool {
+        // Mod runs before the first chat turn creates scratch. The clone log lives there.
+        let folders = ChatFolders(chat: chat, work: nil)
+        do { try folders.prepare() } catch { return false }
+        let folder = folders.scratch.appendingPathComponent("mod-workspace", isDirectory: true)
         guard !FileManager.default.fileExists(atPath: folder.path),
               await warm(repo: host.repo, template: host.workspaceTemplate,
                          log: host.support.appendingPathComponent("workspace-setup.log")),
