@@ -8,7 +8,7 @@ use std::{
     rc::Rc,
     time::{Duration, Instant},
 };
-use wireguard_violet::{config::Config, engine::{Engine, INNER, MAX_FRAME, OUTER, PacketPort}};
+use wireguard_violet::{config::{Config, Endpoint}, engine::{Engine, INNER, MAX_FRAME, OUTER, PacketPort}};
 use zeroize::Zeroizing;
 
 const CLIENT_IP: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 2);
@@ -52,6 +52,7 @@ struct State {
     inbound: Vec<Vec<u8>>,
     sent_datagrams: Vec<Vec<u8>>,
     blocked: bool,
+    down: bool,
     revoked: bool,
 }
 
@@ -64,6 +65,7 @@ impl PacketPort for MockPort {
     fn receive(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         let mut state = self.state.borrow_mut();
         if state.revoked { return Ok(0); }
+        if state.down { return Err(io::Error::from_raw_os_error(libc::ENETDOWN)); }
         match self.udp.recv(&mut bytes[1..]) {
             Ok(n) => { bytes[0] = OUTER; return Ok(n + 1); }
             Err(e) if e.kind() == ErrorKind::WouldBlock => {}
@@ -79,6 +81,7 @@ impl PacketPort for MockPort {
 
     fn send(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let mut state = self.state.borrow_mut();
+        if state.down { return Err(io::Error::from_raw_os_error(libc::ENETDOWN)); }
         if state.blocked { return Err(ErrorKind::WouldBlock.into()); }
         match bytes[0] {
             OUTER => {
@@ -144,7 +147,7 @@ fn config_and_vpn1_packet_contract() {
     let endpoint = "192.0.2.5:51820".parse().unwrap();
     let text = configuration(&own, &PublicKey::from(&peer), &secret(), endpoint);
     let config = Config::read(text.as_bytes()).unwrap();
-    assert_eq!(config.policy().device_header(), [
+    assert_eq!(config.policy().device_header().unwrap(), [
         b'V', b'P', b'N', b'1', 10, 77, 0, 2, 192, 0, 2, 5, 10, 77, 0, 1,
         0xca, 0x6c, 0x05, 0x8c,
     ]);
@@ -152,7 +155,27 @@ fn config_and_vpn1_packet_contract() {
     assert!(Config::parse(&text.replace("DNS = 10.77.0.1\n", "")).is_err());
     assert!(Config::parse(&text.replace("MTU = 1420", "MTU = 1500")).is_err());
     assert!(Config::parse(&text.replace("MTU = 1420", "PreUp = echo unexpected")).is_err());
-    assert!(Config::parse(&text.replace("192.0.2.5:51820", "example.invalid:51820")).is_err());
+    let provider = text.replace("Address = 10.77.0.2/32", "Address = fd00::2/128, 10.77.0.2/32")
+        .replace("DNS = 10.77.0.1", "DNS = fd00::1, 10.77.0.1\nDNS = 10.77.0.3")
+        .replace("AllowedIPs = 0.0.0.0/0", "AllowedIPs = 0.0.0.0/0, ::/0")
+        .replace("192.0.2.5:51820", "PEER.example.invalid:51820");
+    let mut dual_stack = Config::parse(&provider).unwrap();
+    dual_stack.policy().validate_profile().unwrap();
+    assert!(matches!(&dual_stack.policy().endpoint, Endpoint::Name { name, port: 51820 } if name == "peer.example.invalid"));
+    assert!(dual_stack.policy().device_header().is_err());
+    assert!(dual_stack.resolve_endpoint("198.18.0.1".parse().unwrap()).is_err());
+    assert!(dual_stack.resolve_endpoint(CLIENT_IP).is_err());
+    dual_stack.resolve_endpoint("192.0.2.5".parse().unwrap()).unwrap();
+    assert_eq!(dual_stack.policy().device_header().unwrap(), config.policy().device_header().unwrap());
+    let mut ipv6 = vec![0; 40];
+    ipv6[0] = 0x60;
+    assert!(!wireguard_violet::engine::allows_inbound(dual_stack.policy(), &ipv6));
+    assert!(!wireguard_violet::engine::allows_outbound(dual_stack.policy(), &ipv6));
+    assert!(Config::parse(&provider.replace("10.77.0.2/32", "fd00::3/128")).is_err());
+    assert!(Config::parse(&provider.replace("10.77.0.1", "fd00::4").replace("10.77.0.3", "fd00::5")).is_err());
+    assert!(Config::parse(&provider.replace("PEER.example.invalid", "bad..name")).is_err());
+    assert!(Config::parse(&provider.replace("PEER.example.invalid", "10.0x02")).is_err());
+    assert!(Config::parse(&provider.replace("PEER.example.invalid", "[2001:db8::5]")).is_err());
     assert!(Config::parse(&format!("{}\n[Peer]\n", *text)).is_err());
 }
 
@@ -221,6 +244,38 @@ fn persistent_engine_with_independent_wireguard_udp_peer() {
     pump(&mut engine, &mut peer, |_, _| shared.borrow().inbound.len() == 2);
     println!("PASS pinned peer UDP endpoint and resumed bidirectional session");
 
+    // Radio may lose Wi-Fi while an encrypted packet is queued. ENETDOWN is
+    // a carrier state, not a revoked descriptor: discard stale frames, keep
+    // checking the same port, and authenticate a fresh handshake on recovery.
+    let sent = shared.borrow().sent_datagrams.len();
+    let old_received = peer.received.len();
+    shared.borrow_mut().blocked = true;
+    shared.borrow_mut().outbound.push_back(packet(CLIENT_IP, REMOTE_IP, 80, 0x5a));
+    engine.step().unwrap();
+    shared.borrow_mut().down = true;
+    shared.borrow_mut().blocked = false;
+    for _ in 0..5 { assert!(!engine.step().unwrap()); }
+    assert!(engine.carrier_down() && engine.handshake_age().is_none());
+    assert_eq!(shared.borrow().sent_datagrams.len(), sent);
+    shared.borrow_mut().down = false;
+    engine.step().unwrap();
+    assert!(engine.handshake_age().is_none(), "previous handshake must not claim recovery");
+    pump(&mut engine, &mut peer, |engine, _| engine.handshake_age().is_some());
+    assert!(!engine.carrier_down());
+    let fresh = packet(CLIENT_IP, REMOTE_IP, 80, 0x6b);
+    shared.borrow_mut().outbound.push_back(fresh.clone());
+    pump(&mut engine, &mut peer, |_, peer| peer.received.len() > old_received);
+    assert_eq!(&peer.received[old_received..], &[fresh]);
+    let incoming = packet(REMOTE_IP, CLIENT_IP, 80, 0x6c);
+    let wire = peer.encrypt(&incoming);
+    peer.send(&wire);
+    pump(&mut engine, &mut peer, |_, _| shared.borrow().inbound.len() == 3);
+    assert_eq!(&shared.borrow().inbound[2], &incoming);
+    println!("PASS same descriptor waits through carrier outage, drops stale output and reauthenticates");
+
+    shared.borrow_mut().down = true;
+    assert!(!engine.step().unwrap());
+    assert!(engine.carrier_down());
     shared.borrow_mut().revoked = true;
     assert_eq!(engine.step().unwrap_err().kind(), ErrorKind::UnexpectedEof);
     println!("PASS device revocation terminates VPN engine");

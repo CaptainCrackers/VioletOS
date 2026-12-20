@@ -1753,6 +1753,13 @@ impl Runtime {
                 if !self.vpn_service(i) || self.apps[i].as_ref().map(|a| a.pid) != Some(*owner) {
                     return EACCES;
                 }
+                // Hostname bootstrap uses the ordinary native DNS route only
+                // on an explicit foreground connection. The bridge and Radio
+                // additionally refuse it whenever VPN protection is active.
+                if data.starts_with(b"VPNR") && (self.foreground != Some(i) || !self.focused ||
+                    super::trusted_ui::locked() || super::trusted_ui::covers()) {
+                    return EACCES;
+                }
                 if self.quarantined(i) {
                     super::net::vpn_close(*owner, *claim);
                     return EACCES;

@@ -1,12 +1,12 @@
 //! Faceplate front end. The same process owns the VPN packet descriptor and
 //! keeps its engine running while the phone goes Home or opens another app.
-use std::{fs, io, path::Path, sync::mpsc::RecvTimeoutError, time::{Duration, Instant}};
+use std::{fs, io, path::Path, sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, RecvTimeoutError, TryRecvError}}, time::{Duration, Instant}};
 use violet::{
     Canvas, Screen, Rect, device,
     faceplate::{self as fp, Typography, parts, semantics::{publish, UiElement, UiTreeSnapshot}},
 };
-use wireguard_violet::engine::Engine;
-use super::{DEFAULT_CONFIG, Device, load_profile, start_engine};
+use wireguard_violet::engine::{Engine, CARRIER_RETRY};
+use super::{DEFAULT_CONFIG, Device, load_profile, prepare_engine};
 
 const IMPORT: &str = "/data/wireguard.import";
 const APP: &str = "wireguard";
@@ -74,15 +74,25 @@ struct App {
     profile: Profile,
     staged: bool,
     engine: Option<Engine<Device>>,
+    pending: Option<Pending>,
     authenticated: bool,
     notice: String,
     confirm_remove: bool,
 }
 
+struct Pending {
+    result: Receiver<io::Result<Engine<Device>>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) { self.cancelled.store(true, Ordering::Release); }
+}
+
 impl App {
     fn new() -> Self {
         Self { route: Route::read(), profile: Profile::read(), staged: Path::new(IMPORT).is_file(),
-            engine: None, authenticated: false, notice: String::new(), confirm_remove: false }
+            engine: None, pending: None, authenticated: false, notice: String::new(), confirm_remove: false }
     }
 
     fn refresh(&mut self, profile: bool) -> bool {
@@ -98,11 +108,26 @@ impl App {
 
     fn enabled(&self, action: Action) -> bool {
         match action {
-            Action::Connect => self.engine.is_none() && self.profile == Profile::Ready && self.route.can_connect(),
-            Action::Disconnect => self.engine.is_some() || self.route.can_stop(),
-            Action::Import => self.engine.is_none() && !matches!(self.route, Route::Starting | Route::Routing),
-            Action::Remove => self.profile != Profile::Missing && self.engine.is_none() && !matches!(self.route, Route::Starting | Route::Routing),
+            Action::Connect => self.pending.is_none() && self.engine.is_none() && self.profile == Profile::Ready && self.route.can_connect(),
+            Action::Disconnect => self.pending.is_some() || self.engine.is_some() || self.route.can_stop(),
+            Action::Import => self.pending.is_none() && self.engine.is_none() && !matches!(self.route, Route::Starting | Route::Routing),
+            Action::Remove => self.profile != Profile::Missing && self.pending.is_none() && self.engine.is_none() && !matches!(self.route, Route::Starting | Route::Routing),
         }
+    }
+
+    fn connect(&mut self) -> io::Result<()> {
+        let config = load_profile(Path::new(DEFAULT_CONFIG))?;
+        // Claim synchronously, then hand the single descriptor to the worker.
+        // A subsequent owner STOP revokes this claim, even if DNS is pending.
+        let port = Device::open()?;
+        let (send, result) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = cancelled.clone();
+        std::thread::Builder::new().spawn(move || {
+            let _ = send.send(prepare_engine(config, port, &worker_cancelled));
+        })?;
+        self.pending = Some(Pending { result, cancelled });
+        Ok(())
     }
 
     fn activate(&mut self, action: Action) {
@@ -111,12 +136,12 @@ impl App {
         if action != Action::Remove { self.confirm_remove = false; }
         self.notice.clear();
         match action {
-            Action::Connect => match start_engine(Path::new(DEFAULT_CONFIG)) {
-                Ok(engine) => { self.engine = Some(engine); self.route = Route::Starting; }
-                Err(error) => self.notice = format!("Unable to start VPN. {error}"),
+            Action::Connect => if let Err(error) = self.connect() {
+                self.notice = format!("Unable to start VPN. {error}");
             },
             Action::Disconnect => {
                 if device::sys("vpn stop").trim() == "ok" {
+                    self.pending = None;
                     self.engine = None;
                     self.authenticated = false;
                     self.notice = "VPN disconnected by owner.".into();
@@ -149,6 +174,26 @@ impl App {
     }
 
     fn tick(&mut self) -> (bool, bool) {
+        if let Some(pending) = &self.pending {
+            match pending.result.try_recv() {
+                Ok(result) => {
+                    self.pending = None;
+                    self.route = Route::read();
+                    match result {
+                        Ok(engine) => self.engine = Some(engine),
+                        Err(error) => self.notice = format!("Unable to start VPN. {error}"),
+                    }
+                    return (false, true);
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.pending = None;
+                    self.route = Route::read();
+                    self.notice = "VPN setup ended. Check the route state and retry.".into();
+                    return (false, true);
+                }
+                Err(TryRecvError::Empty) => return (false, false),
+            }
+        }
         let Some(engine) = self.engine.as_mut() else { return (false, false); };
         match engine.step() {
             Ok(moved) => {
@@ -173,11 +218,16 @@ impl App {
 
     fn status(&self) -> (&'static str, &'static str, violet::Color) {
         let roles = fp::g();
+        if self.pending.is_some() && self.route == Route::Off {
+            return ("Preparing VPN", "The peer is being prepared. Traffic uses its usual route until protection starts.", roles.caution);
+        }
         match (self.route, self.authenticated) {
             (Route::Off, _) => ("Disconnected", "Network uses its usual route.", roles.ink_3),
             (Route::Starting, _) => ("Starting", "Violet is preparing the tunnel. Traffic is protected from direct egress.", roles.caution),
             (Route::Routing, true) => ("Connected", "Authenticated WireGuard tunnel. IPv4 traffic and DNS use the VPN.", roles.active),
             (Route::Routing, false) => ("Connecting", "Awaiting authenticated peer. Direct network traffic is blocked.", roles.caution),
+            (Route::Locked, _) if self.engine.as_ref().is_some_and(Engine::carrier_down) =>
+                ("Waiting for Wi-Fi", "Traffic stays blocked. The tunnel will retry when its carrier returns.", roles.caution),
             (Route::Locked, _) => ("Traffic locked", "VPN stopped or lost its transport. Reconnect or disconnect to restore network access.", roles.fault),
             (Route::Unsupported, _) => ("Unavailable", "This Violet network stack has no native VPN interface.", roles.ink_3),
             (Route::Unknown, _) => ("Unknown", "Unable to read the trusted network status.", roles.caution),
@@ -213,7 +263,7 @@ impl App {
         parts::group_label(canvas, fonts, "Configuration", 16.0, 360.0, 328.0);
         parts::one_line(canvas, fonts, fp::t().readout_sm, self.profile.title(), 16.0, 384.0, 328.0, roles.ink_1);
         parts::one_line(canvas, fonts, fp::t().label,
-            if self.staged { "An owner-staged profile is available." } else { "Private WireGuard profile · IPv4" },
+            if self.staged { "An owner-staged profile is available." } else { "IPv4 tunnel · IPv6 blocked" },
             16.0, 414.0, 328.0, roles.ink_2);
         self.control(canvas, fonts, Action::Import, pressed);
         self.control(canvas, fonts, Action::Remove, pressed);
@@ -254,7 +304,7 @@ pub fn run() -> io::Result<()> {
         let (moved, changed) = app.tick();
         dirty |= changed;
         if active && Instant::now() >= next_refresh {
-            dirty |= app.refresh(app.engine.is_none());
+            dirty |= app.refresh(app.engine.is_none() && app.pending.is_none());
             next_refresh = Instant::now() + Duration::from_millis(700);
         }
         if active && dirty {
@@ -263,7 +313,10 @@ pub fn run() -> io::Result<()> {
             app.publish();
             dirty = false;
         }
-        let wait = if moved { Duration::ZERO } else if app.engine.is_some() { Duration::from_millis(10) } else { Duration::from_millis(250) };
+        let wait = if moved { Duration::ZERO }
+            else if app.engine.as_ref().is_some_and(Engine::carrier_down) { CARRIER_RETRY }
+            else if app.engine.is_some() || app.pending.is_some() { Duration::from_millis(10) }
+            else { Duration::from_millis(250) };
         let event = match events.recv_timeout(wait) {
             Ok(event) => event,
             Err(RecvTimeoutError::Timeout) => continue,

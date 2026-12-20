@@ -2,12 +2,14 @@
 use std::{
     fs::{File, OpenOptions},
     io::{self, Read, Write},
+    net::Ipv4Addr,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
-use wireguard_violet::{config::Config, engine::{Engine, PacketPort}};
+use wireguard_violet::{config::{Config, Endpoint}, engine::{Engine, PacketPort}};
 
 const DEFAULT_CONFIG: &str = "/data/wireguard.conf";
 const DEVICE: &str = "/dev/violet/vpn";
@@ -19,15 +21,16 @@ mod ui;
 struct Device(File);
 
 impl Device {
-    fn open(config: &Config) -> io::Result<Self> {
-        config.policy().validate_device()?;
-        let mut file = OpenOptions::new().read(true).write(true)
-            .custom_flags(libc::O_NONBLOCK).open(DEVICE)?;
-        let header = config.policy().device_header();
-        let deadline = Instant::now() + Duration::from_secs(5);
+    fn open() -> io::Result<Self> {
+        Ok(Self(OpenOptions::new().read(true).write(true)
+            .custom_flags(libc::O_NONBLOCK).open(DEVICE)?))
+    }
+
+    fn write_record(&mut self, record: &[u8], deadline: Instant, cancelled: &AtomicBool) -> io::Result<()> {
         loop {
-            match file.write(&header) {
-                Ok(n) if n == header.len() => return Ok(Self(file)),
+            check_cancelled(cancelled)?;
+            match self.0.write(record) {
+                Ok(n) if n == record.len() => return Ok(()),
                 Ok(_) => return Err(io::Error::new(io::ErrorKind::WriteZero, "short VPN device configuration write")),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
@@ -37,6 +40,38 @@ impl Device {
             }
         }
     }
+
+    fn resolve(&mut self, name: &str, cancelled: &AtomicBool) -> io::Result<Ipv4Addr> {
+        let mut query = b"VPNR".to_vec();
+        query.extend_from_slice(name.as_bytes());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        if let Err(error) = self.write_record(&query, deadline, cancelled) {
+            if error.raw_os_error() == Some(libc::ENETDOWN) {
+                return Err(io::Error::other("Peer hostname needs a fresh lookup. Use an IPv4 endpoint, or Disconnect then Connect."));
+            }
+            return Err(error);
+        }
+        let mut bytes = [0u8; 4];
+        loop {
+            check_cancelled(cancelled)?;
+            match self.0.read(&mut bytes) {
+                Ok(4) => return Ok(bytes.into()),
+                Ok(_) => return Err(io::Error::other("Invalid native peer lookup response")),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    return Err(io::Error::other("Peer hostname lookup timed out"));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+fn check_cancelled(cancelled: &AtomicBool) -> io::Result<()> {
+    if cancelled.load(Ordering::Acquire) { Err(io::Error::other("VPN setup cancelled")) } else { Ok(()) }
 }
 
 impl PacketPort for Device {
@@ -45,19 +80,29 @@ impl PacketPort for Device {
 }
 
 fn load_profile(path: &Path) -> io::Result<Config> {
-    // The runtime authorizes this application's private data directory. The
+    // The runtime authorizes this application's private data paths. The
     // caller supplying --config is responsible for equivalent protection.
     let config = Config::read(File::open(path)?)?;
-    config.policy().validate_device()?;
+    config.policy().validate_profile()?;
     Ok(config)
+}
+
+fn prepare_engine(mut config: Config, mut port: Device, cancelled: &AtomicBool) -> io::Result<Engine<Device>> {
+    if let Endpoint::Name { name, .. } = &config.policy().endpoint {
+        let address = port.resolve(name, cancelled)?;
+        config.resolve_endpoint(address)?;
+    }
+    config.policy().validate_device()?;
+    let header = config.policy().device_header()?;
+    port.write_record(&header, Instant::now() + Duration::from_secs(5), cancelled)?;
+    let engine = Engine::new(config, port)?;
+    println!("wireguard: route locked; awaiting authenticated peer");
+    Ok(engine)
 }
 
 fn start_engine(path: &Path) -> io::Result<Engine<Device>> {
     let config = load_profile(path)?;
-    let port = Device::open(&config)?;
-    let engine = Engine::new(config, port)?;
-    println!("wireguard: route locked; awaiting authenticated peer");
-    Ok(engine)
+    prepare_engine(config, Device::open()?, &AtomicBool::new(false))
 }
 
 fn run() -> io::Result<()> {

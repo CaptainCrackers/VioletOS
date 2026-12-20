@@ -882,7 +882,7 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
     release_strict = os.environ.get("VIOLET_RELEASE") == "1"
 
     active_apps = [a for a in apps if a.is_dir() and a.name not in skip and
-                   (a.name != "wireguard" or (arch == "aarch64" and board != "pure"))]
+                   (a.name != "wireguard" or (arch == "aarch64" and board == "play"))]
     standalone = {"ladybird", "wireguard"}
     need_cargo = any((a / "Cargo.toml").exists() for a in active_apps if a.name not in standalone)
     if pie():
