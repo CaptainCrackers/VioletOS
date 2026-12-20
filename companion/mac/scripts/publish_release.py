@@ -46,8 +46,8 @@ def publish(workspace, name, namespace, repository, gh=None):
     if is_python == is_rust:
         raise ValueError('Choose one complete Python or Rust project before publishing.')
     tools = Path(__file__).resolve().parents[3] / 'tools'
-    env = dict(os.environ, VIOLET_ARCH='aarch64')
-    raw = run([sys.executable, str(tools/'agent_build.py'), 'build', name, str(root)], env=env)
+    env = dict(os.environ, VIOLET_ARCH='aarch64', PYTHONDONTWRITEBYTECODE='1')
+    raw = run([sys.executable, '-B', str(tools/'agent_build.py'), 'build', name, str(root)], env=env)
     result = json.loads(raw.strip().splitlines()[-1])
     if not result.get('ok'):
         raise ValueError('The app build did not finish. See the build error and retry after fixing it.')
