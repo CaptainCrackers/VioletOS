@@ -126,6 +126,7 @@ struct BuilderView: View {
             .padding(.horizontal, 32)
             .frame(maxWidth: .infinity)
         }
+        .id(personalApps)
         .scrollIndicators(.never)
         .background(Violet.ground)
         .sheet(isPresented: $showingStudio) {
@@ -337,6 +338,7 @@ struct AppsPage: View {
     }
     @State private var studioRequest: StudioRequest?
     @State private var showingAllMine = false
+    @State private var personalApps = false
     @State private var shownApp: DirectoryApp?
     @State private var shownMine: BuilderSummary?
     private var boxShown: Bool { shownApp != nil || shownMine != nil }
@@ -355,18 +357,27 @@ struct AppsPage: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                Text("Apps").font(Violet.display(34)).tracking(-0.34).foregroundStyle(Violet.ink)
-                    .accessibilityAddTraits(.isHeader)
-                Text("Get apps for Violet, or share your own.")
-                    .font(Violet.text(14.5)).foregroundStyle(Violet.inkSoft).lineSpacing(3)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.top, Phi.s8)
-                if let featured {
-                    FeaturedApp(app: featured, action: actionLabel(featured), busy: busy(featured), open: { shownApp = featured }, act: { act(featured) })
-                        .padding(.top, Phi.s21)
+                HStack(alignment: .center, spacing: Phi.s21) {
+                    Text("Apps").font(Violet.display(34)).tracking(-0.34).foregroundStyle(Violet.ink)
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer(minLength: Phi.s13)
+                    Picker("Apps", selection: $personalApps) {
+                        Text("All apps").tag(false)
+                        Text("Your apps").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 210)
+                    .accessibilityIdentifier("apps.section")
                 }
-                mine.padding(.top, Phi.s34)
-                everyone.padding(.top, Phi.s34)
+                if personalApps {
+                    mine.padding(.top, Phi.s34)
+                } else {
+                    if let featured {
+                        FeaturedApp(app: featured, action: actionLabel(featured), busy: busy(featured), open: { shownApp = featured }, act: { act(featured) })
+                            .padding(.top, Phi.s21)
+                    }
+                    everyone.padding(.top, Phi.s34)
+                }
             }
             .padding(.top, Phi.s89)
             .padding(.bottom, Phi.s89)
