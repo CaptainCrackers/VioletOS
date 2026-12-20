@@ -451,6 +451,12 @@ struct AgentShell<PhonePage: View>: View {
                      share: { draft = "Share \($0.build.title) to the store"; place = .current },
                      studioWorkspace: host.emulatorTenant?.studioWorkspaceURL,
                      missions: { place = .missions })
+        case .games:
+            GamesPage(directory: directory,
+                      installed: Set(state.phoneApps.apps.map(\.name)),
+                      canOpenOnPhone: coexistingApps.canOpenOnPhone,
+                      openApp: { openPairedApp($0) },
+                      get: { draft = AppDirectory.installRequest(for: $0); place = .current })
         case .buyViolet:
             BuyVioletPage(openVioletTab: { tab = .phone })
         case .settings:
@@ -770,6 +776,11 @@ struct Sidebar: View {
                 .help("Open it to follow it, stop it or try again.")
                 .transition(.opacity)
             }
+            row(selected: place == .games, action: { place = .games }) {
+                Image(systemName: "gamecontroller").font(.system(size: 12.5)).frame(width: 16)
+                Text("Games")
+            }
+            .accessibilityIdentifier("sidebar.nav.games")
             if let buildsProblem {
                 Text(buildsProblem).font(Violet.text(11.5)).foregroundStyle(Violet.inkSoft)
                     .fixedSize(horizontal: false, vertical: true)

@@ -33,12 +33,11 @@ enum AppDirectory {
     static let search = URL(string: "https://api.github.com/search/repositories?q=topic:violetos&sort=stars&order=desc&per_page=100")!
 
     enum Category: String, CaseIterable, Identifiable {
-        case all, games, tools, media, builtIn
+        case all, tools, media, builtIn
         var id: String { rawValue }
         var name: String {
             switch self {
             case .all: return "All"
-            case .games: return "Games"
             case .tools: return "Tools"
             case .media: return "Media"
             case .builtIn: return "Built in"
@@ -165,23 +164,27 @@ enum AppDirectory {
 
     // MARK: what the page shows
 
-    /// The app at the top of the page: the first shared app the page has pictures of, else the first shared app.
-    /// It stays there whatever kind is shown or searched for, so the page below it never jumps.
-    static func featured(shared: [DirectoryApp], builtIn: [DirectoryApp], pictured: (DirectoryApp) -> Bool) -> DirectoryApp? {
+    /// The shared apps that are not ones Violet comes with, split by whether they are games: games have their
+    /// own page and never stand on the Apps page.
+    private static func shared(_ shared: [DirectoryApp], builtIn: [DirectoryApp], games: Bool) -> [DirectoryApp] {
         let own = Set(builtIn.map(\.package))
-        let apps = shared.filter { !own.contains($0.package) }
+        return shared.filter { !own.contains($0.package) && ($0.kind == .games) == games }
+    }
+
+    /// The app at the top of a page: the first shared one the page has pictures of, else the first shared one.
+    /// It stays there whatever kind is shown or searched for, so the page below it never jumps.
+    static func featured(shared: [DirectoryApp], builtIn: [DirectoryApp], games: Bool = false, pictured: (DirectoryApp) -> Bool) -> DirectoryApp? {
+        let apps = Self.shared(shared, builtIn: builtIn, games: games)
         return apps.first(where: pictured) ?? apps.first
     }
 
-    /// The list for a kind and a search: shared apps in GitHub's order, then the built-in ones, without the
-    /// featured app. A shared app that Violet already comes with is shown once, as built in.
+    /// The Apps page's list for a kind and a search: shared apps in GitHub's order, then the built-in ones, without
+    /// the featured app and without games. A shared app that Violet already comes with is shown once, as built in.
     static func listing(shared: [DirectoryApp], builtIn: [DirectoryApp], category: Category, query: String,
                         featured: DirectoryApp? = nil) -> [DirectoryApp] {
-        let own = Set(builtIn.map(\.package))
-        var apps = shared.filter { !own.contains($0.package) && $0.id != featured?.id } + builtIn
+        var apps = Self.shared(shared, builtIn: builtIn, games: false).filter { $0.id != featured?.id } + builtIn.filter { $0.kind != .games }
         switch category {
         case .all: break
-        case .games: apps.removeAll { $0.kind != .games }
         case .tools: apps.removeAll { $0.kind != .tools }
         case .media: apps.removeAll { $0.kind != .media }
         case .builtIn: apps.removeAll { !$0.builtIn }
@@ -196,10 +199,37 @@ enum AppDirectory {
         return apps
     }
 
+    /// The Games page's wall: every shared game but the one at the top, those the page has pictures of first, then
+    /// the built-in games.
+    static func games(shared: [DirectoryApp], builtIn: [DirectoryApp], featured: DirectoryApp? = nil,
+                      pictured: (DirectoryApp) -> Bool) -> [DirectoryApp] {
+        let all = Self.shared(shared, builtIn: builtIn, games: true).filter { $0.id != featured?.id } + builtIn.filter { $0.kind == .games }
+        return all.filter(pictured) + all.filter { !pictured($0) }
+    }
+
+    /// A game's kind in a word or two, from what its maker says of it: "Puzzle", "Tower defence".
+    static func genre(for app: DirectoryApp) -> String {
+        let hay = [app.repo, app.package, app.blurb].joined(separator: " ").lowercased()
+        let genres: [(String, [String])] = [
+            ("Tower defence", ["tower defense", "tower defence"]), ("City builder", ["city builder", "violetcity"]),
+            ("Shooter", ["shooter", "bullet-hell", "bullet hell", "arena"]), ("Puzzle", ["puzzle", "merge"]),
+            ("Racing", ["racing", "race", "marble"]), ("Board game", ["chess", "board"]),
+            ("Lander", ["lander", "lunar", "descent"]), ("Golf", ["golf"]), ("Stacking", ["stack"]),
+        ]
+        if let found = genres.first(where: { $0.1.contains(where: { hay.contains($0) }) }) { return found.0 }
+        return app.builtIn ? "Built in" : "Arcade"
+    }
+
     /// The one line under an app's name on the page: what its maker says of it, else its kind.
     static func line(for app: DirectoryApp) -> String {
         if app.builtIn { return "Built in" }
-        return app.blurb.isEmpty ? kindName(app.kind) : app.blurb
+        // every app here is for VioletOS: the page does not say so on each one
+        var words = app.blurb.trimmingCharacters(in: .whitespaces)
+        if words.hasSuffix(".") && !words.dropLast().contains(".") { words.removeLast() }
+        for tail in [" for VioletOS", " for Violet"] where words.lowercased().hasSuffix(tail.lowercased()) {
+            words.removeLast(tail.count)
+        }
+        return words.isEmpty ? kindName(app.kind) : words
     }
 
     static func kindName(_ kind: DirectoryApp.Kind) -> String {

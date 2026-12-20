@@ -4,7 +4,7 @@
 import SwiftUI
 
 enum PreviewScreen: String, CaseIterable {
-    case unpaired, home, working, done, pair, builder, built, chat, phone, missions, mission, pairing, apps, menus, models, buy
+    case unpaired, home, working, done, pair, builder, built, chat, phone, missions, mission, pairing, apps, games, menus, models, buy
 
     static var requested: PreviewScreen? {
         let args = CommandLine.arguments
@@ -89,6 +89,7 @@ struct PreviewRoot: View {
         case .chat: return .chat(Self.oldChats[0].id)
         case .missions: return .missions
         case .apps: return .apps
+        case .games: return .games
         case .models: return .settings
         default: return .current
         }

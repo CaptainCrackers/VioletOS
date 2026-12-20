@@ -123,6 +123,15 @@ struct VioletAppIconView: View {
             ctx.stroke(p, with: .color(color), style: StrokeStyle(lineWidth: w, lineCap: .round))
         }
 
+        func poly(_ pts: [(CGFloat, CGFloat)], _ w: CGFloat, _ color: Color) {
+            var p = Path()
+            p.addLines(pts.map { CGPoint(x: $0.0, y: $0.1) })
+            ctx.stroke(p, with: .color(color), style: StrokeStyle(lineWidth: w, lineCap: .round, lineJoin: .round))
+        }
+        func ring(_ x: CGFloat, _ y: CGFloat, _ r: CGFloat, _ w: CGFloat, _ color: Color) {
+            ctx.stroke(Path(ellipseIn: CGRect(x: x - r, y: y - r, width: r * 2, height: r * 2)), with: .color(color), lineWidth: w)
+        }
+
         switch name {
         case "locomo", "music":
             circle(cx - 20, cy + 22, 13.5, VioletPalette.vermilion)
@@ -132,8 +141,11 @@ struct VioletAppIconView: View {
             line(cx - 11, cy - 25, cx + 30, cy - 33, 13.0, VioletPalette.vermilion)
 
         case "afterglow":
-            let txt = Text("TV").font(.system(size: 46, weight: .bold)).foregroundColor(VioletPalette.amber)
-            ctx.draw(txt, at: CGPoint(x: cx, y: cy), anchor: .center)
+            // a screen with the last light on its horizon
+            rrect(CGRect(x: cx - 36, y: cy - 26, width: 72, height: 52), 13, VioletPalette.heroDark)
+            circle(cx, cy + 8, 15, VioletPalette.amber)
+            rrect(CGRect(x: cx - 20, y: cy + 8, width: 40, height: 16), 0, VioletPalette.heroDark)
+            line(cx - 22, cy + 9, cx + 22, cy + 9, 3.0, VioletPalette.amber)
 
         case "kino":
             rrect(CGRect(x: cx - 38, y: cy - 27, width: 76, height: 54), 15, VioletPalette.vermilion)
@@ -266,11 +278,156 @@ struct VioletAppIconView: View {
             line(cx, cy + 4, cx + 16, cy - 12, 5.0, VioletPalette.vermilion)
             circle(cx, cy + 4, 4.5, VioletPalette.heroDark)
 
+        case "recorder":
+            line(cx - 26, cy - 9, cx - 26, cy + 9, 5.5, VioletPalette.heroDark)
+            line(cx - 13, cy - 21, cx - 13, cy + 21, 5.5, VioletPalette.heroDark)
+            line(cx, cy - 32, cx, cy + 32, 5.5, VioletPalette.vermilion)
+            line(cx + 13, cy - 15, cx + 13, cy + 15, 5.5, VioletPalette.heroDark)
+            line(cx + 26, cy - 6, cx + 26, cy + 6, 5.5, VioletPalette.heroDark)
+
+        case "compass":
+            ring(cx, cy, 31, 5.5, VioletPalette.heroDark)
+            tri(CGPoint(x: cx + 18, y: cy - 18), CGPoint(x: cx - 7, y: cy - 7), CGPoint(x: cx + 7, y: cy + 7), VioletPalette.vermilion)
+            tri(CGPoint(x: cx - 18, y: cy + 18), CGPoint(x: cx - 7, y: cy - 7), CGPoint(x: cx + 7, y: cy + 7), VioletPalette.heroDark)
+            circle(cx, cy, 3.2, VioletPalette.cardWhite)
+
+        case "calculator":
+            rrect(CGRect(x: cx - 29, y: cy - 31, width: 58, height: 18), 5, VioletPalette.heroDark)
+            rrect(CGRect(x: cx - 29, y: cy - 7, width: 26, height: 16), 5, VioletPalette.cobalt)
+            rrect(CGRect(x: cx + 3, y: cy - 7, width: 26, height: 16), 5, VioletPalette.cobalt)
+            rrect(CGRect(x: cx - 29, y: cy + 15, width: 26, height: 16), 5, VioletPalette.cobalt)
+            rrect(CGRect(x: cx + 3, y: cy + 15, width: 26, height: 16), 5, VioletPalette.vermilion)
+
+        case "notes":
+            rrect(CGRect(x: cx - 34, y: cy - 34, width: 68, height: 68), 14, VioletPalette.openBg)
+            line(cx - 20, cy - 18, cx + 20, cy - 18, 5.5, VioletPalette.heroDark)
+            line(cx - 20, cy - 3, cx + 20, cy - 3, 5.5, VioletPalette.heroDark)
+            line(cx - 20, cy + 12, cx + 6, cy + 12, 5.5, VioletPalette.vermilion)
+
+        case "maps":
+            poly([(cx - 24, cy + 24), (cx - 8, cy - 4), (cx + 8, cy + 10), (cx + 22, cy - 20)], 5.5, VioletPalette.heroDark)
+            circle(cx - 24, cy + 24, 7, VioletPalette.heroDark)
+            circle(cx + 22, cy - 20, 10, VioletPalette.vermilion)
+            circle(cx + 22, cy - 20, 3.6, VioletPalette.cardWhite)
+
+        case "health":
+            circle(cx, cy, 34, VioletPalette.openBg)
+            poly([(cx - 26, cy), (cx - 13, cy), (cx - 5, cy - 20), (cx + 6, cy + 18), (cx + 13, cy), (cx + 24, cy)], 5.5, VioletPalette.heroDark)
+            circle(cx + 24, cy, 6.5, VioletPalette.vermilion)
+
+        case "chess":
+            circle(cx, cy - 21, 12.5, VioletPalette.heroDark)
+            tri(CGPoint(x: cx, y: cy - 22), CGPoint(x: cx - 18, y: cy + 20), CGPoint(x: cx + 18, y: cy + 20), VioletPalette.heroDark)
+            rrect(CGRect(x: cx - 15, y: cy - 10, width: 30, height: 5), 2.5, VioletPalette.cardWhite)
+            rrect(CGRect(x: cx - 25, y: cy + 20, width: 50, height: 12), 4, VioletPalette.vermilion)
+
+        case "arcade":
+            line(cx, cy + 14, cx, cy - 12, 6, VioletPalette.heroDark)
+            circle(cx, cy - 20, 13, VioletPalette.vermilion)
+            rrect(CGRect(x: cx - 31, y: cy + 14, width: 62, height: 18), 7, VioletPalette.heroDark)
+            circle(cx + 19, cy + 23, 3.5, VioletPalette.cardWhite)
+
+        case "pixels":
+            for row in 0..<3 {
+                for col in 0..<3 {
+                    let on = row == col || row + col == 2
+                    let color = row == 1 && col == 1 ? VioletPalette.vermilion : (on ? VioletPalette.heroDark : VioletPalette.divider)
+                    circle(cx + CGFloat(col - 1) * 22, cy + CGFloat(row - 1) * 22, 7.5, color)
+                }
+            }
+
+        case "pixelstudio-d":
+            for row in 0..<3 {
+                for col in (2 - row)..<3 {
+                    let color = row == 0 ? VioletPalette.vermilion : (row + col == 2 ? VioletPalette.cobalt : VioletPalette.heroDark)
+                    rrect(CGRect(x: cx - 31 + CGFloat(col) * 21, y: cy - 31 + CGFloat(row) * 21, width: 20, height: 20), 3, color)
+                }
+            }
+
+        case "store":
+            poly([(cx - 28, cy + 8), (cx - 28, cy + 28), (cx + 28, cy + 28), (cx + 28, cy + 8)], 5.5, VioletPalette.heroDark)
+            line(cx, cy - 30, cx, cy + 8, 5.5, VioletPalette.vermilion)
+            poly([(cx - 13, cy - 5), (cx, cy + 8), (cx + 13, cy - 5)], 5.5, VioletPalette.vermilion)
+
+        case "app-store":
+            rrect(CGRect(x: cx - 29, y: cy - 29, width: 26, height: 26), 7, VioletPalette.heroDark)
+            rrect(CGRect(x: cx + 3, y: cy - 29, width: 26, height: 26), 7, VioletPalette.heroDark)
+            rrect(CGRect(x: cx - 29, y: cy + 3, width: 26, height: 26), 7, VioletPalette.heroDark)
+            circle(cx + 16, cy + 16, 13, VioletPalette.vermilion)
+
+        case "missions":
+            circle(cx, cy - 26, 7, VioletPalette.vermilion)
+            poly([(cx - 24, cy + 6), (cx, cy - 10), (cx + 24, cy + 6)], 5.5, VioletPalette.heroDark)
+            poly([(cx - 24, cy + 26), (cx, cy + 10), (cx + 24, cy + 26)], 5.5, VioletPalette.heroDark)
+
+        case "focus-timer":
+            ring(cx, cy, 30, 6.5, VioletPalette.divider)
+            arc(cx, cy, 30, 6.5, -.pi * 0.25, .pi * 0.5, VioletPalette.heroDark)
+            circle(cx, cy, 8, VioletPalette.vermilion)
+
+        case "pluck":
+            for i in 0..<4 {
+                let x = cx - 21 + CGFloat(i) * 14
+                line(x, cy - 28, x, cy + 30, 4.5, VioletPalette.heroDark)
+            }
+            line(cx - 24, cy - 30, cx + 24, cy - 30, 7, VioletPalette.heroDark)
+            circle(cx - 7, cy - 8, 8, VioletPalette.vermilion)
+            circle(cx + 21, cy + 12, 8, VioletPalette.vermilion)
+
+        case "sketch":
+            var stroke = Path()
+            stroke.move(to: CGPoint(x: cx - 30, y: cy + 20))
+            stroke.addCurve(to: CGPoint(x: cx, y: cy + 2), control1: CGPoint(x: cx - 24, y: cy - 34), control2: CGPoint(x: cx - 6, y: cy + 36))
+            stroke.addCurve(to: CGPoint(x: cx + 26, y: cy - 22), control1: CGPoint(x: cx + 5, y: cy - 24), control2: CGPoint(x: cx + 16, y: cy - 6))
+            ctx.stroke(stroke, with: .color(VioletPalette.heroDark), style: StrokeStyle(lineWidth: 5.5, lineCap: .round, lineJoin: .round))
+            circle(cx + 26, cy - 22, 8, VioletPalette.vermilion)
+
+        case "marble-run":
+            line(cx - 32, cy - 12, cx + 14, cy + 2, 5.5, VioletPalette.heroDark)
+            line(cx + 32, cy + 14, cx - 14, cy + 28, 5.5, VioletPalette.heroDark)
+            circle(cx - 16, cy - 19, 9, VioletPalette.vermilion)
+            circle(cx + 20, cy + 6, 7, VioletPalette.cobalt)
+
+        case "converter":
+            line(cx - 30, cy - 13, cx + 18, cy - 13, 5.5, VioletPalette.heroDark)
+            tri(CGPoint(x: cx + 32, y: cy - 13), CGPoint(x: cx + 15, y: cy - 25), CGPoint(x: cx + 15, y: cy - 1), VioletPalette.heroDark)
+            line(cx + 30, cy + 13, cx - 18, cy + 13, 5.5, VioletPalette.vermilion)
+            tri(CGPoint(x: cx - 32, y: cy + 13), CGPoint(x: cx - 15, y: cy + 1), CGPoint(x: cx - 15, y: cy + 25), VioletPalette.vermilion)
+
+        case "pdfreader":
+            rrect(CGRect(x: cx - 25, y: cy - 33, width: 50, height: 66), 7, VioletPalette.heroDark)
+            tri(CGPoint(x: cx + 7, y: cy - 34), CGPoint(x: cx + 26, y: cy - 34), CGPoint(x: cx + 26, y: cy - 15), VioletPalette.cardWhite)
+            tri(CGPoint(x: cx + 7, y: cy - 33), CGPoint(x: cx + 7, y: cy - 15), CGPoint(x: cx + 25, y: cy - 15), VioletPalette.vermilion)
+            line(cx - 13, cy + 4, cx + 13, cy + 4, 5, VioletPalette.cardWhite)
+            line(cx - 13, cy + 18, cx + 3, cy + 18, 5, VioletPalette.cardWhite)
+
         default:
-            let letter = String(title.trimmingCharacters(in: .whitespaces).prefix(1)).uppercased()
-            circle(cx, cy, 30, VioletPalette.openBg)
-            let txt = Text(letter.isEmpty ? "V" : letter).font(.system(size: 36, weight: .bold)).foregroundColor(VioletPalette.cobalt)
-            ctx.draw(txt, at: CGPoint(x: cx, y: cy), anchor: .center)
+            // An unknown app: one of six plain marks, mirrored or not, chosen by FNV-1a of the name.
+            var h: UInt32 = 2_166_136_261
+            for byte in name.utf8 { h = (h ^ UInt32(byte)) &* 16_777_619 }
+            let f: CGFloat = (h >> 8) & 1 == 0 ? 1 : -1
+            switch h % 6 {
+            case 0:
+                circle(cx - 8 * f, cy + 6, 24, VioletPalette.heroDark)
+                circle(cx + 20 * f, cy - 20, 10, VioletPalette.vermilion)
+            case 1:
+                rrect(CGRect(x: cx - 22 - 10 * f, y: cy - 24, width: 44, height: 20), 10, VioletPalette.heroDark)
+                rrect(CGRect(x: cx - 22 + 10 * f, y: cy + 4, width: 44, height: 20), 10, VioletPalette.vermilion)
+            case 2:
+                ring(cx, cy, 29, 5.5, VioletPalette.heroDark)
+                circle(cx + 9 * f, cy + 9, 9, VioletPalette.vermilion)
+            case 3:
+                tri(CGPoint(x: cx - 6 * f, y: cy - 30), CGPoint(x: cx - 30, y: cy + 16), CGPoint(x: cx + 30, y: cy + 16), VioletPalette.heroDark)
+                line(cx - 28, cy + 29, cx + 28, cy + 29, 5.5, VioletPalette.vermilion)
+            case 4:
+                rrect(CGRect(x: cx - 30, y: cy - 30, width: 60, height: 60), 14, VioletPalette.openBg)
+                arc(cx - 18 * f, cy + 18, 34, 5.5, f > 0 ? 0 : .pi * 0.5, f > 0 ? .pi * 0.5 : .pi, VioletPalette.heroDark)
+                circle(cx - 14 * f, cy + 14, 8, VioletPalette.vermilion)
+            default:
+                rrect(CGRect(x: cx - 14 - 14 * f, y: cy - 10, width: 38, height: 38), 8, VioletPalette.heroDark)
+                circle(cx + 12 * f, cy - 12, 17, VioletPalette.cardWhite)
+                circle(cx + 12 * f, cy - 12, 13, VioletPalette.vermilion)
+            }
         }
     }
 }
