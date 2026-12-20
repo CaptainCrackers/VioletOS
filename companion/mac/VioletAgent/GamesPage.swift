@@ -177,6 +177,8 @@ private struct GameHero: View {
 /// One game as a poster in the golden ratio: its own screen, then a foot with its name and what kind of game it is.
 private struct GamePoster: View {
     let app: DirectoryApp
+    /// under the pointer, a game the page has a film of plays it
+    @State private var hover = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -185,6 +187,12 @@ private struct GamePoster: View {
                 .overlay(alignment: .top) {
                     if let shot = DirectoryArt.shots(for: app.package).first {
                         Image(nsImage: shot).resizable().aspectRatio(contentMode: .fill)
+                            .overlay(alignment: .top) {
+                                if hover, let clip = DirectoryArt.clip(for: app.package) {
+                                    ClipView(url: clip).aspectRatio(shot.size.width / shot.size.height, contentMode: .fill)
+                                        .transition(.opacity)
+                                }
+                            }
                     } else {
                         AppMark(package: app.package, size: Phi.s55).frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
@@ -204,6 +212,8 @@ private struct GamePoster: View {
         .background(GamesPage.tile)
         .clipShape(RoundedRectangle(cornerRadius: Phi.s13, style: .continuous))
         .contentShape(RoundedRectangle(cornerRadius: Phi.s13, style: .continuous))
+        .onHover { hover = $0 }
+        .animation(Violet.hover, value: hover)
     }
 }
 
