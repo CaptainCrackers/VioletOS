@@ -204,7 +204,7 @@ private struct GitHubShareSheet: View {
                 case .sharing:
                     HStack(spacing: 12) {
                         ProgressView().controlSize(.small)
-                        words("Sharing on GitHub…")
+                        words(request.releaseRepository == nil ? "Sharing on GitHub…" : "Building and publishing release…")
                     }
                 case .shared(let url), .sharedUnlisted(let url):
                     words(request.releaseRepository == nil ? "Your app’s code is public on GitHub." : "Your downloadable release is ready.")
@@ -216,7 +216,6 @@ private struct GitHubShareSheet: View {
                             .buttonStyle(Pill(kind: .dark, height: 34))
                             .accessibilityIdentifier("share.result.create_release")
                         words(GitHubWords.notListed)
-                    }
                     Button(releaseCopied ? "Instructions copied" : "Copy release instructions") {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(shares.rememberHandoff(request, repository: url), forType: .string)
@@ -225,6 +224,7 @@ private struct GitHubShareSheet: View {
                     .buttonStyle(Pill(height: 34))
                     .accessibilityIdentifier("share.result.release_instructions")
                     words("Paste these into your coding agent to prepare and test an installable release.")
+                    }
                 case .failed(let reason):
                     words("Couldn’t share your app.")
                     words(reason)
