@@ -35,7 +35,7 @@ enum ModSource {
             } else { throw CocoaError(.fileReadNoPermission) }
         }
         // A few built-ins share small Rust modules. Keep those modules inside the derivative.
-        let sharedPattern = try NSRegularExpression(pattern: #"\#\[path\s*=\s*"../../([a-z0-9-]+)/src/([a-zA-Z0-9_.-]+\.rs)"\]"#)
+        let sharedPattern = try NSRegularExpression(pattern: #"#\[path\s*=\s*"../../([a-z0-9-]+)/src/([a-zA-Z0-9_.-]+\.rs)"\]"#)
         if let members = fm.enumerator(at: destination, includingPropertiesForKeys: nil) {
             let rustFiles = members.compactMap { $0 as? URL }.filter { $0.pathExtension == "rs" }
             for file in rustFiles {
@@ -58,6 +58,16 @@ enum ModSource {
                 try text.write(to: file, atomically: true, encoding: .utf8)
             }
         }
+        if original == "missions", source.deletingLastPathComponent().lastPathComponent == "open" {
+            let asset = source.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("docs/missions.json")
+            let main = destination.appendingPathComponent("src/main.rs")
+            var code = try String(contentsOf: main, encoding: .utf8)
+            if code.contains("../../../../docs/missions.json") {
+                try fm.copyItem(at: asset, to: destination.appendingPathComponent("src/missions.json"))
+                code = code.replacingOccurrences(of: "../../../../docs/missions.json", with: "missions.json")
+                try code.write(to: main, atomically: true, encoding: .utf8)
+            }
+        }
         // Rewrite storage paths only in the derivative, including headers and Rust sources.
         if let members = fm.enumerator(at: destination, includingPropertiesForKeys: nil) {
             for case let file as URL in members where ["c", "h", "rs", "py"].contains(file.pathExtension) {
@@ -74,7 +84,7 @@ enum ModSource {
         if fm.fileExists(atPath: cargo.path) {
             var text = try String(contentsOf: cargo, encoding: .utf8)
             let rust = (fm.enumerator(at: destination, includingPropertiesForKeys: nil)?.compactMap { $0 as? URL } ?? []).filter { $0.pathExtension == "rs" }
-            if rust.contains(where: { ((try? String(contentsOf: $0, encoding: .utf8)) ?? "").contains("violet::http") }) {
+            if original == "settings" || rust.contains(where: { ((try? String(contentsOf: $0, encoding: .utf8)) ?? "").contains("violet::http") }) {
                 text = text.replacingOccurrences(of: "violet.workspace = true", with: "violet = { workspace = true, features = [\"net\"] }")
             }
             text = text.replacingOccurrences(of: "name = \"\(original)\"", with: "name = \"\(package)\"")

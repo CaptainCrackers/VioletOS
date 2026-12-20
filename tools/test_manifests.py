@@ -80,6 +80,22 @@ class Manifests(unittest.TestCase):
             agent_build.clone_workspace(template, one)
             self.assertEqual((one / "target/warm").read_bytes(), b"modified")
 
+    def test_trusted_registry_lock_preserves_existing_and_seeds_offline_versions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "apps").mkdir()
+            work = root / "work"
+            work.mkdir()
+            (root / "apps/Cargo.lock").write_text('version = 4\n[[package]]\nname = "serde"\nversion = "1.0.229"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "trusted"\n')
+            (work / "Cargo.lock").write_text('version = 4\n[[package]]\nname = "existing"\nversion = "1.0.0"\n')
+            with patch.object(agent_build, "ROOT", root):
+                agent_build.seed_trusted_registry_lock(work)
+                once = (work / "Cargo.lock").read_text()
+                agent_build.seed_trusted_registry_lock(work)
+            self.assertIn('name = "existing"', once)
+            self.assertIn('name = "serde"', once)
+            self.assertEqual((work / "Cargo.lock").read_text(), once)
+
     def test_c_entry_dispatch_never_runs_repository_build_script(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)

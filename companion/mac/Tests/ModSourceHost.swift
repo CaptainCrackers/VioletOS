@@ -29,6 +29,20 @@ import Foundation
         let rejected = root.appendingPathComponent("rejected")
         do { try ModSource.copy(source: source, destination: rejected, package: "mod456", original: "counter", title: "Again"); fatalError("symlink allowed") } catch {}
         precondition(!fm.fileExists(atPath: rejected.path))
+        let builtIn = root.appendingPathComponent("apps/open/store")
+        let shared = root.appendingPathComponent("apps/open/myviolet/src")
+        try fm.createDirectory(at: builtIn.appendingPathComponent("src"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: shared, withIntermediateDirectories: true)
+        try "pub fn present() {}".write(to: shared.appendingPathComponent("mine.rs"), atomically: true, encoding: .utf8)
+        try "#[path = \"../../myviolet/src/mine.rs\"]\nmod mine;".write(to: builtIn.appendingPathComponent("src/main.rs"), atomically: true, encoding: .utf8)
+        try "[package]\nname = \"store\"".write(to: builtIn.appendingPathComponent("Cargo.toml"), atomically: true, encoding: .utf8)
+        let localShared = root.appendingPathComponent("store-copy")
+        try ModSource.copy(source: builtIn, destination: localShared, package: "modstore", original: "store", title: "Store Mod")
+        precondition(try! String(contentsOf: localShared.appendingPathComponent("src/main.rs"), encoding: .utf8) == "#[path = \"_shared/myviolet/mine.rs\"]\nmod mine;")
+        precondition(fm.fileExists(atPath: localShared.appendingPathComponent("src/_shared/myviolet/mine.rs").path))
+        let untrusted = root.appendingPathComponent("untrusted")
+        try fm.copyItem(at: builtIn, to: untrusted)
+        do { try ModSource.copy(source: untrusted, destination: root.appendingPathComponent("refused"), package: "modbad", original: "store", title: "Bad"); fatalError("untrusted sibling read allowed") } catch {}
         print("ModSource: independent identity, author credit, original preserved, secrets/saves excluded, collisions/symlinks rejected")
     }
 }
