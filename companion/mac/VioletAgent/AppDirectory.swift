@@ -282,6 +282,29 @@ enum AppDirectory {
     }
 }
 
+/// Optional per-Mac catalog choices. Discovery and release verification still run normally.
+/// Removing catalog-selection.json restores the full public catalog on the next refresh or launch.
+struct DirectorySelection: Codable {
+    struct Entry: Codable { var title: String; var package: String; var kind: DirectoryApp.Kind }
+    var entries: [Entry]
+    static func key(_ value: String) -> String { value.lowercased().replacingOccurrences(of: "&", with: "and").filter { $0.isLetter || $0.isNumber } }
+    func apply(_ apps: [DirectoryApp]) -> [DirectoryApp] {
+        entries.compactMap { entry in
+            guard var app = apps.first(where: {
+                Self.key($0.package) == Self.key(entry.package) || Self.key($0.title) == Self.key(entry.title)
+            }), app.release != nil else { return nil }
+            app.title = entry.title
+            app.kind = entry.kind
+            return app
+        }
+    }
+    static func load(beside cache: URL?) -> DirectorySelection? {
+        guard let cache,
+              let data = try? Data(contentsOf: cache.deletingLastPathComponent().appendingPathComponent("catalog-selection.json")) else { return nil }
+        return try? JSONDecoder().decode(Self.self, from: data)
+    }
+}
+
 /// The directory as the page reads it: the last list that was fetched (kept on disk, so the page is never empty
 /// off the network) and whether a newer one is on its way.
 @MainActor
@@ -307,10 +330,11 @@ final class AppDirectoryStore: ObservableObject {
         if let cache, let data = try? Data(contentsOf: cache),
            let saved = try? JSONDecoder().decode(Cache.self, from: data), saved.version == 2 {
             checked = saved.checked
-            apps = saved.apps.filter { app in
+            let eligible = saved.apps.filter { app in
                 guard let release = app.release, AppDirectory.isCompatibleRelease(release, repo: app.repo, package: app.package) else { return false }
                 return saved.checked[app.id]?.release == release
             }
+            apps = DirectorySelection.load(beside: cache)?.apply(eligible) ?? eligible
         }
     }
 
@@ -356,18 +380,19 @@ final class AppDirectoryStore: ObservableObject {
                     }
                 }
             }
-            apps = candidates.compactMap { candidate in
+            let eligible = candidates.compactMap { candidate -> DirectoryApp? in
                 guard let release = checked[candidate.id]?.release,
                       AppDirectory.isCompatibleRelease(release, repo: candidate.repo, package: candidate.package) else { return nil }
                 var app = candidate
                 app.release = release
                 return app
             }
+            apps = DirectorySelection.load(beside: cache)?.apply(eligible) ?? eligible
             let ids = Set(candidates.map(\.id))
             checked = checked.filter { ids.contains($0.key) }
             fetched = now
             status = partial ? .failed(throttled ? "GitHub’s request limit was reached. Some releases may be missing." : "Some releases couldn’t be checked.") : .idle
-            if let cache, let data = try? JSONEncoder().encode(Cache(version: 2, apps: apps, checked: checked)) {
+            if let cache, let data = try? JSONEncoder().encode(Cache(version: 2, apps: eligible, checked: checked)) {
                 try? FileManager.default.createDirectory(at: cache.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try? data.write(to: cache, options: .atomic)
             }

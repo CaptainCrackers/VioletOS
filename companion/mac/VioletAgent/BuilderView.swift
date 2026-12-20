@@ -347,7 +347,7 @@ struct AppsPage: View {
     private static let mineShown = 4
     static let builtIn: [DirectoryApp] = BuiltInApp.all.map {
         DirectoryApp(repo: "", owner: "", package: $0.packageName, title: $0.name, blurb: "",
-                     kind: AppDirectory.classify(repoName: $0.packageName, package: $0.packageName, blurb: "", topics: []),
+                     kind: $0.packageName == "arcade" ? .tools : AppDirectory.classify(repoName: $0.packageName, package: $0.packageName, blurb: "", topics: []),
                      updated: nil, builtIn: true, symbol: $0.symbol)
     }
     private var featured: DirectoryApp? {

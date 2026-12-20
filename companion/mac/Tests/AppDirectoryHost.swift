@@ -92,6 +92,23 @@ enum AppDirectoryHost {
             preconditionFailure("an answer without items must not read as an empty directory")
         } catch {}
 
+        // Local review choices annotate only verified listings and never fabricate a missing release.
+        let selection = DirectorySelection(entries: [
+            .init(title: "Moon Lander", package: "moonlander", kind: .games),
+            .init(title: "Ink and Water", package: "inkandwater", kind: .tools),
+            .init(title: "Missing app", package: "missing", kind: .tools)
+        ])
+        var lander = DirectoryApp(repo: "maker/moonlander", owner: "maker", package: "moonlander", title: "Moonlander", blurb: "", kind: .tools, updated: nil)
+        precondition(selection.apply([lander]).isEmpty, "a selection cannot bypass release eligibility")
+        lander.release = DirectoryRelease(name: "moonlander-aarch64.elf", url: URL(string: "https://github.com/maker/moonlander/releases/download/v1/moonlander-aarch64.elf")!, size: 5000, architecture: "aarch64")
+        var ink = lander
+        ink.package = "ink-water"
+        ink.title = "Ink & Water"
+        let selected = selection.apply([ink, lander])
+        precondition(selected.map(\.title) == ["Moon Lander", "Ink and Water"])
+        precondition(selected[0].kind == .games && selected[1].kind == .tools)
+        precondition(DirectorySelection.load(beside: nil) == nil, "normal clients have no selection")
+
         // the page: featured first, a built-in app shown once, kinds and search
         let builtIn = [
             DirectoryApp(repo: "", owner: "", package: "chess", title: "Chess", blurb: "", kind: .games, updated: nil, builtIn: true, symbol: "checkerboard.rectangle"),
