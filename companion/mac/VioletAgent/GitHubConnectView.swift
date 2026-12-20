@@ -244,7 +244,7 @@ private struct GitHubShareSheet: View {
             GitHubSheet(heading: request.title) { words(blocked) } keys: { cancel }
         } else if let name = account.name {
             GitHubSheet(heading: request.releaseRepository == nil ? GitHubWords.shareQuestion(request.title) : "Publish a release of \(request.title)?") {
-                words(request.releaseRepository == nil ? GitHubWords.shareDetail(name) : "Build this project, open it in Preview, and publish its source and native download under \(name).")
+                words(request.releaseRepository == nil ? GitHubWords.shareDetail(name) : "Build this project, open it in Preview, and publish its source and installable download under \(name).")
             } keys: {
                 cancel
                 Button(request.releaseRepository == nil ? GitHubWords.sharePublicly : "Build and publish") { shares.confirm() }

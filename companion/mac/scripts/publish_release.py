@@ -1,4 +1,4 @@
-"""Publish one owner-confirmed, locally bound native app release."""
+"""Publish one owner-confirmed, locally bound Violet app release."""
 import argparse
 import hashlib
 import json
@@ -9,6 +9,24 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from .share import share_app, find_gh
+
+
+def validate_python(data):
+    # agent_build may append the phone capability manifest. Validate the executable
+    # portion while preserving that manifest byte-for-byte in the release.
+    program = data
+    if data.endswith(b'VMF1'):
+        if len(data) < 6:
+            raise ValueError('The Python build has an invalid manifest.')
+        length = int.from_bytes(data[-6:-4], 'little')
+        if length > len(data)-6:
+            raise ValueError('The Python build has an invalid manifest.')
+        data[-6-length:-6].decode('utf-8')
+        program = data[:-6-length]
+    if not (0 < len(data) <= 8*1024*1024 and program.startswith(b'#!/bin/python3\n')):
+        raise ValueError('The Python build is not an installable Violet Python app.')
+    import ast
+    ast.parse(program.decode('utf-8'))
 
 
 def publish(workspace, name, namespace, repository, gh=None):
@@ -23,21 +41,30 @@ def publish(workspace, name, namespace, repository, gh=None):
     if repository != expected:
         raise ValueError('This repository does not match the selected app and connected GitHub account.')
     root = Path(workspace).resolve()
-    if not (root / 'apps' / name / 'Cargo.toml').is_file():
-        raise ValueError('This project needs a native Rust build first. Use Copy release instructions with your coding agent to prepare it.')
+    is_python = (root / 'python' / name / 'main.py').is_file()
+    is_rust = (root / 'apps' / name / 'Cargo.toml').is_file()
+    if is_python == is_rust:
+        raise ValueError('Choose one complete Python or Rust project before publishing.')
     tools = Path(__file__).resolve().parents[3] / 'tools'
     env = dict(os.environ, VIOLET_ARCH='aarch64')
     raw = run([sys.executable, str(tools/'agent_build.py'), 'build', name, str(root)], env=env)
     result = json.loads(raw.strip().splitlines()[-1])
     if not result.get('ok'):
-        raise ValueError('The native build did not finish.')
+        raise ValueError('The app build did not finish. See the build error and retry after fixing it.')
     artifact = Path(result['path']).resolve()
     if not artifact.is_relative_to(root/'target'):
         raise ValueError('Build output is outside this project.')
     data = artifact.read_bytes()
-    if not (64 <= len(data) <= 32*1024*1024 and data[:6] == b'\x7fELF\x02\x01' and data[18:20] == b'\xb7\x00'):
-        raise ValueError('The build is not a compatible native AArch64 app.')
-    # The same native file passes the ordinary Preview install/launch path before upload.
+    if is_python:
+        validate_python(data)
+        filename = name + '-violet.py'
+        notes = 'Python VioletOS app. Uses Violet’s built-in Python runtime.'
+    else:
+        if not (64 <= len(data) <= 32*1024*1024 and data[:6] == b'\x7fELF\x02\x01' and data[18:20] == b'\xb7\x00'):
+            raise ValueError('The build is not a compatible native AArch64 app.')
+        filename = name + '-violet-aarch64.elf'
+        notes = 'Native AArch64 VioletOS app.'
+    # The exact release bytes pass the ordinary Preview install/launch path before upload.
     support = root.parents[2] if root.parent.parent.name == 'phones' else None
     if support is None:
         raise ValueError('Open this project in Violet Preview before publishing.')
@@ -50,13 +77,13 @@ def publish(workspace, name, namespace, repository, gh=None):
         raise ValueError(shared.get('reason','Could not publish the project source.'))
     tag = 'v'+datetime.now(timezone.utc).strftime('%Y.%m.%d.%H%M%S')
     with tempfile.TemporaryDirectory(prefix='violet-release-') as td:
-        file = Path(td)/(name+'-violet-aarch64.elf')
+        file = Path(td)/filename
         file.write_bytes(data)
         file.chmod(0o755)
         digest = hashlib.sha256(data).hexdigest()
         checksum = Path(td)/'SHA256SUMS'
         checksum.write_text(digest+'  '+file.name+'\n')
-        run([gh,'release','create',tag,str(file),str(checksum),'--repo',repository,'--title',name+' '+tag,'--notes','Native AArch64 VioletOS app. Built and installed in Violet Agent Preview. See SHA256SUMS for the release artifact.'])
+        run([gh,'release','create',tag,str(file),str(checksum),'--repo',repository,'--title',name+' '+tag,'--notes',notes+' Built and installed in Violet Agent Preview. See SHA256SUMS for the release artifact.'])
         release = json.loads(run([gh,'api','repos/'+repository+'/releases/tags/'+tag]))
         asset = next(a for a in release['assets'] if a['name']==file.name)
         import urllib.request

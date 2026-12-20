@@ -456,10 +456,10 @@ final class GitHubShares: ObservableObject {
         Sources are in \(root), app directory apps/\(app) (Rust) or python/\(app) (Python).
         Public repository: \(repository.absoluteString).
         Inspect the project and Violet's bundled build instructions. Preserve the current app and unrelated files.
-        Build a native Linux AArch64 VioletOS program using the supported Violet toolchain. A macOS binary, simulator build, Preview VBDL or source archive is not a phone release.
-        For Python-only projects, determine whether the supported phone runtime can package it as a self-contained native release. If it cannot, port the app to Rust while preserving its behavior, then build the native program. Explain any material behavior changes before publishing.
-        Test the exact artifact in Violet Agent Preview through install, launch and real interaction. Inspect its ELF format and AArch64 architecture.
-        Publish a non-draft GitHub release in the repository above with the tested program named \(app)-violet-aarch64.elf, executable permissions, checksums, and clear release notes. Keep the violetos topic.
+        Use Violet’s supported build command, which detects Rust or Python automatically. For Rust, build a native Linux AArch64 VioletOS program. For Python, build a phone-ready script using Violet’s built-in Python runtime.
+        Keep Python apps in Python. Preserve the build output’s interpreter header and capability manifest. If a dependency cannot run on Violet, report the specific dependency and help resolve it.
+        Test the exact artifact in Violet Agent Preview through install, launch and real interaction. For Rust, inspect its ELF format and AArch64 architecture. For Python, verify the interpreter header and successful execution on Violet.
+        Publish a non-draft GitHub release in the repository above with the tested program named \(app)-violet-aarch64.elf for Rust or \(app)-violet.py for Python, executable permissions, checksums, and clear release notes. Keep the violetos topic.
         Verify the public download and confirm Violet's Apps/Games release filter accepts it. Report the repository, release link and test result. Ask before changes with material ramifications. Do not claim success until the downloadable release is available.
         """
     }
