@@ -126,7 +126,6 @@ struct BuilderView: View {
             .padding(.horizontal, 32)
             .frame(maxWidth: .infinity)
         }
-        .id(personalApps)
         .scrollIndicators(.never)
         .background(Violet.ground)
         .sheet(isPresented: $showingStudio) {
@@ -379,13 +378,14 @@ struct AppsPage: View {
                     everyone.padding(.top, Phi.s34)
                 }
             }
-            .padding(.top, Phi.s89)
+            .padding(.top, Phi.s55)
             .padding(.bottom, Phi.s89)
             .padding(.horizontal, textInset)
             .frame(maxWidth: Violet.column, alignment: .leading)
             .padding(.horizontal, 32)
             .frame(maxWidth: .infinity)
         }
+        .id(personalApps)
         .scrollIndicators(.never)
         .background(Violet.ground)
         .safeAreaInset(edge: .bottom, spacing: 0) { DirectoryInstallNotice(install: install) }
