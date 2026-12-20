@@ -48,6 +48,11 @@ enum AppDirectoryHost {
     }
 
     @MainActor static func main() async throws {
+        precondition(AppDirectory.derivePackage(fullName: "owner/pyshareui-61a6815cf084", repoName: "pyshareui-61a6815cf084") == "pyshareui")
+        precondition(AppDirectory.derivePackage(fullName: "owner/bunnybounce-61a6815cf084", repoName: "bunnybounce-61a6815cf084") == "bunnybounce")
+        precondition(AppDirectory.deriveTitle(repoName: "pyshareui-61a6815cf084", package: "pyshareui") == "Pyshareui")
+        precondition(AppDirectory.unscopedRepositoryName("night-shift") == "night-shift")
+
         // the phone Store's naming rules (apps/open/store/src/github.rs)
         precondition(AppDirectory.normalizeRepo("https://github.com/owner/repo.git/") == "owner/repo")
         precondition(AppDirectory.normalizeRepo("http://www.github.com/owner/repo.git") == "owner/repo")

@@ -64,9 +64,18 @@ enum AppDirectory {
         return parts[0] + "/" + parts[1]
     }
 
+    /// The publisher scopes repositories to a device; the installed package keeps its original name.
+    static func unscopedRepositoryName(_ name: String) -> String {
+        guard let separator = name.lastIndex(of: "-") else { return name }
+        let prefix = name[..<separator], suffix = name[name.index(after: separator)...]
+        guard !prefix.isEmpty, prefix.utf8.count <= 12, (12...64).contains(suffix.utf8.count),
+              suffix.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) || (65...70).contains($0) }) else { return name }
+        return String(prefix)
+    }
+
     /// The app's name on the phone: 1 to 12 of a-z, 0-9, - and _, never one the system keeps.
     static func derivePackage(fullName: String, repoName: String) -> String? {
-        let repo = repoName.lowercased()
+        let repo = unscopedRepositoryName(repoName).lowercased()
         let byFullName = ["ladybirdbrowser/ladybird": "ladybird", "nskpaun/skybreak-arena": "skybreak", "nskpaun/violet-app-store": "violet-repos"]
         let byRepo = [
             "skybreak-arena": "skybreak", "violetos-moonlander": "moonlander", "violetos-hypernova": "hypernova",
@@ -101,7 +110,7 @@ enum AppDirectory {
         case "pixelstudio": return "Pixel Studio"
         default: break
         }
-        var rest = Substring(repoName)
+        var rest = Substring(unscopedRepositoryName(repoName))
         for prefix in ["violetos-", "violetOS-", "violet-"] where rest.hasPrefix(prefix) {
             rest = rest.dropFirst(prefix.count)
             break
