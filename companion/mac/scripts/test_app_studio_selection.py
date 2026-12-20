@@ -20,3 +20,17 @@ with tempfile.TemporaryDirectory() as folder:
     path = Path(folder) / 'selection.swift'
     path.write_text('enum AppStudioSelection {' + policy + tests)
     subprocess.run(['swift', str(path)], check=True)
+
+# New app uses the existing guided conversation. The manual editor remains
+# available for a named installed app, and does not own this entry point.
+shell = (Path(__file__).parents[1] / 'VioletAgent/Sidebar.swift').read_text()
+assert 'Button(action: newApp) { Label("New app"' in source
+assert 'studioRequest = StudioRequest(create: true)' not in source
+assert 'newApp: startNewApp)' in shell
+entry = shell.split('private func startNewApp() {', 1)[1].split('private func begin(', 1)[0]
+assert 'workspace.setChatHidden(false)' in entry
+assert 'begin(.newApp)' in entry
+assert entry.index('let unfinished = draft.text') < entry.index('begin(.newApp)') < entry.index('draft.text = unfinished')
+assert 'case .newApp:\n            started = actions.send(NewAppChat.ask)' in shell
+assert 'studioRequest = StudioRequest(app: pkg)' in source
+print('New app guided chat wiring and draft preservation passed')

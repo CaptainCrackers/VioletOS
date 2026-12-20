@@ -326,6 +326,7 @@ struct AppsPage: View {
     var share: (BuilderSummary) -> Void = { _ in }
     var studioWorkspace: URL? = nil
     let missions: () -> Void
+    var newApp: () -> Void = {}
     @Environment(\.showPhone) private var showPhone
     @State private var reviewedSend: ReviewedAppSend?
     @State private var showingSendReview = false
@@ -466,7 +467,7 @@ struct AppsPage: View {
                     .accessibilityIdentifier("apps.mine.seeAll")
                 }
                 Spacer(minLength: 0)
-                Button { studioRequest = StudioRequest(create: true) } label: { Label("New app", systemImage: "plus") }
+                Button(action: newApp) { Label("New app", systemImage: "plus") }
                     .buttonStyle(Pill(height: 30))
                     .accessibilityLabel("New App")
                     .accessibilityIdentifier("appsPageNewAppButton")
