@@ -709,7 +709,8 @@ struct AgentShell<PhonePage: View>: View {
                      get: installFromDirectory,
                      share: { showDirectoryDraft("Share \($0.build.title) to the store") },
                      studioWorkspace: host.emulatorTenant?.studioWorkspaceURL,
-                     missions: { place = .missions })
+                     missions: { place = .missions },
+                     newApp: startNewApp)
         case .games:
             GamesPage(directory: directory,
                       installed: Set(state.phoneApps.apps.map(\.name)),
@@ -944,6 +945,15 @@ struct AgentShell<PhonePage: View>: View {
             }
         }
         return NewAppChat.untouched(said: said, made: made)
+    }
+
+    private func startNewApp() {
+        // The first request uses send directly. Keep the owner's unfinished words in
+        // the composer so starting an app never submits or discards their draft.
+        let unfinished = draft.text
+        workspace.setChatHidden(false)
+        begin(.newApp)
+        draft.text = unfinished
     }
 
     private func begin(_ turn: FirstTurn) {
