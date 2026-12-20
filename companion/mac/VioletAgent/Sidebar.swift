@@ -957,7 +957,13 @@ struct AgentShell<PhonePage: View>: View {
     private func startMod(_ request: ModRequest) {
         guard canStartMod else { return }
         let unfinished = draft.text
-        begin(.mod(request))
+        var selected = request
+        if let workspace = request.workspace, !request.package.isEmpty,
+           !["apps", "python"].contains(where: { FileManager.default.fileExists(atPath: workspace.appendingPathComponent($0 + "/" + request.package).path) }) {
+            let candidates = directory.apps.filter { $0.package == request.package && $0.title == request.title }
+            if candidates.count == 1 { selected = ModRequest(candidates[0]) }
+        }
+        begin(.mod(selected))
         draft.text = unfinished
     }
 
@@ -1007,13 +1013,34 @@ struct AgentShell<PhonePage: View>: View {
             let folder = ChatFolders(chat: chat, work: nil).scratch.appendingPathComponent("mod-workspace", isDirectory: true)
             Task { @MainActor in
                 var prepared = request
-                if await host.buildServices.prepareMod(host: host, chat: chat) {
-                    prepared.prepare(support: Emulator.shared.supportDirectory,
-                                     checkout: host.emulatorTenant?.repo ?? host.repo, privateWorkspace: folder)
-                } else {
+                let staging = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+                defer { try? FileManager.default.removeItem(at: staging) }
+                var fetched: URL?
+                if request.workspace == nil, !request.builtIn, !request.repository.isEmpty {
+                    let result = await GitHubApps.fetch(request.repository, workspace: staging,
+                        sourceHelper: host.repo.appendingPathComponent("companion/mac/scripts/github_source.py")) {
+                            fetched = $0
+                        }
+                    guard chats.currentID == id else { return }
+                    guard result.ok, fetched != nil else {
+                        DirectoryInstall.shared.notice = result.text
+                        firstTurnFailed = true
+                        waitingForAgent = turn
+                        return
+                    }
+                }
+                guard await host.buildServices.prepareMod(host: host, chat: chat) else {
                     guard chats.currentID == id else { return }
                     firstTurnFailed = true
                     waitingForAgent = turn
+                    return
+                }
+                guard chats.currentID == id else { return }
+                prepared.prepare(support: Emulator.shared.supportDirectory,
+                                 checkout: host.emulatorTenant?.repo ?? host.repo, privateWorkspace: folder, fetched: fetched)
+                if fetched != nil && prepared.privateSource == nil {
+                    DirectoryInstall.shared.notice = prepared.sourceNotice
+                    firstTurnFailed = true
                     return
                 }
                 // Preparing must never send this request into a different chat.

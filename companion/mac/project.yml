@@ -98,8 +98,8 @@ targets:
         SWIFT_OBJC_BRIDGING_HEADER: VioletAgent/FrameAtomics.h
         VIOLET_REPO_PATH: $(SRCROOT)/../..
         ENABLE_HARDENED_RUNTIME: YES
-        MARKETING_VERSION: "1.4.10"
-        CURRENT_PROJECT_VERSION: "29"
+        MARKETING_VERSION: "1.4.11"
+        CURRENT_PROJECT_VERSION: "30"
       configs:
         Debug:
           VIOLET_AGENT_PROFILE: Dev

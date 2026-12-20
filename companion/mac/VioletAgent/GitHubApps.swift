@@ -36,7 +36,7 @@ enum GitHubApps {
 
     /// Fetch OWNER/REPO's default branch into a fresh directory in workspace/github after checking it carries the violetos topic.
     /// Returns the folder and its files, or an error to hand back to the builder.
-    static func fetch(_ raw: String, workspace: URL, sourceHelper: URL) async -> (ok: Bool, text: String) {
+    static func fetch(_ raw: String, workspace: URL, sourceHelper: URL, destination: ((URL) -> Void)? = nil) async -> (ok: Bool, text: String) {
         guard let repo = repoName(raw) else { return (false, "Give the repository as OWNER/REPO.") }
         do {
             var req = URLRequest(url: URL(string: "https://api.github.com/repos/\(repo)")!)
@@ -79,6 +79,7 @@ enum GitHubApps {
             unpack.waitUntilExit()
             guard unpack.terminationStatus == 0 else { return (false, "Could not unpack regular app sources from \(repo).") }
             complete = true
+            destination?(dest)
             let files = listing(dest)
             let about = (info["description"] as? String).map { " (\($0))" } ?? ""
             return (true, "Fetched \(repo)\(about) into \(dest.path). Files: \(files.sorted().joined(separator: ", ")). Do not deploy any server or call deploy_backend; copy the client files (including backend_url.txt if present), record {\"repo\":\"\(repo)\"} in .violet-source.json, build, and install.")
