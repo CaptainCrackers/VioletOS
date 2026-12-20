@@ -970,7 +970,8 @@ extension AppDirectoryStore {
     /// The one directory the window reads. A preview (`--preview`) shows a made-up one and reaches no network.
     static let shared: AppDirectoryStore = PreviewScreen.requested != nil
         ? AppDirectoryStore(cache: nil, fetch: { previewAnswer })
-        : AppDirectoryStore(cache: Emulator.shared.supportDirectory.appendingPathComponent("app-directory.json"))
+        : AppDirectoryStore(cache: Emulator.shared.supportDirectory.appendingPathComponent("app-directory.json"),
+                            hosted: { try await HostedDirectory.request() })
 
     private static var previewAnswer: Data {
         // a few of the apps that are really shared, so the preview shows their real icons and screens
