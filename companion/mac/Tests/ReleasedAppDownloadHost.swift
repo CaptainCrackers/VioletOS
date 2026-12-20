@@ -33,6 +33,11 @@ import Foundation
             do { try ReleasedAppDownload.validate(data, expectedSize: data.count, python: true); fatalError("Bad Python admitted") }
             catch is ReleasedAppDownload.Failure {}
         }
+        if CommandLine.arguments.count > 1 {
+            let actual = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
+            try ReleasedAppDownload.validate(actual, expectedSize: actual.count, python: true)
+            print("Actual Python build accepted")
+        }
         print("ReleasedAppDownloadHost: ALL PASSED")
     }
 }
