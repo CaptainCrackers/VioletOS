@@ -47,7 +47,71 @@ enum AppDirectoryHost {
         func stats() -> (Int, Int) { (calls, maximum) }
     }
 
+    @MainActor static func approvedGallery() async throws {
+        let mac = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        let resources = mac.appendingPathComponent("VioletAgent")
+        let selection = try JSONDecoder().decode(DirectorySelection.self, from: Data(contentsOf: resources.appendingPathComponent("catalog-selection.json")))
+        let approved = selection.entries.filter { $0.artwork != nil }
+        precondition(approved.count == 14)
+        var items: [[String: Any]] = []
+        for entry in approved {
+            let full = entry.owner! + "/" + entry.package
+            var item = repo(full)
+            item["private"] = false
+            item["releases"] = try JSONSerialization.jsonObject(with: releases(full))
+            items.append(item)
+            for n in 1...2 {
+                let image = resources.appendingPathComponent("DirectoryArt/directory-\(entry.artwork!)-\(n).jpg")
+                precondition((try? Data(contentsOf: image).count) ?? 0 > 1000)
+            }
+            // A matching title/package from another owner must never win selection or borrow art.
+            var impostor = repo("other/" + entry.package)
+            impostor["private"] = false
+            impostor["releases"] = try JSONSerialization.jsonObject(with: releases("other/" + entry.package))
+            items.insert(impostor, at: 0)
+        }
+        func payload(_ items: [[String: Any]]) throws -> Data {
+            try JSONSerialization.data(withJSONObject: ["version": 1, "generatedAt": "2026-12-20T10:00:00Z", "items": items])
+        }
+        let eligible = try HostedDirectory.parse(payload(items), allowOld: true).apps
+        let selected = selection.apply(eligible)
+        precondition(selected.count == 14)
+        for entry in approved {
+            let matches = selected.filter { entry.matches($0) }
+            precondition(matches.count == 1 && matches[0].owner == entry.owner && matches[0].title == entry.title)
+        }
+        let noReleases = items.map { item -> [String: Any] in var copy = item; copy["releases"] = []; return copy }
+        let absent = try HostedDirectory.parse(payload(noReleases), allowOld: true)
+        precondition(absent.apps.isEmpty)
+        let draftItems = items.map { item -> [String: Any] in
+            var copy = item
+            var releases = copy["releases"] as! [[String: Any]]
+            for i in releases.indices { releases[i]["draft"] = true }
+            copy["releases"] = releases
+            return copy
+        }
+        let drafts = try HostedDirectory.parse(payload(draftItems), allowOld: true)
+        precondition(drafts.apps.isEmpty)
+        // Exercise the actual refresh entry point with the review selection, without touching user state.
+        let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        try Data(contentsOf: resources.appendingPathComponent("catalog-selection.json")).write(to: temporary.appendingPathComponent("catalog-selection.json"))
+        let futurePayload = try payload(items)
+        let store = AppDirectoryStore(cache: temporary.appendingPathComponent("cache.json"), hosted: { futurePayload }, bundled: nil)
+        precondition(store.apps.isEmpty)
+        let fixtureTime = ISO8601DateFormatter().date(from: "2026-12-20T10:01:00Z")!
+        await store.refresh(now: fixtureTime)
+        precondition(store.apps == selected, "qualified releases become visible through normal hosted refresh")
+        let path = ProcessInfo.processInfo.environment["VIOLET_GALLERY_CATALOG"]
+        let snapshot = path.map { URL(fileURLWithPath: $0) } ?? resources.appendingPathComponent("catalog-snapshot.json")
+        let production = try HostedDirectory.parse(Data(contentsOf: snapshot), allowOld: true)
+        let currentlySelected = selection.apply(production.apps)
+        print("Approved gallery: 14 future releases selected; absent/draft releases excluded; current catalog: \(currentlySelected.count) selected, \(currentlySelected.filter { app in approved.contains { $0.matches(app) } }.count) approved titles live")
+    }
+
     @MainActor static func main() async throws {
+        try await approvedGallery()
         precondition(AppDirectory.derivePackage(fullName: "owner/pyshareui-61a6815cf084", repoName: "pyshareui-61a6815cf084") == "pyshareui")
         precondition(AppDirectory.derivePackage(fullName: "owner/bunnybounce-61a6815cf084", repoName: "bunnybounce-61a6815cf084") == "bunnybounce")
         precondition(AppDirectory.deriveTitle(repoName: "pyshareui-61a6815cf084", package: "pyshareui") == "Pyshareui")
