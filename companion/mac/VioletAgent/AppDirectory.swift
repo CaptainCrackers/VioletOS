@@ -86,7 +86,8 @@ enum AppDirectory {
     /// The app's name on the phone: 1 to 12 of a-z, 0-9, - and _, never one the system keeps.
     static func derivePackage(fullName: String, repoName: String) -> String? {
         let repo = unscopedRepositoryName(repoName).lowercased()
-        let byFullName = ["ladybirdbrowser/ladybird": "ladybird", "nskpaun/skybreak-arena": "skybreak", "nskpaun/violet-app-store": "violet-repos"]
+        let byFullName = ["leanderlorenzo/violetos-mulholland-drive": "mulholland",
+                          "ladybirdbrowser/ladybird": "ladybird", "nskpaun/skybreak-arena": "skybreak", "nskpaun/violet-app-store": "violet-repos"]
         let byRepo = [
             "skybreak-arena": "skybreak", "violetos-moonlander": "moonlander", "violetos-hypernova": "hypernova",
             "violetos-orbit": "orbit", "violetos-stack": "stack", "violetos-bastion": "bastion",
@@ -205,6 +206,11 @@ enum AppDirectory {
               url.path.hasPrefix("/" + repo + "/releases/download/") else { return false }
         // These v2 apps stream from a companion Mac. Keep Preview on the standalone builds.
         switch repo.lowercased() {
+        case "leanderlorenzo/violetos-mulholland-drive":
+            // The truncated mulholland-d package is a streaming client. Reserve
+            // the gallery slot for the standalone build, independent of tag.
+            guard package == "mulholland", release.name == "mulholland-aarch64.elf",
+                  url.lastPathComponent == release.name else { return false }
         case "leanderlorenzo/violetos-synth", "leanderlorenzo/violetos-scanner":
             guard url.path == "/\(repo)/releases/download/v1.0.0/\(package)-aarch64.elf" else { return false }
         default: break

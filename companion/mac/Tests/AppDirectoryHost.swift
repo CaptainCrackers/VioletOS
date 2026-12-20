@@ -103,6 +103,21 @@ enum AppDirectoryHost {
         try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: temporary) }
         try Data(contentsOf: resources.appendingPathComponent("catalog-selection.json")).write(to: temporary.appendingPathComponent("catalog-selection.json"))
+        let driveRepo = "Leanderlorenzo/violetos-mulholland-drive"
+        var drive = repo(driveRepo)
+        drive["private"] = false
+        func driveAssets(_ name: String) throws -> [[String: Any]] {
+            try JSONSerialization.jsonObject(with: releases(driveRepo, name: name)) as! [[String: Any]]
+        }
+        let companion = try driveAssets("mulholland-d-aarch64.elf")
+        drive["releases"] = companion
+        let initial = try HostedDirectory.parse(payload([drive]), allowOld: true)
+        precondition(initial.apps.isEmpty)
+        drive["releases"] = try companion + driveAssets("mulholland-aarch64.elf")
+        let native = try HostedDirectory.parse(payload([drive]), allowOld: true)
+        let matches = selection.apply(native.apps).filter { $0.package == "mulholland" }
+        precondition(matches.count == 1 && matches[0].title == "Mulholland Drive")
+        precondition(matches[0].release?.name == "mulholland-aarch64.elf")
         let futurePayload = try payload(items)
         let store = AppDirectoryStore(cache: temporary.appendingPathComponent("cache.json"), hosted: { futurePayload }, bundled: nil)
         precondition(store.apps.isEmpty)
