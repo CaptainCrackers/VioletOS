@@ -44,6 +44,7 @@ extension GitHubShares {
     /// question is put and the words are not sent.
     /// False for anything else, which goes to the chat as before.
     func takes(_ text: String, items: [ConversationItem]) -> Bool {
+        if takesRelease(text) { return true }
         let builds = items.compactMap { item -> BuildCardState? in
             guard case .build(let build) = item.kind, build.isApp, build.status == .done, build.appName != nil else { return nil }
             return build
@@ -206,14 +207,19 @@ private struct GitHubShareSheet: View {
                         words("Sharing on GitHub…")
                     }
                 case .shared(let url), .sharedUnlisted(let url):
-                    words("Your app’s code is public on GitHub.")
+                    words(request.releaseRepository == nil ? "Your app’s code is public on GitHub." : "Your downloadable release is ready.")
                     Link("View on GitHub", destination: url)
                         .font(Violet.text(15).weight(.medium)).foregroundStyle(Violet.ink)
                         .accessibilityIdentifier("share.result.github")
-                    words(GitHubWords.notListed)
+                    if request.releaseRepository == nil {
+                        Button("Create downloadable release") { shares.askRelease(request, repository: url) }
+                            .buttonStyle(Pill(kind: .dark, height: 34))
+                            .accessibilityIdentifier("share.result.create_release")
+                        words(GitHubWords.notListed)
+                    }
                     Button(releaseCopied ? "Instructions copied" : "Copy release instructions") {
                         NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(GitHubShares.releasePrompt(request, repository: url), forType: .string)
+                        NSPasteboard.general.setString(shares.rememberHandoff(request, repository: url), forType: .string)
                         releaseCopied = true
                     }
                     .buttonStyle(Pill(height: 34))
@@ -237,11 +243,11 @@ private struct GitHubShareSheet: View {
         } else if let blocked = request.blocked {
             GitHubSheet(heading: request.title) { words(blocked) } keys: { cancel }
         } else if let name = account.name {
-            GitHubSheet(heading: GitHubWords.shareQuestion(request.title)) {
-                words(GitHubWords.shareDetail(name))
+            GitHubSheet(heading: request.releaseRepository == nil ? GitHubWords.shareQuestion(request.title) : "Publish a release of \(request.title)?") {
+                words(request.releaseRepository == nil ? GitHubWords.shareDetail(name) : "Build this project, open it in Preview, and publish its source and native download under \(name).")
             } keys: {
                 cancel
-                Button(GitHubWords.sharePublicly) { shares.confirm() }
+                Button(request.releaseRepository == nil ? GitHubWords.sharePublicly : "Build and publish") { shares.confirm() }
                     .buttonStyle(Pill(kind: .dark, height: 34))
                     .accessibilityIdentifier("share.publicly")
             }
