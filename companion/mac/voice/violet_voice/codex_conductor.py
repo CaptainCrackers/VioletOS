@@ -1520,5 +1520,10 @@ class CodexConductor:
                     self._close_session(s)
             self._stopped.set()
             self.client.close()
+            # Wait for the loop to see the stop: a tick still in flight would reopen the journal after
+            # its release below (and, in tests, recreate it in a folder that is being removed).
+            worker = self._worker
+            if worker.is_alive() and worker is not threading.current_thread():
+                worker.join(2)
             if self.life is not None and hasattr(self.life, 'context'):
                 self.life.shutdown(timeout=2)
