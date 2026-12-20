@@ -401,7 +401,7 @@ def build_c_app(work, name):
          "-B" + str(clang.parent), "-O3", "-ffast-math", "-fno-math-errno",
          "-fno-strict-aliasing", "-fwrapv", "-ffile-prefix-map=" + str(app) + "=/app",
          sysroot / "lib/rcrt1.o", sysroot / "lib/crti.o", seal, app / "phone.c",
-         "-L" + str(sysroot / "lib"), "-lc", builtins, sysroot / "lib/crtn.o", "-o", out],
+         "-L" + str(sysroot / "lib"), "-lm", "-lc", builtins, sysroot / "lib/crtn.o", "-o", out],
     ]
     for command in commands:
         result = subprocess.run([str(x) for x in command], cwd=app, env=env,
