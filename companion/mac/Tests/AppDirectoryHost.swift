@@ -103,21 +103,14 @@ enum AppDirectoryHost {
         precondition(AppDirectory.featured(shared: shared, builtIn: builtIn, pictured: { $0.kind == .games })?.repo == "maya/trailhead",
                      "a game is never featured on the Apps page, nor a shared copy of a built-in app")
         precondition(AppDirectory.featured(shared: [], builtIn: builtIn, pictured: { _ in true }) == nil)
-        func list(_ category: AppDirectory.Category, _ query: String = "") -> [String] {
-            AppDirectory.listing(shared: shared, builtIn: builtIn, category: category, query: query, featured: top).map(\.id)
+        func list(_ category: AppDirectory.Category) -> [String] {
+            AppDirectory.listing(shared: shared, builtIn: builtIn, category: category, featured: top).map(\.id)
         }
         precondition(list(.all) == ["dev/loop-pad", "jo/tea-timer", "builtin:notes"], "games have their own page: \(list(.all))")
         precondition(list(.tools) == ["jo/tea-timer", "builtin:notes"], "the featured app stays at the top, not in the list")
         precondition(list(.media) == ["dev/loop-pad"])
         precondition(list(.builtIn) == ["builtin:notes"])
-        precondition(list(.all, "trailhead") == ["maya/trailhead"], "search must find the featured app")
-        precondition(list(.tools, "hiking") == ["maya/trailhead"])
-        precondition(list(.media, "hiking").isEmpty, "search still honors category")
-        precondition(list(.all, " \t\n ") == list(.all), "whitespace alone keeps the normal layout")
-        precondition(list(.all, "  DEV metronome ") == ["dev/loop-pad"])
-        precondition(list(.all, "violet") == ["builtin:notes"])
-        precondition(list(.all, "blocks").isEmpty, "a game is not found on the Apps page")
-        precondition(AppDirectory.listing(shared: shared, builtIn: builtIn, category: .all, query: "").count == 4, "with none featured every app that is not a game is listed")
+        precondition(AppDirectory.listing(shared: shared, builtIn: builtIn, category: .all).count == 4, "with none featured every app that is not a game is listed")
         precondition(AppDirectory.line(for: shared[0]) == "Offline hiking maps" && AppDirectory.line(for: shared[4]) == "Tools" && AppDirectory.line(for: builtIn[0]) == "Built in")
 
         let said = try AppDirectory.parseSearch(search([repo("a/focus", "A minimal focus timer for VioletOS.")]))

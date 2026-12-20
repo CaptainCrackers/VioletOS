@@ -336,7 +336,6 @@ struct AppsPage: View {
         var create = false
     }
     @State private var studioRequest: StudioRequest?
-    @State private var query = ""
     @State private var category: AppDirectory.Category = .all
     @State private var showingAllMine = false
     @State private var shownApp: DirectoryApp?
@@ -357,12 +356,8 @@ struct AppsPage: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                HStack(alignment: .bottom, spacing: Phi.s21) {
-                    Text("Apps").font(Violet.display(34)).tracking(-0.34).foregroundStyle(Violet.ink)
-                        .accessibilityAddTraits(.isHeader)
-                    Spacer(minLength: 0)
-                    searchField
-                }
+                Text("Apps").font(Violet.display(34)).tracking(-0.34).foregroundStyle(Violet.ink)
+                    .accessibilityAddTraits(.isHeader)
                 Text("Get apps for Violet, or share your own.")
                     .font(Violet.text(14.5)).foregroundStyle(Violet.inkSoft).lineSpacing(3)
                     .fixedSize(horizontal: false, vertical: true)
@@ -455,25 +450,6 @@ struct AppsPage: View {
                 }
             }
         }
-    }
-
-    private var searchField: some View {
-        HStack(spacing: Phi.s8) {
-            Image(systemName: "magnifyingglass").font(.system(size: 12.5)).foregroundStyle(Violet.inkSoft)
-            TextField("Search apps", text: $query)
-                .textFieldStyle(.plain)
-                .font(Violet.text(14))
-                .foregroundStyle(Violet.ink)
-                .accessibilityIdentifier("apps.search")
-            if !query.isEmpty {
-                Button { query = "" } label: { Image(systemName: "xmark.circle.fill").font(.system(size: 12.5)).foregroundStyle(Violet.inkSoft) }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Clear search")
-            }
-        }
-        .padding(.horizontal, Phi.s13)
-        .frame(width: 240, height: Phi.s34)
-        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Violet.fill))
     }
 
     // MARK: your apps
@@ -577,7 +553,7 @@ struct AppsPage: View {
     // MARK: from everyone
 
     @ViewBuilder private var everyone: some View {
-        let apps = AppDirectory.listing(shared: directory.apps, builtIn: Self.builtIn, category: category, query: query, featured: featured)
+        let apps = AppDirectory.listing(shared: directory.apps, builtIn: Self.builtIn, category: category, featured: featured)
         VStack(alignment: .leading, spacing: 0) {
             Text("From everyone").font(Violet.text(15).weight(.medium)).foregroundStyle(Violet.ink)
                 .accessibilityAddTraits(.isHeader)
@@ -604,8 +580,6 @@ struct AppsPage: View {
                         ProgressView().controlSize(.small)
                         Text("Loading the directory").font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
                     }
-                } else if !query.trimmingCharacters(in: .whitespaces).isEmpty {
-                    Text("No apps match “\(query.trimmingCharacters(in: .whitespaces))”.").font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
                 } else if directory.status == .idle {
                     Text("No apps here yet.").font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
                 }

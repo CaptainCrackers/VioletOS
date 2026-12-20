@@ -217,30 +217,23 @@ enum AppDirectory {
     }
 
     /// The app at the top of a page: the first shared one the page has pictures of, else the first shared one.
-    /// It stays there whatever kind is shown or searched for, so the page below it never jumps.
+    /// It stays there whatever kind is shown, so the page below it never jumps.
     static func featured(shared: [DirectoryApp], builtIn: [DirectoryApp], games: Bool = false, pictured: (DirectoryApp) -> Bool) -> DirectoryApp? {
         let apps = Self.shared(shared, builtIn: builtIn, games: games)
         return apps.first(where: pictured) ?? apps.first
     }
 
-    /// The Apps page's list for a kind and a search: shared apps in GitHub's order, then the built-in ones, without
-    /// the featured app unless searching, and without games. A shared app that Violet already comes with is shown once, as built in.
-    static func listing(shared: [DirectoryApp], builtIn: [DirectoryApp], category: Category, query: String,
+    /// The Apps page's list for a category: shared apps in GitHub's order, then the built-in ones, without
+    /// the featured app, and without games. A shared app that Violet already comes with is shown once, as built in.
+    static func listing(shared: [DirectoryApp], builtIn: [DirectoryApp], category: Category,
                         featured: DirectoryApp? = nil) -> [DirectoryApp] {
-        let words = query.lowercased().split(whereSeparator: { $0.isWhitespace })
         var apps = Self.shared(shared, builtIn: builtIn, games: false)
-            .filter { !words.isEmpty || $0.id != featured?.id } + builtIn.filter { $0.kind != .games }
+            .filter { $0.id != featured?.id } + builtIn.filter { $0.kind != .games }
         switch category {
         case .all: break
         case .tools: apps.removeAll { $0.kind != .tools }
         case .media: apps.removeAll { $0.kind != .media }
         case .builtIn: apps.removeAll { !$0.builtIn }
-        }
-        if !words.isEmpty {
-            apps.removeAll { app in
-                let hay = [app.title, app.maker, app.blurb, app.package].joined(separator: " ").lowercased()
-                return !words.allSatisfy { hay.contains($0) }
-            }
         }
         return apps
     }
