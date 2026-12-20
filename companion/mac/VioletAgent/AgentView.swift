@@ -1498,7 +1498,7 @@ private struct BuildRow: View {
                         Menu {
                             Button(BuildCardActions.Key.change.rawValue, action: change)
                                 .accessibilityIdentifier("chat.build.\(id).change")
-                            Button("Share to the Store", action: share)
+                            GitHubPublicationActions(build: build, share: share)
                             ShareWithFriend(build: build)
                         } label: { Label("More", systemImage: "ellipsis") }
                         .menuStyle(.button).menuIndicator(.hidden).buttonStyle(Pill(height: 40))

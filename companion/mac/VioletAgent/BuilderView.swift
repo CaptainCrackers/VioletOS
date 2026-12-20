@@ -80,7 +80,7 @@ struct BuilderView: View {
                                 Button("Edit & Rebuild") { showingStudio = true }
                                     .accessibilityIdentifier("builderEditRebuildButton")
                             }
-                            Button("Share to the Store", action: share)
+                            GitHubPublicationActions(build: build, share: share)
                             ShareWithFriend(build: build)
                         } label: { Label("More", systemImage: "ellipsis") }
                         .menuStyle(.button).menuIndicator(.hidden).buttonStyle(Pill(height: 40))
@@ -308,6 +308,8 @@ struct DirectoryInstallNotice: View {
 /// Apps: the directory of everything people have shared for Violet, with the apps you made at the top. Open an
 /// app for its sheet; Get downloads its published release.
 struct AppsPage: View {
+    @ObservedObject private var publications = GitHubShares.shared
+    @ObservedObject private var publishingAccount = GitHubAccount.shared
     let builders: [BuilderSummary]
     var emptyState: YourAppsCatalog.EmptyState = .nothingYet
     var isOfflineCached: Bool = false
@@ -402,6 +404,10 @@ struct AppsPage: View {
         .safeAreaInset(edge: .bottom, spacing: 0) { DirectoryInstallNotice(install: install) }
         .task(id: installed) { await install.refreshInventory() }
         .task { await directory.refresh() }
+        .task(id: builders.map(\.id).joined(separator: "|") + (publishingAccount.name ?? "")) {
+            if publishingAccount.name == nil { publishingAccount.refresh() }
+            for b in builders { publications.adoptCatalogRelease(b.build, workspace: b.sourceWorkspace) }
+        }
         .confirmationDialog(reviewedSend?.titleText ?? "Send to phone?", isPresented: $showingSendReview, titleVisibility: .visible) {
             Button(reviewedSend?.actionTitle ?? "Send") {
                 reviewedSend?.send { _, message in sendNotice = message }
@@ -536,7 +542,13 @@ struct AppsPage: View {
     private func mineAction(_ b: BuilderSummary) -> (label: String, run: () -> Void) {
         if running(b) { return ("Follow", { open(b.id) }) }
         if b.build.status == .failed || b.build.status == .stopped { return ("Continue", { open(b.id) }) }
-        if b.build.installed, b.build.appName != nil { return ("Share", { share(b) }) }
+        if b.build.installed, b.build.appName != nil {
+            let request = GitHubShares.shared.request(for: b.build, workspace: b.sourceWorkspace)
+            if let release = GitHubShares.shared.publication(request)?.release {
+                return ("View release", { NSWorkspace.shared.open(release) })
+            }
+            return ("Share app", { share(b) })
+        }
         return ("Open", { open(b.id) })
     }
 
@@ -559,7 +571,7 @@ struct AppsPage: View {
                 }
             }
             Button("Edit and rebuild") { studioRequest = StudioRequest(app: pkg) }
-            Button("Share to the Store") { share(b) }
+            GitHubPublicationActions(build: b.build, workspace: b.sourceWorkspace, share: { share(b) })
         }
     }
 
@@ -929,7 +941,7 @@ struct YourAppSheet: View {
                 Button(running ? "Follow the build" : "Keep building", action: keepBuilding).buttonStyle(Pill(height: Phi.s34))
                     .accessibilityIdentifier("apps.mine.keepBuilding")
                 if build.installed, build.appName != nil, !running {
-                    Button("Share to the Store", action: share).buttonStyle(Pill(height: Phi.s34))
+                    GitHubPublicationActions(build: build, share: share).buttonStyle(Pill(height: Phi.s34))
                         .accessibilityIdentifier("apps.mine.share")
                 }
             }
@@ -938,7 +950,7 @@ struct YourAppSheet: View {
             VStack(spacing: 2) {
                 SheetLine(name: builder.origin.isEmulator ? "Preview" : builder.origin.displayLabel,
                           value: running ? builder.stage : (builder.isOfflineCached ? "Offline cache" : builder.line))
-                SheetLine(name: "The directory", value: "Share it to the Store and it appears here for everyone.")
+                SheetLine(name: "The directory", value: "Publish a downloadable release to make this app eligible for the Store.")
             }
             .clipShape(RoundedRectangle(cornerRadius: Violet.tile, style: .continuous))
         }

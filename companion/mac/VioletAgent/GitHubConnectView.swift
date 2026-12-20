@@ -24,11 +24,11 @@ extension GitHubShares {
         sharer: GitHubShareScript(directory: GitHubShareScript.inApp, gh: AgentSetupTool.githubCLI,
                                   python: { HermeticToolchain.shared.python() ?? "/usr/bin/python3" },
                                   support: { AppDelegate.shared.support }),
-        account: .shared)
+        account: .shared, receiptURL: AppDelegate.shared.support.appendingPathComponent("published-apps.json"))
 
     /// "Share to the Store" on a build: puts the question for that app. The workspace and the repository's name are
     /// the ones the voice side's share_app uses for the same phone.
-    func ask(_ build: BuildCardState, workspace: URL? = nil) {
+    func request(for build: BuildCardState, workspace: URL? = nil) -> GitHubShareRequest {
         let host = AppDelegate.shared
         let tenant = build.deviceID.flatMap { host.tenants[$0] } ?? (build.deviceID == nil ? host.emulatorTenant : nil)
         var request = GitHubShareRequest(id: Self.key(device: build.deviceID, app: build.appName ?? build.title),
@@ -38,7 +38,14 @@ extension GitHubShares {
             if phone.allowPublishing == false { request.blocked = GitHubWords.sharingOff }
         }
         if request.appName == nil || request.workspace == nil { request.blocked = GitHubWords.notAnApp }
-        ask(request)
+        return request
+    }
+
+    func ask(_ build: BuildCardState, workspace: URL? = nil) {
+        let request = request(for: build, workspace: workspace)
+        if let known = publication(request) {
+            askRelease(request, repository: known.repository)
+        } else { ask(request) }
     }
 
     /// "Share X to the store" (or "share it to the store", "publish X"), typed in a chat that has X built: the
@@ -53,6 +60,58 @@ extension GitHubShares {
         guard let found = GitHubShareIntent.match(text, names: builds.map(\.name)) else { return false }
         ask(builds[found])
         return true
+    }
+}
+
+/// Only the normal catalog cache can supply prior verified-release evidence.
+private struct CachedPublicationCatalog: Decodable { let apps: [DirectoryApp] }
+
+extension GitHubShares {
+    func adoptCatalogRelease(_ build: BuildCardState, workspace: URL? = nil) {
+        let request = request(for: build, workspace: workspace)
+        guard publication(request)?.release == nil, let owner = GitHubAccount.shared.name,
+              let app = request.appName else { return }
+        let repo = owner + "/" + app + (request.namespace.isEmpty ? "" : "-" + request.namespace)
+        let cache = AppDelegate.shared.support.appendingPathComponent("app-directory.json")
+        guard let data = try? Data(contentsOf: cache), data.count <= 4 * 1024 * 1024,
+              let saved = try? JSONDecoder().decode(CachedPublicationCatalog.self, from: data),
+              let found = saved.apps.first(where: { $0.repo.caseInsensitiveCompare(repo) == .orderedSame }),
+              let release = found.release,
+              AppDirectory.isCompatibleRelease(release, repo: found.repo, package: app),
+              let repository = URL(string: "https://github.com/" + found.repo) else { return }
+        let releaseURL = release.url.deletingLastPathComponent().absoluteString
+            .replacingOccurrences(of: "/releases/download/", with: "/releases/tag/")
+        guard let page = URL(string: releaseURL) else { return }
+        _ = rememberPublication(request, repository: repository, release: page)
+    }
+}
+
+/// Shared by the builder, chat and app details so published apps keep a direct release link.
+struct GitHubPublicationActions: View {
+    let build: BuildCardState
+    var workspace: URL? = nil
+    let share: () -> Void
+    @ObservedObject private var shares = GitHubShares.shared
+    @ObservedObject private var account = GitHubAccount.shared
+    var body: some View {
+        let request = shares.request(for: build, workspace: workspace)
+        let published = shares.publication(request)
+        Group {
+            if let release = published?.release {
+                Link("View release", destination: release)
+                    .buttonStyle(Pill(height: 34))
+                    .accessibilityIdentifier("share.view_release")
+                Button("Update published app", action: share)
+                    .accessibilityIdentifier("share.update")
+            } else {
+                Button(published == nil ? "Share app" : "Create downloadable release", action: share)
+                    .accessibilityIdentifier("share.start")
+            }
+        }
+        .task(id: account.name) {
+            if account.name == nil { account.refresh() }
+            shares.adoptCatalogRelease(build, workspace: workspace)
+        }
     }
 }
 
@@ -297,31 +356,37 @@ extension View {
 struct GitHubShareLine: View {
     let build: BuildCardState
     @ObservedObject private var shares = GitHubShares.shared
+    @ObservedObject private var account = GitHubAccount.shared
+    @ObservedObject private var directory = AppDirectoryStore.shared
 
     var body: some View {
-        if let state = shares.states[GitHubShares.key(device: build.deviceID, app: build.appName ?? build.title)] {
-            Group {
-                switch state {
-                case .sharing:
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text(state.words).foregroundStyle(Violet.inkSoft)
-                    }
-                case .shared(let url), .sharedUnlisted(let url):
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 5) {
-                            Text(GitHubWords.shared).foregroundStyle(Violet.inkSoft)
-                            Link((url.host ?? "") + url.path, destination: url).foregroundStyle(Violet.ink).underline()
-                        }
-                        Text(GitHubWords.notListed).foregroundStyle(Violet.inkSoft)
-                    }
-                case .failed:
+        let request = shares.request(for: build)
+        let published = shares.publication(request)
+        VStack(alignment: .leading, spacing: 5) {
+            if let state = shares.states[request.id] {
+                if case .sharing = state {
+                    HStack { ProgressView().controlSize(.small); Text(state.words) }
+                } else if case .failed = state {
                     Text(state.words).foregroundStyle(Violet.problemInk)
-                        .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                 }
             }
-            .font(Violet.text(13).weight(.medium))
-            .accessibilityIdentifier("build.share_state")
+            if let published {
+                if let release = published.release {
+                    Link("View release", destination: release).foregroundStyle(Violet.ink).underline()
+                        .accessibilityIdentifier("share.view_release")
+                    let visible = directory.apps.contains { published.repository.path.lowercased() == "/" + $0.repo.lowercased() }
+                    Text(visible ? "Available in the Store." : "Release published. Not in this Store catalog.")
+                } else {
+                    Link("View source", destination: published.repository).foregroundStyle(Violet.ink).underline()
+                    Text("Source published. Create a downloadable release for the Store.")
+                }
+            }
+        }
+        .font(Violet.text(13).weight(.medium)).foregroundStyle(Violet.inkSoft)
+        .accessibilityIdentifier("build.share_state")
+        .task(id: account.name) {
+            if account.name == nil { account.refresh() }
+            shares.adoptCatalogRelease(build)
         }
     }
 }

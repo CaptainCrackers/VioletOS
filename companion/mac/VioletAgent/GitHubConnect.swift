@@ -451,6 +451,68 @@ final class GitHubShares: ObservableObject {
         }
     }
 
+    struct Publication: Codable, Equatable {
+        let owner: String
+        let workspace: String
+        let app: String
+        let namespace: String
+        let repository: URL
+        var release: URL?
+    }
+    @Published private(set) var publications: [Publication] = []
+    private var receiptURL: URL?
+
+    private func identity(_ request: GitHubShareRequest, owner: String) -> String? {
+        guard let app = request.appName, let workspace = request.workspace else { return nil }
+        return owner.lowercased() + "|" + workspace.standardizedFileURL.path + "|" + app + "|" + request.namespace
+    }
+    func publication(_ request: GitHubShareRequest) -> Publication? {
+        guard let owner = account.name, let key = identity(request, owner: owner) else { return nil }
+        return publications.first { record in
+            let path = "/" + record.owner + "/" + record.app + (record.namespace.isEmpty ? "" : "-" + record.namespace)
+            guard record.repository.scheme == "https", record.repository.host == GitHubAccount.host,
+                  record.repository.user == nil, record.repository.password == nil, record.repository.query == nil,
+                  record.repository.fragment == nil, record.repository.path.lowercased() == path.lowercased() else { return false }
+            if let release = record.release {
+                guard release.scheme == "https", release.host == GitHubAccount.host,
+                      release.user == nil, release.password == nil, release.query == nil, release.fragment == nil,
+                      release.path.lowercased().hasPrefix(path.lowercased() + "/releases/tag/") else { return false }
+            }
+            return identity(GitHubShareRequest(id: request.id, title: request.title, appName: record.app,
+                                      workspace: URL(fileURLWithPath: record.workspace), namespace: record.namespace),
+                     owner: record.owner) == key
+        }
+    }
+    @discardableResult
+    func rememberPublication(_ request: GitHubShareRequest, repository: URL, release: URL? = nil, owner: String? = nil) -> Bool {
+        guard let owner = owner ?? account.name, let app = request.appName, let workspace = request.workspace,
+              let key = identity(request, owner: owner) else { return false }
+        let repoPath = "/" + owner + "/" + app + (request.namespace.isEmpty ? "" : "-" + request.namespace)
+        guard repository.scheme == "https", repository.host == GitHubAccount.host,
+              repository.user == nil, repository.password == nil, repository.query == nil, repository.fragment == nil,
+              repository.path.lowercased() == repoPath.lowercased() else { return false }
+        if let release {
+            guard release.scheme == "https", release.host == GitHubAccount.host, release.user == nil,
+                  release.password == nil, release.query == nil, release.fragment == nil,
+                  release.path.lowercased().hasPrefix(repoPath.lowercased() + "/releases/tag/"),
+                  release.path.count > repoPath.count + "/releases/tag/".count else { return false }
+        }
+        let old = publication(request)
+        publications.removeAll { record in
+            identity(GitHubShareRequest(id: request.id, title: request.title, appName: record.app,
+                                      workspace: URL(fileURLWithPath: record.workspace), namespace: record.namespace),
+                     owner: record.owner) == key
+        }
+        publications.append(Publication(owner: owner, workspace: workspace.standardizedFileURL.path,
+                                        app: app, namespace: request.namespace, repository: repository,
+                                        release: release ?? old?.release))
+        if let receiptURL, let data = try? JSONEncoder().encode(publications) {
+            try? FileManager.default.createDirectory(at: receiptURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? data.write(to: receiptURL, options: .atomic)
+        }
+        return true
+    }
+
     static func releasePrompt(_ request: GitHubShareRequest, repository: URL) -> String {
         let root = request.workspace?.path ?? "the Violet workspace"
         let app = request.appName ?? request.title
@@ -493,9 +555,14 @@ final class GitHubShares: ObservableObject {
     private let sharer: GitHubSharing
     private let account: GitHubAccount
 
-    init(sharer: GitHubSharing, account: GitHubAccount) {
+    init(sharer: GitHubSharing, account: GitHubAccount, receiptURL: URL? = nil) {
         self.sharer = sharer
         self.account = account
+        self.receiptURL = receiptURL
+        if let receiptURL, let data = try? Data(contentsOf: receiptURL),
+           data.count <= 1024 * 1024, let saved = try? JSONDecoder().decode([Publication].self, from: data) {
+            publications = saved
+        }
     }
 
     /// One app on one device (the same app made for two phones is two repositories).
@@ -517,12 +584,15 @@ final class GitHubShares: ObservableObject {
     @discardableResult
     func confirm() -> Bool {
         guard let request = asking, request.blocked == nil, let name = request.appName, let workspace = request.workspace,
-              account.name != nil, states[request.id] != .sharing else { return false }
+              let owner = account.name, states[request.id] != .sharing else { return false }
         asking = nil
         states[request.id] = .sharing
         let finished: (GitHubShareResult) -> Void = { [weak self] result in
             guard let self else { return }
             if result.ok, let url = result.url {
+                let repository = request.releaseRepository ?? url
+                _ = self.rememberPublication(request, repository: repository,
+                                             release: request.releaseRepository == nil ? nil : url, owner: owner)
                 self.states[request.id] = result.listed ? .shared(url) : .sharedUnlisted(url)
             } else {
                 self.states[request.id] = .failed(result.reason ?? "Try again.")
