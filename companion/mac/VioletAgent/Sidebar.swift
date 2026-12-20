@@ -1106,7 +1106,7 @@ struct AgentShell<PhonePage: View>: View {
     }
 
     private func installFromDirectory(_ app: DirectoryApp) {
-        guard directory.apps.contains(app), app.release != nil else {
+        guard directory.apps.contains(app), app.release != nil || app.bundledGame != nil else {
             DirectoryInstall.shared.notice = "This release is no longer available. Reopen the listing to check for updates."
             return
         }

@@ -1912,6 +1912,10 @@ impl server::Board for Board {
         decode_multi_words(&words)
     }
     fn sample(&mut self) -> Option<(i32, i32, bool)> {
+        // Preview SHM owns its contacts; an idle hardware sample is not a lift.
+        if self.shm.is_live() {
+            return None;
+        }
         // Touch's SAMPLE (events.c): valid | down << 1, x, y.
         let r = Message::new(1, 0, 0).call(SLOT_TOUCH);
         (r.op & 1 != 0).then(|| (r.key as i32, r.value as i32, r.op & 2 != 0))

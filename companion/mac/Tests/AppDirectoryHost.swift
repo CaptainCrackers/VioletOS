@@ -52,7 +52,7 @@ enum AppDirectoryHost {
         let resources = mac.appendingPathComponent("VioletAgent")
         let selection = try JSONDecoder().decode(DirectorySelection.self, from: Data(contentsOf: resources.appendingPathComponent("catalog-selection.json")))
         let approved = selection.entries.filter { $0.artwork != nil }
-        precondition(approved.count == 14)
+        precondition(approved.count == 13)
         var items: [[String: Any]] = []
         for entry in approved {
             let full = entry.owner! + "/" + entry.package
@@ -75,7 +75,7 @@ enum AppDirectoryHost {
         }
         let eligible = try HostedDirectory.parse(payload(items), allowOld: true).apps
         let selected = selection.apply(eligible)
-        precondition(selected.count == 14)
+        precondition(selected.count == approved.count)
         for entry in approved {
             let matches = selected.filter { entry.matches($0) }
             precondition(matches.count == 1 && matches[0].owner == entry.owner && matches[0].title == entry.title)
@@ -83,6 +83,12 @@ enum AppDirectoryHost {
         let noReleases = items.map { item -> [String: Any] in var copy = item; copy["releases"] = []; return copy }
         let absent = try HostedDirectory.parse(payload(noReleases), allowOld: true)
         precondition(absent.apps.isEmpty)
+        let pinned = selection.apply(absent.apps)
+        precondition(pinned.map(\.package) == ["madmax"])
+        let chase = pinned[0]
+        precondition(chase.release?.size == 9642768)
+        precondition(AppDirectory.isCompatibleRelease(chase.release!, repo: chase.repo, package: chase.package))
+        precondition(selected.filter { $0.package == "madmax" }.count == 1)
         let draftItems = items.map { item -> [String: Any] in
             var copy = item
             var releases = copy["releases"] as! [[String: Any]]
@@ -107,11 +113,27 @@ enum AppDirectoryHost {
         let snapshot = path.map { URL(fileURLWithPath: $0) } ?? resources.appendingPathComponent("catalog-snapshot.json")
         let production = try HostedDirectory.parse(Data(contentsOf: snapshot), allowOld: true)
         let currentlySelected = selection.apply(production.apps)
-        print("Approved gallery: 14 future releases selected; absent/draft releases excluded; current catalog: \(currentlySelected.count) selected, \(currentlySelected.filter { app in approved.contains { $0.matches(app) } }.count) approved titles live")
+        print("Approved gallery: 13 future releases selected; absent/draft releases excluded; current catalog: \(currentlySelected.count) selected, \(currentlySelected.filter { app in approved.contains { $0.matches(app) } }.count) approved titles live")
     }
 
     @MainActor static func main() async throws {
         try await approvedGallery()
+        for package in ["synth", "scanner"] {
+            let full = "Leanderlorenzo/violetos-" + package
+            let app = try AppDirectory.parseSearch(search([repo(full)])).first!
+            let data = releases(full, name: package + "-aarch64.elf")
+            let fixture = try JSONSerialization.jsonObject(with: data) as! [[String: Any]]
+            let versions = ["v2.0.0", "v1.0.0"].map { tag in
+                var release = fixture[0]
+                var assets = release["assets"] as! [[String: Any]]
+                assets[0]["browser_download_url"] = "https://github.com/\(full)/releases/download/\(tag)/\(package)-aarch64.elf"
+                release["assets"] = assets
+                return release
+            }
+            let feed = try JSONSerialization.data(withJSONObject: versions)
+            let selected = try AppDirectory.releaseAsset(feed, for: app)
+            precondition(selected?.url.path.contains("/download/v1.0.0/") == true)
+        }
         precondition(AppDirectory.derivePackage(fullName: "owner/pyshareui-61a6815cf084", repoName: "pyshareui-61a6815cf084") == "pyshareui")
         precondition(AppDirectory.derivePackage(fullName: "owner/bunnybounce-61a6815cf084", repoName: "bunnybounce-61a6815cf084") == "bunnybounce")
         precondition(AppDirectory.deriveTitle(repoName: "pyshareui-61a6815cf084", package: "pyshareui") == "Pyshareui")
@@ -184,12 +206,12 @@ enum AppDirectoryHost {
         let local = temp.appendingPathComponent("catalog-selection.json")
         let directoryCache = temp.appendingPathComponent("app-directory.json")
         let marked = DirectorySelection.load(beside: directoryCache, bundled: resource)!
-        precondition(marked.entries.count == 23)
-        precondition(marked.apply([ink, lander]).map(\.package) == ["moonlander", "ink-water"])
+        precondition(marked.entries.count == 22)
+        precondition(marked.apply([ink, lander]).map(\.package) == ["madmax", "moonlander", "ink-water"])
         try JSONEncoder().encode(selection).write(to: local)
         precondition(DirectorySelection.load(beside: directoryCache, bundled: resource)?.entries.count == selection.entries.count)
         try Data("invalid".utf8).write(to: local)
-        precondition(DirectorySelection.load(beside: directoryCache, bundled: resource)?.entries.count == 23)
+        precondition(DirectorySelection.load(beside: directoryCache, bundled: resource)?.entries.count == 22)
         let allSystem = DirectorySelection.systemPackages.map { DirectoryApp(repo: "", owner: "", package: $0, title: $0, blurb: "", kind: .games, updated: nil, builtIn: true) }
         let chosen = marked.applyBuiltIns(allSystem)
         precondition(chosen.map(\.package) == ["chess", "recorder", "calculator", "arcade", "store", "missions", "settings", "home", "agent", "myviolet"])

@@ -3,7 +3,8 @@ import Foundation
 extension HostModel {
     @MainActor func installDirectoryApp(_ app: DirectoryApp, onInstalling: @escaping () -> Void,
                                         done: @escaping (Bool, String) -> Void) {
-        guard let release = app.release, AppDirectory.isCompatibleRelease(release, repo: app.repo, package: app.package) else {
+        let local = app.bundledGame
+        guard local != nil || app.release.map({ AppDirectory.isCompatibleRelease($0, repo: app.repo, package: app.package) }) == true else {
             done(false, "No compatible published release is available. Refresh Apps and try again.")
             return
         }
@@ -15,16 +16,22 @@ extension HostModel {
         Task { @MainActor in
             var downloaded: URL?
             do {
-                let file = try await ReleasedAppDownload.download(url: release.url, expectedSize: release.size,
-                    into: preview.workspace.appendingPathComponent(".release-downloads", isDirectory: true), python: release.architecture == "python")
-                downloaded = file
+                let file: URL
+                if let local {
+                    file = local
+                } else if let release = app.release {
+                    file = try await ReleasedAppDownload.download(url: release.url, expectedSize: release.size,
+                        into: preview.workspace.appendingPathComponent(".release-downloads", isDirectory: true), python: release.architecture == "python")
+                    downloaded = file
+                } else { throw ReleasedAppDownload.Failure("Missing release.") }
                 let bytes = try Data(contentsOf: file)
+                if local != nil { try ReleasedAppDownload.validate(bytes, expectedSize: bytes.count) }
                 _ = try AppBuildDeployPipeline.validateProgram(bytes, name: app.package, sourceDir: nil,
                                                                expectedArch: "aarch64", isEmulator: false)
                 onInstalling()
                 preview.installBuiltFile(name: app.package, title: app.title, fileURL: file) { [weak self] ok, message in
                     // installBuiltFile copies the program into the workspace and stages it normally.
-                    try? FileManager.default.removeItem(at: file)
+                    if local == nil { try? FileManager.default.removeItem(at: file) }
                     guard ok, let self else { done(ok, message); return }
                     guard let requestedPhone, self.alsoHandset, self.physicalPhone?.key == requestedPhone else {
                         done(true, "Installed \(app.title) in Preview."); return

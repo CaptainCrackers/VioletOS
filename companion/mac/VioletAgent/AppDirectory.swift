@@ -30,8 +30,17 @@ struct DirectoryApp: Identifiable, Equatable, Codable, Sendable {
     var symbol: String?
     var release: DirectoryRelease? = nil
 
-    var isMacGame: Bool { repo == "Leanderlorenzo/Violet-Apps" && release == nil && !builtIn }
-    var id: String { if isMacGame { return "mac-game:" + package }; return builtIn ? "builtin:" + package : repo.lowercased() }
+    // Only signed bundle resources are eligible for local installation.
+    var bundledGame: URL? {
+        guard !builtIn, owner == "Leanderlorenzo", kind == .games else { return nil }
+        switch (repo, package) {
+        case ("Leanderlorenzo/violetos-dead-west", "dead-west"), ("Leanderlorenzo/Violet-Apps", "roadkill"):
+            return Bundle.main.url(forResource: package, withExtension: "elf", subdirectory: "MacGames")
+        default: return nil
+        }
+    }
+    var isMacGame: Bool { repo == "Leanderlorenzo/Violet-Apps" && release == nil && !builtIn && bundledGame == nil }
+    var id: String { if repo == "Leanderlorenzo/Violet-Apps" { return "mac-game:" + package }; return builtIn ? "builtin:" + package : repo.lowercased() }
     var maker: String { builtIn ? "Violet" : owner }
     var page: URL? { builtIn ? nil : URL(string: "https://github.com/" + repo) }
 }
@@ -194,6 +203,12 @@ enum AppDirectory {
               normalizeRepo(repo) == repo, url.scheme == "https", url.host == "github.com",
               url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
               url.path.hasPrefix("/" + repo + "/releases/download/") else { return false }
+        // These v2 apps stream from a companion Mac. Keep Preview on the standalone builds.
+        switch repo.lowercased() {
+        case "leanderlorenzo/violetos-synth", "leanderlorenzo/violetos-scanner":
+            guard url.path == "/\(repo)/releases/download/v1.0.0/\(package)-aarch64.elf" else { return false }
+        default: break
+        }
         let lower = release.name.lowercased()
         if release.architecture == "python" {
             return lower == package.lowercased() + "-violet.py" && release.size <= 8 * 1024 * 1024
@@ -323,6 +338,21 @@ struct DirectorySelection: Codable {
     static func key(_ value: String) -> String { value.lowercased().replacingOccurrences(of: "&", with: "and").filter { $0.isLetter || $0.isNumber } }
     func apply(_ apps: [DirectoryApp]) -> [DirectoryApp] {
         entries.compactMap { entry in
+            if entry.owner == "Leanderlorenzo", entry.kind == .games {
+                let repo = "Leanderlorenzo/Violet-Apps"
+                if entry.package == "madmax" {
+                    let name = "madmax-aarch64.elf"
+                    let url = URL(string: "https://github.com/Leanderlorenzo/Violet-Apps/releases/download/madmax-native-preview.1/madmax-aarch64.elf")!
+                    return DirectoryApp(repo: repo, owner: "Leanderlorenzo", package: entry.package, title: entry.title,
+                        blurb: "Native driving preview with five-car pursuits. Audio and some game modes are still in development.",
+                        kind: .games, updated: nil, release: DirectoryRelease(name: name, url: url, size: 9642768, architecture: "aarch64"))
+                }
+                if entry.package == "roadkill" {
+                    let game = DirectoryApp(repo: repo, owner: "Leanderlorenzo", package: entry.package, title: entry.title,
+                        blurb: "Standalone Preview edition. Audio is still in development.", kind: .games, updated: nil)
+                    if game.bundledGame != nil { return game }
+                }
+            }
             guard var app = apps.first(where: {
                 entry.matches($0)
             }), app.release != nil,
