@@ -2,6 +2,7 @@
 // is a tidy list on the window's ground, Games is a wall of posters on black: each game is shown by its own screen,
 // and the page is dark whatever the window's appearance, so the games' colours carry it. The list and its order
 // are AppDirectory's (the same directory as Apps, games only); the measures are Apps' golden-ratio scale.
+import AVFoundation
 import SwiftUI
 
 struct GamesPage: View {
@@ -134,7 +135,18 @@ private struct GameHero: View {
             } else {
                 HStack(alignment: .top, spacing: Phi.s13) {
                     ForEach(Array(shots.prefix(3).enumerated()), id: \.offset) { i, shot in
-                        ShotView(image: shot, width: 109).padding(.top, i == 1 ? Phi.s21 : Phi.s34)
+                        // the middle screen plays the game where the page has a film of it
+                        Group {
+                            if i == 1, let clip = DirectoryArt.clip(for: app.package) {
+                                ClipView(url: clip).aspectRatio(shot.size.width / shot.size.height, contentMode: .fit)
+                                    .frame(width: 109)
+                                    .clipShape(RoundedRectangle(cornerRadius: Phi.s13, style: .continuous))
+                                    .accessibilityHidden(true)
+                            } else {
+                                ShotView(image: shot, width: 109)
+                            }
+                        }
+                        .padding(.top, i == 1 ? Phi.s21 : Phi.s34)
                     }
                 }
                 .frame(height: Self.height, alignment: .top)
@@ -204,4 +216,47 @@ private struct PosterPress: ButtonStyle {
                 .onHover { hover = $0 }
         }
     }
+}
+
+extension DirectoryArt {
+    /// A short silent film of the game being played, recorded from the game itself (DirectoryArt/); nil when
+    /// the page has none of it.
+    static func clip(for package: String) -> URL? {
+        Bundle.main.url(forResource: "directory-\(package)", withExtension: "mp4")
+    }
+}
+
+/// A film that plays over and over without sound, and rests while its page is not on screen.
+private struct ClipView: NSViewRepresentable {
+    let url: URL
+
+    final class Screen: NSView {
+        let player = AVQueuePlayer()
+        private var looper: AVPlayerLooper?
+        private let film = AVPlayerLayer()
+
+        init(url: URL) {
+            super.init(frame: .zero)
+            wantsLayer = true
+            player.isMuted = true
+            player.preventsDisplaySleepDuringVideoPlayback = false
+            looper = AVPlayerLooper(player: player, templateItem: AVPlayerItem(url: url))
+            film.player = player
+            film.videoGravity = .resizeAspectFill
+            layer?.addSublayer(film)
+        }
+        required init?(coder: NSCoder) { nil }
+
+        override func layout() {
+            super.layout()
+            film.frame = bounds
+        }
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window == nil { player.pause() } else { player.play() }
+        }
+    }
+
+    func makeNSView(context: Context) -> Screen { Screen(url: url) }
+    func updateNSView(_ view: Screen, context: Context) {}
 }
