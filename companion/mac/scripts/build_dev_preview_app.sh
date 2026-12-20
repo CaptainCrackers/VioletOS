@@ -19,7 +19,9 @@ OUT_DIR="${VIOLET_PREVIEW_DIR:-$REPO_ROOT/build/preview-mac}"
 DERIVED_DATA="${VIOLET_PREVIEW_DERIVED_DATA:-$REPO_ROOT/build/preview-mac-derived}"
 SPM_PACKAGES="${VIOLET_SPM_PACKAGES:-$REPO_ROOT/build/spm-packages}"
 XCODE_CAS="${VIOLET_XCODE_CAS:-$REPO_ROOT/build/xcode-cas}"
-SPARKLE_STAGE="${VIOLET_SPARKLE_STAGE:-$REPO_ROOT/build/sparkle}"
+# Xcode resolves both the framework and license relative to this checkout.
+SPARKLE_STAGE="$REPO_ROOT/build/sparkle"
+SPARKLE_CACHE="${VIOLET_SPARKLE_STAGE:-$SPARKLE_STAGE}"
 CLI_ARCHIVES="${VIOLET_CLI_ARCHIVES:-$REPO_ROOT/build/cli-archives}"
 SHIELD_STAGE="${VIOLET_SHIELD_STAGE:-$REPO_ROOT/build/shield}"
 EMULATOR_CACHE="${VIOLET_EMULATOR_CACHE:-$REPO_ROOT/build/emulator-cache}"
@@ -67,7 +69,7 @@ if [[ "$BUNDLE_TOOLCHAIN" != "0" && ! -e "$TOOLCHAIN_CACHE" ]]; then
 fi
 
 echo "Staging pinned Sparkle 2 framework..."
-/usr/bin/python3 "$SCRIPT_DIR/sparkle_framework.py" stage "$SPARKLE_STAGE" --fetch --tools
+/usr/bin/python3 "$SCRIPT_DIR/sparkle_framework.py" stage "$SPARKLE_STAGE" --cache-dir "$SPARKLE_CACHE" --fetch --tools
 
 XCODEGEN="${XCODEGEN:-}"
 if [[ -z "$XCODEGEN" ]]; then
@@ -132,7 +134,7 @@ echo "Assembling & signing $PREVIEW_APP_NAME ($SIGN_IDENTITY)..."
   --built-app "$BUILT_APP" \
   --out-app "$OUT_APP" \
   --repo-root "$REPO_ROOT" \
-  --sparkle-stage "$SPARKLE_STAGE" \
+  --sparkle-stage "$SPARKLE_STAGE" --cache-dir "$SPARKLE_CACHE" \
   --public-ed-key "$SPARKLE_PUBLIC_ED_KEY" \
   --cli-archives "$CLI_ARCHIVES" \
   --shield-stage "$SHIELD_STAGE" \

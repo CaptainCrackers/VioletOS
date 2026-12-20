@@ -12,7 +12,9 @@ SPM_PACKAGES="${VIOLET_SPM_PACKAGES:-$REPO_ROOT/build/spm-packages}"
 XCODE_CAS="${VIOLET_XCODE_CAS:-$REPO_ROOT/build/xcode-cas}"
 OUT_DIR="${VIOLET_RELEASE_DIR:-$REPO_ROOT/build/release-mac}"
 OUT_APP="$OUT_DIR/Violet Agent.app"
-SPARKLE_STAGE="${VIOLET_SPARKLE_STAGE:-$REPO_ROOT/build/sparkle}"
+# Xcode resolves both the framework and license relative to this checkout.
+SPARKLE_STAGE="$REPO_ROOT/build/sparkle"
+SPARKLE_CACHE="${VIOLET_SPARKLE_STAGE:-$SPARKLE_STAGE}"
 CLI_ARCHIVES="${VIOLET_CLI_ARCHIVES:-$REPO_ROOT/build/cli-archives}"
 SHIELD_STAGE="${VIOLET_SHIELD_STAGE:-$REPO_ROOT/build/shield}"
 SPARKLE_PUBLIC_ED_KEY="${VIOLET_SPARKLE_PUBLIC_ED_KEY:-V7WLxh8CtcT3P/8WCpCcBxxtrWmK/6rLcwagxslgPcg=}"
@@ -33,7 +35,7 @@ fi
 SOURCE_COMMIT="$(/usr/bin/python3 "$SCRIPT_DIR/mac_whats_new.py" source)"
 
 echo "Staging pinned Sparkle 2 framework and tools..."
-/usr/bin/python3 "$SCRIPT_DIR/sparkle_framework.py" stage "$SPARKLE_STAGE" $STAGE_FETCH_ARG --tools
+/usr/bin/python3 "$SCRIPT_DIR/sparkle_framework.py" stage "$SPARKLE_STAGE" --cache-dir "$SPARKLE_CACHE" $STAGE_FETCH_ARG --tools
 
 XCODEGEN="${XCODEGEN:-}"
 if [[ -z "$XCODEGEN" ]]; then

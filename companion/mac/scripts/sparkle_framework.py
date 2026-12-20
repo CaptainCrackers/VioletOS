@@ -340,7 +340,7 @@ def _staged_framework_valid(dest: Path, lock: dict) -> bool:
     stamp = dest / ".sparkle-staged.json"
     fw_dest = dest / "Sparkle.framework"
     lic_dest = dest / LICENSE_NAME
-    if not (stamp.is_file() and fw_dest.is_dir() and lic_dest.is_file()):
+    if not (stamp.is_file() and (fw_dest / "Sparkle").is_file() and lic_dest.is_file() and lic_dest.stat().st_size):
         return False
     try:
         meta = json.loads(stamp.read_text(encoding="utf-8"))
@@ -377,7 +377,7 @@ def cmd_stage(args: argparse.Namespace) -> int:
             print(f"Sparkle {lock['version']} already staged at {dest}")
             return 0
 
-        archive = resolve_archive(args.archive, dest, allow_fetch=args.fetch)
+        archive = resolve_archive(args.archive, args.cache_dir or dest, allow_fetch=args.fetch)
         with tempfile.TemporaryDirectory(dir=dest) as tmp:
             tmp_path = Path(tmp)
             fw = extract_sparkle(archive, tmp_path, include_tools=args.tools)
@@ -493,6 +493,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("stage", help="Extract and prepare Sparkle.framework into a local build directory")
     s.add_argument("dest", type=Path, help="Output directory (e.g. build/sparkle)")
+    s.add_argument("--cache-dir", type=Path, help="Shared archive cache, separate from the Xcode staging directory")
     s.add_argument("--archive", type=Path, default=None, help="Path to pinned Sparkle-<version>.tar.xz")
     s.add_argument("--fetch", action="store_true", help="Download official archive if absent (SHA-256 verified)")
     s.add_argument("--tools", action="store_true", help="Also extract Sparkle CLI tools (sign_update, generate_keys, generate_appcast)")

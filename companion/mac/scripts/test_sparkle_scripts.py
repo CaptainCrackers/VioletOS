@@ -19,6 +19,22 @@ import sparkle_framework  # noqa: E402
 
 
 class SparkleScriptsTest(unittest.TestCase):
+    def test_xcode_staging_needs_both_framework_and_license(self):
+        with tempfile.TemporaryDirectory() as temp:
+            dest = Path(temp)
+            lock = sparkle_framework.load_lock()
+            (dest / ".sparkle-staged.json").write_text(json.dumps(lock))
+            framework = dest / "Sparkle.framework"
+            framework.mkdir()
+            license_file = dest / sparkle_framework.LICENSE_NAME
+            license_file.write_text("MIT")
+            self.assertFalse(sparkle_framework._staged_framework_valid(dest, lock))
+            (framework / "Sparkle").write_bytes(b"mock")
+            license_file.unlink()
+            self.assertFalse(sparkle_framework._staged_framework_valid(dest, lock))
+            license_file.touch()
+            self.assertFalse(sparkle_framework._staged_framework_valid(dest, lock))
+
     def test_lockfile_valid(self) -> None:
         lock = sparkle_framework.load_lock()
         self.assertEqual(lock["version"], "2.10.1")
