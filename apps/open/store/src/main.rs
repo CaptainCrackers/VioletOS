@@ -61,7 +61,7 @@ fn mark_mine(pkg_id: &str) {
 fn catalog(remote: &[github::RemoteRepo]) -> Vec<Entry> {
     let read = |path: &str| fs::read_to_string(path).unwrap_or_default();
     let installed = violet::sys("installed");
-    let mut all = catalogue::build_with_state(&read("/apps/.home"), &read("/apps/.manifests"), &installed, remote);
+    let mut all = catalogue::build_installable(&read("/apps/.home"), &read("/apps/.manifests"), &installed, remote);
     all.extend(yours(&mine::State::read()));
     all
 }
@@ -3469,7 +3469,9 @@ mod tests {
         }));
         assert!(s.poll_worker());
         assert!(!s.removing.contains("browser"));
-        assert!(s.page.as_ref().unwrap().leaving);
+        // Without a published release or local installation, removal also removes
+        // the catalogue entry and closes its page immediately.
+        assert!(s.page.is_none());
 
         s.entries = catalogue::build_with_state("notes\tNotes\n", "@notes\ncaps:\n", "", &[]);
         s.page = Some(Page::new("notes", 0.0));

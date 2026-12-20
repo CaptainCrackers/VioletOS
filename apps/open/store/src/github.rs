@@ -7,7 +7,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const SEARCH_URL: &str =
     "https://api.github.com/search/repositories?q=topic:violetos&sort=stars&order=desc&per_page=100";
@@ -306,7 +306,7 @@ pub mod json {
         }
         pub fn as_u64(&self) -> Option<u64> {
             match self {
-                Val::Num(n) if *n >= 0.0 => Some(*n as u64),
+                Val::Num(n) if *n >= 0.0 && n.fract() == 0.0 => Some(*n as u64),
                 _ => None,
             }
         }
@@ -496,7 +496,11 @@ pub mod json {
 
     pub fn parse(bytes: &[u8]) -> Result<Val, String> {
         let mut p = Parser { b: bytes, i: 0 };
-        p.parse_val()
+        let value = p.parse_val()?;
+        if p.peek().is_some() {
+            return Err("trailing data after JSON value".into());
+        }
+        Ok(value)
     }
 
     pub fn push_escaped(out: &mut String, s: &str) {
@@ -793,6 +797,44 @@ pub fn prepare_python_program(raw: &[u8], manifest: Option<&str>) -> Option<Vec<
 
 // ---------------------------------------------------------------- GitHub JSON parsing & asset picking
 
+// The search response nests owner.login, while the local cache stores owner directly.
+// Both must agree with the repository used for the actual install.
+fn listing_identity(item: &json::Val, cached: bool) -> Option<(&str, &str, &str, String)> {
+    let full = item.get("full_name")?.as_str()?;
+    if normalize_repo(full)?.as_str() != full {
+        return None;
+    }
+    let (owner, name) = full.split_once('/')?;
+    if let Some(field) = item.get("name") {
+        if !field.as_str()?.eq_ignore_ascii_case(name) {
+            return None;
+        }
+    }
+    if let Some(field) = item.get("owner") {
+        let login = if cached { field } else { field.get("login")? };
+        if !login.as_str()?.eq_ignore_ascii_case(owner) {
+            return None;
+        }
+    }
+    let id = derive_pkg_id(full, name)?;
+    if cached && item.get("pkg_id").is_some_and(|field| field.as_str() != Some(&id)) {
+        return None;
+    }
+    Some((full, owner, name, id))
+}
+
+fn valid_download_url(url: &str) -> bool {
+    let Some((host, path)) = url.strip_prefix("https://").and_then(|s| s.split_once('/')) else {
+        return false;
+    };
+    !host.is_empty()
+        && host.split('.').all(|label| {
+            !label.is_empty() && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        && !path.is_empty()
+        && !path.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
 pub fn parse_search_json(bytes: &[u8]) -> Result<Vec<RemoteRepo>, String> {
     let root = json::parse(bytes).map_err(|_| "Malformed GitHub JSON".to_string())?;
     let items = root
@@ -801,26 +843,11 @@ pub fn parse_search_json(bytes: &[u8]) -> Result<Vec<RemoteRepo>, String> {
         .ok_or_else(|| "Missing items in GitHub response".to_string())?;
     let mut out = Vec::with_capacity(items.len());
     for item in items {
-        let Some(full_name) = item.get("full_name").and_then(|v| v.as_str()) else {
+        let Some((full_name, owner, name, pkg_id)) = listing_identity(item, false) else {
             continue;
         };
-        let Some((owner_fallback, name_fallback)) = full_name.split_once('/') else {
-            continue;
-        };
-        let name = item
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or(name_fallback)
-            .to_string();
-        let owner = item
-            .get("owner")
-            .and_then(|o| o.get("login"))
-            .and_then(|v| v.as_str())
-            .unwrap_or(owner_fallback)
-            .to_string();
-        let Some(pkg_id) = derive_pkg_id(full_name, &name) else {
-            continue;
-        };
+        let owner = owner.to_string();
+        let name = name.to_string();
         let description = item
             .get("description")
             .and_then(|v| v.as_str())
@@ -870,10 +897,14 @@ pub fn pick_release_asset(
 ) -> Result<Option<ReleaseAsset>, String> {
     let root = json::parse(releases_json).map_err(|_| "Invalid GitHub releases JSON".to_string())?;
     let Some(releases) = root.as_arr() else {
-        return Ok(None);
+        return Err("Invalid GitHub releases list".into());
     };
     let pkg_lower = pkg_id.to_ascii_lowercase();
     for rel in releases {
+        if rel.get("draft") == Some(&json::Val::Bool(true))
+            || rel.get("prerelease") == Some(&json::Val::Bool(true)) {
+            continue;
+        }
         let Some(assets) = rel.get("assets").and_then(|v| v.as_arr()) else {
             continue;
         };
@@ -885,10 +916,12 @@ pub fn pick_release_asset(
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             let size = a.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
-            if name.is_empty() || url.is_empty() || size == 0 {
+            if name.is_empty() || !valid_download_url(url) || size == 0 {
                 continue;
             }
             let lower = name.to_ascii_lowercase();
+            let Some(rest) = lower.strip_prefix(&pkg_lower) else { continue };
+            if !rest.starts_with(['-', '_', '.']) { continue; }
             let kind = if lower.ends_with(".vbdl") {
                 if size > MAX_BUNDLE_BYTES as u64 {
                     continue;
@@ -908,12 +941,12 @@ pub fn pick_release_asset(
                 || lower.contains("armhf")
                 || lower.contains("aarch32");
             let is_x86 = lower.contains("x86_64") || lower.contains("amd64");
-            if is_x86 {
+            if is_x86 || (is_arm64 && is_arm32) {
                 continue;
             }
             match arch {
-                TargetArch::Aarch64 if is_arm32 && !is_arm64 => continue,
-                TargetArch::Armv7 if is_arm64 && !is_arm32 => continue,
+                TargetArch::Aarch64 if !is_arm64 => continue,
+                TargetArch::Armv7 if !is_arm32 => continue,
                 _ => {}
             }
             let mut score = 6i32;
@@ -1003,33 +1036,11 @@ pub fn decode_cache(raw: &str) -> Vec<RemoteRepo> {
     };
     let mut out = Vec::with_capacity(items.len());
     for item in items {
-        let Some(full_name) = item.get("full_name").and_then(|v| v.as_str()) else {
+        let Some((full_name, owner, name, pkg_id)) = listing_identity(&item, true) else {
             continue;
         };
-        let Some((owner_fb, name_fb)) = full_name.split_once('/') else {
-            continue;
-        };
-        let name = item
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or(name_fb)
-            .to_string();
-        let owner = item
-            .get("owner")
-            .and_then(|v| v.as_str())
-            .unwrap_or(owner_fb)
-            .to_string();
-        let Some(pkg_id) = item
-            .get("pkg_id")
-            .and_then(|v| v.as_str())
-            .map(String::from)
-            .or_else(|| derive_pkg_id(full_name, &name))
-        else {
-            continue;
-        };
-        if is_reserved_pkg(&pkg_id) {
-            continue;
-        }
+        let owner = owner.to_string();
+        let name = name.to_string();
         let description = item
             .get("description")
             .and_then(|v| v.as_str())
@@ -1072,8 +1083,12 @@ pub fn load_cache() -> Vec<RemoteRepo> {
     if cfg!(target_os = "macos") && std::env::var_os("VIOLET_FAKE_DATA").is_none() {
         return Vec::new();
     }
-    fs::read_to_string(cache_path())
-        .map(|s| decode_cache(&s))
+    let now = epoch_seconds();
+    fs::read_to_string(cache_path().with_extension("released-v1"))
+        .map(|s| decode_cache(&s).into_iter().filter(|repo| {
+            cached_release(repo, TargetArch::current(), now, STALE_RELEASE_SECONDS)
+                .is_some_and(|(_, eligible)| eligible)
+        }).collect())
         .unwrap_or_default()
 }
 
@@ -1081,7 +1096,7 @@ pub fn save_cache(repos: &[RemoteRepo]) {
     if cfg!(target_os = "macos") && std::env::var_os("VIOLET_FAKE_DATA").is_none() {
         return;
     }
-    let path = cache_path();
+    let path = cache_path().with_extension("released-v1");
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -1133,7 +1148,81 @@ pub fn fetch_catalog() -> Result<Vec<RemoteRepo>, String> {
     if resp.status != 200 {
         return Err(format!("GitHub returned HTTP {}", resp.status));
     }
-    parse_search_json(&resp.body)
+    let repos = parse_search_json(&resp.body)?;
+    Ok(filter_released_catalog(repos, TargetArch::current()))
+}
+
+// Release checks are bounded and cached separately from search metadata. A transient
+// failure preserves a previously verified listing for one day, never an unchecked one.
+const RELEASE_TTL_SECONDS: u64 = 600;
+const STALE_RELEASE_SECONDS: u64 = 24 * 60 * 60;
+const RELEASE_REQUEST_BUDGET: usize = 48;
+fn epoch_seconds() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+fn release_cache_path(repo: &RemoteRepo, arch: TargetArch) -> PathBuf {
+    let suffix = match arch { TargetArch::Aarch64 => "aarch64", TargetArch::Armv7 => "armv7" };
+    cache_path().with_extension("releases-v1").join(&repo.owner).join(format!("{}.{}", repo.name, suffix))
+}
+fn cached_release(repo: &RemoteRepo, arch: TargetArch, now: u64, ttl: u64) -> Option<(bool, bool)> {
+    let raw = fs::read_to_string(release_cache_path(repo, arch)).ok()?;
+    decode_release_check(&raw, now, ttl)
+}
+fn decode_release_check(raw: &str, now: u64, ttl: u64) -> Option<(bool, bool)> {
+    let (stamp, value) = raw.split_once(' ')?;
+    let stamp: u64 = stamp.parse().ok()?;
+    if stamp > now || now - stamp > ttl { return None; }
+    let eligible = match value.trim() { "yes" => true, "no" => false, _ => return None };
+    Some((now - stamp <= RELEASE_TTL_SECONDS, eligible))
+}
+fn check_release(repo: &RemoteRepo, arch: TargetArch, now: u64) -> Result<bool, String> {
+    let resp = http_get_follow(
+        &format!("https://api.github.com/repos/{}/releases?per_page=3", repo.full_name),
+        &[("User-Agent", "VioletOS"), ("Accept", "application/vnd.github+json")])?;
+    if resp.status == 403 || resp.status == 429 { return Err("rate limit".into()); }
+    let eligible = if resp.status == 404 { false } else if resp.status == 200 {
+        let chosen = pick_release_asset(&resp.body, &repo.pkg_id, arch)?;
+        chosen.is_some_and(|asset| asset.url.starts_with(&format!("https://github.com/{}/releases/download/", repo.full_name)))
+    } else { return Err(format!("HTTP {}", resp.status)); };
+    let path = release_cache_path(repo, arch);
+    if let Some(parent) = path.parent() { let _ = fs::create_dir_all(parent); }
+    let _ = fs::write(path, format!("{} {}", now, if eligible { "yes" } else { "no" }));
+    Ok(eligible)
+}
+fn filter_released_catalog(repos: Vec<RemoteRepo>, arch: TargetArch) -> Vec<RemoteRepo> {
+    let now = epoch_seconds();
+    let mut eligible = vec![false; repos.len()];
+    let mut pending = Vec::new();
+    for (i, repo) in repos.iter().enumerate() {
+        match cached_release(repo, arch, now, STALE_RELEASE_SECONDS) {
+            Some((fresh, value)) => { eligible[i] = value; if !fresh { pending.push(i); } }
+            None => pending.push(i),
+        }
+    }
+    // Four requests at once avoids serial network delays. The budget leaves room
+    // in GitHub's unauthenticated quota for search and actual installs.
+    let cooldown_path = cache_path().with_extension("release-cooldown");
+    let cooling = fs::read_to_string(&cooldown_path).ok()
+        .and_then(|s| s.parse::<u64>().ok()).is_some_and(|until| until > now);
+    if cooling { return repos.into_iter().enumerate().filter_map(|(i, repo)| eligible[i].then_some(repo)).collect(); }
+    for batch in pending.into_iter().take(RELEASE_REQUEST_BUDGET).collect::<Vec<_>>().chunks(4) {
+        let results = std::thread::scope(|scope| {
+            let jobs: Vec<_> = batch.iter().map(|&i| {
+                let repo = &repos[i];
+                scope.spawn(move || (i, check_release(repo, arch, now)))
+            }).collect();
+            jobs.into_iter().filter_map(|job| job.join().ok()).collect::<Vec<_>>()
+        });
+        let mut limited = false;
+        for (i, result) in results {
+            match result { Ok(value) => eligible[i] = value, Err(e) => limited |= e == "rate limit" }
+        }
+        if limited {
+            let _ = fs::write(&cooldown_path, (now + RELEASE_TTL_SECONDS).to_string());
+            break;
+        }
+    }
+    repos.into_iter().enumerate().filter_map(|(i, repo)| eligible[i].then_some(repo)).collect()
 }
 
 pub fn spawn_catalog_fetch(tx: Sender<WorkerMsg>) {
@@ -1359,7 +1448,7 @@ fn install_or_update_from_github(
     repo: &str,
     preferred_pkg_id: Option<&str>,
     preferred_title: Option<&str>,
-    preferred_branch: Option<&str>,
+    _preferred_branch: Option<&str>,
     replace: bool,
     progress: impl Fn(InstallStage),
 ) -> InstallOutcome {
@@ -1508,22 +1597,12 @@ fn install_or_update_from_github(
             }
             (bin_resp.body, default_title)
         }
-        Ok(None) => match try_python_fallback(&repo, preferred_branch, &default_title, &progress) {
-            PreparedPayload::Ready { bytes, title } => (bytes, title),
-            PreparedPayload::NoRelease => {
-                return InstallOutcome::NoRelease {
-                    key: key.to_string(),
-                    repo,
-                    reason: "No release binary yet".into(),
-                };
-            }
-            PreparedPayload::Error(message) => {
-                return InstallOutcome::Error {
-                    key: key.to_string(),
-                    message,
-                };
-            }
-        },
+        Ok(None) => {
+            return InstallOutcome::NoRelease {
+                key: key.to_string(), repo,
+                reason: "No compatible published release yet".into(),
+            };
+        }
         Err(e) => {
             return InstallOutcome::Error {
                 key: key.to_string(),
@@ -1705,6 +1784,28 @@ mod tests {
     }
 
     #[test]
+    fn release_cache_expires_and_never_trusts_corrupt_or_future_checks() {
+        assert_eq!(decode_release_check("1000 yes", 1100, 86400), Some((true, true)));
+        assert_eq!(decode_release_check("1000 no", 1100, 86400), Some((true, false)));
+        assert_eq!(decode_release_check("1000 yes", 1700, 86400), Some((false, true)));
+        assert_eq!(decode_release_check("1000 yes", 90000, 86400), None);
+        for raw in ["[]", "1000 nope", "future yes", "1200 yes"] {
+            assert_eq!(decode_release_check(raw, 1100, 86400), None);
+        }
+    }
+    #[test]
+    fn only_published_arch_specific_matching_artifacts_are_eligible() {
+        for name in ["clock.elf", "clock-x86_64.elf", "clock-armv7.elf", "clock-arm64-armv7.elf", "clockwork-aarch64.elf", "other-aarch64.elf", "clock-aarch64.zip", "clock.py"] {
+            let raw = format!(r#"[{{"assets":[{{"name":"{}","size":120,"browser_download_url":"https://github.com/a/b/releases/download/v1/a"}}]}}]"#, name);
+            assert!(pick_release_asset(raw.as_bytes(), "clock", TargetArch::Aarch64).unwrap().is_none(), "{name}");
+        }
+        for flag in ["draft", "prerelease"] {
+            let raw = format!(r#"[{{"{}":true,"assets":[{{"name":"clock-aarch64.elf","size":120,"browser_download_url":"https://github.com/a/b/releases/download/v1/a"}}]}}]"#, flag);
+            assert!(pick_release_asset(raw.as_bytes(), "clock", TargetArch::Aarch64).unwrap().is_none());
+        }
+    }
+
+    #[test]
     fn normalizes_github_urls_and_rejects_bad_paths() {
         assert_eq!(normalize_repo("owner/repo"), Some("owner/repo".into()));
         assert_eq!(normalize_repo("github.com/owner/repo/"), Some("owner/repo".into()));
@@ -1727,6 +1828,47 @@ mod tests {
         assert_eq!(derive_pkg_id("x/store", "store"), None);
         assert_eq!(derive_pkg_id("x/python", "python"), None);
         assert_eq!(derive_pkg_id("x/agent", "agent"), None);
+    }
+
+    #[test]
+    fn invalid_listings_do_not_hide_a_valid_neighbor() {
+        let rows = r#"[
+            {"full_name":"missing-owner"},
+            {"full_name":"demo/a/b","name":"a"},
+            {"full_name":"demo/notes","owner":{"login":"someone-else"}},
+            {"full_name":"demo/notes","name":"different"},
+            {"full_name":"demo/notes","name":123},
+            {"full_name":"demo/clock","name":"clock"}
+        ]"#;
+        let search = format!(r#"{{"items":{rows}}}"#);
+        for repos in [parse_search_json(search.as_bytes()).unwrap(), decode_cache(rows)] {
+            assert_eq!(repos.len(), 1);
+            assert_eq!(repos[0].full_name, "demo/clock");
+        }
+        assert!(decode_cache(r#"[{"full_name":"demo/clock","pkg_id":"other"}]"#).is_empty());
+    }
+
+    #[test]
+    fn invalid_release_entries_do_not_mask_an_installable_asset() {
+        let releases = br#"[
+            {"assets":[
+                {"name":"clock-aarch64.vbdl","size":1.5,"browser_download_url":"https://example.com/bad.vbdl"},
+                {"name":"clock-aarch64.elf","size":120,"browser_download_url":"missing-scheme"},
+                {"name":"clock-aarch64.elf","size":120,"browser_download_url":"https://example.com/bad\nlink"},
+                {"name":"clock-aarch64.elf","size":120,"browser_download_url":"https:///empty-host"}
+            ]},
+            {"assets":[{"name":"clock-aarch64.elf","size":256,"browser_download_url":"https://example.com/clock.elf"}]}
+        ]"#;
+        let asset = pick_release_asset(releases, "clock", TargetArch::Aarch64).unwrap().unwrap();
+        assert_eq!(asset.url, "https://example.com/clock.elf");
+    }
+
+    #[test]
+    fn incomplete_or_trailing_metadata_is_rejected() {
+        for bad in [b"{".as_slice(), br#"{"items":[]} extra"#] {
+            assert!(parse_search_json(bad).is_err());
+        }
+        assert!(pick_release_asset(b"[]oops", "clock", TargetArch::Aarch64).is_err());
     }
 
     #[test]

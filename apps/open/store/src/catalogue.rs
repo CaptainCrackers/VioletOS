@@ -204,6 +204,14 @@ pub fn build_with_remote(home: &str, manifests: &str, remote: &[RemoteRepo]) -> 
     build_with_state(home, manifests, "", remote)
 }
 
+/// Only installed apps and release-verified remote repositories belong in the live Store.
+pub fn build_installable(home: &str, manifests: &str, installed: &str, remote: &[RemoteRepo]) -> Vec<Entry> {
+    build_with_state(home, manifests, installed, remote).into_iter().filter(|entry| {
+        entry.installed || entry.from.as_deref().and_then(github::normalize_repo)
+            .is_some_and(|repo| remote.iter().any(|r| r.full_name.eq_ignore_ascii_case(&repo)))
+    }).collect()
+}
+
 /// Build the Store catalogue including `APPSTORE` installed byte sizes (`violet::sys("installed")`)
 /// so removable Store/Agent-installed apps are distinguished from built-in image apps.
 pub fn build_with_state(home: &str, manifests: &str, installed: &str, remote: &[RemoteRepo]) -> Vec<Entry> {
@@ -471,6 +479,16 @@ mod tests {
 
     const HOME: &str = "home\tHome\nstore\tStore\nladybird\tLadybird\nmusic\tMusic\nmoonlander\tMoon Lander\n.free\tx\nbad name\tBad\n";
     const MANIFESTS: &str = "@ladybird\n# a remark\ncaps: net\n@music\ncaps: net audio-out\ntmp: .locomo\n@notes\ncaps:\n";
+
+    #[test]
+    fn live_store_keeps_local_apps_without_offering_unreleased_curated_projects() {
+        let all = build_installable(HOME, MANIFESTS, "", &[]);
+        assert!(all.iter().all(|entry| entry.installed));
+        for id in ["ladybird", "music", "moonlander"] {
+            assert!(all.iter().any(|entry| entry.id == id), "{id}");
+        }
+        assert!(!all.iter().any(|entry| entry.id == "skybreak"));
+    }
 
     #[test]
     fn the_catalogue_is_the_designs_in_its_order_then_what_is_here() {
