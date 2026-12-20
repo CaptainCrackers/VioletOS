@@ -1304,7 +1304,7 @@ enum CapabilityCatalog {
                 properties: [
                     "name": .string(description: "App package name (1..12 of a-z, 0-9, _, -)", pattern: "^[a-z0-9_-]{1,12}$"),
                     "title": .string(description: "Optional display title"),
-                    "language": .string(description: "Optional language hint (python or rust)", enumValues: ["python", "rust"]),
+                    "language": .string(description: "Optional language hint (python, rust or c)", enumValues: ["python", "rust", "c"]),
                     "workspacePath": .string(description: "Optional managed workspace path"),
                     "phoneKey": .string(description: "Optional target emulator phone key"),
                 ],
