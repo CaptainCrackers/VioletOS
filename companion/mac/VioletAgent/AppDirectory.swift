@@ -40,18 +40,7 @@ struct DirectoryApp: Identifiable, Equatable, Codable, Sendable {
 enum AppDirectory {
     static let search = URL(string: "https://api.github.com/search/repositories?q=topic:violetos&sort=stars&order=desc&per_page=100")!
 
-    enum Category: String, CaseIterable, Identifiable {
-        case all, tools, media, builtIn
-        var id: String { rawValue }
-        var name: String {
-            switch self {
-            case .all: return "All"
-            case .tools: return "Tools"
-            case .media: return "Media"
-            case .builtIn: return "Built in"
-            }
-        }
-    }
+
 
     // MARK: the phone Store's naming rules
 
@@ -223,18 +212,12 @@ enum AppDirectory {
         return apps.first(where: pictured) ?? apps.first
     }
 
-    /// The Apps page's list for a category: shared apps in GitHub's order, then the built-in ones, without
+    /// The Apps page's list: shared apps in GitHub's order, then the built-in ones, without
     /// the featured app, and without games. A shared app that Violet already comes with is shown once, as built in.
-    static func listing(shared: [DirectoryApp], builtIn: [DirectoryApp], category: Category,
+    static func listing(shared: [DirectoryApp], builtIn: [DirectoryApp],
                         featured: DirectoryApp? = nil) -> [DirectoryApp] {
-        var apps = Self.shared(shared, builtIn: builtIn, games: false)
+        let apps = Self.shared(shared, builtIn: builtIn, games: false)
             .filter { $0.id != featured?.id } + builtIn.filter { $0.kind != .games }
-        switch category {
-        case .all: break
-        case .tools: apps.removeAll { $0.kind != .tools }
-        case .media: apps.removeAll { $0.kind != .media }
-        case .builtIn: apps.removeAll { !$0.builtIn }
-        }
         return apps
     }
 

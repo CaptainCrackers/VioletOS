@@ -336,7 +336,6 @@ struct AppsPage: View {
         var create = false
     }
     @State private var studioRequest: StudioRequest?
-    @State private var category: AppDirectory.Category = .all
     @State private var showingAllMine = false
     @State private var shownApp: DirectoryApp?
     @State private var shownMine: BuilderSummary?
@@ -553,20 +552,11 @@ struct AppsPage: View {
     // MARK: from everyone
 
     @ViewBuilder private var everyone: some View {
-        let apps = AppDirectory.listing(shared: directory.apps, builtIn: Self.builtIn, category: category, featured: featured)
+        let apps = AppDirectory.listing(shared: directory.apps, builtIn: Self.builtIn, featured: featured)
         VStack(alignment: .leading, spacing: 0) {
             Text("From everyone").font(Violet.text(15).weight(.medium)).foregroundStyle(Violet.ink)
                 .accessibilityAddTraits(.isHeader)
                 .padding(.bottom, Phi.s13)
-            HStack(spacing: Phi.s8) {
-                ForEach(AppDirectory.Category.allCases) { item in
-                    Button(item.name) { category = item }
-                        .buttonStyle(Chip(chosen: category == item))
-                        .accessibilityAddTraits(category == item ? .isSelected : [])
-                        .accessibilityIdentifier("apps.category.\(item.rawValue)")
-                }
-            }
-            .padding(.bottom, Phi.s13)
             if case .failed(let message) = directory.status {
                 HStack(spacing: Phi.s13) {
                     Text(message).font(Violet.text(12)).foregroundStyle(Violet.inkSoft).fixedSize(horizontal: false, vertical: true)
