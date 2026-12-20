@@ -19,6 +19,7 @@ A red job shows the failing test in its log. Fix it and push again.
 
 ## What makes a pull request quick to merge
 
+- Say why. The pull request form asks what, why and how you checked it; the why is what a reviewer reads first.
 - One change per pull request. If it depends on another pull request, name it in the description.
 - A test for new behavior: a few lines in [tests/integration](tests/integration/README.md), which run in milliseconds. [README](README.md#testing) says what belongs in QEMU instead.
 - For anything visible, a screenshot or recording from the emulator.
