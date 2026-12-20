@@ -110,6 +110,8 @@ private struct GameHero: View {
     let act: () -> Void
     /// the column (700 less its insets) over φ²
     private static let height: CGFloat = 254
+    /// with a film the card is taller by φ, so the film is seen whole
+    private func height(filmed: Bool) -> CGFloat { filmed ? 411 : Self.height }
 
     var body: some View {
         let shots = DirectoryArt.shots(for: app.package)
@@ -137,27 +139,26 @@ private struct GameHero: View {
             if shots.isEmpty {
                 AppMark(package: app.package, size: 144).frame(width: 254).frame(maxHeight: .infinity)
             } else {
+                // a film of the game being played stands large, one still beside it; without a film, three stills
                 HStack(alignment: .top, spacing: Phi.s13) {
-                    ForEach(Array(shots.prefix(3).enumerated()), id: \.offset) { i, shot in
-                        // the middle screen plays the game where the page has a film of it
-                        Group {
-                            if i == 1, let clip = DirectoryArt.clip(for: app.package) {
-                                ClipView(url: clip).aspectRatio(shot.size.width / shot.size.height, contentMode: .fit)
-                                    .frame(width: 109)
-                                    .clipShape(RoundedRectangle(cornerRadius: Phi.s13, style: .continuous))
-                                    .accessibilityHidden(true)
-                            } else {
-                                ShotView(image: shot, width: 109)
-                            }
+                    if let clip = DirectoryArt.clip(for: app.package), let first = shots.first {
+                        ClipView(url: clip).aspectRatio(first.size.width / first.size.height, contentMode: .fit)
+                            .frame(width: 165)
+                            .clipShape(RoundedRectangle(cornerRadius: Phi.s13, style: .continuous))
+                            .padding(.top, Phi.s21)
+                            .accessibilityHidden(true)
+                        ShotView(image: first, width: 109).padding(.top, Phi.s55)
+                    } else {
+                        ForEach(Array(shots.prefix(3).enumerated()), id: \.offset) { i, shot in
+                            ShotView(image: shot, width: 109).padding(.top, i == 1 ? Phi.s21 : Phi.s34)
                         }
-                        .padding(.top, i == 1 ? Phi.s21 : Phi.s34)
                     }
                 }
-                .frame(height: Self.height, alignment: .top)
+                .frame(height: height(filmed: DirectoryArt.clip(for: app.package) != nil), alignment: .top)
                 .padding(.horizontal, Phi.s34)
             }
         }
-        .frame(minHeight: Self.height)
+        .frame(minHeight: height(filmed: !shots.isEmpty && DirectoryArt.clip(for: app.package) != nil))
         .background {
             ZStack {
                 GamesPage.tile
