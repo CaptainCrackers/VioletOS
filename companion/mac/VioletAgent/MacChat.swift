@@ -1823,6 +1823,13 @@ final class MacChat: ObservableObject {
     /// so only the handset part of the decision is acted on, once per app and turn: with a handset paired each gets
     /// a card, which installs it there (the Mac's switch is on, or it was asked on the handset) or asks whether to.
     /// With no handset nothing is added: the words of the turn say what was done.
+    static func toolSourceWorkspace(name: String, authored: URL?, installed: URL) -> URL {
+        if let authored, ["python/\(name)/main.py", "apps/\(name)/Cargo.toml"].contains(where: {
+            FileManager.default.fileExists(atPath: authored.appendingPathComponent($0).path)
+        }) { return authored }
+        return installed
+    }
+
     func placeToolBuilds() {
         let apps = turnApps.sorted()
         turnApps.removeAll()
@@ -1834,7 +1841,8 @@ final class MacChat: ObservableObject {
             guard to.handset != nil || (turnAsker == .mac && places.handsetPaired()) else { continue }
             _ = ensureChat()
             var b = MacBuild(id: UUID().uuidString, jobID: UUID(), title: name.prefix(1).uppercased() + name.dropFirst(),
-                             brief: "", started: Date(), folder: workspace)
+                             brief: "", started: Date(), folder: Self.toolSourceWorkspace(name: name,
+                                authored: AppDelegate.shared.effectiveLocalRepo ?? Emulator.shared.osWorkspaceURL, installed: workspace))
             b.ended = Date()
             b.detail = ""
             b.status = .done
@@ -1995,7 +2003,7 @@ final class MacChat: ObservableObject {
         let built = b.builtBinary ?? b.folder.appendingPathComponent("target/python/\(b.name)")
         return ChatFile.Card(id: b.id, title: b.title, name: b.name, stage: stage(b), asked: b.asker.saved,
                              mission: b.previewOnly, system: false, preview: b.preview, handset: b.handset, words: words,
-                             at: b.started, folder: (b.installFolder ?? b.folder).path, built: built.path, brief: b.brief,
+                             at: b.started, folder: b.folder.path, built: built.path, brief: b.brief,
                              replaces: b.replaces)
     }
 
@@ -2250,6 +2258,7 @@ final class MacChat: ObservableObject {
                                   canStop: false, retryLabel: BuildCardActions.retries(c) ? "try again" : nil)
         card.installed = c.stage == "installed"
         card.appName = c.name.isEmpty ? nil : c.name
+        card.sourceWorkspace = c.folder.map { URL(fileURLWithPath: $0) }
         card.deviceID = c.asked == "mac" ? nil : c.asked
         card.previewOnly = c.mission
         card.chat = chat
@@ -2322,6 +2331,7 @@ final class MacChat: ObservableObject {
                 card.placeKeys = BuildPlace.keys(place).map(\.rawValue)
             }
             card.appName = b.name
+            card.sourceWorkspace = b.folder
             card.macPlan = true
             card.deviceID = b.phoneKey
             card.previewOnly = b.previewOnly

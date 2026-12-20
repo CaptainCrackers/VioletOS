@@ -145,7 +145,7 @@ struct BuilderSummary: Identifiable, Equatable {
                     }
                 }
                 return BuilderSummary(id: id, build: card, isOfflineCached: snapshot.isOfflineCached && matchedApp != nil,
-                                      tries: standing[id]?.tries ?? 1, stands: standing[id]?.ids ?? [id], sourceWorkspace: workspace)
+                                      tries: standing[id]?.tries ?? 1, stands: standing[id]?.ids ?? [id], sourceWorkspace: card.sourceWorkspace ?? workspace)
             case .installed(let app, let file):
                 let card = BuildCardState(
                     title: PhoneAppCatalog.displayLabel(for: app),
@@ -163,7 +163,7 @@ struct BuilderSummary: Identifiable, Equatable {
                     file: file,
                     deviceID: inventory.deviceID
                 )
-                return BuilderSummary(id: entry.id, build: card, isOfflineCached: snapshot.isOfflineCached, sourceWorkspace: workspace)
+                return BuilderSummary(id: entry.id, build: card, isOfflineCached: snapshot.isOfflineCached, sourceWorkspace: card.sourceWorkspace ?? workspace)
             }
         }
         return (builders, snapshot)
@@ -254,7 +254,7 @@ struct BuilderSummary: Identifiable, Equatable {
                     rawID: rawID,
                     tries: standing[rawID]?.tries ?? 1,
                     stands: standing[rawID]?.ids ?? [rawID],
-                    sourceWorkspace: workspace
+                    sourceWorkspace: card.sourceWorkspace ?? workspace
                 ))
             case .installed(let app, let file):
                 let card = BuildCardState(
@@ -273,7 +273,7 @@ struct BuilderSummary: Identifiable, Equatable {
                     isOfflineCached: item.isOfflineCached,
                     origin: item.origin,
                     canOpen: item.canOpen,
-                    rawID: item.rawEntryID, sourceWorkspace: workspace
+                    rawID: item.rawEntryID, sourceWorkspace: card.sourceWorkspace ?? workspace
                 ))
             }
         }

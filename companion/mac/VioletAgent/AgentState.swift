@@ -132,6 +132,8 @@ struct BuildCardState: Equatable {
     var macPlan = false
     /// the app as one installable file, when the Mac built it: what "Share with a friend" sends
     var file: URL?
+    /// The workspace containing source, independent of the installed artifact.
+    var sourceWorkspace: URL? = nil
     /// the paired phone key this build belongs to, if scoped to a specific device
     var deviceID: String? = nil
     /// an app (false: something else the agent did on the phone: it has its card in the chat and no page)

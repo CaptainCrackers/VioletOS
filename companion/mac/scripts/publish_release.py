@@ -65,7 +65,7 @@ def publish(workspace, name, namespace, repository, gh=None):
         filename = name + '-violet-aarch64.elf'
         notes = 'Native AArch64 VioletOS app.'
     # The exact release bytes pass the ordinary Preview install/launch path before upload.
-    support = root.parents[2] if root.parent.parent.name == 'phones' else None
+    support = Path(os.environ['VIOLET_AGENT_SUPPORT_DIR']).resolve() if os.environ.get('VIOLET_AGENT_SUPPORT_DIR') else (root.parents[2] if root.parent.parent.name == 'phones' else None)
     if support is None:
         raise ValueError('Open this project in Violet Preview before publishing.')
     ctl = [sys.executable, str(tools/'violet_emu.py'), 'ctl', '--support-dir', str(support)]

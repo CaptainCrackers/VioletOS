@@ -45,6 +45,17 @@ enum MacChatHost {
     private static let sol = "gpt-6.2-sol", terra = "gpt-6.1-terra"
 
     static func main() throws {
+        let sources = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let authored = sources.appendingPathComponent("authored")
+        let installed = sources.appendingPathComponent("installed")
+        try FileManager.default.createDirectory(at: authored.appendingPathComponent("python/test"), withIntermediateDirectories: true)
+        try Data("print(1)".utf8).write(to: authored.appendingPathComponent("python/test/main.py"))
+        same(MacChat.toolSourceWorkspace(name: "test", authored: authored, installed: installed), authored,
+             "tool build retains authored Python source even when installed elsewhere")
+        same(MacChat.toolSourceWorkspace(name: "other", authored: authored, installed: installed), installed,
+             "unrelated source is never selected")
+        try FileManager.default.removeItem(at: sources)
+
         if CommandLine.arguments.contains("app-server") { return serve() }
         // the fake Codex: `codex debug models` (CodexDirectTools) answers at once with no catalog
         if CommandLine.arguments.dropFirst().first == "debug" { exit(1) }

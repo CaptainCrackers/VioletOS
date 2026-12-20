@@ -74,6 +74,7 @@ protocol GitHubCLI {
 /// gh as a child of the app: nothing to type into, no colour, and what it prints read as it comes.
 struct GitHubCLIProcess: GitHubCLI {
     let path: String
+    var support: () -> URL? = { nil }
     var environment = ProcessInfo.processInfo.environment
 
     private final class Run: GitHubRun {
@@ -370,6 +371,7 @@ struct GitHubShareScript: GitHubSharing {
     let gh: String?
     /// the Python that runs it, asked for when an app is shared: the app's own when it has one
     var python: () -> String = { "/usr/bin/python3" }
+    var support: () -> URL? = { nil }
     var environment = ProcessInfo.processInfo.environment
     /// whether Apple's developer tools are installed. Without them /usr/bin/python3 is a stub that only puts up the
     /// system's offer to install them, so it is not started (share.py checks the same for git)
@@ -410,6 +412,7 @@ struct GitHubShareScript: GitHubSharing {
         process.currentDirectoryURL = directory()
         var environment = environment
         environment["VIOLET_GH_BIN"] = gh
+        if let support = support() { environment["VIOLET_AGENT_SUPPORT_DIR"] = support.path }
         process.environment = environment
         let pipe = Pipe()
         process.standardInput = FileHandle.nullDevice

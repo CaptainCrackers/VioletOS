@@ -22,7 +22,8 @@ extension GitHubShareScript {
 extension GitHubShares {
     static let shared = GitHubShares(
         sharer: GitHubShareScript(directory: GitHubShareScript.inApp, gh: AgentSetupTool.githubCLI,
-                                  python: { HermeticToolchain.shared.python() ?? "/usr/bin/python3" }),
+                                  python: { HermeticToolchain.shared.python() ?? "/usr/bin/python3" },
+                                  support: { AppDelegate.shared.support }),
         account: .shared)
 
     /// "Share to the Store" on a build: puts the question for that app. The workspace and the repository's name are
@@ -31,7 +32,7 @@ extension GitHubShares {
         let host = AppDelegate.shared
         let tenant = build.deviceID.flatMap { host.tenants[$0] } ?? (build.deviceID == nil ? host.emulatorTenant : nil)
         var request = GitHubShareRequest(id: Self.key(device: build.deviceID, app: build.appName ?? build.title),
-                                         title: build.name, appName: build.appName, workspace: workspace ?? tenant?.workspace)
+                                         title: build.name, appName: build.appName, workspace: build.sourceWorkspace ?? workspace ?? tenant?.workspace)
         if let phone = tenant?.phone {
             request.namespace = phone.key == host.legacyWorkspaceOwner ? "" : String(phone.key.prefix(12))
             if phone.allowPublishing == false { request.blocked = GitHubWords.sharingOff }

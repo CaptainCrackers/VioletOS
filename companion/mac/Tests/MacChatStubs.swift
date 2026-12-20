@@ -89,6 +89,7 @@ enum AppBuildDeployPipeline {
     static func syncBuiltAppToWorkspace(name: String, from: URL, to: URL, builtBinaryURL: URL?) async throws -> Synced { Synced(binaryURL: from) }
 }
 struct BuildCardState {
+    var sourceWorkspace: URL? = nil
     enum Status { case queued, running, done, failed, stopped }
     var title: String, status: Status, position: Double, detail: String, steps: [String]
     var seconds: Double?, started: Date?, canStop = false, retryLabel: String?
