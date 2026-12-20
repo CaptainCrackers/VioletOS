@@ -67,6 +67,9 @@ COMPANION_SCRIPTS = (
 # Minimal build & relay & USB tools + hermetic-toolchain build helpers (all required)
 REQUIRED_FILES = (
     "tools/agent_build.py",
+    "tools/roadkill_build.py",
+    "tools/roadkill-renderer/renderer.a.gz",
+    "tools/roadkill-renderer/renderer.a.sha256",
     "tools/build_initfs.py",
     "tools/violet_build_cas.py",
     "tools/plain_path.py",
@@ -101,6 +104,7 @@ OPTIONAL_FILES = (
 
 # (source tree, skip-dir set) — every tree is required.
 REQUIRED_TREES = (
+    ("companion/mac/mod-sources", SOURCE_SKIP_DIRS),
     ("companion/mac/voice", SKIP_DIRS),
     ("companion/mac/violet_builder", SKIP_DIRS),
     ("tools/agent-workspace", SKIP_DIRS),

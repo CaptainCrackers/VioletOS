@@ -391,6 +391,17 @@ def build_c_app(work, name):
         raise SystemExit("C builds need the shipped clang, musl sysroot and compiler builtins")
     rustc = env["RUSTC"]
     target = build_initfs.ARCHES[arch]["target"]
+    # Compile only reviewed source names. Never invoke the downloaded build.py.
+    sources = [app / "phone.c"]
+    flags = ["-ffast-math"]
+    vendor = app / "vendor"
+    if (vendor / "quickjs/quickjs.c").is_file() and (vendor / "zlib/inflate.c").is_file():
+        flags = ["-ffp-contract=fast", "-ffreestanding", "-D_GNU_SOURCE",
+                 '-DCONFIG_VERSION="2026-06-04"', "-Ivendor/compat", "-Ivendor/quickjs", "-Ivendor/zlib"]
+        sources += [vendor / "quickjs" / (unit + ".c") for unit in
+                    ("quickjs", "dtoa", "libregexp", "libunicode", "cutils")]
+        sources += [vendor / "zlib" / (unit + ".c") for unit in
+                    ("adler32", "crc32", "inffast", "inflate", "inftrees", "uncompr", "zutil")]
     commands = [
         [rustc, "--edition=2021", "--crate-type=lib", "--emit=obj", "-C", "opt-level=2",
          "-C", "panic=abort", "-C", "relocation-model=pic", "-C", "codegen-units=1",
@@ -398,9 +409,9 @@ def build_c_app(work, name):
         [clang, *build_initfs.ARCHES[arch]["c_flags"], "--sysroot=" + str(sysroot),
          "-isystem", sysroot / "include", "-fPIE", "-static-pie", "-nostdlib",
          "-Wl,-z,text,-z,relro,-z,max-page-size=65536,-s", "-fuse-ld=lld",
-         "-B" + str(clang.parent), "-O3", "-ffast-math", "-fno-math-errno",
+         "-B" + str(clang.parent), "-O3", *flags, "-fno-math-errno",
          "-fno-strict-aliasing", "-fwrapv", "-ffile-prefix-map=" + str(app) + "=/app",
-         sysroot / "lib/rcrt1.o", sysroot / "lib/crti.o", seal, app / "phone.c",
+         sysroot / "lib/rcrt1.o", sysroot / "lib/crti.o", seal, *sources,
          "-L" + str(sysroot / "lib"), "-lm", "-lc", builtins, sysroot / "lib/crtn.o", "-o", out],
     ]
     for command in commands:
@@ -419,6 +430,52 @@ def build_c_app(work, name):
     return 0
 
 
+def build_roadkill_app(work, name):
+    import roadkill_build
+    import elf_check
+    start = time.monotonic()
+    app = work / "apps" / name
+    if app.is_symlink() or any(p.is_symlink() for p in app.rglob("*")):
+        raise SystemExit("Roadkill source must contain regular files and folders")
+    if build_initfs.arch_of() != "aarch64":
+        raise SystemExit("Roadkill requires AArch64")
+    clang = tc.find_llvm_bin("clang", repo=ROOT)
+    if clang is None:
+        raise SystemExit("Roadkill needs the shipped LLVM toolchain")
+    toolchain = Path(clang).parent.parent
+    out = work / "target/roadkill" / name
+    elf = roadkill_build.build(app, out, toolchain, ROOT / "tools/roadkill-renderer/renderer.a")
+    info = elf_check.inspect(elf.read_bytes())
+    if info is None or elf_check.problems(info) or not info["pie"]:
+        raise SystemExit("Roadkill output failed the VioletOS loader check")
+    artifact = work / "target/agent-out" / name
+    artifact.parent.mkdir(parents=True, exist_ok=True)
+    artifact.write_bytes(with_manifest(app, elf.read_bytes()))
+    print(json.dumps({"ok": True, "name": name, "title": (app / "app.txt").read_text().strip() if (app / "app.txt").is_file() else name,
+                      "path": str(artifact), "bytes": artifact.stat().st_size,
+                      "seconds": round(time.monotonic()-start,1), "arch":"aarch64"}))
+    return 0
+
+
+def seed_trusted_registry_lock(work):
+    """Retain audited registry locks needed by the shipped offline cache, including yanked versions."""
+    trusted = ROOT / "apps/Cargo.lock"
+    if not trusted.is_file():
+        return
+    lock = work / "Cargo.lock"
+    text = lock.read_text() if lock.is_file() else "version = 4\n"
+    def key(block):
+        name = re.search(r'^name = "([^"]+)"', block, re.M)
+        version = re.search(r'^version = "([^"]+)"', block, re.M)
+        return (name.group(1), version.group(1)) if name and version else None
+    existing = {key(b) for b in text.split("[[package]]")}
+    for block in trusted.read_text().split("[[package]]")[1:]:
+        if 'source = "registry+' in block and key(block) not in existing:
+            text += "\n[[package]]" + block
+            existing.add(key(block))
+    lock.write_text(text)
+
+
 def build(work, name):
     # runtime/open/appstore.rs NEW_NAME: /data/NAME.KEY must fit Storage's 16 characters.
     if not re.fullmatch(r"[a-z0-9_-]{1,12}", name):
@@ -428,6 +485,7 @@ def build(work, name):
     is_python = (python_app / "main.py").is_file()
     is_rust = (rust_app / "Cargo.toml").is_file()
     is_c = (rust_app / "phone.c").is_file()
+    is_roadkill = (rust_app / "game.js").is_file() and (rust_app / "platform-render.js").is_file() and (rust_app / "quickjs/quickjs.c").is_file()
     if sum((is_python, is_rust, is_c)) > 1:
         raise SystemExit("keep only one language and one entry point per app")
     if is_python and is_rust:
@@ -438,12 +496,15 @@ def build(work, name):
             candidate = app / filename
             if candidate.is_file() and re.search(r"^\s*caps\s*:", candidate.read_text(), re.MULTILINE):
                 raise SystemExit(f"Put the app capabilities in {app / build_initfs.MANIFEST} before building; {filename} is ignored.")
+    if is_roadkill:
+        return build_roadkill_app(work, name)
     if is_python:
         return build_python(work, name)
     if is_c:
         return build_c_app(work, name)
     if not is_rust:
         raise SystemExit(f"no app at {app} (make python/{name}/main.py, or apps/{name}/Cargo.toml and src/main.rs)")
+    seed_trusted_registry_lock(work)
     cargo, env, arch = environment(work, target_flags=True)
     if (url := endpoint_url(work, app, name)) is not None:
         env["VIOLET_APP_BASE_URL"] = url

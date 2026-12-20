@@ -58,11 +58,9 @@ final class MacLiveVoice: LiveVoice {
             key.show(progress)
         } else if models.speechFailed {
             key.show(.unavailable)
-        } else if models.speech == .starting || (models.speech == .off && key.availability.busy &&
-            !phases.isEmpty && phases.allSatisfy(\.isTerminalReady)) {
-            key.show(.warming)
-        } else if !models.speechLoaded {
-            key.show(.off)
+        } else if let state = VoiceChat.Availability.speechRuntime(
+            starting: models.speech == .starting, loaded: models.speechLoaded) {
+            key.show(state)
         } else if host.macChatAnswersLocally && !models.inklingReady {
             key.show(models.inklingStarting ? .warming : .off)
         } else if let w = warm, w.matches(host) {

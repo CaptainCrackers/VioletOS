@@ -39,20 +39,94 @@ enum GitHubApps {
     static func fetch(_ raw: String, workspace: URL, sourceHelper: URL, modPackage: String? = nil, destination: ((URL) -> Void)? = nil) async -> (ok: Bool, text: String) {
         guard let repo = repoName(raw) else { return (false, "Give the repository as OWNER/REPO.") }
         do {
-            // Audited export of Violet-Apps/native/madmax. Keep the normal archive limits.
+            var downloadRepo = repo
             let ref: String
             let about: String
-            if repo.lowercased() == "leanderlorenzo/violet-apps", modPackage == "madmax" {
+            // Use the standalone source for the exact catalog pair only. The default
+            // branches also contain stream clients or an entire game collection.
+            switch (repo.lowercased(), modPackage ?? "") {
+            case ("wonderdawg/violetos-windowseat", "windowseat"),
+                 ("wonderdawg/violetos-metro", "metro"),
+                 ("wonderdawg/violetos-inkwater", "inkwater"),
+                 ("wonderdawg/violetos-watercolor", "watercolor"):
+                let source = sourceHelper.deletingLastPathComponent().deletingLastPathComponent()
+                    .appendingPathComponent("mod-sources").appendingPathComponent(modPackage ?? "")
+                guard FileManager.default.fileExists(atPath: source.appendingPathComponent("src/main.rs").path)
+                    else { return (false, "Bundled Mod source is missing.") }
+                destination?(source)
+                return (true, "Standalone source available.")
+            case ("nskpaun/sketch", "sketch"):
+                ref = "d4de62f970ab648200460c5491aa443c910387cf"
+                about = " (standalone Sketch)"
+            case ("leanderlorenzo/violet-apps", "madmax"):
                 ref = "02f5a925bba454b5dbf84bab382e289ec078d6be"
                 about = " (native MAD MAX preview)"
-            } else {
+            case ("leanderlorenzo/violet-apps", "roadkill"):
+                ref = "feed9cb87877f424f0f3e4992412d3e6ff92b653"
+                about = " (standalone Roadkill)"
+            case ("leanderlorenzo/violet-apps", "mulholland"),
+                 ("leanderlorenzo/violetos-mulholland-drive", "mulholland"):
+                downloadRepo = "Leanderlorenzo/Violet-Apps"
+                ref = "920a253dd646a62f13549556189fb6a0d2548d53"
+                about = " (experimental native Mulholland Drive)"
+            case ("leanderlorenzo/violetos-synth", "synth"):
+                ref = "4807ae8baed6c263b2409874d7de5c5424d5180e"
+                about = " (standalone Synth)"
+            case ("leanderlorenzo/violetos-scanner", "scanner"):
+                ref = "22ab9af94fe5ff0c16ae60bd47ff1dc3f0447369"
+                about = " (standalone Scanner)"
+            case ("leanderlorenzo/violetos-arrakis", "arrakis"):
+                ref = "a56b68a1c2152aed5383ead8b9386f2c2b508e1f"
+                about = ""
+            case ("conprogramming/violet-converter", "converter"):
+                ref = "56aee200e1b7f9f948c94b3f79c6a87a5db4fe9d"
+                about = ""
+            case ("leanderlorenzo/violetos-dead-air", "dead-air"):
+                ref = "120e9eea608c7ccc19c0e7645f6819f8b8be6b58"
+                about = ""
+            case ("leanderlorenzo/violetos-dead-west", "dead-west"):
+                ref = "cb8d3b2ad1eea83e6e4c3e02409cc64209859106"
+                about = ""
+            case ("wonderdawg/violetos-hypernova", "hypernova"):
+                ref = "00209768f78d0d991b18b9545fbb814899ffa247"
+                about = ""
+            case ("wonderdawg/violetos-meld", "meld"):
+                ref = "3c6e91c818565a7d663de1c6160393bf542cb89e"
+                about = ""
+            case ("wonderdawg/violetos-moonlander", "moonlander"):
+                ref = "f2c3b362518d2ef4d3852e431fea484cd632bd06"
+                about = ""
+            case ("leanderlorenzo/violetos-night-shift", "night-shift"):
+                ref = "043ebb10a12a7ca0871b7dc1d6f71ce8046618fa"
+                about = ""
+            case ("wonderdawg/violetos-pluck", "pluck"):
+                ref = "2a8cdbbeaf4b8b69ae850750d9a464ba3c327919"
+                about = ""
+            case ("leanderlorenzo/violetos-sandwake", "sandwake"):
+                ref = "f3128ea2384ef7cf3bbb5d6df3ab6505eac73666"
+                about = ""
+            case ("leanderlorenzo/violetos-sunslip", "sunslip"):
+                ref = "5743664f8632e1302d1d02a2fd485498ca7cfb3c"
+                about = ""
+            case ("leanderlorenzo/violetos-typewriter", "typewriter"):
+                ref = "4973bf9a03453118570a51cae3a2c904ef3f253d"
+                about = ""
+            default:
                 var req = URLRequest(url: URL(string: "https://api.github.com/repos/\(repo)")!)
                 req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
                 req.setValue("violet-agent", forHTTPHeaderField: "User-Agent")
                 let (meta, resp) = try await URLSession.shared.data(for: req)
-                guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                let response = resp as? HTTPURLResponse
+                if response?.statusCode == 429 || (response?.statusCode == 403 &&
+                    response?.value(forHTTPHeaderField: "X-RateLimit-Remaining") == "0") {
+                    return (false, "GitHub’s request limit was reached. Try again later.")
+                }
+                if response?.statusCode == 404 {
+                    return (false, "GitHub couldn’t find a public repository at \(repo).")
+                }
+                guard response?.statusCode == 200,
                       let info = try JSONSerialization.jsonObject(with: meta) as? [String: Any] else {
-                    return (false, "GitHub has no public repository \(repo).")
+                    return (false, "GitHub couldn’t verify \(repo). Try again later.")
                 }
                 guard (info["full_name"] as? String)?.lowercased() == repo.lowercased() else {
                     return (false, "GitHub redirected this listing to a different repository.")
@@ -65,7 +139,7 @@ enum GitHubApps {
                 ref = "refs/heads/\(branch)"
                 about = (info["description"] as? String).map { " (\($0))" } ?? ""
             }
-            var tarReq = URLRequest(url: URL(string: "https://codeload.github.com/\(repo)/tar.gz/\(ref)")!)
+            var tarReq = URLRequest(url: URL(string: "https://codeload.github.com/\(downloadRepo)/tar.gz/\(ref)")!)
             tarReq.setValue("violet-agent", forHTTPHeaderField: "User-Agent")
             let (tgz, tarResp) = try await URLSession.shared.data(for: tarReq)
             guard (tarResp as? HTTPURLResponse)?.statusCode == 200, !tgz.isEmpty, tgz.count < 32 << 20 else {

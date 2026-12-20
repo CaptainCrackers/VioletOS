@@ -87,6 +87,12 @@ final class VoiceChat: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
             return nil
         }
 
+        /// A previous transfer or warm-up label cannot keep an explicitly stopped model busy.
+        static func speechRuntime(starting: Bool, loaded: Bool) -> Self? {
+            if starting { return .warming }
+            return loaded ? nil : .off
+        }
+
         var busy: Bool {
             switch self {
             case .preparing, .downloading, .installing, .warming: return true

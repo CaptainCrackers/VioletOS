@@ -1456,6 +1456,15 @@ enum MacChatHost {
                      active: Bool = true, queued: Bool = false) -> Availability? {
             Availability.installation(previous: previous, active: active, queued: queued, phases: phases)
         }
+        for previous in Availability.allCases {
+            voice.show(previous)
+            same(Availability.speechRuntime(starting: false, loaded: false), .off,
+                 "stopped speech clears previous " + String(describing: previous))
+            same(Availability.speechRuntime(starting: true, loaded: false), .warming,
+                 "actual speech startup stays warming")
+        }
+        same(Availability.speechRuntime(starting: false, loaded: true), nil,
+             "loaded speech proceeds to voice server readiness")
         same(install(.off, [], active: false, queued: true), .queued, "queued voice waits for the current installer")
         same(install(.queued, [.preparing]), .preparing, "first preparation names setup")
         same(install(.preparing, [.installing]), .preparing, "environment setup stays preparation before model download")

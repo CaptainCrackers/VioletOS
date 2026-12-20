@@ -34,6 +34,30 @@ enum ModSource {
                 try fm.copyItem(at: file, to: out)
             } else { throw CocoaError(.fileReadNoPermission) }
         }
+        // A few built-ins share small Rust modules. Keep those modules inside the derivative.
+        let sharedPattern = try NSRegularExpression(pattern: #"\#\[path\s*=\s*"../../([a-z0-9-]+)/src/([a-zA-Z0-9_.-]+\.rs)"\]"#)
+        if let members = fm.enumerator(at: destination, includingPropertiesForKeys: nil) {
+            let rustFiles = members.compactMap { $0 as? URL }.filter { $0.pathExtension == "rs" }
+            for file in rustFiles {
+                var text = try String(contentsOf: file, encoding: .utf8)
+                for match in sharedPattern.matches(in: text, range: NSRange(text.startIndex..., in: text)).reversed() {
+                    let ns = text as NSString
+                    let sibling = ns.substring(with: match.range(at: 1)), name = ns.substring(with: match.range(at: 2))
+                    let allowed = ["arcade": ["home/games.rs", "home/tile.rs", "home/tremble.rs", "store/studio.rs"],
+                                   "store": ["myviolet/mine.rs"], "settings": ["store/studio.rs"]]
+                    guard source.deletingLastPathComponent().lastPathComponent == "open",
+                          allowed[original]?.contains(sibling + "/" + name) == true else { throw CocoaError(.fileReadNoPermission) }
+                    let shared = source.deletingLastPathComponent().appendingPathComponent(sibling + "/src/" + name)
+                    guard (try shared.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])).isRegularFile == true,
+                          (try shared.resourceValues(forKeys: [.isSymbolicLinkKey])).isSymbolicLink != true else { throw CocoaError(.fileReadNoPermission) }
+                    let local = file.deletingLastPathComponent().appendingPathComponent("_shared/" + sibling + "/" + name)
+                    try fm.createDirectory(at: local.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    if !fm.fileExists(atPath: local.path) { try fm.copyItem(at: shared, to: local) }
+                    text = (text as NSString).replacingCharacters(in: match.range, with: "#[path = \"_shared/" + sibling + "/" + name + "\"]")
+                }
+                try text.write(to: file, atomically: true, encoding: .utf8)
+            }
+        }
         // Rewrite storage paths only in the derivative, including headers and Rust sources.
         if let members = fm.enumerator(at: destination, includingPropertiesForKeys: nil) {
             for case let file as URL in members where ["c", "h", "rs", "py"].contains(file.pathExtension) {
@@ -42,9 +66,17 @@ enum ModSource {
                 if code != rewritten { try rewritten.write(to: file, atomically: true, encoding: .utf8) }
             }
         }
+        if original == "pluck", fm.fileExists(atPath: destination.appendingPathComponent("pluck.c").path),
+           !fm.fileExists(atPath: destination.appendingPathComponent("phone.c").path) {
+            try Data("#include \"pluck.c\"\n".utf8).write(to: destination.appendingPathComponent("phone.c"), options: .withoutOverwriting)
+        }
         let cargo = destination.appendingPathComponent("Cargo.toml")
         if fm.fileExists(atPath: cargo.path) {
             var text = try String(contentsOf: cargo, encoding: .utf8)
+            let rust = (fm.enumerator(at: destination, includingPropertiesForKeys: nil)?.compactMap { $0 as? URL } ?? []).filter { $0.pathExtension == "rs" }
+            if rust.contains(where: { ((try? String(contentsOf: $0, encoding: .utf8)) ?? "").contains("violet::http") }) {
+                text = text.replacingOccurrences(of: "violet.workspace = true", with: "violet = { workspace = true, features = [\"net\"] }")
+            }
             text = text.replacingOccurrences(of: "name = \"\(original)\"", with: "name = \"\(package)\"")
             guard text.contains("name = \"\(package)\"") else { throw CocoaError(.fileReadCorruptFile) }
             try text.write(to: cargo, atomically: true, encoding: .utf8)
