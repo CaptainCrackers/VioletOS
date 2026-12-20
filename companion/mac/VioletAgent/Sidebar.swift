@@ -1022,7 +1022,7 @@ struct AgentShell<PhonePage: View>: View {
                 var fetched: URL?
                 if request.workspace == nil, !request.builtIn, !request.repository.isEmpty {
                     let result = await GitHubApps.fetch(request.repository, workspace: staging,
-                        sourceHelper: host.repo.appendingPathComponent("companion/mac/scripts/github_source.py")) {
+                        sourceHelper: host.repo.appendingPathComponent("companion/mac/scripts/github_source.py"), modPackage: request.package) {
                             fetched = $0
                         }
                     guard chats.currentID == id else { return }

@@ -36,26 +36,36 @@ enum GitHubApps {
 
     /// Fetch OWNER/REPO's default branch into a fresh directory in workspace/github after checking it carries the violetos topic.
     /// Returns the folder and its files, or an error to hand back to the builder.
-    static func fetch(_ raw: String, workspace: URL, sourceHelper: URL, destination: ((URL) -> Void)? = nil) async -> (ok: Bool, text: String) {
+    static func fetch(_ raw: String, workspace: URL, sourceHelper: URL, modPackage: String? = nil, destination: ((URL) -> Void)? = nil) async -> (ok: Bool, text: String) {
         guard let repo = repoName(raw) else { return (false, "Give the repository as OWNER/REPO.") }
         do {
-            var req = URLRequest(url: URL(string: "https://api.github.com/repos/\(repo)")!)
-            req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-            req.setValue("violet-agent", forHTTPHeaderField: "User-Agent")
-            let (meta, resp) = try await URLSession.shared.data(for: req)
-            guard (resp as? HTTPURLResponse)?.statusCode == 200,
-                  let info = try JSONSerialization.jsonObject(with: meta) as? [String: Any] else {
-                return (false, "GitHub has no public repository \(repo).")
+            // Audited export of Violet-Apps/native/madmax. Keep the normal archive limits.
+            let ref: String
+            let about: String
+            if repo.lowercased() == "leanderlorenzo/violet-apps", modPackage == "madmax" {
+                ref = "02f5a925bba454b5dbf84bab382e289ec078d6be"
+                about = " (native MAD MAX preview)"
+            } else {
+                var req = URLRequest(url: URL(string: "https://api.github.com/repos/\(repo)")!)
+                req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+                req.setValue("violet-agent", forHTTPHeaderField: "User-Agent")
+                let (meta, resp) = try await URLSession.shared.data(for: req)
+                guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                      let info = try JSONSerialization.jsonObject(with: meta) as? [String: Any] else {
+                    return (false, "GitHub has no public repository \(repo).")
+                }
+                guard (info["full_name"] as? String)?.lowercased() == repo.lowercased() else {
+                    return (false, "GitHub redirected this listing to a different repository.")
+                }
+                let topics = info["topics"] as? [String] ?? []
+                guard topics.contains(topic) else {
+                    return (false, "\(repo) is not tagged with the \(topic) topic, so it is not a VioletOS app.")
+                }
+                let branch = info["default_branch"] as? String ?? "HEAD"
+                ref = "refs/heads/\(branch)"
+                about = (info["description"] as? String).map { " (\($0))" } ?? ""
             }
-            guard (info["full_name"] as? String)?.lowercased() == repo.lowercased() else {
-                return (false, "GitHub redirected this listing to a different repository.")
-            }
-            let topics = info["topics"] as? [String] ?? []
-            guard topics.contains(topic) else {
-                return (false, "\(repo) is not tagged with the \(topic) topic, so it is not a VioletOS app.")
-            }
-            let branch = info["default_branch"] as? String ?? "HEAD"
-            var tarReq = URLRequest(url: URL(string: "https://codeload.github.com/\(repo)/tar.gz/refs/heads/\(branch)")!)
+            var tarReq = URLRequest(url: URL(string: "https://codeload.github.com/\(repo)/tar.gz/\(ref)")!)
             tarReq.setValue("violet-agent", forHTTPHeaderField: "User-Agent")
             let (tgz, tarResp) = try await URLSession.shared.data(for: tarReq)
             guard (tarResp as? HTTPURLResponse)?.statusCode == 200, !tgz.isEmpty, tgz.count < 32 << 20 else {
@@ -84,7 +94,6 @@ enum GitHubApps {
             complete = true
             destination?(dest)
             let files = listing(dest)
-            let about = (info["description"] as? String).map { " (\($0))" } ?? ""
             return (true, "Fetched \(repo)\(about) into \(dest.path). Files: \(files.sorted().joined(separator: ", ")). Do not deploy any server or call deploy_backend; copy the client files (including backend_url.txt if present), record {\"repo\":\"\(repo)\"} in .violet-source.json, build, and install.")
         } catch {
             return (false, "Could not fetch \(repo): \(error.localizedDescription)")
