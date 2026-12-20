@@ -438,18 +438,7 @@ struct AppsPage: View {
         shownMine = nil
     }
 
-    /// Apps two to a row, every row as tall as its taller app: words wrap in full and are never cut short.
-    private func rows<Item: Identifiable, Row: View>(_ items: [Item], @ViewBuilder row: @escaping (Item) -> Row) -> some View {
-        let pairs = stride(from: 0, to: items.count, by: 2).map { Array(items[$0..<min($0 + 2, items.count)]) }
-        return Grid(horizontalSpacing: Phi.s8, verticalSpacing: Phi.s8) {
-            ForEach(pairs, id: \.first?.id) { pair in
-                GridRow {
-                    ForEach(pair) { row($0) }
-                    if pair.count == 1 { Color.clear.gridCellUnsizedAxes(.vertical) }
-                }
-            }
-        }
-    }
+    private let posterColumns = [GridItem(.adaptive(minimum: 145, maximum: 210), spacing: Phi.s13)]
 
     // MARK: your apps
 
@@ -483,10 +472,13 @@ struct AppsPage: View {
             if builders.isEmpty {
                 mineEmpty
             } else {
-                rows(shown) { b in
-                    AppRow(title: b.build.title, line: mineLine(b), package: b.build.appName ?? b.build.title, running: running(b),
-                           action: mineAction(b).label, open: { shownMine = b }, act: { mineAction(b).run() })
-                        .contextMenu { mineMenu(b) }
+                LazyVGrid(columns: posterColumns, alignment: .leading, spacing: Phi.s21) {
+                    ForEach(shown) { b in
+                        AppPoster(title: b.build.name, subtitle: b.stage, package: b.build.appName ?? b.build.title,
+                                  screenshot: DirectoryArt.projectShot(b), action: mineAction(b).label,
+                                  open: { shownMine = b }, act: { mineAction(b).run() })
+                            .contextMenu { mineMenu(b) }
+                    }
                 }
             }
         }
@@ -574,10 +566,13 @@ struct AppsPage: View {
                     Text("No apps here yet.").font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
                 }
             } else {
-                rows(apps) { app in
-                    AppRow(title: app.title, line: AppDirectory.line(for: app), package: app.package, running: false,
-                           action: actionLabel(app), busy: busy(app), open: { shownApp = app }, act: { act(app) })
-                        .accessibilityIdentifier("apps.directory.\(app.id)")
+                LazyVGrid(columns: posterColumns, alignment: .leading, spacing: Phi.s21) {
+                    ForEach(apps) { app in
+                        AppPoster(title: app.title, subtitle: app.builtIn ? "Built in" : app.maker, package: app.package,
+                                  screenshot: DirectoryArt.shots(for: app.package).first,
+                                  action: actionLabel(app), busy: busy(app), open: { shownApp = app }, act: { act(app) })
+                            .accessibilityIdentifier("apps.directory.\(app.id)")
+                    }
                 }
             }
         }
@@ -624,6 +619,17 @@ enum DirectoryArt {
     static let icons = Emulator.shared.supportDirectory.appendingPathComponent("app-icons", isDirectory: true)
     private static var cache: [String: [NSImage]] = [:]
 
+    /// Prefer an app-specific capture from its own workspace, then the catalog's verified screens.
+    static func projectShot(_ builder: BuilderSummary) -> NSImage? {
+        let package = builder.build.appName ?? builder.build.name
+        if let workspace = builder.sourceWorkspace {
+            for path in ["target/python/\(package).ppm", "target/rust/\(package).png", "screenshots/\(package).png"] {
+                if let image = NSImage(contentsOf: workspace.appendingPathComponent(path)) { return image }
+            }
+        }
+        return shots(for: package).first
+    }
+
     /// The app's screenshots, in the order to show them; empty when the page has none of it.
     static func shots(for package: String) -> [NSImage] {
         if let known = cache[package] { return known }
@@ -647,46 +653,49 @@ struct ShotView: View {
     }
 }
 
-/// One app as a row of the page: its mark, its name and a line about it open its sheet; its one key acts on it.
-private struct AppRow: View {
+/// Real app screens with a compact caption and a separate, always-visible install/open key.
+private struct AppPoster: View {
     let title: String
-    let line: String
+    let subtitle: String
     let package: String
-    let running: Bool
+    let screenshot: NSImage?
     let action: String
     var busy = false
     let open: () -> Void
     let act: () -> Void
-    @State private var hover = false
 
     var body: some View {
-        HStack(spacing: Phi.s13) {
+        VStack(alignment: .leading, spacing: 0) {
             Button(action: open) {
-                HStack(spacing: Phi.s13) {
-                    AppMark(package: package, running: running)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(title).font(Violet.text(15)).foregroundStyle(Violet.ink)
-                        Text(line).font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
+                Color.clear.aspectRatio(0.56, contentMode: .fit)
+                    .overlay {
+                        if let screenshot {
+                            Image(nsImage: screenshot).resizable().aspectRatio(contentMode: .fit)
+                        } else {
+                            VStack(spacing: Phi.s13) {
+                                AppMark(package: package, size: Phi.s55)
+                                Text("Preview coming soon").font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
+                            }
+                        }
                     }
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                }
-                .frame(maxHeight: .infinity)
-                .contentShape(Rectangle())
+                    .clipped()
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(title + ", " + line)
-            Button(action, action: act).buttonStyle(Pill(height: 30))
-                .disabled(busy)
-                .accessibilityLabel(action + " " + title)
+            .accessibilityLabel("Details for " + title)
+            VStack(alignment: .leading, spacing: Phi.s8) {
+                Button(action: open) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(title).font(Violet.text(14).weight(.medium)).foregroundStyle(Violet.ink).lineLimit(2)
+                        Text(subtitle).font(Violet.text(12)).foregroundStyle(Violet.inkSoft).lineLimit(1)
+                    }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                Button(action, action: act).buttonStyle(Pill(height: 30)).disabled(busy)
+                    .accessibilityLabel(action + " " + title)
+            }.padding(Phi.s13)
         }
-        .padding(Phi.s13)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(Violet.raised))
-        .overlay(RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(hover ? Violet.hoverTint : .clear)
-            .allowsHitTesting(false).animation(Violet.hover, value: hover))
-        .onHover { hover = $0 }
+        .background(Violet.raised)
+        .clipShape(RoundedRectangle(cornerRadius: Phi.s13, style: .continuous))
     }
 }
 
@@ -727,14 +736,14 @@ private struct FeaturedApp: View {
                     HStack(spacing: Phi.s13) {
                         AppMark(package: app.package, size: Phi.s55)
                         Text(app.title).font(Violet.display(26)).tracking(-0.26).foregroundStyle(Violet.ink)
-                            .fixedSize(horizontal: false, vertical: true)
+                            .lineLimit(2)
                     }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .padding(.top, Phi.s13)
-                Text(AppDirectory.line(for: app)).font(Violet.text(14.5)).foregroundStyle(Violet.ink).lineSpacing(3)
-                    .fixedSize(horizontal: false, vertical: true)
+                Text(AppDirectory.line(for: app)).font(Violet.text(14.5)).foregroundStyle(Violet.inkSoft).lineSpacing(3)
+                    .lineLimit(2)
                     .padding(.top, Phi.s13)
                 Spacer(minLength: Phi.s21)
                 Button(action, action: act).buttonStyle(Pill(height: Phi.s34))
