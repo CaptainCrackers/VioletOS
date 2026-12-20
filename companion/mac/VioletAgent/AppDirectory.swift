@@ -165,17 +165,20 @@ enum AppDirectory {
 
     // MARK: what the page shows
 
-    struct Listing: Equatable {
-        /// the one app at the top; only with every kind shown and nothing searched for
-        var featured: DirectoryApp?
-        var apps: [DirectoryApp]
+    /// The app at the top of the page: the first shared app the page has pictures of, else the first shared app.
+    /// It stays there whatever kind is shown or searched for, so the page below it never jumps.
+    static func featured(shared: [DirectoryApp], builtIn: [DirectoryApp], pictured: (DirectoryApp) -> Bool) -> DirectoryApp? {
+        let own = Set(builtIn.map(\.package))
+        let apps = shared.filter { !own.contains($0.package) }
+        return apps.first(where: pictured) ?? apps.first
     }
 
-    /// The page for a kind and a search: shared apps in GitHub's order, then the built-in ones. A shared app that
-    /// Violet already comes with is shown once, as built in.
-    static func listing(shared: [DirectoryApp], builtIn: [DirectoryApp], category: Category, query: String) -> Listing {
+    /// The list for a kind and a search: shared apps in GitHub's order, then the built-in ones, without the
+    /// featured app. A shared app that Violet already comes with is shown once, as built in.
+    static func listing(shared: [DirectoryApp], builtIn: [DirectoryApp], category: Category, query: String,
+                        featured: DirectoryApp? = nil) -> [DirectoryApp] {
         let own = Set(builtIn.map(\.package))
-        var apps = shared.filter { !own.contains($0.package) } + builtIn
+        var apps = shared.filter { !own.contains($0.package) && $0.id != featured?.id } + builtIn
         switch category {
         case .all: break
         case .games: apps.removeAll { $0.kind != .games }
@@ -190,8 +193,17 @@ enum AppDirectory {
                 return !words.allSatisfy { hay.contains($0) }
             }
         }
-        guard category == .all, words.isEmpty, let first = apps.first, !first.builtIn else { return Listing(featured: nil, apps: apps) }
-        return Listing(featured: first, apps: Array(apps.dropFirst()))
+        return apps
+    }
+
+    /// The one line under an app's name on the page: what its maker says of it, else its kind.
+    static func line(for app: DirectoryApp) -> String {
+        if app.builtIn { return "Built in" }
+        return app.blurb.isEmpty ? kindName(app.kind) : app.blurb
+    }
+
+    static func kindName(_ kind: DirectoryApp.Kind) -> String {
+        kind == .games ? "Games" : kind == .media ? "Media" : "Tools"
     }
 
     /// What Get puts in the message box: the request the agent already knows how to carry out (get_github_app).
@@ -201,7 +213,7 @@ enum AppDirectory {
 
     /// "Tools · Updated December 12"
     static func detail(for app: DirectoryApp, now: Date = Date(), calendar: Calendar = .current) -> String {
-        let kind = app.kind == .games ? "Games" : app.kind == .media ? "Media" : "Tools"
+        let kind = kindName(app.kind)
         guard let updated = app.updated else { return kind }
         let f = DateFormatter()
         f.calendar = calendar

@@ -62,18 +62,23 @@ enum AppDirectoryHost {
             DirectoryApp(repo: "", owner: "", package: "chess", title: "Chess", blurb: "", kind: .games, updated: nil, builtIn: true, symbol: "checkerboard.rectangle"),
             DirectoryApp(repo: "", owner: "", package: "notes", title: "Notes", blurb: "", kind: .tools, updated: nil, builtIn: true, symbol: "note.text"),
         ]
-        let all = AppDirectory.listing(shared: shared, builtIn: builtIn, category: .all, query: "")
-        precondition(all.featured?.repo == "maya/trailhead")
-        precondition(all.apps.map(\.id) == ["lena/violetos-brick-drop", "dev/loop-pad", "jo/tea-timer", "builtin:chess", "builtin:notes"],
-                     "unexpected page: \(all.apps.map(\.id))")
-        let games = AppDirectory.listing(shared: shared, builtIn: builtIn, category: .games, query: "")
-        precondition(games.featured == nil && games.apps.map(\.id) == ["lena/violetos-brick-drop", "builtin:chess"])
-        let own = AppDirectory.listing(shared: shared, builtIn: builtIn, category: .builtIn, query: "")
-        precondition(own.featured == nil && own.apps.map(\.id) == ["builtin:chess", "builtin:notes"])
-        let found = AppDirectory.listing(shared: shared, builtIn: builtIn, category: .all, query: "  MAYA maps ")
-        precondition(found.featured == nil && found.apps.map(\.repo) == ["maya/trailhead"])
-        precondition(AppDirectory.listing(shared: shared, builtIn: builtIn, category: .all, query: "violet").apps.map(\.id) == ["builtin:chess", "builtin:notes"])
-        precondition(AppDirectory.listing(shared: [], builtIn: builtIn, category: .all, query: "").featured == nil)
+        let top = AppDirectory.featured(shared: shared, builtIn: builtIn, pictured: { _ in false })
+        precondition(top?.repo == "maya/trailhead", "with no pictures the first shared app is featured")
+        precondition(AppDirectory.featured(shared: shared, builtIn: builtIn, pictured: { $0.package == "loop-pad" })?.repo == "dev/loop-pad")
+        precondition(AppDirectory.featured(shared: shared, builtIn: builtIn, pictured: { $0.package == "chess" })?.repo == "maya/trailhead",
+                     "a shared copy of a built-in app is never featured")
+        precondition(AppDirectory.featured(shared: [], builtIn: builtIn, pictured: { _ in true }) == nil)
+        func list(_ category: AppDirectory.Category, _ query: String = "") -> [String] {
+            AppDirectory.listing(shared: shared, builtIn: builtIn, category: category, query: query, featured: top).map(\.id)
+        }
+        precondition(list(.all) == ["lena/violetos-brick-drop", "dev/loop-pad", "jo/tea-timer", "builtin:chess", "builtin:notes"], "unexpected page: \(list(.all))")
+        precondition(list(.games) == ["lena/violetos-brick-drop", "builtin:chess"])
+        precondition(list(.tools) == ["jo/tea-timer", "builtin:notes"], "the featured app stays at the top, not in the list")
+        precondition(list(.builtIn) == ["builtin:chess", "builtin:notes"])
+        precondition(list(.all, "  LENA blocks ") == ["lena/violetos-brick-drop"])
+        precondition(list(.all, "violet") == ["builtin:chess", "builtin:notes"])
+        precondition(AppDirectory.listing(shared: shared, builtIn: builtIn, category: .all, query: "").count == 6, "with none featured every app is listed")
+        precondition(AppDirectory.line(for: shared[0]) == "Offline hiking maps" && AppDirectory.line(for: shared[4]) == "Tools" && AppDirectory.line(for: builtIn[0]) == "Built in")
 
         // words
         precondition(AppDirectory.installRequest(for: shared[1]) == "Install Brick Drop from GitHub (lena/violetos-brick-drop)")

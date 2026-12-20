@@ -189,6 +189,7 @@ struct AppsPage: View {
     @State private var showingAllMine = false
     @State private var shownApp: DirectoryApp?
     @State private var shownMine: BuilderSummary?
+    private var boxShown: Bool { shownApp != nil || shownMine != nil }
 
     /// how many of your apps stand on the page before See all
     private static let mineShown = 4
@@ -197,10 +198,9 @@ struct AppsPage: View {
                      kind: AppDirectory.classify(repoName: $0.packageName, package: $0.packageName, blurb: "", topics: []),
                      updated: nil, builtIn: true, symbol: $0.symbol)
     }
-    private var listing: AppDirectory.Listing {
-        AppDirectory.listing(shared: directory.apps, builtIn: Self.builtIn, category: category, query: query)
+    private var featured: DirectoryApp? {
+        AppDirectory.featured(shared: directory.apps, builtIn: Self.builtIn, pictured: { !DirectoryArt.shots(for: $0.package).isEmpty })
     }
-    private let columns = [GridItem(.flexible(), spacing: Phi.s8), GridItem(.flexible(), spacing: Phi.s8)]
 
     var body: some View {
         ScrollView {
@@ -215,7 +215,7 @@ struct AppsPage: View {
                     .font(Violet.text(14.5)).foregroundStyle(Violet.inkSoft).lineSpacing(3)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, Phi.s8)
-                if let featured = listing.featured {
+                if let featured {
                     FeaturedApp(app: featured, action: actionLabel(featured), open: { shownApp = featured }, act: { act(featured) })
                         .padding(.top, Phi.s21)
                 }
@@ -248,17 +248,52 @@ struct AppsPage: View {
                 close: { studioRequest = nil }
             )
         }
-        .sheet(item: $shownApp) { app in
-            DirectoryAppSheet(app: app, action: actionLabel(app), act: { shownApp = nil; act(app) }, close: { shownApp = nil })
+        // an app's box stands over the page; a click anywhere outside it, or Escape, puts it away
+        .overlay {
+            if boxShown {
+                ZStack {
+                    Color.black.opacity(0.34)
+                        .contentShape(Rectangle())
+                        .onTapGesture(perform: closeBox)
+                        .accessibilityLabel("Close")
+                        .accessibilityAddTraits(.isButton)
+                    Group {
+                        if let app = shownApp {
+                            DirectoryAppSheet(app: app, action: actionLabel(app), act: { closeBox(); act(app) }, close: closeBox)
+                        } else if let b = shownMine {
+                            YourAppSheet(builder: b,
+                                         openLabel: b.build.installed && b.build.appName != nil ? "Open" : nil,
+                                         canOpen: b.canOpen,
+                                         open: { closeBox(); openMine(b) },
+                                         keepBuilding: { closeBox(); open(b.id) },
+                                         share: { closeBox(); share(b) },
+                                         close: closeBox)
+                        }
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: Violet.card, style: .continuous))
+                    .padding(Phi.s34)
+                }
+                .transition(.opacity)
+            }
         }
-        .sheet(item: $shownMine) { b in
-            YourAppSheet(builder: b,
-                         openLabel: b.build.installed && b.build.appName != nil ? "Open" : nil,
-                         canOpen: b.canOpen,
-                         open: { shownMine = nil; openMine(b) },
-                         keepBuilding: { shownMine = nil; open(b.id) },
-                         share: { shownMine = nil; share(b) },
-                         close: { shownMine = nil })
+        .animation(Violet.hover, value: boxShown)
+    }
+
+    private func closeBox() {
+        shownApp = nil
+        shownMine = nil
+    }
+
+    /// Apps two to a row, every row as tall as its taller app: words wrap in full and are never cut short.
+    private func rows<Item: Identifiable, Row: View>(_ items: [Item], @ViewBuilder row: @escaping (Item) -> Row) -> some View {
+        let pairs = stride(from: 0, to: items.count, by: 2).map { Array(items[$0..<min($0 + 2, items.count)]) }
+        return Grid(horizontalSpacing: Phi.s8, verticalSpacing: Phi.s8) {
+            ForEach(pairs, id: \.first?.id) { pair in
+                GridRow {
+                    ForEach(pair) { row($0) }
+                    if pair.count == 1 { Color.clear.gridCellUnsizedAxes(.vertical) }
+                }
+            }
         }
     }
 
@@ -290,19 +325,13 @@ struct AppsPage: View {
                 Text("Your apps").font(Violet.text(15).weight(.medium)).foregroundStyle(Violet.ink)
                     .accessibilityAddTraits(.isHeader)
                 if builders.count > Self.mineShown {
-                    Button(showingAllMine ? "Show fewer" : "See all \(builders.count)") {
-                        withAnimation(Violet.spring) { showingAllMine.toggle() }
-                    }
+                    Button(showingAllMine ? "Show fewer" : "See all \(builders.count)") { showingAllMine.toggle() }
                     .buttonStyle(.plain)
                     .font(Violet.text(13)).foregroundStyle(Violet.inkSoft).underline()
                     .accessibilityIdentifier("apps.mine.seeAll")
                 }
                 Spacer(minLength: 0)
-                Button { studioRequest = StudioRequest(create: false) } label: { Text("App Studio…") }
-                    .buttonStyle(Pill(height: 30))
-                    .accessibilityLabel("App Studio")
-                    .accessibilityIdentifier("appsPageAppStudioButton")
-                Button { studioRequest = StudioRequest(create: true) } label: { Label("New app…", systemImage: "plus") }
+                Button { studioRequest = StudioRequest(create: true) } label: { Label("New app", systemImage: "plus") }
                     .buttonStyle(Pill(height: 30))
                     .accessibilityLabel("New App")
                     .accessibilityIdentifier("appsPageNewAppButton")
@@ -319,12 +348,10 @@ struct AppsPage: View {
             if builders.isEmpty {
                 mineEmpty
             } else {
-                LazyVGrid(columns: columns, alignment: .leading, spacing: Phi.s8) {
-                    ForEach(shown) { b in
-                        AppRow(title: b.build.title, line: mineLine(b), mark: .letter(b.build.title), running: running(b),
-                               action: mineAction(b).label, open: { shownMine = b }, act: { mineAction(b).run() })
-                            .contextMenu { mineMenu(b) }
-                    }
+                rows(shown) { b in
+                    AppRow(title: b.build.title, line: mineLine(b), package: b.build.appName ?? b.build.title, running: running(b),
+                           action: mineAction(b).label, open: { shownMine = b }, act: { mineAction(b).run() })
+                        .contextMenu { mineMenu(b) }
                 }
             }
         }
@@ -336,7 +363,7 @@ struct AppsPage: View {
             case .syncing:
                 HStack(spacing: Phi.s8) {
                     ProgressView().controlSize(.small)
-                    Text("Checking apps on \(phoneName)…").font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
+                    Text("Checking apps on \(phoneName)").font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
                 }
             case .unavailable:
                 Text("Connect \(phoneName) to see the apps installed on it.").font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
@@ -377,12 +404,12 @@ struct AppsPage: View {
                 Button("Open on \(phoneName)") { openApp(pkg) }.disabled(!canOpenOnPhone)
             }
             if b.origin.isEmulator, physicalVioletName != nil {
-                Button("Send to phone…") {
+                Button("Send to phone") {
                     reviewedSend = ReviewedAppSend(appName: pkg, title: b.build.title, fileURL: b.build.file)
                     showingSendReview = reviewedSend != nil
                 }
             }
-            Button("Edit & Rebuild…") { studioRequest = StudioRequest(app: pkg) }
+            Button("Edit and rebuild") { studioRequest = StudioRequest(app: pkg) }
             Button("Share to the Store") { share(b) }
         }
     }
@@ -390,14 +417,14 @@ struct AppsPage: View {
     // MARK: from everyone
 
     @ViewBuilder private var everyone: some View {
-        let apps = listing.apps
+        let apps = AppDirectory.listing(shared: directory.apps, builtIn: Self.builtIn, category: category, query: query, featured: featured)
         VStack(alignment: .leading, spacing: 0) {
             Text("From everyone").font(Violet.text(15).weight(.medium)).foregroundStyle(Violet.ink)
                 .accessibilityAddTraits(.isHeader)
                 .padding(.bottom, Phi.s13)
             HStack(spacing: Phi.s8) {
                 ForEach(AppDirectory.Category.allCases) { item in
-                    Button(item.name) { withAnimation(Violet.spring) { category = item } }
+                    Button(item.name) { category = item }
                         .buttonStyle(Chip(chosen: category == item))
                         .accessibilityAddTraits(category == item ? .isSelected : [])
                         .accessibilityIdentifier("apps.category.\(item.rawValue)")
@@ -411,11 +438,11 @@ struct AppsPage: View {
                 }
                 .padding(.bottom, Phi.s13)
             }
-            if apps.isEmpty && listing.featured == nil {
+            if apps.isEmpty {
                 if directory.status == .loading {
                     HStack(spacing: Phi.s8) {
                         ProgressView().controlSize(.small)
-                        Text("Loading the directory…").font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
+                        Text("Loading the directory").font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
                     }
                 } else if !query.trimmingCharacters(in: .whitespaces).isEmpty {
                     Text("No apps match “\(query.trimmingCharacters(in: .whitespaces))”.").font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
@@ -423,13 +450,10 @@ struct AppsPage: View {
                     Text("No apps here yet.").font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
                 }
             } else {
-                LazyVGrid(columns: columns, alignment: .leading, spacing: Phi.s8) {
-                    ForEach(apps) { app in
-                        AppRow(title: app.title, line: app.blurb.isEmpty ? app.maker : app.maker + " · " + app.blurb,
-                               mark: app.symbol.map { .symbol($0) } ?? .letter(app.title), running: false,
-                               action: actionLabel(app), open: { shownApp = app }, act: { act(app) })
-                            .accessibilityIdentifier("apps.directory.\(app.id)")
-                    }
+                rows(apps) { app in
+                    AppRow(title: app.title, line: AppDirectory.line(for: app), package: app.package, running: false,
+                           action: actionLabel(app), open: { shownApp = app }, act: { act(app) })
+                        .accessibilityIdentifier("apps.directory.\(app.id)")
                 }
             }
         }
@@ -443,25 +467,21 @@ struct AppsPage: View {
     }
 }
 
-/// An app's mark: its symbol where it has one, else its first letter, on the tile every app of yours has.
+/// An app's icon, as it stands on the phone's Home (VioletAppArtwork.swift); the agent's ring while it is being built.
 struct AppMark: View {
-    enum Kind: Equatable { case letter(String), symbol(String) }
-    let kind: Kind
+    /// the app's name on the phone
+    let package: String
     var size: CGFloat = Phi.mark
     var running = false
 
     var body: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: (size * 0.28).rounded(), style: .continuous).fill(running ? Violet.fill : Violet.chosenTile)
             if running {
+                RoundedRectangle(cornerRadius: size * (30.0 / 128.0), style: .continuous).fill(Violet.fill)
                 AgentRing(mode: .build).frame(width: size * 0.62, height: size * 0.62)
             } else {
-                switch kind {
-                case .letter(let title):
-                    Text(String(title.prefix(1)).uppercased()).font(Violet.display(size / 2)).foregroundStyle(Violet.onChosenTile)
-                case .symbol(let name):
-                    Image(systemName: name).font(.system(size: size * 0.45, weight: .light)).foregroundStyle(Violet.onChosenTile)
-                }
+                VioletAppIconView(app: PhoneApp(name: package, title: package, bytes: nil, builtIn: false, runningOnPhone: false),
+                                  iconDirectory: DirectoryArt.icons, size: size)
             }
         }
         .frame(width: size, height: size)
@@ -469,11 +489,40 @@ struct AppMark: View {
     }
 }
 
+/// The pictures the page has of an app: screenshots of the app itself, kept in the app (DirectoryArt/).
+enum DirectoryArt {
+    /// where a phone's own app pictures are kept; an app's drawn icon is used when it has none there
+    static let icons = Emulator.shared.supportDirectory.appendingPathComponent("app-icons", isDirectory: true)
+    private static var cache: [String: [NSImage]] = [:]
+
+    /// The app's screenshots, in the order to show them; empty when the page has none of it.
+    static func shots(for package: String) -> [NSImage] {
+        if let known = cache[package] { return known }
+        let found = (1...3).compactMap { n in
+            Bundle.main.url(forResource: "directory-\(package)-\(n)", withExtension: "jpg").flatMap { NSImage(contentsOf: $0) }
+        }
+        cache[package] = found
+        return found
+    }
+}
+
+/// A screenshot as a small phone screen: the whole picture, at a given width.
+struct ShotView: View {
+    let image: NSImage
+    let width: CGFloat
+    var body: some View {
+        Image(nsImage: image).resizable().aspectRatio(contentMode: .fit)
+            .frame(width: width)
+            .clipShape(RoundedRectangle(cornerRadius: Phi.s13, style: .continuous))
+            .accessibilityHidden(true)
+    }
+}
+
 /// One app as a row of the page: its mark, its name and a line about it open its sheet; its one key acts on it.
 private struct AppRow: View {
     let title: String
     let line: String
-    let mark: AppMark.Kind
+    let package: String
     let running: Bool
     let action: String
     let open: () -> Void
@@ -484,13 +533,16 @@ private struct AppRow: View {
         HStack(spacing: Phi.s13) {
             Button(action: open) {
                 HStack(spacing: Phi.s13) {
-                    AppMark(kind: mark, running: running)
+                    AppMark(package: package, running: running)
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(title).font(Violet.text(15)).foregroundStyle(Violet.ink).lineLimit(1)
-                        Text(line).font(Violet.text(12)).foregroundStyle(Violet.inkSoft).lineLimit(1)
+                        Text(title).font(Violet.text(15)).foregroundStyle(Violet.ink)
+                        Text(line).font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
                     }
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 0)
                 }
+                .frame(maxHeight: .infinity)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -499,6 +551,7 @@ private struct AppRow: View {
                 .accessibilityLabel(action + " " + title)
         }
         .padding(Phi.s13)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(Violet.raised))
         .overlay(RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(hover ? Violet.hoverTint : .clear)
             .allowsHitTesting(false).animation(Violet.hover, value: hover))
@@ -522,49 +575,58 @@ private struct Chip: ButtonStyle {
     }
 }
 
-/// The app at the top of the directory, on a card split in the golden ratio: the words take the long part.
+/// The app at the top of the directory, on a card split in the golden ratio: the words take the long part, the
+/// app's own screens the short one.
 private struct FeaturedApp: View {
     let app: DirectoryApp
     let action: String
     let open: () -> Void
     let act: () -> Void
+    /// the column (700 less its insets) over φ²
+    private static let short: CGFloat = 254
+    private static let height: CGFloat = 233
 
     var body: some View {
+        let shots = Array(DirectoryArt.shots(for: app.package).prefix(2))
         HStack(alignment: .top, spacing: 0) {
             VStack(alignment: .leading, spacing: 0) {
                 Caps("Featured")
                 Button(action: open) {
                     HStack(spacing: Phi.s13) {
-                        AppMark(kind: .letter(app.title), size: Phi.s55)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(app.title).font(Violet.display(Phi.s21)).tracking(-0.21).foregroundStyle(Violet.ink).lineLimit(1)
-                            Text(app.maker).font(Violet.text(13)).foregroundStyle(Violet.inkSoft).lineLimit(1)
-                        }
+                        AppMark(package: app.package, size: Phi.s55)
+                        Text(app.title).font(Violet.display(26)).tracking(-0.26).foregroundStyle(Violet.ink)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .padding(.top, Phi.s13)
-                if !app.blurb.isEmpty {
-                    Text(app.blurb).font(Violet.text(14.5)).foregroundStyle(Violet.ink).lineSpacing(3).lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.top, Phi.s13)
-                }
+                Text(AppDirectory.line(for: app)).font(Violet.text(14.5)).foregroundStyle(Violet.ink).lineSpacing(3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, Phi.s13)
+                Spacer(minLength: Phi.s21)
                 Button(action, action: act).buttonStyle(Pill(height: Phi.s34))
                     .accessibilityLabel(action + " " + app.title)
-                    .padding(.top, Phi.s21)
             }
             .padding(.vertical, Phi.s21)
             .padding(.leading, Phi.s34)
             .frame(maxWidth: .infinity, alignment: .leading)
-            // no pictures of the app come with its listing, so the short part carries its mark, large: the
-            // column (700 less its insets) over φ² is 254
-            Text(String(app.title.prefix(1)).uppercased())
-                .font(Violet.display(144)).foregroundStyle(Violet.chosenTile)
-                .frame(width: 254)
-                .frame(maxHeight: .infinity)
-                .accessibilityHidden(true)
+            // the app's own screens, standing on the card's foot; its icon, large, when the page has none
+            Group {
+                if shots.isEmpty {
+                    AppMark(package: app.package, size: 144).frame(maxHeight: .infinity)
+                } else {
+                    HStack(alignment: .top, spacing: Phi.s13) {
+                        ForEach(Array(shots.enumerated()), id: \.offset) { i, shot in
+                            ShotView(image: shot, width: 89).padding(.top, i == 0 ? Phi.s34 : Phi.s13)
+                        }
+                    }
+                    .frame(height: Self.height, alignment: .top)
+                }
+            }
+            .frame(width: Self.short)
         }
+        .frame(minHeight: Self.height)
         .background(RoundedRectangle(cornerRadius: Violet.card, style: .continuous).fill(Violet.raised))
         .clipShape(RoundedRectangle(cornerRadius: Violet.card, style: .continuous))
     }
@@ -591,16 +653,25 @@ struct DirectoryAppSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: Phi.s13) {
-                AppMark(kind: app.symbol.map { .symbol($0) } ?? .letter(app.title), size: Phi.s55)
+                AppMark(package: app.package, size: Phi.s55)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(app.title).font(Violet.display(26)).tracking(-0.26).foregroundStyle(Violet.ink).lineLimit(1)
-                    Text(app.maker).font(Violet.text(13)).foregroundStyle(Violet.inkSoft).lineLimit(1)
+                    Text(app.title).font(Violet.display(26)).tracking(-0.26).foregroundStyle(Violet.ink)
+                    Text(app.maker).font(Violet.text(13)).foregroundStyle(Violet.inkSoft)
                 }
+                .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
                 Button(action, action: act).buttonStyle(Pill(height: Phi.s34))
                     .keyboardShortcut(.defaultAction)
                     .accessibilityIdentifier("apps.sheet.action")
                 CloseKey(close: close)
+            }
+            let shots = DirectoryArt.shots(for: app.package)
+            if !shots.isEmpty {
+                HStack(alignment: .top, spacing: Phi.s13) {
+                    // three across the box: its 476 inside, less two gaps, over three
+                    ForEach(Array(shots.enumerated()), id: \.offset) { _, shot in ShotView(image: shot, width: 150) }
+                }
+                .padding(.top, Phi.s21)
             }
             Text(app.builtIn ? "\(app.title) comes with Violet. It is already on your phone."
                  : (app.blurb.isEmpty ? "Its maker has not described it yet." : app.blurb))
@@ -647,11 +718,12 @@ struct YourAppSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: Phi.s13) {
-                AppMark(kind: .letter(build.title), size: Phi.s55, running: running)
+                AppMark(package: build.appName ?? build.title, size: Phi.s55, running: running)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(build.title).font(Violet.display(26)).tracking(-0.26).foregroundStyle(Violet.ink).lineLimit(1)
+                    Text(build.title).font(Violet.display(26)).tracking(-0.26).foregroundStyle(Violet.ink)
                     Text("Made by you").font(Violet.text(13)).foregroundStyle(Violet.inkSoft)
                 }
+                .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
                 CloseKey(close: close)
             }
@@ -707,12 +779,17 @@ extension AppDirectoryStore {
         : AppDirectoryStore(cache: Emulator.shared.supportDirectory.appendingPathComponent("app-directory.json"))
 
     private static var previewAnswer: Data {
+        // a few of the apps that are really shared, so the preview shows their real icons and screens
         let apps: [(String, String)] = [
-            ("maya/trailhead", "Offline hiking maps. Follow the trail with no signal and find your way back."),
-            ("samk/pocket-notes", "Notes that stay on the phone"), ("lenat/brick-drop", "Falling blocks, a puzzle for one thumb"),
-            ("devo/loop-pad", "Four audio tracks and a metronome"), ("inesm/phrasebook", "Travel phrases, offline"),
-            ("jop/tea-timer", "Steeping times by leaf"), ("ravis/plant-log", "Watering days at a glance"),
-            ("maya/bearing", "A plain compass"), ("tomasw/split", "Share a bill fairly"),
+            ("wonderdawg/violetos-moonlander", "Neon-violet direct-touch lunar descent arcade game for VioletOS"),
+            ("wonderdawg/violetos-meld", "Tactile ceramic and blown-glass physics merge puzzle game for VioletOS"),
+            ("wonderdawg/focus-timer", "A minimal focus timer with breaks and daily streaks for VioletOS."),
+            ("wonderdawg/violetos-hypernova", "Native Rust neon-violet bullet-hell arcade shooter for VioletOS"),
+            ("nskpaun/sketch", "Sketch Feed, a Python app for VioletOS"),
+            ("wonderdawg/violetos-bastion", "Minimalist architectural tower defense game for VioletOS"),
+            ("wonderdawg/violetos-pluck", "Interactive ukulele lessons for VioletOS."),
+            ("ConProgramming/violet-converter", "Native VioletOS unit and currency converter"),
+            ("wonderdawg/violetos-stack", "Swiss architectural timing and tower-stacking arcade game for VioletOS"),
         ]
         let items: [[String: Any]] = apps.map { repo, about in
             let parts = repo.split(separator: "/").map(String.init)
