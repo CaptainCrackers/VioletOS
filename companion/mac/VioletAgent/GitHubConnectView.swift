@@ -93,6 +93,7 @@ struct GitHubPublicationActions: View {
     let share: () -> Void
     @ObservedObject private var shares = GitHubShares.shared
     @ObservedObject private var account = GitHubAccount.shared
+    @ObservedObject private var directory = AppDirectoryStore.shared
     var body: some View {
         let request = shares.request(for: build, workspace: workspace)
         let published = shares.publication(request)
@@ -108,7 +109,7 @@ struct GitHubPublicationActions: View {
                     .accessibilityIdentifier("share.start")
             }
         }
-        .task(id: account.name) {
+        .task(id: (account.name ?? "") + String(describing: directory.status)) {
             if account.name == nil { account.refresh() }
             shares.adoptCatalogRelease(build, workspace: workspace)
         }
@@ -384,7 +385,7 @@ struct GitHubShareLine: View {
         }
         .font(Violet.text(13).weight(.medium)).foregroundStyle(Violet.inkSoft)
         .accessibilityIdentifier("build.share_state")
-        .task(id: account.name) {
+        .task(id: (account.name ?? "") + String(describing: directory.status)) {
             if account.name == nil { account.refresh() }
             shares.adoptCatalogRelease(build)
         }

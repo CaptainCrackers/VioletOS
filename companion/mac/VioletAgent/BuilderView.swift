@@ -404,7 +404,7 @@ struct AppsPage: View {
         .safeAreaInset(edge: .bottom, spacing: 0) { DirectoryInstallNotice(install: install) }
         .task(id: installed) { await install.refreshInventory() }
         .task { await directory.refresh() }
-        .task(id: builders.map(\.id).joined(separator: "|") + (publishingAccount.name ?? "")) {
+        .task(id: builders.map(\.id).joined(separator: "|") + (publishingAccount.name ?? "") + String(describing: directory.status)) {
             if publishingAccount.name == nil { publishingAccount.refresh() }
             for b in builders { publications.adoptCatalogRelease(b.build, workspace: b.sourceWorkspace) }
         }
