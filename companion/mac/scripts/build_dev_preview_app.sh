@@ -134,7 +134,7 @@ echo "Assembling & signing $PREVIEW_APP_NAME ($SIGN_IDENTITY)..."
   --built-app "$BUILT_APP" \
   --out-app "$OUT_APP" \
   --repo-root "$REPO_ROOT" \
-  --sparkle-stage "$SPARKLE_STAGE" --cache-dir "$SPARKLE_CACHE" \
+  --sparkle-stage "$SPARKLE_STAGE" \
   --public-ed-key "$SPARKLE_PUBLIC_ED_KEY" \
   --cli-archives "$CLI_ARCHIVES" \
   --shield-stage "$SHIELD_STAGE" \
