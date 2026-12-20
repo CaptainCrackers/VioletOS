@@ -229,6 +229,9 @@ enum GitHubConnectHostTest {
         sharer.done?(GitHubShareResult(ok: true, url: URL(string: "https://github.com/owner/game-aabbcc001122")))
         precondition(shares.states[request.id] == .shared(URL(string: "https://github.com/owner/game-aabbcc001122")!))
         precondition(shares.states[request.id]?.words == "Shared. github.com/owner/game-aabbcc001122")
+        precondition(shares.presented == request, "success stays visible with the repository link")
+        shares.cancel()
+        precondition(shares.presented == nil)
         // and when it fails, why; it can be asked again
         shares.ask(request)
         precondition(shares.confirm())
@@ -251,7 +254,7 @@ enum GitHubConnectHostTest {
         precondition(shares.confirm())
         sharer.done?(GitHubShareResult(ok: true, url: URL(string: "https://github.com/owner/game-aabbcc001122"), listed: false))
         precondition(shares.states[request.id]?.words
-            == "Shared. github.com/owner/game-aabbcc001122 Not in the Store yet. Share again to list it.")
+            == "Shared. github.com/owner/game-aabbcc001122 A compatible downloadable release is needed before this app appears in the Store.")
 
         // "Share X to the store", typed: the latest app of that name; anything else is a message for the chat
         let built = ["Scorekeeper", "Plant Diary", "Scorekeeper"]

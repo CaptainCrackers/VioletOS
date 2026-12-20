@@ -196,7 +196,36 @@ private struct GitHubShareSheet: View {
     }
 
     var body: some View {
-        if let blocked = request.blocked {
+        if let state = shares.states[request.id] {
+            GitHubSheet(heading: request.title) {
+                switch state {
+                case .sharing:
+                    HStack(spacing: 12) {
+                        ProgressView().controlSize(.small)
+                        words("Sharing on GitHub…")
+                    }
+                case .shared(let url), .sharedUnlisted(let url):
+                    words("Your app’s code is public on GitHub.")
+                    Link("View on GitHub", destination: url)
+                        .font(Violet.text(15).weight(.medium)).foregroundStyle(Violet.ink)
+                        .accessibilityIdentifier("share.result.github")
+                    words(GitHubWords.notListed)
+                case .failed(let reason):
+                    words("Couldn’t share your app.")
+                    words(reason)
+                }
+            } keys: {
+                Button(state == .sharing ? "Close" : "Done") { shares.cancel() }
+                    .buttonStyle(Pill(height: 34))
+                    .accessibilityIdentifier("share.result.close")
+                if case .failed = state {
+                    Button("Try again") { shares.ask(request) }
+                        .buttonStyle(Pill(kind: .dark, height: 34))
+                        .accessibilityIdentifier("share.result.retry")
+                }
+            }
+            .interactiveDismissDisabled(state == .sharing)
+        } else if let blocked = request.blocked {
             GitHubSheet(heading: request.title) { words(blocked) } keys: { cancel }
         } else if let name = account.name {
             GitHubSheet(heading: GitHubWords.shareQuestion(request.title)) {
@@ -236,7 +265,7 @@ private struct GitHubShareSheetHost: ViewModifier {
     @ObservedObject private var shares = GitHubShares.shared
 
     func body(content: Content) -> some View {
-        content.sheet(item: $shares.asking, onDismiss: GitHubAccount.shared.cancelSignIn) { request in
+        content.sheet(item: $shares.presented, onDismiss: GitHubAccount.shared.cancelSignIn) { request in
             GitHubShareSheet(request: request, account: .shared, shares: shares)
                 .preferredColorScheme(scheme)
         }
@@ -268,7 +297,7 @@ struct GitHubShareLine: View {
                             Text(GitHubWords.shared).foregroundStyle(Violet.inkSoft)
                             Link((url.host ?? "") + url.path, destination: url).foregroundStyle(Violet.ink).underline()
                         }
-                        if state == .sharedUnlisted(url) { Text(GitHubWords.notListed).foregroundStyle(Violet.inkSoft) }
+                        Text(GitHubWords.notListed).foregroundStyle(Violet.inkSoft)
                     }
                 case .failed:
                     Text(state.words).foregroundStyle(Violet.problemInk)

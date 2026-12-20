@@ -53,7 +53,7 @@ enum GitHubWords {
     static let sharePublicly = "Share publicly"
     static let sharing = "Sharing…"
     static let shared = "Shared."
-    static let notListed = "Not in the Store yet. Share again to list it."
+    static let notListed = "A compatible downloadable release is needed before this app appears in the Store."
     static let needsDeveloperTools = "Sharing needs Apple’s developer tools. In Terminal, run xcode-select --install, then share again."
     static func shareFailed(_ reason: String) -> String { "Couldn’t share. \(reason)" }
     static let notAnApp = "This app can’t be shared from here."
@@ -432,6 +432,7 @@ final class GitHubShares: ObservableObject {
 
     /// the question on screen now ("Share X publicly?")
     @Published var asking: GitHubShareRequest?
+    @Published var presented: GitHubShareRequest?
     @Published private(set) var states: [String: State] = [:]
 
     private let sharer: GitHubSharing
@@ -447,12 +448,14 @@ final class GitHubShares: ObservableObject {
 
     /// Puts the question. Sharing is not started.
     func ask(_ request: GitHubShareRequest) {
+        presented = request
         guard states[request.id] != .sharing else { return }
+        states.removeValue(forKey: request.id)
         asking = request
         account.refresh()
     }
 
-    func cancel() { asking = nil }
+    func cancel() { asking = nil; presented = nil }
 
     /// "Share publicly" was pressed for the question on screen. False when there is nothing that may be shared:
     /// no question, an app that cannot be shared, or no GitHub account connected.
