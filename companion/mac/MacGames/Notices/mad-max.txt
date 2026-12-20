@@ -1,0 +1,65 @@
+The MIT License
+
+Copyright © 2010-2024 three.js authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+Crossfire sound design
+
+Gunshot Sounds by Tabasco (Vincent Sevedge), copyright 2009 Vincent Sevedge
+https://opengameart.org/content/gunshot-sounds
+Creative Commons Attribution 3.0 Unported, as credited in the original archive
+https://creativecommons.org/licenses/by/3.0/
+The game uses excerpts edited, filtered, pitch-shifted and layered with original synthesis.
+
+Gun Reload Sound Effects by BMacZero (Brian MacIntosh)
+https://opengameart.org/content/gun-reload-sound-effects
+CC0 1.0 https://creativecommons.org/publicdomain/zero/1.0/
+Edited Foley with added movement and timing.
+
+MAD MAX instruments and Foley
+
+Guitar-electric and bass-electric single notes from the tonejs-instruments
+collection by Nicholaus P. Brosowsky, licensed CC BY 3.0.
+https://github.com/nbrosowsky/tonejs-instruments
+https://github.com/nbrosowsky/tonejs-instruments/blob/master/LICENSE.md
+https://creativecommons.org/licenses/by/3.0/
+Notes were trimmed, retuned, layered, filtered, driven through modeled amplifiers,
+companded and sequenced in the original Redline arrangement.
+
+Metal Impact Sounds and Mechanical Sounds by BMacZero (Brian MacIntosh).
+https://opengameart.org/content/metal-impact-sounds
+https://opengameart.org/content/mechanical-sounds
+CC0 1.0 https://creativecommons.org/publicdomain/zero/1.0/
+Trimmed, layered with resonant plate models, repitched and filtered.
+
+Hitmarker Sound Effect.mp3 by aruscio28, Freesound
+https://freesound.org/people/aruscio28/sounds/322640/
+CC0 1.0 https://creativecommons.org/publicdomain/zero/1.0/
+Trimmed to the attack, normalised, resampled and mixed with metal and mechanical recordings.
+
+MAD MAX chase music
+The Wreck by Zander Noriega
+https://soundcloud.com/zander-noriega
+https://opengameart.org/content/the-wreck
+Creative Commons Attribution 3.0 Unported
+https://creativecommons.org/licenses/by/3.0/
+Rearranged as a stereo loop, shortened, equalized, synchronized with the chase
+and mixed with original percussion. The earlier Redline arrangement remains
+available as a compatibility fallback for devices without MP3 decoding.

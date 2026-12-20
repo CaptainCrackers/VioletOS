@@ -12,7 +12,7 @@ struct CatalogActions: View {
     var actionIdentifier = "catalog.action"
     let act: () -> Void
 
-    private var primaryWidth: CGFloat { compact ? 64 : 104 }
+    private var primaryWidth: CGFloat { action == "Play on Mac" ? 111 : (compact ? 64 : 104) }
     private var inset: CGFloat { Look.current == .studio ? 32 : 26 }
 
     var body: some View {

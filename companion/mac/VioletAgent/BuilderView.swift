@@ -713,7 +713,7 @@ struct DirectoryPosterGrid: View {
             ForEach(items) { app in
                 AppPoster(title: app.title, subtitle: app.builtIn ? "Built in" : app.maker, package: app.package,
                           screenshot: DirectoryArt.shots(for: app).first,
-                          action: actionLabel(app), busy: busy(app), open: { open(app) }, act: { act(app) }, modRequest: ModRequest(app))
+                          action: actionLabel(app), busy: busy(app), open: { open(app) }, act: { act(app) }, modRequest: app.isMacGame ? nil : ModRequest(app))
                     .accessibilityIdentifier("\(identifier).\(app.id)")
             }
         }
@@ -812,7 +812,7 @@ struct FeaturedApp: View {
                     .lineLimit(2)
                     .padding(.top, Phi.s13)
                 Spacer(minLength: Phi.s21)
-                CatalogActions(action: action, busy: busy, request: ModRequest(app), height: Phi.s34, act: act)
+                CatalogActions(action: action, busy: busy, request: app.isMacGame ? nil : ModRequest(app), height: Phi.s34, act: act)
             }
             .padding(.vertical, Phi.s21)
             .padding(.leading, Phi.s34)
@@ -873,7 +873,7 @@ struct DirectoryAppSheet: View {
                 Spacer(minLength: 0)
                 CloseKey(close: close)
             }
-            CatalogActions(action: action, busy: busy, request: ModRequest(app), height: Phi.s34, beforeMod: close, actionIdentifier: "apps.sheet.action", act: act)
+            CatalogActions(action: action, busy: busy, request: app.isMacGame ? nil : ModRequest(app), height: Phi.s34, beforeMod: close, actionIdentifier: "apps.sheet.action", act: act)
                 .accessibilityIdentifier("apps.sheet.actions")
                 .padding(.top, Phi.s21)
             ViewThatFits(in: .vertical) {

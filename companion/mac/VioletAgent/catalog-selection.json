@@ -110,13 +110,6 @@
       "kind": "tools"
     },
     {
-      "title": "Out Of Office",
-      "package": "outofoffice",
-      "kind": "games",
-      "owner": "Leanderlorenzo",
-      "artwork": "leanderlorenzo-outofoffice"
-    },
-    {
       "title": "Sandwake",
       "package": "sandwake",
       "kind": "games",

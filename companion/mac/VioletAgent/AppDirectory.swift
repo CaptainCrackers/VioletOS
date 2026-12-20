@@ -30,7 +30,8 @@ struct DirectoryApp: Identifiable, Equatable, Codable, Sendable {
     var symbol: String?
     var release: DirectoryRelease? = nil
 
-    var id: String { builtIn ? "builtin:" + package : repo.lowercased() }
+    var isMacGame: Bool { repo == "Leanderlorenzo/Violet-Apps" && release == nil && !builtIn }
+    var id: String { if isMacGame { return "mac-game:" + package }; return builtIn ? "builtin:" + package : repo.lowercased() }
     var maker: String { builtIn ? "Violet" : owner }
     var page: URL? { builtIn ? nil : URL(string: "https://github.com/" + repo) }
 }

@@ -17,6 +17,9 @@ targets:
     platform: macOS
     sources:
       - VioletAgent
+      - path: MacGames
+        type: folder
+        buildPhase: resources
       - ../ios/App/Socks5Server.swift
       - path: ../../docs/missions.json
         buildPhase: resources
