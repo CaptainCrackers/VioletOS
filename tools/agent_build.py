@@ -370,6 +370,55 @@ def with_manifest(app, program):
     return build_initfs.envelope(manifest.read_text(), program)
 
 
+def build_c_app(work, name):
+    """Compile the fixed phone.c entry point with shipped tools; never run repository build scripts."""
+    arch = build_initfs.arch_of()
+    if arch != "aarch64":
+        raise SystemExit("C app workspaces currently require AArch64")
+    app = work / "apps" / name
+    if app.is_symlink() or any(p.is_symlink() for p in app.rglob("*")):
+        raise SystemExit("C app source must contain only regular files and directories")
+    start = time.monotonic()
+    out_dir = work / "target/agent-out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out = out_dir / name
+    seal = out_dir / (name + "-seal.o")
+    _, env, _ = environment(work)
+    clang = tc.find_llvm_bin("clang", repo=ROOT)
+    sysroot = tc.find_musl_sysroot(arch, repo=ROOT)
+    builtins = tc.find_builtins(arch, clang_bin=clang, repo=ROOT)
+    if clang is None or sysroot is None or builtins is None:
+        raise SystemExit("C builds need the shipped clang, musl sysroot and compiler builtins")
+    rustc = env["RUSTC"]
+    target = build_initfs.ARCHES[arch]["target"]
+    commands = [
+        [rustc, "--edition=2021", "--crate-type=lib", "--emit=obj", "-C", "opt-level=2",
+         "-C", "panic=abort", "-C", "relocation-model=pic", "-C", "codegen-units=1",
+         "--target", target, ROOT / "tools/relro_seal.rs", "-o", seal],
+        [clang, *build_initfs.ARCHES[arch]["c_flags"], "--sysroot=" + str(sysroot),
+         "-isystem", sysroot / "include", "-fPIE", "-static-pie", "-nostdlib",
+         "-Wl,-z,text,-z,relro,-z,max-page-size=65536,-s", "-fuse-ld=lld",
+         "-B" + str(clang.parent), "-O3", "-ffast-math", "-fno-math-errno",
+         "-fno-strict-aliasing", "-fwrapv", "-ffile-prefix-map=" + str(app) + "=/app",
+         sysroot / "lib/rcrt1.o", sysroot / "lib/crti.o", seal, app / "phone.c",
+         "-L" + str(sysroot / "lib"), "-lc", builtins, sysroot / "lib/crtn.o", "-o", out],
+    ]
+    for command in commands:
+        result = subprocess.run([str(x) for x in command], cwd=app, env=env,
+                                capture_output=True, text=True)
+        if result.returncode:
+            sys.stderr.write(result.stderr[-6000:])
+            print(json.dumps({"ok": False, "name": name, "language": "c"}))
+            return 1
+    elf_check.check({name: out.read_bytes()}, allow_fixed=elf_check.fixed_allowed(), arch=arch)
+    out.write_bytes(with_manifest(app, out.read_bytes()))
+    title = (app / "app.txt").read_text().strip() if (app / "app.txt").exists() else name.title()
+    print(json.dumps({"ok": True, "name": name, "title": title, "path": str(out),
+                      "bytes": out.stat().st_size, "seconds": round(time.monotonic()-start, 1),
+                      "arch": arch, "language": "c"}))
+    return 0
+
+
 def build(work, name):
     # runtime/open/appstore.rs NEW_NAME: /data/NAME.KEY must fit Storage's 16 characters.
     if not re.fullmatch(r"[a-z0-9_-]{1,12}", name):
@@ -378,6 +427,9 @@ def build(work, name):
     rust_app = work / "apps" / name
     is_python = (python_app / "main.py").is_file()
     is_rust = (rust_app / "Cargo.toml").is_file()
+    is_c = (rust_app / "phone.c").is_file()
+    if sum((is_python, is_rust, is_c)) > 1:
+        raise SystemExit("Keep only one entry point per app")
     if is_python and is_rust:
         raise SystemExit(f"Both python/{name} and apps/{name} exist; keep only one language for {name}")
     app = python_app if is_python else rust_app
@@ -388,6 +440,8 @@ def build(work, name):
                 raise SystemExit(f"Put the app capabilities in {app / build_initfs.MANIFEST} before building; {filename} is ignored.")
     if is_python:
         return build_python(work, name)
+    if is_c:
+        return build_c_app(work, name)
     if not is_rust:
         raise SystemExit(f"no app at {app} (make python/{name}/main.py, or apps/{name}/Cargo.toml and src/main.rs)")
     cargo, env, arch = environment(work, target_flags=True)

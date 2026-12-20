@@ -80,6 +80,32 @@ class Manifests(unittest.TestCase):
             agent_build.clone_workspace(template, one)
             self.assertEqual((one / "target/warm").read_bytes(), b"modified")
 
+    def test_c_entry_dispatch_never_runs_repository_build_script(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            app = work / "apps/cdemo"
+            app.mkdir(parents=True)
+            (app / "phone.c").write_text("int main(void) { return 0; }")
+            marker = work / "ran-hook"
+            (app / "build.py").write_text("open(" + repr(str(marker)) + ", 'w').write('bad')")
+            with patch.object(agent_build, "build_c_app", return_value=0) as build:
+                self.assertEqual(agent_build.build(work, "cdemo"), 0)
+                build.assert_called_once_with(work, "cdemo")
+            self.assertFalse(marker.exists())
+            (app / "Cargo.toml").touch()
+            with self.assertRaisesRegex(SystemExit, "one entry point"):
+                agent_build.build(work, "cdemo")
+
+    def test_c_entry_rejects_symlinked_sources_before_toolchain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            app = work / "apps/cdemo"
+            app.mkdir(parents=True)
+            (app / "phone.c").symlink_to(work / "outside.c")
+            with patch.object(agent_build.build_initfs, "arch_of", return_value="aarch64"):
+                with self.assertRaisesRegex(SystemExit, "regular files"):
+                    agent_build.build_c_app(work, "cdemo")
+
     def test_agent_build_rejects_misnamed_capabilities_before_compiling(self):
         for language, entry, manifest in [("apps", "Cargo.toml", "manifest.yaml"), ("python", "main.py", "manifest.yml")]:
             with self.subTest(language=language), tempfile.TemporaryDirectory() as tmp:
