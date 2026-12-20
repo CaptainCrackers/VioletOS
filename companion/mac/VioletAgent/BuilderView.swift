@@ -277,6 +277,12 @@ struct AppsPage: View {
             }
         }
         .animation(Violet.hover, value: boxShown)
+        // `--preview apps --preview-box PACKAGE`: the page with that app's box open, to photograph it
+        .onAppear {
+            let args = CommandLine.arguments
+            guard PreviewScreen.requested != nil, let i = args.firstIndex(of: "--preview-box"), i + 1 < args.count else { return }
+            shownApp = (directory.apps + Self.builtIn).first { $0.package == args[i + 1] }
+        }
     }
 
     private func closeBox() {
@@ -651,6 +657,7 @@ struct DirectoryAppSheet: View {
     let close: () -> Void
 
     var body: some View {
+        // the name and the keys stay put; in a short window the rest scrolls under them, so nothing is out of reach
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: Phi.s13) {
                 AppMark(package: app.package, size: Phi.s55)
@@ -665,6 +672,18 @@ struct DirectoryAppSheet: View {
                     .accessibilityIdentifier("apps.sheet.action")
                 CloseKey(close: close)
             }
+            ViewThatFits(in: .vertical) {
+                about
+                ScrollView { about }.scrollIndicators(.never)
+            }
+        }
+        .padding(Phi.s34)
+        .frame(width: 544)
+        .background(Violet.ground)
+    }
+
+    private var about: some View {
+        VStack(alignment: .leading, spacing: 0) {
             let shots = DirectoryArt.shots(for: app.package)
             if !shots.isEmpty {
                 HStack(alignment: .top, spacing: Phi.s13) {
@@ -696,9 +715,7 @@ struct DirectoryAppSheet: View {
             }
             .padding(.top, Phi.s21)
         }
-        .padding(Phi.s34)
-        .frame(width: 544)
-        .background(Violet.ground)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
