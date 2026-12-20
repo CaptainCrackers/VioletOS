@@ -142,7 +142,11 @@ final class Codex {
         let writeRules = builderWriteRoots.map { "\(path($0.path)) = \"write\"" }
         let rules = (denied + writeRules).joined(separator: ", ")
         let profile = "permissions.\(Self.builderPermissions)={ extends = \":workspace\", filesystem = { \(rules) }, network = { enabled = false } }"
-        return ["--strict-config", "-c", "default_permissions=\"\(Self.builderPermissions)\"", "-c", profile]
+        // With its tools handed over directly (CodexDirectTools.swift) Codex's web search goes to the model as
+        // a function named `web.run`, a name the model keeps for itself: every build then ended in a second
+        // with "Function 'web.run' is reserved". The builder has no network, so it has no search either.
+        return ["--strict-config", "-c", "default_permissions=\"\(Self.builderPermissions)\"", "-c", profile,
+                "-c", "web_search=\"disabled\""]
     }
     private let sandbox: String
     /// The typed chat and the app writer run under a lock on what they may read (ChatLock.swift), checked when
@@ -634,6 +638,10 @@ final class Codex {
             else if let error = turn?["error"] as? [String: Any] {
                 turnFailure = (error["codexErrorInfo"], error["message"] as? String ?? "")
             } else if turnFailure == nil { turnFailure = (nil, "") }
+            // The log says why a build stopped: the builder's own reply is empty when the request was refused.
+            if isBuilder, status == "failed", let why = turnFailure?.1, !why.isEmpty {
+                onLog("Codex builder turn failed: \(why.prefix(300))")
+            }
             if asking != nil {
                 finishQuestion(error: status == "completed" ? nil : "The turn \(status).")
                 return
