@@ -1,6 +1,4 @@
-// The directory: every app people have shared for Violet, as the phone's Store lists them (apps/open/store/src/
-// github.rs): public GitHub repositories with the violetos topic, most starred first. The rules here (which
-// repositories count, an app's package, title and kind) follow that file, so the Mac and the phone show one list.
+// Discover public VioletOS projects, verify their releases, then apply the Mac catalog selection.
 import Combine
 import Foundation
 
@@ -282,8 +280,7 @@ enum AppDirectory {
     }
 }
 
-/// Optional per-Mac catalog choices. Discovery and release verification still run normally.
-/// Removing catalog-selection.json restores the full public catalog on the next refresh or launch.
+/// The bundled list is the default. A local review file can override it without changing the shared cache.
 struct DirectorySelection: Codable {
     struct Entry: Codable { var title: String; var package: String; var kind: DirectoryApp.Kind }
     var entries: [Entry]
@@ -310,10 +307,15 @@ struct DirectorySelection: Codable {
             return app
         }
     }
-    static func load(beside cache: URL?) -> DirectorySelection? {
-        guard let cache,
-              let data = try? Data(contentsOf: cache.deletingLastPathComponent().appendingPathComponent("catalog-selection.json")) else { return nil }
-        return try? JSONDecoder().decode(Self.self, from: data)
+    static func load(beside cache: URL?, bundled: URL? = Bundle.main.url(forResource: "catalog-selection", withExtension: "json")) -> DirectorySelection? {
+        let local = cache?.deletingLastPathComponent().appendingPathComponent("catalog-selection.json")
+        for url in [local, bundled].compactMap({ $0 }) {
+            if let data = try? Data(contentsOf: url),
+               let selection = try? JSONDecoder().decode(Self.self, from: data) {
+                return selection
+            }
+        }
+        return nil
     }
 }
 

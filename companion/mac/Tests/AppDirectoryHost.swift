@@ -107,20 +107,20 @@ enum AppDirectoryHost {
         let selected = selection.apply([ink, lander])
         precondition(selected.map(\.title) == ["Moon Lander", "Ink and Water"])
         precondition(selected[0].kind == .games && selected[1].kind == .tools)
-        precondition(DirectorySelection.load(beside: nil) == nil, "normal clients have no selection")
-
-        let marked = DirectorySelection(entries: [], builtIns: [
-            .init(title: "Chess", package: "chess", kind: .games),
-            .init(title: "Recorder", package: "recorder", kind: .tools),
-            .init(title: "Calculator", package: "calculator", kind: .tools),
-            .init(title: "Arcade", package: "arcade", kind: .tools),
-            .init(title: "Store", package: "store", kind: .tools),
-            .init(title: "Missions", package: "missions", kind: .tools),
-            .init(title: "Settings", package: "settings", kind: .tools),
-            .init(title: "Home", package: "home", kind: .tools),
-            .init(title: "Agent", package: "agent", kind: .tools),
-            .init(title: "My Violet", package: "myviolet", kind: .tools)
-        ])
+        let resource = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("VioletAgent/catalog-selection.json")
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let local = temp.appendingPathComponent("catalog-selection.json")
+        let directoryCache = temp.appendingPathComponent("app-directory.json")
+        let marked = DirectorySelection.load(beside: directoryCache, bundled: resource)!
+        precondition(marked.entries.count == 23)
+        precondition(marked.apply([ink, lander]).map(\.package) == ["moonlander", "ink-water"])
+        try JSONEncoder().encode(selection).write(to: local)
+        precondition(DirectorySelection.load(beside: directoryCache, bundled: resource)?.entries.count == selection.entries.count)
+        try Data("invalid".utf8).write(to: local)
+        precondition(DirectorySelection.load(beside: directoryCache, bundled: resource)?.entries.count == 23)
         let allSystem = DirectorySelection.systemPackages.map { DirectoryApp(repo: "", owner: "", package: $0, title: $0, blurb: "", kind: .games, updated: nil, builtIn: true) }
         let chosen = marked.applyBuiltIns(allSystem)
         precondition(chosen.map(\.package) == ["chess", "recorder", "calculator", "arcade", "store", "missions", "settings", "home", "agent", "myviolet"])
