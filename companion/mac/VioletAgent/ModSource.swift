@@ -34,10 +34,9 @@ enum ModSource {
                 try fm.copyItem(at: file, to: out)
             } else { throw CocoaError(.fileReadNoPermission) }
         }
-        // Native games may keep the save name inside a C include.
-        if fm.fileExists(atPath: destination.appendingPathComponent("phone.c").path),
-           let members = fm.enumerator(at: destination, includingPropertiesForKeys: nil) {
-            for case let file as URL in members where ["c", "h"].contains(file.pathExtension) {
+        // Rewrite storage paths only in the derivative, including headers and Rust sources.
+        if let members = fm.enumerator(at: destination, includingPropertiesForKeys: nil) {
+            for case let file as URL in members where ["c", "h", "rs", "py"].contains(file.pathExtension) {
                 let code = try String(contentsOf: file, encoding: .utf8)
                 let rewritten = code.replacingOccurrences(of: "/data/" + original, with: "/data/" + package)
                 if code != rewritten { try rewritten.write(to: file, atomically: true, encoding: .utf8) }
