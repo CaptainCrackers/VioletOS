@@ -8,6 +8,7 @@ enum AgentPlace: Hashable {
     case current
     case missions
     case apps
+    case games
     case settings
     case buyViolet
     case chat(UUID)

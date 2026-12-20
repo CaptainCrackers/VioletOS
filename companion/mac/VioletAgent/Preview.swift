@@ -4,7 +4,7 @@
 import SwiftUI
 
 enum PreviewScreen: String, CaseIterable {
-    case unpaired, home, working, done, pair, builder, built, chat, phone, missions, mission, pairing, apps, menus, models, buy
+    case unpaired, home, working, done, pair, builder, built, chat, phone, missions, mission, pairing, apps, games, menus, models, buy
     /// a chat as long as a full day's work: about two hundred messages and eight builds with hundreds of steps
     case heavy
     /// the page of an app that needs you, in that chat: its latest try failed, after a brief of a thousand characters
@@ -97,6 +97,7 @@ struct PreviewRoot: View {
         case .chat: return .chat(Self.oldChats[0].id)
         case .missions: return .missions
         case .apps: return .apps
+        case .games: return .games
         case .models: return .settings
         default: return .current
         }

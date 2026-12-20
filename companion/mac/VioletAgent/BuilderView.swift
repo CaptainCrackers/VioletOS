@@ -211,7 +211,21 @@ private struct BuilderReply: View {
     }
 }
 
-/// Your apps: everything your agent made or is making for your phone, as tiles; open one for its page.
+/// The page's measures: one scale in the golden ratio (each step the sum of the two before it), so every gap
+/// and size on the page is a step of it. The app's own corner radii and text sizes stay as they are elsewhere.
+enum Phi {
+    static let s8: CGFloat = 8
+    static let s13: CGFloat = 13
+    static let s21: CGFloat = 21
+    static let s34: CGFloat = 34
+    static let s55: CGFloat = 55
+    static let s89: CGFloat = 89
+    /// an app's mark in a row: the row is 68 tall, and 68 / φ is 42
+    static let mark: CGFloat = 42
+}
+
+/// Apps: the directory of everything people have shared for Violet, with the apps you made at the top. Open an
+/// app for its sheet; Get asks your agent to install it.
 struct AppsPage: View {
     let builders: [BuilderSummary]
     var emptyState: YourAppsCatalog.EmptyState = .nothingYet
@@ -219,11 +233,17 @@ struct AppsPage: View {
     var canOpenOnPhone: Bool = true
     var phoneName: String = "your phone"
     var physicalVioletName: String? = nil
+    @ObservedObject var directory: AppDirectoryStore
+    /// the names of the apps on the phone, to say Open in place of Get
+    var installed: Set<String> = []
     let open: (String) -> Void
     var openApp: ((String) -> Void)? = nil
     var openBuilderApp: ((BuilderSummary) -> Void)? = nil
+    /// asks the agent for an app from the directory
+    var get: (DirectoryApp) -> Void = { _ in }
+    /// asks the agent to share one of your apps to the directory
+    var share: (BuilderSummary) -> Void = { _ in }
     var studioWorkspace: URL? = nil
-    let newApp: () -> Void
     let missions: () -> Void
     @Environment(\.showPhone) private var showPhone
     @State private var reviewedSend: ReviewedAppSend?
@@ -232,114 +252,49 @@ struct AppsPage: View {
     private struct StudioRequest: Identifiable {
         let id = UUID()
         var app: String? = nil
+        var create = false
     }
     @State private var studioRequest: StudioRequest?
+    @State private var query = ""
+    @State private var category: AppDirectory.Category = .all
+    @State private var showingAllMine = false
+    @State private var shownApp: DirectoryApp?
+    @State private var shownMine: BuilderSummary?
+    private var boxShown: Bool { shownApp != nil || shownMine != nil }
+
+    /// how many of your apps stand on the page before See all
+    private static let mineShown = 4
+    static let builtIn: [DirectoryApp] = BuiltInApp.all.map {
+        DirectoryApp(repo: "", owner: "", package: $0.packageName, title: $0.name, blurb: "",
+                     kind: AppDirectory.classify(repoName: $0.packageName, package: $0.packageName, blurb: "", topics: []),
+                     updated: nil, builtIn: true, symbol: $0.symbol)
+    }
+    private var featured: DirectoryApp? {
+        AppDirectory.featured(shared: directory.apps, builtIn: Self.builtIn, pictured: { !DirectoryArt.shots(for: $0.package).isEmpty })
+    }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                Text("Your apps").font(Violet.display(34)).tracking(-0.34).foregroundStyle(Violet.ink)
-                Text("Open an app in Preview or on your phone. Choose an app you made to edit or share it.")
+                HStack(alignment: .bottom, spacing: Phi.s21) {
+                    Text("Apps").font(Violet.display(34)).tracking(-0.34).foregroundStyle(Violet.ink)
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer(minLength: 0)
+                    searchField
+                }
+                Text("Everything people have made for Violet. Get one for your phone, or share your own.")
                     .font(Violet.text(14.5)).foregroundStyle(Violet.inkSoft).lineSpacing(3)
                     .fixedSize(horizontal: false, vertical: true)
-                    .padding(.top, 8).padding(.bottom, 16)
-                HStack(spacing: 8) {
-                    Button(action: newApp) {
-                        Label("New app", systemImage: "plus")
-                    }
-                    .buttonStyle(Pill(kind: .dark, height: 34))
-                    .accessibilityLabel("New app")
-                    .accessibilityIdentifier("appsPageNewAppButton")
-
-                    Button {
-                        studioRequest = StudioRequest()
-                    } label: {
-                        Label("App Studio", systemImage: "hammer")
-                    }
-                    .buttonStyle(Pill(kind: .raised, height: 34))
-                    .accessibilityLabel("App Studio")
-                    .accessibilityIdentifier("appsPageAppStudioButton")
+                    .padding(.top, Phi.s8)
+                if let featured {
+                    FeaturedApp(app: featured, action: actionLabel(featured), open: { shownApp = featured }, act: { act(featured) })
+                        .padding(.top, Phi.s21)
                 }
-                .padding(.bottom, 22)
-                if let sendNotice, !sendNotice.isEmpty {
-                    Text(sendNotice).font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
-                        .fixedSize(horizontal: false, vertical: true).padding(.bottom, 12)
-                }
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text("Made by your agent").font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft)
-                    if isOfflineCached && !builders.isEmpty {
-                        Text("· Showing last synced apps (\(phoneName) is offline)")
-                            .font(Violet.text(12)).foregroundStyle(Violet.inkFaint)
-                    }
-                }
-                .padding(.bottom, 10)
-                if builders.isEmpty {
-                    VStack(alignment: .leading, spacing: 12) {
-                        switch emptyState {
-                        case .syncing:
-                            HStack(spacing: 8) {
-                                ProgressView().controlSize(.small)
-                                Text("Checking apps on \(phoneName)…")
-                                    .font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
-                            }
-                        case .unavailable:
-                            Text("Connect \(phoneName) to see the apps installed on it.")
-                                .font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
-                            Button("See the missions", action: missions).buttonStyle(Pill(kind: .dark, height: 34))
-                        case .nothingYet, .none:
-                            Text("Nothing yet. Ask your agent for an app, or take on a mission and earn points for it.")
-                                .font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
-                            Button("See the missions", action: missions).buttonStyle(Pill(kind: .dark, height: 34))
-                        }
-                    }
-                } else {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 196), spacing: 12)], alignment: .leading, spacing: 12) {
-                        ForEach(builders) { b in
-                            Button { open(b.id) } label: { AppCard(builder: b) }
-                                .buttonStyle(CardPress())
-                                .contextMenu {
-                                    if b.build.installed, let pkg = b.build.appName {
-                                        if let openBuilderApp {
-                                            Button("Open on \(b.origin.displayLabel)") { openBuilderApp(b) }
-                                                .disabled(!b.canOpen)
-                                        } else if let openApp {
-                                            Button("Open on \(phoneName)") { openApp(pkg) }
-                                                .disabled(!canOpenOnPhone)
-                                        }
-                                        if b.origin.isEmulator, physicalVioletName != nil {
-                                            Button("Send to phone") {
-                                                reviewedSend = ReviewedAppSend(appName: pkg, title: b.build.name, fileURL: b.build.file)
-                                                showingSendReview = reviewedSend != nil
-                                            }
-                                        }
-                                        Button("Edit & Rebuild") {
-                                            studioRequest = StudioRequest(app: pkg)
-                                        }
-                                    }
-                                }
-                        }
-                    }
-                }
-                Text("Built-in apps").font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft)
-                    .padding(.top, 30).padding(.bottom, 12)
-                // the phone's apps as its Home draws them: a tile each, the name at top left, the mark at bottom left
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 118), spacing: 6)], spacing: 6) {
-                    ForEach(BuiltInApp.all) { app in
-                        Button {
-                            if canOpenOnPhone, let openApp {
-                                openApp(app.packageName)
-                            } else {
-                                showPhone()
-                            }
-                        } label: { HomeTile(app: app) }
-                            .buttonStyle(PressScale())
-                            .accessibilityIdentifier("apps.builtin.\(app.packageName)")
-                            .help(canOpenOnPhone ? "Open \(app.name) on \(phoneName)" : "Open the phone to try \(app.name)")
-                    }
-                }
+                mine.padding(.top, Phi.s34)
+                everyone.padding(.top, Phi.s34)
             }
-            .padding(.top, 72)
-            .padding(.bottom, 96)
+            .padding(.top, Phi.s89)
+            .padding(.bottom, Phi.s89)
             .padding(.horizontal, textInset)
             .frame(maxWidth: Violet.column, alignment: .leading)
             .padding(.horizontal, 32)
@@ -347,6 +302,7 @@ struct AppsPage: View {
         }
         .scrollIndicators(.never)
         .background(Violet.ground)
+        .task { await directory.refresh() }
         .confirmationDialog(reviewedSend?.titleText ?? "Send to phone?", isPresented: $showingSendReview, titleVisibility: .visible) {
             Button(reviewedSend?.actionTitle ?? "Send") {
                 reviewedSend?.send { _, message in sendNotice = message }
@@ -359,61 +315,576 @@ struct AppsPage: View {
             AppStudioSheet(
                 initialWorkspace: studioWorkspace,
                 initialAppName: request.app,
-                startInNewAppMode: false,
+                startInNewAppMode: request.create,
                 close: { studioRequest = nil }
             )
         }
+        // an app's box stands over the page; a click anywhere outside it, or Escape, puts it away
+        .overlay {
+            if boxShown {
+                ZStack {
+                    Color.black.opacity(0.34)
+                        .contentShape(Rectangle())
+                        .onTapGesture(perform: closeBox)
+                        .accessibilityLabel("Close")
+                        .accessibilityAddTraits(.isButton)
+                    Group {
+                        if let app = shownApp {
+                            DirectoryAppSheet(app: app, action: actionLabel(app), act: { closeBox(); act(app) }, close: closeBox)
+                        } else if let b = shownMine {
+                            YourAppSheet(builder: b,
+                                         openLabel: b.build.installed && b.build.appName != nil ? "Open" : nil,
+                                         canOpen: b.canOpen,
+                                         open: { closeBox(); openMine(b) },
+                                         keepBuilding: { closeBox(); open(b.id) },
+                                         share: { closeBox(); share(b) },
+                                         close: closeBox)
+                        }
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: Violet.card, style: .continuous))
+                    .padding(Phi.s34)
+                }
+                .transition(.opacity)
+            }
+        }
+        .animation(Violet.hover, value: boxShown)
+        // `--preview apps --preview-box PACKAGE`: the page with that app's box open, to photograph it
+        .onAppear {
+            let args = CommandLine.arguments
+            guard PreviewScreen.requested != nil, let i = args.firstIndex(of: "--preview-box"), i + 1 < args.count else { return }
+            shownApp = (directory.apps + Self.builtIn).first { $0.package == args[i + 1] }
+        }
+    }
+
+    private func closeBox() {
+        shownApp = nil
+        shownMine = nil
+    }
+
+    /// Apps two to a row, every row as tall as its taller app: words wrap in full and are never cut short.
+    private func rows<Item: Identifiable, Row: View>(_ items: [Item], @ViewBuilder row: @escaping (Item) -> Row) -> some View {
+        let pairs = stride(from: 0, to: items.count, by: 2).map { Array(items[$0..<min($0 + 2, items.count)]) }
+        return Grid(horizontalSpacing: Phi.s8, verticalSpacing: Phi.s8) {
+            ForEach(pairs, id: \.first?.id) { pair in
+                GridRow {
+                    ForEach(pair) { row($0) }
+                    if pair.count == 1 { Color.clear.gridCellUnsizedAxes(.vertical) }
+                }
+            }
+        }
+    }
+
+    private var searchField: some View {
+        HStack(spacing: Phi.s8) {
+            Image(systemName: "magnifyingglass").font(.system(size: 12.5)).foregroundStyle(Violet.inkSoft)
+            TextField("Search apps", text: $query)
+                .textFieldStyle(.plain)
+                .font(Violet.text(14))
+                .foregroundStyle(Violet.ink)
+                .accessibilityIdentifier("apps.search")
+            if !query.isEmpty {
+                Button { query = "" } label: { Image(systemName: "xmark.circle.fill").font(.system(size: 12.5)).foregroundStyle(Violet.inkSoft) }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Clear search")
+            }
+        }
+        .padding(.horizontal, Phi.s13)
+        .frame(width: 240, height: Phi.s34)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Violet.fill))
+    }
+
+    // MARK: your apps
+
+    @ViewBuilder private var mine: some View {
+        let shown = showingAllMine ? builders : Array(builders.prefix(Self.mineShown))
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: Phi.s13) {
+                Text("Your apps").font(Violet.text(15).weight(.medium)).foregroundStyle(Violet.ink)
+                    .accessibilityAddTraits(.isHeader)
+                if builders.count > Self.mineShown {
+                    Button(showingAllMine ? "Show fewer" : "See all \(builders.count)") { showingAllMine.toggle() }
+                    .buttonStyle(.plain)
+                    .font(Violet.text(13)).foregroundStyle(Violet.inkSoft).underline()
+                    .accessibilityIdentifier("apps.mine.seeAll")
+                }
+                Spacer(minLength: 0)
+                Button { studioRequest = StudioRequest(create: true) } label: { Label("New app", systemImage: "plus") }
+                    .buttonStyle(Pill(height: 30))
+                    .accessibilityLabel("New App")
+                    .accessibilityIdentifier("appsPageNewAppButton")
+            }
+            .padding(.bottom, Phi.s13)
+            if let sendNotice, !sendNotice.isEmpty {
+                Text(sendNotice).font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
+                    .fixedSize(horizontal: false, vertical: true).padding(.bottom, Phi.s13)
+            }
+            if isOfflineCached && !builders.isEmpty {
+                Text("Showing last synced apps (\(phoneName) is offline)")
+                    .font(Violet.text(12)).foregroundStyle(Violet.inkSoft).padding(.bottom, Phi.s13)
+            }
+            if builders.isEmpty {
+                mineEmpty
+            } else {
+                rows(shown) { b in
+                    AppRow(title: b.build.title, line: mineLine(b), package: b.build.appName ?? b.build.title, running: running(b),
+                           action: mineAction(b).label, open: { shownMine = b }, act: { mineAction(b).run() })
+                        .contextMenu { mineMenu(b) }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var mineEmpty: some View {
+        VStack(alignment: .leading, spacing: Phi.s13) {
+            switch emptyState {
+            case .syncing:
+                HStack(spacing: Phi.s8) {
+                    ProgressView().controlSize(.small)
+                    Text("Checking apps on \(phoneName)").font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
+                }
+            case .unavailable:
+                Text("Connect \(phoneName) to see the apps installed on it.").font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
+                Button("See the missions", action: missions).buttonStyle(Pill(kind: .dark, height: 34))
+            case .nothingYet, .none:
+                Text("Nothing yet. Ask your agent for an app, or take on a mission and earn points for it.")
+                    .font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
+                Button("See the missions", action: missions).buttonStyle(Pill(kind: .dark, height: 34))
+            }
+        }
+    }
+
+    private func running(_ b: BuilderSummary) -> Bool { b.build.status == .running || b.build.status == .queued }
+
+    private func mineLine(_ b: BuilderSummary) -> String {
+        let place = b.origin.isEmulator ? "Preview" : b.origin.displayLabel
+        return place + " · " + (running(b) ? b.stage : (b.isOfflineCached ? "Offline cache" : b.line))
+    }
+
+    /// The one key on a row of yours: follow a build that is not finished, else share what is on the phone.
+    private func mineAction(_ b: BuilderSummary) -> (label: String, run: () -> Void) {
+        if running(b) { return ("Follow", { open(b.id) }) }
+        if b.build.status == .failed || b.build.status == .stopped { return ("Continue", { open(b.id) }) }
+        if b.build.installed, b.build.appName != nil { return ("Share", { share(b) }) }
+        return ("Open", { open(b.id) })
+    }
+
+    private func openMine(_ b: BuilderSummary) {
+        guard let pkg = b.build.appName else { return }
+        if let openBuilderApp { openBuilderApp(b) } else if let openApp { openApp(pkg) }
+    }
+
+    @ViewBuilder private func mineMenu(_ b: BuilderSummary) -> some View {
+        if b.build.installed, let pkg = b.build.appName {
+            if let openBuilderApp {
+                Button("Open on \(b.origin.displayLabel)") { openBuilderApp(b) }.disabled(!b.canOpen)
+            } else if let openApp {
+                Button("Open on \(phoneName)") { openApp(pkg) }.disabled(!canOpenOnPhone)
+            }
+            if b.origin.isEmulator, physicalVioletName != nil {
+                Button("Send to phone") {
+                    reviewedSend = ReviewedAppSend(appName: pkg, title: b.build.title, fileURL: b.build.file)
+                    showingSendReview = reviewedSend != nil
+                }
+            }
+            Button("Edit and rebuild") { studioRequest = StudioRequest(app: pkg) }
+            Button("Share to the Store") { share(b) }
+        }
+    }
+
+    // MARK: from everyone
+
+    @ViewBuilder private var everyone: some View {
+        let apps = AppDirectory.listing(shared: directory.apps, builtIn: Self.builtIn, category: category, query: query, featured: featured)
+        VStack(alignment: .leading, spacing: 0) {
+            Text("From everyone").font(Violet.text(15).weight(.medium)).foregroundStyle(Violet.ink)
+                .accessibilityAddTraits(.isHeader)
+                .padding(.bottom, Phi.s13)
+            HStack(spacing: Phi.s8) {
+                ForEach(AppDirectory.Category.allCases) { item in
+                    Button(item.name) { category = item }
+                        .buttonStyle(Chip(chosen: category == item))
+                        .accessibilityAddTraits(category == item ? .isSelected : [])
+                        .accessibilityIdentifier("apps.category.\(item.rawValue)")
+                }
+            }
+            .padding(.bottom, Phi.s13)
+            if case .failed(let message) = directory.status {
+                HStack(spacing: Phi.s13) {
+                    Text(message).font(Violet.text(12)).foregroundStyle(Violet.inkSoft).fixedSize(horizontal: false, vertical: true)
+                    Button("Try again") { Task { await directory.refresh(force: true) } }.buttonStyle(Pill(height: 30))
+                }
+                .padding(.bottom, Phi.s13)
+            }
+            if apps.isEmpty {
+                if directory.status == .loading {
+                    HStack(spacing: Phi.s8) {
+                        ProgressView().controlSize(.small)
+                        Text("Loading the directory").font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
+                    }
+                } else if !query.trimmingCharacters(in: .whitespaces).isEmpty {
+                    Text("No apps match “\(query.trimmingCharacters(in: .whitespaces))”.").font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
+                } else if directory.status == .idle {
+                    Text("No apps here yet.").font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
+                }
+            } else {
+                rows(apps) { app in
+                    AppRow(title: app.title, line: AppDirectory.line(for: app), package: app.package, running: false,
+                           action: actionLabel(app), open: { shownApp = app }, act: { act(app) })
+                        .accessibilityIdentifier("apps.directory.\(app.id)")
+                }
+            }
+        }
+    }
+
+    private func actionLabel(_ app: DirectoryApp) -> String { app.builtIn || installed.contains(app.package) ? "Open" : "Get" }
+
+    private func act(_ app: DirectoryApp) {
+        guard app.builtIn || installed.contains(app.package) else { return get(app) }
+        if canOpenOnPhone, let openApp { openApp(app.package) } else { showPhone() }
     }
 }
 
-/// One app as a card: its tile, as it stands on the phone's Home, its name and where it is.
-private struct AppCard: View {
+/// An app's icon, as it stands on the phone's Home (VioletAppArtwork.swift); the agent's ring while it is being built.
+struct AppMark: View {
+    /// the app's name on the phone
+    let package: String
+    var size: CGFloat = Phi.mark
+    var running = false
+
+    var body: some View {
+        ZStack {
+            if running {
+                RoundedRectangle(cornerRadius: size * (30.0 / 128.0), style: .continuous).fill(Violet.fill)
+                AgentRing(mode: .build).frame(width: size * 0.62, height: size * 0.62)
+            } else {
+                VioletAppIconView(app: PhoneApp(name: package, title: package, bytes: nil, builtIn: false, runningOnPhone: false),
+                                  iconDirectory: DirectoryArt.icons, size: size)
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+}
+
+/// The pictures the page has of an app: screenshots of the app itself, kept in the app (DirectoryArt/).
+enum DirectoryArt {
+    /// where a phone's own app pictures are kept; an app's drawn icon is used when it has none there
+    static let icons = Emulator.shared.supportDirectory.appendingPathComponent("app-icons", isDirectory: true)
+    private static var cache: [String: [NSImage]] = [:]
+
+    /// The app's screenshots, in the order to show them; empty when the page has none of it.
+    static func shots(for package: String) -> [NSImage] {
+        if let known = cache[package] { return known }
+        let found = (1...3).compactMap { n in
+            Bundle.main.url(forResource: "directory-\(package)-\(n)", withExtension: "jpg").flatMap { NSImage(contentsOf: $0) }
+        }
+        cache[package] = found
+        return found
+    }
+}
+
+/// A screenshot as a small phone screen: the whole picture, at a given width.
+struct ShotView: View {
+    let image: NSImage
+    let width: CGFloat
+    var body: some View {
+        Image(nsImage: image).resizable().aspectRatio(contentMode: .fit)
+            .frame(width: width)
+            .clipShape(RoundedRectangle(cornerRadius: Phi.s13, style: .continuous))
+            .accessibilityHidden(true)
+    }
+}
+
+/// One app as a row of the page: its mark, its name and a line about it open its sheet; its one key acts on it.
+private struct AppRow: View {
+    let title: String
+    let line: String
+    let package: String
+    let running: Bool
+    let action: String
+    let open: () -> Void
+    let act: () -> Void
+    @State private var hover = false
+
+    var body: some View {
+        HStack(spacing: Phi.s13) {
+            Button(action: open) {
+                HStack(spacing: Phi.s13) {
+                    AppMark(package: package, running: running)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(title).font(Violet.text(15)).foregroundStyle(Violet.ink)
+                        Text(line).font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
+                    }
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .frame(maxHeight: .infinity)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(title + ", " + line)
+            Button(action, action: act).buttonStyle(Pill(height: 30))
+                .accessibilityLabel(action + " " + title)
+        }
+        .padding(Phi.s13)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(Violet.raised))
+        .overlay(RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(hover ? Violet.hoverTint : .clear)
+            .allowsHitTesting(false).animation(Violet.hover, value: hover))
+        .onHover { hover = $0 }
+    }
+}
+
+/// A kind of app to show: a small tile, a tone darker when it is the chosen one.
+private struct Chip: ButtonStyle {
+    let chosen: Bool
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(Violet.text(13))
+            .foregroundStyle(chosen ? Violet.onChosenTile : Violet.ink)
+            .padding(.horizontal, Phi.s13)
+            .frame(height: 30)
+            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(chosen ? Violet.chosenTile : Violet.fill))
+            .contentShape(Rectangle())
+            .scaleEffect(configuration.isPressed ? 0.98 : 1)
+            .animation(Violet.press, value: configuration.isPressed)
+    }
+}
+
+/// The app at the top of the directory, on a card split in the golden ratio: the words take the long part, the
+/// app's own screens the short one.
+private struct FeaturedApp: View {
+    let app: DirectoryApp
+    let action: String
+    let open: () -> Void
+    let act: () -> Void
+    /// the column (700 less its insets) over φ²
+    private static let short: CGFloat = 254
+    private static let height: CGFloat = 233
+
+    var body: some View {
+        let shots = Array(DirectoryArt.shots(for: app.package).prefix(2))
+        HStack(alignment: .top, spacing: 0) {
+            VStack(alignment: .leading, spacing: 0) {
+                Caps("Featured")
+                Button(action: open) {
+                    HStack(spacing: Phi.s13) {
+                        AppMark(package: app.package, size: Phi.s55)
+                        Text(app.title).font(Violet.display(26)).tracking(-0.26).foregroundStyle(Violet.ink)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(.top, Phi.s13)
+                Text(AppDirectory.line(for: app)).font(Violet.text(14.5)).foregroundStyle(Violet.ink).lineSpacing(3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, Phi.s13)
+                Spacer(minLength: Phi.s21)
+                Button(action, action: act).buttonStyle(Pill(height: Phi.s34))
+                    .accessibilityLabel(action + " " + app.title)
+            }
+            .padding(.vertical, Phi.s21)
+            .padding(.leading, Phi.s34)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            // the app's own screens, standing on the card's foot; its icon, large, when the page has none
+            Group {
+                if shots.isEmpty {
+                    AppMark(package: app.package, size: 144).frame(maxHeight: .infinity)
+                } else {
+                    HStack(alignment: .top, spacing: Phi.s13) {
+                        ForEach(Array(shots.enumerated()), id: \.offset) { i, shot in
+                            ShotView(image: shot, width: 89).padding(.top, i == 0 ? Phi.s34 : Phi.s13)
+                        }
+                    }
+                    .frame(height: Self.height, alignment: .top)
+                }
+            }
+            .frame(width: Self.short)
+        }
+        .frame(minHeight: Self.height)
+        .background(RoundedRectangle(cornerRadius: Violet.card, style: .continuous).fill(Violet.raised))
+        .clipShape(RoundedRectangle(cornerRadius: Violet.card, style: .continuous))
+    }
+}
+
+/// A sheet's close key.
+private struct CloseKey: View {
+    let close: () -> Void
+    var body: some View {
+        Button(action: close) { Image(systemName: "xmark") }
+            .buttonStyle(RoundKey(dark: false, size: 30))
+            .keyboardShortcut(.cancelAction)
+            .accessibilityLabel("Close")
+    }
+}
+
+/// An app from the directory, over the page: what it is, who made it, and the one key that gets or opens it.
+struct DirectoryAppSheet: View {
+    let app: DirectoryApp
+    let action: String
+    let act: () -> Void
+    let close: () -> Void
+
+    var body: some View {
+        // the name and the keys stay put; in a short window the rest scrolls under them, so nothing is out of reach
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: Phi.s13) {
+                AppMark(package: app.package, size: Phi.s55)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(app.title).font(Violet.display(26)).tracking(-0.26).foregroundStyle(Violet.ink)
+                    Text(app.maker).font(Violet.text(13)).foregroundStyle(Violet.inkSoft)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                Button(action, action: act).buttonStyle(Pill(height: Phi.s34))
+                    .keyboardShortcut(.defaultAction)
+                    .accessibilityIdentifier("apps.sheet.action")
+                CloseKey(close: close)
+            }
+            ViewThatFits(in: .vertical) {
+                about
+                ScrollView { about }.scrollIndicators(.never)
+            }
+        }
+        .padding(Phi.s34)
+        .frame(width: 544)
+        .background(Violet.ground)
+    }
+
+    private var about: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            let shots = DirectoryArt.shots(for: app.package)
+            if !shots.isEmpty {
+                HStack(alignment: .top, spacing: Phi.s13) {
+                    // three across the box: its 476 inside, less two gaps, over three
+                    ForEach(Array(shots.enumerated()), id: \.offset) { _, shot in ShotView(image: shot, width: 150) }
+                }
+                .padding(.top, Phi.s21)
+            }
+            Text(app.builtIn ? "\(app.title) comes with Violet. It is already on your phone."
+                 : (app.blurb.isEmpty ? "Its maker has not described it yet." : app.blurb))
+                .font(Violet.text(14.5)).foregroundStyle(Violet.ink).lineSpacing(3)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+                .padding(.top, Phi.s21)
+            if !app.builtIn {
+                Caps("How you get it").padding(.top, Phi.s34).padding(.bottom, Phi.s13)
+                VStack(spacing: 2) {
+                    SheetLine(name: "Get", value: "Puts the request in your chat. Send it, and your agent fetches, builds and installs it.")
+                    SheetLine(name: "Shared from", value: "github.com/" + app.repo)
+                }
+                .clipShape(RoundedRectangle(cornerRadius: Violet.tile, style: .continuous))
+            }
+            HStack(spacing: Phi.s13) {
+                Text(app.builtIn ? "Built in" : AppDirectory.detail(for: app)).font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
+                Spacer(minLength: 0)
+                if let page = app.page {
+                    Link("View on GitHub", destination: page).font(Violet.text(12)).foregroundStyle(Violet.inkSoft).underline()
+                }
+            }
+            .padding(.top, Phi.s21)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// One of your apps, over the page: where it is, and the keys to open it, keep building it or share it.
+struct YourAppSheet: View {
     let builder: BuilderSummary
+    /// nil when it is not on a phone to open
+    let openLabel: String?
+    let canOpen: Bool
+    let open: () -> Void
+    let keepBuilding: () -> Void
+    let share: () -> Void
+    let close: () -> Void
     private var build: BuildCardState { builder.build }
     private var running: Bool { build.status == .running || build.status == .queued }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous).fill(running ? Violet.fill : Violet.chosenTile)
-                    if running {
-                        AgentRing(mode: .build).frame(width: 30, height: 30)
-                    } else {
-                        Text(String(build.name.prefix(1))).font(Violet.display(24)).foregroundStyle(Violet.onChosenTile)
-                    }
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: Phi.s13) {
+                AppMark(package: build.appName ?? build.title, size: Phi.s55, running: running)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(build.title).font(Violet.display(26)).tracking(-0.26).foregroundStyle(Violet.ink)
+                    Text("Made by you").font(Violet.text(13)).foregroundStyle(Violet.inkSoft)
                 }
-                .frame(width: 48, height: 48)
-                Spacer()
-                // (while it runs the ring in its tile says so: not a second one in the corner)
-                if !running { BuilderGlyph(status: build.status) }
+                .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                CloseKey(close: close)
             }
-            VStack(alignment: .leading, spacing: 3) {
-                Text(build.name).font(Violet.text(15)).foregroundStyle(Violet.ink).lineLimit(1)
-                HStack(spacing: 4) {
-                    Text(builder.origin.isEmulator ? "Preview" : builder.origin.displayLabel)
-                        .font(Violet.text(11.5).weight(.medium))
-                        .foregroundStyle(Violet.inkSoft)
-                    Text("·")
-                        .font(Violet.text(11.5))
-                        .foregroundStyle(Violet.inkFaint)
-                    Text(running ? builder.stage : (builder.isOfflineCached ? "Offline cache" : builder.line + (builder.tries > 1 ? " · \(builder.tries) tries" : "")))
-                        .font(Violet.text(12))
-                        .foregroundStyle(Violet.inkSoft)
-                        .lineLimit(1)
+            HStack(spacing: Phi.s8) {
+                if let openLabel {
+                    Button(openLabel, action: open).buttonStyle(Pill(height: Phi.s34)).disabled(!canOpen)
+                        .accessibilityIdentifier("apps.mine.open")
+                }
+                Button(running ? "Follow the build" : "Keep building", action: keepBuilding).buttonStyle(Pill(height: Phi.s34))
+                    .accessibilityIdentifier("apps.mine.keepBuilding")
+                if build.installed, build.appName != nil, !running {
+                    Button("Share to the Store", action: share).buttonStyle(Pill(height: Phi.s34))
+                        .accessibilityIdentifier("apps.mine.share")
                 }
             }
+            .padding(.top, Phi.s21)
+            Caps("Where it is").padding(.top, Phi.s34).padding(.bottom, Phi.s13)
+            VStack(spacing: 2) {
+                SheetLine(name: builder.origin.isEmulator ? "Preview" : builder.origin.displayLabel,
+                          value: running ? builder.stage : (builder.isOfflineCached ? "Offline cache" : builder.line))
+                SheetLine(name: "The directory", value: "Share it to the Store and it appears here for everyone.")
+            }
+            .clipShape(RoundedRectangle(cornerRadius: Violet.tile, style: .continuous))
         }
-        // the same space at the top and the sides; at the foot a lane for a build's progress, the same on every card
-        // so the grid's rows line up, with the bar in its middle and clear of the words above
-        .padding([.top, .horizontal], 18)
-        .padding(.bottom, 36)
-        .frame(maxWidth: .infinity, alignment: .topLeading)
-        .overlay(alignment: .bottom) {
-            if running { BuildProgress(position: build.position).padding(.horizontal, 18).padding(.bottom, 16) }
+        .padding(Phi.s34)
+        .frame(width: 544)
+        .background(Violet.ground)
+    }
+}
+
+/// One line of a sheet's stack of tiles: what it is on the left, its value on the right.
+private struct SheetLine: View {
+    let name: String
+    let value: String
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: Phi.s21) {
+            Text(name).font(Violet.text(14)).foregroundStyle(Violet.ink).fixedSize()
+            Spacer(minLength: 0)
+            Text(value).font(Violet.text(14)).foregroundStyle(Violet.inkSoft).multilineTextAlignment(.trailing)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .background(RoundedRectangle(cornerRadius: Violet.card, style: .continuous).fill(Violet.raised))
-        .contentShape(RoundedRectangle(cornerRadius: Violet.card, style: .continuous))
+        .padding(.vertical, Phi.s13)
+        .padding(.horizontal, Phi.s21)
+        .frame(maxWidth: .infinity)
+        .background(Violet.raised)
+    }
+}
+
+extension AppDirectoryStore {
+    /// The one directory the window reads. A preview (`--preview`) shows a made-up one and reaches no network.
+    static let shared: AppDirectoryStore = PreviewScreen.requested != nil
+        ? AppDirectoryStore(cache: nil, fetch: { previewAnswer })
+        : AppDirectoryStore(cache: Emulator.shared.supportDirectory.appendingPathComponent("app-directory.json"))
+
+    private static var previewAnswer: Data {
+        // a few of the apps that are really shared, so the preview shows their real icons and screens
+        let apps: [(String, String)] = [
+            ("wonderdawg/violetos-moonlander", "Neon-violet direct-touch lunar descent arcade game for VioletOS"),
+            ("wonderdawg/violetos-meld", "Tactile ceramic and blown-glass physics merge puzzle game for VioletOS"),
+            ("wonderdawg/focus-timer", "A minimal focus timer with breaks and daily streaks for VioletOS."),
+            ("wonderdawg/violetos-hypernova", "Native Rust neon-violet bullet-hell arcade shooter for VioletOS"),
+            ("nskpaun/sketch", "Sketch Feed, a Python app for VioletOS"),
+            ("wonderdawg/violetos-bastion", "Minimalist architectural tower defense game for VioletOS"),
+            ("wonderdawg/violetos-pluck", "Interactive ukulele lessons for VioletOS."),
+            ("ConProgramming/violet-converter", "Native VioletOS unit and currency converter"),
+            ("wonderdawg/violetos-stack", "Swiss architectural timing and tower-stacking arcade game for VioletOS"),
+        ]
+        let items: [[String: Any]] = apps.map { repo, about in
+            let parts = repo.split(separator: "/").map(String.init)
+            return ["full_name": repo, "name": parts[1], "owner": ["login": parts[0]], "description": about,
+                    "topics": ["violetos"], "pushed_at": "2026-12-12T09:30:00Z"]
+        }
+        return (try? JSONSerialization.data(withJSONObject: ["items": items])) ?? Data()
     }
 }
 

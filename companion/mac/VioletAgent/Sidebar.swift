@@ -172,6 +172,7 @@ struct AgentShell<PhonePage: View>: View {
 
     @ObservedObject private var updater = AppUpdater.shared
     @ObservedObject private var router = ShellRouter.shared
+    @ObservedObject private var directory = AppDirectoryStore.shared
     @ObservedObject private var onboarding = AppDelegate.shared.onboarding
 
     /// Your apps as the page that follows a build needs them: which app each is, and on which device.
@@ -700,11 +701,21 @@ struct AgentShell<PhonePage: View>: View {
                      canOpenOnPhone: catalog.canOpenOnPhone,
                      phoneName: phone?.name ?? state.phoneName,
                      physicalVioletName: host.physicalPhone?.displayName,
+                     directory: directory,
+                     installed: Set(state.phoneApps.apps.map(\.name)),
                      open: { place = .builder($0) },
                      openApp: { openPairedApp($0) },
                      openBuilderApp: { openBuilderApp($0) },
+                     get: { draft.add(AppDirectory.installRequest(for: $0)); place = .current },
+                     share: { draft.add("Share \($0.build.title) to the store"); place = .current },
                      studioWorkspace: host.emulatorTenant?.studioWorkspaceURL,
-                     newApp: { begin(.newApp) }, missions: { place = .missions })
+                     missions: { place = .missions })
+        case .games:
+            GamesPage(directory: directory,
+                      installed: Set(state.phoneApps.apps.map(\.name)),
+                      canOpenOnPhone: coexistingApps.canOpenOnPhone,
+                      openApp: { openPairedApp($0) },
+                      get: { draft.add(AppDirectory.installRequest(for: $0)); place = .current })
         case .buyViolet:
             BuyVioletPage(openVioletTab: { tab = .phone })
         case .settings:
@@ -1141,13 +1152,18 @@ struct Sidebar: View {
             .accessibilityIdentifier("sidebar.nav.missions")
             row(selected: place == .apps, action: { place = .apps }) {
                 Image(systemName: "square.grid.2x2").font(.system(size: 12.5)).frame(width: 16)
-                Text("Your apps")
+                Text("Apps")
                 Spacer(minLength: 4)
                 if !builders.isEmpty {
                     Text("\(builders.count)").font(Violet.text(12).monospacedDigit()).foregroundStyle(Violet.inkFaint)
                 }
             }
             .accessibilityIdentifier("sidebar.nav.apps")
+            row(selected: place == .games, action: { place = .games }) {
+                Image(systemName: "gamecontroller").font(.system(size: 12.5)).frame(width: 16)
+                Text("Games")
+            }
+            .accessibilityIdentifier("sidebar.nav.games")
             // Reserve space for history even on a short window with a long build queue.
             GeometryReader { space in
                 VStack(alignment: .leading, spacing: 0) {
