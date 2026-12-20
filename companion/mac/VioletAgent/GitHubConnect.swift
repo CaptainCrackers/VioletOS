@@ -48,7 +48,7 @@ enum GitHubWords {
     static let connectToShare = "Connect GitHub to share apps"
     static func shareQuestion(_ app: String) -> String { "Share \(app) publicly?" }
     static func shareDetail(_ name: String) -> String {
-        "This puts the app’s code on GitHub under \(name). Anyone can see and install it. You can delete it on GitHub later."
+        "This puts the app’s code on GitHub under \(name). Anyone can see and download the code. You can delete it on GitHub later."
     }
     static let sharePublicly = "Share publicly"
     static let sharing = "Sharing…"

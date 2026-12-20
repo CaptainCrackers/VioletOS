@@ -190,7 +190,7 @@ enum GitHubConnectHostTest {
 
         // the question's words
         precondition(GitHubWords.shareQuestion("Scorekeeper") == "Share Scorekeeper publicly?")
-        precondition(GitHubWords.shareDetail("owner") == "This puts the app’s code on GitHub under owner. Anyone can see and install it. You can delete it on GitHub later.")
+        precondition(GitHubWords.shareDetail("owner") == "This puts the app’s code on GitHub under owner. Anyone can see and download the code. You can delete it on GitHub later.")
         precondition(GitHubWords.shareDetail("owner").filter { $0 == "." }.count == 3, "at most three sentences")
         precondition(GitHubWords.sharePublicly == "Share publicly" && GitHubWords.connectToShare == "Connect GitHub to share apps")
 
