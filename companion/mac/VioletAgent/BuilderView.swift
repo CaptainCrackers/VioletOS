@@ -345,7 +345,7 @@ struct AppsPage: View {
 
     /// how many of your apps stand on the page before See all
     private static let mineShown = 4
-    static let builtIn: [DirectoryApp] = BuiltInApp.all.map {
+    static let builtIn: [DirectoryApp] = BuiltInApp.all.filter { AppDirectory.visibleInCatalog($0.packageName) }.map {
         DirectoryApp(repo: "", owner: "", package: $0.packageName, title: $0.name, blurb: "",
                      kind: $0.packageName == "arcade" ? .tools : AppDirectory.classify(repoName: $0.packageName, package: $0.packageName, blurb: "", topics: []),
                      updated: nil, builtIn: true, symbol: $0.symbol)

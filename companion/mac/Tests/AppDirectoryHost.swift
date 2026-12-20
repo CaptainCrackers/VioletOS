@@ -93,6 +93,9 @@ enum AppDirectoryHost {
         } catch {}
 
         // Local review choices annotate only verified listings and never fabricate a missing release.
+        precondition(!AppDirectory.visibleInCatalog("pixels"))
+        precondition(!AppDirectory.visibleInCatalog("ladybird"))
+        precondition(AppDirectory.visibleInCatalog("arcade"))
         let selection = DirectorySelection(entries: [
             .init(title: "Moon Lander", package: "moonlander", kind: .games),
             .init(title: "Ink and Water", package: "inkandwater", kind: .tools),

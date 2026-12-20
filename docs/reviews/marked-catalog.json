@@ -22,7 +22,7 @@
     },
     {
       "title": "Dead Air",
-      "package": "deadair",
+      "package": "hurlink",
       "kind": "games"
     },
     {
@@ -62,7 +62,7 @@
     },
     {
       "title": "Dead West",
-      "package": "deadwest",
+      "package": "highmoon",
       "kind": "games"
     },
     {
@@ -97,12 +97,12 @@
     },
     {
       "title": "Ink and Water",
-      "package": "inkandwater",
+      "package": "inkwater",
       "kind": "tools"
     },
     {
       "title": "Metronome",
-      "package": "metronome",
+      "package": "metro",
       "kind": "media"
     },
     {
