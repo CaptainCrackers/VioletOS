@@ -331,7 +331,7 @@ def build_python(work, name):
     shutil.rmtree(data, ignore_errors=True)
     data.mkdir()
     env = dict(os.environ, VIOLET_FAKE="1", VIOLET_FAKE_EVENTS=CHECK_TAPS, VIOLET_FAKE_DATA=str(data),
-               VIOLET_FAKE_SCREEN=str(out_dir / f"{name}.ppm"), PYTHONPATH=str(work / "pylib"),
+               VIOLET_FAKE_SCREEN=str(out_dir / f"{name}.ppm"), PYTHONPATH=os.pathsep.join((str(work / "pylib"), str(ROOT / "apps/lib/python"))),
                PYTHONDONTWRITEBYTECODE="1", TMPDIR=str(work / "target/tmp"))
     (work / "target/tmp").mkdir(parents=True, exist_ok=True)
     # Single-process AST check + fake-screen smoke run (avoids double interpreter startup).
