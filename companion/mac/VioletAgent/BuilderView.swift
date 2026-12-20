@@ -438,7 +438,7 @@ struct AppsPage: View {
         shownMine = nil
     }
 
-    private let posterColumns = [GridItem(.adaptive(minimum: 145, maximum: 210), spacing: Phi.s13)]
+    private let posterColumns = Array(repeating: GridItem(.flexible(), spacing: Phi.s8), count: 4)
 
     // MARK: your apps
 
@@ -472,7 +472,7 @@ struct AppsPage: View {
             if builders.isEmpty {
                 mineEmpty
             } else {
-                LazyVGrid(columns: posterColumns, alignment: .leading, spacing: Phi.s21) {
+                LazyVGrid(columns: posterColumns, alignment: .leading, spacing: Phi.s8) {
                     ForEach(shown) { b in
                         AppPoster(title: b.build.name, subtitle: b.stage, package: b.build.appName ?? b.build.title,
                                   screenshot: DirectoryArt.projectShot(b), action: mineAction(b).label,
@@ -566,7 +566,7 @@ struct AppsPage: View {
                     Text("No apps here yet.").font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
                 }
             } else {
-                LazyVGrid(columns: posterColumns, alignment: .leading, spacing: Phi.s21) {
+                LazyVGrid(columns: posterColumns, alignment: .leading, spacing: Phi.s8) {
                     ForEach(apps) { app in
                         AppPoster(title: app.title, subtitle: app.builtIn ? "Built in" : app.maker, package: app.package,
                                   screenshot: DirectoryArt.shots(for: app.package).first,
@@ -667,10 +667,10 @@ private struct AppPoster: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Button(action: open) {
-                Color.clear.aspectRatio(0.56, contentMode: .fit)
-                    .overlay {
+                Color.clear.aspectRatio(1 / 1.618, contentMode: .fit)
+                    .overlay(alignment: .top) {
                         if let screenshot {
-                            Image(nsImage: screenshot).resizable().aspectRatio(contentMode: .fit)
+                            Image(nsImage: screenshot).resizable().aspectRatio(contentMode: .fill)
                         } else {
                             VStack(spacing: Phi.s13) {
                                 AppMark(package: package, size: Phi.s55)
