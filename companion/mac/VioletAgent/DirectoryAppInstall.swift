@@ -16,7 +16,7 @@ extension HostModel {
             var downloaded: URL?
             do {
                 let file = try await ReleasedAppDownload.download(url: release.url, expectedSize: release.size,
-                    into: preview.workspace.appendingPathComponent(".release-downloads", isDirectory: true))
+                    into: preview.workspace.appendingPathComponent(".release-downloads", isDirectory: true), python: release.architecture == "python")
                 downloaded = file
                 let bytes = try Data(contentsOf: file)
                 _ = try AppBuildDeployPipeline.validateProgram(bytes, name: app.package, sourceDir: nil,

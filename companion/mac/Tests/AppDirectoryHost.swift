@@ -216,6 +216,12 @@ enum AppDirectoryHost {
             let selected = try AppDirectory.releaseAsset(bytes, for: target)
             precondition(selected == nil)
         }
+        let python = try AppDirectory.releaseAsset(releases(target.repo, name: target.package + "-violet.py"), for: target)
+        precondition(python?.architecture == "python")
+        for name in ["main.py", "other-violet.py", target.package + "-debug.py", target.package + "-aarch64.py"] {
+            precondition(try! AppDirectory.releaseAsset(releases(target.repo, name: name), for: target) == nil)
+        }
+        precondition(try! AppDirectory.releaseAsset(releases(target.repo, name: target.package + "-violet.py", size: 9 << 20), for: target) == nil)
         let feed = ReleaseFeed()
         let filteredCache = dir.appendingPathComponent("filtered.json")
         let catalog = search([repo("maya/trailhead"), repo("jo/tea-timer")])

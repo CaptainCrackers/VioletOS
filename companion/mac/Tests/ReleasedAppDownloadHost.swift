@@ -13,6 +13,26 @@ import Foundation
         elf[18] = 62
         do { try ReleasedAppDownload.validate(elf, expectedSize:64); fatalError("Accepted x86 ELF") }
         catch is ReleasedAppDownload.Failure {}
+        for header in ["#!/bin/python3", "#!/usr/bin/env python3"] {
+            let python = Data((header + "\nimport violet\n").utf8)
+            try ReleasedAppDownload.validate(python, expectedSize: python.count, python: true)
+            do { try ReleasedAppDownload.validate(python, expectedSize: python.count); fatalError("Python accepted as native") }
+            catch is ReleasedAppDownload.Failure {}
+        }
+        var manifested = Data("#!/bin/python3\nimport violet\n".utf8)
+        let manifest = Data("net: https://example.org\n".utf8)
+        manifested.append(manifest)
+        manifested.append(contentsOf: [UInt8(manifest.count), 0])
+        manifested.append(Data("VMF1".utf8))
+        try ReleasedAppDownload.validate(manifested, expectedSize: manifested.count, python: true)
+        manifested[manifested.count - 6] = 255
+        do { try ReleasedAppDownload.validate(manifested, expectedSize: manifested.count, python: true); fatalError("Bad manifest length") }
+        catch is ReleasedAppDownload.Failure {}
+        for source in ["#!/bin/python3-evil\n", "#!/bin/sh\n", "<html>Oops</html>", "#!/bin/python3\n\0", "print(1)"] {
+            let data = Data(source.utf8)
+            do { try ReleasedAppDownload.validate(data, expectedSize: data.count, python: true); fatalError("Bad Python admitted") }
+            catch is ReleasedAppDownload.Failure {}
+        }
         print("ReleasedAppDownloadHost: ALL PASSED")
     }
 }

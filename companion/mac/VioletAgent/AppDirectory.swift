@@ -158,7 +158,7 @@ enum AppDirectory {
         return out
     }
 
-    /// Only a published, native AArch64 executable can be installed by the Mac directory.
+    /// Published native AArch64 executables and standalone Violet Python programs are installable.
     static func releaseAsset(_ data: Data, for app: DirectoryApp) throws -> DirectoryRelease? {
         guard let releases = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { throw Malformed() }
         for release in releases {
@@ -171,7 +171,7 @@ enum AppDirectory {
                       let url = URL(string: rawURL), url.scheme == "https", url.host == "github.com",
                       url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
                       url.path.hasPrefix("/" + app.repo + "/releases/download/") else { continue }
-                let selected = DirectoryRelease(name: name, url: url, size: size, architecture: "aarch64")
+                let selected = DirectoryRelease(name: name, url: url, size: size, architecture: name.lowercased().hasSuffix(".py") ? "python" : "aarch64")
                 if isCompatibleRelease(selected, repo: app.repo, package: app.package) { return selected }
             }
         }
@@ -180,11 +180,14 @@ enum AppDirectory {
 
     static func isCompatibleRelease(_ release: DirectoryRelease, repo: String, package: String) -> Bool {
         let url = release.url
-        guard release.architecture == "aarch64", release.size > 0, release.size <= 32 * 1024 * 1024,
+        guard ["aarch64", "python"].contains(release.architecture), release.size > 0, release.size <= 32 * 1024 * 1024,
               normalizeRepo(repo) == repo, url.scheme == "https", url.host == "github.com",
               url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
               url.path.hasPrefix("/" + repo + "/releases/download/") else { return false }
         let lower = release.name.lowercased()
+        if release.architecture == "python" {
+            return lower == package.lowercased() + "-violet.py" && release.size <= 8 * 1024 * 1024
+        }
         guard lower.hasSuffix(".elf") else { return false }
         let stem = String(lower.dropLast(4))
         let tokens = stem.split(whereSeparator: { $0 == "-" || $0 == "." || $0 == "_" }).map(String.init)
