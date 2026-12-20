@@ -232,6 +232,29 @@ enum Phi {
     @Published private(set) var installing = false
     @Published var notice: String?
 
+    @Published private var livePackages: Set<String>?
+    private var revision = 0
+
+    // Stale Home icons can outlive an uninstall. Read actual packages outside
+    // the UI thread, once on entry and whenever the inventory changes.
+    func refreshInventory() async {
+        revision += 1
+        let stamp = revision
+        let ring = Emulator.shared.ramInspector.shmRing
+        let current = await Task.detached(priority: .userInitiated) { () -> Set<String>? in
+            guard ring.isGuestReady else { return nil }
+            let result = ring.listApps()
+            guard result.ok, let rows = result.json?["apps"] as? [[String: Any]] else { return nil }
+            return Set(rows.compactMap { $0["name"] as? String })
+        }.value
+        guard stamp == revision, !Task.isCancelled else { return }
+        livePackages = current
+    }
+
+    func present(_ app: DirectoryApp, fallback: Set<String>) -> Bool {
+        app.builtIn || (livePackages ?? fallback).contains(app.package)
+    }
+
     func start(_ app: DirectoryApp) {
         guard active == nil else { return }
         active = app
@@ -240,6 +263,10 @@ enum Phi {
         AppDelegate.shared.installDirectoryApp(app, onInstalling: { [weak self] in
             self?.installing = true
         }) { [weak self] ok, message in
+            if ok {
+                self?.revision += 1
+                self?.livePackages?.insert(app.package)
+            }
             self?.active = nil
             self?.notice = message.isEmpty ? (ok ? "\(app.title) installed in Preview." : "Couldn’t install \(app.title).") : message
         }
@@ -357,6 +384,7 @@ struct AppsPage: View {
         .scrollIndicators(.never)
         .background(Violet.ground)
         .safeAreaInset(edge: .bottom, spacing: 0) { DirectoryInstallNotice(install: install) }
+        .task(id: installed) { await install.refreshInventory() }
         .task { await directory.refresh() }
         .confirmationDialog(reviewedSend?.titleText ?? "Send to phone?", isPresented: $showingSendReview, titleVisibility: .visible) {
             Button(reviewedSend?.actionTitle ?? "Send") {
@@ -592,14 +620,14 @@ struct AppsPage: View {
     }
 
     private func actionLabel(_ app: DirectoryApp) -> String {
-        install.label(app, installed: app.builtIn || installed.contains(app.package), open: "Open")
+        install.label(app, installed: install.present(app, fallback: installed), open: "Open")
     }
     private func busy(_ app: DirectoryApp) -> Bool {
-        install.busy(app, installed: app.builtIn || installed.contains(app.package))
+        install.busy(app, installed: install.present(app, fallback: installed))
     }
 
     private func act(_ app: DirectoryApp) {
-        guard app.builtIn || installed.contains(app.package) else { return get(app) }
+        guard install.present(app, fallback: installed) else { return get(app) }
         if canOpenOnPhone, let openApp { openApp(app.package) } else { showPhone() }
     }
 }
@@ -838,7 +866,7 @@ struct DirectoryAppSheet: View {
             if !app.builtIn {
                 Caps("How you get it").padding(.top, Phi.s34).padding(.bottom, Phi.s13)
                 VStack(spacing: 2) {
-                    SheetLine(name: "Get", value: "Installs the published release in Preview. With Auto install on Violet on, you’ll also get an install request on your phone.")
+                    SheetLine(name: "Get", value: "Installs the published release in Preview. Enable Auto install on Violet to also receive a request on your phone.")
                     SheetLine(name: "Shared from", value: "github.com/" + app.repo)
                 }
                 .clipShape(RoundedRectangle(cornerRadius: Violet.tile, style: .continuous))

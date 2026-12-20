@@ -73,6 +73,7 @@ struct GamesPage: View {
         .scrollIndicators(.never)
         .background(Self.ground)
         .safeAreaInset(edge: .bottom, spacing: 0) { DirectoryInstallNotice(install: install) }
+        .task(id: installed) { await install.refreshInventory() }
         .task { await directory.refresh() }
         // a game's box stands over the page; a click anywhere outside it, or Escape, puts it away
         .overlay {
@@ -95,7 +96,7 @@ struct GamesPage: View {
         .environment(\.colorScheme, .dark)
     }
 
-    private func onPhone(_ app: DirectoryApp) -> Bool { app.builtIn || installed.contains(app.package) }
+    private func onPhone(_ app: DirectoryApp) -> Bool { install.present(app, fallback: installed) }
     private func actionLabel(_ app: DirectoryApp) -> String {
         install.label(app, installed: onPhone(app), open: "Play")
     }

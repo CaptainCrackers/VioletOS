@@ -935,7 +935,11 @@ pub fn pick_release_asset(
             } else {
                 continue;
             };
-            let is_arm64 = lower.contains("aarch64") || lower.contains("arm64");
+            let flags: Vec<_> = rest.split(['-', '_', '.']).collect();
+            if flags.iter().any(|f| matches!(*f, "emu" | "simulator" | "debug" | "x86")) {
+                continue;
+            }
+            let is_arm64 = flags.contains(&"aarch64") || flags.contains(&"arm64");
             let is_arm32 = lower.contains("armv7")
                 || lower.contains("arm32")
                 || lower.contains("armhf")
@@ -1795,7 +1799,7 @@ mod tests {
     }
     #[test]
     fn only_published_arch_specific_matching_artifacts_are_eligible() {
-        for name in ["clock.elf", "clock-x86_64.elf", "clock-armv7.elf", "clock-arm64-armv7.elf", "clockwork-aarch64.elf", "other-aarch64.elf", "clock-aarch64.zip", "clock.py"] {
+        for name in ["clock.elf", "clock-x86_64.elf", "clock-armv7.elf", "clock-arm64-armv7.elf", "clockwork-aarch64.elf", "other-aarch64.elf", "clock-aarch64.zip", "clock.py", "clock-debug-aarch64.elf", "clock-emu-fast-aarch64.elf", "clock-fakeaarch64.elf"] {
             let raw = format!(r#"[{{"assets":[{{"name":"{}","size":120,"browser_download_url":"https://github.com/a/b/releases/download/v1/a"}}]}}]"#, name);
             assert!(pick_release_asset(raw.as_bytes(), "clock", TargetArch::Aarch64).unwrap().is_none(), "{name}");
         }
