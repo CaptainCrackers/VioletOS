@@ -24,7 +24,11 @@ struct GamesPage: View {
 
     private func pictured(_ app: DirectoryApp) -> Bool { !DirectoryArt.shots(for: app.package).isEmpty }
     private var featured: DirectoryApp? {
-        AppDirectory.featured(shared: directory.apps, builtIn: AppsPage.builtIn, games: true, pictured: pictured)
+        // a game the page has a film of comes first, then one it has pictures of
+        let filmed = AppDirectory.featured(shared: directory.apps, builtIn: AppsPage.builtIn, games: true,
+                                           pictured: { DirectoryArt.clip(for: $0.package) != nil })
+        if let filmed, DirectoryArt.clip(for: filmed.package) != nil { return filmed }
+        return AppDirectory.featured(shared: directory.apps, builtIn: AppsPage.builtIn, games: true, pictured: pictured)
     }
     private let columns = Array(repeating: GridItem(.flexible(), spacing: Phi.s8), count: 4)
 
