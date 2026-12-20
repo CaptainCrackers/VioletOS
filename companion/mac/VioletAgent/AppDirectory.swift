@@ -198,17 +198,11 @@ enum AppDirectory {
 
     // MARK: what the page shows
 
-    // System components which should not appear as store listings, even when
-    // a public project uses the same package name.
-    static func visibleInCatalog(_ package: String) -> Bool {
-        !["ladybird", "pixels"].contains(package.lowercased())
-    }
-
     /// The shared apps that are not ones Violet comes with, split by whether they are games: games have their
     /// own page and never stand on the Apps page.
     private static func shared(_ shared: [DirectoryApp], builtIn: [DirectoryApp], games: Bool) -> [DirectoryApp] {
         let own = Set(builtIn.map(\.package))
-        return shared.filter { visibleInCatalog($0.package) && !own.contains($0.package) && ($0.kind == .games) == games }
+        return shared.filter { !own.contains($0.package) && ($0.kind == .games) == games }
     }
 
     /// The app at the top of a page: the first shared one the page has pictures of, else the first shared one.
@@ -293,12 +287,24 @@ enum AppDirectory {
 struct DirectorySelection: Codable {
     struct Entry: Codable { var title: String; var package: String; var kind: DirectoryApp.Kind }
     var entries: [Entry]
+    var builtIns: [Entry]? = nil
+    static let systemPackages: Set<String> = ["home", "agent", "myviolet", "music", "recorder", "compass", "calculator", "notes", "maps", "health", "chess", "arcade", "ladybird", "pixels", "store", "missions", "settings"]
+    func applyBuiltIns(_ defaults: [DirectoryApp]) -> [DirectoryApp] {
+        guard let builtIns else { return defaults }
+        return builtIns.compactMap { entry in
+            guard var app = defaults.first(where: { $0.package == entry.package }) else { return nil }
+            app.title = entry.title
+            app.kind = entry.kind
+            return app
+        }
+    }
     static func key(_ value: String) -> String { value.lowercased().replacingOccurrences(of: "&", with: "and").filter { $0.isLetter || $0.isNumber } }
     func apply(_ apps: [DirectoryApp]) -> [DirectoryApp] {
         entries.compactMap { entry in
             guard var app = apps.first(where: {
                 Self.key($0.package) == Self.key(entry.package) || Self.key($0.title) == Self.key(entry.title)
-            }), app.release != nil else { return nil }
+            }), app.release != nil,
+                  builtIns == nil || !Self.systemPackages.contains(app.package) else { return nil }
             app.title = entry.title
             app.kind = entry.kind
             return app

@@ -345,10 +345,20 @@ struct AppsPage: View {
 
     /// how many of your apps stand on the page before See all
     private static let mineShown = 4
-    static let builtIn: [DirectoryApp] = BuiltInApp.all.filter { AppDirectory.visibleInCatalog($0.packageName) }.map {
-        DirectoryApp(repo: "", owner: "", package: $0.packageName, title: $0.name, blurb: "",
-                     kind: $0.packageName == "arcade" ? .tools : AppDirectory.classify(repoName: $0.packageName, package: $0.packageName, blurb: "", topics: []),
-                     updated: nil, builtIn: true, symbol: $0.symbol)
+    static var builtIn: [DirectoryApp] {
+        let defaults = BuiltInApp.all.map {
+            DirectoryApp(repo: "", owner: "", package: $0.packageName, title: $0.name, blurb: "",
+                         kind: $0.packageName == "arcade" ? .tools : AppDirectory.classify(repoName: $0.packageName, package: $0.packageName, blurb: "", topics: []),
+                         updated: nil, builtIn: true, symbol: $0.symbol)
+        }
+        let cache = Emulator.shared.supportDirectory.appendingPathComponent("app-directory.json")
+        guard let selection = DirectorySelection.load(beside: cache), selection.builtIns != nil else { return defaults }
+        let system = defaults + [
+            DirectoryApp(repo: "", owner: "", package: "home", title: "Home", blurb: "", kind: .tools, updated: nil, builtIn: true, symbol: "house"),
+            DirectoryApp(repo: "", owner: "", package: "agent", title: "Agent", blurb: "", kind: .tools, updated: nil, builtIn: true, symbol: "waveform"),
+            DirectoryApp(repo: "", owner: "", package: "myviolet", title: "My Violet", blurb: "", kind: .tools, updated: nil, builtIn: true, symbol: "iphone")
+        ]
+        return selection.applyBuiltIns(system)
     }
     private var featured: DirectoryApp? {
         AppDirectory.featured(shared: directory.apps, builtIn: Self.builtIn, pictured: { !DirectoryArt.shots(for: $0.package).isEmpty })

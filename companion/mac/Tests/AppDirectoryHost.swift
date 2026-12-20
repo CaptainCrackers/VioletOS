@@ -93,9 +93,6 @@ enum AppDirectoryHost {
         } catch {}
 
         // Local review choices annotate only verified listings and never fabricate a missing release.
-        precondition(!AppDirectory.visibleInCatalog("pixels"))
-        precondition(!AppDirectory.visibleInCatalog("ladybird"))
-        precondition(AppDirectory.visibleInCatalog("arcade"))
         let selection = DirectorySelection(entries: [
             .init(title: "Moon Lander", package: "moonlander", kind: .games),
             .init(title: "Ink and Water", package: "inkandwater", kind: .tools),
@@ -111,6 +108,30 @@ enum AppDirectoryHost {
         precondition(selected.map(\.title) == ["Moon Lander", "Ink and Water"])
         precondition(selected[0].kind == .games && selected[1].kind == .tools)
         precondition(DirectorySelection.load(beside: nil) == nil, "normal clients have no selection")
+
+        let marked = DirectorySelection(entries: [], builtIns: [
+            .init(title: "Chess", package: "chess", kind: .games),
+            .init(title: "Recorder", package: "recorder", kind: .tools),
+            .init(title: "Calculator", package: "calculator", kind: .tools),
+            .init(title: "Arcade", package: "arcade", kind: .tools),
+            .init(title: "Store", package: "store", kind: .tools),
+            .init(title: "Missions", package: "missions", kind: .tools),
+            .init(title: "Settings", package: "settings", kind: .tools),
+            .init(title: "Home", package: "home", kind: .tools),
+            .init(title: "Agent", package: "agent", kind: .tools),
+            .init(title: "My Violet", package: "myviolet", kind: .tools)
+        ])
+        let allSystem = DirectorySelection.systemPackages.map { DirectoryApp(repo: "", owner: "", package: $0, title: $0, blurb: "", kind: .games, updated: nil, builtIn: true) }
+        let chosen = marked.applyBuiltIns(allSystem)
+        precondition(chosen.map(\.package) == ["chess", "recorder", "calculator", "arcade", "store", "missions", "settings", "home", "agent", "myviolet"])
+        precondition(chosen.filter { $0.kind == .games }.map(\.package) == ["chess"])
+        precondition(chosen.last?.title == "My Violet" && chosen.allSatisfy(\.builtIn))
+        precondition(selection.applyBuiltIns(allSystem) == allSystem, "unconfigured machines preserve their catalog")
+        var forbidden = lander
+        forbidden.package = "ladybird"
+        forbidden.title = "Browser"
+        let restricted = DirectorySelection(entries: [.init(title: "Browser", package: "ladybird", kind: .tools)], builtIns: [])
+        precondition(restricted.apply([forbidden]).isEmpty, "removed system apps cannot reappear as downloads")
 
         // the page: featured first, a built-in app shown once, kinds and search
         let builtIn = [

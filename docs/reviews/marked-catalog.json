@@ -115,5 +115,57 @@
       "package": "windowseat",
       "kind": "games"
     }
+  ],
+  "builtIns": [
+    {
+      "title": "Chess",
+      "package": "chess",
+      "kind": "games"
+    },
+    {
+      "title": "Recorder",
+      "package": "recorder",
+      "kind": "tools"
+    },
+    {
+      "title": "Calculator",
+      "package": "calculator",
+      "kind": "tools"
+    },
+    {
+      "title": "Arcade",
+      "package": "arcade",
+      "kind": "tools"
+    },
+    {
+      "title": "Store",
+      "package": "store",
+      "kind": "tools"
+    },
+    {
+      "title": "Missions",
+      "package": "missions",
+      "kind": "tools"
+    },
+    {
+      "title": "Settings",
+      "package": "settings",
+      "kind": "tools"
+    },
+    {
+      "title": "Home",
+      "package": "home",
+      "kind": "tools"
+    },
+    {
+      "title": "Agent",
+      "package": "agent",
+      "kind": "tools"
+    },
+    {
+      "title": "My Violet",
+      "package": "myviolet",
+      "kind": "tools"
+    }
   ]
 }
