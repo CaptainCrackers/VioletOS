@@ -426,7 +426,8 @@ final class MacChat: ObservableObject {
                     return CapabilityExecutionContext(
                         caller: .macChat,
                         supportDirectory: Emulator.shared.supportDirectory,
-                        activeWorkspace: host.emulatorTenant?.workspace,
+                        activeWorkspace: MacLocalBuildSteps.ready(folders.scratch.appendingPathComponent("mod-workspace"))
+                            ? folders.scratch.appendingPathComponent("mod-workspace") : host.emulatorTenant?.workspace,
                         localRepo: host.effectiveLocalRepo ?? localRepo,
                         activePhoneKey: host.emulatorPhone?.key,
                         isEmulatorTarget: true,

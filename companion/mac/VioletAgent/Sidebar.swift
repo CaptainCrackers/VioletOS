@@ -957,8 +957,6 @@ struct AgentShell<PhonePage: View>: View {
     private func startMod(_ request: ModRequest) {
         guard canStartMod else { return }
         let unfinished = draft.text
-        var request = request
-        request.prepare(support: Emulator.shared.supportDirectory, checkout: host.emulatorTenant?.repo ?? Emulator.shared.supportDirectory.appendingPathComponent("os-workspace"))
         begin(.mod(request))
         draft.text = unfinished
     }
@@ -1004,7 +1002,22 @@ struct AgentShell<PhonePage: View>: View {
         case .newApp:
             started = actions.send(NewAppChat.ask)
         case .mod(let request):
-            started = actions.send(request.prompt)
+            let id = chats.currentID ?? chats.newChat()
+            guard let chat = chats.folder(of: id) else { firstTurnFailed = true; return }
+            let folder = ChatFolders(chat: chat, work: nil).scratch.appendingPathComponent("mod-workspace", isDirectory: true)
+            Task { @MainActor in
+                var prepared = request
+                if await host.buildServices.prepareMod(host: host, folder: folder) {
+                    prepared.prepare(support: Emulator.shared.supportDirectory,
+                                     checkout: host.emulatorTenant?.repo ?? host.repo, privateWorkspace: folder)
+                } else {
+                    prepared.sourceNotice = "Could not prepare the private Mod build workspace. Report this setup failure; do not request folder access."
+                }
+                // Preparing must never send this request into a different chat.
+                guard chats.currentID == id else { return }
+                firstTurnFailed = !actions.send(prepared.prompt)
+            }
+            started = true
         case .mission(let m):
             if m.kind == .apps, !m.openEnded, let launch = actions.startAppMission {
                 started = launch(m)

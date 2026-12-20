@@ -30,6 +30,19 @@ final class HostBuildServices: ObservableObject {
         return ok
     }
 
+    /// A fresh build workspace lives inside the requesting chat's existing writable scratch root.
+    @MainActor func prepareMod(host: HostModel, folder: URL) async -> Bool {
+        guard !FileManager.default.fileExists(atPath: folder.path),
+              await warm(repo: host.repo, template: host.workspaceTemplate,
+                         log: host.support.appendingPathComponent("workspace-setup.log")),
+              let python = HermeticToolchain.shared.python(fallbackRepo: host.repo) else { return false }
+        let env = HermeticToolchain.shared.buildEnvironment(
+            base: AgentSetupTool.withoutChariot(ProcessInfo.processInfo.environment), workspace: folder, support: host.support)
+        return await AgentSetupTool.run(python, [host.repo.appendingPathComponent("tools/agent_build.py").path,
+            "clone", host.workspaceTemplate.path, folder.path],
+            log: folder.deletingLastPathComponent().appendingPathComponent("mod-workspace-setup.log"), environment: env)
+    }
+
     private var preparingPreview: Task<Bool, Never>?
 
     @MainActor func preparePreview(host: HostModel, folder: URL) async -> Bool {
