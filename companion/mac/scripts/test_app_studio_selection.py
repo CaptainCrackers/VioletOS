@@ -26,7 +26,7 @@ with tempfile.TemporaryDirectory() as folder:
 shell = (Path(__file__).parents[1] / 'VioletAgent/Sidebar.swift').read_text()
 assert 'Button(action: newApp) { Label("New app"' in source
 assert 'studioRequest = StudioRequest(create: true)' not in source
-assert 'newApp: startNewApp)' in shell
+assert 'newApp: startNewApp,' in shell
 entry = shell.split('private func startNewApp() {', 1)[1].split('private func begin(', 1)[0]
 assert 'workspace.setChatHidden(false)' in entry
 assert 'begin(.newApp)' in entry

@@ -23,8 +23,8 @@ extension GitHubShares {
     static let shared = GitHubShares(
         sharer: GitHubShareScript(directory: GitHubShareScript.inApp, gh: AgentSetupTool.githubCLI,
                                   python: { HermeticToolchain.shared.python() ?? "/usr/bin/python3" },
-                                  support: { AppDelegate.shared.support }),
-        account: .shared, receiptURL: AppDelegate.shared.support.appendingPathComponent("published-apps.json"))
+                                  support: { AgentIsolation.effectiveSupportDirectory() }),
+        account: .shared, receiptURL: AgentIsolation.effectiveSupportDirectory().appendingPathComponent("published-apps.json"))
 
     /// "Share to the Store" on a build: puts the question for that app. The workspace and the repository's name are
     /// the ones the voice side's share_app uses for the same phone.
