@@ -4,9 +4,16 @@
 import Combine
 import Foundation
 
+struct DirectoryRelease: Equatable, Codable, Sendable {
+    var name: String
+    var url: URL
+    var size: Int
+    var architecture: String
+}
+
 /// One app in the directory: shared on GitHub, or one Violet comes with.
-struct DirectoryApp: Identifiable, Equatable, Codable {
-    enum Kind: String, Codable { case games, tools, media }
+struct DirectoryApp: Identifiable, Equatable, Codable, Sendable {
+    enum Kind: String, Codable, Sendable { case games, tools, media }
 
     /// "owner/name" on GitHub; empty for a built-in app
     var repo: String
@@ -23,6 +30,7 @@ struct DirectoryApp: Identifiable, Equatable, Codable {
     var builtIn = false
     /// a built-in app's mark (an SF Symbol)
     var symbol: String?
+    var release: DirectoryRelease? = nil
 
     var id: String { builtIn ? "builtin:" + package : repo.lowercased() }
     var maker: String { builtIn ? "Violet" : owner }
@@ -163,6 +171,42 @@ enum AppDirectory {
         return out
     }
 
+    /// Only a published, native AArch64 executable can be installed by the Mac directory.
+    static func releaseAsset(_ data: Data, for app: DirectoryApp) throws -> DirectoryRelease? {
+        guard let releases = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { throw Malformed() }
+        for release in releases {
+            guard release["draft"] as? Bool == false, release["prerelease"] as? Bool == false,
+                  release["published_at"] as? String != nil,
+                  let assets = release["assets"] as? [[String: Any]] else { continue }
+            for asset in assets {
+                guard let name = asset["name"] as? String, let rawURL = asset["browser_download_url"] as? String,
+                      let size = asset["size"] as? Int, size > 0, size <= 32 * 1024 * 1024,
+                      let url = URL(string: rawURL), url.scheme == "https", url.host == "github.com",
+                      url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
+                      url.path.hasPrefix("/" + app.repo + "/releases/download/") else { continue }
+                let selected = DirectoryRelease(name: name, url: url, size: size, architecture: "aarch64")
+                if isCompatibleRelease(selected, repo: app.repo, package: app.package) { return selected }
+            }
+        }
+        return nil
+    }
+
+    static func isCompatibleRelease(_ release: DirectoryRelease, repo: String, package: String) -> Bool {
+        let url = release.url
+        guard release.architecture == "aarch64", release.size > 0, release.size <= 32 * 1024 * 1024,
+              normalizeRepo(repo) == repo, url.scheme == "https", url.host == "github.com",
+              url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
+              url.path.hasPrefix("/" + repo + "/releases/download/") else { return false }
+        let lower = release.name.lowercased()
+        guard lower.hasSuffix(".elf") else { return false }
+        let stem = String(lower.dropLast(4))
+        let tokens = stem.split(whereSeparator: { $0 == "-" || $0 == "." || $0 == "_" }).map(String.init)
+        return (stem.hasPrefix(package.lowercased() + "-") || stem.hasPrefix(package.lowercased() + "."))
+            && (tokens.contains("aarch64") || tokens.contains("arm64"))
+            && !tokens.contains(where: { ["armv7", "arm32", "armhf", "aarch32", "x86", "amd64", "emu", "debug", "simulator"].contains($0) })
+            && !lower.contains("x86_64") && !lower.contains("emu-fast")
+    }
+
     // MARK: what the page shows
 
     /// The shared apps that are not ones Violet comes with, split by whether they are games: games have their
@@ -238,11 +282,6 @@ enum AppDirectory {
         kind == .games ? "Games" : kind == .media ? "Media" : "Tools"
     }
 
-    /// What Get puts in the message box: the request the agent already knows how to carry out (get_github_app).
-    static func installRequest(for app: DirectoryApp) -> String {
-        "Install \(app.title) from GitHub (\(app.repo))"
-    }
-
     /// "Tools · Updated December 12"
     static func detail(for app: DirectoryApp, now: Date = Date(), calendar: Calendar = .current) -> String {
         let kind = kindName(app.kind)
@@ -278,32 +317,81 @@ final class AppDirectoryStore: ObservableObject {
     private var fetched: Date?
     private let cache: URL?
     private let fetch: () async throws -> Data
+    private let fetchReleases: @Sendable (String) async throws -> Data
+    private struct Checked: Codable { var checkedAt: Date; var release: DirectoryRelease? }
+    private struct Cache: Codable { var version: Int; var apps: [DirectoryApp]; var checked: [String: Checked] }
+    private var checked: [String: Checked] = [:]
 
-    /// `cache`: where the last list is kept. `fetch`: GitHub's answer to `AppDirectory.search`.
-    init(cache: URL?, fetch: @escaping () async throws -> Data = AppDirectoryStore.github) {
+    init(cache: URL?, fetch: @escaping () async throws -> Data = AppDirectoryStore.github,
+         fetchReleases: @escaping @Sendable (String) async throws -> Data = { try await AppDirectoryStore.githubReleases($0) }) {
         self.cache = cache
         self.fetch = fetch
-        if let cache, let data = try? Data(contentsOf: cache), let saved = try? JSONDecoder().decode([DirectoryApp].self, from: data) {
-            apps = saved.map { app in
-                var app = app
-                if app.repo.lowercased() == "nskpaun/violet-app-store" { app.package = "violet-repos" }
-                if app.package == "pixelstudio" { app.title = "Pixel Studio" }
-                return app
+        self.fetchReleases = fetchReleases
+        // Old topic-only caches never establish that an app has a downloadable release.
+        if let cache, let data = try? Data(contentsOf: cache),
+           let saved = try? JSONDecoder().decode(Cache.self, from: data), saved.version == 2 {
+            checked = saved.checked
+            apps = saved.apps.filter { app in
+                guard let release = app.release, AppDirectory.isCompatibleRelease(release, repo: app.repo, package: app.package) else { return false }
+                return saved.checked[app.id]?.release == release
             }
         }
     }
 
-    /// Fetches the list unless one came in the last ten minutes (`force` fetches anyway).
+    private enum Lookup: Sendable {
+        case checked(String, DirectoryRelease?)
+        case unavailable
+        case throttled
+    }
+    private struct Throttled: Error {}
+
     func refresh(force: Bool = false, now: Date = Date()) async {
         if status == .loading { return }
         if !force, let fetched, now.timeIntervalSince(fetched) < 600 { return }
         status = .loading
         do {
-            let found = try AppDirectory.parseSearch(try await fetch())
-            apps = found
+            let candidates = Array(try AppDirectory.parseSearch(try await fetch()).prefix(100))
+            let pending = candidates.filter { force || checked[$0.id].map { now.timeIntervalSince($0.checkedAt) >= 600 || now < $0.checkedAt } ?? true }
+            // Prioritize new repositories. A bad response from one owner must
+            // never discard other listings or count as evidence of no release.
+            let queue = pending.filter { checked[$0.id] == nil } + pending.filter { checked[$0.id] != nil }
+            var partial = false
+            var throttled = false
+            for start in stride(from: 0, to: queue.count, by: 4) {
+                if throttled || Task.isCancelled { partial = true; break }
+                let batch = queue[start..<min(start + 4, queue.count)]
+                let fetchReleases = self.fetchReleases
+                await withTaskGroup(of: Lookup.self) { group in
+                    for app in batch {
+                        group.addTask {
+                            do {
+                                let payload = try await fetchReleases(app.repo)
+                                return .checked(app.id, try AppDirectory.releaseAsset(payload, for: app))
+                            } catch is Throttled { return .throttled }
+                            catch { return .unavailable }
+                        }
+                    }
+                    for await result in group {
+                        switch result {
+                        case .checked(let id, let release): checked[id] = Checked(checkedAt: now, release: release)
+                        case .unavailable: partial = true
+                        case .throttled: partial = true; throttled = true
+                        }
+                    }
+                }
+            }
+            apps = candidates.compactMap { candidate in
+                guard let release = checked[candidate.id]?.release,
+                      AppDirectory.isCompatibleRelease(release, repo: candidate.repo, package: candidate.package) else { return nil }
+                var app = candidate
+                app.release = release
+                return app
+            }
+            let ids = Set(candidates.map(\.id))
+            checked = checked.filter { ids.contains($0.key) }
             fetched = now
-            status = .idle
-            if let cache, let data = try? JSONEncoder().encode(found) {
+            status = partial ? .failed(throttled ? "GitHub’s request limit was reached. Some releases may be missing." : "Some releases couldn’t be checked.") : .idle
+            if let cache, let data = try? JSONEncoder().encode(Cache(version: 2, apps: apps, checked: checked)) {
                 try? FileManager.default.createDirectory(at: cache.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try? data.write(to: cache, options: .atomic)
             }
@@ -314,10 +402,20 @@ final class AppDirectoryStore: ObservableObject {
     }
 
     nonisolated static func github() async throws -> Data {
-        var request = URLRequest(url: AppDirectory.search, timeoutInterval: 20)
+        try await request(AppDirectory.search)
+    }
+
+    nonisolated static func githubReleases(_ repo: String) async throws -> Data {
+        guard AppDirectory.normalizeRepo(repo) == repo else { throw AppDirectory.Malformed() }
+        return try await request(URL(string: "https://api.github.com/repos/" + repo + "/releases?per_page=10")!)
+    }
+
+    nonisolated private static func request(_ url: URL) async throws -> Data {
+        var request = URLRequest(url: url, timeoutInterval: 20)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("violet-agent", forHTTPHeaderField: "User-Agent")
         let (data, response) = try await URLSession.shared.data(for: request)
+        if let http = response as? HTTPURLResponse, [403, 429].contains(http.statusCode) { throw Throttled() }
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw AppDirectory.Malformed() }
         return data
     }

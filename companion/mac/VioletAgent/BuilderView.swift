@@ -224,8 +224,62 @@ enum Phi {
     static let mark: CGFloat = 42
 }
 
+/// Keep a single install alive when switching pages. Both pages read the same
+/// progress and the actual Preview inventory remains the source of Open/Play.
+@MainActor final class DirectoryInstall: ObservableObject {
+    static let shared = DirectoryInstall()
+    @Published private(set) var active: DirectoryApp?
+    @Published private(set) var installing = false
+    @Published var notice: String?
+
+    func start(_ app: DirectoryApp) {
+        guard active == nil else { return }
+        active = app
+        installing = false
+        notice = nil
+        AppDelegate.shared.installDirectoryApp(app, onInstalling: { [weak self] in
+            self?.installing = true
+        }) { [weak self] ok, message in
+            self?.active = nil
+            self?.notice = message.isEmpty ? (ok ? "\(app.title) installed in Preview." : "Couldn’t install \(app.title).") : message
+        }
+    }
+
+    func label(_ app: DirectoryApp, installed: Bool, open: String) -> String {
+        if active?.id == app.id { return installing ? "Installing…" : "Getting…" }
+        return installed ? open : "Get"
+    }
+
+    func busy(_ app: DirectoryApp, installed: Bool) -> Bool {
+        active != nil && (active?.id == app.id || !installed)
+    }
+}
+
+struct DirectoryInstallNotice: View {
+    @ObservedObject var install: DirectoryInstall
+
+    var body: some View {
+        if let app = install.active {
+            HStack(spacing: 10) {
+                ProgressView().controlSize(.small)
+                Text(install.installing ? "Installing \(app.title)…" : "Downloading \(app.title)…")
+            }
+            .font(Violet.text(14))
+            .padding(14).background(.regularMaterial, in: Capsule()).padding()
+        } else if let notice = install.notice {
+            HStack(spacing: 12) {
+                Text(notice).font(Violet.text(14)).fixedSize(horizontal: false, vertical: true)
+                CloseKey { install.notice = nil }
+            }
+            .padding(14).frame(maxWidth: Violet.column)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+            .padding()
+        }
+    }
+}
+
 /// Apps: the directory of everything people have shared for Violet, with the apps you made at the top. Open an
-/// app for its sheet; Get asks your agent to install it.
+/// app for its sheet; Get downloads its published release.
 struct AppsPage: View {
     let builders: [BuilderSummary]
     var emptyState: YourAppsCatalog.EmptyState = .nothingYet
@@ -239,7 +293,7 @@ struct AppsPage: View {
     let open: (String) -> Void
     var openApp: ((String) -> Void)? = nil
     var openBuilderApp: ((BuilderSummary) -> Void)? = nil
-    /// asks the agent for an app from the directory
+    @ObservedObject private var install = DirectoryInstall.shared
     var get: (DirectoryApp) -> Void = { _ in }
     /// asks the agent to share one of your apps to the directory
     var share: (BuilderSummary) -> Void = { _ in }
@@ -282,12 +336,12 @@ struct AppsPage: View {
                     Spacer(minLength: 0)
                     searchField
                 }
-                Text("Everything people have made for Violet. Get one for your phone, or share your own.")
+                Text("Get apps for Violet, or share your own.")
                     .font(Violet.text(14.5)).foregroundStyle(Violet.inkSoft).lineSpacing(3)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, Phi.s8)
                 if let featured {
-                    FeaturedApp(app: featured, action: actionLabel(featured), open: { shownApp = featured }, act: { act(featured) })
+                    FeaturedApp(app: featured, action: actionLabel(featured), busy: busy(featured), open: { shownApp = featured }, act: { act(featured) })
                         .padding(.top, Phi.s21)
                 }
                 mine.padding(.top, Phi.s34)
@@ -302,6 +356,7 @@ struct AppsPage: View {
         }
         .scrollIndicators(.never)
         .background(Violet.ground)
+        .safeAreaInset(edge: .bottom, spacing: 0) { DirectoryInstallNotice(install: install) }
         .task { await directory.refresh() }
         .confirmationDialog(reviewedSend?.titleText ?? "Send to phone?", isPresented: $showingSendReview, titleVisibility: .visible) {
             Button(reviewedSend?.actionTitle ?? "Send") {
@@ -330,7 +385,7 @@ struct AppsPage: View {
                         .accessibilityAddTraits(.isButton)
                     Group {
                         if let app = shownApp {
-                            DirectoryAppSheet(app: app, action: actionLabel(app), act: { closeBox(); act(app) }, close: closeBox)
+                            DirectoryAppSheet(app: app, action: actionLabel(app), busy: busy(app), act: { closeBox(); act(app) }, close: closeBox)
                         } else if let b = shownMine {
                             YourAppSheet(builder: b,
                                          openLabel: b.build.installed && b.build.appName != nil ? "Open" : nil,
@@ -529,14 +584,19 @@ struct AppsPage: View {
             } else {
                 rows(apps) { app in
                     AppRow(title: app.title, line: AppDirectory.line(for: app), package: app.package, running: false,
-                           action: actionLabel(app), open: { shownApp = app }, act: { act(app) })
+                           action: actionLabel(app), busy: busy(app), open: { shownApp = app }, act: { act(app) })
                         .accessibilityIdentifier("apps.directory.\(app.id)")
                 }
             }
         }
     }
 
-    private func actionLabel(_ app: DirectoryApp) -> String { app.builtIn || installed.contains(app.package) ? "Open" : "Get" }
+    private func actionLabel(_ app: DirectoryApp) -> String {
+        install.label(app, installed: app.builtIn || installed.contains(app.package), open: "Open")
+    }
+    private func busy(_ app: DirectoryApp) -> Bool {
+        install.busy(app, installed: app.builtIn || installed.contains(app.package))
+    }
 
     private func act(_ app: DirectoryApp) {
         guard app.builtIn || installed.contains(app.package) else { return get(app) }
@@ -602,6 +662,7 @@ private struct AppRow: View {
     let package: String
     let running: Bool
     let action: String
+    var busy = false
     let open: () -> Void
     let act: () -> Void
     @State private var hover = false
@@ -625,6 +686,7 @@ private struct AppRow: View {
             .buttonStyle(.plain)
             .accessibilityLabel(title + ", " + line)
             Button(action, action: act).buttonStyle(Pill(height: 30))
+                .disabled(busy)
                 .accessibilityLabel(action + " " + title)
         }
         .padding(Phi.s13)
@@ -657,6 +719,7 @@ private struct Chip: ButtonStyle {
 private struct FeaturedApp: View {
     let app: DirectoryApp
     let action: String
+    var busy = false
     let open: () -> Void
     let act: () -> Void
     /// the column (700 less its insets) over φ²
@@ -683,6 +746,7 @@ private struct FeaturedApp: View {
                     .padding(.top, Phi.s13)
                 Spacer(minLength: Phi.s21)
                 Button(action, action: act).buttonStyle(Pill(height: Phi.s34))
+                .disabled(busy)
                     .accessibilityLabel(action + " " + app.title)
             }
             .padding(.vertical, Phi.s21)
@@ -724,6 +788,7 @@ private struct CloseKey: View {
 struct DirectoryAppSheet: View {
     let app: DirectoryApp
     let action: String
+    var busy = false
     let act: () -> Void
     let close: () -> Void
 
@@ -739,6 +804,7 @@ struct DirectoryAppSheet: View {
                 .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
                 Button(action, action: act).buttonStyle(Pill(height: Phi.s34))
+                .disabled(busy)
                     .keyboardShortcut(.defaultAction)
                     .accessibilityIdentifier("apps.sheet.action")
                 CloseKey(close: close)
@@ -772,7 +838,7 @@ struct DirectoryAppSheet: View {
             if !app.builtIn {
                 Caps("How you get it").padding(.top, Phi.s34).padding(.bottom, Phi.s13)
                 VStack(spacing: 2) {
-                    SheetLine(name: "Get", value: "Puts the request in your chat. Send it, and your agent fetches, builds and installs it.")
+                    SheetLine(name: "Get", value: "Installs the published release in Preview. With Auto install on Violet on, you’ll also get an install request on your phone.")
                     SheetLine(name: "Shared from", value: "github.com/" + app.repo)
                 }
                 .clipShape(RoundedRectangle(cornerRadius: Violet.tile, style: .continuous))

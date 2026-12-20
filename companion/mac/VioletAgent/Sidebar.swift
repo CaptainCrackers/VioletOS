@@ -706,7 +706,7 @@ struct AgentShell<PhonePage: View>: View {
                      open: { place = .builder($0) },
                      openApp: { openPairedApp($0) },
                      openBuilderApp: { openBuilderApp($0) },
-                     get: { showDirectoryDraft(AppDirectory.installRequest(for: $0)) },
+                     get: installFromDirectory,
                      share: { showDirectoryDraft("Share \($0.build.title) to the store") },
                      studioWorkspace: host.emulatorTenant?.studioWorkspaceURL,
                      missions: { place = .missions })
@@ -715,7 +715,7 @@ struct AgentShell<PhonePage: View>: View {
                       installed: Set(state.phoneApps.apps.map(\.name)),
                       canOpenOnPhone: coexistingApps.canOpenOnPhone,
                       openApp: { openPairedApp($0) },
-                      get: { showDirectoryDraft(AppDirectory.installRequest(for: $0)) })
+                      get: installFromDirectory)
         case .buyViolet:
             BuyVioletPage(openVioletTab: { tab = .phone })
         case .settings:
@@ -1062,6 +1062,15 @@ struct AgentShell<PhonePage: View>: View {
             }
         }
         return a
+    }
+
+    private func installFromDirectory(_ app: DirectoryApp) {
+        guard directory.apps.contains(app), app.release != nil else {
+            DirectoryInstall.shared.notice = "This release is no longer available. Reopen the listing to check for updates."
+            return
+        }
+        showPhone()
+        DirectoryInstall.shared.start(app)
     }
 
     private func showDirectoryDraft(_ request: String) {

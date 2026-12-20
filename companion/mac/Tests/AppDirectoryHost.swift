@@ -15,6 +15,38 @@ enum AppDirectoryHost {
         try! JSONSerialization.data(withJSONObject: ["total_count": items.count, "items": items])
     }
 
+    static func releases(_ repo: String, name: String? = nil, draft: Bool = false, prerelease: Bool = false,
+                         size: Int = 1000, host: String = "github.com") -> Data {
+        let package = AppDirectory.derivePackage(fullName: repo, repoName: String(repo.split(separator: "/").last!))!
+        let asset = name ?? package + "-violet-aarch64.elf"
+        return try! JSONSerialization.data(withJSONObject: [["draft": draft, "prerelease": prerelease,
+            "published_at": "2026-12-19T00:00:00Z", "assets": [["name": asset, "size": size,
+            "browser_download_url": "https://" + host + "/" + repo + "/releases/download/v1/" + asset]]]])
+    }
+    actor ReleaseFeed {
+        var calls = 0
+        func fetch(_ repo: String) -> Data {
+            calls += 1
+            return repo == "jo/tea-timer" ? Data("[]".utf8) : releases(repo)
+        }
+        func count() -> Int { calls }
+    }
+
+    actor BoundedFeed {
+        var active = 0
+        var maximum = 0
+        var calls = 0
+        func fetch(_ repo: String) async throws -> Data {
+            active += 1
+            maximum = max(maximum, active)
+            calls += 1
+            try await Task.sleep(nanoseconds: 2_000_000)
+            active -= 1
+            return releases(repo)
+        }
+        func stats() -> (Int, Int) { (calls, maximum) }
+    }
+
     @MainActor static func main() async throws {
         // the phone Store's naming rules (apps/open/store/src/github.rs)
         precondition(AppDirectory.normalizeRepo("https://github.com/owner/repo.git/") == "owner/repo")
@@ -102,7 +134,6 @@ enum AppDirectoryHost {
         precondition(AppDirectory.genre(for: shared[1]) == "Puzzle" && AppDirectory.genre(for: builtIn[0]) == "Board game" && AppDirectory.genre(for: more[5]) == "Golf")
 
         // words
-        precondition(AppDirectory.installRequest(for: shared[1]) == "Install Brick Drop from GitHub (lena/violetos-brick-drop)")
         var utc = Calendar(identifier: .gregorian)
         utc.timeZone = TimeZone(identifier: "UTC")!
         let dates = ISO8601DateFormatter()
@@ -116,10 +147,10 @@ enum AppDirectoryHost {
         let cache = dir.appendingPathComponent("nested/directory.json")
         var answers: [Result<Data, Error>] = [.success(data), .failure(AppDirectory.Malformed()), .success(search([repo("jo/tea-timer")]))]
         var calls = 0
-        let store = AppDirectoryStore(cache: cache) {
+        let store = AppDirectoryStore(cache: cache, fetch: {
             calls += 1
             return try answers.removeFirst().get()
-        }
+        }, fetchReleases: { releases($0) })
         precondition(store.apps.isEmpty && store.status == .idle)
         let t0 = Date(timeIntervalSince1970: 1_800_000_000)
         await store.refresh(now: t0)
@@ -134,15 +165,66 @@ enum AppDirectoryHost {
                      DirectoryApp(repo: "wonderdawg/pixelstudio-dfff724b0692", owner: "wonderdawg", package: "pixelstudio", title: "Pixelstudio Dfff724b069", blurb: "", kind: .tools, updated: nil)]
         try JSONEncoder().encode(stale).write(to: staleCache)
         let migrated = AppDirectoryStore(cache: staleCache) { throw AppDirectory.Malformed() }
-        precondition(migrated.apps[0].package == "violet-repos", "offline cached entries use the installed package ID")
-        precondition(migrated.apps[1].title == "Pixel Studio")
-        let reopened = AppDirectoryStore(cache: cache) { throw AppDirectory.Malformed() }
+        precondition(migrated.apps.isEmpty, "legacy topic-only entries must not be offered as installable")
+        let reopened = AppDirectoryStore(cache: cache, fetch: { throw AppDirectory.Malformed() }, fetchReleases: { releases($0) })
         precondition(reopened.apps == store.apps, "the last list is read back from disk")
         await store.refresh(force: true, now: t0.addingTimeInterval(602))
         precondition(calls == 3 && store.apps.map(\.repo) == ["jo/tea-timer"] && store.status == .idle)
         let empty = AppDirectoryStore(cache: nil) { throw AppDirectory.Malformed() }
         await empty.refresh(now: t0)
         guard case .failed(let first) = empty.status, first.hasPrefix("The directory could not be loaded") else { preconditionFailure("\(empty.status)") }
+
+        let target = shared[0]
+        let compatible = try AppDirectory.releaseAsset(releases(target.repo), for: target)
+        precondition(compatible != nil)
+        for name in ["trailhead-x86_64.elf", "trailhead-armv7.elf", "trailhead.vbdl", "trailhead.zip", "trailhead.elf", "other-aarch64.elf", "trailhead-emu-fast-aarch64.elf", "trailhead-debug-aarch64.elf"] {
+            let selected = try AppDirectory.releaseAsset(releases(target.repo, name: name), for: target)
+            precondition(selected == nil, "incompatible asset admitted: \(name)")
+        }
+        for bytes in [releases(target.repo, draft: true), releases(target.repo, prerelease: true),
+                      releases(target.repo, size: 0), releases(target.repo, size: 33 * 1024 * 1024),
+                      releases(target.repo, host: "evil.example"), Data("[]".utf8)] {
+            let selected = try AppDirectory.releaseAsset(bytes, for: target)
+            precondition(selected == nil)
+        }
+        let feed = ReleaseFeed()
+        let filteredCache = dir.appendingPathComponent("filtered.json")
+        let catalog = search([repo("maya/trailhead"), repo("jo/tea-timer")])
+        let filtered = AppDirectoryStore(cache: filteredCache, fetch: { catalog }, fetchReleases: { await feed.fetch($0) })
+        await filtered.refresh(now: t0)
+        precondition(filtered.apps.map(\.repo) == ["maya/trailhead"])
+        let firstCount = await feed.count()
+        precondition(firstCount == 2)
+        let restored = AppDirectoryStore(cache: filteredCache, fetch: { catalog }, fetchReleases: { await feed.fetch($0) })
+        precondition(restored.apps == filtered.apps)
+        await restored.refresh(now: t0.addingTimeInterval(100))
+        let cachedCount = await feed.count()
+        precondition(cachedCount == 2, "positive and negative release checks survive restart")
+        await restored.refresh(now: t0.addingTimeInterval(701))
+        let expiredCount = await feed.count()
+        precondition(expiredCount == 4, "both positive and negative entries expire")
+        await restored.refresh(force: true, now: t0.addingTimeInterval(702))
+        let forcedCount = await feed.count()
+        precondition(forcedCount == 6)
+
+        let boundedFeed = BoundedFeed()
+        let largeCatalog = search((0..<105).map { repo("dev/app\($0)") })
+        let bounded = AppDirectoryStore(cache: nil, fetch: { largeCatalog }, fetchReleases: { try await boundedFeed.fetch($0) })
+        await bounded.refresh(now: t0)
+        let (requests, concurrent) = await boundedFeed.stats()
+        precondition(requests == 100 && concurrent <= 4 && bounded.apps.count == 100, "release work stays bounded")
+        let partial = AppDirectoryStore(cache: nil, fetch: { catalog }, fetchReleases: { repo in
+            if repo == "jo/tea-timer" { throw AppDirectory.Malformed() }
+            return releases(repo)
+        })
+        await partial.refresh(now: t0)
+        precondition(partial.apps.map(\.repo) == ["maya/trailhead"])
+        guard case .failed = partial.status else { preconditionFailure("Partial lookup failure must surface") }
+        let failedRefresh = AppDirectoryStore(cache: filteredCache, fetch: { catalog }, fetchReleases: { _ in throw AppDirectory.Malformed() })
+        let previousApps = failedRefresh.apps
+        await failedRefresh.refresh(force: true, now: t0.addingTimeInterval(703))
+        precondition(!previousApps.isEmpty && failedRefresh.apps == previousApps)
+        guard case .failed = failedRefresh.status else { preconditionFailure("release lookup failure must surface") }
 
         print("App directory naming, parsing, listing and store tests passed")
     }

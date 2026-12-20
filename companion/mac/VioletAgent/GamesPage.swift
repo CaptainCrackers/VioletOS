@@ -10,7 +10,7 @@ struct GamesPage: View {
     var installed: Set<String> = []
     var canOpenOnPhone = true
     var openApp: ((String) -> Void)? = nil
-    /// asks the agent for a game from the directory
+    @ObservedObject private var install = DirectoryInstall.shared
     var get: (DirectoryApp) -> Void = { _ in }
     @Environment(\.showPhone) private var showPhone
     @State private var shown: DirectoryApp?
@@ -35,7 +35,7 @@ struct GamesPage: View {
                 Text("Games").font(Violet.display(34)).tracking(-0.34).foregroundStyle(Self.ink)
                     .accessibilityAddTraits(.isHeader)
                 if let top {
-                    GameHero(app: top, action: actionLabel(top), open: { shown = top }, act: { act(top) })
+                    GameHero(app: top, action: actionLabel(top), busy: busy(top), open: { shown = top }, act: { act(top) })
                         .padding(.top, Phi.s21)
                 }
                 if case .failed(let message) = directory.status {
@@ -44,6 +44,12 @@ struct GamesPage: View {
                         Button("Try again") { Task { await directory.refresh(force: true) } }.buttonStyle(Pill(height: 30))
                     }
                     .padding(.top, Phi.s21)
+                }
+                if directory.status == .loading && directory.apps.isEmpty {
+                    HStack {
+                        ProgressView().controlSize(.small)
+                        Text("Checking game releases…").font(Violet.text(14)).foregroundStyle(Self.soft)
+                    }.padding(.top, Phi.s21)
                 }
                 Text("All games").font(Violet.text(15).weight(.medium)).foregroundStyle(Self.ink)
                     .accessibilityAddTraits(.isHeader)
@@ -66,6 +72,7 @@ struct GamesPage: View {
         }
         .scrollIndicators(.never)
         .background(Self.ground)
+        .safeAreaInset(edge: .bottom, spacing: 0) { DirectoryInstallNotice(install: install) }
         .task { await directory.refresh() }
         // a game's box stands over the page; a click anywhere outside it, or Escape, puts it away
         .overlay {
@@ -76,7 +83,7 @@ struct GamesPage: View {
                         .onTapGesture { shown = nil }
                         .accessibilityLabel("Close")
                         .accessibilityAddTraits(.isButton)
-                    DirectoryAppSheet(app: game, action: actionLabel(game), act: { shown = nil; act(game) }, close: { shown = nil })
+                    DirectoryAppSheet(app: game, action: actionLabel(game), busy: busy(game), act: { shown = nil; act(game) }, close: { shown = nil })
                         .clipShape(RoundedRectangle(cornerRadius: Violet.card, style: .continuous))
                         .padding(Phi.s34)
                 }
@@ -89,7 +96,12 @@ struct GamesPage: View {
     }
 
     private func onPhone(_ app: DirectoryApp) -> Bool { app.builtIn || installed.contains(app.package) }
-    private func actionLabel(_ app: DirectoryApp) -> String { onPhone(app) ? "Play" : "Get" }
+    private func actionLabel(_ app: DirectoryApp) -> String {
+        install.label(app, installed: onPhone(app), open: "Play")
+    }
+    private func busy(_ app: DirectoryApp) -> Bool {
+        install.busy(app, installed: onPhone(app))
+    }
 
     private func act(_ app: DirectoryApp) {
         guard onPhone(app) else { return get(app) }
@@ -101,6 +113,7 @@ struct GamesPage: View {
 private struct GameHero: View {
     let app: DirectoryApp
     let action: String
+    let busy: Bool
     let open: () -> Void
     let act: () -> Void
     /// the column (700 less its insets) over φ²
@@ -124,6 +137,7 @@ private struct GameHero: View {
                     .padding(.top, Phi.s8)
                 Spacer(minLength: Phi.s21)
                 Button(action, action: act).buttonStyle(Pill(kind: .dark, height: Phi.s34))
+                    .disabled(busy)
                     .accessibilityLabel(action + " " + app.title)
             }
             .padding(.vertical, Phi.s21)
