@@ -189,17 +189,10 @@ final class Leaderboard: ObservableObject {
 /// Selecting a mission starts the work in Violet.
 struct MissionsPage: View {
     let takeOn: (Mission) -> Void
-    @ObservedObject private var board = Leaderboard.shared
     @ObservedObject private var catalog = MissionCatalog.shared
-    /// your GitHub name, typed in the board's last row (a new key: the board starts without it)
-    @AppStorage("leaderboardName") private var me = ""
     @State private var kind: Mission.Kind?
     /// the mission whose details are open (VIOLET_OPEN_MISSION names one to open at start, for a snapshot)
     @State private var open: String? = ProcessInfo.processInfo.environment["VIOLET_OPEN_MISSION"]
-    @State private var everyone = false
-    @State private var naming = false
-    @State private var name = ""
-    @FocusState private var typing: Bool
 
     private var shown: [Mission] {
         catalog.missions.filter { !$0.done && (kind == nil || $0.kind == kind) }.sorted { $0.points > $1.points }
@@ -209,15 +202,11 @@ struct MissionsPage: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 Text("Missions").font(Violet.display(34)).tracking(-0.34).foregroundStyle(Violet.ink)
-                Text("Choose a mission to start a plan with your agent. Apps are built and checked in Preview.")
-                    .font(Violet.text(14.5)).foregroundStyle(Violet.inkSoft).lineSpacing(3)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.top, 8)
-                catalog.source.padding(.top, 12)
-                leaders.padding(.top, 26)
+                MissionLeaderboard().padding(.top, 22)
+                catalog.source.padding(.top, 18)
                 missions
             }
-            .padding(.top, 72)
+            .padding(.top, 40)
             .padding(.bottom, 40)
             .padding(.horizontal, textInset)
             .frame(maxWidth: Violet.column, alignment: .leading)
@@ -226,97 +215,7 @@ struct MissionsPage: View {
         }
         .scrollIndicators(.never)
         .background(Violet.ground)
-        .onAppear { board.refresh(); catalog.refresh() }
-    }
-
-    // MARK: leaders
-
-    /// The top three, everyone on request, and you.
-    private var leaders: some View {
-        let people = board.people
-        let mine = people.firstIndex { $0.name.caseInsensitiveCompare(me) == .orderedSame }
-        return VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("Leaderboard").font(Violet.text(14).weight(.medium)).foregroundStyle(Violet.ink)
-                Spacer()
-                if people.count > 3 {
-                    Button(everyone ? "Show the top three" : "See everyone") {
-                        withAnimation(.spring(response: 0.38, dampingFraction: 0.88)) { everyone.toggle() }
-                    }
-                    .buttonStyle(.plain).font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
-                }
-            }
-            .padding(.bottom, 10)
-            VStack(spacing: Self.stacked ? 1 : 0) {
-                ForEach(Array(people.prefix(everyone ? 50 : 3).enumerated()), id: \.element.id) { i, p in
-                    VStack(spacing: 0) {
-                        if i > 0 && !Self.stacked { Rectangle().fill(Violet.line).frame(height: 1).padding(.leading, 96) }
-                        LeaderRow(rank: i + 1, person: p)
-                    }
-                    .transition(.opacity)
-                }
-                // you, always the last row: type your GitHub name and it shows your place; click it to change it
-                if !Self.stacked { Rectangle().fill(Violet.line).frame(height: 1) }
-                you(people: people, mine: mine)
-            }
-            .background { if !Self.stacked { RoundedRectangle(cornerRadius: Violet.card, style: .continuous).fill(Violet.raised) } }
-            .clipShape(RoundedRectangle(cornerRadius: Self.stacked ? Violet.tile : Violet.card, style: .continuous))
-        }
-    }
-
-    @ViewBuilder private func you(people: [Leaderboard.Person], mine: Int?) -> some View {
-        if me.isEmpty || naming {
-            HStack(spacing: 14) {
-                Text("–").font(Violet.text(13)).foregroundStyle(Violet.inkFaint).frame(width: 22, alignment: .trailing)
-                Image(systemName: "person.crop.circle").font(.system(size: 22, weight: .light)).foregroundStyle(Violet.inkSoft)
-                    .frame(width: 36, height: 36)
-                VStack(alignment: .leading, spacing: 2) {
-                    TextField("Your GitHub name", text: $name)
-                        .textFieldStyle(.plain).font(Violet.text(15)).foregroundStyle(Violet.ink)
-                        .focused($typing)
-                        .onSubmit(save)
-                    Text("To see your place. It stays on this Mac.").font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
-                }
-                Spacer()
-                if !name.trimmingCharacters(in: .whitespaces).isEmpty {
-                    Button("Show me", action: save).buttonStyle(Pill(kind: .dark, height: 32))
-                }
-            }
-            .padding(.horizontal, 14).padding(.vertical, Self.stacked ? 16 : 12)
-            .background { if Self.stacked { RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(Violet.raised) } }
-            .contentShape(Rectangle())
-            .onTapGesture { typing = true }
-        } else if let mine {
-            Button { name = me; naming = true; typing = true } label: { LeaderRow(rank: mine + 1, person: people[mine], you: true) }
-                .buttonStyle(.plain)
-                .help("Change your GitHub name")
-        } else {
-            Button { name = me; naming = true; typing = true } label: {
-                HStack(spacing: 14) {
-                    Text("–").font(Violet.text(13)).foregroundStyle(Violet.inkFaint).frame(width: 22, alignment: .trailing)
-                    Image(systemName: "person.crop.circle").font(.system(size: 22, weight: .light)).foregroundStyle(Violet.inkSoft)
-                        .frame(width: 36, height: 36)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(me).font(Violet.text(15)).foregroundStyle(Violet.ink)
-                        Text("You · no recorded score yet")
-                            .font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
-                    }
-                    Spacer()
-                }
-                .padding(.horizontal, 14).padding(.vertical, Self.stacked ? 16 : 12)
-                .background { if Self.stacked { RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(Violet.raised)
-                    .overlay(RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(Violet.fill)) } }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help("Change your GitHub name")
-        }
-    }
-
-    private func save() {
-        me = name.trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "@"))
-        naming = false
-        typing = false
+        .onAppear { catalog.refresh() }
     }
 
     /// Studio stacks rows as separate tiles
@@ -335,18 +234,13 @@ struct MissionsPage: View {
                     .contentTransition(.numericText())
             }
             .padding(.top, 30).padding(.bottom, 10)
-            // Studio stacks the missions as tiles a hair apart; the other looks keep one card with hairlines
-            VStack(spacing: Self.stacked ? 1 : 0) {
-                ForEach(Array(shown.enumerated()), id: \.element.id) { i, m in
-                    VStack(spacing: 0) {
-                        if i > 0 && !Self.stacked { Rectangle().fill(Violet.line).frame(height: 1).padding(.leading, 58) }
-                        MissionRow(mission: m, open: open == m.id,
-                                   toggle: { withAnimation(.spring(response: 0.34 * Violet.slow, dampingFraction: 1)) { open = open == m.id ? nil : m.id } },
-                                   takeOn: { takeOn(m) })
-                    }
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 270, maximum: 480), spacing: 20, alignment: .top)], alignment: .leading, spacing: 20) {
+                ForEach(shown) { m in
+                    MissionRow(mission: m, open: open == m.id,
+                               toggle: { withAnimation(Violet.press) { open = open == m.id ? nil : m.id } },
+                               takeOn: { takeOn(m) })
                 }
             }
-            .background { if !Self.stacked { RoundedRectangle(cornerRadius: Violet.card, style: .continuous).fill(Violet.raised) } }
 
         }
     }
@@ -390,76 +284,57 @@ private struct MissionRow: View {
     let toggle: () -> Void
     let takeOn: () -> Void
     @State private var hover = false
-    @State private var detailHeight: CGFloat = 0
+
+    private var summary: String {
+        switch mission.name.lowercased() {
+        case "trusted prompts": return "Keep real permission prompts visible and recognizable."
+        case "screen privacy": return "Keep each app’s view limited to its authorized surfaces."
+        case "app sandbox": return "Keep installed apps within their declared permissions."
+        case "file safety": return "Keep apps within their approved files and services."
+        case "sensor frames": return "Handle malformed sensor messages without losing ordinary readings."
+        default:
+            let words = mission.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let end = words.range(of: ". ") { return String(words[..<end.lowerBound]) + "." }
+            return words
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .center, spacing: 14) {
-                Image(systemName: mission.icon).font(.system(size: 14, weight: .light)).foregroundStyle(Violet.ink)
-                    .frame(width: 32, height: 32).background(Violet.round.fill(Violet.fill))
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(mission.name).font(Violet.text(15)).foregroundStyle(Violet.ink).lineLimit(1)
-                    Text("\(mission.kind.rawValue) · \(mission.text)").font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft).lineLimit(1)
-                }
-                Spacer(minLength: 8)
-                HStack(alignment: .firstTextBaseline, spacing: 3) {
-                    Text("\(mission.points)").font(Violet.display(24)).monospacedDigit()
-                    Text("pt").font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
-                }
-                .foregroundStyle(Violet.ink)
-                .fixedSize()
-                Button(action: takeOn) {
-                    Text("Build").frame(minWidth: 52)
-                }
-                .buttonStyle(Pill(kind: .dark, height: 30)).fixedSize()
-                .accessibilityLabel("Build \(mission.name)")
-                .accessibilityIdentifier("mission.start.\(mission.id)")
-                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Violet.inkFaint)
-                    .rotationEffect(.degrees(open ? 180 : 0))
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 12)
-            .contentShape(Rectangle())
-            .onTapGesture(perform: toggle)
-            // Only this empty space changes height as the row opens. The details lie over it at their own, fixed
-            // size, anchored to its top, so their layout never changes while it animates: they are clipped to the
-            // space and fade in as one layer, and move only as the whole row moves.
-            Color.clear
-                .frame(height: open ? detailHeight : 0)
-                .frame(maxWidth: .infinity)
-                .overlay(alignment: .top) {
-                    details
+            Button(action: toggle) {
+                VStack(alignment: .leading, spacing: 10) {
+                    MissionArtwork(title: mission.name, description: mission.text)
+                        .frame(height: 145)
+                    Text(mission.name).font(Violet.display(22)).foregroundStyle(Violet.ink)
                         .fixedSize(horizontal: false, vertical: true)
-                        .background(GeometryReader { g in
-                            Color.clear
-                                .onAppear { detailHeight = g.size.height }
-                                .onChange(of: g.size.height) { _, h in detailHeight = h }
-                        })
-                        .compositingGroup()
-                        .opacity(open ? 1 : 0)
-                        .allowsHitTesting(open)
+                    Text(summary).font(Violet.text(13.5)).foregroundStyle(Violet.inkSoft)
+                        .lineSpacing(3).fixedSize(horizontal: false, vertical: true)
+                        .frame(minHeight: 42, alignment: .topLeading)
                 }
-                .clipped()
-        }
-        .padding(.vertical, MissionsPage.stacked ? 6 : 0)
-        // Studio: the row is its own tile and the whole tile darkens under the pointer; elsewhere a soft inset fill
-        .background {
-            if MissionsPage.stacked {
-                RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(Violet.raised)
-                    .overlay(RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(hover && !open ? Violet.hoverTint : .clear)
-                        .animation(Violet.hover, value: hover))
-            } else {
-                RoundedRectangle(cornerRadius: 14, style: .continuous).fill(hover && !open ? Violet.fill.opacity(0.6) : .clear).padding(4)
-                    .animation(Violet.hover, value: hover)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Details for \(mission.name)")
+            .accessibilityIdentifier("mission.details.\(mission.id)")
+            HStack(alignment: .center, spacing: 8) {
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Text("\(mission.points)").font(Violet.display(27)).monospacedDigit().foregroundStyle(Violet.ink)
+                    Text("points").font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
+                }
+                Spacer(minLength: 4)
+                Button("Build", action: takeOn)
+                    .buttonStyle(Pill(kind: .dark, height: 34))
+                    .accessibilityLabel("Build \(mission.name)")
+                    .accessibilityIdentifier("mission.start.\(mission.id)")
+            }.padding(.top, 20)
+            if open { details.padding(.top, 14) }
         }
-        // The hover's quick curve belongs to the tint alone. On the whole row it re-timed the row's text whenever the
-        // pointer crossed a row while the list was opening, so the words slid apart from their tiles.
+        .padding(22)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(hover ? Violet.fill : Violet.raised))
         .onHover { hover = $0 }
-        // One unit: when a row above opens, this row moves as a whole. Without it SwiftUI animated each word's own
-        // position and the row's too, so the words travelled twice as far as their tile, slid under the next one and
-        // came back at the end (seen frame by frame with VIOLET_SLOW).
-        .geometryGroup()
+        .animation(Violet.hover, value: hover)
     }
 
     private var details: some View {
@@ -476,8 +351,8 @@ private struct MissionRow: View {
             }
             .padding(.top, 8)
         }
-        .padding(.leading, 58)
-        .padding(.trailing, 18)
+        .padding(.leading, 0)
+        .padding(.trailing, 0)
         .padding(.bottom, 26)
         .padding(.top, 10)
     }
@@ -495,57 +370,6 @@ private struct MissionRow: View {
 
 }
 
-/// A builder on the leaderboard: place, face, name and commits, and the points large.
-private struct LeaderRow: View {
-    let rank: Int
-    let person: Leaderboard.Person
-    var you = false
-
-    var body: some View {
-        HStack(spacing: 14) {
-            Text("\(rank)").font(Violet.text(13).monospacedDigit()).foregroundStyle(Violet.inkFaint).frame(width: 22, alignment: .trailing)
-            AsyncImage(url: URL(string: "https://github.com/\(person.name).png?size=96")) { image in
-                image.resizable().scaledToFill()
-            } placeholder: {
-                Text(String(person.name.prefix(1)).uppercased()).font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity).background(Violet.fill)
-            }
-            .frame(width: 36, height: 36)
-            .clipShape(Violet.round)
-            VStack(alignment: .leading, spacing: 2) {
-                if let url = person.url {
-                    Link(destination: url) { Text(person.name).font(Violet.text(15)).foregroundStyle(Violet.ink) }
-                } else {
-                    Text(person.name).font(Violet.text(15)).foregroundStyle(Violet.ink)
-                }
-                Text(you ? "You · \(person.commits.formatted()) contributions" : "\(person.commits.formatted()) contributions").font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
-            }
-            Spacer()
-            HStack(alignment: .firstTextBaseline, spacing: 3) {
-                Text(person.points.formatted()).font(Violet.display(rank == 1 ? 30 : 24)).monospacedDigit()
-                Text("pt").font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
-            }
-            .foregroundStyle(Violet.ink)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, MissionsPage.stacked ? 16 : 12)
-        .background { shape }
-        .geometryGroup()
-    }
-
-    /// Studio: each row is its own tile, yours a shade darker, the same corners as the rest. Elsewhere the rows share
-    /// one card and yours is a rounded fill inside it.
-    @ViewBuilder private var shape: some View {
-        if MissionsPage.stacked {
-            ZStack {
-                RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(Violet.raised)
-                if you { RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(Violet.fill) }
-            }
-        } else if you {
-            RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Violet.fill).padding(4)
-        }
-    }
-}
 
 final class MissionCatalog: ObservableObject {
     static let shared = MissionCatalog()
