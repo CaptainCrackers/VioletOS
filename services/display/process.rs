@@ -1804,6 +1804,12 @@ fn ring_ticks_ns(sample_ticks32: u32) -> u64 {
 }
 
 impl server::Board for Board {
+    fn torch(&mut self, value: u32, signal: bool) -> u32 {
+        if cfg!(moto_board) { return 0; }
+        let r = Message::new(EXECUTE, POWER_TORCH, value).with_arg(signal as u32).call(10);
+        if r.op == OK { r.value } else { TORCH_UNKNOWN }
+    }
+
     fn now_ns(&mut self) -> u64 {
         clock_ns()
     }

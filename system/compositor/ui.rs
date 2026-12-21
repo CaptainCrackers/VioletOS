@@ -977,3 +977,42 @@ fn join(out: &mut [u8], parts: &[&[u8]]) -> usize {
     }
     n
 }
+
+/// The same 24-unit outline as Studio's flashlight, drawn by trusted Display
+/// without loading any app assets. The 120 px target never moves.
+pub fn torch<B: Hardware>(p: &mut Pen<B>, cx: i32, cy: i32, state: u32, depth: f32) {
+    let active = (2..=5).contains(&state);
+    let r = 56.0 - 6.0 * depth;
+    let scale = (r - 29.0) / 12.0;
+    let fill = if active { 255 } else if state == 10 { 205 } else { 54 };
+    let ink = if active { 0 } else if state == 10 { 0 } else if state == 1 || state == 9 { 255 } else { 151 };
+    let luma = |v: u32| 0xff000000 | v * 0x10101;
+    for y in -58..=58 {
+        for x in -58..=58 {
+            let d = (x*x+y*y) as f32;
+            let a = ((r*r-d)/(2.0*r)+0.5).clamp(0.0,1.0);
+            if a == 0.0 { continue; }
+            let Some(pixel) = p.px(cx+x,cy+y) else { continue };
+            *pixel = overlay_blend(*pixel, (luma(fill) & 0xffffff) | ((a*255.0) as u32)<<24);
+            if d > 31.0*31.0 { continue; }
+            let (u,v) = ((x as f32).abs()/scale, y as f32/scale);
+            let mut dist = 1000.0_f32;
+            let mut stroke = |x0:f32,y0:f32,x1:f32,y1:f32| {
+                let (dx,dy) = (x1-x0,y1-y0);
+                let t = (((u-x0)*dx+(v-y0)*dy)/(dx*dx+dy*dy)).clamp(0.0,1.0);
+                let (i,j) = (u-x0-t*dx,v-y0-t*dy);
+                dist = dist.min(i*i+j*j);
+            };
+            stroke(0.,-8.,5.,-8.);
+            stroke(5.,-8.,5.,-4.);
+            stroke(0.,-5.,5.,-5.);
+            stroke(5.,-4.,2.5,-1.);
+            stroke(2.5,-1.,2.5,9.);
+            stroke(2.5,9.,0.,9.);
+            stroke(0.,2.,0.,3.);
+            if active { stroke(0.,-10.,0.,-12.); stroke(4.,-10.,5.,-11.5); }
+            let coverage = (0.5+(0.81-dist)*scale/1.8).clamp(0.0,1.0);
+            *pixel = luma((fill as f32+(ink as f32-fill as f32)*coverage+0.5) as u32);
+        }
+    }
+}

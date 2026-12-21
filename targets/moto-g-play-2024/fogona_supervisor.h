@@ -125,6 +125,9 @@ static struct device_page fg_low_devices[] = {
     {TOUCH, FG_PA_TLMM_GPIO80,        0x09003000u, 0},
 #ifdef FOGONA_FP_SERVICE
     {FINGERPRINT, 0x00553000u,        0x09000000u, 0}, /* GPIO 83: FP IRQ */
+#endif
+    {POWER, 0x00555000u,              0x0901f000u, 0}, /* GPIO85: strobe held low */
+#ifdef FOGONA_FP_SERVICE
     {FINGERPRINT, 0x00968000u,        0x09001000u, 0}, /* GPIO 104: FP RST */
     {FINGERPRINT, 0x0096c000u,        0x09002000u, 0}, /* GPIO 108: FP LDO_EN */
 #endif
@@ -167,6 +170,8 @@ static struct device_page fg_low_devices[] = {
      * Until 9 December Camera had APID 0x94's channel here, which is PPID
      * 0x062, not GPIO1. */
     {POWER, 0x02750000u,             0x0901e000u, 0},
+    {POWER, 0x027a0000u,             0x09020000u, 0}, /* 9a: GPIO8 */
+    {POWER, 0x027b0000u,             0x09021000u, 0}, /* 9b: PWM */
     /* SPMI observer, EE0, APIDs 0x20..0x3f (0x03e00000 + 0x80 n): GPIO9's
      * reads (APID 0x2f at +0x780). An observer channel only reads the PMIC,
      * but a read is begun by writing its command register. */

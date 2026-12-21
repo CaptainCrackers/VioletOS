@@ -464,6 +464,19 @@ pub const CAMERA_PLATFORM: u32 = 0x4043;
 /// or read-back failed; the pin's report in data and tail (motor.rs
 /// `Survey::report`, b"VIB2"). Any other value, or another board: INVALID.
 pub const CAMERA_DVDD: u32 = 0x4071;
+/// Power accepts explicit levels (0..=4) and status (5) only from Display.
+/// Camera reserves the lamp before starting either sensor. See services/power/torch.rs.
+pub const POWER_TORCH: u32 = 0x4072;
+pub const TORCH_QUERY: u32 = 5;
+pub const TORCH_ABSENT: u32 = 0;
+pub const TORCH_OFF: u32 = 1; // 2..=5: confirmed levels 1..=4
+pub const TORCH_BATTERY: u32 = 6;
+pub const TORCH_THERMAL: u32 = 7;
+pub const TORCH_CAMERA: u32 = 8;
+pub const TORCH_FAULT: u32 = 9; // failed command, off confirmed
+pub const TORCH_UNKNOWN: u32 = 10; // off being retried
+
+pub const CAMERA_RESERVE: u32 = 0x4073;
 
 // Open Runtime. It hosts Linux-ABI apps (see runtime/open) and is Runtime's
 // client 9, an identity no catalog app uses. The launcher brings it to the
@@ -613,6 +626,7 @@ pub const SCREEN_BACK: u32 = 0x5c07;
 /// Set or query panel backlight brightness (value 0..=100, or u32::MAX to query).
 /// Reply arg is the active brightness percent (0..=100).
 pub const SCREEN_BRIGHTNESS: u32 = 0x5c08;
+pub const SCREEN_TORCH: u32 = 0x5c11;
 /// The agent's screen held from the bottom edge (os/agent.js `lip`): while
 /// the finger drags, the screen is the liquid's outline at p, which Display
 /// draws over what the surface holds. value LIP_HOLD: arg the finger's way up
@@ -702,6 +716,7 @@ pub const SYNC_MIC: u32 = 8;
 pub const SYNC_CAM: u32 = 16;
 pub const SYNC_ASLEEP: u32 = 32;
 pub const SYNC_HAS_GROUND: u32 = 1 << 6;
+pub const SYNC_NO_HAPTICS: u32 = 1 << 7;
 
 /// Pack an active theme ground color (`0xAARRGGBB` / `0x00RRGGBB`) into `SCREEN_SYNC` `value`
 /// bits 6 and 8..=31 (`SYNC_*` flags keep bits 0..=5).

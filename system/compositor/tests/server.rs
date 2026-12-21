@@ -45,6 +45,8 @@ struct Systems {
 }
 
 struct Phone {
+    light: u32,
+    pulses: usize,
     screen: Vec<u32>,
     /// What the Open Runtime draws (its next frame), and its two surfaces:
     /// `show` draws the frame into the one Display gives it and hands it over.
@@ -135,6 +137,7 @@ impl Phone {
     fn new() -> Phone {
         Phone {
             screen: vec![0; PIXELS + TAIL_WORDS],
+            light: 1, pulses: 0,
             surface: vec![0; PIXELS],
             surfaces: [vec![0; PIXELS], vec![0; PIXELS]],
             now: 1_000_000_000,
@@ -322,6 +325,13 @@ impl Hardware for Phone {
 }
 
 impl Board for Phone {
+    fn torch(&mut self, value: u32, signal: bool) -> u32 {
+        if value < TORCH_QUERY {
+            self.light = TORCH_OFF + value;
+            self.pulses += signal as usize;
+        }
+        self.light
+    }
     fn now_ns(&mut self) -> u64 {
         self.now
     }
@@ -4634,4 +4644,39 @@ fn in_studio_dark_a_prompt_keeps_light_band_ink() {
     }
     let bright: usize = (16..48).map(|y| (30..130).filter(|&x| ui::luma(p.pixel(x, y)) > 200).count()).sum();
     assert!(bright > 150, "Studio dark prompt band must keep light ink ({bright})");
+}
+
+#[test]
+fn lock_torch_rejects_pocket_taps_and_cancels_without_leaking_keys() {
+    let (mut d, mut p) = phone_with(Some("1357"), false);
+    p.ring_live = true;
+    let touch = |d: &mut Display, p: &mut Phone, x, y, down, ms| {
+        p.now += ms * 1_000_000u64;
+        p.ring.push_back((x,y,down));
+        d.tick(p);
+    };
+    for (x,y,ms) in [(112,684,0u64),(100,675,100),(114,684,100),(112,684,100)] {
+        touch(&mut d,&mut p,x,y,true,ms);
+        touch(&mut d,&mut p,x,y,false,50);
+    }
+    touch(&mut d,&mut p,112,684,true,600);
+    touch(&mut d,&mut p,160,684,true,230);
+    touch(&mut d,&mut p,112,684,true,400);
+    touch(&mut d,&mut p,112,684,false,100);
+    assert_eq!(p.pulses,0);
+    touch(&mut d,&mut p,112,684,true,600);
+    touch(&mut d,&mut p,112,684,true,490);
+    touch(&mut d,&mut p,112,684,true,900);
+    touch(&mut d,&mut p,112,684,false,10);
+    assert_eq!((p.light,p.pulses),(3,1));
+    assert_eq!(call(&mut d,&mut p,Message::new(EXECUTE,SCREEN_TORCH,0)).op, INVALID);
+    sync(&mut d,&mut p,SYNC_APP | SYNC_FOCUSED | SYNC_NO_HAPTICS,"HOME");
+    touch(&mut d,&mut p,112,684,true,600);
+    touch(&mut d,&mut p,112,684,true,510);
+    touch(&mut d,&mut p,112,684,false,20);
+    assert_eq!((p.light,p.pulses),(1,1));
+    assert_eq!(mode(&mut d,&mut p),Mode::Lock);
+    p.ring_live = false;
+    enter(&mut d,&mut p,"1357");
+    assert_eq!(mode(&mut d,&mut p),Mode::App);
 }

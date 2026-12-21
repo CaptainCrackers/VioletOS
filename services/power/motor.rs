@@ -112,7 +112,9 @@ pub const MOTOR_PIN: Pin = Pin { ppid: PPID_GPIO9, apid: MOTOR };
 pub const DVDD: u8 = 0x95;
 pub const DVDD_PIN: Pin = Pin { ppid: PPID_GPIO1, apid: DVDD };
 /// The pins the table is searched for, in `Arbiter::finds` order.
-pub const PINS: [Pin; 2] = [MOTOR_PIN, DVDD_PIN];
+pub const FLASH_PIN: Pin = Pin { ppid: 0x0c7, apid: 0x9a };
+pub const FLASH_PWM: Pin = Pin { ppid: 0x1b3, apid: 0x9b };
+pub const PINS: [Pin; 4] = [MOTOR_PIN, DVDD_PIN, FLASH_PIN, FLASH_PWM];
 // The registers, as Linux names them (drivers/pinctrl/qcom/pinctrl-spmi-gpio.c,
 // PMIC_GPIO_REG_*); U-Boot's drivers/gpio/qcom_pmic_gpio.c agrees.
 pub const REG_TYPE: u8 = 0x04;

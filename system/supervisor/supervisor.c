@@ -215,7 +215,7 @@ enum { OPEN_WINDOW = 0xb0000, SERVICE_WINDOW = 0x80000 };
 // Touch's signal end its receive, so the trusted UI's idle lock, passcode
 // check and touches under an overlay do not wait for the Open Runtime.
 enum { DISPLAY_SLOT_TOUCH = 4, DISPLAY_SLOT_STORAGE = 5, DISPLAY_SLOT_VSPACE = 6, DISPLAY_SLOT_OPEN_WAKE = 7,
-       DISPLAY_SLOT_FRAME_IRQ = 8, DISPLAY_SLOT_GPU = 9,
+       DISPLAY_SLOT_FRAME_IRQ = 8, DISPLAY_SLOT_GPU = 9, DISPLAY_SLOT_POWER = 10,
        DISPLAY_FRAME_BADGE = 1u << 25, DISPLAY_TOUCH_BADGE = 1u << 26 };
 static seL4_CPtr display_note;
 // The Open Runtime's CSpace and the capabilities the supervisor places in it.
@@ -2549,6 +2549,8 @@ static void wire(void) {
   if (procs[DISPLAY].task.pd) {
     struct task *d = &procs[DISPLAY].task;
     grant(d, DISPLAY_SLOT_TOUCH, procs[TOUCH].ep, DISPLAY, false);
+    if (procs[POWER].package)
+      grant(d, DISPLAY_SLOT_POWER, procs[POWER].ep, DISPLAY, false);
     check(seL4_CNode_Copy(d->caps, DISPLAY_SLOT_VSPACE, CAP_BITS, seL4_CapInitThreadCNode, d->pd, SEL4_DEPTH,
                           seL4_AllRights));
     if (procs[STORAGE].package) {

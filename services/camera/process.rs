@@ -148,6 +148,14 @@ impl Camera {
         }
         self.state = STATE_STARTING;
         self.publish();
+        // Power verifies darkness before either sensor may own the camera.
+        #[cfg(torch_camera)]
+        if Message::new(EXECUTE, CAMERA_RESERVE, 1).call(6).op != OK {
+            shared::set(shared::W_ERROR, BUSY);
+            self.state = STATE_FAILED;
+            self.publish();
+            return;
+        }
         match board::start(self.exposure.level) {
             Ok(f) => {
                 shared::set(shared::W_WIDTH, f.width);
@@ -165,6 +173,8 @@ impl Camera {
                 shared::set(shared::W_ERROR, e);
                 self.state = STATE_FAILED;
                 board::stop();
+                #[cfg(torch_camera)]
+                Message::new(EXECUTE, CAMERA_RESERVE, 0).call(6);
             }
         }
         self.publish();
@@ -172,6 +182,8 @@ impl Camera {
     fn stop(&mut self) {
         if self.format.take().is_some() {
             board::stop();
+            #[cfg(torch_camera)]
+            Message::new(EXECUTE, CAMERA_RESERVE, 0).call(6);
         }
         self.bench = false;
         self.state = STATE_OFF;

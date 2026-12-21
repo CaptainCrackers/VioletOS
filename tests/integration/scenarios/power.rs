@@ -266,3 +266,49 @@ fn fogona_power_off_sets_ps_hold_and_restores_it_if_firmware_returns() {
     assert!(called);
     assert_eq!(writes, [(0x5b,1), (0x5a,0x54), (0x5b,0x81), (0x5b,1), (0x5a,0x57), (0x5b,0x81)]);
 }
+
+#[path = "../../../services/power/torch.rs"]
+mod torch;
+
+#[test]
+fn flashlight_requires_readback_and_never_relights_after_a_trip() {
+    #[derive(Default)]
+    struct Led { level: u8, fail: bool, unreadable: bool, pulses: Vec<bool> }
+    impl torch::Lamp for Led {
+        fn read(&mut self) -> Option<u8> { (!self.unreadable).then_some(self.level) }
+        fn drive(&mut self, value: u8) { if !self.fail { self.level = value; } }
+        fn commit(&mut self, detent: bool) { self.pulses.push(detent); }
+    }
+    let mut led = Led::default();
+    let mut t = torch::Torch::default();
+    for v in [2,2,3,4,4,0,0] {
+        assert_eq!(t.update(&mut led, 0, 95, false, Some(v), true), 1 + v as u32);
+    }
+    assert_eq!(led.pulses, [false,true,true,false]);
+    led.fail = true;
+    assert_eq!(t.update(&mut led, 1, 95, false, Some(1), true), TORCH_FAULT);
+    led.fail = false;
+    for (battery,warm,cam,reason) in [(4,false,false,TORCH_BATTERY),(-1,false,false,TORCH_BATTERY),
+        (80,true,false,TORCH_THERMAL),(80,false,true,TORCH_CAMERA)] {
+        assert_eq!(t.update(&mut led, 2, 95, false, Some(4), false), 5);
+        t.camera(cam);
+        assert_eq!(t.update(&mut led, 3, battery, warm, None, true), reason);
+        assert_eq!(led.level, 0);
+        assert_eq!(t.update(&mut led, 4, battery, warm, Some(3), true), reason);
+        t.camera(false);
+        assert_eq!(t.update(&mut led, 5, 95, false, None, true), TORCH_OFF);
+    }
+    t.update(&mut led, 6, 90, false, Some(3), false);
+    led.fail = true;
+    assert_eq!(t.update(&mut led, 7, 90, false, Some(0), true), TORCH_UNKNOWN);
+    assert_eq!(t.wake_ms(), Some(40));
+    led.fail = false;
+    assert_eq!(t.update(&mut led, 47, 90, false, Some(1), true), TORCH_OFF);
+    led.unreadable = true;
+    assert_eq!(t.update(&mut led, 48, 90, false, Some(1), true), TORCH_UNKNOWN);
+    led.unreadable = false;
+    t.update(&mut led, 49, 90, false, None, true);
+    t.update(&mut led, 50, 90, false, Some(1), false);
+    assert_eq!(t.update(&mut led, 300050, 90, false, None, true), TORCH_OFF);
+    assert_eq!(led.pulses.len(),4);
+}

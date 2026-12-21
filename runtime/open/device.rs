@@ -3857,7 +3857,7 @@ impl Runtime {
                     s
                 }
             }
-            Some(verb @ ("passcode" | "usb" | "lock" | "brightness" | "consent" | "notify" | "notifications")) => self.ui_sys(i, verb, line),
+            Some(verb @ ("passcode" | "usb" | "lock" | "torch" | "brightness" | "consent" | "notify" | "notifications")) => self.ui_sys(i, verb, line),
             // the motor, for the app in front (apps/lib/violet/src/haptic.rs)
             Some("haptic") => match words.next() {
                 Some(kind) if self.foreground == Some(i) || self.home == Some(i) => {
@@ -4206,7 +4206,7 @@ impl Runtime {
         if key == "fp.edgeRows" {
             super::trusted_ui::edge_rows_set(matches!(value, "ramp" | "three"));
         }
-        if matches!(key, "fp.agentLook" | "fp.reduce") {
+        if matches!(key, "fp.agentLook" | "fp.reduce" | "fp.haptics") {
             super::trusted_ui::voice_header_set();
         }
         if matches!(

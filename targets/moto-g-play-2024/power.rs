@@ -5,6 +5,9 @@ use crate::process::motor;
 use crate::process::policy::{AccelSample, Board, DvfsStep, Opp, Reading, Snapshot, Zone};
 use crate::protocol::*;
 
+#[path = "torch.rs"]
+mod torch;
+
 const PON: usize = 0x0900_0700;
 const SUBTYPE: u8 = 0x05;
 const RT_STS: u8 = 0x10;
@@ -453,6 +456,7 @@ pub struct Hardware {
     pub charger: Charger,
     se1: Se1Bus,
     motor: Motor,
+    torch: torch::Light,
     dvdd: Dvdd,
 }
 
@@ -468,6 +472,7 @@ impl Hardware {
             charger: Charger::new(),
             se1: Se1Bus::new(),
             motor: Motor::start(),
+            torch: torch::Light::probe(),
             dvdd: Dvdd { state: motor::STATE_UNKNOWN, survey: motor::Survey::default(), refusal: None },
         }
     }

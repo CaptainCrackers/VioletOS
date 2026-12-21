@@ -1394,6 +1394,8 @@ fn main() {
             if let Some(t) = told.filter(|_| focused && landing.is_none()) {
                 // a landing told ahead: woken to make it ready
                 t.due().saturating_duration_since(Instant::now())
+            } else if focused && s.sheet.is_some() {
+                Duration::from_millis(250)
             } else if focused && whats_new_screen.is_some() && !violet::faceplate::look().settings.is("reduce", "on") {
                 Duration::from_millis(120)
             } else if focused && (drag.is_some() || on_keys || polling || !ahead_done) {
@@ -1912,6 +1914,7 @@ fn main() {
                         under.copy_rows(&c, 0, c.h as i32);
                         sheet_under = Some(under);
                         s.sheet = Some(sheet::Sheet::rising(now));
+                        if let Some(sh) = s.sheet.as_mut() { sh.refresh(now); }
                     }
                 }
                 drop_press(&mut press, &mut stage);
@@ -2231,6 +2234,7 @@ fn main() {
                                 sh.close(now);
                             }
                             // the red key taken: held, the bar grows (`press`)
+                            Some(sheet::SheetHit::Light) => sh.light_down(e.x,e.y),
                             Some(sheet::SheetHit::Off) => {
                                 sh.take(now);
                                 violet::haptic("press");
@@ -2245,10 +2249,10 @@ fn main() {
                     }
                 }
             }
-            // a finger holding the red key slides off it: it has let go (`tick`, the bar goes back)
-            Ok(e) if e.kind == TOUCH_MOVE && s.sheet.as_ref().is_some_and(|sh| sh.held_at.is_some()) && !sheet::key().contains(e.x, e.y) => {
-                if s.sheet.as_mut().is_some_and(|sh| sh.let_go(Instant::now())) {
-                    violet::haptic("tick");
+            Ok(e) if e.kind == TOUCH_MOVE && s.sheet.is_some() => {
+                if let Some(sh) = s.sheet.as_mut() {
+                    sh.light_move(e.x,e.y);
+                    if !sheet::key().contains(e.x,e.y) && sh.let_go(Instant::now()) { violet::haptic("tick"); }
                 }
             }
             Ok(e) if e.kind == TOUCH_UP && s.sheet.is_some() => {
@@ -2258,6 +2262,9 @@ fn main() {
                     violet::haptic("tick");
                 }
                 match s.sheet.as_mut().and_then(|sheet| sheet.pressed.take()) {
+                    Some(sheet::SheetHit::Light) => {
+                        if let Some(sh) = s.sheet.as_mut() { sh.light_up(e.x,e.y,now); }
+                    }
                     Some(sheet::SheetHit::Off) => {}
                     Some(sheet::SheetHit::Cancel) => {
                         if let Some(sh) = s.sheet.as_mut() {
@@ -3607,7 +3614,10 @@ fn main() {
             }
         }
         // the power sheet coming up or going down, over Home as it stood
-        if s.sheet.as_ref().is_some_and(|sh| sh.moving() || sh.animating(frame_now)) && frame_due {
+        let light_changed = focused && s.sheet.as_mut().is_some_and(|sh| {
+            std::mem::take(&mut sh.light_dirty) || sh.refresh(frame_now)
+        });
+        if light_changed || (s.sheet.as_ref().is_some_and(|sh| sh.moving() || sh.animating(frame_now)) && frame_due) {
             let now = frame_now;
             let all = c.bounds();
             // the hold on the red key: a tick at one and at two seconds, the end, and after

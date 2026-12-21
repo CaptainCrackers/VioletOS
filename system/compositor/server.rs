@@ -169,7 +169,11 @@ pub struct TouchSample {
     pub slots: [TouchSlot; TOUCH_SLOTS],
 }
 
+#[path = "torch.rs"]
+mod torch;
+
 pub trait Board: Hardware {
+    fn torch(&mut self, _value: u32, _signal: bool) -> u32 { 0 }
     /// A monotonic clock.
     fn now_ns(&mut self) -> u64;
     /// The next report Touch put in its interrupt ring (handset), oldest first.
@@ -669,6 +673,7 @@ struct SystemAsk {
 }
 
 pub struct Display {
+    torch: torch::Shortcut,
     pub comp: Compositor,
     pub ui: Ui,
     band: Band,
@@ -910,6 +915,7 @@ impl Display {
             pair_by: if cfg!(bt_service) { BLUETOOTH } else { OPEN },
             front_pid: 0,
             bt_state: 0,
+            torch: torch::Shortcut::default(),
             brightness: 100,
             screen_share: None,
             system: None,
@@ -1251,6 +1257,10 @@ impl Display {
                 }
             }
             SCREEN_LIP => self.lip(&m, now),
+            SCREEN_TORCH if m.value <= TORCH_QUERY && self.focused && !self.off && self.ui.mode() == Mode::App => {
+                let state = hw.torch(m.value, !self.torch.silent && m.value < TORCH_QUERY);
+                Message::result(0).with_arg(state)
+            }
             SCREEN_BRIGHTNESS => {
                 if m.value <= 100 {
                     self.brightness = m.value as u8;
@@ -1424,7 +1434,7 @@ impl Display {
             at(super::display::FLIP_LATE_MS);
         }
         if covered {
-            let poll = if self.fp_armed(now) { FP_POLL_MS } else { COVERED_RING_MS };
+            let poll = if self.torch.moving() { 16 } else if self.fp_armed(now) { FP_POLL_MS } else { COVERED_RING_MS };
             at(if ring { poll } else { COVERED_SAMPLE_MS.min(poll) });
             // Studio's question coming in: back at the next panel frame (or when the beam lets it)
             if self.ask_ns != 0 {
@@ -1476,7 +1486,9 @@ impl Display {
             let _ = self.panel(x, y, down, now);
         }
         // Discard any MT snapshots recorded while covered so lockscreen/pad touches never leak.
-        while hw.ring_mt_next().is_some() {}
+        while let Some(sample) = hw.ring_mt_next() {
+            if sample.count > 1 { self.torch.cancel(); }
+        }
         if !hw.ring_live() {
             if let Some((x, y, down)) = self.sample(hw) {
                 let _ = self.panel(x, y, down, now);
@@ -1569,6 +1581,7 @@ impl Display {
 
     fn sync(&mut self, hw: &mut impl Board, m: &Message, now: u64) -> Message {
         let asleep = m.value & SYNC_ASLEEP != 0;
+        self.torch.silent = m.value & SYNC_NO_HAPTICS != 0;
         if asleep {
             self.clear_snapshot();
             self.ui.pass.lock();
@@ -1862,6 +1875,9 @@ impl Display {
         let (x, y) = if down || x != 0 || y != 0 { self.last_xy = (x, y); (x, y) } else { self.last_xy };
         if down && !self.down {
             self.touched_ns = now;
+        }
+        if self.ui.mode() == Mode::Lock && self.focused && !self.off && self.brightness != 0 {
+            self.torch.touch(x, y, down, down && !self.down, now);
         }
         self.down = down;
         // a press on the band handed to the app: the app's until it lifts (and then the band's
@@ -2328,6 +2344,7 @@ impl Display {
         if mode != self.shown {
             let from = self.shown;
             self.shown = mode;
+            self.torch.reset(now);
             // Covered, the client's gesture in progress reaches no one; the
             // client's rows come back from its surface when the cover goes.
             self.comp.scene.set_cover(mode != Mode::App);
@@ -2346,6 +2363,11 @@ impl Display {
                 self.comp.scene.set_cover(true);
             }
             self.band_press = None;
+        }
+        if mode == Mode::Lock && self.focused && !self.off && self.brightness != 0 {
+            self.dirty |= self.torch.step(now, self.voice.reduced, |value, signal| hw.torch(value, signal));
+        } else {
+            self.torch.cancel();
         }
         let wait = self.ui.pass.not_before.saturating_sub(now).div_ceil(1_000_000_000);
         if wait != self.wait {
@@ -3402,6 +3424,9 @@ impl Display {
                     if studio { (0, H) } else if was_clear { (BAND_H, H) } else { (trusted::PROMPT_Y, trusted::PROMPT_Y + trusted::PROMPT_H) }
                 } else {
                     ui::overlay(&mut pen, &self.ui, mode, self.wait, self.counts.0, self.counts.1, self.fp_note);
+                    if mode == Mode::Lock && self.torch.state != 0 {
+                        ui::torch(&mut pen, torch::X, torch::Y, self.torch.state, self.torch.depth);
+                    }
                     (BAND_H, H)
                 }
             };

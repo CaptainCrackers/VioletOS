@@ -22,6 +22,7 @@ use violet::{Canvas, Rect, H, W};
 pub enum SheetHit {
     /// The red key (held).
     Off,
+    Light,
     Cancel,
 }
 
@@ -44,6 +45,14 @@ pub enum Held {
 /// on a clock of its own (fp-sheet: "the scrim fades with the position").
 #[derive(Clone, Default)]
 pub struct Sheet {
+    light: u32,
+    light_poll: Option<Instant>,
+    depth: fp::spring::Motion,
+    start: Option<(i32, i32, u32)>,
+    adjusting: bool,
+    press_time: Option<Instant>,
+    meter: fp::spring::Motion,
+    pub light_dirty: bool,
     pub pressed: Option<SheetHit>,
     /// Held to the end: the phone is going down.
     pub going: bool,
@@ -62,6 +71,91 @@ pub struct Sheet {
 }
 
 impl Sheet {
+    fn read_light(&mut self, command: &str, now: Instant) {
+        self.light = violet::sys(command).trim().parse().unwrap_or(10);
+        self.light_poll = Some(now);
+    }
+
+    pub fn refresh(&mut self, now: Instant) -> bool {
+        if self.closing || self.light_poll.is_some_and(|t| now.saturating_duration_since(t).as_millis() < 250) {
+            return false;
+        }
+        let old = self.light;
+        self.read_light("torch", now);
+        if old != self.light && self.start.is_some() { self.release_light(); }
+        old != self.light
+    }
+
+    pub fn light_down(&mut self, x: i32, y: i32) {
+        if self.light == 0 { return; }
+        self.start = Some((x, y, self.light));
+        self.press_time = matches!(self.light, 1..=5).then(Instant::now);
+        self.pressed = Some(SheetHit::Light);
+        if !fp::look().settings.is("reduce", "on") {
+            self.depth.aim(1.0);
+        }
+    }
+
+    fn adjust(&mut self) {
+        self.adjusting = true;
+        self.press_time = None;
+        if fp::look().settings.is("reduce", "on") {
+            self.meter.set(1.0);
+        } else {
+            self.meter.aim(1.0);
+        }
+    }
+
+    pub fn light_move(&mut self, x: i32, y: i32) {
+        let Some((a,b,initial)) = self.start else { return };
+        if x.abs_diff(a) > 56 {
+            self.release_light();
+            return;
+        }
+        if y.abs_diff(b) < 36 && !self.adjusting { return; }
+        if !matches!(initial, 1..=5) || !matches!(self.light, 1..=5) {
+            self.release_light();
+            return;
+        }
+        if !self.adjusting { self.adjust(); }
+        self.light_dirty = true;
+        let base = (initial as i32 - 1).clamp(0,4);
+        let current = (self.light as i32 - 1).clamp(0,4);
+        let pos = base * 72 + b - y;
+        // A small dead band around each midpoint stops jitter between notches.
+        let target = if pos > current * 72 + 41 || pos < current * 72 - 41 {
+            ((pos + 36) / 72).clamp(0,4)
+        } else { current };
+        if target != current {
+            self.read_light(["torch off", "torch 1", "torch 2", "torch 3", "torch 4"][target as usize], Instant::now());
+        }
+    }
+
+    fn release_light(&mut self) {
+        self.start = None;
+        self.pressed = None;
+        self.press_time = None;
+        self.adjusting = false;
+        if fp::look().settings.is("reduce", "on") {
+            self.meter.set(0.0);
+        } else {
+            self.meter.aim(0.0);
+        }
+        self.light_dirty = true;
+        self.depth.aim(0.0);
+    }
+
+    pub fn light_up(&mut self, x: i32, y: i32, now: Instant) {
+        if let Some((_,_,initial)) = self.start {
+            if !self.adjusting && studio::LIGHT.contains(x, y)
+                && self.press_time.is_none_or(|t| now.saturating_duration_since(t).as_millis() < 380)
+            {
+                self.read_light(if matches!(initial,1|9) { "torch on" } else { "torch off" }, now);
+            }
+            self.release_light();
+        }
+    }
+
     /// Brought up now, from below the glass.
     pub fn rising(now: Instant) -> Sheet {
         let mut y = Glide::at(1.0);
@@ -72,6 +166,11 @@ impl Sheet {
     /// Sent down from where it is.
     pub fn close(&mut self, now: Instant) {
         self.closing = true;
+        self.start = None;
+        self.depth.set(0.0);
+        self.meter.set(0.0);
+        self.press_time = None;
+        self.adjusting = false;
         self.pressed = None;
         self.held_at = None;
         self.back = None;
@@ -134,6 +233,7 @@ impl Sheet {
 
     /// The bar is moving (held, or going back): a frame every frame of the panel.
     pub fn animating(&self, now: Instant) -> bool {
+        self.depth.moving() || self.meter.moving() || self.press_time.is_some() ||
         self.held_at.is_some()
             || self.done_at.is_some_and(|d| !self.going || now.saturating_duration_since(d).as_secs_f32() < power::HOLD_AT_END)
             || self.back.is_some_and(|(at, _)| now.saturating_duration_since(at).as_secs_f32() < hold::BACK)
@@ -142,6 +242,11 @@ impl Sheet {
     /// A frame on: a whole second (`Tick`), the end (`Done`), or the full bar has stood its
     /// while (`PowerOff`).
     pub fn step(&mut self, now: Instant) -> Held {
+        if self.press_time.is_some_and(|t| now.saturating_duration_since(t).as_millis() >= 380) {
+            self.adjust();
+        }
+        self.meter.advance(now, &fp::spring::spring(0.25, 0.86), 0.002);
+        self.depth.advance(now, &fp::spring::spring(0.20, 0.77), 0.002);
         if let Some(d) = self.done_at {
             if !self.going && now.saturating_duration_since(d).as_secs_f32() >= power::HOLD_AT_END {
                 self.going = true;
@@ -182,7 +287,7 @@ impl Sheet {
 
     /// How far below its place the row is drawn (device px).
     pub fn drop_px(&self) -> i32 {
-        (self.y.value.clamp(0.0, 1.0) * (H as i32 - grab().y0) as f32).round() as i32
+        (self.y.value.clamp(0.0, 1.0) * (H as i32 - grab().y0.min(if self.light != 0 { studio::GRAB.y0 } else { H as i32 })) as f32).round() as i32
     }
 
     /// How much of the scrim is laid, 0 to 1.
@@ -199,7 +304,7 @@ const KEY_FACEPLATE: Rect = Rect::new(24, 1414, 24 + 502, 1414 + 162);
 const CANCEL_FACEPLATE: Rect = Rect::new(534, 1414, 534 + 162, 1414 + 162);
 const GRAB_FACEPLATE: Rect = Rect::new(328, 1394, 328 + 64, 1394 + 8);
 /// What a frame of the sheet at rest redraws: the grab, the key and Cancel.
-const CARD_FACEPLATE: Rect = Rect::new(0, 1380, W as i32, H as i32);
+const CARD_FACEPLATE: Rect = Rect::new(0, 1116, W as i32, H as i32);
 
 /// (9 Dec) Studio's power sheet (faceplate os/looks.css `.sy-power`, owner-power): a white card
 /// 12 in from the sides, radius 27, padding 8, its foot 12 over the glass's; in it the black
@@ -211,12 +316,13 @@ mod studio {
     const fn r(x: i32, y: i32, w: i32, h: i32) -> Rect {
         Rect::new(x * 2, y * 2, (x + w) * 2, (y + h) * 2)
     }
-    pub const CARD: Rect = r(12, 642, 336, 146);
+    pub const CARD: Rect = r(12, 575, 336, 213);
+    pub const LIGHT: Rect = r(20, 583, 320, 63);
     pub const KEY: Rect = r(20, 650, 320, 63);
     pub const CANCEL: Rect = r(20, 717, 320, 63);
-    pub const GRAB: Rect = r(164, 630, 32, 4);
+    pub const GRAB: Rect = r(164, 563, 32, 4);
     /// what a frame of the sheet at rest redraws
-    pub const AREA: Rect = Rect::new(0, 1250, violet::W as i32, violet::H as i32);
+    pub const AREA: Rect = Rect::new(0, 1116, violet::W as i32, violet::H as i32);
     pub const RED: u32 = 0xFFB04A3C;
     pub const SCRIM: f32 = 0.18;
 }
@@ -246,6 +352,8 @@ pub fn card() -> Rect {
 pub fn sheet_hit(x: i32, y: i32) -> Option<SheetHit> {
     if key().contains(x, y) {
         Some(SheetHit::Off)
+    } else if studio::LIGHT.contains(x,y) {
+        Some(SheetHit::Light)
     } else if cancel().contains(x, y) {
         Some(SheetHit::Cancel)
     } else {
@@ -257,6 +365,7 @@ pub fn sheet_hit(x: i32, y: i32) -> Option<SheetHit> {
 pub fn draw_sheet(c: &mut Canvas, f: &Typography, s: &Sheet, bar: f32) {
     if studio_on() {
         draw_studio(c, f, s, bar);
+        draw_meter(c, s);
         return;
     }
     let look = fp::look();
@@ -264,9 +373,10 @@ pub fn draw_sheet(c: &mut Canvas, f: &Typography, s: &Sheet, bar: f32) {
     c.round_rect_alpha(Rect::new(0, 0, W as i32, H as i32), 0.0, g.scrim | 0xff00_0000, (g.scrim >> 24) as f32 / 255.0 * s.scrim());
     let dy = s.drop_px();
     let (key, cancel, grab) = (KEY_FACEPLATE.offset(0, dy), CANCEL_FACEPLATE.offset(0, dy), GRAB_FACEPLATE.offset(0, dy));
-    if grab.y0 >= H as i32 {
+    if studio::LIGHT.y0 + dy >= H as i32 && grab.y0 >= H as i32 {
         return;
     }
+    if s.light != 0 { draw_light(c, f, s, dy); }
     let corner = 8.0 * fp::SCALE;
     c.round_rect(grab, 3.0 * fp::SCALE, b.key);
     // the key in the full red, and over it from its left edge the deeper red bar, the key's
@@ -289,6 +399,63 @@ pub fn draw_sheet(c: &mut Canvas, f: &Typography, s: &Sheet, bar: f32) {
     let pressed = s.pressed == Some(SheetHit::Cancel);
     c.round_rect(cancel, corner, if pressed { b.key_pressed } else { b.key });
     fp::icon(c, "close", 267.0 + (power::HEIGHT - icon) / 2.0, top + (power::HEIGHT - icon) / 2.0, icon, b.ink_1);
+    draw_meter(c, s);
+}
+
+fn draw_light(c: &mut Canvas, f: &Typography, s: &Sheet, dy: i32) {
+    use fp::studio as st;
+    let corner = st::KEY_RADIUS * fp::SCALE;
+    let tile = studio::LIGHT.offset(0,dy);
+    let on = (2..=5).contains(&s.light);
+    let held = s.pressed == Some(SheetHit::Light);
+    let (bg,ink) = match (on,held) {
+        (true,true) => (st::KEY_PRESSED,st::ON_KEY),
+        (true,false) => (st::KEY,st::ON_KEY),
+        (false,true) => (st::CHOSEN,st::INK),
+        _ => (st::TILE,st::INK),
+    };
+    c.round_rect(tile, corner, bg);
+    let label = match s.light {
+        1 => "Flashlight", 2..=5 => "Flashlight on", 6 => "Battery too low",
+        7 => "Cooling down", 8 => "Camera in use", 9 => "Try flashlight again",
+        10 => "Retry turning off", _ => "Flashlight unavailable",
+    };
+    let t = tile.y0 as f32 / fp::SCALE;
+    let text = fp::Style { size: 15., line: 20., tracking_em: 0., ..fp::t().body };
+    f.label(c, text, label, 48., t + 21.5, ink);
+    let side = 32. - 3.5*s.depth.value;
+    fp::icon(c, "flashlight", 300.-side/2., t+(63.-side)/2., side, ink);
+    if on {
+        for n in 0..4 {
+            let tone = if n < s.light - 1 { st::ON_KEY } else { 0xff606060 };
+            c.round_rect(st::rect(233. + n as f32*9., t+25., 5., 13.), 5., tone);
+        }
+    }
+}
+
+fn draw_meter(c: &mut Canvas, s: &Sheet) {
+    use fp::studio as st;
+    let amount = s.meter.value.clamp(0., 1.);
+    if amount > 0. {
+        // Four live levels above the dark stop. Clip one continuous pill so
+        // the dividers stay straight and the outer corners stay concentric.
+        c.round_rect_alpha(c.bounds(), 0., st::KEY, 0.65 * amount);
+        let top = 217. + 30. * (1. - amount);
+        let body = st::rect(116., top, 128., 320.);
+        let old = c.clip();
+        c.round_rect_alpha(body, st::ROW_RADIUS * fp::SCALE, st::KEY, amount * 0.85);
+        let middle = body.y0 + 4 * 128;
+        for i in 0..4 {
+            let y = middle - i * 128;
+            c.set_clip(old.intersect(Rect::new(body.x0, y - 128, body.x1, y - 2)));
+            let lit = i as u32 + 1 < s.light && s.light <= 5;
+            let tone = if lit { st::ON_KEY } else { 0xff222222 };
+            c.round_rect_alpha(body, st::ROW_RADIUS * fp::SCALE, tone, amount);
+        }
+        c.set_clip(old);
+        let side = 52. * amount;
+        fp::icon(c, "flashlight", 180. - side / 2., top - 78. - side / 2., side, st::ON_KEY);
+    }
 }
 
 /// Studio's sheet over its scrim (`studio`), with the red fill at `bar` of the black key.
@@ -303,6 +470,7 @@ fn draw_studio(c: &mut Canvas, f: &Typography, s: &Sheet, bar: f32) {
     c.round_rect(grab, 2.0 * fp::SCALE, st::TILE);
     c.round_rect(card, 27.0 * fp::SCALE, st::GROUND);
     let corner = st::KEY_RADIUS * fp::SCALE;
+    draw_light(c, f, s, dy);
     c.round_rect(key, corner, st::KEY);
     // the one red over it from its left edge as it is held (its right edge straight: it shows time)
     let reach = (bar.clamp(0.0, 1.0) * key.width() as f32).round() as i32;

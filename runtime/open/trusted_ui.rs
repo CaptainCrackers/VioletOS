@@ -89,6 +89,7 @@ struct State {
     pub(super) drop_top: Option<u8>,
     /// Cached voice style and reduced motion in SCREEN_SYNC tail[7].
     header_options: Option<u8>,
+    no_haptics: bool,
     /// Actual pairing, seeded from disk once and updated by Agent's state publications.
     agent_paired: Option<bool>,
     /// True when the stored look settings deviate from untouched classic Ivory defaults.
@@ -153,6 +154,7 @@ fn st() -> &'static mut State {
             edge_rows: None,
             drop_top: None,
             header_options: None,
+            no_haptics: false,
             agent_paired: None,
             non_classic: false,
             fp_ground: None,
@@ -757,8 +759,10 @@ impl Runtime {
         if st().header_options.is_none() {
             let style = self.setting("fp.agentLook").unwrap_or_default();
             let reduce = self.setting("fp.reduce").is_some_and(|v| v.trim() == "on");
+            st().no_haptics = self.setting("fp.haptics").is_some_and(|v| v.trim() == "off");
             st().header_options = Some(voice_header::options(0, &style, reduce, false));
         }
+        if st().no_haptics { flags |= SYNC_NO_HAPTICS; }
         let drop = voice_header::options(layout, "", false, st().voice.active && st().voice.connecting && !st().voice.demo(host_demo))
             | st().header_options.unwrap_or(0);
         if let Some(rgb) = sysui::select_sync_ground(home_front, non_classic, active_ground) {
@@ -1315,6 +1319,15 @@ impl Runtime {
                 String::from(if saved { "ok\n" } else { "error not saved\n" })
             }
             ("lock", _) => ok(call(Message::new(EXECUTE, SCREEN_LOCK, 0)).arg == 1),
+            ("torch", action) => {
+                let value = match action {
+                    None => TORCH_QUERY, Some("off") => 0, Some("on") => 2,
+                    Some(v @ ("1" | "2" | "3" | "4")) => u32::from(v.as_bytes()[0] - b'0'),
+                    _ => return String::from("error usage: torch [on|off|1..4]\n"),
+                };
+                let r = call(Message::new(EXECUTE, SCREEN_TORCH, value));
+                alloc::format!("{}\n", if r.op == OK { r.arg } else { TORCH_UNKNOWN })
+            }
             ("brightness", None) => {
                 let r = call(Message::new(EXECUTE, SCREEN_BRIGHTNESS, u32::MAX));
                 alloc::format!("{}\n", r.arg)

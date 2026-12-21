@@ -31,6 +31,21 @@
 use crate::process::policy::{Board, DvfsStep, Opp, Reading, Snapshot, Zone};
 use crate::protocol::*;
 
+// The virtual rear lamp is distinct from the display backlight. Host word 20
+// injects stuck-off (1), stuck-on (2), or lost readback (3). Only the driver
+// acknowledgement increments the Touch Signals counter in word 21.
+impl crate::process::torch::Lamp for Hardware {
+    fn read(&mut self) -> Option<u8> {
+        (get(20) != 3).then(|| get(19).min(4) as u8)
+    }
+    fn drive(&mut self, level: u8) {
+        if get(20) != (if level != 0 { 1 } else { 2 }) {
+            set(19, level as u32);
+        }
+    }
+    fn commit(&mut self, _detent: bool) { set(21, get(21).wrapping_add(1)); }
+}
+
 const PAGE: usize = 0x09000000;
 fn get(word: usize) -> u32 {
     unsafe { (PAGE as *const u32).add(word).read_volatile() }

@@ -447,6 +447,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             *(["--cfg", "daily_audio", "--cfg", "fogona_speaker"] if audio_backend and name == "power" else []),
             *(["--cfg", "fogona_dsp_protect"] if audio_backend and target == "fogona" and name == "audio" else []),
             *(["--cfg", "fogona_slot_health"] if target == "fogona" and name == "storage" else []),
+            *(["--cfg", "torch_camera"] if target in ("qemu", "fogona") and name == "camera" else []),
             *(["--cfg", "fogona_power"] if target == "fogona" and name == "power" else []),
             *(["--cfg", "fogona_usb_status"] if target == "fogona" and name == "open" else []),
             *(["--cfg", "fogona_wlan"] if radio_objects and name in ("radio", "launcher") else []),

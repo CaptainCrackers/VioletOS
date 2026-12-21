@@ -14,6 +14,8 @@ pub mod suspend;
 #[cfg_attr(not(fogona_power), allow(dead_code))]
 #[path = "motor.rs"]
 pub mod motor;
+#[cfg_attr(moto_board, allow(dead_code))]
+pub mod torch;
 
 use crate::{power_backend, protocol::*};
 use policy::{Edge, LockError, Manager};
@@ -208,6 +210,8 @@ pub fn run() -> ! {
     #[cfg(fogona_power)]
     manager.tick(&mut board, now_ms());
     // When the governors last ran (they wait while the motor plays).
+    #[cfg(not(moto_board))]
+    let mut light = torch::Torch::default();
     let mut governed = now_ms();
     loop {
         // The motor's step that is due ends first (a pattern's steps are
@@ -240,6 +244,11 @@ pub fn run() -> ! {
             // nothing, again and again once it is due).
             #[cfg(fogona_power)]
             let next = board.motor_wake_ms(now_us()).or(next);
+            #[cfg(not(moto_board))]
+            let next = match light.wake_ms() {
+                Some(t) => Some(next.unwrap_or(t).min(t)),
+                None => next,
+            };
             if let Some(ms) = next {
                 unsafe { timekeeper_arm_ms(ms.min(60_000) as u32) };
             }
@@ -267,6 +276,39 @@ pub fn run() -> ! {
         if !playing || now.saturating_sub(governed) >= 250 {
             manager.tick(&mut board, now);
             governed = now;
+        }
+        #[cfg(not(moto_board))]
+        if light.wake_ms().is_some() || (caller == DISPLAY_COMPONENT && m.key == POWER_TORCH)
+            || (caller == CAMERA_COMPONENT && m.key == CAMERA_RESERVE) {
+            let reserve = caller == CAMERA_COMPONENT && m.key == CAMERA_RESERVE && m.op == EXECUTE && m.value <= 1;
+            let control = caller == DISPLAY_COMPONENT && m.key == POWER_TORCH && m.op == EXECUTE && m.value <= TORCH_QUERY;
+            if reserve { light.camera(m.value == 1); }
+            let s = manager.snapshot(&board, now);
+            let warm = s.level != 0 || s.sensor_failed || (cfg!(fogona_power) && !s.sensor);
+            let requested = (control && m.value < TORCH_QUERY).then_some(m.value as u8);
+            // Blanking the display must not freeze our safety timer. Hold a
+            // CPU lock until off is confirmed, including during failed writes.
+            let was_live = light.wake_ms().is_some();
+            let acquire = !was_live && requested.is_some_and(|v| v > 0);
+            let denied = acquire && manager.lock(&mut board, DISPLAY_COMPONENT, policy::KIND_CPU, true, now).is_err();
+            let shutdown = m.op == EXECUTE && ((caller == 3 && m.key == POWER && matches!(m.value, 2 | 3))
+                || (caller == 0 && m.key == 0x4062 && m.value == 1));
+            let state = light.update(
+                &mut board, now, power_backend::battery_percent(),
+                warm || shutdown || denied || unsafe { timekeeper_live() } == 0,
+                requested, control && m.arg == 1,
+            );
+            if (was_live || acquire) && light.wake_ms().is_none() {
+                let _ = manager.lock(&mut board, DISPLAY_COMPONENT, policy::KIND_CPU, false, now);
+            }
+            if reserve || control {
+                let failed = reserve && m.value == 1 && state == TORCH_UNKNOWN;
+                if failed { light.camera(false); }
+                let reply = if failed { Message::error(BUSY) } else { Message::result(state as u32) };
+                manager.publish(&mut board, now);
+                reply.reply();
+                continue;
+            }
         }
         if caller & TIMER_BADGE != 0 {
             // A deadline, not a message: nobody is waiting for a reply.
