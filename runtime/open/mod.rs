@@ -765,6 +765,11 @@ impl Runtime {
         if self.foreground != Some(h) || !self.focused || self.shell_moving() || trusted_ui::covers() {
             return;
         }
+        // A stationary rocker hold can outlast the touch idle timer. A cold
+        // launch here blocks scanout between volume_tick and flush_presents.
+        if self.shell.volume.deadline(now).is_some() {
+            return;
+        }
         #[cfg(all(qemu_board, target_arch = "aarch64"))]
         if self.hotswap.ready && self.hotswap.is_hot(now) {
             return;

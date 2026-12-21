@@ -10,6 +10,32 @@ import CryptoKit
 import Darwin
 import Foundation
 
+/// A short pause on the host can cover more than one 52 ms repeat.
+/// The guest counts every tick and marks the newest cue as a limit.
+struct VolumeFeedback: Sendable {
+    let count: Int
+    let boundary: Bool
+
+    init?(previous: UInt32, word: UInt32) {
+        let delta = ((word >> 1) &- (previous >> 1)) & 0x7fff_ffff
+        guard delta != 0 else { return nil }
+        // Recover up to two missed ticks. Never play a backlog after sleep
+        // or a guest reset, which would feel like a second button press.
+        if delta > 3 && word == 0 { return nil }
+        count = delta <= 3 ? Int(delta) : 1
+        boundary = word & 1 != 0
+    }
+
+    func deliver(_ pulse: @escaping @MainActor @Sendable (Bool) -> Void) {
+        for i in 0..<count {
+            let limit = boundary && i == count - 1
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(20 * i)) {
+                pulse(limit)
+            }
+        }
+    }
+}
+
 struct ShmTouchContact: Equatable {
     let x: UInt16
     let y: UInt16
@@ -201,10 +227,10 @@ final class EmulatorShmRing {
     // Sample on the existing VSHM thread, including when Metal has slowed
     // the main housekeeping timer to 1 Hz.
     private static let volumeOffset = offG2HHdr + 0x40
-    private var volumeSequence: UInt32 = 0
-    private var volumeFeedback: ((Bool) -> Void)?
+    private var volumeWord: UInt32 = 0
+    private var volumeFeedback: ((VolumeFeedback) -> Void)?
 
-    func setVolumeFeedbackHandler(_ handler: @escaping (Bool) -> Void) {
+    func setVolumeFeedbackHandler(_ handler: @escaping (VolumeFeedback) -> Void) {
         stateLock.lock()
         volumeFeedback = handler
         stateLock.unlock()
@@ -321,7 +347,7 @@ final class EmulatorShmRing {
         self.evTail = 0
         self.logTail = 0
         // Attaching to an existing session must never replay its last cue.
-        self.volumeSequence = Self.loadU32(ptr, Self.volumeOffset) >> 1
+        self.volumeWord = Self.loadU32(ptr, Self.volumeOffset)
         self.readerShouldStop = false
         self.readerRunning = true
         let t = Thread { [weak self] in
@@ -377,7 +403,7 @@ final class EmulatorShmRing {
             let sess = Self.nextNonZeroSessionId()
             Self.initShmMemory(base: ptr, sessionId: sess)
             self.sessionId = sess
-            self.volumeSequence = 0
+            self.volumeWord = 0
             self.touchSeq = 0
             self.cmdHead = 0
             self.bulkHead = 0
@@ -1146,24 +1172,21 @@ final class EmulatorShmRing {
             let stop = readerShouldStop
             let ptr = basePtr
             let sess = sessionId
-            var feedback: ((Bool) -> Void)?
-            var boundary = false
+            let handler = volumeFeedback
+            var feedback: VolumeFeedback?
             if !stop, let ptr, volumeFeedback != nil,
                Self.loadU32(ptr, Self.offG2HHdr) == Self.vshmMagic,
                Self.loadU32(ptr, Self.offG2HHdr + 8) == sess {
                 let cue = Self.loadU32(ptr, Self.volumeOffset)
-                if cue >> 1 != volumeSequence {
-                    volumeSequence = cue >> 1
-                    feedback = volumeFeedback
-                    boundary = cue & 1 != 0
-                }
+                feedback = VolumeFeedback(previous: volumeWord, word: cue)
+                volumeWord = cue
             }
             stateLock.unlock()
             if let feedback {
                 // Start before auto-repeat (300 ms) and keep polling at
                 // interactive speed as long as the rocker is stepping.
                 volumeUntil = DispatchTime.now().uptimeNanoseconds + 450_000_000
-                feedback(boundary)
+                handler?(feedback)
             }
 
             if stop || ptr == nil {

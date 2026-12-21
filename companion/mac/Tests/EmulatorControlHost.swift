@@ -1088,7 +1088,10 @@ enum EmulatorControlHost {
 
         let step = DispatchSemaphore(value: 0)
         let boundary = DispatchSemaphore(value: 0)
-        shm.setVolumeFeedbackHandler { limit in (limit ? boundary : step).signal() }
+        shm.setVolumeFeedbackHandler { feedback in
+            for _ in 1..<feedback.count { step.signal() }
+            (feedback.boundary ? boundary : step).signal()
+        }
         gStore32(EmulatorShmRing.offG2HHdr + 0x40, 2)
         try check(step.wait(timeout: .now() + 1) == .success, "missing volume step")
         for n in 2...14 {
@@ -1098,6 +1101,14 @@ enum EmulatorControlHost {
         gStore32(EmulatorShmRing.offG2HHdr + 0x40, 31)
         try check(boundary.wait(timeout: .now() + 1) == .success, "missing volume limit")
         try check(boundary.wait(timeout: .now() + 0.12) == .timedOut, "repeated volume limit")
+        // Simulate the reader sleeping through two consecutive repeats.
+        gStore32(EmulatorShmRing.offG2HHdr + 0x40, 37)
+        try check(step.wait(timeout: .now() + 1) == .success, "missing first delayed step")
+        try check(step.wait(timeout: .now() + 1) == .success, "missing second delayed step")
+        try check(boundary.wait(timeout: .now() + 1) == .success, "missing delayed volume limit")
+        try check(VolumeFeedback(previous: 37, word: 0) == nil, "replayed reset")
+        try check(VolumeFeedback(previous: 37, word: 90)?.count == 1, "replayed long backlog")
+        try check(VolumeFeedback(previous: 0xffff_fffe, word: 0)?.count == 1, "lost counter wrap")
 
         // 1. Multi-touch SPSC ring wraparound (>64 frames) + Display doorbell 0x5A + ACK wait
         for idx in 1...80 {
