@@ -1,10 +1,9 @@
 //! The power key and power off.
 //!
 //! A short press of the power key turns the screen off; the next turns it on.
-//! Turning the screen off locks the phone if a passcode is set: the trusted
-//! UI (trusted_ui.rs) then owns the screen and every touch until the right
-//! passcode is typed on its own keypad. Holding the key brings Home's power
-//! sheet, which can power the phone off. The key's rules are in lock.rs.
+//! A short release locks immediately. Holding the key summons the Agent.
+//! A wake double can only bring up Home's power sheet if already unlocked.
+//! The key's rules are in lock.rs.
 //!
 //! In /dev/violet/sys:
 //!   power off               Home and Settings: save /data and power down
@@ -42,16 +41,19 @@ impl Runtime {
             }
             match self.power.key.update(key.value & 1 != 0, key.arg, now, !self.power.asleep) {
                 Some(Press::Short) if self.power.asleep => self.screen_on(),
-                // (9 Dec, the owner: "to close the agent you should just need to press the button again
-                // once: while the agent is on you can't put the phone out until you close the agent
-                // first and then tap again") a press while the agent is on sends it away
-                Some(Press::Short) if self.agent_on() => {
-                    let verb = self.toggle_agent_voice_call(now);
-                    log!("power key pressed: the agent goes ({verb})");
-                }
                 Some(Press::Short) => self.screen_off(),
+                Some(Press::Pair) if self.power.asleep && trusted_ui::locked() => {
+                    self.screen_on();
+                    self.screen_off();
+                }
+                Some(Press::Pair) if self.power.asleep => self.power_sheet(),
+                Some(Press::Pair) => {
+                    self.screen_off();
+                    self.screen_on();
+                }
                 // (9 Dec, the owner: a press turns the screen on or off, a hold brings the agent at
                 // once, two presses power off; os/interactions.js powerKey)
+                Some(Press::Double) if trusted_ui::locked() => self.screen_off(),
                 Some(Press::Double) => self.power_sheet(),
                 Some(Press::Long) => self.power_hold(now),
                 None => {}
@@ -105,7 +107,7 @@ impl Runtime {
 
     pub(super) fn screen_off(&mut self) {
         // With a passcode set, the trusted UI's lock screen is what comes back.
-        trusted_ui::screen_off();
+        trusted_ui::sleep(true);
         super::device::fp::sync_lock_sensor(self.fp, trusted_ui::locked(), true, true, false);
         if self.focused {
             if let Some(i) = self.foreground {
@@ -118,6 +120,9 @@ impl Runtime {
         self.power.asleep = true;
         log!("screen off{}", if trusted_ui::locked() { ", locked" } else { "" });
         request(EXECUTE, POWER, 1);
+        if !self.setting("fp.haptics").is_some_and(|s| s.trim() == "off") {
+            super::haptic::play("commit");
+        }
     }
 
     /// The next poll of Runtime finds this process in front again and shows

@@ -203,6 +203,8 @@ pub fn pad_key(n: usize) -> u8 {
 pub fn pad_keys(cancel: bool) -> impl Iterator<Item = usize> {
     (0..12).chain(cancel.then_some(12)).chain(core::iter::once(13))
 }
+pub const OPEN_KEY: [u32; 4] = [192, 1312, 336, 126];
+
 pub fn pad_hit(x: i32, y: i32, cancel: bool) -> Option<u8> {
     pad_keys(cancel).find(|&n| inside(pad_rect(n), x, y)).map(pad_key)
 }
@@ -537,6 +539,17 @@ impl Pass {
             self.keyboard = matches!(self.stored, Stored::Set { alnum: true, .. });
         }
         true
+    }
+
+    /// A physical short press also cancels a partly entered code or a
+    /// pending check. Without a credential the lock is a tap-to-open cover.
+    pub fn button_lock(&mut self) {
+        self.end();
+        self.locked = true;
+        if self.is_set() {
+            self.step = Some(Step::Unlock);
+            self.keyboard = matches!(self.stored, Stored::Set { alnum: true, .. });
+        }
     }
 
     /// Unlock on verified biometric match (only once the volume has already
@@ -1021,6 +1034,7 @@ impl Ui {
     pub fn touch(&mut self, x: i32, y: i32, down: bool, now: u64) -> u8 {
         let mode = self.mode();
         let target = match mode {
+            Mode::Lock if !self.pass.is_set() => inside(OPEN_KEY, x, y).then_some(OK),
             Mode::Lock | Mode::Entry if self.pass.keyboard => kb_hit(x, y, mode == Mode::Entry),
             Mode::Lock | Mode::Entry => pad_hit(x, y, mode == Mode::Entry),
             Mode::Prompt => match self.prompt {
@@ -1037,7 +1051,10 @@ impl Ui {
             return 0;
         }
         let Some(hit) = self.taps.touch(target, down, now) else { return 0 };
-        let acts = if mode == Mode::Prompt {
+        let acts = if mode == Mode::Lock && !self.pass.is_set() {
+            self.pass.locked = false;
+            REDRAW | DONE
+        } else if mode == Mode::Prompt {
             if let Some(p) = self.prompt.take() {
                 self.answer = Some((p.pid, hit == ALLOW));
                 self.answer_by = p.by;

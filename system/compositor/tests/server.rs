@@ -100,6 +100,7 @@ struct Phone {
     row_gen: Vec<u32>,
     /// (9 Dec) The backlight levels Display asked the board for, in order (`set_brightness`).
     lit: Vec<u8>,
+    display_commands: Vec<bool>,
     /// What Display told the cable last (`usb_access`), pixels as the app in front has them, and
     /// each time one was anything else while the cable was told it may look.
     usb_word: u32,
@@ -155,6 +156,7 @@ impl Phone {
             frame_wanted: false,
             cleaned_open: Vec::new(),
             lit: Vec::new(),
+            display_commands: Vec::new(),
             usb_word: 0,
             clean: Vec::new(),
             shown_to_usb: Vec::new(),
@@ -315,6 +317,11 @@ impl Hardware for Phone {
     }
     fn want_frame_done(&mut self, on: bool) {
         self.frame_wanted = on;
+    }
+    fn panel_display(&mut self, on: bool) {
+        assert_eq!(self.lit.last(), Some(&0));
+        assert!(self.screen[..PIXELS].iter().all(|&c| c == 0));
+        self.display_commands.push(on);
     }
     fn set_brightness(&mut self, percent: u8) {
         self.lit.push(percent);
@@ -4634,4 +4641,98 @@ fn in_studio_dark_a_prompt_keeps_light_band_ink() {
     }
     let bright: usize = (16..48).map(|y| (30..130).filter(|&x| ui::luma(p.pixel(x, y)) > 200).count()).sum();
     assert!(bright > 150, "Studio dark prompt band must keep light ink ({bright})");
+}
+
+fn button_sleep(d: &mut Display, p: &mut Phone, reduced: bool) {
+    let mut m = Message::new(EXECUTE, SCREEN_SYNC, SYNC_ASLEEP | SYNC_POWER_KEY);
+    m.tail[7] = if reduced { 64 } else { 0 };
+    assert_ne!(call(d, p, m).value & ST_LOCKED, 0);
+    assert_eq!(d.call(p, RUNTIME_BADGE, Message::new(EXECUTE, POWER, 1)).op, OK);
+}
+
+#[test]
+fn button_sleep_replaces_private_pixels_then_commits_black_before_backlight() {
+    for layer in [true, false] {
+        for reduced in [true, false] {
+            let (mut d, mut p) = phone_with(None, layer);
+            p.surface.fill(0xffed_178c);
+            show(&mut d, &mut p, Rect::new(0, 0, W, H));
+            button_sleep(&mut d, &mut p, reduced);
+            assert!(p.layer.is_none());
+            assert!(!p.panel().contains(&0xffed_178c));
+            assert!(p.lit.is_empty());
+            let mut last = u64::MAX;
+            for frame in 1..=41 {
+                p.now += 17_000_000;
+                d.tick(&mut p);
+                if frame == 3 {
+                    assert_eq!(p.pixel(0, 595) == 0, !reduced);
+                    assert_ne!(p.pixel(719, 595), 0);
+                    // Sleep syncs with new notifications do not restart the clock.
+                    call(&mut d, &mut p, Message::new(EXECUTE, SCREEN_SYNC, SYNC_ASLEEP).with_arg(3));
+                }
+                let sum: u64 = p.screen[..PIXELS].iter().map(|c| (c & 255) as u64).sum();
+                assert!(sum <= last, "brightened on frame {frame}");
+                if !p.lit.is_empty() {
+                    assert_eq!(last, 0, "power cut before black");
+                }
+                last = sum;
+            }
+            assert_eq!(p.lit, [0]);
+            assert!(p.screen[..PIXELS].iter().all(|&c| c == 0));
+            sync(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "Notes");
+            assert_eq!(p.lit, [0, 100]);
+            assert_eq!(p.display_commands, [false, true]);
+            p.now += 800_000_000;
+            d.tick(&mut p);
+            assert_eq!(mode(&mut d, &mut p), Mode::Lock);
+            assert!(tap(&mut d, &mut p, 360, 1370).is_empty());
+            assert_eq!(mode(&mut d, &mut p), Mode::App);
+        }
+    }
+}
+
+#[test]
+fn button_sleep_reverses_to_locked_without_restoring_the_app() {
+    let (mut d, mut p) = phone(Some("1357"));
+    enter(&mut d, &mut p, "1357");
+    assert_eq!(mode(&mut d, &mut p), Mode::App);
+    p.surface.fill(0xfffe_0042);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    for ms in [100, 40, 180] {
+        button_sleep(&mut d, &mut p, false);
+        p.now += ms * 1_000_000;
+        d.tick(&mut p);
+        assert!(!p.panel().contains(&0xfffe_0042));
+        let mut read = Message::new(EXECUTE, SCREEN_SNAPSHOT, SNAPSHOT_BEGIN_GRANTED);
+        read.data[0] = 7;
+        assert_eq!(call(&mut d, &mut p, read).op, BUSY);
+        sync(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "Music");
+        assert_eq!(mode(&mut d, &mut p), Mode::Lock);
+        assert_eq!(show(&mut d, &mut p, Rect::new(0, 0, W, H)).op, BUSY);
+        p.now += 60_000_000;
+        d.tick(&mut p);
+        assert!(!p.panel().contains(&0xfffe_0042));
+        assert!(!p.lit.contains(&0));
+    }
+    p.now += 800_000_000;
+    d.tick(&mut p);
+    assert_eq!(p.pixel(45, 805), ui::PANEL);
+    enter(&mut d, &mut p, "1357");
+    assert_eq!(mode(&mut d, &mut p), Mode::App);
+}
+
+#[test]
+fn button_sleep_interrupt_has_no_jump_in_lock_controls() {
+    let (mut d, mut p) = phone(None);
+    button_sleep(&mut d, &mut p, false);
+    p.now += 310_000_000;
+    d.tick(&mut p);
+    let before = p.screen[..PIXELS].to_vec();
+    sync(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "Notes");
+    assert!(p.screen[..PIXELS] == before[..], "first wake frame jumped");
+    p.now += 80_000_000;
+    d.tick(&mut p);
+    let mid = ui::luma(p.pixel(310, 1370));
+    assert!(mid > 30 && mid < 200, "Open should be emerging, got {mid}");
 }

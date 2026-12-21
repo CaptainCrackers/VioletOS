@@ -114,3 +114,33 @@ fn a_stream_that_fell_behind_rejoins_ahead_of_audio_and_loud_sums_saturate() {
     assert_eq!(pcmmix::position(a.at, ring.written, ring.played), ring.written);
     assert_eq!(pcmmix::room(a.at, ring.written, ring.played, 16384), 16384);
 }
+
+#[test]
+fn music_and_a_notification_during_button_sleep_and_interrupted_wake() {
+    use crate::{display, open::trusted_ui, protocol::OK, world::*};
+    let mut w = World::boot(Image::new().app("player", ""));
+    let player = w.open_app("player");
+    const ART: u32 = 0xffed_187a;
+    assert_eq!(w.present(player, ART), OK);
+    let mut ring = Ring::new(4096);
+    let mut music = stream(2);
+    trusted_ui::sleep(true);
+    assert!(w.locked());
+    for i in 0..55 {
+        let stereo = [1000 + i, -1000 - i];
+        let samples = stereo.repeat(960);
+        assert_eq!(ring.write(&mut music, &samples), samples.len() * 2);
+        if i == 5 {
+            assert_eq!(w.app(player).sys("notify private message 4321"), "ok");
+        }
+        if i == 13 {
+            trusted_ui::screen_on();
+        }
+        w.advance_ms(20);
+        display::with(|d, b| d.tick(b));
+        assert!(w.locked());
+        assert!(!w.screen.any(0, 1600, ART));
+        assert_eq!(ring.play(960), vec![stereo; 960]);
+    }
+    assert_ne!(w.screen.pixel(300, 1370), 0);
+}

@@ -92,6 +92,10 @@ pub fn mode() -> Mode {
 /// trusted_ui.rs `screen_off`, then Runtime's worker blanking the screen
 /// (power.rs asks Runtime for POWER 1; lanes.rs sends Display POWER 1).
 pub fn screen_off() {
+    sleep(false);
+}
+
+pub fn sleep(key: bool) {
     with(|s| {
         s.asleep = true;
         s.screen_share = None;
@@ -100,7 +104,7 @@ pub fn screen_off() {
         s.system.closed(false);
         s.usb_asking = false;
     });
-    call(Message::new(EXECUTE, SCREEN_SYNC, SYNC_ASLEEP));
+    call(Message::new(EXECUTE, SCREEN_SYNC, SYNC_ASLEEP | if key { SYNC_POWER_KEY } else { 0 }));
     crate::display::blank();
 }
 /// trusted_ui.rs `ask_system`, `system_ask`, `system_replaced` and `can_go_back`.

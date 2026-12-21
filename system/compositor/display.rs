@@ -114,6 +114,8 @@ pub trait Hardware {
     /// Signal the end of the display engine's next frame (`frame_done`), or
     /// stop: asked for only while a surface waits to be shown.
     fn want_frame_done(&mut self, _on: bool) {}
+    /// Enable or disable the display output separately from the backlight.
+    fn panel_display(&mut self, _on: bool) {}
     /// Set panel backlight brightness (0..=100 percent; 0 turns backlight off).
     fn set_brightness(&mut self, _percent: u8) {}
     /// The Open Runtime's surface `buf` (720 x 1600, the screen's coordinates) as Display may
@@ -791,6 +793,18 @@ impl Compositor {
     /// The screen goes dark (the phone sleeps or wakes: the app in front
     /// draws again when it is shown).
     pub fn clear(&mut self, hw: &mut impl Hardware) {
+        self.detach(hw);
+        let t0 = hw.ticks();
+        if let Some(d) = hw.scanout().get_mut(..PIXELS) {
+            blit::fill(d, 0);
+        }
+        hw.scanout_wrote(SCREEN);
+        self.scene.damage.clear();
+        self.finish(hw, t0, SCREEN.area(), 0, H);
+    }
+
+    /// Relinquish any live app plane before a full-screen private write.
+    pub fn detach(&mut self, hw: &mut impl Hardware) {
         if self.layer.take().is_some() {
             hw.open_layer(None, 0);
             if let Some((buf, _)) = self.pending.take() {
@@ -802,13 +816,6 @@ impl Compositor {
         }
         self.uncover_copy = None;
         hw.wait_scanout_ready();
-        let t0 = hw.ticks();
-        if let Some(d) = hw.scanout().get_mut(..PIXELS) {
-            blit::fill(d, 0);
-        }
-        hw.scanout_wrote(SCREEN);
-        self.scene.damage.clear();
-        self.finish(hw, t0, SCREEN.area(), 0, H);
     }
 
     /// A composition that began at counter reading t0 wrote `pixels` of

@@ -352,6 +352,11 @@ fn fg_dcs_brightness(percent: u32) -> u32 {
     // 0x39), then bit 7 the last packet and bit 6 a long one; the payload; 0xff to the word
     let w0 = 3 | (0x39 << 16) | (0xc0 << 24);
     let w1 = 0x51 | ((lvl >> 8) & 0xff) << 8 | (lvl & 0xff) << 16 | 0xff << 24;
+    lvl | fg_dcs_write(w0, w1, 8)
+}
+
+#[cfg(fogona_board)]
+fn fg_dcs_write(w0: u32, w1: u32, bytes: u32) -> u32 {
     let packet = SCANOUT + FG_DSI_PACKET_OFF;
     unsafe {
         (packet as *mut u32).write_volatile(w0);
@@ -372,7 +377,7 @@ fn fg_dcs_brightness(percent: u32) -> u32 {
     // from memory, at high speed
     mdss_w32(FG_DSI0 + FG_DSI_CMD_DMA_CTRL, (dma & !(1 << 26)) | (1 << 28));
     mdss_w32(FG_DSI0 + FG_DSI_DMA_BASE, FG_SCANOUT_PA[0] + FG_DSI_PACKET_OFF as u32);
-    mdss_w32(FG_DSI0 + FG_DSI_DMA_LEN, 8);
+    mdss_w32(FG_DSI0 + FG_DSI_DMA_LEN, bytes);
     mdss_w32(FG_DSI0 + FG_DSI_TRIG_DMA, 1);
     // done within two frames, or given up
     let mut done = false;
@@ -390,7 +395,7 @@ fn fg_dcs_brightness(percent: u32) -> u32 {
     mdss_w32(FG_DSI0 + FG_DSI_CMD_DMA_CTRL, dma);
     mdss_w32(FG_DSI0 + FG_DSI_TRIG_CTRL, trig);
     mdss_w32(FG_DSI0 + FG_DSI_CTRL, ctrl);
-    lvl & 0xfff | 1 << 12 | (done as u32) << 13 | (ack & 0xffff) << 16
+    1 << 12 | (done as u32) << 13 | (ack & 0xffff) << 16
 }
 #[cfg(not(fogona_board))]
 fn fg_dcs_brightness(_percent: u32) -> u32 {
@@ -1414,6 +1419,13 @@ impl Hardware for Board {
         if on && self.frame_masked && self.frame_strays < 16 {
             self.frame_masked = unsafe { irq_ack(SLOT_FRAME_IRQ) } != 0;
         }
+    }
+    #[cfg(fogona_board)]
+    fn panel_display(&mut self, on: bool) {
+        // MIPI DCS SET_DISPLAY_OFF/ON, short write with no parameters.
+        // Keep the video timing engine running for a reversible panel blank.
+        let command = if on { 0x29 } else { 0x28 };
+        fg_dcs_write(command | (0x05 << 16) | (0x80 << 24), 0, 4);
     }
     fn set_brightness(&mut self, percent: u8) {
         // (9 Dec, the owner: "we have a slider but you can't control the display brightness on

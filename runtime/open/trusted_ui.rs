@@ -263,6 +263,10 @@ pub fn note_word(w: u32) {
 }
 /// The screen went off: Display locks, if there is a passcode.
 pub fn screen_off() {
+    sleep(false);
+}
+
+pub fn sleep(key: bool) {
     let s = st();
     s.asleep = true;
     s.screen_share = None;
@@ -274,7 +278,9 @@ pub fn screen_off() {
     // (Display refuses it by itself as the screen goes off)
     s.system.closed(false);
     s.usb_asking = false;
-    call(Message::new(EXECUTE, SCREEN_SYNC, SYNC_ASLEEP));
+    let mut m = Message::new(EXECUTE, SCREEN_SYNC, SYNC_ASLEEP | if key { SYNC_POWER_KEY } else { 0 });
+    m.tail[7] = st().header_options.unwrap_or(0);
+    call(m);
 }
 /// Ask the person, for the app at `by`, about a whole system (`what`): the
 /// owner's whose manifest Storage holds, the one being tried or the previous one.

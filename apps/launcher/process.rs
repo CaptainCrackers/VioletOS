@@ -5,9 +5,9 @@
 //! takes those only through here). Phone Internet is restored by the Open
 //! Runtime from Settings' saved choice.
 //!
-//! It is also the one client Runtime takes sleep and wake from, so it carries
-//! out what Power asks for (services/power): sleep when the power key is
-//! pressed with the screen on, wake when the key or a touch ends a suspend.
+//! It handles legacy sleep and forwards wake requests from Power. Once
+//! Open owns the screen it must distinguish a short release from a hold
+//! before Runtime blanks the display.
 //! Runtime blanks and unblanks the screen and tells Power; Power decides when
 //! the system then suspends to idle.
 use crate::{drawing::*, protocol::*, sdk::*};
@@ -41,7 +41,9 @@ pub fn run() -> ! {
         if unsafe { ticks().wrapping_sub(power_poll) >= ticks_per_ms * 100 } {
             power_poll = unsafe { ticks() };
             if let Some(command) = power_wants(&request(GET, POWER, POWER_INFO)) {
-                request(EXECUTE, POWER, command);
+                if command == 0 || !handed_over {
+                    request(EXECUTE, POWER, command);
+                }
             }
         }
         if open_apps && !handed_over {

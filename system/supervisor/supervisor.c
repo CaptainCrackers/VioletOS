@@ -685,11 +685,15 @@ static void prepare_process(unsigned id) {
   // Audio keeps the microphone recording in 128 KiB of zeroed private RAM.
   if (id == AUDIO)
     for (unsigned off = 0; off < 0x20000; off += PAGE) private_page(p, 0x02800000 + off, 0, 0, false);
-  // Display's consent snapshot is private, zeroed, and never mapped into
-  // Open Runtime. Size is SNAPSHOT_BYTES in runtime/protocol.rs, rounded up.
-  if (id == DISPLAY)
-    for (unsigned off = 0; off < (720u / 2u) * (1600u / 2u) * 3u; off += PAGE)
-      private_page(p, 0x02800000 + off, 0, 0, false);
+  // Display-private: consent RGB (half size), then the separate redacted power-key frame.
+  if (id == DISPLAY) {
+    for (unsigned off = 0; off < 360u * 800u * 3u; off += PAGE) private_page(p, 0x02800000 + off, 0, 0, false);
+    // Above the Display stack and its guard. Keep in sync with compositor/sleep.rs.
+    enum { SLEEP_FRAME = 0x02b00000, SLEEP_BYTES = 720u * 1600u * 4u };
+    _Static_assert(SLEEP_FRAME > SERVICE_STACK_TOP && SLEEP_FRAME + SLEEP_BYTES <= SCRATCH, "Display frame bounds");
+    for (unsigned off = 0; off < SLEEP_BYTES; off += PAGE)
+      private_page(p, SLEEP_FRAME + off, 0, 0, false);
+  }
   // The Sentinel's heap: zeroed, private.
   if (id == SENTINEL)
     for (unsigned off = 0; off < SENTINEL_HEAP_BYTES; off += PAGE) private_page(p, SENTINEL_HEAP + off, 0, 0, false);

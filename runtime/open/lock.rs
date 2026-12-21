@@ -9,6 +9,8 @@ pub enum Press {
     Short,
     /// Two quick presses: show the power sheet (9 Dec; before, the Agent call).
     Double,
+    /// Two complete presses between polls. Never skip the lock.
+    Pair,
     /// Held LONG_NS: start the live Agent voice call, at that moment (9 Dec; before, the power sheet).
     Long,
 }
@@ -17,19 +19,14 @@ pub enum Press {
 pub const DOUBLE_NS: u64 = 320_000_000;
 pub const LONG_NS: u64 = 420_000_000;
 
-/// The power key, from polled samples. With the screen off a press acts as
-/// the key goes down, so the screen wakes at once; with it on, a short press
-/// waits briefly (DOUBLE_NS) after release so a second press triggers Double
-/// (the power sheet) instead of sleeping, while holding the key starts the
-/// Agent call.
+/// A release from on locks immediately. A second down reverses sleep.
+/// Only a double starting from off can reach the sheet after waking.
 #[derive(Default)]
 pub struct Key {
     seen: bool,
     count: u32,
     /// When the key went down, and whether that press has acted already.
     down: Option<(u64, bool)>,
-    /// Short press released while screen was on, waiting up to DOUBLE_NS for a second tap.
-    pending_short: Option<u64>,
     /// Wake press released after waking from sleep, eligible to pair with a second tap.
     wake_release: Option<u64>,
     /// Held since before the first sample (the press that started the phone).
@@ -54,14 +51,8 @@ impl Key {
         }
         match (down, self.down) {
             (true, None) => {
-                let is_second = self
-                    .pending_short
-                    .take()
-                    .is_some_and(|up| now_ns.saturating_sub(up) <= DOUBLE_NS)
-                    || self
-                        .wake_release
-                        .take()
-                        .is_some_and(|up| now_ns.saturating_sub(up) <= DOUBLE_NS);
+                let is_second = screen_on && self.wake_release.take()
+                    .is_some_and(|up| now_ns.saturating_sub(up) <= DOUBLE_NS);
                 if is_second {
                     self.down = Some((u64::MAX, true));
                     return Some(Press::Double);
@@ -71,7 +62,6 @@ impl Key {
             }
             (true, Some((since, _))) if since != u64::MAX && now_ns.saturating_sub(since) >= LONG_NS => {
                 self.down = Some((u64::MAX, true));
-                self.pending_short = None;
                 self.wake_release = None;
                 Some(Press::Long)
             }
@@ -79,51 +69,25 @@ impl Key {
             (false, Some((since, acted))) => {
                 self.down = None;
                 if !acted {
-                    self.pending_short = Some(now_ns);
+                    return Some(Press::Short);
                 } else if since != u64::MAX {
                     self.wake_release = Some(now_ns);
                 }
                 None
             }
             (false, None) => {
-                if delta >= 2 {
-                    self.pending_short = None;
-                    self.wake_release = None;
-                    return Some(Press::Double);
-                }
-                if delta == 1 {
-                    let is_second = self
-                        .pending_short
-                        .take()
-                        .is_some_and(|up| now_ns.saturating_sub(up) <= DOUBLE_NS)
-                        || self
-                            .wake_release
-                            .take()
-                            .is_some_and(|up| now_ns.saturating_sub(up) <= DOUBLE_NS);
-                    if is_second {
-                        return Some(Press::Double);
-                    }
-                    if !screen_on {
-                        self.wake_release = Some(now_ns);
-                        return Some(Press::Short);
-                    }
-                    self.pending_short = Some(now_ns);
+                if delta == 0 {
                     return None;
                 }
-                if let Some(up) = self.pending_short {
-                    if now_ns.saturating_sub(up) >= DOUBLE_NS {
-                        self.pending_short = None;
-                        if screen_on {
-                            return Some(Press::Short);
-                        }
-                    }
+                let second = self.wake_release.take()
+                    .is_some_and(|up| now_ns.saturating_sub(up) <= DOUBLE_NS);
+                if screen_on && second {
+                    return Some(Press::Double);
                 }
-                if let Some(up) = self.wake_release {
-                    if now_ns.saturating_sub(up) >= DOUBLE_NS {
-                        self.wake_release = None;
-                    }
+                if !screen_on {
+                    self.wake_release = Some(now_ns);
                 }
-                None
+                Some(if delta >= 2 { Press::Pair } else { Press::Short })
             }
         }
     }
@@ -136,24 +100,24 @@ mod tests {
     const MS: u64 = 1_000_000;
 
     #[test]
-    fn short_press_acts_after_double_window_while_on() {
+    fn short_press_locks_on_release() {
         let mut k = Key::default();
         assert_eq!(k.update(false, 0, 0, true), None);
         assert_eq!(k.update(true, 0, 40 * MS, true), None);
         assert_eq!(k.update(true, 0, 80 * MS, true), None);
-        assert_eq!(k.update(false, 0, 120 * MS, true), None);
+        assert_eq!(k.update(false, 0, 120 * MS, true), Some(Press::Short));
         assert_eq!(k.update(false, 0, 430 * MS, true), None);
-        assert_eq!(k.update(false, 0, 440 * MS, true), Some(Press::Short));
+        assert_eq!(k.update(false, 0, 440 * MS, true), None);
         assert_eq!(k.update(false, 0, 480 * MS, true), None);
     }
 
     #[test]
-    fn double_press_while_on_fires_without_sleeping() {
+    fn interrupt_sleep_on_second_down() {
         let mut k = Key::default();
         assert_eq!(k.update(false, 0, 0, true), None);
         assert_eq!(k.update(true, 0, 40 * MS, true), None);
-        assert_eq!(k.update(false, 0, 120 * MS, true), None);
-        assert_eq!(k.update(true, 0, 240 * MS, true), Some(Press::Double));
+        assert_eq!(k.update(false, 0, 120 * MS, true), Some(Press::Short));
+        assert_eq!(k.update(true, 0, 240 * MS, false), Some(Press::Short));
         assert_eq!(k.update(false, 0, 320 * MS, true), None);
         // After release, no delayed Short or Long follows.
         assert_eq!(k.update(false, 0, 900 * MS, true), None);
@@ -201,13 +165,11 @@ mod tests {
         let mut k = Key::default();
         k.update(false, 5, 0, true);
         assert_eq!(k.update(false, 5, 40 * MS, true), None);
-        assert_eq!(k.update(false, 6, 80 * MS, true), None);
-        assert_eq!(k.update(false, 6, 440 * MS, true), Some(Press::Short));
-        // Two fast counted presses within the double window -> Double.
-        assert_eq!(k.update(false, 7, 600 * MS, true), None);
+        assert_eq!(k.update(false, 6, 80 * MS, true), Some(Press::Short));
+        assert_eq!(k.update(false, 6, 440 * MS, false), None);
+        assert_eq!(k.update(false, 7, 600 * MS, false), Some(Press::Short));
         assert_eq!(k.update(false, 8, 720 * MS, true), Some(Press::Double));
-        // Two presses in a single poll interval -> Double.
-        assert_eq!(k.update(false, 10, 1500 * MS, true), Some(Press::Double));
+        assert_eq!(k.update(false, 10, 1500 * MS, true), Some(Press::Pair));
     }
 
     #[test]
@@ -217,7 +179,7 @@ mod tests {
         assert_eq!(k.update(true, 0, 2000 * MS, true), None);
         assert_eq!(k.update(false, 0, 2100 * MS, true), None);
         assert_eq!(k.update(true, 0, 3000 * MS, true), None);
-        assert_eq!(k.update(false, 0, 3100 * MS, true), None);
-        assert_eq!(k.update(false, 0, 3500 * MS, true), Some(Press::Short));
+        assert_eq!(k.update(false, 0, 3100 * MS, true), Some(Press::Short));
+        assert_eq!(k.update(false, 0, 3500 * MS, true), None);
     }
 }

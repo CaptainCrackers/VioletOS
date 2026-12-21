@@ -977,3 +977,70 @@ fn join(out: &mut [u8], parts: &[&[u8]]) -> usize {
     }
     n
 }
+
+/// Frozen, public parts of the Studio surface. Never reads an Open row.
+/// The clock and battery use exactly the native band artwork.
+pub fn privacy<B: Hardware>(p: &mut Pen<B>, status: u32, indicators: u32, waking: bool) {
+    const GROUND: u32 = 0xff19_1919;
+    const WHITE: u32 = 0xffff_ffff;
+    p.rect(0, 0, W, H, GROUND);
+    let left = p.clip.x0;
+    p.clip.x0 = left.max(160); // the clock has its own place below
+    status_band::paint_over_on(p, status, indicators, &VoiceRender::ZERO, WHITE, true, Some(GROUND));
+    p.clip.x0 = left;
+    // The closed shackle and body of the system lock.
+    for y in 0..32 {
+        for x in 0..48 {
+            let dx = x as f32 - 23.5;
+            let dy = (y as f32 - 23.5).min(0.0);
+            let radius = sqrtf(dx*dx + dy*dy);
+            let a = (4.0 - (radius - 20.0).abs()).clamp(0.0, 1.0);
+            if let Some(c) = p.px(336 + x, 194 + y) {
+                *c = status_band::mix(GROUND, WHITE, a);
+            }
+        }
+    }
+    for y in 0..44u32 {
+        let d = 9u32.saturating_sub(y.min(43-y));
+        let edge = 9 - sqrtf((81 - d*d) as f32) as u32;
+        p.rect(328 + edge, 225 + y, 64 - 2*edge, 1, WHITE);
+    }
+    if status & (1 << 31) != 0 {
+        let hour = (status & 0xffff).min(1439) / 60;
+        let min = ((status & 0xffff).min(1439) % 60) as u8;
+        let digits = [b'0' + (hour / 10) as u8, b'0' + (hour % 10) as u8, b':', b'0' + min / 10, b'0' + min % 10];
+        let text = &digits[usize::from(hour < 10)..];
+        #[cfg(band_over_app)]
+        {
+            let hours = &text[..text.len()-3];
+            let minutes = &text[text.len()-2..];
+            let gap = 26 * 16;
+            let x = (W * 16 - FIGURES.width(hours) - gap - FIGURES.width(minutes)) / 2;
+            let colon = x + FIGURES.width(hours) + gap / 2;
+            FIGURES.print(p, x as i32, 304, hours, WHITE, 256);
+            FIGURES.print(p, (colon + gap / 2) as i32, 304, minutes, WHITE, 256);
+            for y in [342, 379] {
+                for i in -5..=5i32 {
+                    let dx = sqrtf((30 - i*i) as f32) as u32;
+                    p.rect(colon/16 - dx, (y + i) as u32, dx*2 + 1, 1, WHITE);
+                }
+            }
+        }
+        #[cfg(not(band_over_app))]
+        p.centered(314, text, 10, WHITE);
+    }
+    if waking {
+        let [x,y,w,h] = trusted::OPEN_KEY;
+        #[cfg(band_over_app)]
+        {
+            round_rect(p, x, y, w, h, WHITE);
+            QUESTION.centre(p, y + (h - QUESTION.line)/2, b"Open", BLACK, 256);
+        }
+        #[cfg(not(band_over_app))]
+        {
+            p.rect(x, y, w, h, WHITE);
+            p.centered(y + 46, b"OPEN", 5, GROUND);
+        }
+    }
+    p.rect(312, H - 16, 96, 4, 0xffb3_b3b3);
+}

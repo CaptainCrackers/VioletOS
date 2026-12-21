@@ -32,6 +32,8 @@ pub mod vfsproto;
 /// An owner's update, as its manifest says whose it is (`Display::ask_system`).
 #[path = "../package-manager/ota.rs"]
 mod ota;
+#[path = "sleep.rs"]
+mod sleep;
 
 /// The Open Runtime, as the scene and the badges know it.
 pub const OPEN: u32 = OPEN_COMPONENT;
@@ -811,6 +813,8 @@ pub struct Display {
     bt_state: u32,
     /// Panel backlight brightness (0..=100 percent), restored on screen wake.
     brightness: u8,
+    motion: Option<sleep::Motion>,
+    button_sleep: bool,
     /// Ephemeral user-authorized screen share grant bound to a foreground pid.
     screen_share: Option<ScreenShare>,
     /// The person is being asked about a whole system or USB access (trusted.rs `is_system_cap`).
@@ -911,6 +915,8 @@ impl Display {
             front_pid: 0,
             bt_state: 0,
             brightness: 100,
+            motion: None,
+            button_sleep: false,
             screen_share: None,
             system: None,
             usb_word: None,
@@ -957,7 +963,7 @@ impl Display {
 
     #[inline(never)]
     fn snapshot_begin(&mut self, hw: &mut impl Board, now: u64, requester: u32, operation: u32) -> Message {
-        if self.snapshot.state != SnapshotState::Idle || !self.focused || self.off || self.brightness == 0 {
+        if self.motion.is_some() || self.snapshot.state != SnapshotState::Idle || !self.focused || self.off || self.brightness == 0 {
             return Message::error(BUSY);
         }
         let mode = self.ui.underlying_mode();
@@ -1098,6 +1104,12 @@ impl Display {
             self.settle(hw, now);
         }
         if m.op == EXECUTE && m.key == POWER {
+            // The lane acknowledges logical sleep immediately. Display's
+            // timer owns the final physical blank for a key-triggered sleep.
+            if self.button_sleep && self.off {
+                return Message::result(0);
+            }
+            self.motion = None;
             self.comp.clear(hw);
             self.comp.scene.set_power(false);
             self.off = true;
@@ -1112,6 +1124,9 @@ impl Display {
         }
         if m.op != EXECUTE || m.key != PRESENT || !is_app(m.value) {
             return Message::error(INVALID);
+        }
+        if self.button_sleep || self.motion.is_some() || self.ui.pass.locked {
+            return Message::error(BUSY);
         }
         // Rows first..end of the app's surface, as the app counts them.
         let (first, end) = (m.arg >> 16, m.arg & 0xffff);
@@ -1411,6 +1426,9 @@ impl Display {
         if !self.started {
             return None;
         }
+        if let Some(m) = self.motion {
+            return Some(m.next.saturating_sub(now).div_ceil(1_000_000).max(1) as u32);
+        }
         let covered = self.ui.mode() != Mode::App && self.focused && !self.off;
         let mut ms = None;
         let mut at = |m: u32| ms = Some(ms.map_or(m, |n: u32| n.min(m)));
@@ -1573,6 +1591,22 @@ impl Display {
             self.clear_snapshot();
             self.ui.pass.lock();
             self.revoke_screen_share(true);
+            if m.value & SYNC_POWER_KEY != 0 && !self.off {
+                self.ui.pass.button_lock();
+                self.button_sleep = true;
+                self.focused = false;
+                self.off = true;
+                self.band_handed = false;
+                self.band_down = None;
+                self.band_press = None;
+                self.ask_out_ns = 0;
+                self.ask_last = None;
+                self.comp.scene.set_power(false);
+                self.tell_usb(hw, now);
+                self.comp.detach(hw);
+                self.begin_motion(hw, now, false, m.tail[7] & 64 != 0);
+                return Message::result(0);
+            }
         }
         let text = m.text();
         let mut band = Band { status: u32::from_le_bytes(m.data[24..28].try_into().unwrap()), studio: m.tail[7] & 2 != 0, ground: crate::protocol::sync_ground(m.value), title: [0; TITLE], len: 0, app: m.value & SYNC_APP != 0, installed: m.value & SYNC_INSTALLED != 0, indicators: 0 };
@@ -1590,7 +1624,12 @@ impl Display {
         let was_off = self.off;
         self.focus(m.value & SYNC_FOCUSED != 0 && !asleep);
         if was_off && !self.off {
-            hw.set_brightness(self.brightness);
+            if core::mem::take(&mut self.button_sleep) {
+                self.ui.arm(now, self.down);
+                self.begin_motion(hw, now, true, m.tail[7] & 64 != 0);
+            } else {
+                hw.set_brightness(self.brightness);
+            }
         }
         self.front_pid = u32::from_le_bytes([m.tail[0], m.tail[1], m.tail[2], m.tail[3]]);
         self.voice.update(m.tail[4], m.tail[5], m.tail[6], m.tail[7], m.data[31]);
@@ -1864,6 +1903,10 @@ impl Display {
             self.touched_ns = now;
         }
         self.down = down;
+        if self.off || self.motion.is_some() {
+            self.ui.arm(now, down);
+            return None;
+        }
         // a press on the band handed to the app: the app's until it lifts (and then the band's
         // hold on the gesture ends too: its press was the system's when it came down, and a
         // grab left behind swallowed the next tap)
@@ -2045,7 +2088,7 @@ impl Display {
             return;
         }
         self.fp_available = fp.enrolled_cnt > 0;
-        if !locked || self.off || !self.fp_unlock || !self.ui.pass.opened || !self.fp_available || self.ui.pass.busy() || self.ui.pass.not_before > now || self.fp_failures >= FP_MAX_FAILURES {
+        if !locked || self.off || self.motion.is_some() || !self.fp_unlock || !self.ui.pass.opened || !self.fp_available || self.ui.pass.busy() || self.ui.pass.not_before > now || self.fp_failures >= FP_MAX_FAILURES {
             self.fp_seen_seq = fp.event_seq;
             let want = if locked && !self.ui.pass.opened && self.fp_unlock && self.fp_available {
                 "PASSCODE REQUIRED"
@@ -2402,7 +2445,66 @@ impl Display {
         if !self.over_app || !hw.open_layer_alpha() || self.comp.layer.is_none() || self.ask_out_ns != 0 {
             self.alpha_band_live = false;
         }
-        self.draw(hw, mode, now);
+        if !self.motion_frame(hw, now) {
+            self.draw(hw, mode, now);
+        }
+    }
+
+    /// No Open pixels have a trustworthy public-content label. Recompose
+    /// the frozen system layers over the opaque privacy surface. Neither
+    /// consent nor USB screenshot calls can read this backing store.
+    fn begin_motion(&mut self, hw: &mut impl Board, now: u64, waking: bool, reduced: bool) {
+        let was_dark = waking && self.motion.is_none();
+        self.motion = Some(sleep::Motion::new(now, waking, reduced, self.motion));
+        sleep::image(|pixels| {
+            let mut private = sleep::Private(pixels, &*hw);
+            let mut pen = Pen::new(&mut private, Rect::new(0, 0, W, H));
+            if waking && self.ui.pass.is_set() {
+                ui::overlay(&mut pen, &self.ui, Mode::Lock, self.wait, self.counts.0, self.counts.1, self.fp_note);
+                ui::band_system(&mut pen, Mode::Lock, self.band.indicators, self.band.status, self.ui.studio);
+            } else {
+                ui::privacy(&mut pen, self.band.status, self.band.indicators & 3, waking);
+            }
+        });
+        if was_dark {
+            // Black has scanned out before the panel was disabled.
+            hw.panel_display(true);
+            hw.set_brightness(self.brightness);
+        }
+    }
+
+    fn motion_frame(&mut self, hw: &mut impl Board, now: u64) -> bool {
+        let Some(mut m) = self.motion else { return false };
+        if now < m.next || !hw.scanout_ready() { return true; }
+        if m.black || (m.waking && m.done(now)) {
+            self.motion = None;
+            sleep::image(|s| s.fill(0));
+            if m.black {
+                hw.set_brightness(0);
+                hw.panel_display(false);
+                return true;
+            }
+            self.dirty = true;
+            self.drawn_band = None;
+            return false;
+        }
+        let start = hw.ticks();
+        let level = m.sample(now).0;
+        let privacy = m.privacy_weight(now);
+        if privacy != 0 {
+            let mut pen = Pen::new(hw, Rect::new(0, 0, W, H));
+            ui::privacy(&mut pen, self.band.status, self.band.indicators & 3, false);
+        }
+        sleep::image(|s| sleep::paint(hw.scanout(), s, level, m.reduced, privacy));
+        hw.scanout_wrote(Rect::new(0, 0, W, H));
+        self.comp.finish(hw, start, (W * H) as u64, 0, H);
+        if m.done(now) {
+            m.black_frame(hw.now_ns());
+        } else {
+            m.advance(now);
+        }
+        self.motion = Some(m);
+        true
     }
 
     /// The liquid round the screen: it pours out of the droplet while the agent is there with the
@@ -3350,6 +3452,18 @@ impl Display {
             return;
         }
         self.comp.flush_uncover_copy(hw);
+        if mode == Mode::Lock && !self.ui.pass.is_set() {
+            if self.dirty || self.drawn_band != Some((mode, self.band)) {
+                let start = hw.ticks();
+                let mut pen = Pen::new(hw, Rect::new(0, 0, W, H));
+                ui::privacy(&mut pen, self.band.status, self.band.indicators & 3, true);
+                hw.scanout_wrote(Rect::new(0, 0, W, H));
+                self.comp.finish(hw, start, (W * H) as u64, 0, H);
+                self.dirty = false;
+                self.drawn_band = Some((mode, self.band));
+            }
+            return;
+        }
         let clip = self.comp.scene.system_region();
         if mode == Mode::App && self.ask_out_ns != 0 {
             if self.ask_frame(hw, now) {

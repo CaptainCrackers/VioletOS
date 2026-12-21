@@ -701,6 +701,8 @@ pub const SYNC_INSTALLED: u32 = 4;
 pub const SYNC_MIC: u32 = 8;
 pub const SYNC_CAM: u32 = 16;
 pub const SYNC_ASLEEP: u32 = 32;
+/// Edge, never a periodic status. Begin protected sleep on a short key release.
+pub const SYNC_POWER_KEY: u32 = 1 << 7;
 pub const SYNC_HAS_GROUND: u32 = 1 << 6;
 
 /// Pack an active theme ground color (`0xAARRGGBB` / `0x00RRGGBB`) into `SCREEN_SYNC` `value`
