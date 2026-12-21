@@ -750,7 +750,7 @@ pub struct Display {
     agent_was_front: bool,
     /// Notifications and Shield warnings, the lock screen's counts.
     counts: (u32, u32),
-    notices: notice::Notices,
+    notices: notice::Store,
     /// The Open Runtime is in front (Runtime said so), and the screen is on.
     focused: bool,
     off: bool,
@@ -882,7 +882,7 @@ impl Display {
             key_home: false,
             agent_was_front: false,
             counts: (0, 0),
-            notices: notice::Notices::default(),
+            notices: notice::store(),
             focused: false,
             off: false,
             started: false,
@@ -2416,7 +2416,7 @@ impl Display {
         self.settle_edge(mode, now, fresh);
         if mode != Mode::App || self.off || !self.focused || self.ask_out_ns != 0 || self.droplet.covers() {
             // Never resume a private preview or its pending action after lock.
-            self.notices = notice::Notices::default();
+            self.notices.clear();
             self.comp.scene.notice = Rect::default();
         } else {
             let changed = self.notices.advance(now, self.voice.reduced);

@@ -42,7 +42,45 @@ pub struct Notices {
     feedback: u32,
 }
 
+// The guest runs one Display per address space, on a guarded two-page
+// stack. Keep both frame descriptions and the bounded queue off that stack.
+// Each host test world instead owns an independent allocation.
+#[cfg(target_os = "none")]
+pub type Store = &'static mut Notices;
+#[cfg(not(target_os = "none"))]
+pub type Store = Box<Notices>;
+
+#[cfg(not(target_os = "none"))]
+pub fn store() -> Store {
+    Box::default()
+}
+
+#[cfg(target_os = "none")]
+pub fn store() -> Store {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static TAKEN: AtomicBool = AtomicBool::new(false);
+    static mut STORAGE: core::mem::MaybeUninit<Notices> = core::mem::MaybeUninit::uninit();
+    assert!(!TAKEN.swap(true, Ordering::Relaxed));
+    // SAFETY: only the first caller can reach this write or take a reference.
+    unsafe { (*core::ptr::addr_of_mut!(STORAGE)).write(Notices::default()) }
+}
+
 impl Notices {
+    pub fn clear(&mut self) {
+        if self.active.is_none() && self.staged.is_none() && self.events() == 0 && self.printed.rect.is_empty() {
+            return;
+        }
+        self.active = None;
+        self.waiting.fill(None);
+        self.staged = None;
+        self.feedback = 0;
+        self.open = None;
+        self.motion = Motion::default();
+        self.layout = Layout::default();
+        self.frame = Frame::default();
+        self.printed = Frame::default();
+    }
+
     pub fn request(&mut self, m: &Message, now: u64) -> Message {
         if m.value == 0 {
             return Message::error(INVALID);
