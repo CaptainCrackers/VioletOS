@@ -994,6 +994,8 @@ impl Notes {
     fn delete_open(&mut self) {
         let Page::Edit(i) = self.page else { return };
         let empty = self.book.notes[i].2.trim().is_empty();
+        // Trash uses the same closing animation but has no saved item to reopen.
+        self.edited = false;
         self.close(0.0);
         if !empty {
             self.erase(i);
@@ -1834,7 +1836,10 @@ mod tests {
         let mut notes = fresh("trash");
         notes.open(0);
         notes.pane = None;
+        notes.input(Key::Typed('x'));
+        assert!(notes.edited);
         notes.delete_open();
+        assert!(!notes.edited, "do not announce a saved note while deleting it");
         assert_eq!((notes.page, notes.book.notes.len()), (Page::List, 2));
         assert!(matches!(notes.notice.as_ref().map(|n| &n.said), Some(Said::Deleted(0, _))));
         assert!(notes.pane.as_ref().is_some_and(|p| p.way == Way::Out));
