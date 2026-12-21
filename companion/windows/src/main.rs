@@ -11,7 +11,7 @@ use violet_windows_companion::{
 };
 
 fn help() {
-    println!("Violet Agent for Windows — development CLI\n\n  pair [--relay URL]         Show a QR for the phone to scan\n  pair-code                  Read the phone's invitation from standard input\n  status                     Show the saved phone\n  serve --codex              Enable typed chat via signed-in Codex (cloud)\n  serve --echo-test          Test typed chat locally\n  serve --ollama MODEL       Use an installed local Ollama model\n  models                     List installed Ollama models\n  apps                       List installed phone apps\n  open NAME                  Launch an app on the phone\n  chat-once --echo-test TEXT   Send one local test conversation turn\n  install NAME TITLE FILE    Install a compatible packaged Violet app\n  unpair                     Send unpair to the connected phone\n  history [CONVERSATION_ID]   List or view local archived conversations\n  forget                     Remove local pairing (unpair the phone separately)\n\nOptional: --profile DIRECTORY before the command. Add --voice after a serve provider to enable experimental local speech.");
+    println!("Violet Agent for Windows — development CLI\n\n  pair [--relay URL]         Show a QR for the phone to scan\n  pair-code                  Read the phone's invitation from standard input\n  status                     Show the saved phone\n  serve --codex              Enable typed chat via signed-in Codex (cloud)\n  serve --echo-test          Test typed chat locally\n  serve --ollama MODEL       Use an installed local Ollama model\n  models                     List installed Ollama models\n  apps                       List installed phone apps\n  open NAME                  Launch an app on the phone\n  uninstall NAME             Remove an installed app from the phone\n  chat-once --echo-test TEXT   Send one local test conversation turn\n  install NAME TITLE FILE    Install a compatible packaged Violet app\n  unpair                     Send unpair to the connected phone\n  history [CONVERSATION_ID]   List or view local archived conversations\n  forget                     Remove local pairing (unpair the phone separately)\n\nOptional: --profile DIRECTORY before the command. Add --voice after a serve provider to enable experimental local speech.");
 }
 
 fn connect(profile: &mut Profile, store: &Store) -> Result<(Client, serde_json::Value)> {
@@ -210,69 +210,32 @@ fn run() -> Result<()> {
         }
         "apps" => {
             let (mut client, _) = connect(&mut profile, &store)?;
-            client.send(&json!({"t":"apps"}))?;
-            let deadline = Instant::now() + Duration::from_secs(30);
-            while Instant::now() < deadline {
-                if let Event::Json(packet) = client.poll(Duration::from_millis(200))? {
-                    if packet["t"] == "apps" {
-                        println!("{}", serde_json::to_string_pretty(&packet)?);
-                        return Ok(());
-                    }
-                }
-            }
-            return Err("No app inventory received".into());
+            let inventory =
+                install::inventory(&mut client, &std::sync::atomic::AtomicBool::new(false))?;
+            println!("{}", serde_json::to_string_pretty(&inventory)?);
         }
-        "open" => {
+        "open" | "uninstall" => {
             let [name] = &args[1..] else {
-                return Err("Usage: open NAME".into());
+                return Err(format!("Usage: {} NAME", args[0]).into());
             };
-            if !(1..=23).contains(&name.len())
-                || !name
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b))
-            {
-                return Err("Invalid app name".into());
-            }
-            let (mut client, _) = connect(&mut profile, &store)?;
-            let agent = name == "agent";
-            let request = u32::from_le_bytes(violet_windows_companion::secure::random::<4>());
-            if agent {
-                client.send(
-                    &json!({"t":"phone","id":request,"action":"open_app","args":{"app":name}}),
-                )?;
+            let action = if args[0] == "open" {
+                install::AppAction::Open
             } else {
-                client.send(&json!({"t":"open","name":name}))?;
-            }
-            let deadline = Instant::now() + Duration::from_secs(20);
-            while Instant::now() < deadline {
-                if let Event::Json(packet) = client.poll(Duration::from_millis(200))? {
-                    if agent && packet["t"] == "phone_result" && packet["id"] == request {
-                        if packet["result"]["status"] == "opened" {
-                            println!("Phone opened {name}");
-                            return Ok(());
-                        }
-                        return Err(format!(
-                            "Phone could not open Agent: {}",
-                            packet["result"]["reason"]
-                                .as_str()
-                                .unwrap_or("unknown error")
-                        )
-                        .into());
-                    }
-                    if packet["t"] == "opened" && packet["name"].as_str() == Some(name.as_str()) {
-                        if packet["ok"] == true {
-                            println!("Phone opened {name}");
-                            return Ok(());
-                        }
-                        return Err(format!(
-                            "Phone could not open {name}: {}",
-                            packet["error"].as_str().unwrap_or("unknown error")
-                        )
-                        .into());
-                    }
-                }
-            }
-            return Err("Phone did not confirm opening the app".into());
+                install::AppAction::Uninstall
+            };
+            let (mut client, _) = connect(&mut profile, &store)?;
+            install::app_action(
+                &mut client,
+                action,
+                name,
+                &std::sync::atomic::AtomicBool::new(false),
+            )?;
+            let verb = if args[0] == "open" {
+                "opened"
+            } else {
+                "uninstalled"
+            };
+            println!("Phone {verb} {name}");
         }
         "models" => {
             for model in service::local_models()? {

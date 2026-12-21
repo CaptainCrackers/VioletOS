@@ -185,6 +185,35 @@ fn paired_chat_and_install_round_trip() {
             &mut session,
             json!({"t":"installed","name":"hello","request":header["request"],"ok":true}),
         );
+        assert_eq!(receive(&room, &mut session, "apps")["t"], "apps");
+        send(
+            &room,
+            &mut session,
+            json!({"t":"apps","apps":[{"name":"hello","title":"Hello","bytes":app().len()}],"python":true}),
+        );
+        assert_eq!(receive(&room, &mut session, "open")["name"], "hello");
+        send(
+            &room,
+            &mut session,
+            json!({"t":"opened","name":"different","ok":false}),
+        );
+        send(
+            &room,
+            &mut session,
+            json!({"t":"opened","name":"hello","ok":true}),
+        );
+        assert_eq!(receive(&room, &mut session, "uninstall")["name"], "hello");
+        send(
+            &room,
+            &mut session,
+            json!({"t":"uninstalled","name":"hello","ok":true}),
+        );
+        assert_eq!(receive(&room, &mut session, "apps")["t"], "apps");
+        send(
+            &room,
+            &mut session,
+            json!({"t":"apps","apps":[],"python":true}),
+        );
         install_done_tx.send(()).unwrap();
         // A fresh relay connection exercises the persisted peer identity.
         service_start_rx
@@ -301,6 +330,19 @@ fn paired_chat_and_install_round_trip() {
         install::install(&mut client, &hello, "hello", "Hello", &app()).unwrap()["ok"],
         true
     );
+    assert!(
+        install::app_action(&mut client, install::AppAction::Uninstall, "agent", &cancel).is_err()
+    );
+    assert_eq!(
+        install::inventory(&mut client, &cancel).unwrap()["apps"][0]["name"],
+        "hello"
+    );
+    install::app_action(&mut client, install::AppAction::Open, "hello", &cancel).unwrap();
+    install::app_action(&mut client, install::AppAction::Uninstall, "hello", &cancel).unwrap();
+    assert!(install::inventory(&mut client, &cancel).unwrap()["apps"]
+        .as_array()
+        .unwrap()
+        .is_empty());
     install_done_rx
         .recv_timeout(Duration::from_secs(5))
         .unwrap();

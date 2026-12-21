@@ -134,6 +134,92 @@ fn poll_install(
     Ok(None)
 }
 
+/// Retrieve the inventory through the same authenticated session used for app transfers.
+pub fn inventory(client: &mut Client, cancel: &AtomicBool) -> Result<Value> {
+    client.send(&json!({"t":"apps"}))?;
+    wait_app_reply(client, cancel, Duration::from_secs(30), |packet| {
+        packet["t"] == "apps"
+    })
+}
+
+#[derive(Clone, Copy)]
+pub enum AppAction {
+    Open,
+    Uninstall,
+}
+
+pub fn app_action(
+    client: &mut Client,
+    action: AppAction,
+    name: &str,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    if !(1..=23).contains(&name.len())
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b))
+    {
+        return Err("Invalid app name".into());
+    }
+    if matches!(action, AppAction::Uninstall) && name == "agent" {
+        return Err("The built-in Agent cannot be uninstalled".into());
+    }
+    if matches!(action, AppAction::Open) && name == "agent" {
+        let request = u32::from_le_bytes(secure::random::<4>());
+        client.send(&json!({"t":"phone","id":request,"action":"open_app","args":{"app":name}}))?;
+        let packet = wait_app_reply(client, cancel, Duration::from_secs(20), |packet| {
+            packet["t"] == "phone_result" && packet["id"] == request
+        })?;
+        if packet["result"]["status"] != "opened" {
+            return Err(format!(
+                "Phone could not open Agent: {}",
+                packet["result"]["reason"]
+                    .as_str()
+                    .unwrap_or("unknown error")
+            )
+            .into());
+        }
+        return Ok(());
+    }
+    let (command, receipt) = match action {
+        AppAction::Open => ("open", "opened"),
+        AppAction::Uninstall => ("uninstall", "uninstalled"),
+    };
+    client.send(&json!({"t":command,"name":name}))?;
+    let packet = wait_app_reply(client, cancel, Duration::from_secs(30), |packet| {
+        packet["t"] == receipt && packet["name"] == name
+    })?;
+    if packet["ok"] != true {
+        return Err(format!(
+            "Phone could not {command} {name}: {}",
+            packet["error"].as_str().unwrap_or("unknown error")
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn wait_app_reply(
+    client: &mut Client,
+    cancel: &AtomicBool,
+    timeout: Duration,
+    matches_reply: impl Fn(&Value) -> bool,
+) -> Result<Value> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline && !cancel.load(Ordering::Relaxed) {
+        let event = client.poll(Duration::from_millis(100))?;
+        if !client.ready() || matches!(event, Event::Disconnected) {
+            return Err("Phone disconnected before confirming the app operation. Refresh installed apps before retrying.".into());
+        }
+        if let Event::Json(packet) = event {
+            if matches_reply(&packet) {
+                return Ok(packet);
+            }
+        }
+    }
+    Err("App operation timed out or was cancelled. Refresh installed apps before retrying.".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -2,16 +2,16 @@
 use eframe::egui;
 use egui::{Color32, RichText, Vec2};
 use qrcodegen::{QrCode, QrCodeEcc};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc, Arc,
 };
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use violet_windows_companion::{
     chat::{Outcome, Turn},
-    client::{Client, Event},
+    client::Client,
     install,
     pairing::{self, Invitation},
     profile::{ArchiveSummary, ArchivedConversation, Profile, Store},
@@ -354,18 +354,28 @@ impl Desktop {
     fn refresh_apps(&mut self) {
         self.start(|store, profile, tx, cancel| {
             let (mut client, _) = connect(store, profile, tx, cancel)?;
-            client.send(&json!({"t":"apps"}))?;
-            let deadline = Instant::now() + Duration::from_secs(30);
-            while Instant::now() < deadline && !cancel.load(Ordering::Relaxed) {
-                if let Event::Json(packet) = client.poll(Duration::from_millis(100))? {
-                    if packet["t"] == "apps" {
-                        let _ = tx.send(Update::Apps(packet));
-                        notify(tx, "App inventory received.", false);
-                        return Ok(());
-                    }
-                }
+            let packet = install::inventory(&mut client, cancel)?;
+            let _ = tx.send(Update::Apps(packet));
+            notify(tx, "App inventory received.", false);
+            Ok(())
+        });
+    }
+
+    fn app_action(&mut self, action: install::AppAction, name: String) {
+        self.start(move |store, profile, tx, cancel| {
+            let (mut client, _) = connect(store, profile, tx, cancel)?;
+            install::app_action(&mut client, action, &name, cancel)?;
+            if matches!(action, install::AppAction::Uninstall) {
+                let inventory = install::inventory(&mut client, cancel)?;
+                let _ = tx.send(Update::Apps(inventory));
             }
-            Err("App inventory request was cancelled or timed out.".into())
+            let verb = if matches!(action, install::AppAction::Open) {
+                "opened"
+            } else {
+                "uninstalled"
+            };
+            notify(tx, &format!("Phone {verb} {name}."), false);
+            Ok(())
         });
     }
 
@@ -804,10 +814,7 @@ impl Desktop {
 
     fn apps(&mut self, ui: &mut egui::Ui) {
         ui.heading("Phone apps");
-        ui.label(
-            RichText::new("Stop the chat companion before checking or installing apps.")
-                .color(MUTED),
-        );
+        ui.label(RichText::new("Stop the chat companion before managing apps.").color(MUTED));
         let available = self.profile.name.is_some() && !self.busy;
         if ui
             .add_enabled(available, egui::Button::new("Refresh installed apps"))
@@ -815,23 +822,52 @@ impl Desktop {
         {
             self.refresh_apps();
         }
+        let mut action = None;
         if let Some(inventory) = &self.inventory {
             if let Some(apps) = inventory["apps"].as_array() {
                 egui::ScrollArea::vertical()
-                    .max_height(160.0)
+                    .max_height(220.0)
                     .show(ui, |ui| {
                         for app in apps {
+                            let name = app["name"].as_str().unwrap_or("");
+                            let title = app["title"].as_str().unwrap_or(name);
                             ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(app["title"].as_str().unwrap_or("Untitled"))
-                                        .strong(),
-                                );
-                                ui.label(
-                                    RichText::new(app["name"].as_str().unwrap_or("")).color(MUTED),
-                                );
+                                ui.vertical(|ui| {
+                                    ui.label(RichText::new(title).strong());
+                                    ui.label(RichText::new(name).small().color(MUTED));
+                                });
+                                if ui
+                                    .add_enabled(available, egui::Button::new("Open"))
+                                    .clicked()
+                                {
+                                    action = Some((install::AppAction::Open, name.to_owned()));
+                                }
+                                if ui
+                                    .add_enabled(
+                                        available && name != "agent",
+                                        egui::Button::new("Uninstall"),
+                                    )
+                                    .clicked()
+                                {
+                                    action = Some((install::AppAction::Uninstall, name.to_owned()));
+                                }
                             });
                         }
                     });
+            }
+        }
+        if let Some((action, name)) = action {
+            let confirmed = matches!(action, install::AppAction::Open)
+                || rfd::MessageDialog::new()
+                    .set_title("Uninstall phone app?")
+                    .set_description(format!(
+                        "Remove {name} and its app data from the paired phone?"
+                    ))
+                    .set_buttons(rfd::MessageButtons::YesNo)
+                    .show()
+                    == rfd::MessageDialogResult::Yes;
+            if confirmed {
+                self.app_action(action, name);
             }
         }
         ui.separator();

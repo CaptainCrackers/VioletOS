@@ -23,7 +23,7 @@ Open `companion/windows/target/release/violet-desktop.exe`.
 - **Connection** — generate a QR invitation and scan it from Violet Agent on the phone, or paste an invitation displayed by the phone. The companion saves the peer and key with Windows DPAPI under `%LOCALAPPDATA%/Violet Agent Windows`.
 - **Conversation** — start the ChatGPT companion (requires an installed, signed-in Codex CLI), then send and receive typed messages from either device. The echo test exercises the same protocol without calling an AI provider. ChatGPT mode submits conversation context to the signed-in account.
 - **History** — starting a new conversation archives the typed and transcribed voice turns under the current Windows user’s DPAPI protection. Browse previous conversations from the desktop History page or the CLI with `history` and `history CONVERSATION_ID`. Forgetting the handset clears its archives. Conversations retired before this feature was installed cannot be recovered.
-- **Apps** — stop the chat companion, refresh the phone's app inventory, and select an existing compatible ARM ELF or packaged Violet Python app. The companion checks the handset's reported architecture and Python capability, sends the program and waits for the matching receipt.
+- **Apps** — stop the chat companion, refresh the phone's app inventory, open or uninstall installed apps, and select an existing compatible ARM ELF or packaged Violet Python app. Uninstalling permanently removes that app and its data after confirmation. The companion checks the handset's reported architecture and Python capability, sends the program and waits for the matching receipt.
 
 The relay is the official Chariot endpoint by default, with WebSocket and HTTP-polling fallback. The wire role is still `mac` for compatibility with existing handsets. Only one process may use each profile. An alternate development profile can be passed as `--profile DIRECTORY` to either executable.
 
@@ -110,7 +110,7 @@ cargo run --locked --manifest-path companion/windows/Cargo.toml -- pair
 cargo run --locked --manifest-path companion/windows/Cargo.toml -- serve --codex
 ```
 
-The CLI additionally exposes `pair-code`, `status`, `apps`, `install NAME TITLE FILE`, `unpair` and `forget`. Pairing confirms only after an authenticated phone hello. The single-phone profile is protected using DPAPI, and accepted chat requests are persisted before acknowledging or dispatching them. Interrupted requests are failed explicitly on recovery. Duplicate requests replay saved outcomes.
+The CLI additionally exposes `pair-code`, `status`, `apps`, `open NAME`, `install NAME TITLE FILE`, `uninstall NAME`, `unpair` and `forget`. Pairing confirms only after an authenticated phone hello. The single-phone profile is protected using DPAPI, and accepted chat requests are persisted before acknowledging or dispatching them. Interrupted requests are failed explicitly on recovery. Duplicate requests replay saved outcomes.
 
 ## Contribute and test
 
