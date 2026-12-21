@@ -108,7 +108,11 @@ pub struct Frame {
 impl Frame {
     fn at(pos: f32, state: u8, pct: Option<u8>, studio: bool, lock: bool, forward: bool) -> Self {
         let mut f = Self { light: lock, ..Self::default() };
-        let (bx, by, bw, bh) = band::battery_box_in(pct.unwrap_or(0) as u32, state == CABLE_CHARGING, studio || lock);
+        let (bx, by, bw, bh) = if lock {
+            band::LOCK_BATTERY
+        } else {
+            band::battery_box_in(pct.unwrap_or(0) as u32, state == CABLE_CHARGING, studio)
+        };
         let right_edge = bx + bw;
         // Bend out towards the bezel before rising, clear of the home
         // gesture and the Lock Screen's keypad. Stretch only while moving.

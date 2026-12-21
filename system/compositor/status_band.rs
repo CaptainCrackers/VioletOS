@@ -79,6 +79,9 @@ fn figures(pct: u32) -> u32 {
 /// os/looks.css `--bat-*`) Studio's battery: the iPhone's shape, a fixed 25 x 12 with a 4 corner.
 pub const STUDIO_BATTERY_W: f32 = 25.0 * SCALE;
 pub const STUDIO_BATTERY_CORNER: f32 = 4.0 * SCALE;
+/// Leave ten pixels between the cell and the trusted LOCKED legend.
+pub const LOCK_BATTERY: (f32, f32, f32, f32) =
+    (BATTERY_RIGHT as f32 - STUDIO_BATTERY_W, 10.0, STUDIO_BATTERY_W, BATTERY.3 as f32);
 pub fn battery_box_in(pct: u32, charging: bool, studio: bool) -> (f32, f32, f32, f32) {
     if studio {
         return (BATTERY_RIGHT as f32 - STUDIO_BATTERY_W, BATTERY.1 as f32, STUDIO_BATTERY_W, BATTERY.3 as f32);
@@ -333,8 +336,8 @@ pub(super) fn round_cover(x: f32, y: f32, w: f32, h: f32, rl: f32, rr: f32, cx: 
 /// LOW and under in the one red (`low`), the nub 1 px right of it in the ink at 46 %, and the
 /// number in `number`, in the middle, after the bolt while charging (`.bat b svg`, 1 px before
 /// the figures). `corner`: Studio's battery is round at its ends.
-pub(super) fn battery(p: &mut Pen<impl Hardware>, pct: u32, ink: u32, number: u32, charging: bool, corner: f32, studio: bool) {
-    let (x, y, w, h) = battery_box_in(pct, charging, studio);
+pub(super) fn battery(p: &mut Pen<impl Hardware>, pct: u32, ink: u32, number: u32, charging: bool, corner: f32,
+    (x, y, w, h): (f32, f32, f32, f32)) {
     let (bx, by, bh) = (x as u32, y as u32, h as u32);
     // (`.bat i::before { width: var(--lvl) }`: Chrome ends it on a whole logical px)
     let level = x + (((w / SCALE) * pct.min(100) as f32 / 100.0 + 0.5) as u32) as f32 * SCALE;
@@ -429,7 +432,8 @@ pub fn paint_header(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, vo
         time(p, (status & 0xffff).min(1439), adapt(palette.left));
         // each thing 8 left of the one after it (the band's gap), from the battery's left end
         // (as wide as its figure)
-        let (bat_x, ..) = battery_box_in((status >> 18) & 0x7f, status & ST_CHARGING != 0, studio);
+        let bounds = battery_box_in((status >> 18) & 0x7f, status & ST_CHARGING != 0, studio);
+        let bat_x = bounds.0;
         let mut end = (bat_x - GAP as f32 + 0.5) as u32;
         if status & (1 << 16) != 0 {
             let wifi_x = (bat_x - GAP as f32 - WIFI_W as f32 + 0.5) as u32;
@@ -467,7 +471,7 @@ pub fn paint_header(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, vo
                 number_ink_on(ink, None)
             };
             let corner = if studio { STUDIO_BATTERY_CORNER } else { BATTERY_CORNER };
-            battery(p, (status >> 18) & 0x7f, ink, number, status & ST_CHARGING != 0, corner, studio);
+            battery(p, (status >> 18) & 0x7f, ink, number, status & ST_CHARGING != 0, corner, bounds);
         }
     }
     // Glow's blue edge is visible even at silence. It replaces only the

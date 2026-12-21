@@ -427,7 +427,7 @@ pub fn band_system_on<B: Hardware>(p: &mut Pen<B>, mode: Mode, indicators: u32, 
     if mode == Mode::Lock && status & (1 << 17) != 0 {
         // The battery fits above LOCKED, clear of the trusted title and lamps.
         status_band::battery(p, (status >> 18) & 127, BG, ACCENT, status & ST_CHARGING != 0,
-            status_band::STUDIO_BATTERY_CORNER, true);
+            status_band::STUDIO_BATTERY_CORNER, status_band::LOCK_BATTERY);
     }
     let what: &[u8] = match mode {
         Mode::Lock => b"LOCKED",
