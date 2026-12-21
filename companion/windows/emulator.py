@@ -680,7 +680,14 @@ def stop_companion(service: subprocess.Popen):
         service.wait(timeout=10)
 
 
-def converse(guest: Emulator, cli: Path, state: Path, model: str, live_audio: bool):
+def converse(
+    guest: Emulator,
+    cli: Path,
+    state: Path,
+    model: str,
+    live_audio: bool,
+    app_model: bool,
+):
     companion_command(cli, state, "open", "agent", timeout=100)
     with (state / "conversation.log").open("wb") as log:
         service = subprocess.Popen(
@@ -693,6 +700,7 @@ def converse(guest: Emulator, cli: Path, state: Path, model: str, live_audio: bo
                 model,
                 "--voice",
                 "--stop-on-eof",
+                *(["--app-model"] if app_model else []),
             ],
             stdin=subprocess.PIPE,
             stdout=log,
@@ -906,6 +914,75 @@ def synthetic_voice_turn(
         )
 
 
+def exercise_app_model(guest: Emulator, cli: Path, state: Path, model: str | None):
+    """Test the real SDK, guest permission UI, encrypted request, and terminal result."""
+    from build_python import build
+
+    program = build(
+        Path(__file__).resolve().parent / "tests/app_model_guest",
+        state / "app-model-test.pkg",
+    )
+    companion_command(
+        cli, state, "install", "app-model", "App Model Test", str(program), timeout=120
+    )
+    companion_command(cli, state, "open", "app-model", timeout=100)
+    provider = ["--ollama", model] if model else ["--echo-test"]
+    with (state / "app-model-service.log").open("wb") as log:
+        service = subprocess.Popen(
+            [
+                str(cli),
+                "--profile",
+                str(state / "companion-profile"),
+                "serve",
+                *provider,
+                "--app-model",
+                "--stop-on-eof",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        try:
+            # Wait for the trusted permission dialog of this deterministic test
+            # app. The classic dialog's Allow rectangle lies at (380,900)-(640,1030).
+            # Check its accent pixels and the app's own distinctive background.
+            deadline = time.monotonic() + 100
+            while time.monotonic() < deadline:
+                if service.poll() is not None:
+                    raise RuntimeError("App-model companion stopped during acceptance")
+                _, frame = guest.frame()
+                if frame.getpixel((350, 600)) == (15, 128, 80):
+                    break  # Permission was already granted in this isolated test profile.
+                if (
+                    frame.getpixel((5, 5)) == (209, 176, 254)
+                    and frame.getpixel((410, 925)) == (209, 176, 254)
+                    and frame.getpixel((350, 400)) == (12, 60, 90)
+                ):
+                    frame.save(state / "app-model-permission.png")
+                    time.sleep(1)
+                    guest.touch(510, 965, True)
+                    time.sleep(0.2)
+                    guest.touch(0, 0, False)
+                    break
+                if frame.getpixel((350, 600)) == (150, 45, 35):
+                    raise RuntimeError("Real guest app-model fixture reported an error")
+                time.sleep(0.3)
+            else:
+                raise TimeoutError("Guest app-model permission dialog did not appear")
+            frame = wait_color(guest, (15, 128, 80), timeout=180 if model else 40)
+            frame.save(state / "app-model-success.png")
+            print(
+                "Real guest app-model acceptance passed: permission, structured result, and image upload.",
+                flush=True,
+            )
+        except BaseException:
+            guest.frame()[1].save(state / "app-model-failure.png")
+            raise
+        finally:
+            stop_companion(service)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -953,6 +1030,11 @@ def main():
         help="Open the virtual handset with an installed local Ollama voice provider",
     )
     parser.add_argument(
+        "--app-model",
+        action="store_true",
+        help="Allow phone apps to use the local model during --conversation",
+    )
+    parser.add_argument(
         "--launch-companion",
         action="store_true",
         help="Open a separate desktop companion using this emulator profile",
@@ -978,10 +1060,17 @@ def main():
         help="Exercise speech in the actual guest using synthetic microphone audio",
     )
     parser.add_argument(
+        "--app-model-acceptance",
+        action="store_true",
+        help="Exercise app model requests through the real guest SDK",
+    )
+    parser.add_argument(
         "--local-model",
         help="Also exercise a real Ollama reply with this already-installed model",
     )
     args = parser.parse_args()
+    if args.app_model and not args.conversation:
+        parser.error("--app-model requires --conversation")
     if args.conversation and (
         args.standalone
         or args.screenshot
@@ -992,6 +1081,7 @@ def main():
         or args.voice_acceptance
         or args.barge_acceptance
         or args.dictation_acceptance
+        or args.app_model_acceptance
     ):
         parser.error(
             "--conversation is an interactive mode; use --live-audio to opt into host audio"
@@ -1084,7 +1174,13 @@ def main():
                         "Real guest install, open, and desktop chat acceptance passed.",
                         flush=True,
                     )
-                if args.local_model and not args.barge_acceptance:
+                if args.app_model_acceptance:
+                    exercise_app_model(guest, args.cli, args.state, args.local_model)
+                if (
+                    args.local_model
+                    and not args.barge_acceptance
+                    and not args.app_model_acceptance
+                ):
                     print(
                         companion_command(args.cli, args.state, "open", "agent"),
                         flush=True,
@@ -1121,7 +1217,12 @@ def main():
                     )
                 if args.conversation:
                     converse(
-                        guest, args.cli, args.state, args.conversation, args.live_audio
+                        guest,
+                        args.cli,
+                        args.state,
+                        args.conversation,
+                        args.live_audio,
+                        args.app_model,
                     )
                     return
                 if args.launch_companion:

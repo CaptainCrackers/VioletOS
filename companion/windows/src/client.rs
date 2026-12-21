@@ -25,6 +25,7 @@ pub enum Event {
     Disconnected,
     Json(Value),
     Audio(Vec<u8>),
+    AppImage(Vec<u8>),
     Idle,
 }
 
@@ -112,9 +113,13 @@ impl Client {
                         .outgoing
                         .send(reply)
                         .map_err(|_| "Relay connection closed")?;
+                    let was_ready = self.ready;
                     self.session = Some(session);
                     self.ready = false;
                     self.hello_at = Some(Instant::now());
+                    if was_ready {
+                        return Ok(Event::Disconnected);
+                    }
                 }
                 Ok(Event::Idle)
             }
@@ -124,6 +129,9 @@ impl Client {
                 };
                 if self.ready && matches!(plain.first(), Some(0x20 | 0x22 | 0x23 | 0x25)) {
                     return Ok(Event::Audio(plain));
+                }
+                if self.ready && plain.first() == Some(&0x40) {
+                    return Ok(Event::AppImage(plain));
                 }
                 let Some(body) = plain.strip_prefix(&[0x10]) else {
                     return Ok(Event::Idle);
@@ -168,6 +176,10 @@ impl Client {
     }
 
     pub fn announce(&mut self, typed_status: bool) -> Result<()> {
-        self.send(&json!({"t":"hello", "name":"Violet for Windows", "agent_name":"Violet", "typed_status":typed_status, "llm":false, "shield":false, "locomo":false}))
+        self.announce_with_app_model(typed_status, false)
+    }
+
+    pub fn announce_with_app_model(&mut self, typed_status: bool, llm: bool) -> Result<()> {
+        self.send(&json!({"t":"hello", "name":"Violet for Windows", "agent_name":"Violet", "typed_status":typed_status, "llm":llm, "shield":false, "locomo":false}))
     }
 }

@@ -223,7 +223,48 @@ fn paired_chat_and_install_round_trip() {
         let room = Room::open(&relay, room_id, "phone");
         let mut session = handshake(&room, &phone, &desktop_key, &room_id, secure::SESSION, None);
         hello(&room, &mut session, vec![]);
-        assert_eq!(receive(&room, &mut session, "hello")["typed_status"], true);
+        let announced = receive(&room, &mut session, "hello");
+        assert_eq!(announced["typed_status"], true);
+        assert_eq!(announced["llm"], true);
+        send(
+            &room,
+            &mut session,
+            json!({"t":"llm","id":1,"app":"fixture","prompt":"{\"answer\":7}","schema":{"type":"object","required":["answer"],"properties":{"answer":{"type":"integer"}},"additionalProperties":false},"images":[{"type":"rgb","width":1,"height":1,"bytes":3}]}),
+        );
+        let mut image = vec![0x40];
+        image.extend_from_slice(&1u32.to_le_bytes());
+        image.push(0);
+        image.extend_from_slice(&0u32.to_le_bytes());
+        image.extend_from_slice(&[255, 0, 0]);
+        send_record(&room, &mut session, &image);
+        let model_result = receive(&room, &mut session, "llm_result");
+        assert_eq!(model_result["id"], 1);
+        assert_eq!(model_result["ok"], true);
+        assert_eq!(model_result["json"]["answer"], 7);
+        send(
+            &room,
+            &mut session,
+            json!({"t":"llm","id":2,"app":"fixture","prompt":"question","schema":{"$ref":"file:///private.json"}}),
+        );
+        let error = receive(&room, &mut session, "llm_result");
+        assert_eq!(error["id"], 2);
+        assert_eq!(error["code"], "invalid");
+        send(
+            &room,
+            &mut session,
+            json!({"t":"llm","id":3,"app":"fixture","prompt":"cancelled","images":[{"type":"rgb","width":1,"height":1,"bytes":3}]}),
+        );
+        send(&room, &mut session, json!({"t":"llm_cancel","id":3}));
+        image[1..5].copy_from_slice(&3u32.to_le_bytes());
+        send_record(&room, &mut session, &image);
+        send(
+            &room,
+            &mut session,
+            json!({"t":"llm","id":4,"app":"fixture","prompt":"isolated answer"}),
+        );
+        let reply = receive(&room, &mut session, "llm_result");
+        assert_eq!(reply["id"], 4);
+        assert_eq!(reply["text"], "isolated answer");
         let typed =
             json!({"t":"typed","conversation_id":SCOPE,"message_id":MESSAGE,"text":"Hello Violet"});
         send(&room, &mut session, typed.clone());
@@ -350,7 +391,7 @@ fn paired_chat_and_install_round_trip() {
     let mut loaded = store.load().unwrap();
     let client = Client::connect(loaded.identity(), loaded.peer.as_ref().unwrap());
     service_start_tx.send(()).unwrap();
-    service::serve_controlled(
+    service::serve_with_voice(
         client,
         &mut loaded,
         &store,
@@ -367,6 +408,8 @@ fn paired_chat_and_install_round_trip() {
                 archive_tx.send(update).unwrap();
             }
         },
+        None,
+        true,
     )
     .unwrap();
     fixture.join().unwrap();

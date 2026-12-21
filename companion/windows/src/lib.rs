@@ -5,6 +5,7 @@ pub mod link;
 #[path = "../../../apps/open/agent/src/secure.rs"]
 pub mod secure;
 
+mod app_model;
 pub mod chat;
 pub mod client;
 pub mod install;

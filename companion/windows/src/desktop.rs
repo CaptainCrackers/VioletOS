@@ -90,6 +90,7 @@ struct Desktop {
     archive: Option<ArchivedConversation>,
     local_models: Vec<String>,
     enable_voice: bool,
+    allow_app_model: bool,
     voice_choice: VoiceChoice,
     selected_model: String,
     emulator: Option<std::process::Child>,
@@ -172,6 +173,7 @@ impl Desktop {
             archive: None,
             local_models: Vec::new(),
             enable_voice: false,
+            allow_app_model: false,
             voice_choice: VoiceChoice::Automatic,
             selected_model: String::new(),
             emulator: None,
@@ -261,6 +263,8 @@ impl Desktop {
         let (command_tx, command_rx) = mpsc::channel();
         self.service = Some(command_tx);
         let voice_choice = self.enable_voice.then_some(self.voice_choice);
+        let allow_app_model =
+            self.allow_app_model && matches!(&selection, ProviderSelection::Ollama(_));
         self.start(move |store, profile, tx, cancel| {
             let peer = profile.peer.as_ref().ok_or("Pair a Violet phone first")?;
             let client = Client::connect(profile.identity(), peer);
@@ -295,6 +299,7 @@ impl Desktop {
                     }
                 },
                 voice_choice,
+                allow_app_model,
             )
         });
         self.page = Page::Chat;
@@ -557,6 +562,13 @@ impl Desktop {
                         }
                     });
             });
+            ui.add_enabled(
+                !self.busy,
+                egui::Checkbox::new(
+                    &mut self.allow_app_model,
+                    "Allow phone apps to use the local model",
+                ),
+            );
             if ui
                 .add_enabled(
                     !self.busy && !self.selected_model.is_empty(),

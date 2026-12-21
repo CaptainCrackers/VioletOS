@@ -11,7 +11,7 @@ use violet_windows_companion::{
 };
 
 fn help() {
-    println!("Violet Agent for Windows — development CLI\n\n  pair [--relay URL]         Show a QR for the phone to scan\n  pair-code                  Read the phone's invitation from standard input\n  status                     Show the saved phone\n  serve --openai             Enable tool-free OpenAI API chat (cloud)\n  serve --echo-test          Test typed chat locally\n  serve --ollama MODEL       Use an installed local Ollama model\n  models                     List installed Ollama models\n  apps                       List installed phone apps\n  open NAME                  Launch an app on the phone\n  uninstall NAME             Remove an installed app from the phone\n  chat-once --echo-test TEXT   Send one local test conversation turn\n  install NAME TITLE FILE    Install a compatible packaged Violet app\n  unpair                     Send unpair to the connected phone\n  history [CONVERSATION_ID]   List or view local archived conversations\n  forget                     Remove local pairing (unpair the phone separately)\n\nOptional: --profile DIRECTORY before the command. Add --voice after a serve provider to enable experimental local speech.");
+    println!("Violet Agent for Windows — development CLI\n\n  pair [--relay URL]         Show a QR for the phone to scan\n  pair-code                  Read the phone's invitation from standard input\n  status                     Show the saved phone\n  serve --openai             Enable tool-free OpenAI API chat (cloud)\n  serve --echo-test          Test typed chat locally\n  serve --ollama MODEL       Use an installed local Ollama model\n  models                     List installed Ollama models\n  apps                       List installed phone apps\n  open NAME                  Launch an app on the phone\n  uninstall NAME             Remove an installed app from the phone\n  chat-once --echo-test TEXT   Send one local test conversation turn\n  install NAME TITLE FILE    Install a compatible packaged Violet app\n  unpair                     Send unpair to the connected phone\n  history [CONVERSATION_ID]   List or view local archived conversations\n  forget                     Remove local pairing (unpair the phone separately)\n\nOptional: --profile DIRECTORY before the command. Add --voice after a serve provider to enable experimental local speech. Add --app-model to opt into local model access for phone apps.");
 }
 
 fn connect(profile: &mut Profile, store: &Store) -> Result<(Client, serde_json::Value)> {
@@ -153,10 +153,12 @@ fn run() -> Result<()> {
         "serve" => {
             let mut enable_voice = false;
             let mut stop_on_eof = false;
+            let mut allow_app_model = false;
             while let Some(flag) = args.last().map(String::as_str) {
                 match flag {
                     "--voice" if !enable_voice => enable_voice = true,
                     "--stop-on-eof" if !stop_on_eof => stop_on_eof = true,
+                    "--app-model" if !allow_app_model => allow_app_model = true,
                     _ => break,
                 }
                 args.pop();
@@ -203,6 +205,7 @@ fn run() -> Result<()> {
                     }
                 },
                 enable_voice.then_some(violet_windows_companion::voice::VoiceChoice::Automatic),
+                allow_app_model,
             );
         }
         "apps" => {

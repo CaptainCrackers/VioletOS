@@ -1,4 +1,5 @@
 use crate::{
+    app_model::{AppModel, Backend as AppBackend},
     chat::{self, Outcome},
     client::{Client, Event},
     profile::{ArchiveSummary, ArchivedConversation, Profile, Store},
@@ -97,36 +98,38 @@ fn run_process(
         .stderr(Stdio::null())
         .spawn()?;
     let mut stdin = child.stdin.take().ok_or("Provider stdin unavailable")?;
-    if let Err(error) = stdin.write_all(input) {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(error.into());
-    }
-    drop(stdin);
     let mut stdout = child.stdout.take().ok_or("Provider stdout unavailable")?;
+    // A request may contain image bytes larger than the OS pipe buffer. Keep
+    // writing off the cancellation loop and close both pipes on every outcome.
+    let input = zeroize::Zeroizing::new(input.to_vec());
+    let writer = std::thread::spawn(move || stdin.write_all(&input));
     let output = std::thread::spawn(move || {
         let mut data = String::new();
         stdout.read_to_string(&mut data).map(|_| data)
     });
     let deadline = Instant::now() + timeout;
-    let status = loop {
+    let status: Result<_> = loop {
         if stopped.load(Ordering::Relaxed) || Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("Request stopped or timed out.".into());
+            break Err("Request stopped or timed out.".into());
         }
-        if let Some(status) = child.try_wait()? {
-            break status;
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(error) => break Err(error.into()),
         }
-        std::thread::sleep(Duration::from_millis(100));
     };
-    let raw = output
-        .join()
-        .map_err(|_| "Provider output reader stopped")??;
+    if status.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let written = writer.join().map_err(|_| "Provider input writer stopped");
+    let raw = output.join().map_err(|_| "Provider output reader stopped");
+    let status = status?;
     if !status.success() {
         return Err(format!("Provider exited with {status}").into());
     }
-    Ok(raw)
+    written??;
+    Ok(raw??)
 }
 
 fn openai_payload(model: &str, prompt: &str) -> Value {
@@ -253,6 +256,76 @@ pub fn local_models() -> Result<Vec<String>> {
         .iter()
         .filter_map(|item| item["name"].as_str().map(str::to_owned))
         .collect())
+}
+
+fn is_local_ollama_model(metadata: &Value) -> bool {
+    ["remote_host", "remote_model"]
+        .iter()
+        .all(|field| metadata[field].is_null() || metadata[field].as_str() == Some(""))
+        && metadata["model_info"]
+            .as_object()
+            .is_some_and(|info| !info.is_empty())
+}
+
+pub(crate) fn validate_local_app_model(
+    model: &str,
+    stopped: Arc<AtomicBool>,
+    timeout: Duration,
+) -> Result<()> {
+    // A loopback Ollama server can proxy cloud models. Check its current model
+    // metadata before sending any app content, including after a model retag.
+    let seconds = timeout.as_secs().max(1).to_string();
+    let mut command = ollama_command("/api/show", &seconds);
+    command.args([
+        "-H",
+        "Content-Type: application/json",
+        "--data-binary",
+        "@-",
+    ]);
+    let output = run_process(
+        command,
+        &serde_json::to_vec(&json!({"model":model}))?,
+        stopped,
+        timeout,
+    )?;
+    if !is_local_ollama_model(&serde_json::from_str(&output)?) {
+        return Err("App model requires local model weights; remote inference is disabled.".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn ollama_app_reply(
+    payload: &Value,
+    stopped: Arc<AtomicBool>,
+    timeout: Duration,
+) -> Result<String> {
+    if timeout.is_zero() {
+        return Err("App request timed out.".into());
+    }
+    let seconds = timeout.as_secs().max(1).to_string();
+    let mut command = ollama_command("/api/chat", &seconds);
+    command.args([
+        "-H",
+        "Content-Type: application/json",
+        "--data-binary",
+        "@-",
+    ]);
+    let raw = run_process(command, &serde_json::to_vec(payload)?, stopped, timeout)?;
+    let data: Value = serde_json::from_str(&raw)?;
+    let no_tools = data["message"]["tool_calls"].is_null()
+        || data["message"]["tool_calls"]
+            .as_array()
+            .is_some_and(Vec::is_empty);
+    if data["done"] != true || !no_tools {
+        return Err("Local model did not return completed inference text.".into());
+    }
+    let response = data["message"]["content"]
+        .as_str()
+        .ok_or("Missing local model answer")?;
+    if response.trim().is_empty() || response.len() > 65536 {
+        return Err("Invalid local model answer length.".into());
+    }
+    Ok(response.into())
 }
 
 /// Accumulate complete NDJSON records. Reasoning is never spoken or displayed; only answer content.
@@ -511,7 +584,7 @@ pub fn serve_controlled(
     notify: impl FnMut(ServiceUpdate),
 ) -> Result<()> {
     serve_with_voice(
-        client, profile, store, provider, cancel, commands, notify, None,
+        client, profile, store, provider, cancel, commands, notify, None, false,
     )
 }
 
@@ -524,7 +597,20 @@ pub fn serve_with_voice(
     commands: Option<&mpsc::Receiver<ServiceCommand>>,
     mut notify: impl FnMut(ServiceUpdate),
     voice_choice: Option<VoiceChoice>,
+    allow_app_model: bool,
 ) -> Result<()> {
+    let app_backend = if allow_app_model {
+        Some(match &provider {
+            Provider::Ollama { model } => AppBackend::Ollama(model.clone()),
+            Provider::EchoTest => AppBackend::EchoTest,
+            Provider::OpenAi { .. } => {
+                return Err("Phone apps may only use the opted-in local Ollama provider.".into())
+            }
+        })
+    } else {
+        None
+    };
+    let mut app_model = AppModel::new(app_backend);
     let mut voice = voice_choice.map(Voice::start).transpose()?;
     if profile.chat.recover() {
         store.save(profile)?;
@@ -566,6 +652,7 @@ pub fn serve_with_voice(
         }
         match client.poll(Duration::from_millis(100))? {
             Event::Disconnected => {
+                app_model.disconnect();
                 microphone_seen = false;
                 if let Some(voice) = voice.as_mut() {
                     voice.hello(false, false);
@@ -596,6 +683,7 @@ pub fn serve_with_voice(
                     }
                 }
             }
+            Event::AppImage(record) => app_model.part(&mut client, &record)?,
             Event::Idle => {}
             Event::Json(packet) => match packet["t"].as_str().unwrap_or("") {
                 "hello" => {
@@ -622,7 +710,7 @@ pub fn serve_with_voice(
                         }
                     }
                     store.save(profile)?;
-                    client.announce(true)?;
+                    client.announce_with_app_model(true, app_model.enabled())?;
                     sequence += 1;
                     client.send(&model_snapshot(&provider, &revision, sequence, None))?;
                     if phone_scope == profile.chat.scope {
@@ -745,6 +833,8 @@ pub fn serve_with_voice(
                         active.store(true, Ordering::Relaxed);
                     }
                 }
+                "llm" => app_model.receive(&mut client, &packet)?,
+                "llm_cancel" => app_model.cancel(&packet),
                 "unpair" => {
                     if let Some(active) = worker.as_ref() {
                         active.store(true, Ordering::Relaxed);
@@ -942,8 +1032,16 @@ pub fn serve_with_voice(
                 }
             }
         }
-        if client.ready() && worker.is_none() && !voice.as_ref().is_some_and(Voice::blocks_dispatch)
-        {
+        let can_dispatch = client.ready()
+            && worker.is_none()
+            && !voice.as_ref().is_some_and(Voice::blocks_dispatch);
+        let chat_waiting = profile
+            .chat
+            .turns
+            .iter()
+            .any(|turn| turn.outcome == Outcome::Queued);
+        app_model.tick(&mut client, can_dispatch, chat_waiting)?;
+        if can_dispatch && !app_model.busy() {
             if let Some(turn) = profile.chat.dispatch() {
                 store.save(profile)?;
                 notify(ServiceUpdate::History(recent_history(profile)));
@@ -1093,6 +1191,20 @@ mod provider_tests {
         )
         .unwrap();
         assert!(answer.contains("VIOLET_OK"), "unexpected local model reply");
+    }
+
+    #[test]
+    fn app_model_rejects_ollama_cloud_aliases() {
+        assert!(is_local_ollama_model(
+            &json!({"model_info":{"general.architecture":"qwen"}})
+        ));
+        assert!(!is_local_ollama_model(
+            &json!({"remote_host":"https://ollama.com", "model_info":{"general.architecture":"qwen"}})
+        ));
+        assert!(!is_local_ollama_model(
+            &json!({"remote_model":"remote-alias", "model_info":{"general.architecture":"qwen"}})
+        ));
+        assert!(!is_local_ollama_model(&json!({"model_info":{}})));
     }
 
     #[test]

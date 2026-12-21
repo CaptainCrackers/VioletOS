@@ -56,6 +56,22 @@ Start Ollama locally and have at least one model installed. Select it from the d
 
 Click the emulated phone screen to focus the host keyboard. Type normally, use Backspace, Return, Tab and arrow keys, or paste text with Ctrl+V. Input is sent through VioletOS’s existing VSHM keyboard command ring and respects guest lock-screen restrictions.
 
+## Phone apps and local AI
+
+On the desktop Connection page, opt in to **Allow phone apps to use the local model**, then start local Ollama. The CLI equivalent is `serve --ollama MODEL --app-model`; the interactive emulator also accepts `--conversation MODEL --app-model`. Phone apps with the existing `llm` capability can request text, structured JSON, or images using the Violet SDK. Vision requests need a vision-capable installed Ollama model. Requests are isolated from chat history, use no tools, and never read files or retrieve external schemas. The companion validates returned JSON against the submitted schema, bounds uploads and concurrent requests, and cancels work when the app or phone disconnects. A new conversation request takes priority over background app inference. The cloud provider does not enable app-model access, and Ollama model metadata is checked before each request to prevent forwarding app data through remote model aliases.
+
+The fixture in `test.ps1` exercises the encrypted app request protocol without AI inference. To validate the real guest SDK and permission dialog, run the emulator on an isolated test profile:
+
+```powershell
+python -B companion/windows/emulator.py --state companion/windows/target/app-model-acceptance --app-model-acceptance --screenshot companion/windows/target/app-model-acceptance.png
+```
+
+Add `--local-model MODEL` to use an installed vision-capable Ollama model. With an installed vision model, set `VIOLET_WINDOWS_OLLAMA_MODEL` to its name and run:
+
+```powershell
+cargo test --locked --manifest-path companion/windows/Cargo.toml local_ollama_app_schema_vision_smoke -- --ignored
+```
+
 ## Local voice
 
 Prepare the isolated English Whisper runtime and Windows speech synthesizer once:
@@ -129,7 +145,7 @@ See the repository's [contribution guide](../../CONTRIBUTING.md) and [Violet Age
 ## Remaining work
 
 - Real handset pairing and app-install acceptance, including phones with the currently shipped firmware.
-- Direct UDP transport, app-invoked model requests and physical handset voice/dictation acceptance.
+- Direct UDP transport and physical handset voice/dictation and app-model acceptance.
 - Automatic Python runtime provisioning, native app toolchain and agent-driven app building.
 - Automatic upgrades, signed Windows installer and broader Mac feature parity. A portable ZIP build is available for alpha testers.
 
