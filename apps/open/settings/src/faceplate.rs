@@ -109,8 +109,7 @@ pub enum Page {
     Spacing,
     /// (8 Dec, Studio) Hotspot: the phone cannot share its connection yet.
     Hotspot,
-    /// (9 Dec, Studio) Bluetooth, which the phone does not have yet: the page of what is not built
-    /// (the system's own form keeps its own Bluetooth, `Section::Bluetooth`).
+    /// Search result pointing to the system Bluetooth page.
     Bluetooth,
     /// (9 Dec) Mobile data › Access point: the APN and the IP version.
     Apn,
@@ -364,19 +363,12 @@ fn heading(page: Page, st: &Status) -> String {
     }
 }
 
-/// (9 Dec, faceplate 8332971, the owner: "on the settings that don't work, like Bluetooth (we don't
-/// have Bluetooth yet) and Hotspot, show the same screen we get when we open an app we don't have
-/// yet, like Camera: it animates the icon and has Build with Violet at the bottom") In Studio
-/// these pages are the page of an application not built yet (settings.js `notBuilt`, the Store's
-/// `ask_page`): "<Name> is not built yet." as the page's name, its picture large in the middle,
-/// drawing itself, what to say, and Build with Violet with the agent's ring at the foot. Bluetooth
-/// has its own picture; Hotspot, which shares the phone's internet, the globe.
+/// Studio still offers the builder for Hotspot.
 fn not_built(page: Page) -> Option<(&'static str, &'static str)> {
     if !studio::on() {
         return None;
     }
     match page {
-        Page::Bluetooth => Some(("Bluetooth", "bluetooth")),
         Page::Hotspot => Some(("Hotspot", "browser")),
         _ => None,
     }
@@ -433,8 +425,7 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
                 }
                 rows.extend([
                         nav("Wi-Fi", "wifi", st.wifi.clone(), Act::System(Section::Wifi)),
-                        // (9 Dec) the phone has no Bluetooth yet: its page is what is not built
-                        nav("Bluetooth", "bluetooth", "Off".into(), Act::Open(Page::Bluetooth)),
+                        nav("Bluetooth", "bluetooth", if st.bt_on { "On" } else { "Off" }.into(), Act::System(Section::Bluetooth)),
                         // VioletOS has no hotspot and no flight mode yet: Hotspot is off (its page
                         // says why), and Flight mode's switch stays off and says so when touched
                         nav("Hotspot", "link", "Off".into(), Act::Open(Page::Hotspot)),
@@ -743,7 +734,7 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
             rows(None, vec![(Row::new("As the design has it"), Act::Respace)]),
         ],
         // (Studio) the page of what is not built yet is drawn whole (`not_built`)
-        Page::Hotspot | Page::Bluetooth if not_built(page).is_some() => Vec::new(),
+        Page::Hotspot if not_built(page).is_some() => Vec::new(),
         Page::Bluetooth => Vec::new(),
         // (settings.js `hotspot`) the switch, and why it cannot be turned
         Page::Hotspot => vec![
@@ -1439,6 +1430,10 @@ impl Notice {
         Self { heading: heading.into(), message: message.into(), since: now, drop, leaving: false }
     }
 
+    pub fn still(&mut self) {
+        self.drop.set(1.0);
+    }
+
     /// Its top now (logical px).
     pub fn top(&self) -> f32 {
         parts::NOTICE_TOP - (1.0 - self.drop.value) * (parts::NOTICE_TOP + parts::NOTICE_HIGH)
@@ -1458,7 +1453,7 @@ impl Notice {
     pub fn step(&mut self, now: Instant) -> bool {
         if !self.leaving && now.saturating_duration_since(self.since).as_millis() >= NOTICE_MS {
             self.leaving = true;
-            self.drop.to(0.0, false, 0.0, now);
+            if fp::look().settings.is("reduce", "on") { self.drop.set(0.0); } else { self.drop.to(0.0, false, 0.0, now); }
         }
         if self.drop.moving() {
             self.drop.advance(now);
@@ -3030,6 +3025,7 @@ impl Menu {
                 let _ = fp::ask_agent(&format!("Add a setting: {}", self.search.trim()));
                 None
             }
+            Act::Open(Page::Bluetooth) => Some(Action::System(Section::Bluetooth)),
             Act::Open(page) => {
                 self.search.clear();
                 self.stack.push((page, 0.0));
@@ -4805,7 +4801,7 @@ mod tests {
     }
 
     /// Studio keeps Applications available. Look and Colours stay hidden.
-    /// Bluetooth and Hotspot open the page of what is not built yet, whose
+    /// Hotspot opens the page of what is not built yet, whose
     /// name says so and whose one key hands it to the agent.
     #[test]
     fn studio_leaves_out_what_does_not_work_yet() {
@@ -4817,8 +4813,8 @@ mod tests {
             assert!(!acts.contains(&Act::Open(gone)), "{gone:?} is not on Studio's first page");
         }
         assert!(acts.contains(&Act::Open(Page::Apps)), "Applications remains reachable in Studio");
-        assert!(acts.contains(&Act::Open(Page::Bluetooth)) && acts.contains(&Act::Open(Page::Hotspot)));
-        for (at, name) in [(Page::Bluetooth, "Bluetooth"), (Page::Hotspot, "Hotspot")] {
+        assert!(acts.contains(&Act::System(Section::Bluetooth)) && acts.contains(&Act::Open(Page::Hotspot)));
+        for (at, name) in [(Page::Hotspot, "Hotspot")] {
             assert_eq!(heading(at, &st), format!("{name} is not built yet."));
             let mut menu = Menu::new();
             menu.stack.push((at, 0.0));

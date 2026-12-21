@@ -35,11 +35,13 @@ fn new_code() -> String {
 
 /// The page another app asked Settings to open at ("ui.settings", an in-RAM
 /// setting; Home sets "wifi", "updates", or "updates-start"), taken once.
-/// Returns `(section, auto_start_update)`.
+/// The flag requests the output picker or starts the update.
 fn requested_section() -> Option<(Section, bool)> {
     let asked = violet::sys("get ui.settings");
     let res = match asked.trim() {
         "wifi" => (Section::Wifi, false),
+        "output" => (Section::Bluetooth, true),
+        "bluetooth" => (Section::Bluetooth, false),
         "fingerprint" => (Section::Fingerprint, false),
         "updates" => (Section::Updates, false),
         "updates-start" => (Section::Updates, true),
@@ -495,7 +497,7 @@ impl App {
                 }
             }
             Section::Bluetooth => {
-                self.bt.touch(kind, x, y);
+                self.bt.touch(kind, x, y, self.menu.stamp);
                 if self.bt.exit {
                     self.go(Section::Menu);
                 }
@@ -759,6 +761,7 @@ fn main() {
     app.refresh();
     if let Some((section, auto_start)) = requested_section() {
         app.go(section);
+        if auto_start && section == Section::Bluetooth { app.bt.show_output(); }
         if auto_start && section == Section::Updates {
             app.updates.start();
         }
@@ -809,6 +812,12 @@ fn main() {
                 // a page of Settings arrives from the right and leaves to the right
                 app.menu.take_slide().filter(|_| app.section == Section::Menu)
             };
+            let asked = if app.section == Section::Bluetooth || last_section == Section::Bluetooth {
+                if violet::faceplate::look().settings.is("reduce", "on") {
+                    slide = None;
+                    None
+                } else { asked }
+            } else { asked };
             match (asked, slide.as_mut()) {
                 // the page that is arriving is sent back: it turns where it is
                 (Some(false), Some(s)) if s.on_top => {
@@ -943,6 +952,7 @@ fn main() {
                     app.refresh();
                 } else if let Some((section, auto_start)) = requested {
                     app.go(section);
+                    if auto_start && section == Section::Bluetooth { app.bt.show_output(); }
                     if auto_start && section == Section::Updates {
                         app.updates.start();
                     }
