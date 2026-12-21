@@ -2913,6 +2913,9 @@ impl Runtime {
         if let Some(b) = self.frames.bench {
             wake = wake.min(b.next_ns);
         }
+        if let Some(due) = self.shell.volume.deadline(now) {
+            wake = wake.min(due);
+        }
         if let Some(due) = self.motion_deadline(now) {
             wake = wake.min(due);
         }

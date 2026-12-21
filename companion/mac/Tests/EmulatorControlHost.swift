@@ -1091,7 +1091,11 @@ enum EmulatorControlHost {
         shm.setVolumeFeedbackHandler { limit in (limit ? boundary : step).signal() }
         gStore32(EmulatorShmRing.offG2HHdr + 0x40, 2)
         try check(step.wait(timeout: .now() + 1) == .success, "missing volume step")
-        gStore32(EmulatorShmRing.offG2HHdr + 0x40, 5)
+        for n in 2...14 {
+            gStore32(EmulatorShmRing.offG2HHdr + 0x40, UInt32(n * 2))
+            try check(step.wait(timeout: .now() + 1) == .success, "lost volume repeat")
+        }
+        gStore32(EmulatorShmRing.offG2HHdr + 0x40, 31)
         try check(boundary.wait(timeout: .now() + 1) == .success, "missing volume limit")
         try check(boundary.wait(timeout: .now() + 0.12) == .timedOut, "repeated volume limit")
 

@@ -2,6 +2,8 @@
 #![allow(dead_code)]
 #[path = "../../protocol.rs"]
 mod protocol;
+#[path = "../app_motion.rs"]
+mod app_motion;
 #[path = "../volume_hud.rs"]
 mod volume_hud;
 use volume_hud::{Action, Frame, Hud};
@@ -43,7 +45,8 @@ fn virtual_hold_repeat_reversal_stale_release_and_watchdog() {
     assert_eq!(h.key(1,1,MS), Some(Action::Step(1)));
     assert_eq!(h.repeating(300*MS), None);
     assert_eq!(h.repeating(301*MS), Some(Action::Step(1)));
-    assert_eq!(h.repeating(349*MS), Some(Action::Step(1)));
+    assert_eq!(h.repeating(372*MS), None);
+    assert_eq!(h.repeating(373*MS), Some(Action::Step(1)));
     assert_eq!(h.key(-1,1,400*MS),Some(Action::Step(-1)));
     h.key(1,0,410*MS);
     assert_eq!(h.repeating(700*MS), Some(Action::Step(-1)));
@@ -126,23 +129,112 @@ fn same_spot_tapped_twice_means_two_steps() {
 }
 
 #[test]
-fn limit_hold_overtravels_once_and_stays_bounded() {
-    let mut h = Hud::default();
-    h.observe(14,[0;8],None,1);
-    h.advance(1);
-    let cmd = h.key(1,1,10*MS);
-    assert_eq!(h.observe(15,[0;8],cmd,10*MS),Some("commit"));
-    let mut min_y=[720;3];
-    for t in (16..1200).step_by(8) {
-        assert_eq!(h.repeating(t*MS),None);
-        let f=h.advance(t*MS);
-        let y=(310..430).find(|&y| row(f,y)[696]==0xffffffff).unwrap_or(720);
-        let band = if t<300 {0} else if t<800 {1} else {2};
-        min_y[band]=min_y[band].min(y);
+fn both_ends_remain_long_and_thin_until_the_button_is_released() {
+    for (dir, from, limit) in [(1, 14, 15), (-1, 1, 0)] {
+        let mut h = Hud::default();
+        h.observe(from, [0; 8], None, 1);
+        h.advance(1);
+        let cmd = h.key(dir, 1, 10 * MS);
+        assert_eq!(h.observe(limit, [0; 8], cmd, 10 * MS), Some("commit"));
+        let mut length = Vec::new();
+        for t in (20..=2150).step_by(10) {
+            if t == 1500 { h.key(dir, 0, t * MS); }
+            assert_eq!(h.repeating(t * MS), None);
+            let f = h.advance(t * MS);
+            if t < 190 { continue; }
+            let (height, width) = dimensions(f);
+            match t {
+                200 => assert!((231..=237).contains(&height)),
+                800..=1490 => {
+                    assert!((263..=265).contains(&height), "t={t} h={height}");
+                    assert!((9..=10).contains(&width), "t={t} w={width}");
+                }
+                1550 => assert!((245..264).contains(&height)),
+                2050.. => {
+                    assert_eq!(height, 230);
+                    assert_eq!(width, 14);
+                }
+                _ => {}
+            }
+            length.push(height);
+        }
+        assert!(length.windows(2).all(|a| a[0].abs_diff(a[1]) <= 4));
+        assert!(length.iter().rev().take(50).any(|&h| h < 230), "missing rebound");
+        assert_eq!(h.level(), Some(limit));
     }
-    assert!(min_y[1] < min_y[0] && min_y[1] >= 340, "{min_y:?}");
-    assert!(min_y[2] > min_y[1]+12);
-    assert_eq!(h.level(),Some(15));
+}
+
+fn dimensions(f: Frame) -> (usize, usize) {
+    // At either end the ink is solid. Skip the shadow and the outer bezel.
+    let ink = |px: u32| (px & 255) >= 242 || (px & 255) < 150;
+    let height = (310..680).filter(|&y| row(f, y)[690..709].iter().any(|&c| ink(c))).count();
+    let width = row(f, 500)[675..714].iter().filter(|&&c| ink(c)).count();
+    (height, width)
+}
+
+#[test]
+fn a_stationary_press_on_the_bar_ramps_and_ticks_once_per_level() {
+    let mut h = Hud::default();
+    h.observe(0, [0; 8], None, 1);
+    h.advance(1);
+    for (start, y, dir, target) in [(10, 427, 1, 15), (2100, 572, -1, 0)] {
+        let (hit, mut cmd) = h.touch(705, y, true, true, start * MS);
+        assert!(hit);
+        let mut ticks = Vec::new();
+        for dt in 0..1750 {
+            let now = (start + dt) * MS;
+            if let Some(action) = cmd.take().or_else(|| h.repeating(now)) {
+                assert_eq!(action, Action::Step(dir));
+                let level = (h.level().unwrap() as i32 + dir as i32) as u32;
+                let expected = if level == target { "commit" } else { "tick" };
+                assert_eq!(h.observe(level, [0; 8], Some(action), now), Some(expected));
+                ticks.push(dt);
+            }
+            if dt % 16 == 0 { h.advance(now); }
+        }
+        assert_eq!(ticks.len(), 15);
+        assert_eq!(&ticks[..6], &[0, 300, 372, 436, 494, 548]);
+        assert_eq!(ticks[14], 1016);
+        assert_eq!(h.level(), Some(target));
+        h.touch(705, y, false, true, (start + 1750) * MS);
+        assert_eq!(h.repeating((start + 1850) * MS), None);
+    }
+}
+
+#[test]
+fn consecutive_physical_steps_and_steady_limit_do_not_drop_or_duplicate_cues() {
+    let mut h = ready();
+    let mut tail = [0, 0, 0, 0, 1, 1, 0, 0];
+    for n in 1..=12 {
+        tail[0] = n;
+        let level = (8 + n as u32).min(15);
+        let t = (10 + n as u64 * 52) * MS;
+        let expected = match n { 1..=6 => Some("tick"), 7 => Some("commit"), _ => None };
+        assert_eq!(h.observe(level, tail, None, t), expected);
+        assert_eq!(h.observe(level, tail, None, t + MS), None);
+        h.advance(t);
+    }
+    tail[4] = 0;
+    assert_eq!(h.observe(15, tail, None, 660 * MS), None);
+    assert_eq!(dimensions(h.advance(1100 * MS)), (230, 14));
+}
+
+#[test]
+fn release_mid_ramp_stops_the_level_and_regrab_keeps_the_cap_continuous() {
+    let mut h = ready();
+    h.key(1, 1, MS);
+    h.observe(9, [0; 8], Some(Action::Step(1)), MS);
+    h.key(1, 0, 155 * MS);
+    assert_eq!(h.repeating(500 * MS), None);
+    assert_eq!(h.level(), Some(9));
+    h.key(1, 1, 600 * MS);
+    h.observe(15, [0; 8], Some(Action::Step(1)), 610 * MS);
+    for i in (620..=1500).step_by(10) { h.advance(i * MS); }
+    h.key(1, 0, 1501 * MS);
+    let before = dimensions(h.advance(1550 * MS)).0;
+    h.key(1, 1, 1551 * MS);
+    let after = dimensions(h.advance(1552 * MS)).0;
+    assert!(after.abs_diff(before) <= 2);
 }
 
 #[test]
@@ -163,7 +255,7 @@ fn the_right_bezel_occludes_the_entering_meter_on_both_buttons() {
 #[test]
 fn idle_glass_and_the_opposite_edge_pass_through_to_the_app() {
     let mut h = ready();
-    for x in [0, 3, 14, 640, 705] {
+    for x in [0, 3, 14, 640, 699] {
         assert_eq!(h.touch(x, 427, true, true, 10 * MS), (false, None));
     }
     assert_eq!(h.touch(719, 572, true, true, 20 * MS), (true, Some(Action::Step(-1))));
@@ -171,4 +263,23 @@ fn idle_glass_and_the_opposite_edge_pass_through_to_the_app() {
     assert_eq!(h.repeating(460 * MS), None);
     h.touch(0, 0, false, true, 500 * MS);
     assert!(!h.captured());
+}
+
+#[test]
+fn picking_up_the_fill_does_not_mute_first_and_a_stationary_grab_repeats() {
+    for drag in [true, false] {
+        let mut h = ready();
+        h.observe(1, [0; 8], None, 5 * MS);
+        h.advance(300 * MS);
+        assert_eq!(h.touch(705, 588, true, true, 310 * MS), (true, None));
+        assert_eq!(h.repeating(439 * MS), None);
+        if drag {
+            assert_eq!(h.touch(705, 568, true, true, 450 * MS), (true, Some(Action::Set(3))));
+            assert_eq!(h.repeating(610 * MS), None);
+        } else {
+            assert_eq!(h.repeating(480 * MS), Some(Action::Step(-1)));
+            assert_eq!(h.repeating(610 * MS), Some(Action::Step(-1)));
+        }
+        assert_eq!(h.touch(705, 588, false, true, 660 * MS), (true, None));
+    }
 }

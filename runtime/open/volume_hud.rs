@@ -1,17 +1,37 @@
 //! Compact system volume control. Time is monotonic nanoseconds. The only input to
 //! the meter is a level confirmed by Audio. A spring can move ink past an end,
 //! but cannot send an out-of-range level to the speaker.
-use crate::protocol::{VOLUME_DELAY_MS, VOLUME_MAX, VOLUME_REPEAT_MS};
+use crate::protocol::{volume_repeat_ms, VOLUME_DELAY_MS, VOLUME_MAX};
+use super::app_motion::{math, spring_at, tokens};
+use tokens::spring::{PRESS, SNAP};
+
+// The generated Studio constants also refer to the app library's spring
+// constructor. Supply its no_std equivalent here, without std::time::Instant.
+mod spring {
+    use super::tokens::Spring;
+    pub const fn spring(response: f32, damping_ratio: f32) -> Spring {
+        Spring { response, damping_ratio, stiffness: 0., damping: 0. }
+    }
+}
+#[path = "../../apps/lib/violet/src/faceplate/interactions.rs"]
+mod interactions;
+use interactions::studio_slider as studio;
+use spring::spring as preset;
 
 const MS: u64 = 1_000_000;
 const MAX: f32 = VOLUME_MAX as f32;
 const DWELL: u64 = 1450 * MS;
-const FRAME: u64 = 16 * MS;
+const PULL: f32 = 34.;
+const THIN: f32 = 4.5;
+const LOADING: tokens::Spring = preset(0.40, 0.87);
+const RELEASE: tokens::Spring = preset(0.36, 0.70);
+const HIDE: tokens::Spring = preset(0.25, 0.93);
+const SWEEP: tokens::Spring = preset(0.225, 0.95);
 const TOP: f32 = 384.;
 const BOTTOM: f32 = 614.;
 const MID: f32 = (TOP + BOTTOM) / 2.;
 const CENTER: f32 = 15.;
-const RADIUS: f32 = 7.;
+const BAR_WIDTH: f32 = 14.;
 // Moto G Play (2024) has a right-hand rocker with power below it.
 // Use the same geometry on the emulator, in 720-wide display coordinates.
 const WIDTH: u32 = 720;
@@ -24,20 +44,17 @@ struct Spring {
     v: f32,
 }
 impl Spring {
-    // Retarget without resetting velocity. Bounded substeps keep the response
-    // the same through a late frame or a burst of input between frames.
-    fn advance(&mut self, target: f32, dt: u64, omega: f32, damping: f32) {
+    // Evaluate the same analytic solution as the system's gestures. The
+    // current speed survives re-grabs, key reversals and uneven frame times.
+    fn advance(&mut self, target: f32, dt: u64, spring: &tokens::Spring) {
         if self.x == target && self.v == 0. { return; }
         if dt < 500 * MS {
-            let mut remaining = dt;
-            while remaining != 0 {
-                let step = remaining.min(2 * MS);
-                let s = step as f32 * 1e-9;
-                self.v += s * (omega * omega * (target - self.x) - 2. * damping * omega * self.v);
-                self.x += s * self.v;
-                remaining -= step;
+            let (d, v) = spring_at(spring, self.x - target, self.v, dt as f32 * 1e-9);
+            if d.abs() > 0.0003 || v.abs() > 0.01 {
+                self.x = target + d;
+                self.v = v;
+                return;
             }
-            if (self.x - target).abs() > 0.0003 || self.v.abs() > 0.01 { return; }
         }
         *self = Spring { x: target, v: 0. };
     }
@@ -47,7 +64,7 @@ impl Spring {
 pub struct Frame {
     reveal: f32,
     fill: f32,
-    stretch: f32,
+    pull: [f32; 2],
     up: f32,
     down: f32,
     power: f32,
@@ -66,6 +83,7 @@ pub enum Action {
 #[derive(Clone, Copy)]
 enum Contact {
     Button(i32),
+    Grab(i32, u64),
     Slider,
 }
 
@@ -82,8 +100,7 @@ pub struct Hud {
     drag: Option<f32>,
     pressure: f32,
     held_since: u64,
-    held_limit: bool,
-    last_tick: Option<u64>,
+    repeats: u8,
     hide_at: u64,
     pulse_until: [u64; 2],
     last: u64,
@@ -92,7 +109,7 @@ pub struct Hud {
     pub reduce: bool,
     reveal: Spring,
     fill: Spring,
-    stretch: Spring,
+    pull: [Spring; 2],
     edges: [Spring; 3],
     pub frame: Frame,
 }
@@ -100,6 +117,10 @@ pub struct Hud {
 impl Hud {
     pub fn captured(&self) -> bool { self.contact.is_some() }
     pub fn level(&self) -> Option<u32> { self.level }
+
+    pub fn poll_interval(&self) -> u64 {
+        if self.physical != 0 { 6 * MS } else { 16 * MS }
+    }
     fn held(&self) -> bool { self.physical != 0 || self.virtual_dir != 0 || self.captured() }
     pub fn power(&mut self, down: bool) {
         if self.power != down {
@@ -109,14 +130,13 @@ impl Hud {
     }
     fn pulse(&mut self, dir: i8, now: u64) {
         self.pulse_until[usize::from(dir < 0)] = now + 92 * MS;
-        self.next_frame = 0;
+        if !self.frame.visible() { self.next_frame = 0; }
     }
     fn release(&mut self, now: u64) {
         self.virtual_dir = 0;
         self.drag = None;
         self.pressure = 0.;
         self.hide_at = now + DWELL;
-        self.next_frame = 0;
     }
     pub fn key(&mut self, dir: i8, action: u32, now: u64) -> Option<Action> {
         match action {
@@ -124,7 +144,7 @@ impl Hud {
             1 | 2 => {
                 if action == 1 && self.virtual_dir == dir { return None; }
                 self.held_since = now;
-                self.held_limit = false;
+                self.repeats = 0;
                 self.virtual_dir = if action == 1 { dir } else { 0 };
                 self.repeat = now + VOLUME_DELAY_MS as u64 * MS;
                 self.watchdog = now + 10_000 * MS;
@@ -136,35 +156,55 @@ impl Hud {
         None
     }
     pub fn repeating(&mut self, now: u64) -> Option<Action> {
-        if self.virtual_dir != 0 && now >= self.watchdog {
+        if let Some(Contact::Grab(y, began)) = self.contact {
+            if now < began + 170 * MS { return None; }
+            self.contact = Some(Contact::Button(y));
+            return self.key(if y < MID as i32 { 1 } else { -1 }, 1, began);
+        }
+        if self.virtual_dir != 0 && !self.captured() && now >= self.watchdog {
             self.release(now);
         }
         if self.virtual_dir == 0 || now < self.repeat { return None; }
-        self.repeat = now + VOLUME_REPEAT_MS as u64 * MS;
+        let interval = volume_repeat_ms(self.repeats) as u64 * MS;
+        self.repeats = self.repeats.saturating_add(1);
+        self.repeat = now + interval - (now - self.repeat).min(4 * MS);
         let dir = self.virtual_dir;
         if self.level == Some(if dir > 0 { VOLUME_MAX } else { 0 }) { return None; }
         Some(Action::Step(dir))
     }
 
-    /// Only the emulator gets virtual rockers, in the outermost strip.
-    /// A contact begun elsewhere is never stolen. A held key can slide into
-    /// the meter. The grab target is wider than the ink at every scale.
+    /// The bezel simulates hardware on QEMU. Once visible, a stationary
+    /// press on the bar itself also repeats. A vertical pull takes over
+    /// that same contact without another button press.
     pub fn touch(&mut self, x: i32, y: i32, down: bool, emulated: bool, now: u64) -> (bool, Option<Action>) {
         if !down {
-            if self.contact.take().is_none() { return (false, None); }
+            let Some(contact) = self.contact.take() else { return (false, None); };
             self.release(now);
+            if let Contact::Grab(y, _) = contact {
+                return (true, self.key(if y < MID as i32 { 1 } else { -1 }, 2, now));
+            }
             return (true, None);
         }
         let x = (WIDTH as i32 - 1).saturating_sub(x);
+        let seam = BOTTOM - (BOTTOM - TOP) * self.frame.fill;
         match self.contact {
-            None if emulated && (0..14).contains(&x) && (360..630).contains(&y) => {
+            // A grab on the fill boundary may become a drag. Wait for
+            // intent so picking up a quiet slider never briefly mutes it.
+            None if self.frame.reveal > 0.15 && (12..34).contains(&x)
+                && (seam - y as f32).abs() <= 20. && (y - MID as i32).abs() > 25 => {
+                self.contact = Some(Contact::Grab(y, now));
+                return (true, None);
+            }
+            None if (emulated && (0..20).contains(&x) && (360..630).contains(&y))
+                || (self.frame.reveal > 0.15 && (0..34).contains(&x)
+                    && (360..630).contains(&y) && (y - MID as i32).abs() > 25) => {
                 self.contact = Some(Contact::Button(y));
                 return (true, self.key(if y < MID as i32 { 1 } else { -1 }, 1, now));
             }
             None if self.frame.reveal > 0.15 && (0..78).contains(&x)
                 && (TOP as i32 - 24..BOTTOM as i32 + 24).contains(&y) => {}
             None => return (false, None),
-            Some(Contact::Button(start)) if (y - start).abs() < 15 => return (true, None),
+            Some(Contact::Button(start) | Contact::Grab(start, _)) if y.abs_diff(start) < 12 => return (true, None),
             _ => {}
         }
         self.virtual_dir = 0;
@@ -172,9 +212,10 @@ impl Hud {
         let raw = (BOTTOM - y as f32) / (BOTTOM - TOP);
         let value = raw.clamp(0., 1.);
         let excess = raw - value;
-        self.pressure = excess * 44. / (0.27 + excess.abs());
+        let over = excess * (BOTTOM - TOP);
+        self.pressure = over.signum() * PULL
+            * (1. - math::expf(-over.abs() / studio::stretch::REACH));
         self.drag = Some(value);
-        self.next_frame = 0;
         let level = (value * MAX + 0.5) as u32;
         (true, (self.level != Some(level)).then_some(Action::Set(level)))
     }
@@ -190,10 +231,9 @@ impl Hud {
         let first = self.physical != held;
         if first {
             self.physical = held;
-            self.held_limit = false;
             self.held_since = now;
             if held == 0 { self.hide_at = now + DWELL; }
-            self.next_frame = 0;
+            if !self.frame.visible() { self.next_frame = 0; }
         }
         if old.is_none() && local.is_none() && held == 0 {
             self.fill.x = level as f32 / MAX;
@@ -212,35 +252,39 @@ impl Hud {
             self.fill.v = 0.;
         }
         self.hide_at = now + DWELL;
-        self.next_frame = 0;
-        let limit = level == 0 || level == VOLUME_MAX;
-        if step && !changed && !first && held != 0 { return None; }
-        if limit && dir != 0 && !self.reduce {
-            self.held_limit = self.held() && now.saturating_sub(self.held_since) >= VOLUME_DELAY_MS as u64 * MS;
-            self.stretch.v = dir as f32 * if self.held_limit { 1630. } else { 860. };
-        }
+        // Every confirmed step gets a cue, including consecutive repeats.
+        // Continued pressure on an end stop changes the shape, never the motor.
+        if !changed && step && !first && held != 0 { return None; }
         if dir == 0 && !matches!(local, Some(Action::Set(_))) { return None; }
-        let boundary = limit || matches!(old, Some(0 | VOLUME_MAX));
-        // An ERM needs time to coast between signals during a fast sweep.
-        // Keep the boundary signal even if a previous tick is still ringing.
-        if !boundary && self.last_tick.is_some_and(|at| now.saturating_sub(at) < 80 * MS) {
-            return None;
-        }
-        self.last_tick = Some(now);
-        Some(if boundary { "commit" } else { "tick" })
+        Some(if level == 0 || level == VOLUME_MAX { "commit" } else { "tick" })
+    }
+
+    pub fn deadline(&self, now: u64) -> Option<u64> {
+        if !self.frame.visible() && !self.starting(now) { return None; }
+        let mut date = self.next_frame;
+        if self.virtual_dir != 0 { date = date.min(self.repeat); }
+        if self.physical != 0 { date = date.min(self.next_poll); }
+        Some(date)
     }
 
     pub fn starting(&self, now: u64) -> bool {
         self.power || self.held() || now < self.hide_at
     }
 
+    #[cfg(test)]
     pub fn advance(&mut self, now: u64) -> Frame {
+        self.advance_panel(now, 16_666_667)
+    }
+
+    pub fn advance_panel(&mut self, now: u64, period: u64) -> Frame {
         let dt = now.saturating_sub(self.last);
         self.last = now;
-        self.next_frame = if now.saturating_sub(self.next_frame) < FRAME {
-            self.next_frame + FRAME
+        // Keep a regular frame clock across audio acknowledgements. Never
+        // manufacture multiple catch-up frames when a scanout was missed.
+        self.next_frame = if self.next_frame != 0 && now >= self.next_frame && now - self.next_frame < period / 2 {
+            self.next_frame + period
         } else {
-            now + FRAME
+            now + period
         };
         let show = self.held() || now < self.hide_at;
         let target = if show { 1. } else { 0. };
@@ -254,37 +298,45 @@ impl Hud {
         if self.reduce {
             self.reveal = Spring { x: target, v: 0. };
             self.fill = Spring { x: fill, v: 0. };
-            self.stretch = Spring::default();
+            self.pull = [Spring::default(); 2];
         } else {
-            self.reveal.advance(target, dt, if show { 32. } else { 26. }, if show { 0.69 } else { 0.93 });
+            self.reveal.advance(target, dt, if show { &SNAP } else { &HIDE });
+            let long = now.saturating_sub(self.held_since) >= VOLUME_DELAY_MS as u64 * MS;
             if self.drag.is_some() {
                 self.fill = Spring { x: fill, v: 0. };
             } else {
-                self.fill.advance(fill, dt, 43., 0.74);
+                self.fill.advance(fill, dt, if long && self.held() { &SWEEP } else { &PRESS });
             }
-            // A hold begun at the limit has no further level deltas. Give
-            // it one stronger rebound at key-repeat onset, never a loop.
-            if !self.held_limit && self.held() && self.drag.is_none()
-                && now.saturating_sub(self.held_since) >= VOLUME_DELAY_MS as u64 * MS
-            {
-                let pressing_up = self.physical == 1 || self.virtual_dir > 0;
-                let pressing_down = self.physical == 2 || self.virtual_dir < 0;
-                if (pressing_up && level == 1.) || (pressing_down && level == 0.) {
-                    self.held_limit = true;
-                    self.stretch.v = if pressing_up { 1630. } else { -1630. };
-                }
+            // The two caps have independent displacement and velocity. A
+            // rebound through zero compresses the same cap, never the other.
+            for (end, s) in self.pull.iter_mut().enumerate() {
+                let held = if end == 0 { self.physical == 1 || self.virtual_dir > 0 }
+                           else { self.physical == 2 || self.virtual_dir < 0 };
+                let at_limit = level == if end == 0 { 1. } else { 0. };
+                let goal = if self.drag.is_some() {
+                    (if end == 0 { self.pressure } else { -self.pressure }).max(0.)
+                } else if held && long && at_limit {
+                    PULL
+                } else if buttons[end] && at_limit {
+                    5.
+                } else {
+                    0.
+                };
+                let response = if goal == 0. { &RELEASE }
+                    else if self.drag.is_some() || goal < PULL { &PRESS }
+                    else { &LOADING };
+                s.advance(goal, dt, response);
             }
-            self.stretch.advance(self.pressure, dt, 32., 0.58);
         }
         for (s, active) in self.edges.iter_mut().zip(buttons) {
             if self.reduce { *s = Spring::default(); }
-            else { s.advance(if active { 1. } else { 0. }, dt, if active { 47. } else { 33. }, 0.72); }
+            else { s.advance(if active { 1. } else { 0. }, dt, if active { &PRESS } else { &SNAP }); }
         }
         let reveal = self.reveal.x.max(0.);
         self.frame = Frame {
             reveal: if reveal < 0.003 { 0. } else { reveal },
             fill: self.fill.x.clamp(0., 1.),
-            stretch: self.stretch.x.clamp(-46., 46.),
+            pull: self.pull.map(|s| s.x.clamp(-5., PULL + 2.)),
             up: self.edges[0].x.max(0.),
             down: self.edges[1].x.max(0.),
             power: self.edges[2].x.max(0.),
@@ -334,16 +386,21 @@ impl Frame {
         let opacity = (p * 1.7).min(1.);
         let nudge = self.up.max(self.down);
         let cy = (self.down - self.up) * 7.;
-        let cx = WIDTH as f32 - CENTER - nudge * 8.5 + (1. - p) * (CENTER + RADIUS + 2.);
-        let r = RADIUS - self.stretch.abs() * 0.036;
+        let cx = WIDTH as f32 - CENTER - nudge * 8.5 + (1. - p) * (CENTER + BAR_WIDTH * 0.5 + 2.);
+        let tension = ((self.pull[0] + self.pull[1]) / PULL).clamp(-0.10, 1.);
+        let width = BAR_WIDTH - THIN * tension;
+        // Studio's 23/56 slider radius, scaled with the narrowing cross
+        // section. The face has a short flat cap even at full extension.
+        let r = width * studio::CORNER / studio::HEIGHT;
+        let flat = width * 0.5 - r;
         // Stretch only the active end. The opposite end stays planted.
-        let top = TOP + cy + (1. - p) * 48. - self.stretch.max(0.);
-        let bottom = BOTTOM + cy - (1. - p) * 48. - self.stretch.min(0.);
+        let top = TOP + cy + (1. - p) * 48. - self.pull[0];
+        let bottom = BOTTOM + cy - (1. - p) * 48. + self.pull[1];
         let dy = (top + r - y).max(y - bottom + r).max(0.);
         if dy > r + 12. { return; }
         let fraction = (y - (bottom - (bottom - top) * self.fill) + 0.5).clamp(0., 1.);
         for x in x0.max(METER[0])..x1.min(WIDTH) {
-            let dx = x as f32 + 0.5 - cx;
+            let dx = ((x as f32 + 0.5 - cx).abs() - flat).max(0.);
             let d2 = dx * dx + dy * dy;
             if d2 > (r + 12.) * (r + 12.) { continue; }
             let px = &mut row[(x - x0) as usize];

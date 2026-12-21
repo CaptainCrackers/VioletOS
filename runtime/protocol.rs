@@ -406,7 +406,17 @@ pub const VOLUME_MAX: u32 = 15;
 /// attempts past an end), in tail[4] the held keys and in tail[5] the last
 /// step direction. Bit 0 is up, bit 1 down. The level/flags ABI is unchanged.
 pub const VOLUME_DELAY_MS: u32 = 300;
-pub const VOLUME_REPEAT_MS: u32 = 48;
+/// Ease into the sweep after the first repeat. Even at full speed a
+/// 26 ms handset tick has time to coast before the next level.
+pub const fn volume_repeat_ms(repeats: u8) -> u32 {
+    match repeats {
+        0 => 72,
+        1 => 64,
+        2 => 58,
+        3 => 54,
+        _ => 52,
+    }
+}
 /// EXECUTE VOLUME values beside an absolute level 0..=VOLUME_MAX.
 pub const VOLUME_UP: u32 = 0x100;
 pub const VOLUME_DOWN: u32 = 0x101;

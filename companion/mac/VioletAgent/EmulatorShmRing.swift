@@ -1140,6 +1140,7 @@ final class EmulatorShmRing {
 
     private func readerLoop() {
         defer { readerDoneSem.signal() }
+        var volumeUntil: UInt64 = 0
         while true {
             stateLock.lock()
             let stop = readerShouldStop
@@ -1158,7 +1159,12 @@ final class EmulatorShmRing {
                 }
             }
             stateLock.unlock()
-            feedback?(boundary)
+            if let feedback {
+                // Start before auto-repeat (300 ms) and keep polling at
+                // interactive speed as long as the rocker is stepping.
+                volumeUntil = DispatchTime.now().uptimeNanoseconds + 450_000_000
+                feedback(boundary)
+            }
 
             if stop || ptr == nil {
                 break
@@ -1177,9 +1183,10 @@ final class EmulatorShmRing {
             } else {
                 readerWakeCond.lock()
                 if !shouldStopNow() {
-                    // Host RPCs signal `readerWakeCond` immediately via `wakeReader()`;
-                    // when no requests are in flight, a 50 ms poll (20 Hz) keeps idle CPU near zero.
-                    _ = readerWakeCond.wait(until: Date(timeIntervalSinceNow: 0.050))
+                    // RPCs still wake the reader immediately. At rest the
+                    // original 20 Hz poll keeps the CPU idle.
+                    let active = DispatchTime.now().uptimeNanoseconds < volumeUntil
+                    _ = readerWakeCond.wait(until: Date(timeIntervalSinceNow: active ? 0.008 : 0.050))
                 }
                 readerWakeCond.unlock()
             }

@@ -2917,7 +2917,7 @@ impl Runtime {
         // Audio publishes the debounced buttons alongside its level, including
         // presses at a limit. No extra IPC to the hardware service on this read.
         if now >= self.shell.volume.next_poll {
-            self.shell.volume.next_poll = now + 16_000_000;
+            self.shell.volume.next_poll = now + self.shell.volume.poll_interval();
             self.volume_reply(request(GET, VOLUME, 0), None, now);
         }
         if now < self.shell.volume.next_frame { return; }
@@ -2925,7 +2925,8 @@ impl Runtime {
         if !old.visible() && self.shell.volume.starting(now) {
             self.shell.volume.reduce = self.setting("fp.reduce").as_deref() == Some("on");
         }
-        let new = self.shell.volume.advance(now);
+        let period = (u64::from(self.beam.period_us()) * 1000).clamp(5_000_000, 33_333_333);
+        let new = self.shell.volume.advance_panel(now, period);
         if new == old || (!old.visible() && !new.visible()) || !self.app_shown() { return; }
         let Some(i) = self.foreground else { return; };
         let Some(s) = self.apps[i].as_mut().and_then(|a| a.surface.as_mut()) else { return; };

@@ -80,6 +80,7 @@ struct Button {
     since: u32,
     pressed: bool,
     next_repeat: u32,
+    repeats: u8,
 }
 impl Button {
     /// Returns true when the press should change the volume.
@@ -94,6 +95,7 @@ impl Button {
         }
         if self.raw && !self.pressed {
             self.pressed = true;
+            self.repeats = 0;
             self.next_repeat = now.wrapping_add(VOLUME_DELAY_MS * ms);
             return true;
         }
@@ -102,7 +104,12 @@ impl Button {
             return false;
         }
         if (now.wrapping_sub(self.next_repeat) as i32) >= 0 {
-            self.next_repeat = now.wrapping_add(VOLUME_REPEAT_MS * ms);
+            let interval = volume_repeat_ms(self.repeats) * ms;
+            self.repeats = self.repeats.saturating_add(1);
+            // Preserve the repeat clock through ordinary poll jitter. Do not
+            // play a burst of missed steps after a stall.
+            let late = now.wrapping_sub(self.next_repeat);
+            self.next_repeat = now.wrapping_add(interval - late.min(4 * ms));
             return true;
         }
         false
@@ -448,11 +455,11 @@ impl Audio {
             self.key_steps = self.key_steps.wrapping_add(1);
             self.last_key = if up { 1 } else { 2 };
         }
-        if up {
+        if up && self.level < VOLUME_MAX {
             self.set_level(self.level + 1);
         }
-        if down {
-            self.set_level(self.level.saturating_sub(1));
+        if down && self.level > 0 {
+            self.set_level(self.level - 1);
         }
         if input.headphones != self.jack_raw {
             self.jack_raw = input.headphones;

@@ -7,10 +7,10 @@
 //! (one landing clock on iPhone's row springs, each part keeping the finger's speed).
 #[allow(dead_code)]
 #[path = "../../system/compositor/motion_math.rs"]
-mod math;
+pub(crate) mod math;
 #[allow(dead_code)]
 #[path = "../../apps/lib/violet/src/faceplate/tokens.rs"]
-mod tokens;
+pub(crate) mod tokens;
 use tokens::{gesture, layout, spring};
 
 /// Up to here the opening movement shows only the tile's face (render_motion's cover is
@@ -2207,7 +2207,7 @@ pub fn swallowed(swallow: &mut bool, down: bool) -> bool {
 
 /// A spring of `s`'s response and damping ratio, let go `d` from its rest at speed `v` (toward
 /// rest is the sign that takes `d` to 0): where it is and how fast it goes `t` s later.
-fn spring_at(s: &tokens::Spring, d: f32, v: f32, t: f32) -> (f32, f32) {
+pub(crate) fn spring_at(s: &tokens::Spring, d: f32, v: f32, t: f32) -> (f32, f32) {
     let w = core::f32::consts::TAU / s.response;
     let z = s.damping_ratio;
     if z < 0.999 {
