@@ -2,6 +2,7 @@ import struct
 import tempfile
 import unittest
 from pathlib import Path
+from emulator import FRAME_ADDR, FRAME_BYTES, read_frame_snapshot
 from emulator_audio import (
     AudioRing,
     SOUND_PAGE,
@@ -32,6 +33,40 @@ class FakeGuest:
 
     def write(self, address, data):
         self.data[address : address + len(data)] = data
+
+
+class FrameSnapshotTests(unittest.TestCase):
+    class RAM:
+        def __init__(self, changes):
+            self.sequence = 7
+            self.changes = changes
+            self.acks = []
+
+        def word(self, address):
+            assert address == FRAME_ADDR + FRAME_BYTES + 12
+            return self.sequence
+
+        def read(self, address, length):
+            assert (address, length) == (FRAME_ADDR, FRAME_BYTES)
+            pixels = bytes([self.sequence])
+            if self.changes:
+                self.changes -= 1
+                self.sequence += 1
+            return pixels
+
+        def put(self, address, value):
+            assert address == FRAME_ADDR + FRAME_BYTES + 16
+            self.acks.append(value)
+
+    def test_retries_changed_sequence_before_acknowledging(self):
+        ram = self.RAM(changes=1)
+        self.assertEqual(read_frame_snapshot(ram), (8, b"\x08"))
+        self.assertEqual(ram.acks, [8])
+
+    def test_never_acknowledges_unstable_frame(self):
+        ram = self.RAM(changes=4)
+        self.assertIsNone(read_frame_snapshot(ram))
+        self.assertEqual(ram.acks, [])
 
 
 class KeyboardTests(unittest.TestCase):

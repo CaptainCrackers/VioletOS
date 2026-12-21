@@ -50,6 +50,18 @@ DIRT = 0x54524944
 UPLOAD = 0x49100000
 
 
+def read_frame_snapshot(ram, attempts=4):
+    """Copy a frame and acknowledge only an unchanged guest sequence."""
+    sequence_address = FRAME_ADDR + FRAME_BYTES + 12
+    for _ in range(attempts):
+        sequence = ram.word(sequence_address)
+        pixels = ram.read(FRAME_ADDR, FRAME_BYTES)
+        if ram.word(sequence_address) == sequence:
+            ram.put(sequence_address + 4, sequence)
+            return sequence, pixels
+    return None
+
+
 def checked_path(root: Path, relative: str) -> Path:
     resolved = (root / relative).resolve()
     if not resolved.is_relative_to(root.resolve()):
@@ -205,6 +217,7 @@ class Emulator:
             self.ram = GuestRAM(self.process, self.qmp)
             self.resources.callback(self.ram.close)
             self.keyboard = KeyboardRing(self.ram)
+            self.last_frame = None
             key = persistent_secret(work / "root-key.dpapi", 32)
             self.ram.write(root_key.ADDRESS, root_key.blob(key))
             self.network = net_relay.Relay(
@@ -232,11 +245,14 @@ class Emulator:
     def frame(self):
         from PIL import Image
 
-        sequence = self.ram.word(FRAME_ADDR + FRAME_BYTES + 12)
-        data = self.ram.read(FRAME_ADDR, FRAME_BYTES)
-        image = Image.frombytes("RGB", (WIDTH, HEIGHT), data, "raw", "BGRX")
-        self.ram.put(FRAME_ADDR + FRAME_BYTES + 16, sequence)
-        return sequence, image
+        snapshot = read_frame_snapshot(self.ram)
+        if snapshot is not None:
+            sequence, data = snapshot
+            image = Image.frombytes("RGB", (WIDTH, HEIGHT), data, "raw", "BGRX")
+            self.last_frame = sequence, image
+        if self.last_frame is None:
+            raise TimeoutError("Guest framebuffer is still updating")
+        return self.last_frame
 
     def guest_log(self) -> str:
         ring = self.ram.read(0x49220000, 4096)
@@ -504,6 +520,7 @@ def view(emulator: Emulator, live_audio: bool = False, service=None):
         audio_on.set(True)
         toggle_audio()
     previous = None
+    last_refresh = 0.0
     photo = None
     held = False
     item = canvas.create_image(0, 0, anchor="nw")
@@ -532,7 +549,7 @@ def view(emulator: Emulator, live_audio: bool = False, service=None):
     canvas.bind("<KeyPress>", keypress)
 
     def update():
-        nonlocal previous, photo
+        nonlocal previous, last_refresh, photo
         if service is not None and service.poll() is not None:
             audio_on.set(False)
             toggle_audio()
@@ -558,11 +575,18 @@ def view(emulator: Emulator, live_audio: bool = False, service=None):
                 keyboard_status.set(emulator.keyboard.error)
                 emulator.keyboard.error = ""
             seq = emulator.ram.word(FRAME_ADDR + FRAME_BYTES + 12)
-            if seq != previous or photo is None:
-                previous, frame = emulator.frame()
+            now = time.monotonic()
+            # Some guest writers update pixels without advancing DIRT.seq.
+            if seq != previous or photo is None or now - last_refresh >= 0.25:
+                try:
+                    previous, frame = emulator.frame()
+                except TimeoutError:
+                    root.after(33, update)
+                    return
                 frame = frame.resize((width, height), Image.Resampling.BILINEAR)
                 photo = ImageTk.PhotoImage(frame)
                 canvas.itemconfigure(item, image=photo)
+                last_refresh = now
             root.after(33, update)
         except (OSError, RuntimeError):
             root.destroy()
