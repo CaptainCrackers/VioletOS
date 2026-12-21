@@ -5,6 +5,7 @@ import Foundation
 struct StoreForkHost {
     static func main() throws {
         let repo = "test/app", pin = String(repeating: "a", count: 40)
+        precondition((try? StoreFork.github(nil, ["user"])) == nil)
         var posts = 0, account = "owner", visibility = "public"
         let api: StoreFork.API = { args in
             switch args.first {

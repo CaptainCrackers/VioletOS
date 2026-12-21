@@ -109,7 +109,8 @@ struct StoreFork: Equatable, Sendable {
 
     typealias API = ([String]) throws -> [String: Any]
 
-    static func github(_ gh: String, _ args: [String]) throws -> [String: Any] {
+    static func github(_ gh: String?, _ args: [String]) throws -> [String: Any] {
+        guard let gh, !gh.isEmpty else { throw CocoaError(.fileNoSuchFile) }
         let process = Process(), output = Pipe()
         process.executableURL = URL(fileURLWithPath: gh)
         process.arguments = ["api", "--hostname", "github.com"] + args
