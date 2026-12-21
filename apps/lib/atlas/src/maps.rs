@@ -1225,7 +1225,9 @@ impl Maps {
         } else if y >= BOTTOM || self.origin.is_none() && y < top {
             Hold::Nothing
         } else if y < top {
-            // the map: a finger that comes down catches whatever was moving
+            // A finger stopping a coast must not also select whatever
+            // moved under it. It can still drag immediately.
+            caught = self.vx.motion.moving() || self.vy.motion.moving() || self.lz.motion.moving() || self.glide.is_some();
             let cam = self.camera();
             self.look_at(cam.x, cam.y, cam.z);
             Hold::Map
@@ -1439,7 +1441,7 @@ impl Maps {
     /// closer to it, or, the second within 320 ms, comes closer by two; a drag coasts.
     fn lift(&mut self, touch: &Touch, x: f32, y: f32, now: Instant) {
         self.typing = false;
-        if touch.way < 6.0 {
+        if touch.way < 6.0 && !touch.slid {
             let (mut best, mut nearest, mut many) = (None, 26.0f32, None);
             for seen in &self.seen {
                 if seen.members.len() > 1 {
@@ -1612,6 +1614,10 @@ mod tests {
         send(&mut m, MT_DOWN, 1, 200, 500, 42000);
         assert_eq!(m.camera(), caught);
         assert_eq!(m.vx.motion.velocity, 0.0);
+        send(&mut m, MT_UP, 1, 200, 500, 70000);
+        assert!(m.last_tap.is_none() && m.picked.is_none());
+        assert_eq!(m.camera(), caught);
+        send(&mut m, MT_DOWN, 1, 200, 500, 80000);
         m.cancel(now);
         assert_eq!(m.pinch.count(), 0);
     }
