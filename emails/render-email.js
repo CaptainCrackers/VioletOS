@@ -40,7 +40,16 @@ export function renderEmail(kind,data={}) {
  if (kind.startsWith('whats-new')) {
   if (!data.version || !Array.isArray(data.features) || !data.features.length) throw new Error('Release version and features are required');
   fields.version=data.version; fields.releaseDate=date(data.releaseDate);fields.releaseTitle=data.releaseTitle||`What’s new in ${kind.endsWith('mac')?'Violet for Mac':'Violet OS'} ${data.version}`;fields.releaseSummary=data.releaseSummary||`${data.features.length} ${data.features.length===1?'change':'changes'} in this update.`;
-  features=data.features.map(f=>`<tr><td class="px" style="padding:28px 48px 0">${['browser','camera','messages','settings','store'].includes((f.mark||f.icon))?`<img src="https://tellviolet.com/email-assets/v2/marks/${(f.mark||f.icon)}.png" width="56" height="56" alt="" style="display:block;margin-bottom:12px">`:''}<h2 style="margin:0;font:400 22px/1.25 'Space Grotesk',Helvetica,Arial,sans-serif;color:#ffffff">${gmail(escape(f.title))}</h2><p style="margin:6px 0 0;font:400 16px/1.55 'Space Grotesk',Helvetica,Arial,sans-serif;color:#e4e8e6">${gmail(escape(f.description||f.body||f.line||''))}</p></td></tr>`).join('');
+  const prefix='What’s new in ';
+  const splitTitle=String(fields.releaseTitle).startsWith(prefix);
+  fields.releaseProduct=splitTitle ? fields.releaseTitle.slice(prefix.length) : fields.releaseTitle;
+  html=html.replace(/\{\{#prefix\}\}([\s\S]*?)\{\{\/prefix\}\}/,(_,ink)=>splitTitle?ink:'');
+  features=data.features.map(f=>{
+   const mark=f.mark||f.icon;
+   const icon=['browser','camera','messages','settings','store'].includes(mark)
+    ? `<td width="50" valign="top" style="padding:2px 16px 0 0"><img src="https://tellviolet.com/email-assets/v2/marks/${mark}.png" width="50" height="50" alt="" style="display:block"></td>` : '';
+   return `<tr><td class="px" style="padding:28px 48px 0"><table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%"><tr>${icon}<td valign="top"><h2 style="margin:0;font:400 22px/1.25 'Space Grotesk',Helvetica,Arial,sans-serif;color:#ffffff">${gmail(escape(f.title))}</h2><p style="margin:6px 0 0;font:400 16px/1.55 'Space Grotesk',Helvetica,Arial,sans-serif;color:#e4e8e6">${gmail(escape(f.description||f.body||f.line||''))}</p></td></tr></table></td></tr>`;
+  }).join('');
  }
  html=html.replace(/\{\{(\w+)\}\}/g,(_,key)=>key==='breakdown'?breakdown:key==='features'?features:escape(fields[key]));
  // Missing public tracking URLs must never leave sample or empty clickable links.

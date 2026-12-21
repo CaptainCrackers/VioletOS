@@ -1,5 +1,11 @@
 const alphabet=require('./glyphs.json')
-const width=c=>({I:18,m:27,w:26,M:29,l:9,i:9,t:16,f:16,' ':11,'’':7,'!':10,'.':6,',':8})[c]||(/[A-Z]/.test(c)?25:20)
+// Additional characters for the first-week lessons and their actions.
+Object.assign(alphabet,{
+ 'J':'M4 -8Q13 -9 20 -8M16 -8Q17 3 15 11Q14 19 6 17Q1 16 1 11',
+ '?':'M2 -3C3 -12 21 -11 17 -2C16 2 9 3 9 9M9 16L9 17',
+ '→':'M1 6Q13 5 25 5M17 -3L26 5L17 14'
+})
+const width=c=>({'→':28,I:18,m:27,w:26,M:29,l:9,i:9,t:16,f:16,' ':11,'’':7,'!':10,'.':6,',':8})[c]||(/[A-Z]/.test(c)?25:20)
 const length=s=>[...s].reduce((n,c)=>n+width(c),0)
 const wrap=(w,h,body)=>`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" fill="none" stroke="#fffdf4" stroke-linecap="round" stroke-linejoin="round">${body}</svg>`
 function writing(text,x,y,size,weight=2.25,angle=0,bold='',variation=1){
@@ -19,4 +25,4 @@ const title=wrap(462,138,writing('Try Violet while',231,31,38,1.97,-1,'Violet')+
 const cta=wrap(344,66,box(344,66)+writing('Download Violet for Mac',153,29,17.3,2.5,-1)+`<g transform="translate(297 19) scale(.88)">${arrow}</g>`)
 const mission=wrap(248,55,writing('Your first mission',123,25,19.8,2.1,-.9,'first'))
 const receipt=wrap(118,48,writing('Receipt',60,21,21,2.3,-1))
-module.exports={wrap,title,mission,cta,receipt}
+module.exports={wrap,title,mission,cta,receipt,writing,box,length}

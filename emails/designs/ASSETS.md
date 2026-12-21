@@ -62,3 +62,7 @@ Light text is wrapped by `../gmail_dark.py` (blend-mode method) so it stays ligh
 ## Purchase email artwork
 
 The ink series uses the Tell Violet home page's hand-drawn letters and frame paths from /violet-site/assets/home-133…js. The paper uses lower contrast from paper-portrait.jpg. The Mac preview uses mac-west-dusk.jpg in the site's drawn frame. See ../artwork for the source and generator.
+
+## Series artwork
+
+The transit and delivery illustrations are original parcel, truck and house drawings. Their three centers align with the dates in the live table. The other headings and outlines use the purchase email’s letter paths, with additional paths for the uppercase J, question mark and right arrow. The framed Mac previews use the original four Mac screenshots. The phone photos and release feature marks are unchanged.

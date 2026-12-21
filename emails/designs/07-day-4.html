@@ -17,11 +17,26 @@ img{border:0;outline:none;text-decoration:none;-ms-interpolation-mode:bicubic}
 u+.body a{color:inherit;text-decoration:none}
 u+.body .gs{background:#000;mix-blend-mode:screen}
 u+.body .gd{background:#000;mix-blend-mode:difference}
-@media only screen and (max-width:620px){
-  .px{padding-left:24px !important;padding-right:24px !important}
-  .h1{font-size:36px !important;line-height:1.06 !important}
-  .full{width:100% !important;height:auto !important}
-  .hand{width:220px !important;height:auto !important}
+.vt,.vt a{overflow-wrap:anywhere}
+.intro .gd{text-wrap:balance}
+@media only screen and (max-width:550px){
+  .px{padding-left:22px!important;padding-right:22px!important}
+  .mast img{width:108px!important}
+  .when p{font-size:12px!important}
+  .hero{padding-top:34px!important}
+  .intro{font-size:16px!important}
+}
+@media only screen and (max-width:360px){
+  .px{padding-left:14px!important;padding-right:14px!important}
+  .mast img{width:91px!important}
+  .when p{font-size:11px!important}
+}
+
+.vt a{text-underline-offset:3px}
+
+@media only screen and (max-width:550px){
+ .device{max-width:190px!important}
+
 }
 </style>
 </head>
@@ -30,44 +45,48 @@ u+.body .gd{background:#000;mix-blend-mode:difference}
 <!--[if mso]><table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#333d3f"><tr><td><![endif]-->
 <!-- Slate as a gradient: the Gmail app inverts written colours in dark mode but not gradients, and image blocking leaves gradients alone. The paper sits on top. -->
 <div style="background-color:#333d3f;background-image:linear-gradient(#333d3f,#333d3f)">
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" background="assets/paper-portrait.jpg" style="background-image:url(assets/paper-portrait.jpg);background-size:cover;background-position:center top">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" background="assets/ink-paper.jpg" style="background-image:url(assets/ink-paper.jpg);background-size:cover;background-position:center top">
 <tr><td align="center" style="padding:0">
 <!--[if mso]><table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0"><tr><td><![endif]-->
 <table role="presentation" class="vt" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:600px;font-family:'Space Grotesk','Helvetica Neue',Helvetica,Arial,sans-serif;color:#ffffff">
 
-<!-- Masthead: ring mark + handwritten wordmark from tellviolet.com -->
-<tr><td class="px" style="padding:36px 48px 0">
-  <a href="https://tellviolet.com/" style="text-decoration:none;color:#ffffff">
-    <img src="assets/violet-phone-wordmark.png" width="142" height="24" alt="Violet Phone" style="display:inline-block;vertical-align:middle;width:142px;height:24px;color:#ffffff;font:400 20px/24px 'Space Grotesk',Helvetica,Arial,sans-serif">
+<!-- Masthead -->
+<tr><td class="px" style="padding:32px 48px 0">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr>
+<td class="mast" valign="middle"><a href="https://tellviolet.com/" style="text-decoration:none;color:#ffffff">
+    <img src="assets/violet-phone-wordmark.png" width="126"  alt="Violet Phone" style="display:inline-block;vertical-align:middle;width:126px;height:auto;color:#ffffff;font:400 20px/24px 'Space Grotesk',Helvetica,Arial,sans-serif">
   </a>
+
+</td>
+<td class="when" align="right" valign="middle"><p style="margin:0;font:400 14px/1.4 'Space Grotesk',Helvetica,Arial,sans-serif;letter-spacing:-.012em;color:#e4e8e6"><span class="gs" style="display:block"><span class="gd" style="display:block">Day 4 of 7</span></span></p></td>
+</tr></table>
 </td></tr>
 
 <!-- Lead -->
-<tr><td class="px" style="padding:52px 48px 0">
-  <p style="margin:0 0 18px;font:500 13px/1.4 'Space Grotesk',Helvetica,Arial,sans-serif;letter-spacing:.12em;text-transform:uppercase;color:#c9d0ce"><span class="gs" style="display:block"><span class="gd" style="display:block">Day 4 of 7</span></span></p>
-  <h1 class="h1" style="margin:0;font:400 46px/1.04 'Space Grotesk','Helvetica Neue',Helvetica,Arial,sans-serif;letter-spacing:-.045em;color:#ffffff"><span class="gs" style="display:block"><span class="gd" style="display:block">Hold the power button.&nbsp;Talk.</span></span></h1>
-  <p style="margin:20px 0 0;font:400 17px/1.55 'Space Grotesk',Helvetica,Arial,sans-serif;color:#e4e8e6"><span class="gs" style="display:block"><span class="gd" style="display:block">One button does the work. Hold the power button and Violet starts listening. Ask Violet to open an app, build an app, mod an app, mod the OS, you name&nbsp;it.</span></span></p>
+<tr><td align="center" class="px hero" style="padding:44px 48px 0">
+<h1 class="h1" style="margin:0;font:300 46px/1.1 'Space Grotesk',Arial,sans-serif;color:#fffdf4"><img data-lettering="true" src="assets/ink-day-4.png" width="430" alt="Hold the power button. Talk." style="display:block;margin:0 auto;width:430px;max-width:100%;height:auto;font:400 32px/1.25 'Space Grotesk',Arial,sans-serif;color:#fffdf4"></h1>
+  <p class="intro" style="max-width:416px;margin:15px auto 0;font:400 17px/1.52 'Space Grotesk',Helvetica,Arial,sans-serif;color:#e4e8e6"><span class="gs" style="display:block"><span class="gd" style="display:block">One button does the work. Hold the power button and Violet starts listening. Ask Violet to open an app, build an app, mod an app, mod the OS, you name&nbsp;it.</span></span></p>
 </td></tr>
 
 <!-- Phone in hand: assets/phone-listening.png (robot hand render + dist/screens/home-agent-talk-listening.png) -->
-<tr><td class="px" align="center" style="padding:40px 48px 0">
-  <img class="hand" src="assets/phone-listening.png" width="240" height="469" alt="A robot hand holding Violet Phone on its Home screen, with tiles for Music, Recorder, Calculator, Maps, Store and Settings. An orange bar across the bottom reads: Listening." style="display:block;margin:0 auto;width:240px;max-width:100%;height:auto;color:#e4e8e6;font:400 15px/1.5 'Space Grotesk',Helvetica,Arial,sans-serif;text-align:center">
+<tr><td class="px" align="center" style="padding:28px 48px 0">
+  <img class="device" src="assets/phone-listening.png" width="213" alt="A robot hand holding Violet Phone on its Home screen, with tiles for Music, Recorder, Calculator, Maps, Store and Settings. An orange bar across the bottom reads: Listening." style="display:block;margin:0 auto;width:213px;height:auto;max-width:100%;color:#eceeed">
 </td></tr>
 
 <!-- Try this: one prompt, sent to ChatGPT or Claude with ?q= prefill. Email cannot copy to clipboard, so the prompt is also shown, select-all on tap. -->
-<tr><td class="px" style="padding:44px 48px 0">
-  <h2 style="margin:0;font:400 26px/1.15 'Space Grotesk',Helvetica,Arial,sans-serif;letter-spacing:-.03em;color:#ffffff"><span class="gs" style="display:block"><span class="gd" style="display:block">Try this</span></span></h2>
-  <p style="margin:12px 0 0;font:400 17px/1.55 'Space Grotesk',Helvetica,Arial,sans-serif;color:#e4e8e6"><span class="gs" style="display:block"><span class="gd" style="display:block">Hold the power button and talk. Need ideas?</span></span></p>
-  <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:20px 0 0"><tr><td bgcolor="#ffffff" style="border-radius:999px;background-color:#ffffff"><!--[if mso]><v:roundrect href="https://chatgpt.com/?q=I%20just%20got%20a%20Violet%20Phone.%20Holding%20its%20power%20button%20calls%20the%20Violet%20agent.%20Read%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS%2Ftree%2Fmain%2Fcompanion%2Fmac%20and%20give%20me%20ten%20useful%20things%20I%20can%20say%20to%20it%2C%20from%20opening%20and%20building%20apps%20to%20modding%20apps%20and%20the%20OS%20itself." style="height:48px;v-text-anchor:middle;width:160px" arcsize="50%" fillcolor="#ffffff" stroke="f"><center style="color:#202827;font:600 16px Arial,sans-serif">Ask ChatGPT</center></v:roundrect><![endif]--><!--[if !mso]><!--><a href="https://chatgpt.com/?q=I%20just%20got%20a%20Violet%20Phone.%20Holding%20its%20power%20button%20calls%20the%20Violet%20agent.%20Read%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS%2Ftree%2Fmain%2Fcompanion%2Fmac%20and%20give%20me%20ten%20useful%20things%20I%20can%20say%20to%20it%2C%20from%20opening%20and%20building%20apps%20to%20modding%20apps%20and%20the%20OS%20itself." style="display:inline-block;padding:14px 24px;font:600 16px/20px 'Space Grotesk',Helvetica,Arial,sans-serif;color:#202827;text-decoration:none;border-radius:999px;white-space:nowrap">Ask ChatGPT</a><!--<![endif]--></td><td width="10" style="width:10px;font-size:0">&nbsp;</td><td bgcolor="#ffffff" style="border-radius:999px;background-color:#ffffff"><!--[if mso]><v:roundrect href="https://claude.ai/new?q=I%20just%20got%20a%20Violet%20Phone.%20Holding%20its%20power%20button%20calls%20the%20Violet%20agent.%20Read%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS%2Ftree%2Fmain%2Fcompanion%2Fmac%20and%20give%20me%20ten%20useful%20things%20I%20can%20say%20to%20it%2C%20from%20opening%20and%20building%20apps%20to%20modding%20apps%20and%20the%20OS%20itself." style="height:48px;v-text-anchor:middle;width:150px" arcsize="50%" fillcolor="#ffffff" stroke="f"><center style="color:#202827;font:600 16px Arial,sans-serif">Ask Claude</center></v:roundrect><![endif]--><!--[if !mso]><!--><a href="https://claude.ai/new?q=I%20just%20got%20a%20Violet%20Phone.%20Holding%20its%20power%20button%20calls%20the%20Violet%20agent.%20Read%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS%2Ftree%2Fmain%2Fcompanion%2Fmac%20and%20give%20me%20ten%20useful%20things%20I%20can%20say%20to%20it%2C%20from%20opening%20and%20building%20apps%20to%20modding%20apps%20and%20the%20OS%20itself." style="display:inline-block;padding:14px 24px;font:600 16px/20px 'Space Grotesk',Helvetica,Arial,sans-serif;color:#202827;text-decoration:none;border-radius:999px;white-space:nowrap">Ask Claude</a><!--<![endif]--></td></tr></table>
-  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:22px 0 0"><tr><td width="2" bgcolor="#6b7674" style="width:2px;background-color:#6b7674;font-size:0;line-height:0">&nbsp;</td><td style="padding:2px 0 2px 16px;font:400 14px/1.6 ui-monospace,'SF Mono',Menlo,Consolas,monospace;color:#e4e8e6;word-break:break-word;-webkit-user-select:all;user-select:all"><span class="gs" style="display:block"><span class="gd" style="display:block">I just got a Violet Phone. Holding its power button calls the Violet agent. Read https://github.com/Immortal-Protocols/VioletOS/tree/main/companion/mac and give me ten useful things I can say to it, from opening and building apps to modding apps and the OS itself.</span></span></td></tr></table>
-  <p style="margin:10px 0 0;font:400 13px/1.5 'Space Grotesk',Helvetica,Arial,sans-serif;color:#c9d0ce"><span class="gs" style="display:block"><span class="gd" style="display:block">Opens the app if you have it, otherwise your browser. Or copy the prompt into any&nbsp;AI.</span></span></p>
+<tr><td class="px" align="center" style="padding:44px 48px 0">
+  <h2 style="margin:0;text-align:center"><img data-lettering="true" src="assets/ink-try.png" width="161" alt="Try this" style="display:block;margin:0 auto;width:161px;max-width:100%;height:auto;font:400 26px/1.25 'Space Grotesk',Arial,sans-serif;color:#fffdf4"></h2>
+  <p style="margin:12px 0 0;font:400 17px/1.46 'Space Grotesk',Helvetica,Arial,sans-serif;color:#e4e8e6"><span class="gs" style="display:block"><span class="gd" style="display:block">Hold the power button and talk. Need ideas?</span></span></p>
+  <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:380px;table-layout:fixed;margin:20px auto 0"><tr><td align="center"><!--[if mso]><v:roundrect href="https://chatgpt.com/?q=I%20just%20got%20a%20Violet%20Phone.%20Holding%20its%20power%20button%20calls%20the%20Violet%20agent.%20Read%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS%2Ftree%2Fmain%2Fcompanion%2Fmac%20and%20give%20me%20ten%20useful%20things%20I%20can%20say%20to%20it%2C%20from%20opening%20and%20building%20apps%20to%20modding%20apps%20and%20the%20OS%20itself." style="height:48px;v-text-anchor:middle;width:160px" arcsize="50%" fillcolor="#ffffff" stroke="f"><center style="color:#202827;font:600 16px Arial,sans-serif">Ask ChatGPT</center></v:roundrect><![endif]--><!--[if !mso]><!--><a href="https://chatgpt.com/?q=I%20just%20got%20a%20Violet%20Phone.%20Holding%20its%20power%20button%20calls%20the%20Violet%20agent.%20Read%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS%2Ftree%2Fmain%2Fcompanion%2Fmac%20and%20give%20me%20ten%20useful%20things%20I%20can%20say%20to%20it%2C%20from%20opening%20and%20building%20apps%20to%20modding%20apps%20and%20the%20OS%20itself." style="display:inline-block;max-width:100%;color:#fffdf4;text-decoration:none;vertical-align:middle"><img data-lettering="true" src="assets/ink-gpt.png" width="182" alt="Ask ChatGPT" style="display:block;margin:0 auto;width:182px;max-width:100%;height:auto;font:400 17px/1.25 'Space Grotesk',Arial,sans-serif;color:#fffdf4"></a><!--<![endif]--></td><td width="10" style="width:10px;font-size:0">&nbsp;</td><td align="center"><!--[if mso]><v:roundrect href="https://claude.ai/new?q=I%20just%20got%20a%20Violet%20Phone.%20Holding%20its%20power%20button%20calls%20the%20Violet%20agent.%20Read%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS%2Ftree%2Fmain%2Fcompanion%2Fmac%20and%20give%20me%20ten%20useful%20things%20I%20can%20say%20to%20it%2C%20from%20opening%20and%20building%20apps%20to%20modding%20apps%20and%20the%20OS%20itself." style="height:48px;v-text-anchor:middle;width:150px" arcsize="50%" fillcolor="#ffffff" stroke="f"><center style="color:#202827;font:600 16px Arial,sans-serif">Ask Claude</center></v:roundrect><![endif]--><!--[if !mso]><!--><a href="https://claude.ai/new?q=I%20just%20got%20a%20Violet%20Phone.%20Holding%20its%20power%20button%20calls%20the%20Violet%20agent.%20Read%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS%2Ftree%2Fmain%2Fcompanion%2Fmac%20and%20give%20me%20ten%20useful%20things%20I%20can%20say%20to%20it%2C%20from%20opening%20and%20building%20apps%20to%20modding%20apps%20and%20the%20OS%20itself." style="display:inline-block;max-width:100%;color:#fffdf4;text-decoration:none;vertical-align:middle"><img data-lettering="true" src="assets/ink-claude.png" width="182" alt="Ask Claude" style="display:block;margin:0 auto;width:182px;max-width:100%;height:auto;font:400 17px/1.25 'Space Grotesk',Arial,sans-serif;color:#fffdf4"></a><!--<![endif]--></td></tr></table>
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:26px auto 0;max-width:446px;text-align:left;table-layout:fixed"><tr><td width="2" bgcolor="#a4afad" style="width:2px;background-color:#a4afad;font-size:0;line-height:0">&nbsp;</td><td style="padding:2px 0 2px 16px;font:400 15px/1.55 'Space Grotesk',Helvetica,Arial,sans-serif;color:#e4e8e6;word-break:break-word;-webkit-user-select:all;user-select:all"><span class="gs" style="display:block"><span class="gd" style="display:block">I just got a Violet Phone. Holding its power button calls the Violet agent. Read https://github.com/Immortal-Protocols/VioletOS/tree/main/companion/mac and give me ten useful things I can say to it, from opening and building apps to modding apps and the OS itself.</span></span></td></tr></table>
+  <p style="margin:14px auto 0;max-width:370px;text-wrap:balance;font:400 14px/1.5 'Space Grotesk',Helvetica,Arial,sans-serif;color:#c9d0ce"><span class="gs" style="display:block"><span class="gd" style="display:block">Opens the app if you have it, otherwise your browser. Or copy the prompt into any&nbsp;AI.</span></span></p>
 </td></tr>
 
 <!-- Footer -->
-<tr><td class="px" style="padding:56px 48px 44px;font:400 13px/1.7 'Space Grotesk',Helvetica,Arial,sans-serif;color:#c9d0ce"><span class="gs" style="display:block"><span class="gd" style="display:block">
+<tr><td class="px" align="center" style="padding:38px 48px 42px;text-align:center;font:400 14px/1.55 'Space Grotesk',Helvetica,Arial,sans-serif;color:#c9d0ce"><span class="gs" style="display:block"><span class="gd" style="display:block">
   Questions? Just reply.<br>
-  Violet &middot; 11273 Colinward Avenue, Las Vegas, NV 89135<br>
-  <a href="https://example.invalid/unsubscribe" style="display:inline-block;padding:10px 0;color:#ffffff;text-decoration:underline;font:400 13px/1.7 'Space Grotesk',Helvetica,Arial,sans-serif">Stop first-week emails</a>
+  Violet &middot; 11273 Colinward Avenue, <span class="address" style="white-space:nowrap">Las Vegas, NV 89135</span><br>
+  <a href="https://example.invalid/unsubscribe" style="display:inline-block;padding:10px 0;color:#ffffff;text-decoration:underline;font:400 14px/1.55 'Space Grotesk',Helvetica,Arial,sans-serif">Stop first-week emails</a>
 </span></span></td></tr>
 
 </table>

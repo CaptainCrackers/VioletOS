@@ -47,3 +47,11 @@ The centered headings and download button use the pen strokes from Tell Violet. 
 The PNGs and JPEG are ready to use. To redraw the artwork, edit artwork/ink.cjs and run node artwork/build.cjs with sharp available. Keep the pen paths in glyphs.json and the frame in frame.json alongside the script. Only the drawing step needs sharp. Re-run npm test after any change and visually check that the images match their alt text.
 
 Run python3 preview.py sample.eml to build a local multipart sample with inline assets, using fictional order details. The renderer still produces ordinary hosted URLs for production. Publish the files in designs/assets under https://tellviolet.com/email-assets/v2/ before switching the sender to this version. Confirm that images, links and the plain-text alternative work in your target inboxes.
+
+## Shipping, welcome, first week and releases
+
+The 12 later templates build on the order confirmation in PR #346 at e7882042. Only the shipment route illustration changes between transit and arrival. The labels, carrier, tracking number, optional tracking URL and dates come from the original renderer. Tracking destinations must still be valid EasyPost links. The first-week prompts remain selectable and the two buttons retain their prefilled URLs.
+
+The examples in designs show the original sample releases. For rendered updates the handwritten prefix appears only when the release title starts with “What’s new in ”. Custom titles remain live text. Keep the prefix, product, summary, features and sample comment pairs intact. The OS 9 screenshot stays in its example and is left out of generated releases as before.
+
+Run node artwork/build.cjs to redraw the current series after editing artwork/series.cjs. Commit the generated artwork along with the HTML. Run npm test to check all 13 designs. Run python3 preview.py shipped.eml shipped or replace shipped with the template name after its numeric prefix. The generated examples contain fictional links and must stay out of customer sends.

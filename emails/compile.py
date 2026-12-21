@@ -10,6 +10,7 @@ def slot(html, name, replacement):
 out={}
 for path in sorted(root.glob('[0-9][0-9]-*.html')):
  kind=path.stem[3:]
+ if kind in out: raise ValueError(f'Duplicate design: {kind}')
  h=path.read_text()
  h=re.sub(r'<!--\s+.*?-->', '', h, flags=re.S)
  h=h.replace('https://tellviolet.com/violet-site/mac/west-dusk.jpg','https://tellviolet.com/email-assets/v2/mac-west-dusk.jpg').replace('https://tellviolet.com/violet-site/assets/space-grotesk-latin-wght-normal-BhU9QXUp.woff2','https://tellviolet.com/email-assets/v2/space-grotesk.woff2')
@@ -23,19 +24,22 @@ for path in sorted(root.glob('[0-9][0-9]-*.html')):
   for a,b in {'Dec 22, 2026':'{{deliveredDate}}','Dec 16':'{{orderedDate}}','Dec 18, 2026':'{{shippedDate}}','Dec 18':'{{shippedDate}}','Est. Dec 21&ndash;23':'{{estimatedDate}}','Dec 22':'{{deliveredDate}}','SAMPLE-TRACKING':'{{trackingNumber}}','Shipped with USPS':'{{carrierLine}}','https://example.invalid/tracking':'{{trackingUrl}}'}.items():h=h.replace(a,b)
  if kind.startswith('whats-new'):
   h=re.sub(r'(<title>).*?(</title>)',r'\1{{releaseTitle}}\2',h,flags=re.S)
-  h=re.sub(r'(<h1[^>]*>).*?(</h1>)',r'\1<span class="gs" style="display:block"><span class="gd" style="display:block">{{releaseTitle}}</span></span>\2',h,flags=re.S)
-  h=re.sub(r'(<p style="margin:20px 0 0[^>]*>).*?(</p>)',r'\1<span class="gs" style="display:block"><span class="gd" style="display:block">{{releaseSummary}}</span></span>\2',h,count=1,flags=re.S)
-  start=h.index('<tr><td style="padding:44px')
-  end=h.index('<tr><td class="px" style="padding:12px',start)
-  h=h[:start]+'{{features}}'+h[end:]
+  # The prefix is used only when the supplied heading starts with these exact words.
+  prefix=h.split('<!--violet:prefix-->')[1].split('<!--/violet:prefix-->')[0]
+  h=slot(h,'prefix','{{#prefix}}'+prefix+'{{/prefix}}')
+  h=slot(h,'product','{{releaseProduct}}')
+  h=slot(h,'summary','<span class="gs" style="display:block"><span class="gd" style="display:block">{{releaseSummary}}</span></span>')
+  h=slot(h,'features','{{features}}')
   h=h.replace('13 December','{{releaseDate}}').replace('10 December','{{releaseDate}}').replace('1.3.9','{{version}}')
  if kind=='whats-new-os':
-  h=re.sub(r'<tr><td class="px"[^>]*><img[^>]*whats-new-os-9.png[^>]*></td></tr>', '', h)
+  h=slot(h,'sample','')
  if kind.startswith('day-'):
   h=h.replace('padding:14px 24px','padding:14px 16px')
  if kind=='shipped':
   h=h.replace('USPS tracking {{trackingNumber}}. Estimated arrival Dec 21&ndash;23.', 'Tracking number {{trackingNumber}}.').replace('>Delivered<br>', '>Delivery<br>')
  if kind.startswith('whats-new'):
   h=re.sub(r'(<div style="display:none;max-height:[^>]+>).*?(?=&#8199;)', r'\1{{releaseSummary}}', h)
+ if '<!--violet:' in h or 'SAMPLE-' in h or 'example.invalid' in h:
+  raise ValueError(f'{kind}: uncompiled placeholder')
  out[kind]=h
 Path(__file__).with_name('compiled.js').write_text('export default '+json.dumps(out,ensure_ascii=False)+';\n')

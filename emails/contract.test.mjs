@@ -25,3 +25,30 @@ for (const kind of emailKinds) test(kind+' preserves copy, text alternative, pre
   for(const m of html.matchAll(/https:\/\/tellviolet\.com\/email-assets\/v2\/([\w./-]+)/g))
     assert.ok(existsSync(new URL('designs/assets/'+m[1],import.meta.url)),m[1]);
 });
+
+test('shipment artwork follows the event and its link needs a valid tracking URL',()=>{
+  for(const kind of ['shipped','delivered']){
+    const mail=renderEmail(kind,fixtures);
+    assert.ok(mail.html.includes('ink-route-'+kind+'.png'));
+    const missing=renderEmail(kind,{...fixtures,tracker:{tracking_code:'T'.repeat(42)}});
+    assert.ok(missing.html.includes('T'.repeat(42)));
+    assert.doesNotMatch(missing.html,/ink-track\.png|ink-details\.png|href=""/);
+    assert.match(missing.text,/Download/);
+  }
+});
+test('dynamic releases keep custom titles intact and escape feature text',()=>{
+  for(const kind of ['whats-new-mac','whats-new-os']){
+    const mail=renderEmail(kind,fixtures);
+    assert.ok(mail.html.includes('ink-news.png'));
+    const releaseTitle='A quieter Mac & a faster phone';
+    const custom=renderEmail(kind,{...fixtures,releaseTitle,features:[
+      {title:'Audio',description:'A & B',icon:'messages'},
+      {title:'Second',body:'<em>Plain text</em>'}
+    ]});
+    assert.equal(custom.subject,releaseTitle);
+    assert.ok(custom.text.includes(releaseTitle));
+    assert.match(custom.html,/A quieter Mac &amp; a faster phone/);
+    assert.match(custom.html,/&lt;em&gt;Plain text/);
+    assert.doesNotMatch(custom.html,/ink-news\.png|whats-new-os-9|\{\{/);
+  }
+});
