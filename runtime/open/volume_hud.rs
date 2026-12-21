@@ -32,6 +32,9 @@ const BOTTOM: f32 = 614.;
 const MID: f32 = (TOP + BOTTOM) / 2.;
 const CENTER: f32 = 15.;
 const BAR_WIDTH: f32 = 14.;
+const SHADOW_REACH: f32 = 10.;
+const SHADOW_DROP: f32 = 1.5;
+const SHADOW_ALPHA: f32 = 0.065;
 // Moto G Play (2024) has a right-hand rocker with power below it.
 // Use the same geometry on the emulator, in 720-wide display coordinates.
 const WIDTH: u32 = 720;
@@ -396,17 +399,24 @@ impl Frame {
         // Stretch only the active end. The opposite end stays planted.
         let top = TOP + cy + (1. - p) * 48. - self.pull[0];
         let bottom = BOTTOM + cy - (1. - p) * 48. + self.pull[1];
-        let dy = (top + r - y).max(y - bottom + r).max(0.);
-        if dy > r + 12. { return; }
+        let cap_distance = |v: f32| (top + r - v).max(v - bottom + r).max(0.);
+        let dy = cap_distance(y);
+        let shadow_dy = cap_distance(y - SHADOW_DROP);
+        let outer = r + SHADOW_REACH;
+        if shadow_dy >= outer { return; }
+        // Measure falloff from the moving rim so the shadow doesn't get
+        // darker as the bar narrows. Keep the face and its fill unshifted.
+        let span_inv = 1. / (outer * outer - r * r);
         let fraction = (y - (bottom - (bottom - top) * self.fill) + 0.5).clamp(0., 1.);
         for x in x0.max(METER[0])..x1.min(WIDTH) {
             let dx = ((x as f32 + 0.5 - cx).abs() - flat).max(0.);
-            let d2 = dx * dx + dy * dy;
-            if d2 > (r + 12.) * (r + 12.) { continue; }
+            let shadow_d2 = dx * dx + shadow_dy * shadow_dy;
+            if shadow_d2 >= outer * outer { continue; }
             let px = &mut row[(x - x0) as usize];
-            let shadow = (1. - d2 / ((r + 12.) * (r + 12.))).max(0.);
-            *px = over(*px, 0, opacity * 0.135 * shadow * shadow);
+            let fade = 1. - (shadow_d2 - r * r).max(0.) * span_inv;
+            *px = over(*px, 0, opacity * SHADOW_ALPHA * fade * fade * fade);
             // Squared distance normalized to a one-pixel antialiased rim.
+            let d2 = dx * dx + dy * dy;
             let coverage = (0.5 + (r * r - d2) / (2. * r)).clamp(0., 1.);
             if coverage > 0. {
                 let glass = over(*px, 0x444448, 0.73);

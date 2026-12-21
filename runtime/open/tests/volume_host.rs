@@ -114,6 +114,27 @@ fn reduced_motion_and_partial_redraws() {
 }
 
 #[test]
+fn shadow_fades_from_the_rim_and_falls_slightly_below_the_bar() {
+    let mut h = ready();
+    h.reduce = true;
+    tap(&mut h);
+    let frame = h.advance(18 * MS);
+    let shade = |x, y| {
+        let mut px = [0xffffffff];
+        frame.paint(&mut px, x, y);
+        255 - (px[0] & 255)
+    };
+    // The left side of the resting fill starts at x=698. Preserve a
+    // little separation on white without the old wide, dark halo.
+    assert_eq!(shade(688, 550), 0);
+    assert!((10..=17).contains(&shade(697, 550)));
+    assert!((688..697).all(|x| shade(x, 550) <= shade(x + 1, 550)));
+    assert_eq!(shade(699, 550), 0);
+    assert!(shade(705, 616) > shade(705, 381));
+    assert_eq!(shade(705, 626), 0);
+}
+
+#[test]
 fn same_spot_tapped_twice_means_two_steps() {
     let mut h = ready();
     for (time,level) in [(10,9),(205,10)] {
