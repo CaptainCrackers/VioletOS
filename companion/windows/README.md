@@ -21,7 +21,7 @@ cargo build --locked --release --manifest-path companion/windows/Cargo.toml --fe
 Open `companion/windows/target/release/violet-desktop.exe`.
 
 - **Connection** — generate a QR invitation and scan it from Violet Agent on the phone, or paste an invitation displayed by the phone. The companion saves the peer and key with Windows DPAPI under `%LOCALAPPDATA%/Violet Agent Windows`.
-- **Conversation** — start the ChatGPT companion (requires an installed, signed-in Codex CLI), then send and receive typed messages from either device. The echo test exercises the same protocol without calling an AI provider. ChatGPT mode submits conversation context to the signed-in account.
+- **Conversation** — start local Ollama or the optional OpenAI API provider to send and receive typed messages from either device. The echo test exercises the same protocol without calling an AI provider. OpenAI API mode sends conversation context to the API account and can incur usage charges.
 - **History** — starting a new conversation archives the typed and transcribed voice turns under the current Windows user’s DPAPI protection. Browse previous conversations from the desktop History page or the CLI with `history` and `history CONVERSATION_ID`. Forgetting the handset clears its archives. Conversations retired before this feature was installed cannot be recovered.
 - **Apps** — stop the chat companion, refresh the phone's app inventory, open or uninstall installed apps, and select an existing compatible ARM ELF or packaged Violet Python app. Uninstalling permanently removes that app and its data after confirmation. The companion checks the handset's reported architecture and Python capability, sends the program and waits for the matching receipt.
 
@@ -107,7 +107,7 @@ In the desktop app, open Apps and install the generated package as `counter` wit
 ```powershell
 cargo run --locked --manifest-path companion/windows/Cargo.toml -- --help
 cargo run --locked --manifest-path companion/windows/Cargo.toml -- pair
-cargo run --locked --manifest-path companion/windows/Cargo.toml -- serve --codex
+cargo run --locked --manifest-path companion/windows/Cargo.toml -- serve --openai
 ```
 
 The CLI additionally exposes `pair-code`, `status`, `apps`, `open NAME`, `install NAME TITLE FILE`, `uninstall NAME`, `unpair` and `forget`. Pairing confirms only after an authenticated phone hello. The single-phone profile is protected using DPAPI, and accepted chat requests are persisted before acknowledging or dispatching them. Interrupted requests are failed explicitly on recovery. Duplicate requests replay saved outcomes.
@@ -122,11 +122,7 @@ powershell -ExecutionPolicy Bypass -File companion/windows/test.ps1
 
 The script builds the GUI, runs Rust and Python tests, and starts the real upstream Chariot server on loopback. Both WebSocket and HTTP polling are tested with a synthetic handset. The integration fixture scans a real desktop invitation, completes the encrypted handshake, reconnects, verifies a multi-chunk install, exercises acknowledged phone and desktop chat, replays completed replies, resets a conversation and unpairs. It uses deterministic test content and an echo provider.
 
-An optional smoke test sends a synthetic message using the signed-in ChatGPT account:
-
-```powershell
-cargo test --locked --manifest-path companion/windows/Cargo.toml codex_smoke -- --ignored
-```
+The optional cloud provider requires `OPENAI_API_KEY` and `OPENAI_MODEL` in the companion environment. It uses the OpenAI Responses API with tools disabled and no host files or workspace supplied to the model. The previous Codex CLI mode has been removed. The native tests use synthetic responses instead of making paid API requests.
 
 See the repository's [contribution guide](../../CONTRIBUTING.md) and [Violet Agent protocol](../../docs/agent-protocol.md). This test harness does not need a full seL4 image or a macOS build. The existing upstream OS test workflows are separate.
 

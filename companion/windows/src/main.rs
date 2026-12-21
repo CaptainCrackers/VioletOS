@@ -11,7 +11,7 @@ use violet_windows_companion::{
 };
 
 fn help() {
-    println!("Violet Agent for Windows — development CLI\n\n  pair [--relay URL]         Show a QR for the phone to scan\n  pair-code                  Read the phone's invitation from standard input\n  status                     Show the saved phone\n  serve --codex              Enable typed chat via signed-in Codex (cloud)\n  serve --echo-test          Test typed chat locally\n  serve --ollama MODEL       Use an installed local Ollama model\n  models                     List installed Ollama models\n  apps                       List installed phone apps\n  open NAME                  Launch an app on the phone\n  uninstall NAME             Remove an installed app from the phone\n  chat-once --echo-test TEXT   Send one local test conversation turn\n  install NAME TITLE FILE    Install a compatible packaged Violet app\n  unpair                     Send unpair to the connected phone\n  history [CONVERSATION_ID]   List or view local archived conversations\n  forget                     Remove local pairing (unpair the phone separately)\n\nOptional: --profile DIRECTORY before the command. Add --voice after a serve provider to enable experimental local speech.");
+    println!("Violet Agent for Windows — development CLI\n\n  pair [--relay URL]         Show a QR for the phone to scan\n  pair-code                  Read the phone's invitation from standard input\n  status                     Show the saved phone\n  serve --openai             Enable tool-free OpenAI API chat (cloud)\n  serve --echo-test          Test typed chat locally\n  serve --ollama MODEL       Use an installed local Ollama model\n  models                     List installed Ollama models\n  apps                       List installed phone apps\n  open NAME                  Launch an app on the phone\n  uninstall NAME             Remove an installed app from the phone\n  chat-once --echo-test TEXT   Send one local test conversation turn\n  install NAME TITLE FILE    Install a compatible packaged Violet app\n  unpair                     Send unpair to the connected phone\n  history [CONVERSATION_ID]   List or view local archived conversations\n  forget                     Remove local pairing (unpair the phone separately)\n\nOptional: --profile DIRECTORY before the command. Add --voice after a serve provider to enable experimental local speech.");
 }
 
 fn connect(profile: &mut Profile, store: &Store) -> Result<(Client, serde_json::Value)> {
@@ -133,7 +133,7 @@ fn run() -> Result<()> {
                 |profile| store.save(profile),
             )?;
             client.announce(false)?;
-            println!("Paired successfully. Run serve --codex for typed chat.");
+            println!("Paired successfully. Run serve --ollama MODEL for local typed chat.");
         }
         "status" => {
             if let Some(peer) = profile.peer.as_ref() {
@@ -162,11 +162,8 @@ fn run() -> Result<()> {
                 args.pop();
             }
             let provider = match &args[1..] {
-                [flag] if flag == "--codex" => {
-                    let workspace = store.root().join("assistant-workspace");
-                    std::fs::create_dir_all(&workspace)?;
-                    Provider::Codex { workspace }
-                }
+                [flag] if flag == "--openai" => service::openai_provider()?,
+                [flag] if flag == "--codex" => return Err("Codex CLI chat has been removed for host isolation. Configure --openai or --ollama MODEL.".into()),
                 [flag] if flag == "--echo-test" => Provider::EchoTest,
                 [flag, model] if flag == "--ollama" => {
                     if !service::local_models()?.contains(model) {
@@ -178,7 +175,7 @@ fn run() -> Result<()> {
                 }
                 _ => {
                     return Err(
-                        "Choose serve --codex, serve --ollama MODEL or serve --echo-test.".into(),
+                        "Choose serve --openai, serve --ollama MODEL or serve --echo-test.".into(),
                     )
                 }
             };
@@ -248,16 +245,14 @@ fn run() -> Result<()> {
                     [mode, text] => (mode, None, text),
                     [mode, model, text] if mode == "--ollama" => (mode, Some(model), text),
                     _ => return Err(
-                        "Usage: chat-once --echo-test TEXT, --codex TEXT, or --ollama MODEL TEXT"
+                        "Usage: chat-once --echo-test TEXT, --openai TEXT, or --ollama MODEL TEXT"
                             .into(),
                     ),
                 };
             let provider = if mode == "--echo-test" {
                 Provider::EchoTest
-            } else if mode == "--codex" {
-                let workspace = store.root().join("assistant-workspace");
-                std::fs::create_dir_all(&workspace)?;
-                Provider::Codex { workspace }
+            } else if mode == "--openai" {
+                service::openai_provider()?
             } else if let Some(model) = model {
                 if !service::local_models()?.contains(model) {
                     return Err("Choose an installed Ollama model using models".into());
@@ -266,7 +261,7 @@ fn run() -> Result<()> {
                     model: model.clone(),
                 }
             } else {
-                return Err("Choose --echo-test, --codex or --ollama MODEL".into());
+                return Err("Choose --echo-test, --openai or --ollama MODEL".into());
             };
             let client = Client::connect(
                 profile.identity(),

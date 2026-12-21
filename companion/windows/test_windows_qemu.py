@@ -2,10 +2,24 @@ import importlib.util
 import math
 import random
 import struct
+import sys
 from array import array
 import tempfile
 import unittest
 from pathlib import Path
+
+if sys.platform != "win32":
+    # The repository runner executes files directly; unittest discovery imports them.
+    if __name__ == "__main__":
+
+        @unittest.skip("Windows-only native QEMU host")
+        class WindowsOnly(unittest.TestCase):
+            def test_windows_host(self):
+                pass
+
+        unittest.main()
+    raise unittest.SkipTest("Windows-only native QEMU host")
+
 from emulator import FRAME_ADDR, FRAME_BYTES, read_frame_snapshot
 from emulator_audio import (
     AudioRing,

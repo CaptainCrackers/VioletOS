@@ -61,7 +61,7 @@ impl ViewProfile {
 }
 
 enum ProviderSelection {
-    Codex,
+    OpenAi,
     Echo,
     Ollama(String),
 }
@@ -267,11 +267,7 @@ impl Desktop {
             let provider = match selection {
                 ProviderSelection::Echo => Provider::EchoTest,
                 ProviderSelection::Ollama(model) => Provider::Ollama { model },
-                ProviderSelection::Codex => {
-                    let workspace = store.root().join("assistant-workspace");
-                    std::fs::create_dir_all(&workspace)?;
-                    Provider::Codex { workspace }
-                }
+                ProviderSelection::OpenAi => service::openai_provider()?,
             };
             service::serve_with_voice(
                 client,
@@ -516,12 +512,12 @@ impl Desktop {
                 if ui
                     .add_enabled(
                         !self.busy,
-                        egui::Button::new("Start ChatGPT companion")
+                        egui::Button::new("Start OpenAI API chat")
                             .fill(Color32::from_rgb(83, 58, 142)),
                     )
                     .clicked()
                 {
-                    self.start_service(ProviderSelection::Codex);
+                    self.start_service(ProviderSelection::OpenAi);
                 }
                 if ui
                     .add_enabled(!self.busy, egui::Button::new("Start local echo test"))
@@ -530,7 +526,7 @@ impl Desktop {
                     self.start_service(ProviderSelection::Echo);
                 }
             });
-            ui.label(RichText::new("ChatGPT mode sends conversation text to the signed-in Codex account. The echo test keeps it local.").small().color(MUTED));
+            ui.label(RichText::new("OpenAI API mode requires OPENAI_API_KEY and OPENAI_MODEL and sends conversation text to the configured API account. API usage may incur charges. The echo test keeps it local.").small().color(MUTED));
             ui.separator();
             ui.label(RichText::new("Local AI · Ollama").strong());
             ui.horizontal(|ui| {

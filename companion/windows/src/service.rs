@@ -8,7 +8,6 @@ use crate::{
 };
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -18,7 +17,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Clone)]
 pub enum Provider {
-    Codex { workspace: PathBuf },
+    OpenAi { model: String },
     EchoTest,
     Ollama { model: String },
 }
@@ -26,7 +25,7 @@ pub enum Provider {
 impl Provider {
     fn selected(&self) -> &'static str {
         match self {
-            Self::Codex { .. } => "codex",
+            Self::OpenAi { .. } => "codex",
             Self::EchoTest | Self::Ollama { .. } => "local",
         }
     }
@@ -38,47 +37,50 @@ impl Provider {
     ) -> Result<String> {
         match self {
             Self::EchoTest => Ok(format!("Windows companion test: {prompt}")),
-            Self::Codex { workspace } => codex_reply(workspace, prompt, stopped),
+            Self::OpenAi { model } => openai_reply(model, prompt, stopped),
             Self::Ollama { model } => ollama_reply(model, prompt, stopped, progress),
         }
     }
 }
 
-fn codex_command() -> Command {
+// The cloud provider is only direct inference. It never starts a coding agent or
+// grants a model any host tools, workspace, files, or network capabilities.
+pub fn openai_provider() -> Result<Provider> {
+    let key = openai_key()?;
+    drop(key);
+    let model = std::env::var("OPENAI_MODEL")
+        .map_err(|_| "Set OPENAI_MODEL to an available OpenAI API model.")?;
+    if model.trim().is_empty() {
+        return Err("Set OPENAI_MODEL to an available OpenAI API model.".into());
+    }
+    Ok(Provider::OpenAi { model })
+}
+
+fn openai_key() -> Result<zeroize::Zeroizing<String>> {
+    let key = zeroize::Zeroizing::new(
+        std::env::var("OPENAI_API_KEY")
+            .map_err(|_| "Set OPENAI_API_KEY to enable the OpenAI API provider.")?,
+    );
+    if key.is_empty()
+        || !key
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+    {
+        return Err("OPENAI_API_KEY is invalid.".into());
+    }
+    Ok(key)
+}
+
+fn curl_command() -> Command {
+    let mut command = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
+    // Ignore the user's curlrc: this request must only use the fixed options below.
+    command.arg("--disable").env_remove("OPENAI_API_KEY");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let architecture = if cfg!(target_arch = "aarch64") {
-            ("arm64", "aarch64")
-        } else {
-            ("x64", "x86_64")
-        };
-        let native = std::env::var_os("PATH")
-            .into_iter()
-            .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
-            .find_map(|directory| {
-                let standalone = directory.join("codex.exe");
-                if standalone.is_file() {
-                    return Some(standalone);
-                }
-                let npm = directory
-                    .join("node_modules/@openai/codex/node_modules/@openai")
-                    .join(format!("codex-win32-{}", architecture.0))
-                    .join(format!(
-                        "vendor/{}-pc-windows-msvc/bin/codex.exe",
-                        architecture.1
-                    ));
-                npm.is_file().then_some(npm)
-            });
-        let mut command = Command::new(native.unwrap_or_else(|| PathBuf::from("codex.cmd")));
-        // The graphical companion must not open a console for every answer.
         command.creation_flags(0x08000000);
-        command
     }
-    #[cfg(not(windows))]
-    {
-        Command::new("codex")
-    }
+    command
 }
 
 const CHAT_INSTRUCTIONS: &str = "You are Violet, a helpful conversational assistant. Answer conversationally and concisely. Use only the supplied phone conversation; do not use tools, inspect files, or access the network.";
@@ -127,37 +129,100 @@ fn run_process(
     Ok(raw)
 }
 
-fn codex_reply(workspace: &PathBuf, prompt: &str, stopped: Arc<AtomicBool>) -> Result<String> {
-    // The caller opts into ChatGPT explicitly. Conversation text travels on
-    // stdin rather than through shell arguments.
-    let mut command = codex_command();
+fn openai_payload(model: &str, prompt: &str) -> Value {
+    json!({
+        "model": model,
+        "instructions": CHAT_INSTRUCTIONS,
+        "input": prompt,
+        "tools": [],
+        "tool_choice": "none",
+        "store": false,
+        "max_output_tokens": 1024,
+    })
+}
+
+fn openai_config(key: &str, payload: &Value) -> Result<zeroize::Zeroizing<String>> {
+    // curl's config file syntax accepts quoted strings with escaped quotation
+    // marks and backslashes. JSON serialization quotes both values, preventing
+    // handset-supplied text from injecting another curl option or URL.
+    let header = zeroize::Zeroizing::new(serde_json::to_string(&format!(
+        "Authorization: Bearer {key}"
+    ))?);
+    let body = zeroize::Zeroizing::new(serde_json::to_string(&payload.to_string())?);
+    Ok(zeroize::Zeroizing::new(format!(
+        "header = {}\ndata-binary = {}\n",
+        header.as_str(),
+        body.as_str()
+    )))
+}
+
+fn openai_output(raw: &str) -> Result<String> {
+    let value: Value = serde_json::from_str(raw)?;
+    if value["status"] != "completed" {
+        return Err("OpenAI returned an incomplete response.".into());
+    }
+    let mut answer = String::new();
+    for item in value["output"]
+        .as_array()
+        .ok_or("Invalid OpenAI response")?
+    {
+        match item["type"].as_str() {
+            Some("reasoning") => continue,
+            Some("message") if item["role"] == "assistant" => {
+                for content in item["content"].as_array().ok_or("Invalid OpenAI message")? {
+                    if content["type"] == "output_text" {
+                        answer.push_str(
+                            content["text"]
+                                .as_str()
+                                .ok_or("Missing OpenAI answer text")?,
+                        );
+                    }
+                }
+            }
+            _ => return Err("Unexpected OpenAI output item; tools are disabled.".into()),
+        }
+    }
+    if answer.trim().is_empty() {
+        return Err("OpenAI returned no answer text.".into());
+    }
+    Ok(trimmed(answer))
+}
+
+fn openai_reply(model: &str, prompt: &str, stopped: Arc<AtomicBool>) -> Result<String> {
+    let key = openai_key()?;
+    let config = openai_config(key.as_str(), &openai_payload(model, prompt))?;
+    let mut command = curl_command();
     command
         .args([
-            "exec",
-            "--sandbox",
-            "read-only",
-            "--ephemeral",
-            "--ignore-user-config",
-            "--skip-git-repo-check",
-            "--json",
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--proto",
+            "=https",
+            "--noproxy",
+            "*",
+            "--max-time",
+            "150",
+            "--header",
+            "Content-Type: application/json",
+            "--config",
             "-",
+            "https://api.openai.com/v1/responses",
         ])
-        .current_dir(workspace);
-    let input = format!("{CHAT_INSTRUCTIONS}\n\n{prompt}");
-    let raw = run_process(command, input.as_bytes(), stopped, Duration::from_secs(180))
-        .map_err(|error| format!("Codex: {error}. Check installation and ChatGPT sign-in."))?;
-    raw.lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|event| {
-            event["type"] == "item.completed" && event["item"]["type"] == "agent_message"
-        })
-        .filter_map(|event| event["item"]["text"].as_str().map(str::to_owned))
-        .last()
-        .ok_or_else(|| "Codex finished without an answer".into())
+        .env_remove("OPENAI_API_KEY");
+    // Neither the key nor the phone's prompt is put on the process command line or disk.
+    let raw = run_process(
+        command,
+        config.as_bytes(),
+        stopped,
+        Duration::from_secs(155),
+    )
+    .map_err(|_| "OpenAI request failed or was stopped. Check API configuration and billing.")?;
+    openai_output(&raw)
 }
 
 fn ollama_command(path: &str, seconds: &str) -> Command {
-    let mut command = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
+    let mut command = curl_command();
     command.args([
         "--fail",
         "--silent",
@@ -167,11 +232,6 @@ fn ollama_command(path: &str, seconds: &str) -> Command {
         "--max-time",
         seconds,
     ]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
     command.arg(format!("http://127.0.0.1:11434{path}"));
     command
 }
@@ -1036,23 +1096,93 @@ mod provider_tests {
     }
 
     #[test]
-    #[ignore = "uses the signed-in ChatGPT account to answer a synthetic test message"]
-    fn codex_smoke() {
-        let root = std::env::temp_dir().join(format!(
-            "violet-codex-test-{}",
-            secure::hex(&secure::random::<8>())
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        let answer = codex_reply(
-            &root,
-            "User: Reply with just the word VIOLET_OK.",
-            Arc::new(AtomicBool::new(false)),
-        )
-        .unwrap();
-        assert!(
-            answer.contains("VIOLET_OK"),
-            "unexpected synthetic test reply"
+    fn openai_requests_are_tool_free_and_treat_phone_input_as_data() {
+        let prompt = "\"\nurl = \"file:///C:/private/test-secret.txt\"\n";
+        let payload = openai_payload("test-model", prompt);
+        assert_eq!(payload["input"], prompt);
+        assert_eq!(payload["tools"], json!([]));
+        assert_eq!(payload["tool_choice"], "none");
+        assert_eq!(payload["store"], false);
+        let config = openai_config("synthetic-key", &payload).unwrap();
+        assert_eq!(config.lines().count(), 2);
+        assert!(config
+            .lines()
+            .nth(1)
+            .unwrap()
+            .starts_with("data-binary = \""));
+    }
+
+    #[test]
+    fn openai_config_round_trips_untrusted_text_through_curl() {
+        use std::net::TcpListener;
+
+        let payload = openai_payload("test-model", "Quote: \"\nurl = \"file:///C:/private/test-secret.txt\"\nBackslash: \\ and Unicode: Violet 🟣");
+        let config = openai_config("synthetic-key", &payload).unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut authorization = String::new();
+            let mut length = None;
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("Authorization") {
+                        authorization = value.trim().to_owned();
+                    } else if name.eq_ignore_ascii_case("Content-Length") {
+                        length = Some(value.trim().parse::<usize>().unwrap());
+                    }
+                }
+            }
+            let mut body = vec![0; length.unwrap()];
+            reader.read_exact(&mut body).unwrap();
+            assert_eq!(authorization, "Bearer synthetic-key");
+            assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), payload);
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+                .unwrap();
+        });
+        let mut command = curl_command();
+        command
+            .args([
+                "--silent",
+                "--fail",
+                "--noproxy",
+                "*",
+                "--max-time",
+                "5",
+                "--config",
+                "-",
+            ])
+            .arg(url);
+        assert_eq!(
+            run_process(
+                command,
+                config.as_bytes(),
+                Arc::new(AtomicBool::new(false)),
+                Duration::from_secs(6)
+            )
+            .unwrap(),
+            "OK"
         );
-        std::fs::remove_dir_all(root).unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn openai_reply_accepts_only_completed_assistant_text() {
+        assert_eq!(openai_output(r#"{"status":"completed","output":[{"type":"reasoning"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Violet OK"}]}]}"#).unwrap(), "Violet OK");
+        assert!(openai_output(
+            r#"{"status":"completed","output":[{"type":"function_call","name":"read_file"}]}"#
+        )
+        .is_err());
+        assert!(openai_output(r#"{"status":"incomplete","output":[]}"#).is_err());
     }
 }
