@@ -1,6 +1,14 @@
+import struct
 import tempfile
 import unittest
 from pathlib import Path
+from emulator_audio import (
+    AudioRing,
+    SOUND_PAGE,
+    SOUND_MAGIC,
+    MIC_OFFSET,
+    SPEAKER_OFFSET,
+)
 from windows_qemu import MemoryWindow, StateLock, dpapi, persistent_secret
 
 
@@ -60,6 +68,51 @@ class WindowsHostTests(unittest.TestCase):
                     StateLock(state)
             with StateLock(state):
                 pass
+
+
+class FakeSoundGuest:
+    def __init__(self):
+        self.memory = bytearray(11 * 4096)
+        self.put(SOUND_PAGE + 8, SOUND_MAGIC)
+        self.put(SOUND_PAGE + 24, 48000)
+        self.put(SOUND_PAGE + 28, 8192)
+
+    def read(self, address, size):
+        start = address - SOUND_PAGE
+        return bytes(self.memory[start : start + size])
+
+    def write(self, address, data):
+        start = address - SOUND_PAGE
+        self.memory[start : start + len(data)] = data
+
+    def put(self, address, value):
+        self.write(address, struct.pack("<I", value))
+
+
+class AudioRingTests(unittest.TestCase):
+    def test_microphone_requires_guest_permission_and_wraps(self):
+        guest = FakeSoundGuest()
+        ring = AudioRing(guest)
+        self.assertFalse(ring.wants_mic())
+        ring.capture(b"abcd")
+        self.assertEqual(ring.controls()[13], 0)
+        guest.put(SOUND_PAGE + 12 * 4, 1)
+        guest.put(SOUND_PAGE + 13 * 4, 4095)
+        ring.capture(b"abcd")
+        self.assertEqual(ring.controls()[13], 4097)
+        self.assertEqual(guest.read(SOUND_PAGE + MIC_OFFSET + 8190, 2), b"ab")
+        self.assertEqual(guest.read(SOUND_PAGE + MIC_OFFSET, 2), b"cd")
+
+    def test_speaker_wrap_and_underrun(self):
+        guest = FakeSoundGuest()
+        ring = AudioRing(guest)
+        guest.put(SOUND_PAGE + 5 * 4, 8191)
+        self.assertEqual(ring.playback(1), bytes(4))
+        guest.write(SOUND_PAGE + SPEAKER_OFFSET + 8191 * 4, b"abcd")
+        guest.write(SOUND_PAGE + SPEAKER_OFFSET, b"efgh")
+        guest.put(SOUND_PAGE + 5 * 4, 8193)
+        self.assertEqual(ring.playback(3), b"abcdefgh" + bytes(4))
+        self.assertEqual(ring.playback(1), bytes(4))
 
 
 if __name__ == "__main__":

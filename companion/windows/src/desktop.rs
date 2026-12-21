@@ -79,6 +79,7 @@ struct Desktop {
     page: Page,
     profile: ViewProfile,
     local_models: Vec<String>,
+    enable_voice: bool,
     selected_model: String,
     emulator: Option<std::process::Child>,
     status: String,
@@ -155,6 +156,7 @@ impl Desktop {
             page: Page::Connection,
             profile,
             local_models: Vec::new(),
+            enable_voice: false,
             selected_model: String::new(),
             emulator: None,
             status,
@@ -242,6 +244,7 @@ impl Desktop {
         }
         let (command_tx, command_rx) = mpsc::channel();
         self.service = Some(command_tx);
+        let enable_voice = self.enable_voice;
         self.start(move |store, profile, tx, cancel| {
             let peer = profile.peer.as_ref().ok_or("Pair a Violet phone first")?;
             let client = Client::connect(profile.identity(), peer);
@@ -254,7 +257,7 @@ impl Desktop {
                     Provider::Codex { workspace }
                 }
             };
-            service::serve_controlled(
+            service::serve_with_voice(
                 client,
                 profile,
                 store,
@@ -267,6 +270,7 @@ impl Desktop {
                         let _ = tx.send(Update::History(turns));
                     }
                 },
+                enable_voice,
             )
         });
         self.page = Page::Chat;
@@ -418,6 +422,13 @@ impl Desktop {
                     "Pending pairing confirmation"
                 })
                 .color(MUTED),
+            );
+            ui.add_enabled(
+                !self.busy,
+                egui::Checkbox::new(
+                    &mut self.enable_voice,
+                    "Enable local speech (English, experimental)",
+                ),
             );
             ui.horizontal(|ui| {
                 if ui

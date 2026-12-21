@@ -29,6 +29,7 @@ sys.path.append(str(ROOT / "tools"))
 import net_relay  # noqa: E402
 import root_key  # noqa: E402
 from emulator_push import push_memory  # noqa: E402
+from emulator_audio import AudioRing, HostAudio
 from windows_qemu import (
     RAM_BASE,
     RAM_SIZE,
@@ -38,6 +39,7 @@ from windows_qemu import (
     SerialTransport,
     StateLock,
     persistent_secret,
+    dpapi,
 )
 
 FRAME_ADDR = 0x79450000
@@ -375,31 +377,50 @@ def provision(cli: Path, args, relay: LocalRelay) -> Emulator:
         raise RuntimeError(
             "Provisioned emulator disk or key is missing; use a new isolated emulator state."
         )
-    guest = Emulator(args.qemu, args.bundle, state, relay.port)
     if (
         existing is not None
         and existing.get("guest") == public
         and existing.get("desktop") == desktop_key
     ):
-        return guest
-    try:
-        guest.wait_frame()
-        window = MemoryWindow(guest.ram, UPLOAD, 0x11000)
-        networks = b"VIOLET LAB".hex().encode() + b" open\n"
-        agent = f"seed {seed.hex()}\nname Violet\npeer {desktop_key}\npeer_name Violet for Windows\npairing {pairing_id.hex()}\nrelay http://agent-relay.violet\n".encode()
-        if not push_memory(window, "data/networks", networks, first_timeout=120):
-            raise RuntimeError("Guest refused virtual Wi-Fi provisioning")
-        if not push_memory(window, "data/agent", agent, first_timeout=120):
-            raise RuntimeError("Guest refused emulator pairing provisioning")
-        # Match the upstream first-boot flow: both guest writes commit before
-        # rebooting. The saved desktop trust is scoped to this emulator alone.
-        time.sleep(2)
-        temporary = marker.with_suffix(".next")
-        temporary.write_text(json.dumps(desired), encoding="utf-8")
-        os.replace(temporary, marker)
-    finally:
-        guest.close()
-    return Emulator(args.qemu, args.bundle, state, relay.port)
+        return Emulator(args.qemu, args.bundle, state, relay.port)
+
+    networks = b"VIOLET LAB".hex().encode() + b" open\n"
+    agent = f"seed {seed.hex()}\nname Violet\npeer {desktop_key}\npeer_name Violet for Windows\npairing {pairing_id.hex()}\nrelay http://agent-relay.violet\n".encode()
+    # A successful RAM mailbox transfer is not proof that the asynchronous
+    # guest filesystem writeback survived shutdown. Validate the persisted
+    # network and pairing by authenticating after each provisioning reboot.
+    for attempt in range(2):
+        guest = Emulator(args.qemu, args.bundle, state, relay.port)
+        try:
+            guest.wait_frame()
+            window = MemoryWindow(guest.ram, UPLOAD, 0x11000)
+            if not push_memory(window, "data/networks", networks, first_timeout=120):
+                raise RuntimeError("Guest refused virtual Wi-Fi provisioning")
+            if not push_memory(window, "data/agent", agent, first_timeout=120):
+                raise RuntimeError("Guest refused emulator pairing provisioning")
+            time.sleep(8)
+        finally:
+            guest.close()
+        guest = Emulator(args.qemu, args.bundle, state, relay.port)
+        try:
+            guest.wait_frame()
+            companion_command(cli, state, "apps", timeout=100)
+            temporary = marker.with_suffix(".next")
+            temporary.write_text(json.dumps(desired), encoding="utf-8")
+            os.replace(temporary, marker)
+            return guest
+        except (RuntimeError, TimeoutError, subprocess.TimeoutExpired):
+            guest.close()
+            if attempt == 1:
+                raise
+            print(
+                "Guest provisioning verification failed; retrying the isolated emulator identity.",
+                flush=True,
+            )
+        except BaseException:
+            guest.close()
+            raise
+    raise AssertionError("Unreachable provisioning state")
 
 
 def view(emulator: Emulator):
@@ -414,6 +435,31 @@ def view(emulator: Emulator):
         root, width=width, height=height, background="#130f1e", highlightthickness=0
     )
     canvas.pack(fill="both", expand=True)
+    audio = None
+    audio_on = tk.BooleanVar(value=False)
+    audio_status = tk.StringVar(value="")
+
+    def toggle_audio():
+        nonlocal audio
+        if audio_on.get():
+            try:
+                audio = HostAudio(AudioRing(emulator.ram))
+                audio_status.set("Audio enabled; microphone follows phone")
+            except Exception as error:
+                audio_on.set(False)
+                audio_status.set(f"Audio unavailable: {error}")
+        elif audio is not None:
+            audio.close()
+            audio = None
+            audio_status.set("")
+
+    tk.Checkbutton(
+        root,
+        text="Enable host microphone and speaker",
+        variable=audio_on,
+        command=toggle_audio,
+    ).pack()
+    tk.Label(root, textvariable=audio_status, wraplength=width).pack()
     previous = None
     photo = None
     held = False
@@ -421,6 +467,13 @@ def view(emulator: Emulator):
 
     def update():
         nonlocal previous, photo
+        if audio is not None:
+            try:
+                audio.update()
+            except Exception as error:
+                audio_on.set(False)
+                toggle_audio()
+                audio_status.set(f"Audio unavailable: {error}")
         try:
             seq = emulator.ram.word(FRAME_ADDR + FRAME_BYTES + 12)
             if seq != previous or photo is None:
@@ -453,7 +506,11 @@ def view(emulator: Emulator):
     root.bind("<FocusOut>", release)
     root.resizable(False, False)
     root.after(0, update)
-    root.mainloop()
+    try:
+        root.mainloop()
+    finally:
+        if audio is not None:
+            audio.close()
 
 
 def wait_color(guest: Emulator, color: tuple[int, int, int], timeout: float = 60):
@@ -492,6 +549,109 @@ def exercise_app(guest: Emulator, state: Path):
         ]
         print("Guest diagnostics: " + "\n".join(relevant[-15:]), flush=True)
         raise
+
+
+def synthetic_voice_turn(
+    guest: Emulator, cli: Path, state: Path, model: str | None = None
+):
+    """Inject a known waveform in the real guest mic and verify its reply."""
+    voice_python = CACHE.parent / "voice-runtime/Scripts/python.exe"
+    if not voice_python.is_file():
+        raise RuntimeError("Run prepare_voice.py before voice acceptance")
+    # Use the same real local speech synthesizer, then resample to the phone's
+    # microphone rate. The fixture never accesses physical audio devices.
+    waveform = subprocess.check_output(
+        [
+            str(voice_python),
+            "-B",
+            "-c",
+            "import sys; from voice_worker import synthesize; import numpy as np; "
+            "x=np.frombuffer(synthesize('Violet voice test'),dtype='<i2'); "
+            "sys.stdout.buffer.write(np.interp(np.arange(0,len(x),1.5),np.arange(len(x)),x).astype('<i2').tobytes())",
+        ],
+        cwd=Path(__file__).resolve().parent,
+        timeout=60,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    profile_file = state / "companion-profile/profile.dpapi"
+
+    def turns():
+        return json.loads(dpapi(profile_file.read_bytes(), False))["chat"]["turns"]
+
+    existing = {turn["id"] for turn in turns()}
+    companion_command(cli, state, "open", "agent", timeout=100)
+    ring = AudioRing(guest.ram)
+    provider = ["--ollama", model] if model else ["--echo-test"]
+    with (state / "voice-service.log").open("wb") as log:
+        service = subprocess.Popen(
+            [
+                str(cli),
+                "--profile",
+                str(state / "companion-profile"),
+                "serve",
+                *provider,
+                "--voice",
+            ],
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        try:
+            time.sleep(7)
+            if not ring.wants_mic():
+                guest.touch(650, 1520, True)
+                time.sleep(0.2)
+                guest.touch(0, 0, False)
+            deadline = time.monotonic() + 30
+            while not ring.wants_mic():
+                if service.poll() is not None or time.monotonic() > deadline:
+                    raise TimeoutError("The guest did not activate its microphone")
+                time.sleep(0.2)
+            # Lead and trailing silence are samples, delivered at the guest rate.
+            samples = bytes(16000) + waveform + bytes(64000)
+            next_tick = time.monotonic()
+            for offset in range(0, len(samples), 640):
+                ring.capture(samples[offset : offset + 640])
+                next_tick += 0.02
+                time.sleep(max(0, next_tick - time.monotonic()))
+            deadline = time.monotonic() + 90
+            matched = False
+            heard = False
+            while time.monotonic() < deadline:
+                if service.poll() is not None:
+                    raise RuntimeError(
+                        "Voice companion stopped; check voice-service.log"
+                    )
+                for turn in turns():
+                    if (
+                        turn["id"] not in existing
+                        and "voice test" in turn["text"].lower()
+                    ):
+                        outcome = turn["outcome"]
+                        if isinstance(outcome, dict) and "Done" in outcome:
+                            matched = True
+                words = ring.controls()
+                if matched and words[10] > 200 and words[11] > 24000 and words[3] & 1:
+                    heard = True
+                completed = (
+                    b"Voice reply played." in (state / "voice-service.log").read_bytes()
+                )
+                if matched and heard and completed:
+                    break
+                time.sleep(0.2)
+            if not (matched and heard and completed):
+                raise TimeoutError(
+                    "Voice acceptance did not verify both the transcript and speaker output"
+                )
+            print(
+                "Real guest voice acceptance passed: recognized speech, completed AI turn, and acknowledged guest speaker PCM.",
+                flush=True,
+            )
+            _, frame = guest.frame()
+            frame.save(state / "agent-voice.png")
+        finally:
+            service.terminate()
+            service.wait(timeout=10)
 
 
 def main():
@@ -539,6 +699,11 @@ def main():
         "--acceptance",
         action="store_true",
         help="Install and exercise an actual guest display/touch app and chat session",
+    )
+    parser.add_argument(
+        "--voice-acceptance",
+        action="store_true",
+        help="Exercise speech in the actual guest using synthetic microphone audio",
     )
     parser.add_argument(
         "--local-model",
@@ -655,6 +820,8 @@ def main():
                     _, frame = guest.frame()
                     frame.save(args.state / "agent-local.png")
                     print("Real guest local Ollama chat passed.", flush=True)
+                if args.voice_acceptance:
+                    synthetic_voice_turn(guest, args.cli, args.state, args.local_model)
                 if args.launch_companion:
                     desktop = args.cli.with_name("violet-desktop.exe")
                     subprocess.Popen(

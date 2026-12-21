@@ -11,6 +11,9 @@ pub mod install;
 pub mod pairing;
 pub mod profile;
 pub mod service;
+pub mod voice;
+#[path = "../../../apps/open/agent/src/voice_codec.rs"]
+mod voice_codec;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub type Result<T> = std::result::Result<T, Error>;

@@ -11,7 +11,7 @@ use violet_windows_companion::{
 };
 
 fn help() {
-    println!("Violet Agent for Windows — development CLI\n\n  pair [--relay URL]         Show a QR for the phone to scan\n  pair-code                  Read the phone's invitation from standard input\n  status                     Show the saved phone\n  serve --codex              Enable typed chat via signed-in Codex (cloud)\n  serve --echo-test          Test typed chat locally\n  serve --ollama MODEL       Use an installed local Ollama model\n  models                     List installed Ollama models\n  apps                       List installed phone apps\n  open NAME                  Launch an app on the phone\n  chat-once --echo-test TEXT   Send one local test conversation turn\n  install NAME TITLE FILE    Install a compatible packaged Violet app\n  unpair                     Send unpair to the connected phone\n  forget                     Remove local pairing (unpair the phone separately)\n\nOptional: --profile DIRECTORY before the command.");
+    println!("Violet Agent for Windows — development CLI\n\n  pair [--relay URL]         Show a QR for the phone to scan\n  pair-code                  Read the phone's invitation from standard input\n  status                     Show the saved phone\n  serve --codex              Enable typed chat via signed-in Codex (cloud)\n  serve --echo-test          Test typed chat locally\n  serve --ollama MODEL       Use an installed local Ollama model\n  models                     List installed Ollama models\n  apps                       List installed phone apps\n  open NAME                  Launch an app on the phone\n  chat-once --echo-test TEXT   Send one local test conversation turn\n  install NAME TITLE FILE    Install a compatible packaged Violet app\n  unpair                     Send unpair to the connected phone\n  forget                     Remove local pairing (unpair the phone separately)\n\nOptional: --profile DIRECTORY before the command. Add --voice after a serve provider to enable experimental local speech.");
 }
 
 fn connect(profile: &mut Profile, store: &Store) -> Result<(Client, serde_json::Value)> {
@@ -151,6 +151,10 @@ fn run() -> Result<()> {
             }
         }
         "serve" => {
+            let enable_voice = args.last().is_some_and(|arg| arg == "--voice");
+            if enable_voice {
+                args.pop();
+            }
             let provider = match &args[1..] {
                 [flag] if flag == "--codex" => {
                     let workspace = store.root().join("assistant-workspace");
@@ -174,7 +178,20 @@ fn run() -> Result<()> {
             };
             let phone = profile.peer.as_ref().ok_or("Pair a phone first")?;
             let client = Client::connect(profile.identity(), phone);
-            return service::serve(client, &mut profile, &store, provider);
+            return service::serve_with_voice(
+                client,
+                &mut profile,
+                &store,
+                provider,
+                &std::sync::atomic::AtomicBool::new(false),
+                None,
+                |event| {
+                    if let service::ServiceUpdate::Status { text, .. } = event {
+                        println!("{text}");
+                    }
+                },
+                enable_voice,
+            );
         }
         "apps" => {
             let (mut client, _) = connect(&mut profile, &store)?;

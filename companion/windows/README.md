@@ -47,15 +47,23 @@ python -B companion/windows/emulator.py --state companion/windows/target/accepta
 
 Start Ollama locally and have at least one model installed. Select it from the desktop provider menu or use `serve --ollama MODEL`. The companion connects only to the loopback Ollama API and does not download models. The emulator acceptance run also supports `--local-model MODEL` to exercise a local model through the real guest.
 
-## Offline speech development
+## Local voice (experimental)
 
-The speech engine currently provides local English transcription (CPU int8 Whisper) and Windows speech synthesis. Prepare its isolated Python environment and run a synthetic speech round-trip:
+Prepare the isolated English Whisper runtime and Windows speech synthesizer once:
 
 ```powershell
 python -B companion/windows/prepare_voice.py
 ```
 
-This downloads the English base model once. To repeat the test offline, run `companion/windows/target/voice-runtime/Scripts/python.exe -B companion/windows/voice_worker.py --self-test`. The speech engines communicate through a bounded binary pipe and keep audio in memory. Handset microphone and speaker streaming integration is still under development.
+In the desktop companion, enable **local speech** before starting a provider. In the emulator viewer, enable its host microphone and speaker, then start a voice conversation on the virtual handset. The microphone opens only when the guest asks for capture. The CLI equivalent is `serve --ollama MODEL --voice` or `serve --echo-test --voice`. Recognition and synthesis run locally. The selected AI provider determines where conversation text is processed.
+
+Run a synthetic voice round-trip on the real guest without physical audio devices:
+
+```powershell
+python -B companion/windows/emulator.py --state companion/windows/target/voice-acceptance --voice-acceptance --screenshot companion/windows/target/voice-acceptance.png
+```
+
+Speech uses the handset's existing encrypted PCM/µ-law stream, endpointing, and acknowledged playback. The first implementation is English and half-duplex, with a 20-second utterance limit. Interrupt using the phone's stop control. Full-duplex barge-in, voice dictation, physical-device audio and live microphone acceptance remain to be verified or implemented.
 
 ## Build a Python app on Windows
 
@@ -100,7 +108,7 @@ See the repository's [contribution guide](../../CONTRIBUTING.md) and [Violet Age
 ## Remaining work
 
 - Real handset pairing and app-install acceptance, including phones with the currently shipped firmware.
-- Direct UDP transport, app-invoked model requests, production voice recognition and speech synthesis.
+- Direct UDP transport, app-invoked model requests, full-duplex voice, dictation and production speech acceptance.
 - Automatic Python runtime provisioning, native app toolchain and agent-driven app building.
 - Automatic upgrades, signed Windows installer and broader Mac feature parity.
 

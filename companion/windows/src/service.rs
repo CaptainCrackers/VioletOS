@@ -2,7 +2,9 @@ use crate::{
     chat::{self, Outcome},
     client::{Client, Event},
     profile::{Profile, Store},
-    secure, Result,
+    secure,
+    voice::{Update as VoiceUpdate, Voice},
+    Result,
 };
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -283,6 +285,20 @@ pub fn serve(
 }
 
 pub fn serve_controlled(
+    client: Client,
+    profile: &mut Profile,
+    store: &Store,
+    provider: Provider,
+    cancel: &AtomicBool,
+    commands: Option<&mpsc::Receiver<ServiceCommand>>,
+    notify: impl FnMut(ServiceUpdate),
+) -> Result<()> {
+    serve_with_voice(
+        client, profile, store, provider, cancel, commands, notify, false,
+    )
+}
+
+pub fn serve_with_voice(
     mut client: Client,
     profile: &mut Profile,
     store: &Store,
@@ -290,7 +306,9 @@ pub fn serve_controlled(
     cancel: &AtomicBool,
     commands: Option<&mpsc::Receiver<ServiceCommand>>,
     mut notify: impl FnMut(ServiceUpdate),
+    enable_voice: bool,
 ) -> Result<()> {
+    let mut voice = enable_voice.then(Voice::start).transpose()?;
     if profile.chat.recover() {
         store.save(profile)?;
     }
@@ -318,13 +336,26 @@ pub fn serve_controlled(
             return Ok(());
         }
         match client.poll(Duration::from_millis(100))? {
-            Event::Disconnected => notify(ServiceUpdate::Status {
-                text: "Phone disconnected; waiting for reconnect.".into(),
-                online: false,
-            }),
+            Event::Disconnected => {
+                if let Some(voice) = voice.as_mut() {
+                    voice.hello(false, false);
+                }
+                notify(ServiceUpdate::Status {
+                    text: "Phone disconnected; waiting for reconnect.".into(),
+                    online: false,
+                });
+            }
+            Event::Audio(record) => {
+                if let Some(voice) = voice.as_mut() {
+                    voice.microphone(&record, worker.is_some())?;
+                }
+            }
             Event::Idle => {}
             Event::Json(packet) => match packet["t"].as_str().unwrap_or("") {
                 "hello" => {
+                    if let Some(voice) = voice.as_mut() {
+                        voice.hello(packet["listening"] == true, packet["speech_mulaw"] == true);
+                    }
                     let phone_scope = packet["conversation_id"].as_str().unwrap_or("");
                     if profile.chat.scope.is_empty() || packet["reset_pending"] == true {
                         let previous = profile.chat.scope.clone();
@@ -367,6 +398,16 @@ pub fn serve_controlled(
                     });
                     notify(ServiceUpdate::History(recent_history(profile)));
                 }
+                "mic" => {
+                    if let Some(voice) = voice.as_mut() {
+                        voice.mic_gate(&packet, worker.is_some())?;
+                    }
+                }
+                "audio_report" => {
+                    if let Some(voice) = voice.as_mut() {
+                        voice.report(&packet);
+                    }
+                }
                 "direct" => {
                     if packet["down"].is_null() {
                         client.send(&json!({"t":"direct","down":"Windows uses the relay path"}))?;
@@ -390,6 +431,10 @@ pub fn serve_controlled(
                     }
                 }
                 "new_conversation" => {
+                    if let Some(voice) = voice.as_mut() {
+                        voice.reset();
+                        client.send(&json!({"t":"audio","ctl":{"type":"stop"}}))?;
+                    }
                     let scope = packet["conversation_id"].as_str().unwrap_or("");
                     let previous = profile.chat.scope.clone();
                     match profile.chat.reset(scope) {
@@ -424,6 +469,11 @@ pub fn serve_controlled(
                     client.send(&reply)?;
                 }
                 "stop" => {
+                    if let Some(voice) = voice.as_mut() {
+                        voice.reset();
+                        client.send(&json!({"t":"audio","ctl":{"type":"stop"}}))?;
+                        client.send(&chat::state(&profile.chat.scope, "listening"))?;
+                    }
                     if let Some(active) = worker.as_ref() {
                         active.store(true, Ordering::Relaxed);
                     }
@@ -471,6 +521,10 @@ pub fn serve_controlled(
                         }
                     }
                     ServiceCommand::NewConversation => {
+                        if let Some(voice) = voice.as_mut() {
+                            voice.reset();
+                            client.send(&json!({"t":"audio","ctl":{"type":"stop"}}))?;
+                        }
                         let scope = secure::hex(&secure::random::<16>());
                         profile
                             .chat
@@ -488,14 +542,70 @@ pub fn serve_controlled(
         }
         while let Ok((scope, id, outcome)) = done_rx.try_recv() {
             worker = None;
+            let reply = match &outcome {
+                Outcome::Done(text) => Some(text.clone()),
+                _ => None,
+            };
             if profile.chat.finish(&scope, &id, outcome) {
                 store.save(profile)?;
                 notify(ServiceUpdate::History(recent_history(profile)));
                 send_if_ready(&mut client, profile.chat.responses(&id))?;
-                send_if_ready(&mut client, [chat::state(&scope, "listening")])?;
+                let speaking = if let Some(voice) = voice.as_mut() {
+                    voice.complete_turn(&id, reply.as_deref())?
+                } else {
+                    false
+                };
+                send_if_ready(
+                    &mut client,
+                    [chat::state(
+                        &scope,
+                        if speaking { "speaking" } else { "listening" },
+                    )],
+                )?;
             }
         }
-        if client.ready() && worker.is_none() {
+        if client.ready() {
+            if let Some(voice) = voice.as_mut() {
+                match voice.tick(&mut client)? {
+                    Some(VoiceUpdate::Transcript(text)) => {
+                        let scope = profile.chat.scope.clone();
+                        let id = secure::hex(&secure::random::<16>());
+                        match profile.chat.accept(&scope, &id, &text) {
+                            Ok(()) => {
+                                store.save(profile)?;
+                                voice.set_turn(id.clone());
+                                client.send(&json!({"t":"transcript","conversation_id":scope,"message_id":id,"who":"user","text":text,"final":true}))?;
+                                notify(ServiceUpdate::History(recent_history(profile)));
+                            }
+                            Err(error) => notify(ServiceUpdate::Status {
+                                text: error.into(),
+                                online: true,
+                            }),
+                        }
+                    }
+                    Some(VoiceUpdate::NoSpeech) => {
+                        client.send(&chat::state(&profile.chat.scope, "listening"))?
+                    }
+                    Some(VoiceUpdate::PlaybackComplete) => {
+                        client.send(&chat::state(&profile.chat.scope, "listening"))?;
+                        notify(ServiceUpdate::Status {
+                            text: "Voice reply played.".into(),
+                            online: true,
+                        });
+                    }
+                    Some(VoiceUpdate::Error(error)) => {
+                        notify(ServiceUpdate::Status {
+                            text: error,
+                            online: true,
+                        });
+                        client.send(&chat::state(&profile.chat.scope, "listening"))?;
+                    }
+                    None => {}
+                }
+            }
+        }
+        if client.ready() && worker.is_none() && !voice.as_ref().is_some_and(Voice::blocks_dispatch)
+        {
             if let Some(turn) = profile.chat.dispatch() {
                 store.save(profile)?;
                 notify(ServiceUpdate::History(recent_history(profile)));

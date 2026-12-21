@@ -24,6 +24,7 @@ impl Room {
 pub enum Event {
     Disconnected,
     Json(Value),
+    Audio(Vec<u8>),
     Idle,
 }
 
@@ -121,6 +122,9 @@ impl Client {
                 let Some(plain) = self.session.as_mut().and_then(|s| s.open(&bytes)) else {
                     return Ok(Event::Idle);
                 };
+                if self.ready && matches!(plain.first(), Some(0x20 | 0x22 | 0x23)) {
+                    return Ok(Event::Audio(plain));
+                }
                 let Some(body) = plain.strip_prefix(&[0x10]) else {
                     return Ok(Event::Idle);
                 };

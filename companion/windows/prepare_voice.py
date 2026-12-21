@@ -4,9 +4,10 @@ from pathlib import Path
 import subprocess
 import venv
 
+from voice_worker import MODEL_DIR, MODEL_HASHES, MODEL_REVISION, verified_model
+
 ROOT = Path(__file__).resolve().parent
 RUNTIME = ROOT / "target" / "voice-runtime"
-MODEL = ROOT / "target" / "voice-model"
 
 
 def main():
@@ -24,18 +25,22 @@ def main():
         ],
         check=True,
     )
-    if not (MODEL / "model.bin").is_file():
+    if not verified_model():
         subprocess.run(
             [
                 str(python),
                 "-c",
-                "from faster_whisper.utils import download_model; import sys; download_model('base.en', output_dir=sys.argv[1])",
-                str(MODEL),
+                "from huggingface_hub import snapshot_download; import sys; snapshot_download('Systran/faster-whisper-base.en', local_dir=sys.argv[1], revision=sys.argv[2], allow_patterns=sys.argv[3:], force_download=True)",
+                str(MODEL_DIR),
+                MODEL_REVISION,
+                *MODEL_HASHES,
             ],
             check=True,
         )
+    if not verified_model():
+        raise ValueError("Downloaded Whisper artifacts failed checksum verification")
     subprocess.run(
-        [str(python), str(ROOT / "voice_worker.py"), "--self-test"], check=True
+        [str(python), "-B", str(ROOT / "voice_worker.py"), "--self-test"], check=True
     )
 
 

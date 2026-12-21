@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -13,6 +14,25 @@ SPEECH_RATE = 24000
 MAX_MIC_SAMPLES = SAMPLE_RATE * 20
 ROOT = Path(__file__).resolve().parent
 MODEL_DIR = ROOT / "target" / "voice-model"
+MODEL_REVISION = "3d3d5dee26484f91867d81cb899cfcf72b96be6c"
+MODEL_HASHES = {
+    "config.json": "f3bc3821e9fc76a27bae538e11ae5b677dcdd352b4600429ce7951d398569aeb",
+    "model.bin": "2a166925539a16005f14ff328359f9b9adb9dc4fb631bb3b227526862e93e2ef",
+    "tokenizer.json": "929c5252409436dce1b38a75d1abbcb5e132d170d8e324e4e04ed915fa2d22df",
+    "vocabulary.txt": "ff77588746d3a2595d32ab5b69ffd7b95ce2441ac57533cb66fc3eb575a115cf",
+}
+
+
+def verified_model(path: Path = MODEL_DIR) -> bool:
+    for name, expected in MODEL_HASHES.items():
+        artifact = path / name
+        if not artifact.is_file():
+            return False
+        with artifact.open("rb") as source:
+            if hashlib.file_digest(source, "sha256").hexdigest() != expected:
+                return False
+    return True
+
 
 # The input is UTF-8 on stdin; no conversational text enters a command string.
 SAPI_SCRIPT = r"""
@@ -64,8 +84,10 @@ class Recognizer:
     def __init__(self, model_path: Path = MODEL_DIR):
         from faster_whisper import WhisperModel
 
-        if not (model_path / "model.bin").is_file():
-            raise FileNotFoundError("Run prepare_voice.py before starting local speech")
+        if not verified_model(model_path):
+            raise ValueError(
+                "Whisper model missing or checksum mismatch; run prepare_voice.py"
+            )
         self.model = WhisperModel(
             str(model_path), device="cpu", compute_type="int8", local_files_only=True
         )
