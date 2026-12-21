@@ -168,6 +168,17 @@ fn classic_audio_needs_confirmation_and_encryption_then_an_acknowledged_start() 
     encrypt(&mut host);
     stream(&mut host);
     assert!(host.ask.is_none());
+    acl(&mut host, 0x40, &[0x60, avdtp::SUSPEND, 4]);
+    assert!(!host.audio_active());
+    host.out.clear();
+    acl(&mut host, 0x42, &[0x70, 0x11, 0x0e, 0, 0x48, 0x7c, 0x44, 0]);
+    assert_eq!(host.audio_key(), None, "Play waits for the private route");
+    let restart = host.out.iter().find(|p| p[7] == 0x40 && p[10] == avdtp::START).unwrap()[9];
+    host.out.clear();
+    acl(&mut host, 0x40, &[restart | 2, avdtp::START]);
+    assert!(host.audio_active());
+    assert_eq!(host.audio_key(), Some(0x44));
+    assert_eq!(host.audio_key(), None);
     host.line_in(0, "audio disconnect", 200);
     command(&mut host, 0x406, &[]);
     event(&mut host, 5, &[0, 33, 0, 0x16]);

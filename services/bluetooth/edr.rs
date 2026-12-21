@@ -45,6 +45,7 @@ struct Connection {
     authenticated: bool,
     source: Option<Box<Source>>,
     selected: bool,
+    resume_play: bool,
     rx: Vec<u8>,
     need: usize,
 }
@@ -279,7 +280,7 @@ impl Host {
         self.audio.link = Some(Connection {
             addr, name, handle: None, deadline: self.now + CONNECT_MS, bonded: bond.is_some(),
             io: None, confirmed: false, new_key: None, authenticated: false,
-            source: None, selected: true, rx: Vec::new(), need: 0,
+            source: None, selected: true, resume_play: false, rx: Vec::new(), need: 0,
         });
         self.announce("connecting", addr);
         let mut params = addr.b.to_vec();
@@ -557,12 +558,31 @@ impl Host {
         let ready = src.ready;
         src.receive(le16(&pdu, 2), &pdu[4..]);
         let addr = link.addr;
+        // A sink can suspend the media transport separately from AVRCP.
+        // Hold a new Play until Start is accepted. Never send that Play
+        // to the speaker, or restart on a reconnect without a new press.
+        if !ready && !src.ready && !src.failed && link.selected {
+            for key in &src.controls {
+                match *key {
+                    0x44 => link.resume_play = true,
+                    0x46 => link.resume_play = false,
+                    _ => {}
+                }
+            }
+            if link.resume_play && link.deadline == u64::MAX {
+                link.deadline = self.now + CONNECT_MS;
+                src.resume();
+            }
+        }
         if !link.selected || !src.ready {
             src.controls.clear();
             src.remote_volume = None;
         }
         if src.ready && !ready {
             link.deadline = u64::MAX;
+            if core::mem::take(&mut link.resume_play) && link.selected {
+                src.controls.push(0x44);
+            }
             let selected = link.selected;
             self.announce("connected", addr);
             if selected {
@@ -572,6 +592,7 @@ impl Host {
                 self.announce("speaker", addr);
             }
         } else if ready && !src.ready && !src.failed && link.selected {
+            src.deselect();
             self.announce("connected", addr);
         }
         self.audio_flush();
