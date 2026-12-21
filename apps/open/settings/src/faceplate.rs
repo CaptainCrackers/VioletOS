@@ -590,7 +590,7 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
                 Part::Slider { key: "brightness", glyph: "sun" },
                 rows(None, vec![
                     switch("Dark appearance", None, "appearance", "dark", "light"),
-                    switch("Raise to Wake", Some("Lift to view the lock screen. Passcode required."), "raise", "on", "off"),
+                    switch("Raise to Wake", Some("Requires a passcode"), "raise", "on", "off"),
                 ]),
             ];
             if !studio::on() {
