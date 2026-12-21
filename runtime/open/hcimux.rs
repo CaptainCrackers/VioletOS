@@ -14,7 +14,10 @@
 //!   initiator whose create the controller accepted, for a central link; the
 //!   legacy advertiser while it advertises, or the owner of the extended set
 //!   that LE Advertising Set Terminated names, for a peripheral one. A link no
-//!   client can be shown to own is disconnected. ACL data and handle events go
+//!   client can be shown to own is disconnected. The AArch64 host's
+//!   outgoing BR/EDR ACL link is matched by BD_ADDR, separately from the
+//!   LE initiator. Its pairing events (including link keys) are private.
+//!   ACL data and handle events go
 //!   only to the owner; ACL to a handle a client does not own is refused, and
 //!   so is a command naming one (status 0x02).
 //! - The controller's ACL buffers are counted here: clients' packets wait until
@@ -69,6 +72,11 @@ const LE_SET_EVENT_MASK: u16 = 0x2001;
 const LE_READ_BUFFER_SIZE: u16 = 0x2002;
 const READ_BUFFER_SIZE: u16 = 0x1005;
 const DISCONNECT: u16 = 0x0406;
+const BR_CREATE: u16 = 0x0405;
+const BR_CANCEL: u16 = 0x0408;
+const AUTHENTICATE: u16 = 0x0411;
+const ENCRYPT: u16 = 0x0413;
+const CLASSIC: bool = cfg!(target_pointer_width = "64");
 const RANDOM_ADDRESS: u16 = 0x2005;
 const ADV_PARAMS: u16 = 0x2006;
 const ADV_ENABLE: u16 = 0x200a;
@@ -92,7 +100,7 @@ const ON_HANDLE: &[u16] = &[
     0x2030, 0x2032,
 ];
 /// Commands the controller answers with Command Status, not Complete.
-const STATUS_STYLE: &[u16] = &[DISCONNECT, 0x041d, 0x2013, 0x2016, 0x2019, 0x2032, CREATE_CONNECTION, EXT_CREATE_CONNECTION];
+const STATUS_STYLE: &[u16] = &[DISCONNECT, BR_CREATE, AUTHENTICATE, ENCRYPT, 0x041d, 0x2013, 0x2016, 0x2019, 0x2032, CREATE_CONNECTION, EXT_CREATE_CONNECTION];
 /// Legacy advertising: one client's.
 const ADVERTISER: &[u16] = &[ADV_PARAMS, 0x2008, 0x2009, ADV_ENABLE];
 /// Extended advertising commands naming one set (first parameter).
@@ -171,6 +179,8 @@ struct Link {
     owner: u8,
     /// ACL packets of this link in the controller's buffers.
     sent: u16,
+    /// BR/EDR only. Pairing events name an address instead of a handle.
+    peer: Option<[u8; 6]>,
 }
 
 pub struct Mux {
@@ -189,6 +199,12 @@ pub struct Mux {
     waiting: Vec<(u16, u64, Vec<u8>)>,
     /// Free controller ACL buffers, once known.
     free: Option<u16>,
+    /// LE Read Buffer Size reports zero packets when it shares the
+    /// classic buffers, otherwise the two credit counts are independent.
+    separate: bool,
+    br_free: Option<u16>,
+    /// Outgoing BR/EDR ACL request accepted by the controller.
+    paging: Option<(u8, [u8; 6])>,
     /// The legacy advertiser; `adv_held` once the controller took one of its commands.
     adv_owner: Option<u8>,
     adv_held: bool,
@@ -237,6 +253,9 @@ impl Mux {
             links: Vec::new(),
             waiting: Vec::new(),
             free: None,
+            separate: false,
+            br_free: None,
+            paging: None,
             adv_owner: None,
             adv_held: false,
             adv_on: false,
@@ -341,6 +360,7 @@ impl Mux {
             && self.sets.is_empty()
             && !self.scan_on
             && self.initiator.is_none()
+            && self.paging.is_none()
             && self.links.is_empty()
             && !self.clients.iter().flatten().any(|c| c.scanning)
             && !self.commands.iter().map(|q| &q.1).chain(self.flight.iter().map(|f| &f.1)).any(|p| family(le16(p, 1)) == old)
@@ -396,6 +416,20 @@ impl Mux {
                 let m = self.union(op == LE_SET_EVENT_MASK);
                 self.queue(c, command(op, &m.to_le_bytes()), now);
                 return Ok(());
+            }
+            BR_CREATE | BR_CANCEL | AUTHENTICATE | ENCRYPT | 0x040b..=0x040e | 0x042b..=0x0430 | 0x0433 | 0x0434 if CLASSIC => {
+                // The Bluetooth service alone owns the classic audio link.
+                // A raw HCI client cannot reply to the trusted UI's prompt.
+                if !system || self.client(c).unwrap().pid != 0 {
+                    return refuse(self, DISALLOWED);
+                }
+                match op {
+                    BR_CREATE if params.len() != 13 || self.paging.is_some() => return refuse(self, DISALLOWED),
+                    BR_CANCEL if !self.paging.is_some_and(|(o, addr)| o == c && params == addr) => return refuse(self, UNKNOWN_CONNECTION),
+                    AUTHENTICATE | ENCRYPT if !self.links.iter().any(|l| l.owner == c && l.peer.is_some() && l.handle == le16(params, 0)) =>
+                        return refuse(self, UNKNOWN_CONNECTION),
+                    _ => {}
+                }
             }
             _ if PASS.contains(&op) => {}
             _ if ON_HANDLE.contains(&op) => {
@@ -532,15 +566,28 @@ impl Mux {
         self.flight = Some((c, p, now + COMMAND_MS));
     }
 
-    /// Sends waiting ACL while the controller has buffers.
+    fn credit(&mut self, classic: bool, n: u16) {
+        let pool = if CLASSIC && self.separate && classic { &mut self.br_free } else { &mut self.free };
+        *pool = pool.map(|free| free.saturating_add(n));
+    }
+
+    /// FIFO per pool. A stalled headset must not block a keyboard on a
+    /// controller with independent LE buffers (Core Vol 4, Part E §4.1).
     fn flush(&mut self) {
-        while let (Some(free @ 1..), Some((_, p))) = (self.free, self.acl.first()) {
-            let handle = le16(p, 1) & 0xfff;
-            let (_, p) = self.acl.remove(0);
-            if let Some(l) = self.links.iter_mut().find(|l| l.handle == handle) {
+        let mut i = 0;
+        while i < self.acl.len() {
+            let handle = le16(&self.acl[i].1, 1) & 0xfff;
+            let Some(l) = self.links.iter_mut().find(|l| l.handle == handle) else {
+                self.acl.remove(i);
+                continue;
+            };
+            let pool = if CLASSIC && self.separate && l.peer.is_some() { &mut self.br_free } else { &mut self.free };
+            if let Some(free @ 1..) = *pool {
+                *pool = Some(free - 1);
                 l.sent += 1;
-                self.free = Some(free - 1);
-                self.out.push(p);
+                self.out.push(self.acl.remove(i).1);
+            } else {
+                i += 1;
             }
         }
     }
@@ -583,6 +630,12 @@ impl Mux {
         }
         if self.scan_on && !self.clients.iter().flatten().any(|s| s.scanning) {
             self.internal(SCAN_ENABLE, &[0, 0], now);
+        }
+        if CLASSIC {
+            if let Some((_, addr)) = self.paging.filter(|p| p.0 == c) {
+                self.paging = None;
+                self.internal(BR_CANCEL, &addr, now);
+            }
         }
         if self.initiator == Some(c) {
             if self.init_live || creating {
@@ -627,6 +680,9 @@ impl Mux {
         self.stale.clear();
         self.waiting.clear();
         self.free = None;
+        self.paging = None;
+        self.br_free = None;
+        self.separate = false;
         self.adv_owner = None;
         self.adv_held = false;
         self.adv_on = false;
@@ -785,16 +841,46 @@ impl Mux {
                     self.next(now);
                 }
             }
+            // BR/EDR Connection Complete: status, handle, address, link type,
+            // encryption. An unrelated completion must not claim the page.
+            0x03 if CLASSIC && e.len() == 11 => {
+                let h = le16(e, 1) & 0xfff;
+                let addr: [u8; 6] = e[3..9].try_into().unwrap();
+                let owner = if self.paging.is_some_and(|(_, a)| a == addr) && (e[0] != 0 || e[9] == 1) {
+                    self.paging.take().unwrap().0
+                } else {
+                    NOBODY
+                };
+                if e[0] == 0 && self.owner(h).is_none() {
+                    self.links.push(Link { handle: h, owner, sent: 0, peer: Some(addr) });
+                    if owner == NOBODY {
+                        self.let_go(h, now);
+                    }
+                }
+                if owner != NOBODY {
+                    self.deliver(owner, p.to_vec());
+                }
+            }
+            0x06 if CLASSIC && e.len() >= 3 => self.to_owner(le16(e, 1), p),
+            // PIN, link keys, IO capabilities and Secure Simple Pairing.
+            0x16..=0x18 | 0x31..=0x36 if CLASSIC => {
+                let off = usize::from(p[1] == 0x36);
+                if let Some(l) = self.links.iter().find(|l| l.peer.is_some_and(|addr| e.get(off..off + 6) == Some(&addr))) {
+                    self.to_owner(l.handle, p);
+                }
+            }
             0x05 if e.len() >= 4 => {
                 let h = le16(e, 1) & 0xfff;
                 self.to_owner(h, p);
                 if e[0] == 0 {
                     if let Some(i) = self.links.iter().position(|l| l.handle == h) {
                         let l = self.links.remove(i);
-                        self.free = self.free.map(|f| f + l.sent);
+                        self.credit(l.peer.is_some(), l.sent);
+                        self.out.retain(|p| p[0] != 2 || le16(p, 1) & 0xfff != h);
                         self.acl.retain(|q| le16(&q.1, 1) & 0xfff != h);
                     }
                     self.waiting.retain(|w| w.0 != h);
+                    self.flush();
                 }
             }
             // Number Of Completed Packets: each owner hears of its own links, one event each.
@@ -805,8 +891,9 @@ impl Mux {
                     if let Some(l) = self.links.iter_mut().find(|l| l.handle == h) {
                         let n = n.min(l.sent);
                         l.sent -= n;
-                        self.free = self.free.map(|f| f + n);
                         let o = l.owner;
+                        let classic = l.peer.is_some();
+                        self.credit(classic, n);
                         let mut b = Vec::from([1]);
                         b.extend_from_slice(entry);
                         self.deliver(o, event(0x13, &b));
@@ -850,7 +937,7 @@ impl Mux {
                     NOBODY
                 };
                 if status == 0 {
-                    self.links.push(Link { handle: h, owner, sent: 0 });
+                    self.links.push(Link { handle: h, owner, sent: 0, peer: None });
                     if owner == PENDING {
                         self.waiting.push((h, now + COMMAND_MS, p.to_vec()));
                     } else if owner as usize >= CLIENTS {
@@ -898,6 +985,15 @@ impl Mux {
         let params = &cmd[4..];
         let ok = status == 0;
         match op {
+            BR_CREATE if CLASSIC && ok && params.len() == 13 => {
+                let addr: [u8; 6] = params[..6].try_into().unwrap();
+                if c == NOBODY {
+                    self.internal(BR_CANCEL, &addr, now);
+                } else {
+                    self.paging = Some((c, addr));
+                }
+            }
+            BR_CANCEL if CLASSIC => self.paging = None,
             CREATE_CONNECTION | EXT_CREATE_CONNECTION if self.initiator == Some(c) => {
                 if ok {
                     self.init_live = true;
@@ -986,10 +1082,12 @@ impl Mux {
                     self.internal(READ_BUFFER_SIZE, &[], now);
                 } else if self.free.is_none() {
                     self.free = Some(ret[2] as u16);
+                    self.separate = true;
                 }
             }
-            READ_BUFFER_SIZE if ret.len() >= 7 && self.free.is_none() => {
-                self.free = Some(le16(ret, 3).max(1));
+            READ_BUFFER_SIZE if ret.len() >= 7 => {
+                let pool = if CLASSIC && self.separate { &mut self.br_free } else { &mut self.free };
+                pool.get_or_insert(le16(ret, 3).max(1));
             }
             SCAN_PARAMS => self.scan_params = params.to_vec(),
             _ => {}

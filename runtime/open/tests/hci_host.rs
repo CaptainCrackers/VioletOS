@@ -928,3 +928,48 @@ fn a_late_answer_never_reaches_another_app() {
     b.run();
     assert_eq!(b.ctl.commands.len(), sent + 1);
 }
+
+#[test]
+fn a_classic_link_has_an_owner_and_its_own_credits() {
+    let mut b = Bench::new(8);
+    let host = open(&mut b, 0, true);
+    let raw = open(&mut b, 1, true);
+    let app = open(&mut b, 2, false);
+    let addr = [1, 2, 3, 4, 5, 6];
+    let create = cmd(0x0405, &[1, 2, 3, 4, 5, 6, 0x18, 0xcc, 1, 0, 0, 0, 1]);
+    b.write(raw, &create).unwrap();
+    b.write(app, &create).unwrap();
+    for c in [raw, app] {
+        assert_eq!(answers(&mut b, c), [(0x0405, 0x0c)]);
+    }
+    b.write(host, &cmd(0x1005, &[])).unwrap(); // four BR/EDR credits
+    b.write(host, &create).unwrap();
+    b.write(app, &cmd(0x200d, &[0; 25])).unwrap();
+    b.read(host);
+    b.read(app);
+    let conn = ev(3, &[0, 11, 0, 1, 2, 3, 4, 5, 6, 1, 0]);
+    b.from_controller(&conn);
+    b.connect(12, 0, 0);
+    assert_eq!(b.read(host), [conn]);
+    assert_eq!(b.read(app).len(), 1);
+    let key = ev(0x18, &[&addr[..], &[42; 16], &[4]].concat());
+    b.from_controller(&key);
+    assert_eq!(b.read(host), [key]);
+    assert!(b.read(raw).is_empty() && b.read(app).is_empty());
+    assert_eq!(b.write(raw, &acl(11, &[1])), Err(Refusal::Denied));
+    b.write(raw, &cmd(0x042c, &addr)).unwrap();
+    assert_eq!(answers(&mut b, raw), [(0x042c, 0x0c)]);
+    for i in 0..5 {
+        b.write(host, &acl(11, &[i])).unwrap();
+    }
+    assert_eq!(b.ctl.acl.len(), 4);
+    b.write(app, &acl(12, &[9])).unwrap();
+    assert_eq!(b.ctl.acl.last(), Some(&acl(12, &[9])), "LE has its own credits");
+    let done = b.ctl.completed(11, 1);
+    b.from_controller(&done);
+    assert_eq!(b.ctl.acl.last(), Some(&acl(11, &[4])));
+    assert_eq!(b.read(host), [done]);
+    assert!(b.read(app).is_empty());
+    b.from_controller(&ev(0x05, &[0, 11, 0, 8]));
+    assert_eq!(b.write(host, &acl(11, &[5])), Err(Refusal::Denied));
+}
