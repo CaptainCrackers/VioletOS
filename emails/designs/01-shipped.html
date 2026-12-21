@@ -36,9 +36,10 @@ u+.body .gd{background:#000;mix-blend-mode:difference}
 
 @media only screen and (max-width:550px){
  .route p{font-size:14px!important}
+ .route .current p{font-size:17px!important}
+ .route .current p span span span{font-size:13px!important}
  .route p span span span{font-size:12px!important}
  .tracking{font-size:19px!important;letter-spacing:0!important}
- .device{max-width:190px!important}
 
 }
 </style>
@@ -71,13 +72,13 @@ u+.body .gd{background:#000;mix-blend-mode:difference}
 </td></tr>
 
 <!-- Status: same tracker as the delivered email -->
-<tr><td class="px" align="center" style="padding:24px 48px 0">
+<tr><td class="px" align="center" style="padding:19px 48px 0">
   <img src="assets/ink-route-shipped.png" width="504" alt="" style="display:block;margin:0 auto;width:504px;max-width:100%;height:auto;font:400 23px/1.25 'Space Grotesk',Arial,sans-serif;color:#fffdf4">
-  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" class="route" style="table-layout:fixed;text-align:center;font:400 16px/1.4 'Space Grotesk',Helvetica,Arial,sans-serif">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" class="route" style="table-layout:fixed;text-align:center;font:400 16px/24px 'Space Grotesk',Helvetica,Arial,sans-serif">
     <tr>
-      <td width="33%" valign="top" style="text-align:center;padding:0;color:#c9d0ce"><div style="font-size:0;line-height:5px;height:5px">&nbsp;</div><p style="margin:0"><span class="gs" style="display:block"><span class="gd" style="display:block">Ordered<br><span style="font:400 13px/1.6 'Space Grotesk',Helvetica,Arial,sans-serif;color:#c9d0ce">Dec 16</span></span></span></p></td>
-      <td width="34%" valign="top" style="text-align:center;padding:0;color:#ffffff;font-weight:600"><div style="font-size:0;line-height:5px;height:5px">&nbsp;</div><p style="margin:0"><span class="gs" style="display:block"><span class="gd" style="display:block">Shipped<br><span style="font:400 13px/1.6 'Space Grotesk',Helvetica,Arial,sans-serif;color:#ffffff">Dec 18</span></span></span></p></td>
-      <td width="33%" valign="top" style="text-align:center;padding:0;color:#aeb7b5"><div style="font-size:0;line-height:5px;height:5px">&nbsp;</div><p style="margin:0"><span class="gs" style="display:block"><span class="gd" style="display:block">Delivered<br><span style="font:400 13px/1.6 'Space Grotesk',Helvetica,Arial,sans-serif;color:#aeb7b5">Est. Dec 21&ndash;23</span></span></span></p></td>
+      <td width="33%" valign="top" style="text-align:center;padding:0;color:#bcc6c4"><div style="font-size:0;line-height:5px;height:5px">&nbsp;</div><p style="margin:0"><span class="gs" style="display:block"><span class="gd" style="display:block">Ordered<br><span style="font:400 13px/1.6 'Space Grotesk',Helvetica,Arial,sans-serif;color:#bcc6c4">Dec 16</span></span></span></p></td>
+      <td class="current" aria-current="step" width="34%" valign="top" style="text-align:center;padding:0;color:#ffffff;font-weight:700;font-size:20px"><div style="font-size:0;line-height:5px;height:5px">&nbsp;</div><p style="margin:0"><span class="gs" style="display:block"><span class="gd" style="display:block">Shipped<br><span style="font:500 14px/1.55 'Space Grotesk',Helvetica,Arial,sans-serif;color:#ffffff">Dec 18</span></span></span></p></td>
+      <td width="33%" valign="top" style="text-align:center;padding:0;color:#b7c2c1"><div style="font-size:0;line-height:5px;height:5px">&nbsp;</div><p style="margin:0"><span class="gs" style="display:block"><span class="gd" style="display:block">Delivered<br><span style="font:400 13px/1.6 'Space Grotesk',Helvetica,Arial,sans-serif;color:#b7c2c1">Est. Dec 21&ndash;23</span></span></span></p></td>
     </tr>
   </table>
 </td></tr>
@@ -100,17 +101,13 @@ u+.body .gd{background:#000;mix-blend-mode:difference}
   <p style="margin:12px 0 0;font:400 14px/1.5 'Space Grotesk',Helvetica,Arial,sans-serif;color:#c9d0ce"><span class="gs" style="display:block"><span class="gd" style="display:block">Receipt #SAMPLE-ORDER</span></span></p>
 </td></tr>
 
-<!-- Phone in hand: assets/violet-phone-in-hand.png (tellviolet.com robot hand render 7117ff4fd36efeff.webp + Violet agent screen dist/screens/agent-app-ring.png) -->
-<tr><td class="px" align="center" style="padding:28px 48px 0">
-  <img class="device" src="assets/violet-phone-in-hand.png" width="146" alt="A robot hand holding Violet Phone. The screen shows the Violet ring and reads: Ask, or say what to build." style="display:block;margin:0 auto;width:146px;height:auto;max-width:100%;color:#eceeed">
-</td></tr>
-
 <!-- While you wait -->
-<tr><td class="px" align="center" style="padding:28px 48px 0">
-  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:440px"><tr><td align="center">
-    <h2 style="margin:0;text-align:center"><img data-lettering="true" src="assets/ink-while.png" width="269" alt="While you wait" style="display:block;margin:0 auto;width:269px;max-width:100%;height:auto;font:400 26px/1.25 'Space Grotesk',Arial,sans-serif;color:#fffdf4"></h2>
+<tr><td class="px" align="center" style="padding:42px 48px 0">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:482px"><tr><td align="center">
+    <h2 style="margin:0;text-align:center"><img data-lettering="true" src="assets/ink-while.png" width="290" alt="While you wait" style="display:block;margin:0 auto;width:290px;max-width:100%;height:auto;font:400 26px/1.25 'Space Grotesk',Arial,sans-serif;color:#fffdf4"></h2>
     <p style="max-width:330px;margin:12px auto 0;font:400 17px/1.46 'Space Grotesk',Helvetica,Arial,sans-serif;color:#e4e8e6"><span class="gs" style="display:block"><span class="gd" style="display:block">Download Violet for Mac. It's where you'll pair your phone.</span></span></p>
-    <p style="margin:20px auto 0;font:600 16px/1.4 'Space Grotesk',Helvetica,Arial,sans-serif"><span class="gs" style="display:block"><span class="gd" style="display:block"><a href="https://tellviolet.com/download/" style="display:inline-block;max-width:100%;color:#fffdf4;text-decoration:none;vertical-align:middle"><img data-lettering="true" src="assets/ink-get.png" width="330" alt="Download Violet for Mac →" style="display:block;margin:0 auto;width:330px;max-width:100%;height:auto;font:400 17px/1.25 'Space Grotesk',Arial,sans-serif;color:#fffdf4"></a></span></span></p>
+    <img src="assets/ink-mac.png" width="482" alt="Violet for Mac: the prompt &ldquo;What should we build?&rdquo; next to the Violet emulator" style="display:block;margin:24px auto 0;width:482px;max-width:100%;height:auto;color:#e4e8e6;font:400 15px/1.5 'Space Grotesk',Helvetica,Arial,sans-serif">
+    <p style="margin:22px auto 0;font:600 16px/1.4 'Space Grotesk',Helvetica,Arial,sans-serif"><span class="gs" style="display:block"><span class="gd" style="display:block"><a href="https://tellviolet.com/download/" style="display:inline-block;max-width:100%;color:#fffdf4;text-decoration:none;vertical-align:middle"><img data-lettering="true" src="assets/ink-get.png" width="330" alt="Download Violet for Mac →" style="display:block;margin:0 auto;width:330px;max-width:100%;height:auto;font:400 17px/1.25 'Space Grotesk',Arial,sans-serif;color:#fffdf4"></a></span></span></p>
     <p style="margin:8px 0 0;font:400 14px/1.5 'Space Grotesk',Helvetica,Arial,sans-serif;color:#c9d0ce"><span class="gs" style="display:block"><span class="gd" style="display:block">macOS 15+ &middot; Apple silicon &middot; Free</span></span></p>
   </td></tr></table>
 </td></tr>

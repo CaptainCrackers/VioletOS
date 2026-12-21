@@ -65,4 +65,4 @@ The ink series uses the Tell Violet home page's hand-drawn letters and frame pat
 
 ## Series artwork
 
-The transit and delivery illustrations are original parcel, truck and house drawings. Their three centers align with the dates in the live table. The other headings and outlines use the purchase email’s letter paths, with additional paths for the uppercase J, question mark and right arrow. The framed Mac previews use the original four Mac screenshots. The phone photos and release feature marks are unchanged.
+The transit and delivery illustrations are original parcel, truck and house drawings. Their three centers align with the dates in the live table. The other headings and outlines use the purchase email’s letter paths, with additional paths for the uppercase J, question mark and right arrow. The framed Mac previews use the original four Mac screenshots. Shipped and Welcome use ink-mac.png from the order confirmation. Their image descriptions match the new artwork. Delivered retains the original phone photo. The filled cream circle and bold label mark the current shipment step.

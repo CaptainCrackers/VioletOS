@@ -50,7 +50,7 @@ Run python3 preview.py sample.eml to build a local multipart sample with inline 
 
 ## Shipping, welcome, first week and releases
 
-The 12 later templates build on the order confirmation in PR #346 at e7882042. Only the shipment route illustration changes between transit and arrival. The labels, carrier, tracking number, optional tracking URL and dates come from the original renderer. Tracking destinations must still be valid EasyPost links. The first-week prompts remain selectable and the two buttons retain their prefilled URLs.
+The 12 later templates build on the order confirmation in PR #346 at e7882042. Shipped and Welcome use the Mac app preview from the purchase email. Delivered retains the phone for setup. The highlighted tracker icon and bold live label identify the current step, including when images are blocked. The labels, carrier, tracking number, optional tracking URL and dates come from the original renderer. Tracking destinations must still be valid EasyPost links. The first-week prompts remain selectable and the two buttons retain their prefilled URLs.
 
 The examples in designs show the original sample releases. For rendered updates the handwritten prefix appears only when the release title starts with “What’s new in ”. Custom titles remain live text. Keep the prefix, product, summary, features and sample comment pairs intact. The OS 9 screenshot stays in its example and is left out of generated releases as before.
 

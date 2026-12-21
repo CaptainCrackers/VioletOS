@@ -52,3 +52,19 @@ test('dynamic releases keep custom titles intact and escape feature text',()=>{
     assert.doesNotMatch(custom.html,/ink-news\.png|whats-new-os-9|\{\{/);
   }
 });
+
+test('shipping and welcome preview the Mac app, delivery shows the phone',()=>{
+  for(const kind of ['shipped','signup','delivered']){
+    const {html}=renderEmail(kind,fixtures);
+    assert.equal(html.includes('/ink-mac.png'),kind!=='delivered');
+    assert.equal(html.includes('/violet-phone-in-hand.png'),kind==='delivered');
+  }
+});
+test('each tracking email identifies exactly one current step in live text',()=>{
+  for(const kind of ['shipped','delivered']){
+    const {html}=renderEmail(kind,fixtures);
+    const steps=[...html.matchAll(/<td class="current" aria-current="step"[^>]*>(.*?)<\/td>/gs)];
+    assert.equal(steps.length,1);
+    assert.ok(steps[0][1].includes(kind==='shipped'?'Shipped<br>':'Delivered<br>'));
+  }
+});
