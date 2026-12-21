@@ -1427,7 +1427,12 @@ impl Display {
             return None;
         }
         if let Some(m) = self.motion {
-            return Some(m.next.saturating_sub(now).div_ceil(1_000_000).max(1) as u32);
+            let delay = m.next.saturating_sub(now).div_ceil(1_000_000).max(1) as u32;
+            // QEMU freezes ordinary timers for 500 ms on logical sleep.
+            // While a panel write is outstanding, use the device wait
+            // interval below TK_HOLD_MIN_MS. Paint only at frame deadlines.
+            let suspended = cfg!(not(any(moto_board, fogona_board))) && !m.waking;
+            return Some(if suspended { delay.min(2) } else { delay });
         }
         let covered = self.ui.mode() != Mode::App && self.focused && !self.off;
         let mut ms = None;

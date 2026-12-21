@@ -4659,6 +4659,9 @@ fn button_sleep_replaces_private_pixels_then_commits_black_before_backlight() {
             show(&mut d, &mut p, Rect::new(0, 0, W, H));
             button_sleep(&mut d, &mut p, reduced);
             assert!(p.layer.is_none());
+            p.now += 1_000_000;
+            d.tick(&mut p);
+            assert!(d.next_tick_ms(p.now, false).unwrap() < 3);
             assert!(!p.panel().contains(&0xffed_178c));
             assert!(p.lit.is_empty());
             let mut last = u64::MAX;
