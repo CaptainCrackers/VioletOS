@@ -15,6 +15,22 @@ fn snr(a:&[f32], b:&[f32]) -> (f64, usize, f64) {
     }
     best
 }
+// A fitted delay can shift a periodic tone by half a cycle, masking
+// polarity errors. Check both channels at the eight-band filter delay.
+fn check_channel(input: &[f32], decoded: &[f32]) {
+    let mut power = 0.;
+    let mut cross = 0.;
+    let mut received = 0.;
+    for (&a, &b) in input.iter().zip(decoded.iter().skip(73)).skip(1000) {
+        let (a, b) = (a as f64, b as f64);
+        power += a * a;
+        cross += a * b;
+        received += b * b;
+    }
+    let correlation = cross / (power * received).sqrt();
+    assert!(correlation > 0.98, "independent channel correlation {correlation}");
+}
+
 fn main(){
     let args: Vec<String> = std::env::args().collect();
     let cfg=Config{rate:44100,blocks:16,mode:if args.len() > 2 { Mode::Joint } else {Mode::Stereo},snr:false,subbands:8,bitpool:53};
@@ -33,9 +49,11 @@ fn main(){
     println!("frame {} bytes; own round trip left: {:?}", cfg.frame_len(), snr(&l,&dl));
     if let Ok(w)=std::fs::read(format!("{}.raw",&args[1])) {
         let ff: Vec<f32>=w.chunks(4).map(|c| i16::from_le_bytes([c[0],c[1]]) as f32).collect();
+        check_channel(&l, &ff);
         println!("ffmpeg decode left: {:?}", snr(&l,&ff));
         let r: Vec<f32>=pcm.iter().skip(1).step_by(2).map(|&v| v as f32).collect();
         let ffr: Vec<f32>=w.chunks(4).map(|c| i16::from_le_bytes([c[2],c[3]]) as f32).collect();
+        check_channel(&r, &ffr);
         println!("ffmpeg decode right: {:?}", snr(&r,&ffr));
     }
 }

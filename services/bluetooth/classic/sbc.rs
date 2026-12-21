@@ -283,10 +283,12 @@ pub struct Encoder {
 impl Encoder {
     pub fn new(cfg: Config) -> Encoder {
         let m = cfg.subbands;
-        // The analysis window has the opposite sign to the synthesis one, as
-        // the specification's tables do: ffmpeg's decoder then gives the
-        // input back with its own sign.
-        let win = window(m).iter().map(|w| -w).collect();
+        // Match the independent synthesis bank at its actual filter delay.
+        // Flipping the eight-band window inverts both headphone channels.
+        let mut win = window(m);
+        if m == 4 {
+            for tap in &mut win { *tap = -*tap; }
+        }
         Encoder { cfg, x: alloc::vec![[0.0; 80]; cfg.channels()], win, mat: matrix(m) }
     }
     /// PCM samples per frame per channel.
@@ -493,10 +495,7 @@ impl Decoder {
                     for i in 0..10 {
                         x += u[j + m * i] * self.win[j + m * i];
                     }
-                    // The sign that gives the encoder's input back (measured for each M;
-                    // ffmpeg's decoder gives it back with the encoder's sign for both).
-                    let sign = if m == 4 { -1.0 } else { 1.0 };
-                    out[(blk * m + j) * ch_n + ch] = sign * x * m as f32;
+                    out[(blk * m + j) * ch_n + ch] = -x * m as f32;
                 }
             }
         }
