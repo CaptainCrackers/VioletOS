@@ -4,7 +4,7 @@
  * Source SHA-256 provenance:
  *   platform/sel4/include/tasks.h: 6c7ce9960e3d69f2
  *   platform/sel4/include/timekeeper.h: 36847a601cd3bd6f
- *   system/supervisor/supervisor.c: bd3d1ed3fa978e0a
+ *   system/supervisor/supervisor.c: 90deb5e64f19f8b3
  *   system/supervisor/timekeeper_thread.h: 50b142da52c16ef3
  *   targets/moto-g-play-2024/fogona_supervisor.h: f18ae797fe1c65eb
  *   targets/moto-g-play-2024/gpu_handoff.h: 9b0e1ae82f28d33d
@@ -18,10 +18,10 @@ objects {
   asid_pool_init = asid_pool /* seL4_CapInitThreadASIDPool [seL4_BootInfo] */
   cnode_audio = cnode (5 bits) /* AUDIO CNode [system/supervisor/supervisor.c:2483] */
   cnode_bt = cnode (5 bits) /* BT CNode [system/supervisor/supervisor.c:2373] */
-  cnode_camera = cnode (5 bits) /* CAMERA CNode [system/supervisor/supervisor.c:2509] */
+  cnode_camera = cnode (5 bits) /* CAMERA CNode [system/supervisor/supervisor.c:2511] */
   cnode_display = cnode (5 bits) /* DISPLAY CNode [system/supervisor/supervisor.c:2323] */
   cnode_files = cnode (5 bits) /* FILES CNode [system/supervisor/supervisor.c:2417] */
-  cnode_fingerprint = cnode (5 bits) /* FINGERPRINT CNode [system/supervisor/supervisor.c:2518] */
+  cnode_fingerprint = cnode (5 bits) /* FINGERPRINT CNode [system/supervisor/supervisor.c:2520] */
   cnode_gpu = cnode (5 bits) /* GPU CNode [system/supervisor/supervisor.c:2438] */
   cnode_launcher = cnode (5 bits) /* LAUNCHER CNode [system/supervisor/supervisor.c:2323] */
   cnode_net = cnode (5 bits) /* NET CNode [system/supervisor/supervisor.c:2356] */
@@ -164,10 +164,10 @@ objects {
   lane_touch = frame (4k) /* Runtime worker lane page (TOUCH) [system/supervisor/supervisor.c:1374] */
   priv_audio = frame (64k) /* AUDIO private image/stack/heap/ipc [system/supervisor/supervisor.c:2483] */
   priv_bt = frame (64k) /* BT private image/stack/heap/ipc [system/supervisor/supervisor.c:2373] */
-  priv_camera = frame (64k) /* CAMERA private image/stack/heap/ipc [system/supervisor/supervisor.c:2509] */
+  priv_camera = frame (64k) /* CAMERA private image/stack/heap/ipc [system/supervisor/supervisor.c:2511] */
   priv_display = frame (64k) /* DISPLAY private image/stack/heap/ipc [system/supervisor/supervisor.c:2323] */
   priv_files = frame (64k) /* FILES private image/stack/heap/ipc [system/supervisor/supervisor.c:2417] */
-  priv_fingerprint = frame (64k) /* FINGERPRINT private image/stack/heap/ipc [system/supervisor/supervisor.c:2518] */
+  priv_fingerprint = frame (64k) /* FINGERPRINT private image/stack/heap/ipc [system/supervisor/supervisor.c:2520] */
   priv_gpu = frame (64k) /* GPU private image/stack/heap/ipc [system/supervisor/supervisor.c:2438] */
   priv_launcher = frame (64k) /* LAUNCHER private image/stack/heap/ipc [system/supervisor/supervisor.c:2323] */
   priv_net = frame (64k) /* NET private image/stack/heap/ipc [system/supervisor/supervisor.c:2356] */
@@ -189,22 +189,22 @@ objects {
   priv_worker_storage = frame (64k) /* WORKER_STORAGE private image/stack/heap/ipc [system/supervisor/supervisor.c:1374] */
   priv_worker_touch = frame (64k) /* WORKER_TOUCH private image/stack/heap/ipc [system/supervisor/supervisor.c:1374] */
   ram_accel_page_27 = frame (4k) /* accel_page [targets/moto-g-play-2024/fogona_supervisor.h:2683] */
-  ram_audio_shared_12 = frame (100k) /* audio_shared (25x4KiB) [system/supervisor/supervisor.c:2493] */
-  ram_audio_shared_13 = frame (4k) /* audio_shared [system/supervisor/supervisor.c:2501] */
+  ram_audio_shared_12 = frame (116k) /* audio_shared (29x4KiB) [system/supervisor/supervisor.c:2495] */
+  ram_audio_shared_13 = frame (4k) /* audio_shared [system/supervisor/supervisor.c:2503] */
   ram_bt_window_6 = frame (64k) /* bt_window (16x4KiB) [system/supervisor/supervisor.c:2389] */
-  ram_camera_shared_14 = frame (4k) /* camera_shared [system/supervisor/supervisor.c:2512] */
+  ram_camera_shared_14 = frame (4k) /* camera_shared [system/supervisor/supervisor.c:2514] */
   ram_disp_status_31 = frame (4k) /* disp_status (1x4KiB) [targets/moto-g-play-2024/fogona_supervisor.h:2769] */
   ram_files_window_9 = frame (64k) /* files_window (16x4KiB) [system/supervisor/supervisor.c:2431] */
-  ram_fp_shared_15 = frame (4k) /* fp_shared [system/supervisor/supervisor.c:2519] */
-  ram_fp_shared_16 = frame (4k) /* fp_shared [system/supervisor/supervisor.c:2523] */
-  ram_fp_shared_17 = frame (64k) /* fp_shared (16x4KiB) [system/supervisor/supervisor.c:2535] */
+  ram_fp_shared_15 = frame (4k) /* fp_shared [system/supervisor/supervisor.c:2521] */
+  ram_fp_shared_16 = frame (4k) /* fp_shared [system/supervisor/supervisor.c:2525] */
+  ram_fp_shared_17 = frame (64k) /* fp_shared (16x4KiB) [system/supervisor/supervisor.c:2537] */
   ram_gauge_26 = frame (4k) /* gauge [targets/moto-g-play-2024/fogona_supervisor.h:2674] */
   ram_gpu_open_window_11 = frame (64k) /* gpu_open_window (16x4KiB) [system/supervisor/supervisor.c:2472] */
   ram_net_window_5 = frame (64k) /* net_window (16x4KiB) [system/supervisor/supervisor.c:2363] */
   ram_open_app_pages = frame (4k) /* OPEN_APP private/shared pages (retyped by PROCMGR from fg_pool[]) [system/procmgr/server.rs (dynamic runtime model)] */
   ram_p_ep0_2 = frame (4k) /* p_ep0 (1x4KiB) [targets/moto-g-play-2024/fogona_supervisor.h:2364] */
   ram_p_evt_1 = frame (4k) /* p_evt (1x4KiB) [targets/moto-g-play-2024/fogona_supervisor.h:2363] */
-  ram_passcode_page_18 = frame (4k) /* passcode_page [system/supervisor/supervisor.c:2556] */
+  ram_passcode_page_18 = frame (4k) /* passcode_page [system/supervisor/supervisor.c:2558] */
   ram_procmgr_shared_19 = frame (64k) /* procmgr_shared (16x4KiB) [system/supervisor/supervisor.c:1633] */
   ram_procmgr_shared_20 = frame (4k) /* procmgr_shared [system/supervisor/supervisor.c:1637] */
   ram_ring_22 = frame (4k) /* ring (1x4KiB) [system/supervisor/supervisor.c:1806] */
@@ -215,9 +215,9 @@ objects {
   ram_storage_ready_7 = frame (4k) /* storage_ready (1x4KiB) [system/supervisor/supervisor.c:2396] */
   ram_usb_install_window_29 = frame (68k) /* usb_install_window (17x4KiB) [targets/moto-g-play-2024/fogona_supervisor.h:2701] */
   ram_usb_status_28 = frame (4k) /* usb_status [targets/moto-g-play-2024/fogona_supervisor.h:2691] */
-  surface_launcher = frame (375k) /* LAUNCHER compositor surface (240x400x4) [system/supervisor/supervisor.c:2947] */
-  surface_watch = frame (375k) /* WATCH compositor surface (240x400x4) [system/supervisor/supervisor.c:2948] */
-  surface_wifi = frame (375k) /* WIFI compositor surface (240x400x4) [system/supervisor/supervisor.c:2951] */
+  surface_launcher = frame (375k) /* LAUNCHER compositor surface (240x400x4) [system/supervisor/supervisor.c:2949] */
+  surface_watch = frame (375k) /* WATCH compositor surface (240x400x4) [system/supervisor/supervisor.c:2950] */
+  surface_wifi = frame (375k) /* WIFI compositor surface (240x400x4) [system/supervisor/supervisor.c:2953] */
   tk_page_audio = frame (4k) /* Timekeeper shared page (AUDIO) [system/supervisor/timekeeper_thread.h:tk_attach] */
   tk_page_bt = frame (4k) /* Timekeeper shared page (BT) [system/supervisor/timekeeper_thread.h:tk_attach] */
   tk_page_camera = frame (4k) /* Timekeeper shared page (CAMERA) [system/supervisor/timekeeper_thread.h:tk_attach] */
@@ -356,7 +356,7 @@ objects {
   phys_0xf2400000_0x800000 = frame (8M, paddr: 0xf2400000) /* fp_win@0xf2400000+0x800000 [targets/moto-g-play-2024/fogona_supervisor.h:2864] */
   phys_0xf2c00000_0x1400000 = frame (20M, paddr: 0xf2c00000) /* GPU DRAM [0xf2c00000..0xf3ffffff] [targets/moto-g-play-2024/fogona_supervisor.h:2880] */
   irq_18 = irq /* Generic timer PPI IRQ 18 [system/supervisor/timekeeper_thread.h:timekeeper_start] */
-  ntfn_display = notification /* Display bound notification (display_note) [system/supervisor/supervisor.c:2561] */
+  ntfn_display = notification /* Display bound notification (display_note) [system/supervisor/supervisor.c:2563] */
   ntfn_gpu_note_10 = notification /* gpu_note notification [system/supervisor/supervisor.c:2443] */
   ntfn_notification_23 = notification /* notification notification [system/supervisor/supervisor.c:1824] */
   ntfn_tk = notification /* Timekeeper central notification [system/supervisor/timekeeper_thread.h:timekeeper_start] */
@@ -389,10 +389,10 @@ objects {
   smc_root = smc /* platform SMC capability */ /* seL4_CapSMC [seL4_BootInfo] */
   tcb_audio = tcb /* AUDIO TCB [system/supervisor/supervisor.c:2483] */
   tcb_bt = tcb /* BT TCB [system/supervisor/supervisor.c:2373] */
-  tcb_camera = tcb /* CAMERA TCB [system/supervisor/supervisor.c:2509] */
+  tcb_camera = tcb /* CAMERA TCB [system/supervisor/supervisor.c:2511] */
   tcb_display = tcb /* DISPLAY TCB [system/supervisor/supervisor.c:2323] */
   tcb_files = tcb /* FILES TCB [system/supervisor/supervisor.c:2417] */
-  tcb_fingerprint = tcb /* FINGERPRINT TCB [system/supervisor/supervisor.c:2518] */
+  tcb_fingerprint = tcb /* FINGERPRINT TCB [system/supervisor/supervisor.c:2520] */
   tcb_gpu = tcb /* GPU TCB [system/supervisor/supervisor.c:2438] */
   tcb_launcher = tcb /* LAUNCHER TCB [system/supervisor/supervisor.c:2323] */
   tcb_net = tcb /* NET TCB [system/supervisor/supervisor.c:2356] */
@@ -425,10 +425,10 @@ objects {
   phys_0x120000000_0x20000000 = ut (29 bits, paddr: 0x120000000) /* fg_pool[5] (512 MiB) [targets/moto-g-play-2024/fogona_supervisor.h:2669] */
   vspace_audio = pgd /* AUDIO VSpace [system/supervisor/supervisor.c:2483] */
   vspace_bt = pgd /* BT VSpace [system/supervisor/supervisor.c:2373] */
-  vspace_camera = pgd /* CAMERA VSpace [system/supervisor/supervisor.c:2509] */
+  vspace_camera = pgd /* CAMERA VSpace [system/supervisor/supervisor.c:2511] */
   vspace_display = pgd /* DISPLAY VSpace [system/supervisor/supervisor.c:2323] */
   vspace_files = pgd /* FILES VSpace [system/supervisor/supervisor.c:2417] */
-  vspace_fingerprint = pgd /* FINGERPRINT VSpace [system/supervisor/supervisor.c:2518] */
+  vspace_fingerprint = pgd /* FINGERPRINT VSpace [system/supervisor/supervisor.c:2520] */
   vspace_gpu = pgd /* GPU VSpace [system/supervisor/supervisor.c:2438] */
   vspace_launcher = pgd /* LAUNCHER VSpace [system/supervisor/supervisor.c:2323] */
   vspace_net = pgd /* NET VSpace [system/supervisor/supervisor.c:2356] */
@@ -579,7 +579,7 @@ caps {
   }
 
   cnode_launcher {
-    0x1: ep_runtime (W, GReply, badge: 0x1) /* system/supervisor/supervisor.c:2572 */
+    0x1: ep_runtime (W, GReply, badge: 0x1) /* system/supervisor/supervisor.c:2574 */
     0xf: ep_life (W, GReply, badge: 0x11) /* system/supervisor/supervisor.c:2323 */
     0x1d: ntfn_tk_launcher (R) /* system/supervisor/timekeeper_thread.h:tk_attach */
     0x1e: ntfn_tk (W, badge: 0x2) /* system/supervisor/timekeeper_thread.h:tk_attach */
@@ -588,7 +588,7 @@ caps {
   vspace_launcher {
     0x00100000: priv_launcher (R, W, cached, xn) /* system/supervisor/supervisor.c:2323 */
     0x00201000: tk_page_launcher (R, W, cached, xn) /* system/supervisor/timekeeper_thread.h:tk_attach */
-    0x06000000: surface_launcher (R, W, cached, xn) /* system/supervisor/supervisor.c:2947 */
+    0x06000000: surface_launcher (R, W, cached, xn) /* system/supervisor/supervisor.c:2949 */
   }
 
   tcb_launcher {
@@ -597,7 +597,7 @@ caps {
   }
 
   cnode_watch {
-    0x1: ep_runtime (W, GReply, badge: 0x2) /* system/supervisor/supervisor.c:2572 */
+    0x1: ep_runtime (W, GReply, badge: 0x2) /* system/supervisor/supervisor.c:2574 */
     0xf: ep_life (W, GReply, badge: 0x12) /* system/supervisor/supervisor.c:2323 */
     0x1d: ntfn_tk_watch (R) /* system/supervisor/timekeeper_thread.h:tk_attach */
     0x1e: ntfn_tk (W, badge: 0x4) /* system/supervisor/timekeeper_thread.h:tk_attach */
@@ -606,7 +606,7 @@ caps {
   vspace_watch {
     0x00100000: priv_watch (R, W, cached, xn) /* system/supervisor/supervisor.c:2323 */
     0x00201000: tk_page_watch (R, W, cached, xn) /* system/supervisor/timekeeper_thread.h:tk_attach */
-    0x06000000: surface_watch (R, W, cached, xn) /* system/supervisor/supervisor.c:2948 */
+    0x06000000: surface_watch (R, W, cached, xn) /* system/supervisor/supervisor.c:2950 */
   }
 
   tcb_watch {
@@ -617,7 +617,7 @@ caps {
   cnode_runtime {
     0x1: ep_runtime (R) /* system/supervisor/supervisor.c:2326 */
     0x2: ep_audio (W, GReply, badge: 0x3) /* system/supervisor/supervisor.c:2486 */
-    0x7: ep_life (W, GReply, badge: 0x3) /* system/supervisor/supervisor.c:2574 */
+    0x7: ep_life (W, GReply, badge: 0x3) /* system/supervisor/supervisor.c:2576 */
     0x9: ntfn_worker_touch (W, GReply) /* system/supervisor/supervisor.c:1374 */
     0xa: ntfn_worker_display (W, GReply) /* system/supervisor/supervisor.c:1374 */
     0xb: ntfn_worker_storage (W, GReply) /* system/supervisor/supervisor.c:1374 */
@@ -638,7 +638,7 @@ caps {
     0x07403000: lane_radio (R, W, cached, xn) /* system/supervisor/supervisor.c:1374 */
     0x07404000: lane_power (R, W, cached, xn) /* system/supervisor/supervisor.c:1374 */
     0x07405000: lane_packages (R, W, cached, xn) /* system/supervisor/supervisor.c:1374 */
-    0x07500000: ram_audio_shared_13 (R, cached, xn) /* system/supervisor/supervisor.c:2503 */
+    0x07500000: ram_audio_shared_13 (R, cached, xn) /* system/supervisor/supervisor.c:2505 */
   }
 
   tcb_runtime {
@@ -675,9 +675,9 @@ caps {
 
   cnode_display {
     0x1: ep_display (R) /* system/supervisor/supervisor.c:2326 */
-    0x4: ep_touch (W, GReply, badge: 0x5) /* system/supervisor/supervisor.c:2551 */
-    0x5: ep_storage (W, GReply, badge: 0x5) /* system/supervisor/supervisor.c:2555 */
-    0x6: vspace_display (R, W, G, GReply) /* system/supervisor/supervisor.c:2552 */
+    0x4: ep_touch (W, GReply, badge: 0x5) /* system/supervisor/supervisor.c:2553 */
+    0x5: ep_storage (W, GReply, badge: 0x5) /* system/supervisor/supervisor.c:2557 */
+    0x6: vspace_display (R, W, G, GReply) /* system/supervisor/supervisor.c:2554 */
     0x7: ntfn_wake_21 (W, GReply, badge: 0x4000000) /* system/supervisor/supervisor.c:1789 */
     0x9: ep_gpu (W, GReply, badge: 0x5) /* system/supervisor/supervisor.c:2478 */
     0xf: ep_life (W, GReply, badge: 0x15) /* system/supervisor/supervisor.c:2323 */
@@ -688,16 +688,16 @@ caps {
   vspace_display {
     0x00100000: priv_display (R, W, cached, xn) /* system/supervisor/supervisor.c:2323 */
     0x00201000: tk_page_display (R, W, cached, xn) /* system/supervisor/timekeeper_thread.h:tk_attach */
-    0x06000000: surface_launcher (R, cached, xn) /* system/supervisor/supervisor.c:2947 */
-    0x06100000: surface_watch (R, cached, xn) /* system/supervisor/supervisor.c:2948 */
-    0x06900000: surface_wifi (R, cached, xn) /* system/supervisor/supervisor.c:2951 */
+    0x06000000: surface_launcher (R, cached, xn) /* system/supervisor/supervisor.c:2949 */
+    0x06100000: surface_watch (R, cached, xn) /* system/supervisor/supervisor.c:2950 */
+    0x06900000: surface_wifi (R, cached, xn) /* system/supervisor/supervisor.c:2953 */
     0x08000000: phys_0x5c000000_0x10000 (R, W, uncached, xn) /* targets/moto-g-play-2024/fogona_supervisor.h:2779 */
     0x08010000: phys_0x5c010000_0x460000 (R, W, uncached, xn) /* targets/moto-g-play-2024/fogona_supervisor.h:2790 */
     0x08800000: phys_0x5c600000_0x470000 (R, W, uncached, xn) /* targets/moto-g-play-2024/fogona_supervisor.h:2801 */
     0x09807000: ram_ring_22 (R, cached, xn) /* system/supervisor/supervisor.c:1814 */
-    0x09810000: ram_passcode_page_18 (R, W, cached, xn) /* system/supervisor/supervisor.c:2558 */
+    0x09810000: ram_passcode_page_18 (R, W, cached, xn) /* system/supervisor/supervisor.c:2560 */
     0x09811000: ram_disp_status_31 (R, W, cached, xn) /* targets/moto-g-play-2024/fogona_supervisor.h:2770 */
-    0x09813000: ram_fp_shared_16 (R, cached, xn) /* system/supervisor/supervisor.c:2528 */
+    0x09813000: ram_fp_shared_16 (R, cached, xn) /* system/supervisor/supervisor.c:2530 */
     0x09830000: mmio_0x05e00000_0x1000 (R, uncached, xn) /* targets/moto-g-play-2024/fogona_supervisor.h:2570 */
     0x09831000: mmio_0x05e01000_0x1000 (R, W, uncached, xn) /* targets/moto-g-play-2024/fogona_supervisor.h:2570 */
     0x09832000: mmio_0x05e02000_0x1000 (R, W, uncached, xn) /* targets/moto-g-play-2024/fogona_supervisor.h:2570 */
@@ -734,10 +734,10 @@ caps {
     0x0b000000: phys_0xc5200000_0x1000 (R, W, cached, xn) /* targets/moto-g-play-2024/fogona_supervisor.h:2615 */
     0x0b004000: phys_0xc5013000_0x1000 (R, cached, xn) /* targets/moto-g-play-2024/fogona_supervisor.h:2615 */
     0x0d300000: ram_storage_files_window_30 (R, W, cached, xn) /* system/supervisor/supervisor.c:2068 */
-    0x0d320000: ram_passcode_page_18 (R, W, cached, xn) /* system/supervisor/supervisor.c:2557 */
+    0x0d320000: ram_passcode_page_18 (R, W, cached, xn) /* system/supervisor/supervisor.c:2559 */
     0x0d330000: ram_storage_bt_key_8 (R, W, cached, xn) /* system/supervisor/supervisor.c:2409 */
     0x0d340000: ram_storage_ready_7 (R, W, cached, xn) /* system/supervisor/supervisor.c:2397 */
-    0x0d350000: ram_fp_shared_17 (R, W, cached, xn) /* system/supervisor/supervisor.c:2536 */
+    0x0d350000: ram_fp_shared_17 (R, W, cached, xn) /* system/supervisor/supervisor.c:2538 */
   }
 
   tcb_storage {
@@ -879,7 +879,7 @@ caps {
 
   cnode_packages {
     0x1: ep_packages (R) /* system/supervisor/supervisor.c:2326 */
-    0x7: ep_life (W, GReply, badge: 0x9) /* system/supervisor/supervisor.c:2573 */
+    0x7: ep_life (W, GReply, badge: 0x9) /* system/supervisor/supervisor.c:2575 */
     0xf: ep_life (W, GReply, badge: 0x19) /* system/supervisor/supervisor.c:2323 */
     0x1d: ntfn_tk_packages (R) /* system/supervisor/timekeeper_thread.h:tk_attach */
     0x1e: ntfn_tk (W, badge: 0x200) /* system/supervisor/timekeeper_thread.h:tk_attach */
@@ -896,7 +896,7 @@ caps {
   }
 
   cnode_wifi {
-    0x1: ep_runtime (W, GReply, badge: 0xa) /* system/supervisor/supervisor.c:2572 */
+    0x1: ep_runtime (W, GReply, badge: 0xa) /* system/supervisor/supervisor.c:2574 */
     0xf: ep_life (W, GReply, badge: 0x1a) /* system/supervisor/supervisor.c:2323 */
     0x1d: ntfn_tk_wifi (R) /* system/supervisor/timekeeper_thread.h:tk_attach */
     0x1e: ntfn_tk (W, badge: 0x400) /* system/supervisor/timekeeper_thread.h:tk_attach */
@@ -905,7 +905,7 @@ caps {
   vspace_wifi {
     0x00100000: priv_wifi (R, W, cached, xn) /* system/supervisor/supervisor.c:2323 */
     0x00201000: tk_page_wifi (R, W, cached, xn) /* system/supervisor/timekeeper_thread.h:tk_attach */
-    0x06000000: surface_wifi (R, W, cached, xn) /* system/supervisor/supervisor.c:2951 */
+    0x06000000: surface_wifi (R, W, cached, xn) /* system/supervisor/supervisor.c:2953 */
   }
 
   tcb_wifi {
@@ -1054,8 +1054,8 @@ caps {
     0x09010000: phys_0xc5210000_0x10000 (R, W, cached, xn) /* targets/moto-g-play-2024/fogona_supervisor.h:2615 */
     0x09020000: ram_gauge_26 (R, cached, xn) /* targets/moto-g-play-2024/fogona_supervisor.h:2681 */
     0x09030000: phys_0xc5221000_0x1000 (R, cached, xn) /* targets/moto-g-play-2024/fogona_supervisor.h:2615 */
-    0x09300000: ram_audio_shared_12 (R, W, cached, xn) /* system/supervisor/supervisor.c:2494 */
-    0x09320000: ram_audio_shared_13 (R, W, cached, xn) /* system/supervisor/supervisor.c:2502 */
+    0x09300000: ram_audio_shared_12 (R, W, cached, xn) /* system/supervisor/supervisor.c:2496 */
+    0x09320000: ram_audio_shared_13 (R, W, cached, xn) /* system/supervisor/supervisor.c:2504 */
   }
 
   tcb_audio {
@@ -1115,9 +1115,9 @@ caps {
     0x08000000: phys_0xd6000000_0x800000 (R, W, cached, xn) /* targets/moto-g-play-2024/fogona_supervisor.h:2723 */
     0x08800000: phys_0xd6800000_0x800000 (R, W, cached, xn) /* targets/moto-g-play-2024/fogona_supervisor.h:2724 */
     0x09000000: phys_0xc5220000_0x1000 (R, W, cached, xn) /* targets/moto-g-play-2024/fogona_supervisor.h:2615 */
-    0x09100000: ram_audio_shared_12 (R, W, cached, xn) /* system/supervisor/supervisor.c:2496 */
-    0x09120000: ram_camera_shared_14 (R, W, cached, xn) /* system/supervisor/supervisor.c:2515 */
-    0x09121000: ram_fp_shared_16 (R, cached, xn) /* system/supervisor/supervisor.c:2526 */
+    0x09100000: ram_audio_shared_12 (R, W, cached, xn) /* system/supervisor/supervisor.c:2498 */
+    0x09120000: ram_camera_shared_14 (R, W, cached, xn) /* system/supervisor/supervisor.c:2517 */
+    0x09121000: ram_fp_shared_16 (R, cached, xn) /* system/supervisor/supervisor.c:2528 */
     0x09140000: ram_sentinel_window_3 (R, W, cached, xn) /* system/supervisor/supervisor.c:2345 */
     0x09148000: ram_sentinel_window_4 (R, cached, xn) /* system/supervisor/supervisor.c:2349 */
     0x09170000: ram_procmgr_shared_20 (R, cached, xn) /* system/supervisor/supervisor.c:1639 */
@@ -1125,7 +1125,7 @@ caps {
     0x09190000: ram_net_window_5 (R, W, cached, xn) /* system/supervisor/supervisor.c:2365 */
     0x091a0000: ram_bt_window_6 (R, W, cached, xn) /* system/supervisor/supervisor.c:2391 */
     0x091b0000: ram_files_window_9 (R, W, cached, xn) /* system/supervisor/supervisor.c:2433 */
-    0x091c0000: ram_fp_shared_15 (R, W, cached, xn) /* system/supervisor/supervisor.c:2522 */
+    0x091c0000: ram_fp_shared_15 (R, W, cached, xn) /* system/supervisor/supervisor.c:2524 */
     0x091d0000: ram_gpu_open_window_11 (R, W, cached, xn) /* system/supervisor/supervisor.c:2474 */
     0x09500000: ram_usb_install_window_29 (R, W, cached, xn) /* targets/moto-g-play-2024/fogona_supervisor.h:2703 */
     0x09804000: mmio_0x05e6b000_0x1000 (R, uncached, xn) /* targets/moto-g-play-2024/fogona_supervisor.h:2577 */
@@ -1142,20 +1142,20 @@ caps {
   }
 
   cnode_camera {
-    0x6: ep_power (W, GReply, badge: 0x19) /* system/supervisor/supervisor.c:2511 */
+    0x6: ep_power (W, GReply, badge: 0x19) /* system/supervisor/supervisor.c:2513 */
     0x8: phys_0xf0400000_0x200000 (R, W) /* targets/moto-g-play-2024/fogona_supervisor.h:2732 */
     0x9: phys_0xf0600000_0x200000 (R, W) /* targets/moto-g-play-2024/fogona_supervisor.h:2732 */
     0xa: phys_0xf0800000_0x200000 (R, W) /* targets/moto-g-play-2024/fogona_supervisor.h:2732 */
     0xb: phys_0xf0a00000_0x200000 (R, W) /* targets/moto-g-play-2024/fogona_supervisor.h:2732 */
     0xc: phys_0xf0c00000_0x200000 (R, W) /* targets/moto-g-play-2024/fogona_supervisor.h:2732 */
     0xd: phys_0xf0e00000_0x200000 (R, W) /* targets/moto-g-play-2024/fogona_supervisor.h:2732 */
-    0xf: ep_life (W, GReply, badge: 0x29) /* system/supervisor/supervisor.c:2509 */
+    0xf: ep_life (W, GReply, badge: 0x29) /* system/supervisor/supervisor.c:2511 */
     0x1d: ntfn_tk_camera (R) /* system/supervisor/timekeeper_thread.h:tk_attach */
     0x1e: ntfn_tk (W, badge: 0x2000000) /* system/supervisor/timekeeper_thread.h:tk_attach */
   }
 
   vspace_camera {
-    0x00100000: priv_camera (R, W, cached, xn) /* system/supervisor/supervisor.c:2509 */
+    0x00100000: priv_camera (R, W, cached, xn) /* system/supervisor/supervisor.c:2511 */
     0x00201000: tk_page_camera (R, W, cached, xn) /* system/supervisor/timekeeper_thread.h:tk_attach */
     0x09000000: mmio_0x00541000_0x1000 (R, W, uncached, xn) /* targets/moto-g-play-2024/fogona_supervisor.h:2524 */
     0x09001000: mmio_0x00d12000_0x1000 (R, W, uncached, xn) /* targets/moto-g-play-2024/fogona_supervisor.h:2524 */
@@ -1188,7 +1188,7 @@ caps {
     0x0901f000: mmio_0x00d1e000_0x1000 (R, W, uncached, xn) /* targets/moto-g-play-2024/fogona_supervisor.h:2524 */
     0x09020000: mmio_0x05c56000_0x1000 (R, W, uncached, xn) /* targets/moto-g-play-2024/fogona_supervisor.h:2524 */
     0x09021000: mmio_0x05c57000_0x1000 (R, W, uncached, xn) /* targets/moto-g-play-2024/fogona_supervisor.h:2524 */
-    0x09320000: ram_camera_shared_14 (R, W, cached, xn) /* system/supervisor/supervisor.c:2513 */
+    0x09320000: ram_camera_shared_14 (R, W, cached, xn) /* system/supervisor/supervisor.c:2515 */
     0x0b000000: phys_0xf0000000_0x200000 (R, W, cached, xn) /* system/supervisor/supervisor.c:camera_frames */
     0x0b200000: phys_0xf0200000_0x200000 (R, W, cached, xn) /* system/supervisor/supervisor.c:camera_frames */
     0x0b400000: phys_0xf0400000_0x200000 (R, W, cached, xn) /* targets/moto-g-play-2024/fogona_supervisor.h:2732 */
@@ -1344,10 +1344,10 @@ caps {
   }
 
   cnode_fingerprint {
-    0x5: ep_storage (W, GReply, badge: 0x1e) /* system/supervisor/supervisor.c:2533 */
+    0x5: ep_storage (W, GReply, badge: 0x1e) /* system/supervisor/supervisor.c:2535 */
     0x6: smc_root (R, W, G, GReply, badge: 0x72000201) /* targets/moto-g-play-2024/fogona_supervisor.h:2481 */
     0x8: smc_root (R, W, G, GReply, badge: 0x72000202) /* targets/moto-g-play-2024/fogona_supervisor.h:2482 */
-    0xf: ep_life (W, GReply, badge: 0x2e) /* system/supervisor/supervisor.c:2518 */
+    0xf: ep_life (W, GReply, badge: 0x2e) /* system/supervisor/supervisor.c:2520 */
     0x10: smc_root (R, W, G, GReply, badge: 0x1) /* targets/moto-g-play-2024/fogona_supervisor.h:2469 */
     0x11: smc_root (R, W, G, GReply, badge: 0x42000c1c) /* targets/moto-g-play-2024/fogona_supervisor.h:2470 */
     0x12: smc_root (R, W, G, GReply, badge: 0x42000c1e) /* targets/moto-g-play-2024/fogona_supervisor.h:2471 */
@@ -1363,13 +1363,13 @@ caps {
   }
 
   vspace_fingerprint {
-    0x00100000: priv_fingerprint (R, W, cached, xn) /* system/supervisor/supervisor.c:2518 */
+    0x00100000: priv_fingerprint (R, W, cached, xn) /* system/supervisor/supervisor.c:2520 */
     0x09000000: mmio_0x00553000_0x1000 (R, W, uncached, xn) /* targets/moto-g-play-2024/fogona_supervisor.h:2524 */
     0x09001000: mmio_0x00968000_0x1000 (R, W, uncached, xn) /* targets/moto-g-play-2024/fogona_supervisor.h:2524 */
     0x09002000: mmio_0x0096c000_0x1000 (R, W, uncached, xn) /* targets/moto-g-play-2024/fogona_supervisor.h:2524 */
-    0x09300000: ram_fp_shared_15 (R, W, cached, xn) /* system/supervisor/supervisor.c:2520 */
-    0x09310000: ram_fp_shared_17 (R, W, cached, xn) /* system/supervisor/supervisor.c:2537 */
-    0x09320000: ram_fp_shared_16 (R, W, cached, xn) /* system/supervisor/supervisor.c:2524 */
+    0x09300000: ram_fp_shared_15 (R, W, cached, xn) /* system/supervisor/supervisor.c:2522 */
+    0x09310000: ram_fp_shared_17 (R, W, cached, xn) /* system/supervisor/supervisor.c:2539 */
+    0x09320000: ram_fp_shared_16 (R, W, cached, xn) /* system/supervisor/supervisor.c:2526 */
     0x0a000000: phys_0xf2000000_0x400000 (R, cached, xn) /* targets/moto-g-play-2024/fogona_supervisor.h:2862 */
     0x0b000000: phys_0xf2400000_0x800000 (R, W, uncached, xn) /* targets/moto-g-play-2024/fogona_supervisor.h:2864 */
   }
