@@ -596,7 +596,10 @@ impl Keyboard {
                 }
             };
             let ink = if dark { if strong { 0xFF000000 } else { 0xFFFFFFFF } } else if studio { if strong { 0xFFFFFFFF } else { 0xFF0F0F0F } } else if strong { ground.on_strong } else if function && down { boxes.on_level } else { boxes.ink_1 };
-            let ink = crate::mix(ink, bg, self.pad.fade.value.clamp(0., 1.));
+            let fade = self.pad.fade.value.clamp(0., 1.);
+            let cap = if studio { if dark { DARK.key } else { 0xFFFFFFFF } } else { boxes.key };
+            let bg = crate::mix(bg, crate::mix(cap, tray, 0.38), fade);
+            let ink = crate::mix(ink, bg, fade);
             // a pressed key is drawn a little smaller and is still the same target
             let k = if down && !studio { 0.94 } else { 1.0 }; // (Studio: no shrink, the callout says it)
             c.round_rect(fp::bounds(x + w * (1.0 - k) / 2.0, y + h * (1.0 - k) / 2.0, w * k, h * k), CORNER * fp::SCALE, bg);

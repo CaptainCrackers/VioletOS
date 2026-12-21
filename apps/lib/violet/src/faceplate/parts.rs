@@ -741,6 +741,18 @@ pub fn search(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, placehold
     }
 }
 
+/// Keep the original plate, hint and clear key while the editor owns
+/// text scrolling, selection, handles and the insertion point.
+pub fn editing_search(cv: &mut Canvas, f: &Typography, y: f32, placeholder: &str, text: &str,
+                      editor: &crate::clipboard::Editor, gestures: &crate::editing::Gestures) {
+    let field = crate::editing::Layout::search(f, y);
+    search(cv, f, layout::MARGIN, y, FULL, placeholder, text, false);
+    if !text.is_empty() {
+        cv.fill(bounds(field.left, field.top, field.width + 1., field.style.line), field_tone());
+    }
+    gestures.draw(cv, &field, editor, text, 0., b().ink_1, true);
+}
+
 /// Is a touch on the clear key of a search field that holds text.
 pub fn search_clear_hit(x: f32, field_x: f32, w: f32) -> bool {
     x >= field_x + w - size::TARGET

@@ -28,6 +28,24 @@ pub struct Layout<'a> {
 
 impl<'a> Layout<'a> {
     pub fn search(fonts: &'a Typography, y: f32) -> Self {
+        use fp::tokens::{layout, size, space};
+        if studio::on() {
+            return Self::studio_search(fonts, y);
+        }
+        let style = fp::t().label;
+        let top = y + (size::CONTROL_MD - style.line) / 2.;
+        Self {
+            fonts,
+            style,
+            left: layout::MARGIN + space::S16,
+            width: fp::parts::FULL - space::S16 - size::CONTROL_MD,
+            top,
+            bottom: top + style.line,
+            lines: &[],
+            policy: Policy::Editable,
+        }
+    }
+    fn studio_search(fonts: &'a Typography, y: f32) -> Self {
         Self {
             fonts,
             style: studio::text_style(),
@@ -511,22 +529,46 @@ impl Gestures {
             let n = l.row(caret);
             let (a, b) = l.line(text, n);
             let k = self.lens.value.min(1.);
-            let w = 114. * (0.82 + 0.18 * k);
+            // Recompose the lines in the lens so the magnified type is sharp.
+            // The focus stays on the insertion point even when the lens is
+            // constrained against a screen edge.
+            let w = 124. * (0.82 + 0.18 * k);
             let cx = x.clamp(w / 2. + 8., 352. - w / 2.);
-            let cy = (y - 36.).max(48.);
-            let r = fp::bounds(cx - w / 2., cy - 22., w, 44.);
-            cv.round_rect_alpha(r, studio::KEY_RADIUS * fp::SCALE, studio::TILE, k);
-            cv.set_clip(clip.intersect(fp::bounds(cx - w / 2. + 9., cy - 18., w - 18., 36.)));
+            let cy = (y - 61.).max(76.);
+            let r = fp::bounds(cx - w / 2., cy - 37., w, 74.);
+            let radius = studio::KEY_RADIUS * fp::SCALE;
+            cv.round_rect_alpha(
+                fp::bounds(cx - w / 2. - 1., cy - 37., w + 2., 76.),
+                radius + 2.,
+                studio::INK,
+                0.12 * k,
+            );
+            cv.round_rect_alpha(r, radius, studio::TILE, k);
+            cv.set_clip(clip.intersect(fp::bounds(cx - w / 2. + 8., cy - 30., w - 16., 60.)));
             let big = Style {
-                size: l.style.size * 1.45,
-                line: 32.,
+                size: l.style.size * 1.24,
+                line: l.style.line * 1.24,
                 ..l.style
             };
             let dx = l.fonts.width(big, &l.display(&text[a..caret.clamp(a, b)]));
             let color = crate::mix(studio::TILE, studio::INK, k);
-            l.fonts
-                .label(cv, big, &l.display(&text[a..b]), cx - dx, cy - 16., color);
-            cv.fill(fp::bounds(cx, cy - 14., 1.5, 28.), color);
+            for row in n.saturating_sub(1)..=(n + 1).min(l.count() - 1) {
+                let (a, b) = l.line(text, row);
+                let y = cy + (row as f32 - n as f32 - 0.5) * big.line;
+                let width = |end: usize| l.fonts.width(big, &l.display(&text[a..end.clamp(a, b)]));
+                if !range.is_empty() && range.start < b && range.end > a {
+                    let left = width(range.start);
+                    cv.round_rect_alpha(
+                        fp::bounds(cx - dx + left, y, width(range.end) - left, big.line),
+                        0.,
+                        color,
+                        0.17,
+                    );
+                }
+                l.fonts
+                    .label(cv, big, &l.display(&text[a..b]), cx - dx, y, color);
+            }
+            cv.fill(fp::bounds(cx, cy - big.line / 2., 1.8, big.line), color);
             cv.set_clip(clip);
         }
     }
@@ -593,7 +635,7 @@ mod tests {
     #[test]
     fn read_only_hold_selects_without_a_caret_and_password_display_is_masked() {
         let f = Typography::load();
-        let mut l = Layout::search(&f, 150.);
+        let mut l = Layout::studio_search(&f, 150.);
         let mut g = Gestures::default();
         let mut e = Editor::default();
         let mut scroll = 0.;
@@ -618,7 +660,7 @@ mod tests {
         let text = "first\nsecond\nthird";
         let l = Layout {
             lines: &[(0, 5), (6, 12), (13, 18)],
-            ..Layout::search(&f, 150.)
+            ..Layout::studio_search(&f, 150.)
         };
         e.select(text, 6..6);
         let mut scroll = 0.;
@@ -643,7 +685,7 @@ mod tests {
         let l = Layout {
             lines: &[(0, 10), (11, 17), (18, 23), (24, 30)],
             bottom: 207.,
-            ..Layout::search(&f, 150.)
+            ..Layout::studio_search(&f, 150.)
         };
         let mut scroll = 0.;
         let t = Instant::now();

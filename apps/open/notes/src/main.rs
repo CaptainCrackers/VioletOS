@@ -659,16 +659,12 @@ impl Notes {
             }
         } else {
             parts::title(cv, &self.fonts, "Notes", false);
-            parts::search(
-                cv,
-                &self.fonts,
-                layout::MARGIN,
-                at.search,
-                FULL,
-                "Search notes",
-                &self.search,
-                typing,
-            );
+            if typing {
+                parts::editing_search(cv, &self.fonts, at.search, "Search notes", &self.search,
+                                      &self.editor, &self.gestures);
+            } else {
+                parts::search(cv, &self.fonts, layout::MARGIN, at.search, FULL, "Search notes", &self.search, false);
+            }
         }
         let (top, foot) = at.window;
         let window = fp::bounds(layout::MARGIN, top, FULL, foot - top);
@@ -1345,7 +1341,7 @@ impl Notes {
         let (x, y) = (px as f32 / fp::SCALE, py as f32 / fp::SCALE);
         let field = match self.page {
             Page::Edit(_) => x >= layout::INSET || !self.editor.selection().is_empty(),
-            Page::List => self.typing && studio_on() && x < studio::X + studio::W - 48.,
+            Page::List => self.typing && x < studio::X + studio::W - 48.,
         };
         if self.pane.is_none() && (self.gestures.tracking() || (kind == TOUCH_DOWN && field && !self.flow.moving())) {
             let (l, text, g, e, scroll) = self.edit_parts();

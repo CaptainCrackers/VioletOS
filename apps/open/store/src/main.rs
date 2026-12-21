@@ -2730,7 +2730,11 @@ impl Store {
         }
         parts::title(cv, f, "Store", false);
         let (field, kinds, _) = head();
-        parts::search(cv, f, layout::MARGIN, field, FULL, "Search applications", &self.query, self.typing == Some(Field::Search));
+        if self.typing == Some(Field::Search) {
+            parts::editing_search(cv, f, field, "Search applications", &self.query, &self.editor, &self.gestures);
+        } else {
+            parts::search(cv, f, layout::MARGIN, field, FULL, "Search applications", &self.query, false);
+        }
         // the kinds: the trough and its thumb are the system's; their words are set here in the
         // inks of the boxes the trough belongs to. (parts::segmented prints the words not chosen in
         // the ground's second ink, which vanishes on the trough where ground and boxes are far
