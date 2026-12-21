@@ -195,6 +195,11 @@ fn glyph_over(p: &mut Pen<impl Hardware>, at: usize, w: usize, h: usize, x: u32,
     }
 }
 
+/// The same Studio bolt used in the band, centred in a transient pill.
+pub(super) fn bolt(p: &mut Pen<impl Hardware>, x: u32, y: u32, ink: u32, share: u32) {
+    glyph_over(p, BOLT_AT, BOLT_W, BOLT_H, x - BOLT_W as u32 / 2, y - BOLT_H as u32 / 2, ink, share);
+}
+
 #[path = "voice_corners.rs"]
 mod voice_corners;
 pub use voice_corners::{VoiceStyle, CORNER_ROWS};
@@ -313,7 +318,7 @@ fn time(p: &mut Pen<impl Hardware>, minute: u32, ink: u32) {
 
 /// How much of the pixel whose middle is (cx, cy) lies inside the box (x, y, w, h) whose left
 /// corners are round by `rl` and right ones by `rr`.
-fn round_cover(x: f32, y: f32, w: f32, h: f32, rl: f32, rr: f32, cx: f32, cy: f32) -> f32 {
+pub(super) fn round_cover(x: f32, y: f32, w: f32, h: f32, rl: f32, rr: f32, cx: f32, cy: f32) -> f32 {
     // (a square corner is taken as round by half a px: at 0 a pixel inside covered only half)
     let r = if cx < x + w / 2.0 { rl } else { rr }.min(w / 2.0).min(h / 2.0).max(0.5);
     let qx = (x + r - cx).max(cx - (x + w - r)).max(0.0);

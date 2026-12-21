@@ -19,11 +19,11 @@ pub const AMBER: u32 = 0xffeeb264;
 #[path="status_band.rs"]
 mod status_band;
 #[path = "prompt_type.rs"]
-// (9 Dec) Studio's prompts in Inter (the type and the apps' pictures, ~43 KB) only where the band is drawn over
-// the app: the phone, and QEMU built as the phone. The 32-bit QEMU image has one 1 MiB catalog window and
-// keeps the plain prompts (CI: "catalog exceeds boot window").
-#[cfg(band_over_app)]
+// The 32-bit catalog has one MiB and keeps the built-in face.
+#[cfg(any(band_over_app, target_arch = "aarch64", not(target_os = "none")))]
 mod prompt_type;
+#[path = "charging.rs"]
+pub mod charging;
 pub use status_band::{paint_header, header_colors, HeaderColors, VoiceStyle, CORNER_ROWS};
 pub use status_band::droplet::{self, Droplet};
 pub use status_band::edge::{self, Edge};
@@ -424,6 +424,11 @@ pub fn band_system_on<B: Hardware>(p: &mut Pen<B>, mode: Mode, indicators: u32, 
     let _ = (studio, status, ground);
     p.rect(0, 0, W, BAND_H, ACCENT);
     p.text(16, 44, b"VIOLET SYSTEM", 3, BG);
+    if mode == Mode::Lock && status & (1 << 17) != 0 {
+        // The battery fits above LOCKED, clear of the trusted title and lamps.
+        status_band::battery(p, (status >> 18) & 127, BG, ACCENT, status & ST_CHARGING != 0,
+            status_band::STUDIO_BATTERY_CORNER, true);
+    }
     let what: &[u8] = match mode {
         Mode::Lock => b"LOCKED",
         Mode::Entry => b"PASSCODE",

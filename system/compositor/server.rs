@@ -682,6 +682,9 @@ pub struct Display {
     printed_rows: u32,
     /// Pixel V10 dual-ear top voice glow animation state.
     voice: VoiceState,
+    charging: ui::charging::Motion,
+    charge: ui::charging::Frame,
+    printed_charge: ui::charging::Frame,
     /// The island between the agent's two sides (round 22).
     island: IslandState,
     /// The agent's liquid edge round the screen (edgeSpan: scoop), over whatever is in front
@@ -845,6 +848,9 @@ impl Display {
             alpha_band_live: false,
             printed_rows: BAND_H,
             voice: VoiceState::default(),
+            charging: ui::charging::Motion::default(),
+            charge: ui::charging::Frame::default(),
+            printed_charge: ui::charging::Frame::default(),
             island: IslandState::default(),
             edge: ui::Edge::new(),
             edge_on: false,
@@ -1414,6 +1420,14 @@ impl Display {
         let covered = self.ui.mode() != Mode::App && self.focused && !self.off;
         let mut ms = None;
         let mut at = |m: u32| ms = Some(ms.map_or(m, |n: u32| n.min(m)));
+        if self.focused && !self.off {
+            if let Some(ms) = self.charging.next_ms(now) {
+                at(ms);
+            }
+            if self.charge != self.printed_charge {
+                at(16);
+            }
+        }
         if self.ui.pass.busy() {
             at(CHECKING_MS);
         }
@@ -1593,6 +1607,7 @@ impl Display {
             hw.set_brightness(self.brightness);
         }
         self.front_pid = u32::from_le_bytes([m.tail[0], m.tail[1], m.tail[2], m.tail[3]]);
+        self.charging.update((m.tail[4] >> SYNC_CHARGE_SHIFT) & 7, now);
         self.voice.update(m.tail[4], m.tail[5], m.tail[6], m.tail[7], m.data[31]);
         self.island.update([m.data[28], m.data[29], m.data[30], m.data[31]], m.tail[4] & VOICE_ACTIVE != 0);
         self.drop_top = m.tail[7] & 1 != 0;
@@ -2394,6 +2409,7 @@ impl Display {
         self.edge_on = edge_on;
         self.settle_droplet(mode, now, fresh);
         self.settle_edge(mode, now, fresh);
+        self.settle_charge(mode, now);
         self.tell_usb(hw, now);
         // The hardware layer (planes.rs) off before system UI is drawn under
         // it, and while the Open Runtime is not in front or the screen is
@@ -2403,6 +2419,35 @@ impl Display {
             self.alpha_band_live = false;
         }
         self.draw(hw, mode, now);
+    }
+
+    fn settle_charge(&mut self, mode: Mode, now: u64) {
+        if !self.focused || self.off || !matches!(mode, Mode::App | Mode::Lock) || self.droplet_cover {
+            self.charging.cancel();
+            self.printed_charge = ui::charging::Frame::default();
+        }
+        let frame = self.charging.frame(now, self.band.status, self.band.studio, mode == Mode::Lock, self.voice.reduced);
+        // Paint only. Never claim a contact or expose lock-pad coordinates.
+        let blocked = !frame.bounds.is_empty() && ((self.down && frame.near(self.last_xy.0, self.last_xy.1))
+            || self.client_slots[..self.client_slot_count].iter().any(|s| s.down && frame.near(s.x, s.y))
+            || (self.voice.active && frame.bounds.y0 < ui::CORNER_ROWS));
+        self.charge = if blocked { ui::charging::Frame::default() } else { frame };
+        if mode == Mode::App && !self.charge.bounds.is_empty() {
+            if self.over_app {
+                self.comp.overlay = self.comp.overlay.bound(&self.charge.bounds);
+            } else {
+                // A non-alpha app layer would cover scanout. Switch to the
+                // copied path, without reserving an input or damage region.
+                self.comp.overlay = self.charge.bounds;
+            }
+        }
+        if self.over_app {
+            if self.charge != self.printed_charge {
+                // Restore both footprints from the app surface in the same
+                // composed pass, including the last frame that erases it.
+                self.comp.overlay_left = self.comp.overlay_left.bound(&self.printed_charge.bounds).bound(&self.charge.bounds);
+            }
+        }
     }
 
     /// The liquid round the screen: it pours out of the droplet while the agent is there with the
@@ -2802,7 +2847,7 @@ impl Display {
                 drop_span = hull(drop_span, (a, b));
             }
         }
-        let height = rows_rendered.max(drop_span.1).min(H);
+        let height = rows_rendered.max(drop_span.1).max(self.charge.bounds.y1).min(H);
         if alpha_layer {
             hw.set_overlay_height(height);
         }
@@ -2913,6 +2958,7 @@ impl Display {
             self.drop_force = false;
         }
         if app || force {
+            self.printed_charge = self.charge;
             self.comp.overlay_left = Rect::new(0, 0, 0, 0);
             self.comp.overlay_wanted = false;
             self.comp.ring_left = false;
@@ -3193,6 +3239,7 @@ impl Display {
                 ui::head_fade_in(pen, y, rgb);
             }
         }
+        self.charge.paint(pen);
         ui::paint_edge(pen, &self.edge);
         if j.hold {
             if j.was {
@@ -3338,6 +3385,37 @@ impl Display {
         false
     }
 
+    /// On a dedicated band or the trusted lock screen the underlay is
+    /// different. Recreate only the affected pixels, never read app pixels
+    /// behind the lock or disturb the keypad's tap/arming state.
+    #[inline(never)]
+    fn draw_charge<B: Board>(&mut self, hw: &mut B, mode: Mode) {
+        let r = self.printed_charge.bounds.bound(&self.charge.bounds);
+        if r.is_empty() || !matches!(mode, Mode::App | Mode::Lock) { return; }
+        let t0 = hw.ticks();
+        let body = r.intersect(&Rect::new(0, BAND_H, W, H));
+        if mode == Mode::App && !body.is_empty() && !self.comp.recopy(hw, body) {
+            return;
+        }
+        let mut pen = Pen::new(hw, r);
+        if mode == Mode::Lock {
+            ui::overlay(&mut pen, &self.ui, mode, self.wait, self.counts.0, self.counts.1, self.fp_note);
+        }
+        self.charge.paint(&mut pen);
+        if r.y0 < BAND_H {
+            // Retain the real glyphs and the trusted header over the dock.
+            pen.clip.y1 = r.y1.min(BAND_H);
+            if mode == Mode::Lock {
+                ui::band_system_on(&mut pen, mode, self.band.indicators, self.band.status, self.ui.studio, self.band.ground);
+            } else {
+                ui::band_app_on(&mut pen, self.band.status, self.band.indicators, &self.voice.render(), self.band.studio, self.band.ground);
+            }
+        }
+        self.printed_charge = self.charge;
+        hw.scanout_wrote(r);
+        self.comp.finish(hw, t0, r.area(), r.y0, r.y1);
+    }
+
     fn draw<B: Board>(&mut self, hw: &mut B, mode: Mode, now: u64) {
         if !self.focused || self.off {
             return;
@@ -3350,6 +3428,7 @@ impl Display {
             return;
         }
         self.comp.flush_uncover_copy(hw);
+        let charge_dirty = self.charge != self.printed_charge || self.dirty || !self.comp.scene.damage.is_empty();
         let clip = self.comp.scene.system_region();
         if mode == Mode::App && self.ask_out_ns != 0 {
             if self.ask_frame(hw, now) {
@@ -3446,6 +3525,9 @@ impl Display {
                 || (hw.open_layer_shadow_latched() && self.comp.pending.is_some()))
         {
             self.comp.compose_open_with(hw, B::scan_line);
+        }
+        if charge_dirty {
+            self.draw_charge(hw, mode);
         }
     }
 }

@@ -4635,3 +4635,67 @@ fn in_studio_dark_a_prompt_keeps_light_band_ink() {
     let bright: usize = (16..48).map(|y| (30..130).filter(|&x| ui::luma(p.pixel(x, y)) > 200).count()).sum();
     assert!(bright > 150, "Studio dark prompt band must keep light ink ({bright})");
 }
+
+fn cable(d: &mut Display, p: &mut Phone, state: u8, reduce: bool) {
+    let mut m = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP | SYNC_MIC | SYNC_CAM);
+    let status = (1u32 << 31) | (1 << 16) | (1 << 17) | (53 << 18) | u32::from(state == CABLE_CHARGING) * BAND_CHARGING;
+    m.data[24..28].copy_from_slice(&status.to_le_bytes());
+    m.tail[4] = state << SYNC_CHARGE_SHIFT;
+    m.tail[7] = 2 | (reduce as u8) << 6;
+    p.now += 17_000_000;
+    call(d, p, m);
+}
+
+#[test]
+fn charging_on_home_is_passive_and_restores_the_latest_app_pixels() {
+    let (mut d, mut p) = phone(None);
+    p.surface.fill(0xffffffff);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    cable(&mut d, &mut p, CABLE_OUT, false);
+    let before = p.panel();
+    cable(&mut d, &mut p, CABLE_CHARGING, false);
+    assert_ne!(p.pixel(360, 1598), 0xffffffff);
+    for _ in 0..50 {
+        cable(&mut d, &mut p, CABLE_CHARGING, false);
+    }
+    assert_eq!(p.pixel(360, 1598), 0xffffffff);
+    assert_eq!(p.pixel(640, 90), ui::STUDIO_INK);
+    let during = p.panel();
+    for y in 0..BAND_H as usize {
+        let i = y * W as usize;
+        assert_eq!(during[i..i+600], before[i..i+600]);
+    }
+    assert_eq!(finger(&mut d, &mut p, 610, 110, true), vec![(610, 110, true)]);
+    assert_eq!(p.pixel(640, 90), 0xffffffff);
+    assert_eq!(finger(&mut d, &mut p, 0, 0, false), vec![(610, 110, false)]);
+    p.surface.fill(0xffd0d0d0);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    assert_eq!(p.pixel(640, 90), ui::STUDIO_INK);
+    for _ in 0..120 {
+        cable(&mut d, &mut p, CABLE_FULL, false);
+    }
+    assert!(p.panel()[(W * BAND_H) as usize..PIXELS].iter().all(|&px| px == 0xffd0d0d0));
+    cable(&mut d, &mut p, CABLE_OUT, false);
+    p.now += 380_000_000;
+    d.tick(&mut p);
+    assert!(p.panel()[(W * BAND_H) as usize..PIXELS].iter().any(|&px| px != 0xffd0d0d0));
+    p.now += 200_000_000;
+    d.tick(&mut p);
+    assert!(p.panel()[(W * BAND_H) as usize..PIXELS].iter().all(|&px| px == 0xffd0d0d0));
+}
+
+#[test]
+fn charging_on_lock_respects_reduced_motion_and_never_exposes_the_app() {
+    let (mut d, mut p) = phone(Some("4826"));
+    cable(&mut d, &mut p, CABLE_OUT, true);
+    let before = p.panel();
+    cable(&mut d, &mut p, CABLE_IDLE, true);
+    assert_eq!(p.pixel(640, 90), 0xffffffff);
+    assert_eq!(before[150 * W as usize..PIXELS], p.panel()[150 * W as usize..PIXELS]);
+    p.now += 2_000_000_000;
+    cable(&mut d, &mut p, CABLE_FULL, true);
+    assert_eq!(p.pixel(640, 90), 0xffffffff);
+    cable(&mut d, &mut p, CABLE_OUT, true);
+    assert!(before == p.panel());
+    assert_eq!(mode(&mut d, &mut p), Mode::Lock);
+}
