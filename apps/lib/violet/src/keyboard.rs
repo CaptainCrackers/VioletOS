@@ -3,6 +3,8 @@
 //! lost, a touch is weighed rather than taken at its word, and a letter is written when
 //! the finger lifts. Every printable ASCII character can be typed: the reference's two
 //! layers and, behind the `#+=` key it draws, the signs they leave out.
+mod trackpad;
+pub use trackpad::Pad;
 use std::cell::OnceCell;
 use std::time::{Duration, Instant};
 
@@ -56,6 +58,7 @@ struct Held {
 
 #[derive(Default)]
 pub struct Keyboard {
+    pad: trackpad::Trackpad,
     address: bool,
     typeface: OnceCell<Typography>,
     action: Option<&'static str>,
@@ -273,6 +276,7 @@ impl Keyboard {
 
     /// Let it fall back under the edge.
     pub fn hide(&mut self) {
+        self.cancel_touch();
         self.shown_once = true;
         self.glide(1.0);
     }
@@ -367,13 +371,14 @@ impl Keyboard {
 
     /// A touch on the keyboard. Hand it every touch that begins on the tray (device pixels)
     /// and the text before the caret; it returns the keys to apply with `press`, in order: a
-    /// letter when the finger lifts (or when a second finger comes down), space, delete and
+    /// letter when the finger lifts (or when a second finger comes down), a space on release, delete and
     /// the action key at once. Shift and the layer key are handled here and not returned.
     pub fn touch(&mut self, kind: u16, x: i32, y: i32, context: &str) -> Vec<Key> {
         // (read against the keys where they are drawn: while the tray rises they are lower)
         let (x, y) = (x as f32 / fp::SCALE, y as f32 / fp::SCALE - self.drop());
         let mut out = Vec::new();
         let now = Instant::now();
+        if self.space_touch(kind, x, y, now, &mut out) { return out; }
         match kind {
             TOUCH_DOWN => self.down(x, y, context, now, &mut out),
             TOUCH_MOVE => {
@@ -443,6 +448,7 @@ impl Keyboard {
                 out.push(key);
                 held.repeat = Some(now + REPEAT_AFTER);
             }
+            Key::Space => self.arm_space(now),
             _ => out.push(key),
         }
         self.held = Some(held);
@@ -454,7 +460,7 @@ impl Keyboard {
     pub fn tick(&mut self) -> (Vec<Key>, bool) {
         let now = Instant::now();
         let mut out = Vec::new();
-        let mut redraw = false;
+        let mut redraw = self.update_pad(now);
         if let Some(held) = self.held.as_mut() {
             while held.repeat.is_some_and(|at| at <= now) {
                 out.push(Key::Back);
@@ -472,7 +478,8 @@ impl Keyboard {
     pub fn next_tick(&self) -> Option<Instant> {
         let repeat = self.held.and_then(|h| h.repeat);
         let linger = self.shown.filter(|_| self.held.is_none()).map(|(_, until)| until);
-        [repeat, linger].into_iter().flatten().min()
+        let fade = self.pad.fade.moving().then(Instant::now);
+        [repeat, linger, self.pad.deadline, fade].into_iter().flatten().min()
     }
 
     /// Apply a key to the text. Returns false for a key that changed nothing.
@@ -498,7 +505,11 @@ impl Keyboard {
                 }
                 text.push(c);
             }
-            Key::Back => return text.pop().is_some(),
+            Key::Back => {
+                use unicode_segmentation::UnicodeSegmentation;
+                let Some((at, _)) = text.grapheme_indices(true).next_back() else { return false };
+                text.truncate(at);
+            }
             Key::Go => return false,
             Key::Shift => self.shift = if self.shift == Shift::Off { Shift::Once } else { Shift::Off },
             Key::Page(p) => self.page = p,
@@ -585,6 +596,7 @@ impl Keyboard {
                 }
             };
             let ink = if dark { if strong { 0xFF000000 } else { 0xFFFFFFFF } } else if studio { if strong { 0xFFFFFFFF } else { 0xFF0F0F0F } } else if strong { ground.on_strong } else if function && down { boxes.on_level } else { boxes.ink_1 };
+            let ink = crate::mix(ink, bg, self.pad.fade.value.clamp(0., 1.));
             // a pressed key is drawn a little smaller and is still the same target
             let k = if down && !studio { 0.94 } else { 1.0 }; // (Studio: no shrink, the callout says it)
             c.round_rect(fp::bounds(x + w * (1.0 - k) / 2.0, y + h * (1.0 - k) / 2.0, w * k, h * k), CORNER * fp::SCALE, bg);

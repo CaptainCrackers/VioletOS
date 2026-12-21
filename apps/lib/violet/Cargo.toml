@@ -11,6 +11,7 @@ fontdue = "0.9"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 webpki-roots = { version = "0.26", optional = true }
 miniz_oxide = { version = "0.8", optional = true }
+unicode-segmentation = "1.12"
 
 [features]
 default = ["net"]
