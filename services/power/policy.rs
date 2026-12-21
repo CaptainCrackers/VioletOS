@@ -1133,6 +1133,10 @@ impl Manager {
         board.publish(&snapshot);
     }
 
+    pub fn charge_report(&self) -> u32 {
+        self.charge[0]
+    }
+
     pub fn snapshot(&mut self, board: &impl Board, now: u64) -> Snapshot {
         let table = board.opps();
         let dvfs = opps_valid(table);

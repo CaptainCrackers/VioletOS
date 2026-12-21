@@ -28,6 +28,9 @@
 //   word 17 host   1 while the power key is held (the viewer's P key)
 //   word 18 host   power key presses, counted by the host, so a press
 //                  shorter than the Open Runtime's poll is still seen
+//   word 19 host   POWER_INFO charger state and source (0: no controller)
+//   word 20 guest  accepted haptic patterns
+//   word 21 guest  first requested on-step in ms
 use crate::process::policy::{Board, DvfsStep, Opp, Reading, Snapshot, Zone};
 use crate::protocol::*;
 
@@ -72,6 +75,17 @@ const WAKE_PROCESSES: u32 = 1 << 3 | 1 << 4 | 1 << 7 | 1 << 24;
 pub fn key() -> Message {
     let mut r = Message::result(get(17) & 1);
     r.arg = get(18);
+    r
+}
+/// Record accepted requests at the motor boundary. Like the phone, answer
+/// with a key sample so a simultaneous power press isn't lost.
+pub fn haptic(m: &Message) -> Message {
+    let mut r = key();
+    r.data[..5].copy_from_slice(b"VIB2\x01");
+    if let Some(pattern) = crate::process::motor::Pattern::decode(m.value & 0xff, &m.data) {
+        set(21, u32::from(pattern.steps()[0]));
+        set(20, get(20).wrapping_add(1));
+    }
     r
 }
 pub fn command(value: u32) -> Message {
@@ -120,6 +134,9 @@ impl Hardware {
     }
 }
 impl Board for Hardware {
+    fn charge(&mut self, _: Option<i32>, _: u64) -> [u32; 2] {
+        [get(19) & 0xff, 0]
+    }
     fn temperature(&mut self) -> Reading {
         match get(2) {
             0 => Reading::Absent,

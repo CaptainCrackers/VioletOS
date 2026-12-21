@@ -15,7 +15,7 @@ The look is dark layered paper with cream icons pressed into it ([paper.rs](apps
 
 | Command | What you get |
 | --- | --- |
-| `make emulator` | A clickable seL4 window (the AArch64 system; `make emulator32` for the 32-bit one) that boots straight to Home. Sound plays through the Mac's speakers; the arrow keys are the volume buttons, **H** plugs in headphones and **P** is the power button (tap to turn the screen off or on, hold to power off). Close the window or press Escape to quit. |
+| `make emulator` | A clickable seL4 window (the AArch64 system; `make emulator32` for the 32-bit one) that boots straight to Home. Sound plays through the Mac's speakers; the arrow keys are the volume buttons, **H** plugs in headphones, **C** toggles the charger, **F** simulates full, **N** connects without charging and **P** is the power button (tap to turn the screen off or on, hold to power off). Close the window or press Escape to quit. |
 | `make sim` | The original native SDL simulator, including its clock and system screens. Use it for quick layout and interaction experiments. |
 | `make test-emulator` | Eight QEMU scenarios covering touch transfer failures, controller recovery and watchdog handling; where touch works, a tap on Home must open Settings. |
 | `make test-isolation` | Boots a diagnostic image and checks that seL4 faults when the UI tries to read touch registers, disk registers or the disk transfer buffer. |

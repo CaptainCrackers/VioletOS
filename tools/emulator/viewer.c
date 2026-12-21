@@ -89,6 +89,7 @@ int main(int argc, char **argv) {
     if (frame == MAP_FAILED || sound == MAP_FAILED || low == MAP_FAILED) { perror("guest memory"); return 1; }
     power = (volatile uint32_t *)low + POWER_WORD;
     power[17] = 0;
+    power[19] = 1; // unplugged
     sound[0] = 0;
     heard = sound[5];
     if (SDL_Init(SDL_INIT_VIDEO)) goto fail;
@@ -146,6 +147,12 @@ int main(int argc, char **argv) {
                              : (k == SDLK_DOWN || k == SDLK_MINUS) ? 2 : 0;
                 if (bit) sound[0] = e.type == SDL_KEYDOWN ? sound[0] | bit : sound[0] & ~bit;
                 if (k == SDLK_h && e.type == SDL_KEYDOWN) { sound[1] ^= 1; title(window); }
+                // C toggles the cable. F and N exercise other attached states.
+                if (e.type == SDL_KEYDOWN && !e.key.repeat) {
+                    if (k == SDLK_c) power[19] = power[19] == 1 ? 2 : 1;
+                    if (k == SDLK_f) { power[0] = 100; power[19] = 3; }
+                    if (k == SDLK_n) power[19] = 8;
+                }
                 // P is the power button: tap to turn the screen off or on, hold for the power sheet.
                 if (k == SDLK_p) {
                     power[17] = e.type == SDL_KEYDOWN;

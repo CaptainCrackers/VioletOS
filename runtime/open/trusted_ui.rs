@@ -107,10 +107,6 @@ struct State {
     battery_present: bool,
     /// Its charge, percent (the band's battery pill prints it: bars.js `.bat`).
     battery_percent: u32,
-    /// The charger's state (Power's POWER_INFO), read every CHARGE_EVERY_NS: on a charger,
-    /// charging or full, the band's battery has its bolt.
-    charge_checked: Option<u64>,
-    charging: bool,
     synced_ns: u64,
     /// The screen is off (power.rs): Display locks.
     asleep: bool,
@@ -164,8 +160,6 @@ fn st() -> &'static mut State {
             battery_checked: None,
             battery_present: false,
             battery_percent: 0,
-            charge_checked: None,
-            charging: false,
             synced_ns: 0,
             asleep: false,
             usb: false,
@@ -474,9 +468,10 @@ fn band_status(minute: u32, wifi: bool, cell: u32, battery: bool, percent: u32, 
     (1 << 31) | (minute & 0xffff) | (wifi as u32) << 16 | (battery as u32) << 17 | charge | ((cell & 7) << 25) | words
 }
 
-/// How often the band asks Power whether the phone is on its charger: a cable put in shows its
-/// bolt within this long.
-const CHARGE_EVERY_NS: u64 = 5_000_000_000;
+/// A cable or charging-state change merits a fresh percentage immediately.
+pub(super) fn refresh_battery() {
+    st().battery_checked = None;
+}
 
 /// Pack `(VOICE_* flags, out_u8, in_u8)` for `SCREEN_SYNC` request `tail[4..7]`.
 fn voice_pack(now: u64, host_demo: bool) -> (u8, u8, u8) {
@@ -718,19 +713,18 @@ impl Runtime {
             let state = if st().agent_paired == Some(true) { "1|idle|0" } else { "0|unpaired|0" };
             self.ephemeral_settings.insert(String::from("agent.ui"), String::from(state));
         }
+        let v_flags = v_flags | (self.power.cable << SYNC_CHARGE_SHIFT);
         let voice_word = (v_flags as u32) | ((v_out as u32) << 8) | ((v_in as u32) << 16);
         if st().battery_checked.is_none_or(|t| now.saturating_sub(t) >= 30_000_000_000) {
-            let battery = super::request(GET, POWER, 0);
-            st().battery_checked = Some(now);
-            st().battery_present = battery.op == OK && battery.value <= 100;
-            st().battery_percent = if st().battery_present { battery.value } else { 0 };
-        }
-        if st().charge_checked.is_none_or(|t| now.saturating_sub(t) >= CHARGE_EVERY_NS) {
-            // POWER_INFO's tail word 0: the charger's state in its low four bits
+            // POWER_INFO normalises both the Pure's millivolts and the Play's
+            // fuel gauge to a percentage. A failed IPC is not a reading.
             let info = super::request_with(GET, POWER, POWER_INFO, 0);
-            let state = u32::from_le_bytes([info.tail[0], info.tail[1], info.tail[2], info.tail[3]]) & 0xf;
-            st().charge_checked = Some(now);
-            st().charging = info.op == OK && matches!(state, POWER_CHARGE_CHARGING | POWER_CHARGE_FULL);
+            if info.op == OK {
+                let pct = u32::from_le_bytes(info.data[20..24].try_into().unwrap());
+                st().battery_present = pct <= 100;
+                st().battery_percent = pct.min(100);
+            }
+            st().battery_checked = Some(now);
         }
         if st().time_city.is_none() {
             st().time_city = Some(self.setting("time.city").and_then(|v| v.trim().parse().ok()).unwrap_or(0));
@@ -744,7 +738,7 @@ impl Runtime {
         }
         let utc_secs = (super::timesync::wall_ns(now) / 1_000_000_000) as i64;
         let minute = super::tz::band_minute(utc_secs, st().time_city.unwrap_or(0), st().time_24h.unwrap_or(false));
-        let words = self.wifi.cell_band_words() | if st().charging { BAND_CHARGING } else { 0 };
+        let words = self.wifi.cell_band_words() | if self.power.cable == CABLE_CHARGING { BAND_CHARGING } else { 0 };
         let status = band_status(minute, self.wifi.linked(), self.wifi.cell_band_bits(), st().battery_present, st().battery_percent, words);
         let island = self.island_word(now, v_flags & VOICE_ACTIVE != 0);
         let (drop_top, non_classic, active_ground) = self.sync_band_look();

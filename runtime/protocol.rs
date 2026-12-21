@@ -211,7 +211,9 @@ pub const POWER_LOCK_FULL: u32 = 1;
 pub const POWER_LOCK_SCREEN_OFF: u32 = 2;
 /// The power key, for the Open Runtime (runtime/open/power.rs). GET: value bit 0
 /// is set while the key is held; arg counts presses where the board latches them
-/// (QEMU), so a press shorter than a poll is still seen.
+/// (QEMU), so a press shorter than a poll is still seen. Value bits 8..15
+/// carry the cached POWER_INFO charger state and source. Zero is no sample
+/// (also the case for a motor reply standing in for a key reading).
 pub const POWER_KEY: u32 = 34;
 pub const CATALOG: u32 = 9;
 pub const QUIT: u32 = 10;
@@ -492,7 +494,7 @@ pub const DISPLAY_COMPONENT: u32 = 5;
 /// running passcode check, the idle lock and any drawing. Reply arg: the EV_* events since the
 /// last SYNC; data[0..4]: the pid whose prompt was answered (EV_ANSWER). The request's
 /// tail[0..4] is the pid of the app in front (0: none), which a pairing prompt is shown over;
-/// tail[4..7] is the voice glow state (VOICE_* flags, agent output level 0..=255, mic input
+/// tail[4..7] is the voice glow state (VOICE_* flags | cable << 3, agent output level 0..=255, mic input
 /// level 0..=255); tail[7] bits 0..2 are drop_top, studio, key_home. Bits 3..5 select
 /// Edge (0), Bars, Wave, Gauge, Lamp, Glow. Bit 6 reduces motion, bit 7 indicates connecting.
 /// data[31] bit 7 selects the three-row Edge ramp.
@@ -777,3 +779,24 @@ pub const VOICE_ACTIVE: u8 = 1;
 pub const VOICE_MUTED: u8 = 2;
 /// Runtime verified the Agent is the sole mic reader. SYNC_MIC still reports actual use.
 pub const VOICE_AGENT_MIC_ONLY: u8 = 4;
+
+/// SCREEN_SYNC tail[4] bits 3..5 alongside the three voice flags.
+/// A level, not a command. The first valid reading establishes a baseline.
+pub const SYNC_CHARGE_SHIFT: u32 = 3;
+pub const CABLE_OUT: u8 = 1;
+pub const CABLE_CHARGING: u8 = 2;
+pub const CABLE_FULL: u8 = 3;
+pub const CABLE_IDLE: u8 = 4;
+
+/// A missing controller or a failed bus read cannot establish a cable edge.
+/// A fault with a known input, like a thermal hold, means connected only.
+pub fn cable_state(report: u8, previous: u8) -> u8 {
+    match u32::from(report & 15) {
+        POWER_CHARGE_UNPLUGGED => CABLE_OUT,
+        POWER_CHARGE_CHARGING => CABLE_CHARGING,
+        POWER_CHARGE_FULL => CABLE_FULL,
+        POWER_CHARGE_HOT | POWER_CHARGE_COLD | POWER_CHARGE_NO_TEMPERATURE | POWER_CHARGE_IDLE => CABLE_IDLE,
+        POWER_CHARGE_FAULT if report >> 4 != 0 => CABLE_IDLE,
+        _ => previous,
+    }
+}

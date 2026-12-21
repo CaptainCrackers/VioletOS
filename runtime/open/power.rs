@@ -27,6 +27,8 @@ pub struct Power {
     quiet: bool,
     /// The screen is off.
     pub asleep: bool,
+    /// Last valid physical state, across app switches and screen sleep.
+    pub cable: u8,
 }
 
 impl Runtime {
@@ -39,6 +41,19 @@ impl Runtime {
             self.power.quiet = key.op != OK;
             if key.op != OK {
                 return;
+            }
+            let old = self.power.cable;
+            self.power.cable = cable_state((key.value >> 8) as u8, old);
+            if self.power.cable != old {
+                trusted_ui::refresh_battery();
+                if old == CABLE_OUT {
+                    if self.power.asleep && trusted_ui::locked() {
+                        self.screen_on();
+                    }
+                    if !self.setting("fp.haptics").is_some_and(|v| v.trim() == "off") {
+                        super::haptic::play("tick");
+                    }
+                }
             }
             match self.power.key.update(key.value & 1 != 0, key.arg, now, !self.power.asleep) {
                 Some(Press::Short) if self.power.asleep => self.screen_on(),

@@ -266,3 +266,24 @@ fn fogona_power_off_sets_ps_hold_and_restores_it_if_firmware_returns() {
     assert!(called);
     assert_eq!(writes, [(0x5b,1), (0x5a,0x54), (0x5b,0x81), (0x5b,1), (0x5a,0x57), (0x5b,0x81)]);
 }
+
+#[test]
+fn charger_reports_distinguish_a_connection_from_a_bolt_and_a_missing_sample() {
+    let mut state = 0;
+    let mut plugs = 0;
+    let mut unplugs = 0;
+    // Key replies include the source. A motor reply has no charge sample.
+    for (report, expected) in [
+        (0, 0), (1, CABLE_OUT), (0x38, CABLE_IDLE), (0x32, CABLE_CHARGING),
+        (0x12, CABLE_CHARGING), (0, CABLE_CHARGING), (7, CABLE_CHARGING),
+        (0x13, CABLE_FULL), (0x14, CABLE_IDLE), (0x15, CABLE_IDLE),
+        (0x16, CABLE_IDLE), (0x17, CABLE_IDLE), (1, CABLE_OUT), (1, CABLE_OUT),
+    ] {
+        let next = cable_state(report, state);
+        assert_eq!(next, expected);
+        plugs += usize::from(state == CABLE_OUT && next != state);
+        unplugs += usize::from(state > CABLE_OUT && next == CABLE_OUT);
+        state = next;
+    }
+    assert_eq!((plugs, unplugs), (1, 1));
+}

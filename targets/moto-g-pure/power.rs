@@ -394,6 +394,26 @@ impl Hardware {
 }
 
 impl Board for Hardware {
+    #[cfg(target_arch = "aarch64")]
+    fn charge(&mut self, _: Option<i32>, _: u64) -> [u32; 2] {
+        // REG01 enables charging even without a cable. Report the actual
+        // bq25601 REG08 power-good and charge status, never the enable bit.
+        if !ready() || matches!(unsafe { (*core::ptr::addr_of!(CHARGER)).state },
+            charger::State::Absent | charger::State::Unknown) {
+            return [0; 2];
+        }
+        let Some(status) = charger::Regs::read(&mut I2c5, 0x08) else { return [0; 2] };
+        let state = if status & 4 == 0 {
+            POWER_CHARGE_UNPLUGGED
+        } else {
+            match (status >> 3) & 3 {
+                1 | 2 => POWER_CHARGE_CHARGING,
+                3 => POWER_CHARGE_FULL,
+                _ => POWER_CHARGE_IDLE,
+            }
+        };
+        [state, u32::from(status) << 16]
+    }
     fn temperature(&mut self) -> Reading {
         if !ready() {
             return Reading::Failed;

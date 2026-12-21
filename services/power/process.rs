@@ -293,6 +293,8 @@ pub fn run() -> ! {
             #[cfg(moto_board)]
             (CAMERA_COMPONENT,PMIC_ACCESS,GET|EXECUTE) => power_backend::camera_pmic(m.op,m.value,m.arg),
             (RADIO_BADGE,RADIO_RAILS,EXECUTE) if m.value <= 1 => radio_rails(manager, m.value != 0),
+            #[cfg(not(any(moto_board, fogona_power)))]
+            (3,POWER,EXECUTE) if m.value & !0xff == POWER_HAPTIC => power_backend::haptic(&m),
             (3,POWER,GET) if m.value == POWER_INFO => info(manager, &board, now),
             (3,POWER,GET) if m.value == POWER_ACCEL => accel(&mut board),
             (3,POWER,GET) if m.value & !0xff == POWER_LOCKS => locks(manager, (m.value & 0xff) as usize, m.arg != 0, now),
@@ -312,7 +314,13 @@ pub fn run() -> ! {
             (3,POWER,EXECUTE) if matches!(m.value & !0xff, POWER_SUSPEND | POWER_SUSPEND_FIRMWARE | POWER_SUSPEND_AUTO) =>
                 power_backend::suspend_execute(m.value, m.arg, now),
             (3,POWER,GET) => power_backend::read(),
-            (3,POWER_KEY,GET) => power_backend::key(),
+            (3,POWER_KEY,GET) => {
+                // Deliver the latest housekeeping sample on the existing key
+                // poll. No extra timer, synchronous RPC or gauge transaction.
+                let mut r = power_backend::key();
+                r.value |= (manager.charge_report() & 0xff) << 8;
+                r
+            }
             // Runtime has blanked the screen. With a wake lock held the
             // screen stays off and the suspend waits: arg names the kinds.
             // Sleep and wake are refused (OFFLINE) once Power has commanded a
