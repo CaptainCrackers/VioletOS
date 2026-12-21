@@ -84,6 +84,8 @@ struct App {
     typing: bool,
     text: String,
     editor: Editor,
+    draft: studio::Draft,
+    draft_dirty: bool,
     hold: Hold,
     /// The original text, never the words after display wrapping.
     selected: Option<(String, Rect)>,
@@ -344,6 +346,7 @@ impl App {
         let at = self.seconds();
         self.lines.push(Line { from: self.nickname.clone(), text, mine: true, at });
         self.text.clear();
+        self.draft_dirty = true;
         self.editor.reset("");
         // what you said is seen: the page goes to its end
         self.pinned = true;
@@ -366,6 +369,15 @@ impl App {
         }
     }
 
+    fn draft_hit(&self, x: f32, y: f32) -> studio::Hit {
+        let floor = self.floor();
+        let hit = studio::hit(x, y, floor);
+        if hit == studio::Hit::Page && y >= studio::field_top(floor) - self.draft.extra()
+            && (studio::SIDE..360.0 - studio::SIDE).contains(&x) {
+            studio::Hit::Field
+        } else { hit }
+    }
+
     fn show_menu(&self, t: &Typography) {
         if let Some((text, rect)) = &self.selected {
             let mut read_only = Editor::default();
@@ -373,12 +385,13 @@ impl App {
             read_only.menu(text, Policy::ReadOnly, *rect);
         } else {
             // The field moves up with the keyboard. Use its resting frame.
-            let field = if self.studio && self.typing {
-                studio::field(studio::field_top(800.0 - violet::keyboard::HEIGHT))
+            let anchor = if self.studio {
+                let floor = if self.typing { 800.0 - violet::keyboard::HEIGHT } else { 800.0 };
+                self.draft.anchor(t, &self.text, &self.editor, studio::field_top(floor))
             } else {
-                self.field()
+                self.field().anchor(t, &self.editor, &self.text)
             };
-            self.editor.menu(&self.text, Policy::Editable, field.anchor(t, &self.editor, &self.text));
+            self.editor.menu(&self.text, Policy::Editable, anchor);
         }
     }
 
@@ -390,17 +403,31 @@ impl App {
             return;
         }
         self.editor.handle(e, &mut self.text, LIMIT, Policy::Editable);
+        if matches!(Action::from_event(e), Some(Action::Paste | Action::SelectAll)) {
+            if self.studio { self.type_on(true); } else { self.typing = true; }
+        }
+        if self.studio {
+            self.draft_dirty = false;
+            self.draft = studio::Draft::new(t, &self.text, self.editor.caret());
+        }
         if Action::from_event(e) == Some(Action::SelectAll) { self.show_menu(t); }
     }
 
-    fn place_caret(&mut self, t: &Typography, x: f32, hold: bool) {
-        let pos = self.field().hit(t, &self.editor, &self.text, x);
+    fn place_caret(&mut self, t: &Typography, x: f32, y: f32, hold: bool) {
+        let pos = if self.studio {
+            self.draft.hit(t, &self.text, x, y, studio::field_top(self.floor()))
+        } else {
+            self.field().hit(t, &self.editor, &self.text, x)
+        };
         if hold {
             if !self.editor.selection().contains(&pos) { self.editor.word(&self.text, pos); }
         } else {
             self.editor.select(&self.text, pos..pos);
         }
-        if self.studio { self.type_on(true); } else { self.typing = true; }
+        if self.studio {
+            self.draft = studio::Draft::new(t, &self.text, self.editor.caret());
+            self.type_on(true);
+        } else { self.typing = true; }
         if hold { self.show_menu(t); }
     }
 
@@ -410,7 +437,7 @@ impl App {
         for part in &self.laid.parts {
             if let studio::Part::Bubble { x: left, y: top, w, h, .. } = part {
                 let line = spoken.next()?;
-                let page = fp::bounds(0.0, 0.0, 360.0, studio::field_top(self.floor()));
+                let page = fp::bounds(0.0, 0.0, 360.0, studio::field_top(self.floor()) - self.draft.extra());
                 let rect = fp::bounds(*left, top - scroll, *w, *h).intersect(page);
                 if rect.contains(x, y) { return Some((line.text.clone(), rect)); }
             }
@@ -424,7 +451,7 @@ impl App {
                 self.hold.finish();
                 self.selected = None;
                 let field = if self.studio {
-                    let hit = studio::hit(e.x as f32 / fp::SCALE, e.y as f32 / fp::SCALE, self.floor());
+                    let hit = self.draft_hit(e.x as f32 / fp::SCALE, e.y as f32 / fp::SCALE);
                     hit == studio::Hit::Field || (hit == studio::Hit::Page && !self.flow.moving()
                         && (!self.typing || e.y < violet::keyboard::TOP) && self.bubble(e.x, e.y).is_some())
                 } else {
@@ -447,11 +474,11 @@ impl App {
         self.finger = None;
         self.pressed = None;
         self.flow.cancel(Instant::now());
-        if self.studio && studio::hit(x as f32 / fp::SCALE, y as f32 / fp::SCALE, self.floor()) == studio::Hit::Page {
+        if self.studio && self.draft_hit(x as f32 / fp::SCALE, y as f32 / fp::SCALE) == studio::Hit::Page {
             self.selected = self.bubble(x, y);
             if self.selected.is_some() { self.show_menu(t); }
         } else {
-            self.place_caret(t, x as f32 / fp::SCALE, true);
+            self.place_caret(t, x as f32 / fp::SCALE, y as f32 / fp::SCALE, true);
         }
     }
 
@@ -484,7 +511,7 @@ impl App {
                 }
                 match self.pressed.take() {
                     Some(Hit::Home) => violet::home(),
-                    Some(Hit::Composer) => self.place_caret(t, x as f32 / fp::SCALE, false),
+                    Some(Hit::Composer) => self.place_caret(t, x as f32 / fp::SCALE, y as f32 / fp::SCALE, false),
                     Some(Hit::Send) => {
                         self.say();
                         self.typing = false;
@@ -542,7 +569,7 @@ impl App {
             self.laid = studio::lay(t, &said, quiet.as_deref(), &clock);
             self.laid_for = key;
         }
-        let (view, most) = studio::room(&self.laid, self.floor());
+        let (view, most) = studio::room(&self.laid, self.floor() - self.draft.extra());
         self.flow.resize(view, most);
         if self.pinned && !self.flow.tracking() && !self.flow.moving() {
             self.flow.set(most);
@@ -564,6 +591,7 @@ impl App {
                     self.say();
                 }
             } else {
+                self.draft_dirty = true;
                 self.editor.press(&mut self.keys, k, &mut self.text, LIMIT);
             }
         }
@@ -597,8 +625,8 @@ impl App {
                     return true;
                 }
                 let floor = self.floor();
-                let hit = studio::hit(x, y, floor);
-                let (view, most) = studio::room(&self.laid, floor);
+                let hit = self.draft_hit(x, y);
+                let (view, most) = studio::room(&self.laid, floor - self.draft.extra());
                 self.flow.resize(view, most);
                 // a page still moving is caught where it is; that touch presses nothing
                 let caught = hit == studio::Hit::Page && self.flow.down(y, stamp, now);
@@ -635,7 +663,7 @@ impl App {
                     self.flow.up(stamp, now);
                 } else if !f.moved {
                     match f.hit {
-                        studio::Hit::Field => self.place_caret(t, x, false),
+                        studio::Hit::Field => self.place_caret(t, x, y, false),
                         studio::Hit::Send if self.can_send() => {
                             fp::feel::haptic("press");
                             self.say();
@@ -662,12 +690,12 @@ impl App {
         }
         if self.flow.moving() && self.finger.is_none() {
             self.flow.step(Instant::now());
-            let (_, most) = studio::room(&self.laid, self.floor());
+            let (_, most) = studio::room(&self.laid, self.floor() - self.draft.extra());
             if !self.flow.moving() {
                 self.pinned = self.flow.offset() >= most - 0.5;
             }
         } else if self.finger.is_none() && !self.flow.moving() {
-            let (_, most) = studio::room(&self.laid, self.floor());
+            let (_, most) = studio::room(&self.laid, self.floor() - self.draft.extra());
             if !self.pinned && self.flow.offset() >= most - 0.5 {
                 self.pinned = true;
             }
@@ -678,6 +706,10 @@ impl App {
         if !self.studio {
             return self.draw_classic(c, f, t);
         }
+        if self.draft_dirty {
+            self.draft = studio::Draft::new(t, &self.text, self.editor.caret());
+            self.draft_dirty = false;
+        }
         self.relayout(t);
         let page = studio::Page {
             near: self.peers.len(),
@@ -686,6 +718,7 @@ impl App {
             floor: self.floor(),
             text: &self.text,
             editor: &self.editor,
+            draft: &self.draft,
             selected: self.selected.as_ref().map(|(_, rect)| *rect),
             typing: self.typing,
             can_send: self.can_send(),
@@ -938,6 +971,8 @@ fn main() {
         typing: false,
         text: String::new(),
         editor: Editor::default(),
+        draft: studio::Draft::new(&type_, "", 0),
+        draft_dirty: false,
         hold: Hold::default(),
         selected: None,
         keyboard: Keyboard::default(),

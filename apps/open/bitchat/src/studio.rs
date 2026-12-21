@@ -241,6 +241,7 @@ pub struct Page<'a> {
     pub floor: f32,
     pub text: &'a str,
     pub editor: &'a Editor,
+    pub draft: &'a Draft,
     pub selected: Option<Rect>,
     pub typing: bool,
     pub can_send: bool,
@@ -254,7 +255,7 @@ fn r(x: f32, y: f32, w: f32, h: f32) -> Rect {
 
 pub fn draw(cv: &mut Canvas, f: &Typography, p: &Page) {
     st::page(cv);
-    let foot = field_top(p.floor);
+    let foot = field_top(p.floor) - p.draft.extra();
     let s = fp::snap(p.scroll);
     let full = cv.bounds();
     // (9 Dec, evening, the scroll edge: faceplate 3b48da0) what is said runs on under the field to
@@ -298,7 +299,7 @@ pub fn draw(cv: &mut Canvas, f: &Typography, p: &Page) {
     // the ground over the last of what runs under the field, while words pass under it (at the
     // page's end, where the design's picture has the last bubble whole and crisp 24 over the
     // field, it has gone), and under the status band once the page is scrolled
-    let (_, most) = room(p.laid, p.floor);
+    let (_, most) = room(p.laid, p.floor - p.draft.extra());
     let (head, low) = st::edges(p.scroll, most);
     cv.set_clip(Rect::new(0, 0, full.x1, fp::px(p.floor)).intersect(full));
     st::head_edge(cv, 0.0, st::HEAD_EDGE, head);
@@ -318,7 +319,73 @@ pub fn field(top: f32) -> Field {
     Field::new(field_style(), SIDE + FIELD_IN, top + (FIELD - 20.0) / 2.0, sx - (SIDE + FIELD_IN) - 4.0)
 }
 
-/// The foot: the field (52, corner 26) with the words 20 in, and the send key inside its end.
+/// Visible UTF-8 ranges, shared by paint, hit testing and the menu. Keep
+/// the existing 52 point field for one line and grow upwards for up to four.
+/// Hard breaks are invisible and remain in the underlying draft.
+pub struct Draft {
+    rows: Vec<std::ops::Range<usize>>,
+    caret_row: usize,
+}
+
+impl Draft {
+    pub fn new(f: &Typography, text: &str, caret: usize) -> Self {
+        let width = send_frame(0.0).0 - SIDE - FIELD_IN - 6.0;
+        let mut rows = Vec::new();
+        let mut start = 0;
+        for (i, c) in text.char_indices() {
+            if c == '\n' || c == '\r' {
+                if c != '\n' || !text[..i].ends_with('\r') {
+                    rows.push(start..i);
+                }
+                start = i + 1;
+            } else if i > start && f.width(field_style(), &text[start..i+c.len_utf8()]) > width {
+                rows.push(start..i);
+                start = i;
+            }
+        }
+        rows.push(start..text.len());
+        let current = rows.partition_point(|r| r.start <= caret).saturating_sub(1);
+        let first = current.saturating_sub(3);
+        let end = (first + 4).min(rows.len());
+        Self { rows: rows[first..end].to_vec(), caret_row: current - first }
+    }
+
+    pub fn extra(&self) -> f32 {
+        (self.rows.len() - 1) as f32 * 20.0
+    }
+
+    pub fn hit(&self, f: &Typography, text: &str, x: f32, y: f32, bottom_row: f32) -> usize {
+        let top = bottom_row - self.extra() + (FIELD - 20.0) / 2.0;
+        let line = (((y - top) / 20.0) as usize).min(self.rows.len() - 1);
+        let r = &self.rows[line];
+        r.start + field(top).nearest(f, &text[r.clone()], x - SIDE - FIELD_IN)
+    }
+
+    /// Select only the portion on this row. A soft wrap has a single
+    /// insertion point on the following line.
+    fn selection(&self, row: usize, editor: &Editor, line: &str) -> Option<Editor> {
+        let r = &self.rows[row];
+        let sel = editor.selection();
+        let a = sel.start.clamp(r.start, r.end) - r.start;
+        let b = sel.end.clamp(r.start, r.end) - r.start;
+        if a == b && (!sel.is_empty() || row != self.caret_row) {
+            return None;
+        }
+        let mut local = Editor::default();
+        local.select(line, a..b);
+        Some(local)
+    }
+
+    pub fn anchor(&self, f: &Typography, text: &str, editor: &Editor, bottom_row: f32) -> Rect {
+        let top = bottom_row - self.extra();
+        self.rows.iter().enumerate().filter_map(|(i, row)| {
+            let line = &text[row.clone()];
+            let local = self.selection(i, editor, line)?;
+            Some(field(top + i as f32 * 20.0).anchor(f, &local, line))
+        }).reduce(|a,b| a.union(b)).unwrap_or_else(|| r(SIDE + FIELD_IN, top, 1.5, FIELD + self.extra()))
+    }
+}
+
 fn draw_foot(cv: &mut Canvas, f: &Typography, top: f32, p: &Page) {
     let (text, typing) = (p.text, p.typing);
     if text.len() > super::MAX_TEXT {
@@ -326,18 +393,23 @@ fn draw_foot(cv: &mut Canvas, f: &Typography, top: f32, p: &Page) {
         cv.round_rect(r(SIDE, top - 28.0, WIDE, 24.0), 12.0 * fp::SCALE, st::GROUND);
         f.label_mid(cv, body(), &limit, SIDE, 360.0 - SIDE, top - 26.0, st::TILE_INK);
     }
-    cv.round_rect(r(SIDE, top, WIDE, FIELD), FIELD / 2.0 * fp::SCALE, if typing { FIELD_TYPING } else { st::TILE });
-    let (sx, sy, side) = send_frame(top);
+    let extra = p.draft.extra();
+    cv.round_rect(r(SIDE, top, WIDE, FIELD + extra), FIELD / 2.0 * fp::SCALE, if typing { FIELD_TYPING } else { st::TILE });
+    let (sx, sy, side) = send_frame(top + extra);
     let style = field_style();
     let room = sx - (SIDE + FIELD_IN) - 4.0;
     let line_top = top + (FIELD - 20.0) / 2.0;
     if text.is_empty() {
         fp::parts::one_line(cv, f, style, PLACEHOLDER, SIDE + FIELD_IN, line_top, room, st::SOFT);
-    } else if !typing {
-        fp::parts::one_line(cv, f, style, &text.replace(['\r', '\n'], " "), SIDE + FIELD_IN, line_top, room, st::INK);
     }
-    if typing {
-        field(top).draw(cv, f, p.editor, text, st::INK);
+    for (i, row) in p.draft.rows.iter().enumerate() {
+        let line = &text[row.clone()];
+        let offset = i as f32 * 20.0;
+        if let Some(local) = p.draft.selection(i, p.editor, line).filter(|_| typing) {
+            field(top + offset).draw(cv, f, &local, line, st::INK);
+        } else {
+            f.label(cv, style, line, SIDE + FIELD_IN, line_top + offset, st::INK);
+        }
     }
     send_key(cv, sx, sy, side, p.can_send, p.send_down);
 }
@@ -443,7 +515,7 @@ mod tests {
     #[test]
     fn a_draft_keeps_line_breaks_and_places_the_caret_after_multibyte_text() {
         let f = Typography::load();
-        let field = field(field_top(500.0));
+        let top = field_top(500.0);
         let mut editor = Editor::default();
         let mut text = String::from("ab");
         editor.select(&text, 1..1);
@@ -451,12 +523,34 @@ mod tests {
         assert!(editor.replace(&mut text, insert, super::super::LIMIT));
         assert_eq!(text, "aé\n🌱b");
         assert_eq!(editor.caret(), 1 + insert.len());
-        let rect = field.anchor(&f, &editor, &text);
-        assert_eq!(rect.x0, fp::px(SIDE + FIELD_IN + f.width(field_style(), "aé 🌱")));
-        assert_eq!(field.hit(&f, &editor, &text, SIDE + FIELD_IN), 0);
+        let draft = Draft::new(&f, &text, editor.caret());
+        assert_eq!(draft.extra(), 20.0);
+        let rect = draft.anchor(&f, &text, &editor, top);
+        assert_eq!(rect.x0, fp::px(SIDE + FIELD_IN + f.width(field_style(), "🌱")));
+        assert_eq!(draft.hit(&f, &text, SIDE + FIELD_IN, top, top), 0);
+        assert_eq!(draft.hit(&f, &text, SIDE + FIELD_IN, top + 26.0, top), "aé\n".len());
         assert!(editor.undo(&mut text));
         assert_eq!(text, "ab");
         assert_eq!(editor.caret(), 1);
+    }
+
+    #[test]
+    fn clipped_draft_tracks_a_trailing_newline_and_spans_the_selected_rows() {
+        let f = Typography::load();
+        let text = "🍃\r\n1\n2\n3\n4\n";
+        let mut editor = Editor::default();
+        editor.reset(text);
+        let d = Draft::new(&f, text, editor.caret());
+        assert_eq!(d.rows.len(), 4);
+        assert_eq!(d.rows[3], text.len()..text.len());
+        assert_eq!(d.extra(), 60.0);
+        editor.select(text, 0..text.len());
+        let r = d.anchor(&f, text, &editor, 500.0);
+        assert_eq!(r.height(), fp::px(60.0));
+        let long = "é".repeat(150);
+        let d = Draft::new(&f, &long, 0);
+        assert!(d.rows.len() > 1);
+        assert!(d.rows.iter().all(|row| long.get(row.clone()).is_some()));
     }
 
     /// The foot: the field 12 from the sides and the bottom, 52 high; the send key 44 inside its end
