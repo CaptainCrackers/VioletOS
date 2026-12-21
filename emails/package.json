@@ -1,1 +1,8 @@
-{"private":true,"type":"module","scripts":{"test":"python3 compile.py && node --test render-email.test.mjs"}}
+{
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "python3 compile.py",
+    "test": "npm run build && node --test render-email.test.mjs contract.test.mjs"
+  }
+}

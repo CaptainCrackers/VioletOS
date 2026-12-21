@@ -7,8 +7,7 @@ Open any HTML file in [designs](designs) for a sample. The 13 designs cover orde
 From this directory, run the following with Python 3 and Node.js 22.12 or newer. No dependencies or account access are required.
 
 ```sh
-python3 compile.py
-node --test render-email.test.mjs
+npm test
 ```
 
 The compiler generates an ignored local module, `compiled.js`. Recompile after editing the HTML. Some sample values and table structures are used as substitution markers in [compile.py](compile.py). Keep those in sync and check both the rendered HTML and plain text.
@@ -29,3 +28,22 @@ JS
 Order amounts are in cents. See [the test fixtures](render-email.test.mjs) for shipment, unsubscribe and release inputs. See [asset sources](designs/ASSETS.md) for image credits and the Gmail dark-mode treatment. Run `python3 gmail_dark.py designs/*.html` to wrap new light text before compiling.
 
 The renderer produces a subject, HTML and plain text. Sending, customer data and deployment are separate. Editing these files does not change live mail.
+
+## Design updates
+
+This branch starts at VioletOS PR #345, revision b0528420. Keep the HTML files in designs as the editable source. Retain their names, sample field values, links, Outlook fallbacks and the paired violet comments around the receipt rows. The renderer preserves the supplied subject and text alternatives. The original fixed-data outputs are in approved-copy.json. Treat that file as a content review record. A visual change should never need to update it.
+
+1. Edit a design and preview it locally. Keep the assets folder alongside the HTML.
+2. Run npm test. It compiles first and checks 13 template kinds, fixed copy, destinations, image alternatives, preheaders, and the dynamic cases in render-email.test.mjs.
+3. Push changes under emails to a branch containing .github/workflows/violet-email.yml. The Violet email package workflow runs on the push and on pull requests. Successful runs make a versioned artifact. Check the artifact before release.
+4. In the separate sending service, import renderEmail from render-email.js with the matching compiled.js next to it. Preserve the service's existing order data, event IDs, recipient selection and unsubscribe handling. Publish any new images at the configured asset origin before activating a version. Verify a staging receipt with a test order. Retain the previous matching pair for rollback.
+
+This repository contains no sender or release destination. Uploading an artifact does not change customer mail. Never paste the HTML sample directly into a sending service, since its prices, dates, tracking URLs and opt-out links are examples.
+
+## Hand lettering in the purchase email
+
+The centered headings and download button use the pen strokes from Tell Violet. The receipt amounts, body, address and second download link stay live. The mission has a responsive hand-lettered heading up to 390px wide and 20px steps that scale down to 18px on small screens. The lettering images carry the original words in their alt attributes. Keep data-lettering="true" and the alt text together so the plain-text email and tests include every phrase. Outlook for Windows has a separate live-text button. Space Grotesk falls back to Helvetica or Arial.
+
+The PNGs and JPEG are ready to use. To redraw the artwork, edit artwork/ink.cjs and run node artwork/build.cjs with sharp available. Keep the pen paths in glyphs.json and the frame in frame.json alongside the script. Only the drawing step needs sharp. Re-run npm test after any change and visually check that the images match their alt text.
+
+Run python3 preview.py sample.eml to build a local multipart sample with inline assets, using fictional order details. The renderer still produces ordinary hosted URLs for production. Publish the files in designs/assets under https://tellviolet.com/email-assets/v2/ before switching the sender to this version. Confirm that images, links and the plain-text alternative work in your target inboxes.

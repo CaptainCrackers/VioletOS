@@ -1,6 +1,12 @@
 from pathlib import Path
 import re,json
 root=Path(__file__).resolve().parent/'designs'
+def slot(html, name, replacement):
+ start, end = '<!--violet:'+name+'-->', '<!--/violet:'+name+'-->'
+ if html.count(start)!=1 or html.count(end)!=1 or html.index(start)>html.index(end):
+  raise ValueError(f'{kind}: missing or duplicated {name} markers')
+ return html.split(start)[0]+replacement+html.split(end)[1]
+
 out={}
 for path in sorted(root.glob('[0-9][0-9]-*.html')):
  kind=path.stem[3:]
@@ -11,7 +17,7 @@ for path in sorted(root.glob('[0-9][0-9]-*.html')):
  h=h.replace('https://example.invalid/unsubscribe','{{unsubscribeUrl}}')
  if kind=='order-confirmation':
   for a,b in {'#SAMPLE-ORDER':'{{receipt}}','December 16, 2026':'{{paidDate}}','Dec 16, 2026':'{{paidDate}}','$99.00':'{{subtotal}}','$6.33':'{{shipping}}','$10.15':'{{tax}}','$115.48':'{{total}}'}.items():h=h.replace(a,b)
-  h=re.sub(r'<tr><td style="padding:7px 0">(?:<span[^>]*><span[^>]*>)?Violet Phone.*?(?=<tr><td style="padding:12px)', '{{breakdown}}', h, flags=re.S)
+  h=slot(h,'breakdown','{{breakdown}}')
  if kind in ['shipped','delivered']:
   h=h.replace('Receipt #SAMPLE-ORDER','{{receipt}}')
   for a,b in {'Dec 22, 2026':'{{deliveredDate}}','Dec 16':'{{orderedDate}}','Dec 18, 2026':'{{shippedDate}}','Dec 18':'{{shippedDate}}','Est. Dec 21&ndash;23':'{{estimatedDate}}','Dec 22':'{{deliveredDate}}','SAMPLE-TRACKING':'{{trackingNumber}}','Shipped with USPS':'{{carrierLine}}','https://example.invalid/tracking':'{{trackingUrl}}'}.items():h=h.replace(a,b)

@@ -1,0 +1,39 @@
+name: Violet email package
+on:
+  push:
+    paths: ['emails/**', '.github/workflows/violet-email.yml']
+  pull_request:
+    paths: ['emails/**', '.github/workflows/violet-email.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          sparse-checkout: emails
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm test
+        working-directory: emails
+      - uses: actions/upload-artifact@v4
+        with:
+          name: violet-email-${{ github.sha }}
+          if-no-files-found: error
+          path: |
+            emails/compiled.js
+            emails/render-email.js
+            emails/package.json
+            emails/designs
+            emails/README.md
+            emails/compile.py
+            emails/gmail_dark.py
+            emails/preview.py
+            emails/artwork
+            emails/approved-copy.json
+            emails/*.test.mjs

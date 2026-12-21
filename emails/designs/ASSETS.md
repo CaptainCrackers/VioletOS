@@ -57,3 +57,8 @@ The compiler expands relative asset paths to the public Violet email asset direc
 | (no file) | The 2px step bars on Shipped and Delivered (#ffffff, #c9d0ce, #6b7674) | Drawn as CSS gradients, not borders or images: the Gmail app inverts written colours in dark mode but not gradients, and gradients still show with images off. |
 
 Light text is wrapped by `../gmail_dark.py` (blend-mode method) so it stays light in the Gmail app's dark mode. Run it after editing any email; running it again is safe. The slate behind the paper is a gradient for the same reason, so images-off Gmail dark stays slate.
+
+
+## Purchase email artwork
+
+The ink series uses the Tell Violet home page's hand-drawn letters and frame paths from /violet-site/assets/home-133…js. The paper uses lower contrast from paper-portrait.jpg. The Mac preview uses mac-west-dusk.jpg in the site's drawn frame. See ../artwork for the source and generator.

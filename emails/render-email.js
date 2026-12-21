@@ -14,6 +14,8 @@ const date = (value, fallback='—') => {
 };
 function decode(s) {return s.replace(/&(#\d+|#x[\da-f]+|\w+);/gi,(m,e)=>e[0]==='#'?String.fromCodePoint(e[1].toLowerCase()==='x'?parseInt(e.slice(2),16):Number(e.slice(1))):({'amp':'&','lt':'<','gt':'>','quot':'"','apos':"'",'nbsp':' ','middot':'·','rsquo':'’','lsquo':'‘','ldquo':'“','rdquo':'”','rarr':'→','ndash':'–','mdash':'—'}[e]??m));}
 function plain(html) {
+ // Hand-drawn words belong in the plain-text alternative, including inside links.
+ html=html.replace(/<img data-lettering="true"[^>]*alt="([^"]+)"[^>]*>/g,'$1');
  return decode(html.replace(/<head[\s\S]*?<\/head>/i,'').replace(/<!--[\s\S]*?-->/g,'').replace(/<div style="display:none[\s\S]*?<\/div>/g,'').replace(/<a\b[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/g,(_,href,label)=>label.replace(/<[^>]+>/g,'')+' ('+href+')').replace(/<(?:br|\/p|\/tr|\/h[12])\b[^>]*>/g,'\n').replace(/<[^>]+>/g,' ').replace(/[ \t]+/g,' ').replace(/ *\n */g,'\n').replace(/\n{3,}/g,'\n\n')).trim();
 }
 export const emailKinds = Object.freeze(Object.keys(templates));

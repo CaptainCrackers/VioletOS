@@ -1,0 +1,216 @@
+{
+  "order-confirmation": {
+    "subject": "Your Violet order is confirmed · Receipt",
+    "text": "(https://tellviolet.com/)\n\nOrder confirmed · Dec 16, 2026\n\nTry Violet while your phone ships.\n\nYou can play games, try apps, and make them your own on your Mac for free.\n\n(https://tellviolet.com/download/)\n\nDownload Violet for Mac (https://tellviolet.com/download/)\n\nmacOS 15+ · Apple silicon · Free · Installs as Violet Agent\n\nYour first mission\n\n1. Download Violet for Mac (https://tellviolet.com/download/)\n2. Build or mod a game or app.\n\nReceipt\n\n#ZX77 · Dec 16, 2026\n\nViolet Phone $99.00\nShipping $6.33\nSales tax $10.15\nTotal paid $115.48\n\nWe'll email you a tracking number when your phone ships.\n\nQuestions or returns within 30 days? Reply, or write to hello@tellviolet.com (mailto:hello@tellviolet.com).\n\nViolet · Immortal Company, Inc.",
+    "links": [
+      "https://tellviolet.com/",
+      "https://tellviolet.com/download/",
+      "https://tellviolet.com/download/",
+      "https://tellviolet.com/download/",
+      "https://tellviolet.com/download/",
+      "mailto:hello@tellviolet.com"
+    ],
+    "alternatives": [
+      "Violet Phone",
+      "Violet for Mac: the prompt &ldquo;What should we build?&rdquo; next to the Violet emulator"
+    ],
+    "preview": "Download Violet for Mac and try your first app or game while your phone ships. Receipt inside.&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;"
+  },
+  "shipped": {
+    "subject": "Your Violet Phone has shipped",
+    "text": "(https://tellviolet.com/)\n\nShipped · Dec 18, 2026\n\nYour phone is on its way.\n\n  Ordered\nDec 16, 2026\n\n  Shipped\nDec 18, 2026\n\n  Delivery\nDec 22, 2026\n\nTracking number\n\nREAL123\n\nShipped with USPS\n\nTrack your package (https://track.easypost.com/real)\n\n#ZX77\n\nWhile you wait\n\nDownload Violet for Mac. It's where you'll pair your phone.\n\nDownload Violet for Mac → (https://tellviolet.com/download/)\n\nmacOS 15+ · Apple silicon · Free\n\nQuestions? Reply, or write to hello@tellviolet.com (mailto:hello@tellviolet.com).\n\nViolet · Immortal Company, Inc.",
+    "links": [
+      "https://tellviolet.com/",
+      "https://track.easypost.com/real",
+      "https://track.easypost.com/real",
+      "https://tellviolet.com/download/",
+      "mailto:hello@tellviolet.com"
+    ],
+    "alternatives": [
+      "Violet Phone",
+      "A robot hand holding Violet Phone. The screen shows the Violet ring and reads: Ask, or say what to build."
+    ],
+    "preview": "Tracking number REAL123.&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;"
+  },
+  "delivered": {
+    "subject": "Your Violet Phone was delivered",
+    "text": "(https://tellviolet.com/)\n\nDelivered · Dec 22, 2026\n\nYour phone is here.\n\n  Ordered\nDec 16, 2026\n\n  Shipped\nDec 18, 2026\n\n  Delivered\nDec 22, 2026\n\nTracking · REAL123\n\nSee delivery details → (https://track.easypost.com/real)\n\nThree steps to your first app\n\n01\nOpen Violet for Mac. Don't have it yet? Download it free (https://tellviolet.com/download/) (macOS 15+, Apple silicon).\n\n02\nTurn on your phone and pair it from the Mac app.\n\n03\nHold the power button and ask for an app.\n\n \nMake me a workout timer: 40 seconds on, 20 off, eight rounds.\n\nOne press sends the agent away.\n\nQuestions or returns within 30 days? Reply, or write to hello@tellviolet.com (mailto:hello@tellviolet.com).\n\nViolet · Immortal Company, Inc.",
+    "links": [
+      "https://tellviolet.com/",
+      "https://track.easypost.com/real",
+      "https://tellviolet.com/download/",
+      "mailto:hello@tellviolet.com"
+    ],
+    "alternatives": [
+      "Violet Phone",
+      "A robot hand holding Violet Phone. The screen shows the Violet ring and reads: Ask, or say what to build."
+    ],
+    "preview": "Three steps to your first app: open Violet for Mac, pair your phone, hold the power button and ask.&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;"
+  },
+  "signup": {
+    "subject": "Get updates",
+    "text": "(https://tellviolet.com/)\n\nUpdates\n\nHi, it’s Violet.\n\nI’ll keep you updated with the latest and greatest.\n\nThanks.\n\n(https://tellviolet.com/)\n\nTwo things to try now\n\nSee apps people built → (https://github.com/topics/violetos)\n\nGames and tools made for Violet OS, open to remix.\n\nTry Violet for Mac, free → (https://tellviolet.com/download/)\n\nBuild Violet apps with your agent and try them in the emulator. No phone needed.\n\nmacOS 15+ · Apple silicon\n\nQuestions? Just reply.\n\nViolet · 11273 Colinward Avenue, Las Vegas, NV 89135\n\nUnsubscribe (https://tellviolet.com/unsubscribe/test-token)",
+    "links": [
+      "https://tellviolet.com/",
+      "https://tellviolet.com/",
+      "https://github.com/topics/violetos",
+      "https://tellviolet.com/download/",
+      "https://tellviolet.com/unsubscribe/test-token"
+    ],
+    "alternatives": [
+      "Violet Phone",
+      "A robot hand holding Violet Phone. The screen shows the Violet ring and reads: Ask, or say what to build."
+    ]
+  },
+  "day-1": {
+    "subject": "Where Violet does its thinking",
+    "text": "(https://tellviolet.com/)\n\nDay 1 of 7\n\nChoose how Violet thinks.\n\nViolet’s brain runs on your Mac. Out of the box it uses Inkling 2 Mini, a model that lives on your Mac and needs no account. Sign in with ChatGPT and Violet can lean on it for bigger jobs, like building apps.\n\n(https://tellviolet.com/download/)\n\nTry this\n\nNot sure which to pick? Ask:\n\nAsk ChatGPT (https://chatgpt.com/?q=I%20have%20a%20Violet%20Phone%20and%20Violet%20for%20Mac.%20Violet%20can%20run%20its%20AI%20on%20my%20Mac%20%28Local%2C%20with%20Inkling%202%20Mini%29%2C%20through%20ChatGPT%2C%20or%20both.%20Read%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS%2Ftree%2Fmain%2Fcompanion%2Fmac%2C%20ask%20me%20which%20Mac%20I%20have%20and%20how%20much%20memory%20it%20has%2C%20then%20tell%20me%20which%20mode%20to%20pick%20and%20how%20to%20switch%20to%20it.)   Ask Claude (https://claude.ai/new?q=I%20have%20a%20Violet%20Phone%20and%20Violet%20for%20Mac.%20Violet%20can%20run%20its%20AI%20on%20my%20Mac%20%28Local%2C%20with%20Inkling%202%20Mini%29%2C%20through%20ChatGPT%2C%20or%20both.%20Read%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS%2Ftree%2Fmain%2Fcompanion%2Fmac%2C%20ask%20me%20which%20Mac%20I%20have%20and%20how%20much%20memory%20it%20has%2C%20then%20tell%20me%20which%20mode%20to%20pick%20and%20how%20to%20switch%20to%20it.)\n\n  I have a Violet Phone and Violet for Mac. Violet can run its AI on my Mac (Local, with Inkling 2 Mini), through ChatGPT, or both. Read https://github.com/Immortal-Protocols/VioletOS/tree/main/companion/mac, ask me which Mac I have and how much memory it has, then tell me which mode to pick and how to switch to it.\n\nOpens the app if you have it, otherwise your browser. Or copy the prompt into any AI.\n\nLocal needs an Apple silicon Mac with 32 GB of memory and 20 GB free. No Violet for Mac yet? Download it (https://tellviolet.com/download/).\n\nQuestions? Just reply.\n\nViolet · 11273 Colinward Avenue, Las Vegas, NV 89135\n\nStop first-week emails (https://tellviolet.com/unsubscribe/test-token)",
+    "links": [
+      "https://tellviolet.com/",
+      "https://tellviolet.com/download/",
+      "https://chatgpt.com/?q=I%20have%20a%20Violet%20Phone%20and%20Violet%20for%20Mac.%20Violet%20can%20run%20its%20AI%20on%20my%20Mac%20%28Local%2C%20with%20Inkling%202%20Mini%29%2C%20through%20ChatGPT%2C%20or%20both.%20Read%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS%2Ftree%2Fmain%2Fcompanion%2Fmac%2C%20ask%20me%20which%20Mac%20I%20have%20and%20how%20much%20memory%20it%20has%2C%20then%20tell%20me%20which%20mode%20to%20pick%20and%20how%20to%20switch%20to%20it.",
+      "https://chatgpt.com/?q=I%20have%20a%20Violet%20Phone%20and%20Violet%20for%20Mac.%20Violet%20can%20run%20its%20AI%20on%20my%20Mac%20%28Local%2C%20with%20Inkling%202%20Mini%29%2C%20through%20ChatGPT%2C%20or%20both.%20Read%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS%2Ftree%2Fmain%2Fcompanion%2Fmac%2C%20ask%20me%20which%20Mac%20I%20have%20and%20how%20much%20memory%20it%20has%2C%20then%20tell%20me%20which%20mode%20to%20pick%20and%20how%20to%20switch%20to%20it.",
+      "https://claude.ai/new?q=I%20have%20a%20Violet%20Phone%20and%20Violet%20for%20Mac.%20Violet%20can%20run%20its%20AI%20on%20my%20Mac%20%28Local%2C%20with%20Inkling%202%20Mini%29%2C%20through%20ChatGPT%2C%20or%20both.%20Read%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS%2Ftree%2Fmain%2Fcompanion%2Fmac%2C%20ask%20me%20which%20Mac%20I%20have%20and%20how%20much%20memory%20it%20has%2C%20then%20tell%20me%20which%20mode%20to%20pick%20and%20how%20to%20switch%20to%20it.",
+      "https://claude.ai/new?q=I%20have%20a%20Violet%20Phone%20and%20Violet%20for%20Mac.%20Violet%20can%20run%20its%20AI%20on%20my%20Mac%20%28Local%2C%20with%20Inkling%202%20Mini%29%2C%20through%20ChatGPT%2C%20or%20both.%20Read%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS%2Ftree%2Fmain%2Fcompanion%2Fmac%2C%20ask%20me%20which%20Mac%20I%20have%20and%20how%20much%20memory%20it%20has%2C%20then%20tell%20me%20which%20mode%20to%20pick%20and%20how%20to%20switch%20to%20it.",
+      "https://tellviolet.com/download/",
+      "https://tellviolet.com/unsubscribe/test-token"
+    ],
+    "alternatives": [
+      "Violet Phone",
+      "Violet for Mac: the Violet ring above &ldquo;What should we make?&rdquo;, an Ask Violet box with the model picker set to &ldquo;Violet with ChatGPT&rdquo;, and suggested missions: a camera app, a messages app, whatever you want on it."
+    ],
+    "preview": "On your Mac, with no account. Or with ChatGPT for bigger jobs. Or both.&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;"
+  },
+  "day-2": {
+    "subject": "Not sure what to build? Start here",
+    "text": "(https://tellviolet.com/)\n\nDay 2 of 7\n\nNeed an idea? Take a mission.\n\nMissions are ready-to-build app ideas, like offline maps or a focus timer. Pick one and Violet builds it for you.\n\n(https://tellviolet.com/missions/?kind=Apps)\nMissions on your phone. Points are examples for now.\n\nTry this\n\nSend a mission to ChatGPT or Claude:\n\nAsk ChatGPT (https://chatgpt.com/?q=Work%20on%20this%20Violet%20OS%20mission%3A%20Offline%20maps.%20Maps%20that%20are%20kept%20on%20the%20phone%20and%20work%20without%20a%20connection.%20The%20repository%20is%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS.%20Read%20its%20README%20first%2C%20then%20give%20me%20a%20plan%20before%20you%20write%20code.)   Ask Claude (https://claude.ai/new?q=Work%20on%20this%20Violet%20OS%20mission%3A%20Offline%20maps.%20Maps%20that%20are%20kept%20on%20the%20phone%20and%20work%20without%20a%20connection.%20The%20repository%20is%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS.%20Read%20its%20README%20first%2C%20then%20give%20me%20a%20plan%20before%20you%20write%20code.)\n\n  Work on this Violet OS mission: Offline maps. Maps that are kept on the phone and work without a connection. The repository is https://github.com/Immortal-Protocols/VioletOS. Read its README first, then give me a plan before you write code.\n\nOpens the app if you have it, otherwise your browser. Or copy the prompt into any AI.\n\nQuestions? Just reply.\n\nViolet · 11273 Colinward Avenue, Las Vegas, NV 89135\n\nStop first-week emails (https://tellviolet.com/unsubscribe/test-token)",
+    "links": [
+      "https://tellviolet.com/",
+      "https://tellviolet.com/missions/?kind=Apps",
+      "https://chatgpt.com/?q=Work%20on%20this%20Violet%20OS%20mission%3A%20Offline%20maps.%20Maps%20that%20are%20kept%20on%20the%20phone%20and%20work%20without%20a%20connection.%20The%20repository%20is%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS.%20Read%20its%20README%20first%2C%20then%20give%20me%20a%20plan%20before%20you%20write%20code.",
+      "https://chatgpt.com/?q=Work%20on%20this%20Violet%20OS%20mission%3A%20Offline%20maps.%20Maps%20that%20are%20kept%20on%20the%20phone%20and%20work%20without%20a%20connection.%20The%20repository%20is%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS.%20Read%20its%20README%20first%2C%20then%20give%20me%20a%20plan%20before%20you%20write%20code.",
+      "https://claude.ai/new?q=Work%20on%20this%20Violet%20OS%20mission%3A%20Offline%20maps.%20Maps%20that%20are%20kept%20on%20the%20phone%20and%20work%20without%20a%20connection.%20The%20repository%20is%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS.%20Read%20its%20README%20first%2C%20then%20give%20me%20a%20plan%20before%20you%20write%20code.",
+      "https://claude.ai/new?q=Work%20on%20this%20Violet%20OS%20mission%3A%20Offline%20maps.%20Maps%20that%20are%20kept%20on%20the%20phone%20and%20work%20without%20a%20connection.%20The%20repository%20is%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS.%20Read%20its%20README%20first%2C%20then%20give%20me%20a%20plan%20before%20you%20write%20code.",
+      "https://tellviolet.com/unsubscribe/test-token"
+    ],
+    "alternatives": [
+      "Violet Phone",
+      "A robot hand holding Violet Phone, open on a mission: Take on Focus Timer, Apps, Medium. The problem: there is no timer on Violet to work in rounds. Goal: the round counting down large, one key to start and stop, and today&rsquo;s rounds counted under it. A Build with Violet button."
+    ],
+    "preview": "Ready-to-build app ideas, like offline maps or a focus timer. One click to build.&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;"
+  },
+  "day-3": {
+    "subject": "Ask for an app. Get an app.",
+    "text": "(https://tellviolet.com/)\n\nDay 3 of 7\n\nJust ask for an app.\n\nTell Violet what you want in plain words. It first checks whether someone has already shared one. If not, it builds it for you and installs it on your phone.\n\n(https://tellviolet.com/download/)\nNothing like it existed yet, so Violet is building a camera app.\n\nTry this\n\nHave ChatGPT or Claude build it:\n\nAsk ChatGPT (https://chatgpt.com/?q=Build%20me%20a%20workout%20timer%20app%20for%20my%20Violet%20Phone%3A%2040%20seconds%20on%2C%2020%20off%2C%20eight%20rounds.%20The%20phone%20runs%20VioletOS%3A%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS.%20First%20check%20https%3A%2F%2Fgithub.com%2Ftopics%2Fvioletos%20for%20an%20app%20that%20already%20does%20this.%20If%20none%20fits%2C%20read%20the%20README%20and%20give%20me%20a%20plan%20before%20you%20write%20code.)   Ask Claude (https://claude.ai/new?q=Build%20me%20a%20workout%20timer%20app%20for%20my%20Violet%20Phone%3A%2040%20seconds%20on%2C%2020%20off%2C%20eight%20rounds.%20The%20phone%20runs%20VioletOS%3A%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS.%20First%20check%20https%3A%2F%2Fgithub.com%2Ftopics%2Fvioletos%20for%20an%20app%20that%20already%20does%20this.%20If%20none%20fits%2C%20read%20the%20README%20and%20give%20me%20a%20plan%20before%20you%20write%20code.)\n\n  Build me a workout timer app for my Violet Phone: 40 seconds on, 20 off, eight rounds. The phone runs VioletOS: https://github.com/Immortal-Protocols/VioletOS. First check https://github.com/topics/violetos for an app that already does this. If none fits, read the README and give me a plan before you write code.\n\nOpens the app if you have it, otherwise your browser. Or copy the prompt into any AI.\n\nQuestions? Just reply.\n\nViolet · 11273 Colinward Avenue, Las Vegas, NV 89135\n\nStop first-week emails (https://tellviolet.com/unsubscribe/test-token)",
+    "links": [
+      "https://tellviolet.com/",
+      "https://tellviolet.com/download/",
+      "https://chatgpt.com/?q=Build%20me%20a%20workout%20timer%20app%20for%20my%20Violet%20Phone%3A%2040%20seconds%20on%2C%2020%20off%2C%20eight%20rounds.%20The%20phone%20runs%20VioletOS%3A%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS.%20First%20check%20https%3A%2F%2Fgithub.com%2Ftopics%2Fvioletos%20for%20an%20app%20that%20already%20does%20this.%20If%20none%20fits%2C%20read%20the%20README%20and%20give%20me%20a%20plan%20before%20you%20write%20code.",
+      "https://chatgpt.com/?q=Build%20me%20a%20workout%20timer%20app%20for%20my%20Violet%20Phone%3A%2040%20seconds%20on%2C%2020%20off%2C%20eight%20rounds.%20The%20phone%20runs%20VioletOS%3A%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS.%20First%20check%20https%3A%2F%2Fgithub.com%2Ftopics%2Fvioletos%20for%20an%20app%20that%20already%20does%20this.%20If%20none%20fits%2C%20read%20the%20README%20and%20give%20me%20a%20plan%20before%20you%20write%20code.",
+      "https://claude.ai/new?q=Build%20me%20a%20workout%20timer%20app%20for%20my%20Violet%20Phone%3A%2040%20seconds%20on%2C%2020%20off%2C%20eight%20rounds.%20The%20phone%20runs%20VioletOS%3A%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS.%20First%20check%20https%3A%2F%2Fgithub.com%2Ftopics%2Fvioletos%20for%20an%20app%20that%20already%20does%20this.%20If%20none%20fits%2C%20read%20the%20README%20and%20give%20me%20a%20plan%20before%20you%20write%20code.",
+      "https://claude.ai/new?q=Build%20me%20a%20workout%20timer%20app%20for%20my%20Violet%20Phone%3A%2040%20seconds%20on%2C%2020%20off%2C%20eight%20rounds.%20The%20phone%20runs%20VioletOS%3A%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS.%20First%20check%20https%3A%2F%2Fgithub.com%2Ftopics%2Fvioletos%20for%20an%20app%20that%20already%20does%20this.%20If%20none%20fits%2C%20read%20the%20README%20and%20give%20me%20a%20plan%20before%20you%20write%20code.",
+      "https://tellviolet.com/unsubscribe/test-token"
+    ],
+    "alternatives": [
+      "Violet Phone",
+      "Violet for Mac building a mission, A camera app. Violet says: Nothing in the store does this yet, so I&rsquo;m making Camera. Steps: Looked in the store, nothing like it. Writing it. Button: Watch it on the phone."
+    ],
+    "preview": "Say what you want in plain words. Violet finds it or builds it, then puts it on your phone.&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;"
+  },
+  "day-4": {
+    "subject": "Hold the power button and just talk",
+    "text": "(https://tellviolet.com/)\n\nDay 4 of 7\n\nHold the power button. Talk.\n\nOne button does the work. Hold the power button and Violet starts listening. Ask Violet to open an app, build an app, mod an app, mod the OS, you name it.\n\nTry this\n\nHold the power button and talk. Need ideas?\n\nAsk ChatGPT (https://chatgpt.com/?q=I%20just%20got%20a%20Violet%20Phone.%20Holding%20its%20power%20button%20calls%20the%20Violet%20agent.%20Read%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS%2Ftree%2Fmain%2Fcompanion%2Fmac%20and%20give%20me%20ten%20useful%20things%20I%20can%20say%20to%20it%2C%20from%20opening%20and%20building%20apps%20to%20modding%20apps%20and%20the%20OS%20itself.)   Ask Claude (https://claude.ai/new?q=I%20just%20got%20a%20Violet%20Phone.%20Holding%20its%20power%20button%20calls%20the%20Violet%20agent.%20Read%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS%2Ftree%2Fmain%2Fcompanion%2Fmac%20and%20give%20me%20ten%20useful%20things%20I%20can%20say%20to%20it%2C%20from%20opening%20and%20building%20apps%20to%20modding%20apps%20and%20the%20OS%20itself.)\n\n  I just got a Violet Phone. Holding its power button calls the Violet agent. Read https://github.com/Immortal-Protocols/VioletOS/tree/main/companion/mac and give me ten useful things I can say to it, from opening and building apps to modding apps and the OS itself.\n\nOpens the app if you have it, otherwise your browser. Or copy the prompt into any AI.\n\nQuestions? Just reply.\n\nViolet · 11273 Colinward Avenue, Las Vegas, NV 89135\n\nStop first-week emails (https://tellviolet.com/unsubscribe/test-token)",
+    "links": [
+      "https://tellviolet.com/",
+      "https://chatgpt.com/?q=I%20just%20got%20a%20Violet%20Phone.%20Holding%20its%20power%20button%20calls%20the%20Violet%20agent.%20Read%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS%2Ftree%2Fmain%2Fcompanion%2Fmac%20and%20give%20me%20ten%20useful%20things%20I%20can%20say%20to%20it%2C%20from%20opening%20and%20building%20apps%20to%20modding%20apps%20and%20the%20OS%20itself.",
+      "https://chatgpt.com/?q=I%20just%20got%20a%20Violet%20Phone.%20Holding%20its%20power%20button%20calls%20the%20Violet%20agent.%20Read%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS%2Ftree%2Fmain%2Fcompanion%2Fmac%20and%20give%20me%20ten%20useful%20things%20I%20can%20say%20to%20it%2C%20from%20opening%20and%20building%20apps%20to%20modding%20apps%20and%20the%20OS%20itself.",
+      "https://claude.ai/new?q=I%20just%20got%20a%20Violet%20Phone.%20Holding%20its%20power%20button%20calls%20the%20Violet%20agent.%20Read%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS%2Ftree%2Fmain%2Fcompanion%2Fmac%20and%20give%20me%20ten%20useful%20things%20I%20can%20say%20to%20it%2C%20from%20opening%20and%20building%20apps%20to%20modding%20apps%20and%20the%20OS%20itself.",
+      "https://claude.ai/new?q=I%20just%20got%20a%20Violet%20Phone.%20Holding%20its%20power%20button%20calls%20the%20Violet%20agent.%20Read%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS%2Ftree%2Fmain%2Fcompanion%2Fmac%20and%20give%20me%20ten%20useful%20things%20I%20can%20say%20to%20it%2C%20from%20opening%20and%20building%20apps%20to%20modding%20apps%20and%20the%20OS%20itself.",
+      "https://tellviolet.com/unsubscribe/test-token"
+    ],
+    "alternatives": [
+      "Violet Phone",
+      "A robot hand holding Violet Phone on its Home screen, with tiles for Music, Recorder, Calculator, Maps, Store and Settings. An orange bar across the bottom reads: Listening."
+    ],
+    "preview": "Hold the key and say what you need. One press sends Violet away.&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;"
+  },
+  "day-5": {
+    "subject": "Turn on Violet Shield",
+    "text": "(https://tellviolet.com/)\n\nDay 5 of 7\n\nTurn on Violet Shield.\n\nAI on your Mac watches what your apps send and receive, and alerts you the moment it spots something unusual. It’s off until you turn it on.\n\nShield needs your phone paired with your Mac. Your Mac shows its own pairing code.\n\nTry this\n\nTurn it on in Settings &rsaquo; Phone Link . Curious how it works?\n\nAsk ChatGPT (https://chatgpt.com/?q=Explain%20Violet%20Shield%20on%20my%20Violet%20Phone%20in%20plain%20words%3A%20what%20it%20watches%2C%20what%20it%20sends%20to%20my%20Mac%2C%20and%20what%20stays%20off%20until%20I%20turn%20it%20on.%20Source%3A%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS%2Fblob%2Fmain%2Fdocs%2Fviolet-shield-poc.md)   Ask Claude (https://claude.ai/new?q=Explain%20Violet%20Shield%20on%20my%20Violet%20Phone%20in%20plain%20words%3A%20what%20it%20watches%2C%20what%20it%20sends%20to%20my%20Mac%2C%20and%20what%20stays%20off%20until%20I%20turn%20it%20on.%20Source%3A%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS%2Fblob%2Fmain%2Fdocs%2Fviolet-shield-poc.md)\n\n  Explain Violet Shield on my Violet Phone in plain words: what it watches, what it sends to my Mac, and what stays off until I turn it on. Source: https://github.com/Immortal-Protocols/VioletOS/blob/main/docs/violet-shield-poc.md\n\nOpens the app if you have it, otherwise your browser. Or copy the prompt into any AI.\n\nQuestions? Just reply.\n\nViolet · 11273 Colinward Avenue, Las Vegas, NV 89135\n\nStop first-week emails (https://tellviolet.com/unsubscribe/test-token)",
+    "links": [
+      "https://tellviolet.com/",
+      "https://chatgpt.com/?q=Explain%20Violet%20Shield%20on%20my%20Violet%20Phone%20in%20plain%20words%3A%20what%20it%20watches%2C%20what%20it%20sends%20to%20my%20Mac%2C%20and%20what%20stays%20off%20until%20I%20turn%20it%20on.%20Source%3A%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS%2Fblob%2Fmain%2Fdocs%2Fviolet-shield-poc.md",
+      "https://chatgpt.com/?q=Explain%20Violet%20Shield%20on%20my%20Violet%20Phone%20in%20plain%20words%3A%20what%20it%20watches%2C%20what%20it%20sends%20to%20my%20Mac%2C%20and%20what%20stays%20off%20until%20I%20turn%20it%20on.%20Source%3A%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS%2Fblob%2Fmain%2Fdocs%2Fviolet-shield-poc.md",
+      "https://claude.ai/new?q=Explain%20Violet%20Shield%20on%20my%20Violet%20Phone%20in%20plain%20words%3A%20what%20it%20watches%2C%20what%20it%20sends%20to%20my%20Mac%2C%20and%20what%20stays%20off%20until%20I%20turn%20it%20on.%20Source%3A%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS%2Fblob%2Fmain%2Fdocs%2Fviolet-shield-poc.md",
+      "https://claude.ai/new?q=Explain%20Violet%20Shield%20on%20my%20Violet%20Phone%20in%20plain%20words%3A%20what%20it%20watches%2C%20what%20it%20sends%20to%20my%20Mac%2C%20and%20what%20stays%20off%20until%20I%20turn%20it%20on.%20Source%3A%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS%2Fblob%2Fmain%2Fdocs%2Fviolet-shield-poc.md",
+      "https://tellviolet.com/unsubscribe/test-token"
+    ],
+    "alternatives": [
+      "Violet Phone",
+      "Violet for Mac, Violet phone tab: Pair your Violet phone. Scan this code with your phone. You do it once. A sample QR code, then: On your phone, Ask the agent, then Scan the Mac&rsquo;s code."
+    ],
+    "preview": "AI on your Mac watches what your apps send and receive. Here is how to turn it on.&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;"
+  },
+  "day-6": {
+    "subject": "Let other people install what you built",
+    "text": "(https://tellviolet.com/)\n\nDay 6 of 7\n\nShare what you built.\n\nMade something good? When you share an app, Violet puts it on GitHub, public and tagged violetos. That’s the first place every Violet looks when someone asks for an app. The next person to ask might get yours.\n\nTry this\n\nGet walked through it:\n\nAsk ChatGPT (https://chatgpt.com/?q=Help%20me%20share%20an%20app%20I%20built%20for%20my%20Violet%20Phone.%20Read%20the%20Sharing%20apps%20part%20of%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS%2Ftree%2Fmain%2Fcompanion%2Fmac%20and%20walk%20me%20through%20publishing%20it%20to%20GitHub%20with%20the%20violetos%20tag%2C%20one%20step%20at%20a%20time.)   Ask Claude (https://claude.ai/new?q=Help%20me%20share%20an%20app%20I%20built%20for%20my%20Violet%20Phone.%20Read%20the%20Sharing%20apps%20part%20of%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS%2Ftree%2Fmain%2Fcompanion%2Fmac%20and%20walk%20me%20through%20publishing%20it%20to%20GitHub%20with%20the%20violetos%20tag%2C%20one%20step%20at%20a%20time.)\n\n  Help me share an app I built for my Violet Phone. Read the Sharing apps part of https://github.com/Immortal-Protocols/VioletOS/tree/main/companion/mac and walk me through publishing it to GitHub with the violetos tag, one step at a time.\n\nOpens the app if you have it, otherwise your browser. Or copy the prompt into any AI.\n\nQuestions? Just reply.\n\nViolet · 11273 Colinward Avenue, Las Vegas, NV 89135\n\nStop first-week emails (https://tellviolet.com/unsubscribe/test-token)",
+    "links": [
+      "https://tellviolet.com/",
+      "https://chatgpt.com/?q=Help%20me%20share%20an%20app%20I%20built%20for%20my%20Violet%20Phone.%20Read%20the%20Sharing%20apps%20part%20of%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS%2Ftree%2Fmain%2Fcompanion%2Fmac%20and%20walk%20me%20through%20publishing%20it%20to%20GitHub%20with%20the%20violetos%20tag%2C%20one%20step%20at%20a%20time.",
+      "https://chatgpt.com/?q=Help%20me%20share%20an%20app%20I%20built%20for%20my%20Violet%20Phone.%20Read%20the%20Sharing%20apps%20part%20of%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS%2Ftree%2Fmain%2Fcompanion%2Fmac%20and%20walk%20me%20through%20publishing%20it%20to%20GitHub%20with%20the%20violetos%20tag%2C%20one%20step%20at%20a%20time.",
+      "https://claude.ai/new?q=Help%20me%20share%20an%20app%20I%20built%20for%20my%20Violet%20Phone.%20Read%20the%20Sharing%20apps%20part%20of%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS%2Ftree%2Fmain%2Fcompanion%2Fmac%20and%20walk%20me%20through%20publishing%20it%20to%20GitHub%20with%20the%20violetos%20tag%2C%20one%20step%20at%20a%20time.",
+      "https://claude.ai/new?q=Help%20me%20share%20an%20app%20I%20built%20for%20my%20Violet%20Phone.%20Read%20the%20Sharing%20apps%20part%20of%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS%2Ftree%2Fmain%2Fcompanion%2Fmac%20and%20walk%20me%20through%20publishing%20it%20to%20GitHub%20with%20the%20violetos%20tag%2C%20one%20step%20at%20a%20time.",
+      "https://tellviolet.com/unsubscribe/test-token"
+    ],
+    "alternatives": [
+      "Violet Phone",
+      "A robot hand holding Violet Phone on the Store: Moon Lander, Weather, Hypernova and Browser in the Top list, with a sheet at the bottom reading GitHub, github.com/you/app, Add this app."
+    ],
+    "preview": "One sentence puts your app on GitHub, the first place every Violet looks.&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;"
+  },
+  "day-7": {
+    "subject": "Don’t trust us. Check.",
+    "text": "(https://tellviolet.com/)\n\nDay 7 of 7\n\nDon’t trust us. Check.\n\nOn Violet, an app can reach only what it’s been handed a key for. Your passcode and fingerprint data aren’t on that list. The code is open, so you don’t have to take our word for it.\n\nWhat it checks\n\nA tool called cap_verify reads the phone’s real source code, works out who holds which key and tests rules like these:\n\nApps can’t reach your passcode, root key or fingerprint data.\n\nOnly the system itself can draw to the screen.\n\nNothing an app hands to the system can carry a key across.\n\nTry this\n\nHave ChatGPT or Claude run it with you:\n\nAsk ChatGPT (https://chatgpt.com/?q=Clone%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS%20and%20run%20python3%20-m%20tools.cap_verify%20--profile%20full%2C%20then%20explain%20each%20PASS%20or%20FAIL%20in%20plain%20words%2C%20and%20list%20what%20the%20checker%20takes%20on%20trust.)   Ask Claude (https://claude.ai/new?q=Clone%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS%20and%20run%20python3%20-m%20tools.cap_verify%20--profile%20full%2C%20then%20explain%20each%20PASS%20or%20FAIL%20in%20plain%20words%2C%20and%20list%20what%20the%20checker%20takes%20on%20trust.)\n\n  Clone https://github.com/Immortal-Protocols/VioletOS and run python3 -m tools.cap_verify --profile full, then explain each PASS or FAIL in plain words, and list what the checker takes on trust.\n\nOpens the app if you have it, otherwise your browser. Or copy the prompt into any AI.\n\nThat’s your first week. Keep building.\n\nQuestions? Just reply.\n\nViolet · 11273 Colinward Avenue, Las Vegas, NV 89135\n\nStop first-week emails (https://tellviolet.com/unsubscribe/test-token)",
+    "links": [
+      "https://tellviolet.com/",
+      "https://chatgpt.com/?q=Clone%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS%20and%20run%20python3%20-m%20tools.cap_verify%20--profile%20full%2C%20then%20explain%20each%20PASS%20or%20FAIL%20in%20plain%20words%2C%20and%20list%20what%20the%20checker%20takes%20on%20trust.",
+      "https://chatgpt.com/?q=Clone%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS%20and%20run%20python3%20-m%20tools.cap_verify%20--profile%20full%2C%20then%20explain%20each%20PASS%20or%20FAIL%20in%20plain%20words%2C%20and%20list%20what%20the%20checker%20takes%20on%20trust.",
+      "https://claude.ai/new?q=Clone%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS%20and%20run%20python3%20-m%20tools.cap_verify%20--profile%20full%2C%20then%20explain%20each%20PASS%20or%20FAIL%20in%20plain%20words%2C%20and%20list%20what%20the%20checker%20takes%20on%20trust.",
+      "https://claude.ai/new?q=Clone%20https%3A%2F%2Fgithub.com%2FImmortal-Protocols%2FVioletOS%20and%20run%20python3%20-m%20tools.cap_verify%20--profile%20full%2C%20then%20explain%20each%20PASS%20or%20FAIL%20in%20plain%20words%2C%20and%20list%20what%20the%20checker%20takes%20on%20trust.",
+      "https://tellviolet.com/unsubscribe/test-token"
+    ],
+    "alternatives": [
+      "Violet Phone",
+      "Violet for Mac, Your apps. Made by your agent: Scorekeeper, building it for your phone; Moon lander, done and on your phone; Habit tracker, needs you. Below, the apps on your phone: Music, Recorder, Compass, Calculator, Notes, Maps and more."
+    ],
+    "preview": "One command shows which code on your phone can reach your passcode.&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;"
+  },
+  "whats-new-mac": {
+    "subject": "What’s new in Violet for Mac 2.0.0",
+    "text": "(https://tellviolet.com/)\n\nViolet for Mac · Dec 16, 2026\n\nWhat’s new in Violet for Mac 2.0.0\n\n1 change in this update.\n\n(https://tellviolet.com/download/)\n\nNew feature\nReal release description\n\nDownload 2.0.0 (https://tellviolet.com/download/)\n\nQuestions? Just reply.\n\nViolet · 11273 Colinward Avenue, Las Vegas, NV 89135\n\nStop update emails (https://tellviolet.com/unsubscribe/test-token)",
+    "links": [
+      "https://tellviolet.com/",
+      "https://tellviolet.com/download/",
+      "https://tellviolet.com/download/",
+      "https://tellviolet.com/download/",
+      "https://tellviolet.com/unsubscribe/test-token"
+    ],
+    "alternatives": [
+      "Violet Phone",
+      "Violet for Mac: the Violet ring above &ldquo;What should we make?&rdquo; and the Ask Violet box."
+    ],
+    "preview": "1 change in this update.&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;"
+  },
+  "whats-new-os": {
+    "subject": "What’s new in Violet OS 2.0.0",
+    "text": "(https://tellviolet.com/)\n\nViolet OS · Dec 16, 2026\n\nWhat’s new in Violet OS 2.0.0\n\n1 change in this update.\n\nNew feature\nReal release description\n\nQuestions? Just reply.\n\nViolet · 11273 Colinward Avenue, Las Vegas, NV 89135\n\nStop update emails (https://tellviolet.com/unsubscribe/test-token)",
+    "links": [
+      "https://tellviolet.com/",
+      "https://tellviolet.com/unsubscribe/test-token"
+    ],
+    "alternatives": [
+      "Violet Phone"
+    ],
+    "preview": "1 change in this update.&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;"
+  }
+}
