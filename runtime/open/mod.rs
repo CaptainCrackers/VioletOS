@@ -21,6 +21,7 @@ pub mod data;
 #[cfg(any(moto_board, fogona_board))]
 pub mod display;
 pub mod device;
+mod usb_serial;
 pub mod gpu;
 /// Open apps' PCM streams mixed into Audio's ring.
 pub mod pcmmix;
@@ -2366,6 +2367,11 @@ impl Runtime {
         self.publish_clock();
         self.usb_requests();
         self.usb_installs();
+        if let Some(pid) = usb_serial::owner() {
+            if !self.foreground.is_some_and(|i| self.serial_in_front(i, pid) && !self.quarantined(i) && self.holds(i, policy::Cap::UsbSerial)) {
+                usb_serial::revoke();
+            }
+        }
         self.hotswap_poll(t0);
         self.overlay_poll(t0);
         // (A large bundle found at start is hashed a window at a time as

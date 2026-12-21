@@ -116,7 +116,7 @@ pub enum Page {
     Apn,
     /// (9 Dec) Mobile data › Test the connection.
     NetTest,
-    /// (9 Dec) Privacy: the eight things the system asks for, and who was allowed each.
+    /// (9 Dec) Privacy: the things the system asks for, and who was allowed each.
     Privacy,
     /// Whether a computer on the cable may use the phone.
     Usb,
@@ -1232,7 +1232,7 @@ fn nettest_page(st: &Status) -> Vec<Part> {
     ]
 }
 
-/// (9 Dec, settings.js `privacy`, handoff owner-privacy) Privacy: every one of the eight things
+/// (9 Dec, settings.js `privacy`, handoff owner-privacy) Privacy: each of the things
 /// the system asks for, each with the applications that were answered: a switch on for those
 /// allowed, which takes it back; off for those refused, which lets them ask again. A group no
 /// application has asked for says so in one soft line.
@@ -4745,17 +4745,17 @@ mod tests {
         assert!(acts_on(&mut menu, &st).contains(&Act::Retest));
     }
 
-    /// (9 Dec, handoff owner-privacy) Privacy: all eight things the system asks for, in the
+    /// (9 Dec, handoff owner-privacy) Privacy: all permissions the system asks for, in the
     /// design's order and words; each with the applications answered, a switch on for those
     /// allowed (off takes it back) and off for those refused (on lets them ask again); a group
     /// nobody has asked for says so; a system that does not tell says that.
     #[test]
-    fn privacy_lists_who_was_allowed_each_of_the_eight() {
+    fn privacy_lists_who_was_allowed_each_permission() {
         let _held = look::hold_worn();
         studio_worn();
         let mut st = Status::default();
         st.installed = pages::parse_installed("rounds\t2048\tRounds\n");
-        st.consents = pages::parse_consents("compass location=allow\nrecorder mic=allow\nrounds net=allow jit=deny\n", &st.installed);
+        st.consents = pages::parse_consents("compass location=allow\nrecorder mic=allow\nrounds net=allow jit=deny usb-serial=allow\n", &st.installed);
         let parts = page(Page::Privacy, &st);
         let groups: Vec<&str> = parts
             .iter()
@@ -4765,7 +4765,9 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(groups, ["Where you are", "Microphone", "Camera", "The internet", "Bluetooth", "Install apps", "Run code it writes", "The paired agent"]);
+        assert_eq!(groups, ["Where you are", "Microphone", "Camera", "The internet", "Bluetooth", "Install apps", "Run code it writes", "The paired agent", "USB serial port"]);
+        let Part::Rows { rows, .. } = &parts[8] else { panic!("USB serial port") };
+        assert_eq!((rows[0].0.trail, &rows[0].1), (Trail::Switch(1.0), &Act::Grant("rounds".into(), "usb-serial", false)));
         assert_eq!(row_labels(&parts[0]), ["Compass"]);
         assert!(matches!(&parts[2], Part::Quiet { label: "Camera", line: "No app has asked" }));
         let Part::Rows { rows, .. } = &parts[6] else { panic!("Run code it writes") };
