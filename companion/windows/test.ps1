@@ -1,0 +1,47 @@
+# Native Windows tests for the Violet companion. No handset or cloud account needed.
+$ErrorActionPreference = 'Stop'
+$repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
+$manifest = Join-Path $PSScriptRoot 'Cargo.toml'
+$relayScript = Join-Path $repo 'tools\chariot-relay\relay.py'
+$python = (Get-Command python -ErrorAction Stop).Source
+
+cargo test --locked --manifest-path $manifest --features desktop
+if ($LASTEXITCODE -ne 0) { throw 'Rust tests failed' }
+Push-Location -LiteralPath $PSScriptRoot
+try {
+    & $python -B -m unittest test_build_python
+    if ($LASTEXITCODE -ne 0) { throw 'Python host tests failed' }
+} finally { Pop-Location }
+
+$oldRelay = $env:VIOLET_WINDOWS_TEST_RELAY
+try {
+    foreach ($mode in @('websocket','poll')) {
+        $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+        $listener.Start()
+        $port = $listener.LocalEndpoint.Port
+        $listener.Stop()
+        $arguments = @('"' + $relayScript + '"', '--host', '127.0.0.1', '--port', "$port")
+        if ($mode -eq 'poll') { $arguments += '--poll-only' }
+        $relay = Start-Process -FilePath $python -ArgumentList $arguments -WindowStyle Hidden -PassThru
+        try {
+            $env:VIOLET_WINDOWS_TEST_RELAY = "http://127.0.0.1:$port"
+            $ready = $false
+            for ($attempt = 0; $attempt -lt 40 -and !$relay.HasExited; $attempt++) {
+                try {
+                    $ready = (Invoke-WebRequest -UseBasicParsing -Uri "$env:VIOLET_WINDOWS_TEST_RELAY/health" -TimeoutSec 1).StatusCode -eq 200
+                    if ($ready) { break }
+                } catch { Start-Sleep -Milliseconds 250 }
+            }
+            if (!$ready -or $relay.HasExited) { throw "Local $mode relay failed to start" }
+            Write-Host "Testing $mode relay"
+            cargo test --locked --manifest-path $manifest relay_round_trip -- --ignored
+            if ($LASTEXITCODE -ne 0) { throw "$mode encrypted relay test failed" }
+            cargo test --locked --manifest-path $manifest paired_chat_and_install_round_trip -- --ignored
+            if ($LASTEXITCODE -ne 0) { throw "$mode handset workflow test failed" }
+            cargo test --locked --manifest-path $manifest direct_path_then_relay_fallback -- --ignored
+            if ($LASTEXITCODE -ne 0) { throw "$mode direct transport fallback test failed" }
+        } finally {
+            if (!$relay.HasExited) { Stop-Process -Id $relay.Id }
+        }
+    }
+} finally { $env:VIOLET_WINDOWS_TEST_RELAY = $oldRelay }

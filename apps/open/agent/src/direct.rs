@@ -186,7 +186,18 @@ impl Transport {
         self.records.drain(..).map(|(_, r)| r).collect()
     }
     pub fn idle(&self) -> bool {
-        self.queue.is_empty()
+        self.pending_records() == 0
+    }
+    /// Records whose final fragment has not yet been acknowledged. The host
+    /// uses this to apply the same backpressure as its relay outbox.
+    pub fn pending_records(&self) -> usize {
+        self.records.len()
+    }
+    /// The relay accepts at most 1 MiB per sealed record. Apply that same
+    /// bound to direct reassembly before growing the partial record.
+    pub fn oversized_fragment(&self, packet: &Packet) -> bool {
+        packet.kind == DATA && (packet.payload.len() > FRAGMENT
+            || (packet.seq == self.expect && self.partial.len().saturating_add(packet.payload.len()) > 1 << 20))
     }
     fn on_ack(&mut self, ack: u32) {
         if ack <= self.acked || ack > self.sent {
@@ -433,6 +444,9 @@ fn run(key: [u8; 32], stun: &[String], events: &Sender<Event>, rx: &Receiver<Cmd
                     // The Mac's address may change (another network): follow it.
                     if path.is_some() && p.kind != PROBE_ACK {
                         path = Some(from);
+                    }
+                    if t.oversized_fragment(&p) {
+                        return ("oversized direct record".into(), t.unsent());
                     }
                     for r in t.receive(&p) {
                         if events.send(Event::Message(r)).is_err() {
