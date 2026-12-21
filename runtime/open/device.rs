@@ -4630,7 +4630,7 @@ impl Runtime {
     }
 
     pub(super) fn edit_feedback(&self, kind: &str) {
-        if self.setting("fp.haptics").as_deref() != Some("off") {
+        if !self.setting("fp.haptics").is_some_and(|v| v.trim() == "off") {
             super::haptic::play(kind);
         }
     }
@@ -4648,7 +4648,7 @@ impl Runtime {
             let Some(x) = words.next().and_then(|v| v.parse().ok()) else { return "error anchor\n" };
             *n = x;
         }
-        let reduced = self.setting("fp.reduce").as_deref() == Some("on");
+        let reduced = self.setting("fp.reduce").is_some_and(|v| v.trim() == "on");
         if words.next().is_some() || !self.clipboard.open(mask, anchor, reduced, now) {
             return "error menu\n";
         }

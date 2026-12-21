@@ -92,3 +92,24 @@ fn paste_requires_visible_button_and_matching_release() {
     assert!(c.deadline().is_none());
     assert!(!c.open(1 << 5, [-2, 0, 0, 0], false, t));
 }
+
+#[test]
+fn first_line_menu_avoids_the_header_and_transparent_corners() {
+    let mut c = Clipboard::default();
+    assert!(c.open(1 << 5, [48, 256, 52, 296], true, 0));
+    let b = c.tick(0).unwrap();
+    assert!(b[1] > 296);
+    c.draw(b, 1, |_, y, _, _| assert!(y > 296));
+    assert_eq!(c.touch(16, b[1] as i32, true, false, 100_000_000), None);
+    assert_eq!(c.touch(16, b[1] as i32, false, false, 100_000_001), None);
+    assert!(c.read(Some(1), MAX, 100_000_001).is_none());
+    assert!(c.open(126, [48, 256, 680, 1420], true, 200_000_000));
+    // A redraw also erases the previous pill below the selection.
+    let damage = c.tick(200_000_000).unwrap();
+    let mut painted = false;
+    c.draw(damage, 200_000_000, |_, y, _, _| {
+        assert!(y < 256);
+        painted = true;
+    });
+    assert!(painted);
+}

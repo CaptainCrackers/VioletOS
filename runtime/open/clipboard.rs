@@ -219,7 +219,8 @@ impl Clipboard {
         let w = (m.width as f32 * scale + 0.5) as i32;
         let h = (100. * (0.62 + 0.38 * p) + 0.5) as i32;
         let x = m.left + ((m.origin - m.left) as f32 * (1. - scale)) as i32;
-        let y = if m.above { m.top + HEIGHT - h - 10 } else { m.top + 10 };
+        let gap = (10. * p + 0.5) as i32;
+        let y = if m.above { m.top + HEIGHT - h - gap } else { m.top + gap };
         let [x0, y0, x1, y1] = clip.map(|a| a as i32);
         if x0 <= x && x1 >= x + w && y0 <= y && y1 >= y + h && p >= 0.8 && m.visible_at.is_none() {
             m.visible_at = Some(now);
@@ -290,7 +291,10 @@ impl Menu {
         if l < 0 || l > r || r > 720 || t < 0 || t > b || b > 1600 || mask & !0xfe != 0 {
             return None;
         }
-        let above = t >= 48 + 18 + HEIGHT;
+        // Leave the Studio title and back button clear on first-line
+        // selections. Prefer the top edge for long, screen-filling ranges.
+        let room_below = b + 18 + HEIGHT <= 1488;
+        let above = t >= 160 + 18 + HEIGHT || (!room_below && t >= 48 + 18 + HEIGHT);
         let top = if above { t - 18 - HEIGHT } else { b + 18 };
         if top + HEIGHT > 1488 {
             return None;
@@ -347,6 +351,13 @@ impl Menu {
     }
     fn hit(&self, x: i32, y: i32) -> Option<u16> {
         if x < self.left || !(self.top..self.top + HEIGHT).contains(&y) {
+            return None;
+        }
+        // The rectangular corners of a floating pill belong to the
+        // underlying app. An invisible corner must never grant a Paste.
+        let edge_x = (x - self.left).min(self.left + self.width - 1 - x);
+        let edge_y = (y - self.top).min(self.top + HEIGHT - 1 - y);
+        if edge_x < 0 || (50 - edge_x).max(0).pow(2) + (60 - edge_y).pow(2) > 60 * 60 {
             return None;
         }
         self.cells[..self.count]
