@@ -186,6 +186,9 @@ pub trait Board: Hardware {
     fn ring_mt_next(&mut self) -> Option<TouchSample> {
         None
     }
+    /// A single ring supplies complete, ordered frames (Fogona or VSHM).
+    fn contact_ring(&mut self) -> bool { false }
+    fn contact_frame(&mut self) -> Option<(TouchSample, u64)> { None }
     /// Touch's interrupt ring is running.
     fn ring_live(&mut self) -> bool;
     /// A host input ring may be the authoritative contact source. Sample its events only;
@@ -786,6 +789,10 @@ pub struct Display {
     client_slot_count: usize,
     client_primary_id: u8,
     client_any_down: bool,
+    // Project a complete frame onto the first finger for single-pointer clients.
+    // Keep its identity even after it lifts until the group is off the glass.
+    pointer: Option<u8>,
+    frame_ns: u64,
     mt_latched: bool,
     mt_dirty: bool,
     /// When the last finger came down: the idle lock's clock.
@@ -899,6 +906,8 @@ impl Display {
             client_slot_count: 0,
             client_primary_id: 0,
             client_any_down: false,
+            pointer: None,
+            frame_ns: 0,
             mt_latched: false,
             mt_dirty: false,
             touched_ns: 0,
@@ -1301,7 +1310,8 @@ impl Display {
             r.data[..4].copy_from_slice(&self.print_us.to_le_bytes());
             r.data[4..8].copy_from_slice(&self.print_most_us.to_le_bytes());
         }
-        r.value = self.state(hw);
+        let frame = if m.key == SCREEN_TOUCH { r.value & ST_TOUCH_FRAME } else { 0 };
+        r.value = self.state(hw) | frame;
         r
     }
 
@@ -1470,6 +1480,17 @@ impl Display {
         if self.ui.snapshot_prompt && !hw.scanout_ready() {
             self.ui.arm(now, self.down);
         }
+        if hw.contact_ring() {
+            for _ in 0..64 {
+                let Some((mut ms, _)) = hw.contact_frame() else { break };
+                self.project_pointer(&mut ms);
+                self.route_mt_slots(&ms, now);
+                if let Some((x, y, down)) = self.primary_changed((ms.x, ms.y, ms.down)) {
+                    let _ = self.panel(x, y, down, now);
+                }
+            }
+            return;
+        }
         for _ in 0..4 * TOUCH_REPORTS {
             let Some((x, y, down)) = hw.ring_next() else { break };
             self.sampled = Some((x, y, down));
@@ -1480,6 +1501,26 @@ impl Display {
         if !hw.ring_live() {
             if let Some((x, y, down)) = self.sample(hw) {
                 let _ = self.panel(x, y, down, now);
+            }
+        }
+    }
+
+    fn project_pointer(&mut self, ms: &mut TouchSample) {
+        let slots = &ms.slots[..ms.count.min(TOUCH_SLOTS)];
+        if self.pointer.is_none() {
+            self.pointer = slots.iter().find(|s| s.down && s.id == ms.primary_id)
+                .or_else(|| slots.iter().find(|s| s.down)).map(|s| s.id);
+        }
+        if let Some(id) = self.pointer {
+            let slot = slots.iter().find(|s| s.id == id);
+            ms.primary_id = id;
+            ms.down = slot.is_some_and(|s| s.down);
+            (ms.x, ms.y) = slot.filter(|s| s.down || (s.x, s.y) != (0, 0))
+                .map_or(self.last_xy, |s| (s.x, s.y));
+            if !ms.down {
+                // Do not promote a surviving contact (or a recycled ID) to a
+                // new tap, band press or bottom-edge swipe.
+                self.pointer = ms.any_down.then_some(u8::MAX);
             }
         }
     }
@@ -1750,6 +1791,7 @@ impl Display {
         let changed = rcount != self.client_slot_count
             || routed[..rcount] != self.client_slots[..self.client_slot_count]
             || ms.primary_id != self.client_primary_id;
+        self.frame_ns = now;
         self.client_slots = routed;
         self.client_slot_count = rcount;
         self.client_primary_id = ms.primary_id;
@@ -1767,6 +1809,9 @@ impl Display {
         self.mt_dirty = false;
         let n = self.client_slot_count.min(TOUCH_SLOTS);
         out.arg = (n as u32) | ((self.client_primary_id as u32) << 8);
+        // Bytes 36..40 are outside even the sixth contact.
+        out.key = self.frame_ns as u32;
+        out.tail[4..8].copy_from_slice(&((self.frame_ns >> 32) as u32).to_le_bytes());
         for k in 0..n {
             let s = self.client_slots[k];
             let mut b = [0u8; 6];
@@ -1809,7 +1854,8 @@ impl Display {
         // (a press on the band may be handed over: room for it and the move that hands it)
         let room = |n: usize, band: bool| n + (band as usize) < TOUCH_REPORTS;
         let mut ring_primary_seen = false;
-        while room(n, self.band_press.is_some()) {
+        let framed = hw.contact_ring();
+        while !framed && room(n, self.band_press.is_some()) {
             let Some((x, y, down, slot_meta, t_ns)) = hw.ring_next_meta_ns() else { break };
             ring_primary_seen = true;
             self.sampled = Some((x, y, down));
@@ -1825,33 +1871,43 @@ impl Display {
             ring_mt_seen = true;
             self.route_mt_slots(&ms, now);
         }
-        if m.value & TOUCH_SAMPLE != 0 && room(n, self.band_press.is_some())
-            && !hw.touch_ring_authoritative() && !(hw.ring_live() && (ring_primary_seen || ring_mt_seen)) {
-            if let Some(ms) = hw.sample_multi() {
-                let meta = (ms.primary_id & 0x0f) | 0x80;
-                if let Some(s) = self.primary_changed((ms.x, ms.y, ms.down)) {
-                    // a lift sampled with a position of its own (the cable's injection says where
-                    // it let go; a controller's lift says nothing, 0, 0): where it went since the
-                    // last sample is a move first, else the lift is judged where the finger was
-                    // last seen (agent-11: a 494-pt swipe read as its first step and 0 p/s)
-                    let on_screen = (0..W as i32).contains(&s.0) && (0..H as i32).contains(&s.1);
-                    if !s.2 && self.down && on_screen && (s.0, s.1) != (0, 0) && (s.0, s.1) != self.last_xy && room(n + 1, self.band_press.is_some()) {
-                        if let Some((x, y, down)) = self.panel(s.0, s.1, true, now) {
-                            if let Some((bx, by)) = self.band_down.take() {
-                                push(bx, by, true, meta, 0, &mut n);
-                            }
-                            push(x, y, down, meta, 0, &mut n);
-                        }
-                    }
-                    if let Some((x, y, down)) = self.panel(s.0, s.1, s.2, now) {
+        // Return after each frame. Otherwise a short second press could be
+        // overwritten by its own lift before SCREEN_TOUCH_SLOTS reads it.
+        let frame = if framed { hw.contact_frame() } else { None };
+        let poll = m.value & TOUCH_SAMPLE != 0 && room(n, self.band_press.is_some())
+            && !hw.touch_ring_authoritative() && !(hw.ring_live() && (ring_primary_seen || ring_mt_seen));
+        if let Some((mut ms, stamp)) = frame.or_else(|| {
+            if poll { hw.sample_multi().map(|s| (s, 0)) } else { None }
+        }) {
+            if framed {
+                self.project_pointer(&mut ms);
+            }
+            let meta = (ms.primary_id & 0x0f) | 0x80;
+            if let Some(s) = self.primary_changed((ms.x, ms.y, ms.down)) {
+                // a lift sampled with a position of its own (the cable's injection says where
+                // it let go; a controller's lift says nothing, 0, 0): where it went since the
+                // last sample is a move first, else the lift is judged where the finger was
+                // last seen (agent-11: a 494-pt swipe read as its first step and 0 p/s)
+                let on_screen = (0..W as i32).contains(&s.0) && (0..H as i32).contains(&s.1);
+                if !s.2 && self.down && on_screen && (s.0, s.1) != (0, 0) && (s.0, s.1) != self.last_xy && room(n + 1, self.band_press.is_some()) {
+                    if let Some((x, y, down)) = self.panel(s.0, s.1, true, now) {
                         if let Some((bx, by)) = self.band_down.take() {
-                            push(bx, by, true, meta, 0, &mut n);
+                            push(bx, by, true, meta, stamp, &mut n);
                         }
-                        push(x, y, down, meta, 0, &mut n);
+                        push(x, y, down, meta, stamp, &mut n);
                     }
                 }
-                self.route_mt_slots(&ms, now);
+                if let Some((x, y, down)) = self.panel(s.0, s.1, s.2, now) {
+                    if let Some((bx, by)) = self.band_down.take() {
+                        push(bx, by, true, meta, stamp, &mut n);
+                    }
+                    push(x, y, down, meta, stamp, &mut n);
+                }
             }
+            self.route_mt_slots(&ms, if stamp == 0 { now } else { stamp });
+        }
+        if frame.is_some() {
+            out.value |= ST_TOUCH_FRAME;
         }
         pack_touch_times(n, &hw_times_us, &mut out.key, &mut out.arg, &mut out.tail[4..8]);
         out
@@ -2331,6 +2387,7 @@ impl Display {
             // Covered, the client's gesture in progress reaches no one; the
             // client's rows come back from its surface when the cover goes.
             self.comp.scene.set_cover(mode != Mode::App);
+            self.clear_client_mt();
             // Armed from now, when it is drawn: nothing counted before this.
             self.ui.arm(now, self.down || self.ui.taps.held);
             self.dirty = true;

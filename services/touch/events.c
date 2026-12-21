@@ -46,8 +46,8 @@ enum { EVENT_PRIORITY = 150 };
 enum { IRQ_SLOT = 9, OPEN_SLOT = 10, TCB_SLOT = 11, SHM_WAKE_SLOT = 12,
        IRQ_BADGE = 1u << 20, RING_CAP = 64,
        RING_GIVEN = 0x31515249 /* "IRQ1" */, RING_LIVE = 0x4556494c /* "LIVE" */,
-       MT_MAGIC = 0x31544d52 /* "RMT1" */, MT_CAP = 32, MT_HDR = 260, MT_DATA = 264,
-       MT_WORDS = 14, HEARTBEAT = 1023 };
+       MT_MAGIC = 0x32544d52 /* "RMT2" */, MT_CAP = 32, MT_HDR = 260, MT_DATA = 264,
+       MT_WORDS = 15, HEARTBEAT = 1023 };
 #define ring ((volatile unsigned *)0x09007000)
 static void push_meta_at(unsigned x, unsigned y, bool down, bool any_down, bool has_id, unsigned primary_id, unsigned stamped_ticks) {
     /* Word 0: the supervisor's mark, 1: LIVE, 2: samples written; then
@@ -74,11 +74,13 @@ static unsigned pack_mt_mr0(bool valid, bool down, bool any_down, unsigned count
          | ((count & 0xfu) << 4)
          | ((primary_id & 0xfu) << 8);
 }
-static void push_mt(unsigned mr0, unsigned mr1, const unsigned *words, unsigned count) {
+static void push_mt(unsigned mr0, unsigned mr1, const unsigned *words, unsigned count, unsigned sample_ticks) {
     unsigned n = ring[MT_HDR + 1];
     volatile unsigned *e = &ring[MT_DATA + MT_WORDS * (n % MT_CAP)];
     e[0] = mr0;
     e[1] = mr1;
+    /* The 14-word polling ABI is unchanged. Only the IRQ ring has word 14. */
+    e[14] = sample_ticks;
     for (unsigned i = 0; i < MAX_MT_SLOTS; i++) {
         if (i < count) {
             e[2 + 2 * i] = words[2 * i];
@@ -217,7 +219,7 @@ void touch_task(void) {
                         if (words[i] != last_mt_words[i]) mt_diff = true;
                     }
                     if (mt_diff) {
-                        push_mt(mr0, mr1, words, count);
+                        push_mt(mr0, mr1, words, count, sample_ticks);
                         last_mt_mr0 = mr0; last_mt_mr1 = mr1;
                         for (unsigned i = 0; i < 2 * count; i++) last_mt_words[i] = words[i];
                         mt_seen = true;
@@ -257,7 +259,7 @@ void touch_task(void) {
                     if (words[i] != last_mt_words[i]) mt_diff = true;
                 }
                 if (mt_diff) {
-                    push_mt(mr0, mr1, words, count);
+                    push_mt(mr0, mr1, words, count, ticks());
                     last_mt_mr0 = mr0; last_mt_mr1 = mr1;
                     for (unsigned i = 0; i < 2 * count; i++) last_mt_words[i] = words[i];
                     mt_seen = true;

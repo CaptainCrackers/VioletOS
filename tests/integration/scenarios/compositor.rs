@@ -338,3 +338,42 @@ fn active_voice_screen_off_and_idle_lock_keep_mic_while_prompts_and_entry_stop_i
     assert!(!mic_policy::keep_mic_on_ui_switch(w.mode() as u32, agent_bg));
     assert!(!mic_policy::may_resume_mic(1, w.mode() as u32, agent_bg));
 }
+
+#[test]
+fn queued_contact_frames_preserve_crossings_times_and_the_first_lift() {
+    let mut w = phone();
+    w.install("recorder", "");
+    w.open_app("recorder");
+    let push = |time, points: &[(u8, i32, bool)]| {
+        let mut frame = display::server::TouchSample::default();
+        for &(id, x, down) in points {
+            frame.slots[frame.count] = display::server::TouchSlot { id, x, y: 800, down, ..Default::default() };
+            frame.count += 1;
+            frame.any_down |= down;
+        }
+        frame.primary_id = points[0].0;
+        display::with(|_, b| b.frames.push_back((frame, time)));
+    };
+    let start = 5_000_000_000u64;
+    push(start, &[(9, 100, true)]);
+    push(start + 8_000_000, &[(4, 500, true), (9, 100, true)]);
+    push(start + 16_000_000, &[(9, 520, true), (4, 80, true)]);
+    push(start + 24_000_000, &[(4, 70, true), (9, 520, false)]);
+    push(start + 32_000_000, &[(4, 60, true)]);
+    push(start + 40_000_000, &[(4, 60, false)]);
+    let mut primary = Vec::new();
+    for k in 0..6 {
+        let m = crate::open::trusted_ui::call(Message::new(EXECUTE, SCREEN_TOUCH, 0));
+        assert_ne!(m.value & ST_TOUCH_FRAME, 0);
+        if m.arg & 15 != 0 {
+            primary.push((m.data[5], u16::from_le_bytes([m.data[0], m.data[1]]), m.data[4]));
+        }
+        if k == 0 { continue; }
+        assert_ne!(m.value & ST_MULTI, 0);
+        let slots = crate::open::trusted_ui::call(Message::new(EXECUTE, SCREEN_TOUCH_SLOTS, 0));
+        let stamp = u64::from(slots.key) | (u64::from(u32::from_le_bytes(slots.tail[4..8].try_into().unwrap())) << 32);
+        assert_eq!(stamp, start + k * 8_000_000);
+        assert_eq!(slots.arg & 255, if k >= 4 { 1 } else { 2 });
+    }
+    assert_eq!(primary, [(0x89, 100, 1), (0x89, 520, 1), (0x89, 520, 0)]);
+}

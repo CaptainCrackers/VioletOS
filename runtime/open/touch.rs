@@ -36,6 +36,8 @@ pub struct Ring {
     pub down: bool,
     /// Display says multi-touch slots are active or transitioning.
     pub multi: bool,
+    /// One complete frame was consumed. Read its slots before asking for another.
+    pub framed: bool,
     /// When the last report arrived.
     pub last_ns: u64,
     /// When Touch was last asked to sample (the watchdog's liveness poll).
@@ -62,6 +64,7 @@ impl Ring {
         let mut hw_ns = [0u64; TOUCH_REPORTS];
         let r = Message::new(EXECUTE, SCREEN_TOUCH, sample as u32 * TOUCH_SAMPLE).call(sys::SLOT_DISPLAY);
         self.signalled = false;
+        self.framed = r.op == OK && r.value & ST_TOUCH_FRAME != 0;
         self.note_status(r.value);
         if sample {
             self.polled_ns = now_ns;
@@ -120,9 +123,8 @@ impl Ring {
                 p: b[5] & 0xf0,
             };
         }
-        if n > 0 {
-            self.last_ns = sys::now_ns();
-        }
+        let stamp = u64::from(r.key) | (u64::from(u32::from_le_bytes(r.tail[4..8].try_into().unwrap())) << 32);
+        self.last_ns = self.last_ns.max(if stamp == 0 { sys::now_ns() } else { stamp });
         (out, n)
     }
 }

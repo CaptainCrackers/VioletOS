@@ -1093,7 +1093,7 @@ impl Runtime {
             // Covered: the app stops drawing and recording, drops any press
             // in progress, and no synthetic touch follows.
             self.frames.bench = None;
-            self.shell.forget_finger();
+            self.cancel_gesture_for_cover();
             // a finger holding the agent's screen from the bottom edge: it goes back to 1
             self.lip_cancel();
             if let Some(f) = self.foreground.filter(|_| self.focused) {

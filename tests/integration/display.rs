@@ -55,6 +55,7 @@ pub struct Board {
     /// Touch's interrupt ring (the handset's): reports not yet read.
     pub ring: VecDeque<(i32, i32, bool)>,
     pub ring_live: bool,
+    pub frames: VecDeque<(server::TouchSample, u64)>,
     window: Vec<u8>,
     /// What Display last told the USB worker (its status page's word 451).
     pub usb_word: u32,
@@ -107,6 +108,10 @@ impl server::Board for Board {
     }
     fn ring_next(&mut self) -> Option<(i32, i32, bool)> {
         self.ring.pop_front()
+    }
+    fn contact_ring(&mut self) -> bool { !self.frames.is_empty() }
+    fn contact_frame(&mut self) -> Option<(server::TouchSample, u64)> {
+        self.frames.pop_front()
     }
     fn ring_live(&mut self) -> bool {
         self.ring_live
@@ -185,6 +190,7 @@ pub fn start() {
         mt_sample: None,
         ring: VecDeque::new(),
         ring_live: false,
+        frames: VecDeque::new(),
         window: vec![0; 4096],
         usb_word: 0,
     };

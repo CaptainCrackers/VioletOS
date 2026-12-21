@@ -743,6 +743,9 @@ pub const ST_STARTED: u32 = 1 << 15;
 pub const ST_CHECKING: u32 = 1 << 16;
 /// Multi-touch contacts active or transitioning (call SCREEN_TOUCH_SLOTS).
 pub const ST_MULTI: u32 = 1 << 17;
+/// SCREEN_TOUCH consumed one atomic contact frame. Fetch any ST_MULTI snapshot
+/// before reading the next frame, even when the primary did not move.
+pub const ST_TOUCH_FRAME: u32 = 1 << 20;
 /// Display holds an active user-authorized app-scoped screen share grant.
 pub const ST_SCREEN_SHARE: u32 = 1 << 18;
 /// Lock-screen fingerprint attempts exhausted until unlocked by passcode.

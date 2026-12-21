@@ -150,6 +150,11 @@ pub const EVENT_POINTER: u16 = 9;
 pub const EVENT_TOUCH_SLOT_DOWN: u16 = 10;
 pub const EVENT_TOUCH_SLOT_MOVE: u16 = 11;
 pub const EVENT_TOUCH_SLOT_UP: u16 = 12;
+pub const EVENT_TOUCH_CANCEL: u16 = 13;
+/// The primary report is also delivered as a slot event to this opted-in app.
+pub const TOUCH_MIRRORED: i32 = 1 << 16;
+/// Both tracked contacts moved in one frame. Defer the transform to the second move.
+pub const TOUCH_PAIR_MORE: i32 = 1 << 17;
 
 pub const KEY_VOL_UP: u16 = 1;
 pub const KEY_VOL_DOWN: u16 = 2;

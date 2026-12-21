@@ -2556,12 +2556,23 @@ impl Runtime {
     /// Every report Display has for this process (`sample`: and the controller's state now), in
     /// order, the poll's and the signal's alike: a full batch is followed by the next in the same
     /// pass (a lift waiting behind six moves once waited for the 200 ms `stuck` sample, and the
-    /// swipe read no speed). The ring carries no time: a batch that waited behind a frame is
+    /// swipe read no speed). A legacy batch without sample timestamps is
     /// spread back at the controller's pace (app_motion `report_time`), so the Home gesture reads
     /// the finger's own speed. Once all are taken, Display's word that no finger is down while
     /// the shell holds one means its lift was lost (Display took the touch away): the shell lets
     /// it go (device.rs `touch_lost`).
     fn take_touches(&mut self, sample: bool) {
+        // A fast tap may begin and end between notifications. Drain all complete
+        // frames, with a bound so a continuously busy panel cannot starve apps.
+        for k in 0..64 {
+            if !self.take_touch_batch(sample && k == 0) {
+                return;
+            }
+        }
+        self.ring.signalled = true;
+    }
+
+    fn take_touch_batch(&mut self, sample: bool) -> bool {
         // (at most eight batches: drain_reports)
         let mut reports = [(0i32, 0i32, false, false, None); 8 * TOUCH_REPORTS];
         let mut hw_times_ns = [0u64; 8 * TOUCH_REPORTS];
@@ -2577,11 +2588,15 @@ impl Runtime {
         });
         // the fingers beside the first, for an app that asked for several (violet::enable_multitouch)
         let mt = self.ring.multi.then(|| self.ring.take_slots());
-        let mut last_t = 0u64;
+        let mut last_t = prev;
+        if self.block_edge_chord(&reports[..n], mt.as_ref().map(|(s, m)| &s[..*m]), now) {
+            return self.ring.framed;
+        }
         for (k, &(x, y, down, cancel, slot)) in reports[..n].iter().enumerate() {
             if cancel {
                 // a lift Display owes for a contact it took away: the contact ends, nothing of it
                 // is decided (touch.rs `Report`)
+                self.cancel_contacts(now);
                 self.touch_lost("Display took the contact away");
                 continue;
             }
@@ -2594,7 +2609,7 @@ impl Runtime {
             self.touch_with_slot(x, y, down, slot, mt.is_none(), t_ns);
         }
         if let Some((slots, m)) = mt {
-            self.touch_slots(&slots[..m], now);
+            self.touch_slots(&slots[..m], self.ring.last_ns.max(last_t));
         }
         if !all {
             // (more than eight batches waited: the rest on the next pass, not after the next signal)
@@ -2604,6 +2619,7 @@ impl Runtime {
         if all && !self.ring.down && self.gesture.is_none() && self.frames.bench.is_none() {
             self.touch_lost("the lift never came");
         }
+        self.ring.framed
     }
 
     /// Synthetic presses from `bench tap`: a touch down on the app in front,

@@ -97,28 +97,24 @@ mod imp {
 
     pub struct ShmTouch {
         session: u32,
-        primary_tail: u32,
+        sample_ns: u64,
         mt_tail: u32,
         last_seq: u32,
         last_touch_ns: u64,
         ack_seq: u32,
-        last_primary: Option<(u8, i32, i32, bool)>,
         last_xy: (i32, i32),
-        pending_primary: Option<(i32, i32, bool, u8, u64)>,
     }
 
     impl ShmTouch {
         pub const fn new() -> Self {
             Self {
                 session: 0,
-                primary_tail: 0,
+                sample_ns: 0,
                 mt_tail: 0,
                 last_seq: 0,
                 last_touch_ns: 0,
                 ack_seq: 0,
-                last_primary: None,
                 last_xy: (0, 0),
-                pending_primary: None,
             }
         }
 
@@ -133,11 +129,9 @@ mod imp {
                 fence(Ordering::Acquire);
                 let head = ro_u32(H2G_TOUCH_HDR + OFF_TOUCH_HEAD);
                 self.session = session;
-                self.primary_tail = head;
+                self.sample_ns = 0;
                 self.mt_tail = head;
                 self.last_seq = 0;
-                self.last_primary = None;
-                self.pending_primary = None;
                 self.write_ack_header(head);
             }
             true
@@ -153,76 +147,7 @@ mod imp {
             rw_w32(G2H_DISPLAY_ACK + ACK_MAGIC, VSHM_MAGIC);
         }
 
-        pub fn next_primary(&mut self, now_ns: u64) -> Option<(i32, i32, bool, u8, u64)> {
-            if let Some(pending) = self.pending_primary.take() {
-                return Some(pending);
-            }
-            if !self.is_live() {
-                return None;
-            }
-            let head = ro_u32(H2G_TOUCH_HDR + OFF_TOUCH_HEAD);
-            fence(Ordering::Acquire);
-            while self.primary_tail != head {
-                if head.wrapping_sub(self.primary_tail) > TOUCH_RING_CAP {
-                    self.primary_tail = head.wrapping_sub(TOUCH_RING_CAP);
-                }
-                let frame = read_frame(self.primary_tail);
-                self.primary_tail = self.primary_tail.wrapping_add(1);
-                if frame.seq != 0 {
-                    self.last_seq = frame.seq;
-                }
-                self.last_touch_ns = now_ns;
-                self.write_ack_header(self.primary_tail);
-
-                // Select primary contact: keep previously tracked slot if still down,
-                // else take first active contact; otherwise release.
-                let prev = self.last_primary;
-                let active = prev
-                    .filter(|(_, _, _, down)| *down)
-                    .and_then(|(pid, _, _, _)| {
-                        frame.contacts[..frame.count]
-                            .iter()
-                            .find(|c| c.slot_id == pid && c.state != 3)
-                    })
-                    .or_else(|| {
-                        frame.contacts[..frame.count]
-                            .iter()
-                            .find(|c| c.state != 3)
-                    });
-
-                let (id, x, y, down) = if let Some(c) = active {
-                    (c.slot_id, c.x, c.y, true)
-                } else if frame.count > 0 {
-                    let c = &frame.contacts[0];
-                    (c.slot_id, c.x, c.y, false)
-                } else {
-                    let pid = prev.map_or(0, |(id, _, _, _)| id);
-                    (pid, self.last_xy.0, self.last_xy.1, false)
-                };
-
-                if prev == Some((id, x, y, down)) {
-                    continue;
-                }
-
-                // If primary finger switched without an explicit release of the previous
-                // finger, emit an UP for the old slot before pressing the new slot.
-                if let Some((old_id, old_x, old_y, true)) = prev {
-                    if down && id != old_id {
-                        self.last_xy = (x, y);
-                        self.last_primary = Some((id, x, y, true));
-                        self.pending_primary = Some((x, y, true, 0x80 | id, now_ns));
-                        return Some((old_x, old_y, false, 0x80 | old_id, now_ns));
-                    }
-                }
-
-                self.last_xy = (x, y);
-                self.last_primary = if down { Some((id, x, y, true)) } else { None };
-                return Some((x, y, down, 0x80 | id, now_ns));
-            }
-            None
-        }
-
-        pub fn next_mt(&mut self, now_ns: u64) -> Option<server::TouchSample> {
+        pub fn next_mt(&mut self, now_ns: u64) -> Option<(server::TouchSample, u64)> {
             if !self.is_live() {
                 return None;
             }
@@ -234,18 +159,21 @@ mod imp {
             if head.wrapping_sub(self.mt_tail) > TOUCH_RING_CAP {
                 self.mt_tail = head.wrapping_sub(TOUCH_RING_CAP);
             }
+            // Host uptime and guest time have different origins. Preserve the
+            // intervals of queued samples relative to the newest published one.
+            let stamp = |index: u32| {
+                let at = H2G_TOUCH_RING + (index % TOUCH_RING_CAP) as usize * FRAME_BYTES + 8;
+                unsafe { (at as *const u64).read_volatile() }
+            };
+            let age = stamp(head.wrapping_sub(1)).saturating_sub(stamp(self.mt_tail));
+            self.sample_ns = self.sample_ns.max(now_ns.saturating_sub(age));
             let frame = read_frame(self.mt_tail);
             self.mt_tail = self.mt_tail.wrapping_add(1);
             if frame.seq != 0 {
                 self.last_seq = frame.seq;
             }
             self.last_touch_ns = now_ns;
-            if self.mt_tail.wrapping_sub(self.primary_tail) < 0x8000_0000 {
-                self.write_ack_header(self.mt_tail);
-            } else {
-                self.write_ack_header(self.primary_tail);
-            }
-
+            self.write_ack_header(self.mt_tail);
             let mut slots = [server::TouchSlot::default(); TOUCH_SLOTS];
             let mut primary_idx: Option<usize> = None;
             let mut any_down = false;
@@ -254,7 +182,7 @@ mod imp {
                 let down = c.state != 3;
                 let ev = match c.state {
                     1 => 1,
-                    3 => 3,
+                    3 => 4,
                     _ => 2,
                 };
                 if down {
@@ -282,7 +210,7 @@ mod imp {
                 (self.last_xy.0, self.last_xy.1, false, 0)
             };
 
-            Some(server::TouchSample {
+            Some((server::TouchSample {
                 x: px,
                 y: py,
                 down: pdown,
@@ -290,7 +218,7 @@ mod imp {
                 primary_id: pid,
                 count: frame.count,
                 slots,
-            })
+            }, self.sample_ns))
         }
 
         pub fn publish(&mut self, d: &server::Display, now_ns: u64) {
@@ -316,7 +244,7 @@ mod imp {
             rw_w32(G2H_DISPLAY_ACK + ACK_UI_FLAGS, flags);
             rw_w32(G2H_DISPLAY_ACK + ACK_FRAME_CNT, self.ack_seq);
             rw_w64(G2H_DISPLAY_ACK + ACK_NOW_NS, now_ns);
-            self.write_ack_header(self.primary_tail);
+            self.write_ack_header(self.mt_tail);
         }
     }
 }
@@ -330,9 +258,8 @@ mod imp {
         #[inline(always)]
         pub fn is_live(&mut self) -> bool { false }
         #[inline(always)]
-        pub fn next_primary(&mut self, _now_ns: u64) -> Option<(i32, i32, bool, u8, u64)> { None }
         #[inline(always)]
-        pub fn next_mt(&mut self, _now_ns: u64) -> Option<server::TouchSample> { None }
+        pub fn next_mt(&mut self, _now_ns: u64) -> Option<(server::TouchSample, u64)> { None }
         #[inline(always)]
         pub fn publish(&mut self, _d: &server::Display, _now_ns: u64) {}
     }

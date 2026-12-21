@@ -232,10 +232,10 @@ mod font {
 
 /// Touch's ring (services/touch/events.c): word 1 is "LIVE" once its
 /// interrupt runs, word 2 counts reports; from word 4, four words a report.
-/// On Fogona, word 260..263 ("RMT1") heads a 32-entry 14-word multi-touch ring.
+/// On Fogona, word 260..263 ("RMT2") heads a 32-entry ring: 14 payload words + sample ticks.
 const RING_LIVE: u32 = 0x4556_494c;
 const RING_CAP: u32 = 64;
-const MT_MAGIC: u32 = 0x3154_4d52;
+const MT_MAGIC: u32 = 0x3254_4d52;
 const MT_CAP: u32 = 32;
 const MT_HDR: usize = 260;
 const MT_DATA: usize = 264;
@@ -1850,10 +1850,6 @@ impl server::Board for Board {
         self.shm.is_live()
     }
     fn ring_next_meta_ns(&mut self) -> Option<(i32, i32, bool, u8, u64)> {
-        let now = self.now_ns();
-        if let Some(v) = self.shm.next_primary(now) {
-            return Some(v);
-        }
         if !self.ring_live() {
             return None;
         }
@@ -1887,7 +1883,10 @@ impl server::Board for Board {
     fn ring_next(&mut self) -> Option<(i32, i32, bool)> {
         self.ring_next_meta().map(|(x, y, d, _)| (x, y, d))
     }
-    fn ring_mt_next(&mut self) -> Option<server::TouchSample> {
+    fn contact_ring(&mut self) -> bool {
+        self.shm.is_live() || (ring(1) == RING_LIVE && ring(MT_HDR) == MT_MAGIC)
+    }
+    fn contact_frame(&mut self) -> Option<(server::TouchSample, u64)> {
         let now = self.now_ns();
         if let Some(s) = self.shm.next_mt(now) {
             return Some(s);
@@ -1906,13 +1905,13 @@ impl server::Board for Board {
             return None;
         }
         core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
-        let at = MT_DATA + MT_WORDS * (read % cap) as usize;
+        let at = MT_DATA + (MT_WORDS + 1) * (read % cap) as usize;
         let mut words = [0u32; MT_WORDS];
         for (k, w) in words.iter_mut().enumerate() {
             *w = ring(at + k);
         }
         self.mt_read = Some(read.wrapping_add(1));
-        decode_multi_words(&words)
+        Some((decode_multi_words(&words)?, ring_ticks_ns(ring(at + MT_WORDS))))
     }
     fn sample(&mut self) -> Option<(i32, i32, bool)> {
         // Touch's SAMPLE (events.c): valid | down << 1, x, y.

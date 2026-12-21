@@ -829,6 +829,8 @@ pub struct Shell {
     last_xy: (i32, i32),
     /// Per-slot active multi-touch coordinates delivered to an opted-in front app.
     mt_slots: [Option<(i32, i32)>; 16],
+    /// A multi-finger contact interrupted a system edge grab. Wait for all lifts.
+    chord_blocked: bool,
     pub message: String,
 }
 
@@ -1605,9 +1607,9 @@ impl Runtime {
             self.shell.held = false;
             return;
         }
-        let (x, y) = self.shell.last_xy;
-        self.touch_at(x, y, false, now);
+        self.cancel_contacts(now);
         self.shell.held = false;
+        self.shell.down_at = None;
     }
 
     /// Make Home the app in front without ending the movement in progress: the app that is
@@ -2344,23 +2346,49 @@ impl Runtime {
     }
 
 
-    /// Release any held multi-touch slots when leaving the foreground or covered by system UI.
-    fn release_mt_slots(&mut self, now: u64) {
-        let mt_app = self.foreground.filter(|&i| self.apps[i].as_ref().is_some_and(|a| a.multitouch));
-        for id in 0..16usize {
-            if let Some((x, y)) = self.shell.mt_slots[id].take() {
-                if let Some(i) = mt_app {
-                    self.event(i, InputEvent {
-                        timestamp_us: now / 1000,
-                        kind: EVENT_TOUCH_SLOT_UP,
-                        code: id as u16,
-                        x,
-                        y,
-                        value: 0,
-                    });
-                }
+    pub(super) fn cancel_gesture_for_cover(&mut self) {
+        let now = sys::now_ns();
+        self.cancel_contacts(now);
+        if let Some(m) = self.shell.motion.as_mut().filter(|m| m.has_contact()) {
+            m.cancel(now);
+        }
+        self.shell.forget_finger();
+        self.shell.chord_blocked = false;
+    }
+
+    /// Cancellation is not a lift. Never commit a key, tap, fling or Home
+    /// transition because a prompt appeared or Display revoked the grab.
+    fn cancel_contacts(&mut self, now: u64) {
+        let active = self.shell.mt_slots.iter().any(Option::is_some);
+        self.shell.mt_slots = [None; 16];
+        if active || self.shell.held {
+            if let Some(i) = self.foreground {
+                self.event(i, InputEvent {
+                    timestamp_us: now / 1000, kind: EVENT_TOUCH_CANCEL,
+                    code: 0, x: 0, y: 0, value: 0,
+                });
             }
         }
+    }
+
+    pub(super) fn block_edge_chord(&mut self, reports: &[super::touch::Report],
+        slots: Option<&[super::touch::MultiSlot]>, now: u64) -> bool {
+        use super::app_motion::{EDGE, H, MARGIN};
+        let multiple = slots.is_some_and(|s| s.iter().filter(|s| s.down).count() > 1);
+        let grabbing = self.shell.motion.is_some_and(|m| m.has_contact()) || self.shell.lip.is_some();
+        let begins = !self.shell.held && self.foreground != self.home
+            && reports.first().is_some_and(|r| r.2 && r.1 >= H - EDGE - MARGIN);
+        if multiple && (grabbing || begins) {
+            if let Some(m) = self.shell.motion.as_mut().filter(|m| m.has_contact()) {
+                m.cancel(now);
+            }
+            self.lip_cancel();
+            self.shell.forget_finger();
+            self.shell.chord_blocked = true;
+        }
+        if !self.shell.chord_blocked { return false; }
+        self.shell.chord_blocked = self.ring.down;
+        true
     }
 
     /// Apply one poll/ring batch of primary reports plus optional multi-touch slot snapshots.
@@ -2383,7 +2411,7 @@ impl Runtime {
             return;
         }
         if !self.focused || super::trusted_ui::covers() {
-            self.release_mt_slots(now);
+            self.cancel_contacts(now);
             return;
         }
         let Some(i) = self.foreground else {
@@ -2400,6 +2428,9 @@ impl Runtime {
         }
         let t = now / 1000;
         let mut seen = [false; 16];
+        let mut paired = active_count == 2 && slots.iter().filter(|s| s.down).all(|s| {
+            self.shell.mt_slots.get(s.id as usize).is_some_and(|p| p.is_some_and(|xy| xy != (s.x, s.y)))
+        });
         for s in slots {
             let idx = s.id as usize;
             if idx >= 16 {
@@ -2415,6 +2446,7 @@ impl Runtime {
                     }
                     Some(prev) if prev != (s.x, s.y) => {
                         self.shell.mt_slots[idx] = Some((s.x, s.y));
+                        let value = if core::mem::take(&mut paired) { value | TOUCH_PAIR_MORE } else { value };
                         self.event(i, InputEvent { timestamp_us: t, kind: EVENT_TOUCH_SLOT_MOVE, code: s.id as u16, x: s.x, y: s.y, value });
                     }
                     Some(_) => {}
@@ -2515,8 +2547,9 @@ impl Runtime {
         if self.shell.in_band && !cfg!(band_over_app) {
             return;
         }
-        self.event(i, InputEvent { timestamp_us: now / 1000, kind, code: 0, x, y, value: 0 });
-        if emit_mt && self.apps[i].as_ref().is_some_and(|a| a.multitouch) {
+        let mirror = slot_id.is_some() && self.apps[i].as_ref().is_some_and(|a| a.multitouch);
+        self.event(i, InputEvent { timestamp_us: now / 1000, kind, code: 0, x, y, value: if mirror { TOUCH_MIRRORED } else { 0 } });
+        if emit_mt && mirror {
             if let Some(sid) = slot_id.filter(|&id| (id as usize) < 16) {
                 let mt_kind = match kind {
                     EVENT_TOUCH_DOWN => EVENT_TOUCH_SLOT_DOWN,
@@ -2539,6 +2572,14 @@ impl Runtime {
             self.frames.focus_at = Some(sys::now_ns());
         }
         if let Some(app) = self.apps[i].as_mut() {
+            // Never strand a key or a contact behind a backlog of motion.
+            if app.events.len() >= 256 {
+                if let Some(pos) = app.events.iter().position(|v| matches!(v.kind, EVENT_TOUCH_MOVE | EVENT_TOUCH_SLOT_MOVE)) {
+                    app.events.remove(pos);
+                } else if matches!(e.kind, EVENT_TOUCH_UP | EVENT_TOUCH_SLOT_UP | EVENT_TOUCH_CANCEL | EVENT_LIFECYCLE) {
+                    app.events.pop_front();
+                }
+            }
             if app.events.len() < 256 {
                 app.events.push_back(e);
             }
@@ -2666,7 +2707,7 @@ impl Runtime {
         let now_ns = sys::now_ns();
         let now = now_ns / 1000;
         if value == LIFECYCLE_FOCUS_LOST && self.foreground == Some(i) {
-            self.release_mt_slots(now_ns);
+            self.cancel_contacts(now_ns);
         }
         if value == LIFECYCLE_FOCUS_LOST && self.audio {
             // An app that leaves the front stops recording, as with any app,

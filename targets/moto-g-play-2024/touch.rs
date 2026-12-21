@@ -215,6 +215,7 @@ impl TouchState {
             }
         }
 
+        let old_id = self.active_id;
         let (px, py, pdown, handoff_up) = self.apply_primary(info, num, active_mask);
         self.any_down = any_down;
         self.slots = slots;
@@ -224,7 +225,7 @@ impl TouchState {
             y: py,
             down: pdown,
             any_down,
-            primary_id: self.active_id.unwrap_or(0),
+            primary_id: self.active_id.or(old_id).unwrap_or(0),
             handoff_up,
             count,
             slots,
@@ -259,7 +260,9 @@ impl TouchState {
                     let step_delta = cx.abs_diff(self.last_x).max(cy.abs_diff(self.last_y));
                     let total_drift = cx.abs_diff(self.active_origin.0).max(cy.abs_diff(self.active_origin.1));
                     let resting = ev == 3 || (ev == 2 && step_delta <= 4 && total_drift < 16);
-                    if resting {
+                    // Only the edge-palm heuristic may yield the legacy pointer.
+                    // A stationary pinch anchor is still an intentional contact.
+                    if resting && (cx < 24 || cx >= 720 - 24) {
                         if let Some((new_id, nx, ny)) = other_down {
                             let prev_xy = (self.last_x, self.last_y);
                             self.suppressed |= Self::id_bit(aid);
@@ -988,12 +991,11 @@ mod tests {
         assert!(f1.down && f1.any_down);
 
         // Finger 1 lands while finger 0 is STAY:
-        // Primary handoff records `handoff_up` for finger 0 and immediately activates finger 1
-        // while `any_down` stays true and multi-touch exposes both active slots.
+        // A resting pinch anchor stays primary while the other finger lands.
         let f2 = s.apply_multi(&packet_p(&[(0, 200, 600, 22, 3), (1, 500, 1000, 28, 1)]));
-        assert_eq!(f2.handoff_up, Some((200, 600)));
+        assert_eq!(f2.handoff_up, None);
         assert!(f2.down);
-        assert_eq!((f2.x, f2.y, f2.primary_id), (500, 1000, 1));
+        assert_eq!((f2.x, f2.y, f2.primary_id), (200, 600, 0));
         assert!(f2.any_down);
         assert!(s.any_down);
         assert_eq!(f2.count, 2);
@@ -1003,7 +1005,7 @@ mod tests {
         // Both fingers move simultaneously with bounds clamping.
         let f3 = s.apply_multi(&packet_p(&[(0, 160, 560, 24, 2), (1, 900, 1700, 30, 2)]));
         assert!(f3.down && f3.any_down);
-        assert_eq!(f3.primary_id, 1);
+        assert_eq!(f3.primary_id, 0);
         assert_eq!(f3.count, 2);
         assert_eq!(f3.slots[0], MtContact { id: 0, x: 160, y: 560, p: 24, ev: 2, down: true });
         assert_eq!(f3.slots[1], MtContact { id: 1, x: 719, y: 1599, p: 30, ev: 2, down: true });
