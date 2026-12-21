@@ -397,6 +397,7 @@ struct Notes {
     keys: Keyboard,
     /// The finger that is down came down on the keyboard.
     on_keys: bool,
+    pointer: Option<u16>,
     /// How far the list is scrolled, and how far the note in hand.
     scroll: f32,
     text_scroll: f32,
@@ -442,6 +443,7 @@ impl Notes {
             typing: false,
             keys: Keyboard::with_action("search"),
             on_keys: false,
+            pointer: None,
             scroll: 0.0,
             text_scroll: 0.0,
             hits: Vec::new(),
@@ -1166,6 +1168,34 @@ impl Notes {
     }
 
 
+    fn contact(&mut self, e: &violet::Event) -> bool {
+        use device::{MT_DOWN, MT_MOVE, MT_UP, TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
+        if self.keys.owns(e.code) || (e.kind == MT_DOWN && self.typing && self.pane.is_none() && e.y >= keyboard::TOP) {
+            let context = match self.page {
+                Page::Edit(i) => self.book.notes[i].2.clone(),
+                Page::List => self.search.clone(),
+            };
+            for k in self.keys.contact(e, &context) {
+                self.input(k);
+            }
+            return true;
+        }
+        let kind = match e.kind {
+            MT_DOWN if self.pointer.is_none() => {
+                self.pointer = Some(e.code);
+                TOUCH_DOWN
+            }
+            MT_MOVE if self.pointer == Some(e.code) => TOUCH_MOVE,
+            MT_UP if self.pointer == Some(e.code) => {
+                self.pointer = None;
+                TOUCH_UP
+            }
+            _ => return false,
+        };
+        self.stamp = e.t_us;
+        self.touch(kind, e.x, e.y)
+    }
+
     /// A touch. True when the screen needs drawing.
     fn touch(&mut self, kind: u16, px: i32, py: i32) -> bool {
         use device::{TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
@@ -1352,6 +1382,8 @@ impl Notes {
 
     /// The application left the front in the middle of something: let go of it.
     fn let_go(&mut self) {
+        self.keys.cancel();
+        self.pointer = None;
         self.down = None;
         self.pressed = None;
         // (a key held as it went is at rest when the screen is seen again, not springing up)
@@ -1373,6 +1405,7 @@ fn main() {
     let mut screen = Screen::open().expect("display");
     let mut cv = screen.canvas();
     let input = violet::events().expect("input");
+    violet::enable_multitouch();
     let mut notes = match Book::load(BASE) {
         Ok(book) => Notes::new(book, BASE),
         Err(_) => {
@@ -1422,7 +1455,12 @@ fn main() {
                     }
                     dirty = true;
                 }
-            } else if matches!(e.kind, device::TOUCH_DOWN | device::TOUCH_MOVE | device::TOUCH_UP) {
+            } else if e.kind == device::TOUCH_CANCEL {
+                notes.let_go();
+                dirty = true;
+            } else if matches!(e.kind, device::MT_DOWN | device::MT_MOVE | device::MT_UP) {
+                dirty |= notes.contact(&e);
+            } else if !e.mirrored() && matches!(e.kind, device::TOUCH_DOWN | device::TOUCH_MOVE | device::TOUCH_UP) {
                 notes.stamp = e.t_us;
                 dirty |= notes.touch(e.kind, e.x, e.y);
             } else if let Some(k) = keyboard::from_event(&e) {

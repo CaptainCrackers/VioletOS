@@ -198,6 +198,10 @@ pub const POINTER: u16 = 9;
 pub const MT_DOWN: u16 = 10;
 pub const MT_MOVE: u16 = 11;
 pub const MT_UP: u16 = 12;
+/// Drop all contacts without committing a key, fling or tap.
+pub const TOUCH_CANCEL: u16 = 13;
+const TOUCH_MIRRORED: i32 = 1 << 16;
+const TOUCH_PAIR_MORE: i32 = 1 << 17;
 /// KEY_DOWN codes of a Bluetooth keyboard: KEY_HID | its HID usage.
 pub const KEY_HID: u16 = 0x100;
 pub const KEY_ENTER: u16 = KEY_HID | 0x28;
@@ -225,6 +229,11 @@ pub struct Event {
 }
 
 impl Event {
+    /// Opted-in clients handle these primary events through the slot stream.
+    /// A synthetic press or a touch handed back from Home has no such copy.
+    pub fn mirrored(&self) -> bool {
+        matches!(self.kind, TOUCH_DOWN | TOUCH_MOVE | TOUCH_UP) && self.value & TOUCH_MIRRORED != 0
+    }
     pub fn focus_gained(&self) -> bool {
         self.kind == LIFECYCLE && self.value == FOCUS_GAINED
     }
@@ -371,7 +380,23 @@ impl Pinch {
 
     /// Feed a raw `Event` in screen pixel coordinates.
     pub fn feed(&mut self, e: &Event) -> Option<PinchEvent> {
-        self.touch(e.kind, e.code, e.x as f32, e.y as f32)
+        self.feed_at(e, e.x as f32, e.y as f32)
+    }
+
+    /// Consume a frame in logical coordinates. Store the first half of a
+    /// simultaneous move without measuring an artificial intermediate span.
+    pub fn feed_at(&mut self, e: &Event, x: f32, y: f32) -> Option<PinchEvent> {
+        if e.kind == TOUCH_CANCEL || (e.kind == LIFECYCLE && e.value == FOCUS_LOST) {
+            self.reset();
+            return None;
+        }
+        if e.kind == MT_MOVE && e.value & TOUCH_PAIR_MORE != 0 && self.active() {
+            if self.slot(e.code).is_some() {
+                self.upsert(e.code, x, y);
+            }
+            return None;
+        }
+        self.touch(e.kind, e.code, x, y)
     }
 
     /// Process one `MT_DOWN`, `MT_MOVE`, or `MT_UP` event in caller coordinates.
@@ -389,6 +414,7 @@ impl Pinch {
                 }
             }
             MT_MOVE => {
+                self.slot(id)?;
                 self.upsert(id, x, y);
                 if let Some((a, b)) = self.pair {
                     if id != a && id != b {
@@ -403,9 +429,9 @@ impl Pinch {
                         self.span = nspan;
                         s
                     } else {
-                        if nspan >= self.min_span {
-                            self.span = nspan;
-                        }
+                        // Crossing below the threshold invalidates the old
+                        // scale baseline, even if the fingers then separate.
+                        self.span = nspan;
                         1.0
                     };
                     self.cx = cx;
@@ -549,6 +575,24 @@ mod pinch_tests {
         assert!(!p.active());
         assert_eq!(p.feed(&evt(MT_UP, 1, 250, 200)), None);
         p.reset();
+        assert_eq!(p.count(), 0);
+    }
+
+    #[test]
+    fn a_crossing_is_one_transform_and_cancel_does_not_restart_it() {
+        let mut p = Pinch::new();
+        p.feed(&evt(MT_DOWN, 9, 100, 200));
+        p.feed(&evt(MT_DOWN, 2, 300, 200));
+        let mut first = evt(MT_MOVE, 2, 105, 200);
+        first.value |= TOUCH_PAIR_MORE;
+        assert_eq!(p.feed(&first), None);
+        assert!(matches!(p.feed(&evt(MT_MOVE, 9, 305, 200)),
+            Some(PinchEvent::Move { dx: 5.0, scale: 1.0, .. })));
+        p.feed(&evt(MT_MOVE, 9, 110, 200));
+        assert!(matches!(p.feed(&evt(MT_MOVE, 9, 150, 200)),
+            Some(PinchEvent::Move { scale: 1.0, .. })));
+        p.feed(&evt(TOUCH_CANCEL, 0, 0, 0));
+        p.feed(&evt(MT_MOVE, 9, 111, 200));
         assert_eq!(p.count(), 0);
     }
 

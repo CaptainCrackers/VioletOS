@@ -102,7 +102,6 @@ mod imp {
         last_seq: u32,
         last_touch_ns: u64,
         ack_seq: u32,
-        last_xy: (i32, i32),
     }
 
     impl ShmTouch {
@@ -114,7 +113,6 @@ mod imp {
                 last_seq: 0,
                 last_touch_ns: 0,
                 ack_seq: 0,
-                last_xy: (0, 0),
             }
         }
 
@@ -207,7 +205,7 @@ mod imp {
                 let c = &frame.contacts[0];
                 (c.x, c.y, false, c.slot_id)
             } else {
-                (self.last_xy.0, self.last_xy.1, false, 0)
+                (0, 0, false, 0)
             };
 
             Some((server::TouchSample {
@@ -257,7 +255,6 @@ mod imp {
         pub const fn new() -> Self { Self }
         #[inline(always)]
         pub fn is_live(&mut self) -> bool { false }
-        #[inline(always)]
         #[inline(always)]
         pub fn next_mt(&mut self, _now_ns: u64) -> Option<(server::TouchSample, u64)> { None }
         #[inline(always)]

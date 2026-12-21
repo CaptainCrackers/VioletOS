@@ -230,6 +230,14 @@ pub struct Maps {
     seen: Vec<Seen>,
     frame: Option<Instant>,
     touch: Option<Touch>,
+    pointer: Option<u16>,
+    pinch: violet::Pinch,
+    // Logical displacement is continuous even when the centroid becomes one
+    // finger. The release therefore has no velocity from changing origins.
+    travel: (f32, f32),
+    zoom_trail: Trail,
+    pivot: (f32, f32),
+    sample: Option<(u64, Instant)>,
     last_tap: Option<Instant>,
     cache: Canvas,
     cached: Option<([u64; 5], u32)>,
@@ -285,6 +293,12 @@ impl Maps {
             seen: Vec::new(),
             frame: None,
             touch: None,
+            pointer: None,
+            pinch: violet::Pinch::with_min_span(12.0),
+            travel: (0.0, 0.0),
+            zoom_trail: Trail::default(),
+            pivot: MIDDLE,
+            sample: None,
             last_tap: None,
             cache: Canvas::new(device::W, device::H),
             cached: None,
@@ -1077,7 +1091,108 @@ impl Maps {
         self.typing && self.key(key)
     }
 
+    pub fn cancel(&mut self, now: Instant) {
+        self.keys.cancel();
+        self.touch = None;
+        self.last_tap = None;
+        self.pinch.reset();
+        self.pointer = None;
+        self.sample = None;
+        self.scroll.cancel(now);
+        let cam = self.camera();
+        self.look_at(cam.x, cam.y, cam.z);
+    }
+
+    /// Pin each contact to what it hit. A finger over the controls or on
+    /// the tray can never become the second endpoint of a map transform.
+    pub fn contact(&mut self, e: &violet::Event, now: Instant) -> bool {
+        use violet::{MT_DOWN, MT_MOVE, MT_UP, PinchEvent};
+        let (x, y) = (e.x as f32 / fp::SCALE, e.y as f32 / fp::SCALE);
+        if self.keys.owns(e.code) || (e.kind == MT_DOWN && self.typing && e.y >= keyboard::TOP) {
+            for k in self.keys.contact(e, &self.query) {
+                self.key(k);
+            }
+            return true;
+        }
+        // Use controller intervals even when several reports arrive during
+        // the same draw. Instant is also the fallback for legacy app events.
+        let at = match self.sample {
+            Some((prev, stamp)) if e.t_us > 0 && e.t_us >= prev => {
+                stamp + std::time::Duration::from_micros((e.t_us - prev).min(1_000_000))
+            }
+            _ => now,
+        };
+        self.sample = Some((e.t_us, at));
+        if e.kind == MT_DOWN && self.pointer.is_none() {
+            self.pointer = Some(e.code);
+            self.down(x, y, now);
+            if self.touch.as_ref().is_some_and(|t| t.hold == Hold::Map) {
+                self.pinch.feed_at(e, x, y);
+            }
+            return true;
+        }
+        if self.pinch.count() > 0 {
+            if e.kind == MT_DOWN && (self.pinch.active() || y >= self.tray_top()
+                || inside(x, y, KEY.0, KEY.1, KEY.2, KEY.2)
+                || inside(x, y, PEN.0, PEN.1, PEN.2, PEN.2)) {
+                return false;
+            }
+            if e.kind != MT_DOWN && self.pinch.slot(e.code).is_none() { return false; }
+            match self.pinch.feed_at(e, x, y) {
+                Some(PinchEvent::Start { cx, cy, .. }) => {
+                    self.last_tap = None;
+                    self.pivot = (cx, cy);
+                    self.zoom_trail = Trail::default();
+                    self.zoom_trail.push(at, self.lz.value(), 0.0);
+                    if let Some(t) = self.touch.as_mut() {
+                        t.way = t.way.max(6.0);
+                        t.trail.push(at, self.travel.0, self.travel.1);
+                    }
+                    return true;
+                }
+                Some(PinchEvent::Move { cx, cy, dx, dy, scale, .. }) => {
+                    let cam = self.camera();
+                    let z = camera::limited(cam.z * f64::from(scale), true);
+                    let (gx, gy) = cam.ground(cx - dx, cy - dy);
+                    self.look_at(gx - f64::from(cx - MIDDLE.0) / z,
+                                 gy + f64::from(cy - MIDDLE.1) / z, z);
+                    self.panned = true;
+                    self.pivot = (cx, cy);
+                    self.travel.0 += dx;
+                    self.travel.1 += dy;
+                    self.zoom_trail.push(at, self.lz.value(), 0.0);
+                    if let Some(t) = self.touch.as_mut() {
+                        t.trail.push(at, self.travel.0, self.travel.1);
+                    }
+                    return true;
+                }
+                Some(PinchEvent::End { remaining: Some((id, rx, ry)), .. }) => {
+                    self.pointer = Some(id);
+                    if let Some(t) = self.touch.as_mut() {
+                        t.last = (rx, ry);
+                    }
+                    return false;
+                }
+                _ if self.pinch.active() => return false,
+                _ => {}
+            }
+        }
+        if self.pointer != Some(e.code) { return false; }
+        match e.kind {
+            MT_MOVE => self.moved(x, y, at),
+            MT_UP => {
+                self.pointer = None;
+                self.sample = None;
+                self.up(x, y, at);
+            }
+            _ => return false,
+        }
+        true
+    }
+
     pub fn down(&mut self, x: f32, y: f32, now: Instant) {
+        self.travel = (0.0, 0.0);
+        self.zoom_trail = Trail::default();
         let top = self.tray_top();
         let mut from = 0.0;
         let mut caught = false;
@@ -1170,7 +1285,9 @@ impl Maps {
                     self.vx.set((cam.x - f64::from(dx) / cam.z) as f32);
                     self.vy.set((cam.y + f64::from(dy) / cam.z) as f32);
                     self.panned = true;
-                    touch.trail.push(now, x, y);
+                    self.travel.0 += dx;
+                    self.travel.1 += dy;
+                    touch.trail.push(now, self.travel.0, self.travel.1);
                 }
             }
             Hold::Grab => {
@@ -1349,20 +1466,31 @@ impl Maps {
             self.last_tap = Some(now);
             return;
         }
+        if fp::look().is("reduce", "on") { return; }
         if let Some((sx, sy)) = touch.trail.speed(now) {
             // let go, it runs on and settles
             let cam = self.camera();
             self.set_fineness();
             let (sx, sy) = (f64::from(sx), f64::from(sy));
             let fast = gesture::DECELERATION_FAST;
-            self.vx.thrown((cam.x - f64::from(project(sx as f32, fast)) / cam.z) as f32, (-sx / cam.z) as f32, &named::SETTLE);
-            self.vy.thrown((cam.y + f64::from(project(sy as f32, fast)) / cam.z) as f32, (sy / cam.z) as f32, &named::SETTLE);
+            let vz = self.zoom_trail.speed(now).map_or(0.0, |v| v.0.clamp(-6.0, 6.0));
+            let z = camera::limited(cam.z * 2f64.powf(f64::from(project(vz, fast))), true);
+            let (px, py) = self.pivot;
+            let (tx, ty) = cam.about(px, py, z);
+            let rate = if (z - cam.z).abs() > 1e-6 { f64::from(vz) * std::f64::consts::LN_2 } else { 0.0 };
+            let vx = (f64::from(px - MIDDLE.0) * rate - sx) / cam.z;
+            let vy = (sy - f64::from(py - MIDDLE.1) * rate) / cam.z;
+            self.vx.thrown((tx - f64::from(project(sx as f32, fast)) / z) as f32, vx as f32, &named::SETTLE);
+            self.vy.thrown((ty + f64::from(project(sy as f32, fast)) / z) as f32, vy as f32, &named::SETTLE);
+            if rate != 0.0 {
+                self.lz.thrown(z.log2() as f32, vz, &named::SETTLE);
+            }
         }
     }
 
     /// The application leaves the front: nothing of where the handset was is kept.
     pub fn leave(&mut self) {
-        self.touch = None;
+        self.cancel(Instant::now());
         self.styles_open = false;
         self.list_scale.set(LIST_FROM);
         self.list_fade = None;
@@ -1447,6 +1575,37 @@ mod tests {
 
     fn groups(maps: &Maps) -> Vec<Vec<String>> {
         maps.gathering.groups().iter().map(|g| g.members.iter().map(|&m| maps.sites[maps.shown[m]].id.clone()).collect()).collect()
+    }
+
+    #[test]
+    fn combined_zoom_pan_hands_off_without_a_tap_or_velocity_spike() {
+        use violet::{MT_DOWN, MT_MOVE, MT_UP};
+        let mut m = town();
+        let now = Instant::now();
+        let send = |m: &mut Maps, kind, code, x, y, t_us| {
+            m.contact(&violet::Event { kind, code, x, y, t_us, value: 0 }, now);
+        };
+        send(&mut m, MT_DOWN, 7, 160, 500, 1000);
+        send(&mut m, MT_DOWN, 3, 480, 500, 9000);
+        let anchor = m.camera().ground(160.0, 250.0);
+        send(&mut m, MT_MOVE, 3, 560, 540, 25000);
+        let cam = m.camera();
+        let pos = cam.to_px(anchor.0, anchor.1);
+        assert!((pos.0 - 180.0).abs() < 0.01 && (pos.1 - 260.0).abs() < 0.01);
+        assert!(cam.z > camera::FIRST);
+        send(&mut m, MT_UP, 7, 160, 500, 26000);
+        assert_eq!(m.camera(), cam);
+        send(&mut m, MT_MOVE, 3, 568, 540, 33000);
+        assert!((m.camera().to_px(anchor.0, anchor.1).0 - 184.0).abs() < 0.01);
+        send(&mut m, MT_UP, 3, 568, 540, 34000);
+        assert!(m.last_tap.is_none() && m.touch.is_none());
+        assert!(m.vx.motion.velocity < 0.0 && m.vx.motion.velocity.abs() < 10000.0);
+        let caught = m.camera();
+        send(&mut m, MT_DOWN, 1, 200, 500, 42000);
+        assert_eq!(m.camera(), caught);
+        assert_eq!(m.vx.motion.velocity, 0.0);
+        m.cancel(now);
+        assert_eq!(m.pinch.count(), 0);
     }
 
     #[test]

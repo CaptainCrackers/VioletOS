@@ -2596,7 +2596,6 @@ impl Runtime {
             if cancel {
                 // a lift Display owes for a contact it took away: the contact ends, nothing of it
                 // is decided (touch.rs `Report`)
-                self.cancel_contacts(now);
                 self.touch_lost("Display took the contact away");
                 continue;
             }

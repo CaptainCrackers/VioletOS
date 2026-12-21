@@ -64,6 +64,10 @@ pub struct Keyboard {
     /// Take every touch at its word: codes and passwords.
     pub exact: bool,
     held: Option<Held>,
+    // A new thumb commits the previous letter in landing order. Retired
+    // contacts stay captured until lift, but cannot move or repeat the new key.
+    contacts: u16,
+    writer: Option<u16>,
     /// The letter above the finger stays a moment after the finger has lifted.
     shown: Option<(Key, Instant)>,
     /// The key under the finger, for applications that draw a press themselves.
@@ -273,6 +277,7 @@ impl Keyboard {
 
     /// Let it fall back under the edge.
     pub fn hide(&mut self) {
+        self.cancel();
         self.shown_once = true;
         self.glide(1.0);
     }
@@ -365,6 +370,46 @@ impl Keyboard {
         Some(hit)
     }
 
+    pub fn cancel(&mut self) {
+        self.contacts = 0;
+        self.writer = None;
+        self.held = None;
+        self.pressed = None;
+        self.shown = None;
+    }
+
+    /// True after a down on this keyboard, even if the finger slides off it.
+    pub fn owns(&self, id: u16) -> bool {
+        id < 16 && self.contacts & (1 << id) != 0
+    }
+
+    /// Contact-aware path. Only send downs that hit the visible keyboard.
+    pub fn contact(&mut self, e: &crate::Event, context: &str) -> Vec<Key> {
+        use crate::device::{MT_DOWN, MT_MOVE, MT_UP, TOUCH_CANCEL};
+        if e.kind == TOUCH_CANCEL {
+            self.cancel();
+            return Vec::new();
+        }
+        if e.code >= 16 { return Vec::new(); }
+        let mask = 1 << e.code;
+        let kind = match e.kind {
+            MT_DOWN if !self.owns(e.code) => {
+                self.contacts |= mask;
+                self.writer = Some(e.code);
+                TOUCH_DOWN
+            }
+            MT_MOVE if self.writer == Some(e.code) => TOUCH_MOVE,
+            MT_UP => {
+                self.contacts &= !mask;
+                if self.writer != Some(e.code) { return Vec::new(); }
+                self.writer = None;
+                TOUCH_UP
+            }
+            _ => return Vec::new(),
+        };
+        self.touch(kind, e.x, e.y, context)
+    }
+
     /// A touch on the keyboard. Hand it every touch that begins on the tray (device pixels)
     /// and the text before the caret; it returns the keys to apply with `press`, in order: a
     /// letter when the finger lifts (or when a second finger comes down), space, delete and
@@ -380,7 +425,7 @@ impl Keyboard {
                 let Some(held) = self.held else { return out };
                 // (only a touch that lands on the tray is a second thumb: one that jumps above it
                 // is the same finger sliding away, and types nothing)
-                if (x - held.last.0).hypot(y - held.last.1) > SECOND_FINGER && y >= tray_top() {
+                if self.writer.is_none() && (x - held.last.0).hypot(y - held.last.1) > SECOND_FINGER && y >= tray_top() {
                     // a second thumb: the letter under the first is written at once
                     self.down(x, y, context, now, &mut out);
                     return out;
@@ -966,6 +1011,31 @@ mod tests {
         k.touch(TOUCH_DOWN, ex, ey, "");
         assert_eq!(k.touch(TOUCH_MOVE, px, py, ""), vec![Key::Char('e')]);
         assert_eq!(k.touch(TOUCH_UP, px, py, "e"), vec![Key::Char('p')]);
+    }
+
+    #[test]
+    fn alternating_thumbs_write_once_in_down_order_and_cancel_stops_repeat() {
+        use crate::device::{MT_DOWN, MT_MOVE, MT_UP, TOUCH_CANCEL};
+        let mut k = Keyboard::default();
+        let event = |kind, code, key| {
+            let (x, y) = at(key);
+            crate::Event { kind, code, x, y, t_us: 0, value: 0 }
+        };
+        let (q, p) = (Key::Char('q'), Key::Char('p'));
+        for order in [[9, 2], [2, 9]] {
+            let mut out = Vec::new();
+            for e in [event(MT_DOWN, 9, q), event(MT_DOWN, 2, p),
+                      event(MT_MOVE, 9, p), event(MT_DOWN, 2, p),
+                      event(MT_UP, order[0], p), event(MT_UP, order[1], q)] {
+                out.extend(k.contact(&e, ""));
+            }
+            assert_eq!(out, [q, p]);
+            assert!(k.pressed.is_none());
+        }
+        assert_eq!(k.contact(&event(MT_DOWN, 5, Key::Back), ""), [Key::Back]);
+        k.contact(&event(TOUCH_CANCEL, 0, q), "");
+        assert!(k.next_tick().is_none());
+        assert!(k.contact(&event(MT_UP, 5, q), "").is_empty());
     }
 
     #[test]

@@ -1783,7 +1783,11 @@ impl Display {
         }
         self.client_any_down = active_down > 0;
         let was_latched = self.mt_latched;
-        if active_down >= 2 {
+        // An UP and the next thumb's DOWN may share a packet, even
+        // without a two-active frame. Deliver both edges to slot clients.
+        let replaced = active_down == 1 && self.client_slots[..self.client_slot_count].iter()
+            .any(|old| old.down && !routed[..rcount].iter().any(|s| s.down && s.id == old.id));
+        if active_down >= 2 || replaced {
             self.mt_latched = true;
         } else if active_down == 0 {
             self.mt_latched = false;

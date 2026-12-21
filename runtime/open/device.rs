@@ -1581,8 +1581,7 @@ impl Runtime {
     /// The finger was lost without its lift (`why`: Display's word says no finger is down while
     /// the shell thinks one is, and every report waiting was taken; or Display owed a lift for a
     /// contact it took away: mod.rs). A swipe it held goes back to its app, never home; the
-    /// agent's screen goes back to 1; an app holding it gets its lift where the finger was last
-    /// (there is no cancel event yet).
+    /// agent's screen goes back to 1. An app holding the gesture receives a cancellation.
     pub(super) fn touch_lost(&mut self, why: &str) {
         if !self.shell.armed {
             // (a finger waited out since coming to the front: it is off the glass now)
@@ -1591,7 +1590,7 @@ impl Runtime {
             self.shell.swallow = false;
             return;
         }
-        if !self.shell.held && !self.shell.swallow {
+        if !self.shell.held && !self.shell.swallow && self.shell.mt_slots.iter().all(Option::is_none) {
             return;
         }
         crate::log!("touch: {}, the finger is let go at {},{}", why, self.shell.last_xy.0, self.shell.last_xy.1);

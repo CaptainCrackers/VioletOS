@@ -16,6 +16,7 @@ enum View {
 pub fn run(compass: bool) {
     let mut screen = Screen::open().expect("display");
     let input = violet::events().expect("input");
+    if !compass { device::enable_multitouch(); }
     let mut cv = screen.canvas();
     let old = Fonts::load();
     let mut view = if compass { View::Compass(Box::new(Compass::new())) } else { View::Maps(Box::new(Maps::new())) };
@@ -88,12 +89,17 @@ pub fn run(compass: bool) {
                 }
                 continue;
             }
-            if !active {
+            if !active || evt.mirrored() {
                 continue;
             }
             let (x, y) = (evt.x as f32 / 2.0, evt.y as f32 / 2.0);
             let at = Instant::now();
             match (&mut view, evt.kind) {
+                (View::Maps(maps), device::MT_DOWN | device::MT_MOVE | device::MT_UP) => {
+                    dirty |= maps.contact(&evt, at);
+                    continue;
+                }
+                (View::Maps(maps), device::TOUCH_CANCEL) => maps.cancel(at),
                 (View::Maps(maps), device::TOUCH_DOWN) => maps.down(x, y, at),
                 (View::Maps(maps), device::TOUCH_MOVE) => maps.moved(x, y, at),
                 (View::Maps(maps), device::TOUCH_UP) => maps.up(x, y, at),
