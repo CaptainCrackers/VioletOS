@@ -3,6 +3,7 @@ mod abi;
 mod shm_ring;
 mod audio;
 mod bluetooth;
+mod headset;
 mod btservice;
 mod classic;
 mod closing;

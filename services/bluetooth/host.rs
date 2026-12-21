@@ -1,10 +1,13 @@
-//! The Bluetooth LE host: HCI, L2CAP, the Security Manager, ATT/GATT, the
+//! The Bluetooth host: HCI, L2CAP, the Security Manager, ATT/GATT, the
 //! bond store, HID over GATT and the app interface of /dev/violet/bluetooth.
 //! Pure: H4 packets in and out (it is one client of the HCI multiplexer,
 //! runtime/open/hcimux.rs), time and random bytes handed in, text lines to
 //! and from its clients, the bond store as bytes. runtime/open/bluetooth.rs
 //! joins it to the Open Runtime; README.md beside this file says what it
 //! does and does not do.
+#[cfg(target_pointer_width = "64")]
+#[path = "edr.rs"]
+mod edr;
 use super::gatt::{self, Found, Served, Uuid};
 use super::hid;
 use super::smp::{self, Smp};
@@ -63,8 +66,8 @@ const INQUIRY: u16 = 0x0401;
 
 /// Events the host unmasks: Inquiry Complete and Result, Disconnection
 /// Complete, Encryption Change, Hardware Error, Inquiry Result with RSSI,
-/// Key Refresh Complete, LE Meta, Extended Inquiry Result.
-const EVENT_MASK: u64 = 1 | 1 << 1 | 1 << 4 | 1 << 7 | 1 << 15 | 1 << 33 | 1 << 47 | 1 << 61 | 1 << 62;
+/// Key Refresh Complete, LE Meta. edr.rs adds BR/EDR events on AArch64.
+const EVENT_MASK: u64 = 1 | 1 << 1 | 1 << 4 | 1 << 7 | 1 << 15 | 1 << 33 | 1 << 47 | 1 << 61;
 /// LE: Connection Complete, Advertising Report, Connection Update
 /// Complete, Remote Features, Long Term Key Request, Data Length Change.
 const LE_EVENT_MASK: u64 = 0x1f | 1 << 6;
@@ -188,6 +191,8 @@ pub struct Host {
     /// LMP features (Read Local Supported Features), once read.
     pub features: Option<[u8; 8]>,
     pub bonds: Vec<Bond>,
+    #[cfg(target_pointer_width = "64")]
+    audio: edr::Audio,
     local_irk: Option<[u8; 16]>,
     links: Vec<Link>,
     clients: [Option<Api>; CLIENTS as usize],
@@ -203,6 +208,8 @@ pub struct Host {
     preempted: bool,
     hid_next: Option<u64>,
     scan_on: bool,
+    /// LE scanning is requested above. Only an acknowledged enable is live.
+    scan_live: bool,
     /// Names heard in advertising.
     names: Vec<(Addr, String)>,
     pub server: gatt::Server,
@@ -241,6 +248,25 @@ fn reason_line(head: &str, link: u16, code: u8) -> String {
     s
 }
 
+/// Reassemble a single bounded L2CAP PDU on its own ACL link.
+fn reassemble(rx: &mut Vec<u8>, need: &mut usize, pb: u16, data: &[u8]) -> Option<Vec<u8>> {
+    if pb == 1 {
+        if *need == 0 { return None; }
+    } else {
+        rx.clear();
+        *need = if data.len() >= 4 { le16(data, 0) as usize + 4 } else { 0 };
+    }
+    if *need > 1100 || rx.len() + data.len() > *need || *need == 0 {
+        *need = 0;
+        rx.clear();
+        return None;
+    }
+    rx.extend_from_slice(data);
+    if rx.len() < *need { return None; }
+    *need = 0;
+    Some(core::mem::take(rx))
+}
+
 impl Host {
     pub fn new() -> Host {
         Host {
@@ -254,6 +280,8 @@ impl Host {
             address: Addr::default(),
             features: None,
             bonds: Vec::new(),
+            #[cfg(target_pointer_width = "64")]
+            audio: edr::Audio::default(),
             local_irk: None,
             links: Vec::new(),
             clients: Default::default(),
@@ -266,6 +294,7 @@ impl Host {
             preempted: false,
             hid_next: None,
             scan_on: false,
+            scan_live: false,
             names: Vec::new(),
             server: gatt::Server::new(NAME),
             adv_owner: None,
@@ -294,9 +323,17 @@ impl Host {
     fn take_random(&mut self, out: &mut [u8]) -> bool {
         draw(&mut self.random, out)
     }
+    pub fn bond_count(&self) -> usize {
+        let count = self.bonds.len();
+        #[cfg(target_pointer_width = "64")]
+        let count = count + self.audio.bond_count();
+        count
+    }
     /// Whether the host needs the controller now: a client, or a bonded
     /// HID device to wait for.
     pub fn needed(&self) -> bool {
+        #[cfg(target_pointer_width = "64")]
+        if self.audio.needed() { return true; }
         self.clients.iter().any(|c| c.is_some()) || self.bonds.iter().any(|b| b.hid) || !self.links.is_empty()
     }
 
@@ -305,7 +342,11 @@ impl Host {
         self.now = now;
         self.down_quietly();
         self.state = State::Starting;
-        self.command(SET_EVENT_MASK, &EVENT_MASK.to_le_bytes(), NOBODY);
+        let mask = EVENT_MASK;
+        #[cfg(target_pointer_width = "64")]
+        let mask = mask | edr::MASK;
+        self.features = None;
+        self.command(SET_EVENT_MASK, &mask.to_le_bytes(), NOBODY);
         self.command(LE_SET_EVENT_MASK, &LE_EVENT_MASK.to_le_bytes(), NOBODY);
         self.command(READ_BD_ADDR, &[], NOBODY);
         self.command(READ_FEATURES, &[], NOBODY);
@@ -319,6 +360,8 @@ impl Host {
         }
     }
     fn down_quietly(&mut self) {
+        #[cfg(target_pointer_width = "64")]
+        self.audio_down();
         let handles: Vec<u16> = self.links.iter().map(|l| l.handle).collect();
         for h in handles {
             self.gone(h, 0x16);
@@ -330,6 +373,7 @@ impl Host {
         self.connecting = None;
         self.retry = None;
         self.scan_on = false;
+        self.scan_live = false;
         self.adv_owner = None;
         self.inquiry = None;
         self.ask = None;
@@ -363,6 +407,8 @@ impl Host {
         if self.clients.get(c as usize).map_or(true, |x| x.is_none()) {
             return;
         }
+        #[cfg(target_pointer_width = "64")]
+        self.audio_closed(c);
         self.clients[c as usize] = None;
         let mine: Vec<u16> = self.links.iter().filter(|l| l.owner == c && l.pair_for.is_none()).map(|l| l.handle).collect();
         for h in mine {
@@ -453,13 +499,16 @@ impl Host {
     /// One ACL PDU on L2CAP channel `cid` of link `h`, cut to the controller's buffers.
     fn send(&mut self, h: u16, cid: u16, payload: &[u8]) {
         self.trace(">", h, cid, payload);
+        self.fragment(h, cid, payload, self.acl_len.max(27), 0);
+    }
+    fn fragment(&mut self, h: u16, cid: u16, payload: &[u8], acl: usize, start: u16) {
         let mut pdu = Vec::with_capacity(4 + payload.len());
         pdu.extend_from_slice(&(payload.len() as u16).to_le_bytes());
         pdu.extend_from_slice(&cid.to_le_bytes());
         pdu.extend_from_slice(payload);
         let mut first = true;
-        for piece in pdu.chunks(self.acl_len.max(27)) {
-            let flags: u16 = if first { 0x0000 } else { 0x1000 };
+        for piece in pdu.chunks(acl) {
+            let flags: u16 = if first { start } else { 0x1000 };
             first = false;
             let mut p = Vec::with_capacity(5 + piece.len());
             p.push(2);
@@ -489,7 +538,10 @@ impl Host {
     }
 
     fn event(&mut self, code: u8, e: &[u8]) {
-        if self.trace && !(code == 0x3e && e.first() == Some(&2)) && code != 0x13 {
+        #[cfg(target_pointer_width = "64")]
+        self.audio_event(code, e);
+        // Never log Classic link keys, IO challenges or confirmation digits.
+        if self.trace && !(code == 0x3e && e.first() == Some(&2)) && !matches!(code, 0x13 | 0x15..=0x18 | 0x31..=0x36 | 0x3b) {
             self.note(String::from("bluetooth: event ") + &text::hex(&[code]) + " " + &text::hex(&e[..e.len().min(24)]));
         }
         match code {
@@ -547,6 +599,8 @@ impl Host {
             }
             _ => return,
         };
+        #[cfg(target_pointer_width = "64")]
+        self.audio_complete(op, status, ret);
         match op {
             READ_BD_ADDR if status == 0 && ret.len() >= 6 => {
                 self.address.b.copy_from_slice(&ret[..6]);
@@ -562,6 +616,23 @@ impl Host {
                 }
                 if self.state == State::Starting {
                     self.ready();
+                }
+            }
+            LE_SCAN_ENABLE if !self.cmds.iter().any(|(p, _)| le16(p, 1) == LE_SCAN_ENABLE) => {
+                // A later request queued while this one was at the controller
+                // supersedes it. Report only the final scanner state.
+                self.scan_live = self.scan_on && status == 0;
+                if self.scan_on {
+                    self.scan_on = self.scan_live;
+                    for c in 0..CLIENTS {
+                        if let Some(a) = self.clients[c as usize].as_mut().filter(|a| a.scanning) {
+                            a.scanning = self.scan_live;
+                            self.line(c, String::from(if self.scan_live { "scanning on" } else { "scanning off" }));
+                            if status != 0 {
+                                self.line(c, String::from("error scan ") + &text::hex(&[status]));
+                            }
+                        }
+                    }
                 }
             }
             LE_CREATE if status != 0 => {
@@ -598,6 +669,8 @@ impl Host {
 
     fn ready(&mut self) {
         self.state = State::Ready;
+        #[cfg(target_pointer_width = "64")]
+        self.audio_setup();
         let bredr = self.features.map(|f| f[4] & 0x20 == 0);
         let mut s = String::from("bluetooth: host ready ");
         self.address.text_into(&mut s);
@@ -609,7 +682,7 @@ impl Host {
             None => " br/edr=unknown",
         });
         s.push_str(" bonds=");
-        text::dec_into(&mut s, self.bonds.len() as u64);
+        text::dec_into(&mut s, self.bond_count() as u64);
         self.note(s);
         for i in 0..CLIENTS {
             let mut s = String::from("ready ");
@@ -933,30 +1006,14 @@ impl Host {
         if data.len() != len {
             return;
         }
+        #[cfg(target_pointer_width = "64")]
+        if self.audio.handle() == Some(h) {
+            return self.audio_acl(pb, data);
+        }
         let Some(i) = self.at(h) else { return };
         let l = &mut self.links[i];
         l.tries = None;
-        if pb == 1 {
-            if l.need == 0 {
-                return;
-            }
-            l.rx.extend_from_slice(data);
-        } else {
-            l.rx = data.to_vec();
-            l.need = if data.len() >= 4 { le16(data, 0) as usize + 4 } else { 0 };
-        }
-        if l.need == 0 || l.rx.len() < l.need {
-            if l.rx.len() > 1100 {
-                l.need = 0;
-                l.rx.clear();
-            }
-            return;
-        }
-        let pdu = core::mem::take(&mut l.rx);
-        let need = core::mem::replace(&mut l.need, 0);
-        if pdu.len() != need {
-            return;
-        }
+        let Some(pdu) = reassemble(&mut l.rx, &mut l.need, pb, data) else { return };
         let cid = le16(&pdu, 2);
         let payload = &pdu[4..];
         self.trace("<", h, cid, payload);
@@ -1368,6 +1425,8 @@ impl Host {
     }
     /// The user's answer on the trusted UI for link `link`'s pairing.
     pub fn answer(&mut self, link: u16, yes: bool) {
+        #[cfg(target_pointer_width = "64")]
+        if self.audio.handle() == Some(link) { return self.audio_answer(link, yes); }
         if self.ask.as_ref().is_some_and(|a| a.link == link) && !(yes && self.ask.as_ref().is_some_and(|a| a.method == smp::Method::Passkey)) {
             self.ask = None;
         }
@@ -1395,6 +1454,14 @@ impl Host {
             match o {
                 smp::Out::Send(p) => self.send(h, smp::CID, &p),
                 smp::Out::Ask(method, digits) => {
+                    // One Display prompt. Never overwrite a pending decision
+                    // with the question from a different link.
+                    if self.ask.as_ref().is_some_and(|a| a.link != h) {
+                        if let Some(mut s) = self.link(h).and_then(|l| l.smp.take()) {
+                            self.smp_out(h, s.abort(smp::UNSPECIFIED));
+                        }
+                        continue;
+                    }
                     let Some(i) = self.at(h) else { continue };
                     // A device bonded already (by this address, or one its
                     // address resolves to) is paired again only from Settings,
@@ -1529,6 +1596,7 @@ impl Host {
         let want = hid_wait || self.clients.iter().flatten().any(|c| c.scanning);
         if want != self.scan_on {
             self.scan_on = want;
+            self.scan_live = false;
             if want {
                 // Active, 100 ms interval, 30 ms window, public address, no filter.
                 self.command(LE_SCAN_PARAMS, &[1, 0xa0, 0, 0x30, 0, 0, 0], NOBODY);
@@ -1557,6 +1625,10 @@ impl Host {
         let system = self.system(c);
         let on_link = matches!(verb, "disconnect" | "discover" | "read" | "write" | "send" | "subscribe" | "secure");
         match (verb, args.len()) {
+            #[cfg(target_pointer_width = "64")]
+            ("audio", _) if system => self.audio_line(c, &args),
+            #[cfg(target_pointer_width = "64")]
+            ("inquiry", _) if system && self.classic_inquiry() => err(self, "busy"),
             _ if !ready && verb != "status" && verb != "bonds" => err(self, "not ready"),
             _ if on_link && link(0).and_then(|h| self.owned(c, h)).is_none() => err(self, "no such link"),
             ("status", 0) => {
@@ -1570,7 +1642,7 @@ impl Host {
                 s.push_str(" links=");
                 text::dec_into(&mut s, self.links.len() as u64);
                 s.push_str(" bonds=");
-                text::dec_into(&mut s, self.bonds.len() as u64);
+                text::dec_into(&mut s, self.bond_count() as u64);
                 self.line(c, s);
             }
             ("scan", 1) if args[0] == "on" || args[0] == "off" => {
@@ -1578,7 +1650,9 @@ impl Host {
                     a.scanning = args[0] == "on";
                 }
                 self.scan_update();
-                self.line(c, String::from("scanning ") + args[0]);
+                if args[0] == "off" || self.scan_live {
+                    self.line(c, String::from("scanning ") + args[0]);
+                }
             }
             ("connect", 1) => match Addr::parse(args[0]) {
                 _ if self.connecting.is_some() => err(self, "busy"),
@@ -1832,6 +1906,8 @@ impl Host {
     /// Time passes: connection, ATT and SMP timeouts.
     pub fn tick(&mut self, now: u64) {
         self.now = now;
+        #[cfg(target_pointer_width = "64")]
+        self.audio_tick();
         if self.connecting.is_none() && self.state == State::Ready {
             if let Some((a, owner, pair, tries)) = self.retry.take() {
                 let mut s = String::from("bluetooth: connecting again to ");
@@ -1917,6 +1993,8 @@ impl Host {
             text::hex_into(&mut s, b.name.as_bytes());
             s.push('\n');
         }
+        #[cfg(target_pointer_width = "64")]
+        self.audio.save(&mut s);
         s.into_bytes()
     }
     /// Loads a store `save` wrote; lines that do not parse are dropped.
@@ -1931,6 +2009,8 @@ impl Host {
             let key = |s: &str| text::unhex(s).filter(|v| v.len() == 16).map(|v| { let mut k = [0u8; 16]; k.copy_from_slice(&v); k });
             match w.as_slice() {
                 ["irk", k] => self.local_irk = key(k),
+                #[cfg(target_pointer_width = "64")]
+                ["audio", addr, k, preferred, name] => self.audio.load(addr, key(k), *preferred == "1", name),
                 ["bond", addr, ltk, irk, auth, kind, name] => {
                     let (Some(addr), Some(ltk)) = (Addr::parse(addr), key(ltk)) else { continue };
                     let name = text::unhex(name).and_then(|n| String::from_utf8(n).ok()).unwrap_or_default();

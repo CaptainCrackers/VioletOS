@@ -16,7 +16,8 @@
 //! the event ring the whole second page.
 //!
 //! USB (`moto-package bt-state`) reads a copy of words 0-15 at 0x09200800 and
-//! the first 1 KiB the controller sent at 0x09200a00.
+//! up to 1 KiB of startup replies at 0x09200a00. Never mirror the host's
+//! HCI traffic: a Link Key Notification contains the entire bonding key.
 use super::wmt;
 
 const BASE: usize = 0x0b04_0000;
@@ -48,8 +49,9 @@ fn sink(bytes: &[u8]) {
     let mut head = get(6);
     let tail = get(7);
     let mut logged = log_total();
+    let startup = get(1) == STARTING;
     for &b in bytes {
-        if logged < LOG_SIZE {
+        if startup && logged < LOG_SIZE {
             unsafe { ((LOG + logged as usize) as *mut u8).write_volatile(b) };
             logged += 1;
         }
