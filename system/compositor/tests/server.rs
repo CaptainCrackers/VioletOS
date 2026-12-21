@@ -4682,6 +4682,12 @@ fn studio_lift_paints_at_the_ramp_level_and_a_touch_keeps_the_lock_awake() {
     wake.tail[7] = 2;
     call(&mut d, &mut p, wake);
     let mut previous = 0;
+    let writes = p.lit.len();
+    for _ in 0..16 {
+        p.now += 1_000_000;
+        d.tick(&mut p);
+    }
+    assert_eq!(p.lit.len(), writes, "a busy SYNC loop must not repaint between panel frames");
     for _ in 0..17 {
         let key = p.pixel(120, 825) & 255;
         assert!((previous..=48).contains(&key));

@@ -2449,11 +2449,13 @@ impl Display {
         // Approximate normalized screen luma at 30 fps (MacStories iOS 10
         // lift, frames 25..32). The panel transfer function is board-specific.
         const LEVELS: [u64; 8] = [1, 30, 42, 52, 65, 83, 96, 100];
-        let time = now.saturating_sub(start) / 1000 * 30;
-        let frame = (time / 1_000_000).min(6) as usize;
-        let t = (time - frame as u64 * 1_000_000).min(1_000_000);
-        let level = (LEVELS[frame] + (LEVELS[frame + 1] - LEVELS[frame]) * t / 1_000_000) as u8;
-        if time >= 7_000_000 {
+        // SYNC may arrive every few milliseconds. Advance by elapsed
+        // frames, keeping at most one panel write per 60 Hz step and
+        // skipping missed frames instead of stretching the transition.
+        let step = (now.saturating_sub(start) / 1_000 * 60 / 1_000_000).min(14) as usize;
+        let i = step / 2;
+        let level = ((LEVELS[i] + LEVELS[step.div_ceil(2)]) / 2) as u8;
+        if step == 14 {
             self.ramp = None;
         } else {
             self.ramp = Some((start, level));
