@@ -85,7 +85,7 @@ fn paste_requires_visible_button_and_matching_release() {
     assert!(c.read(Some(1), MAX, t).unwrap().is_empty());
     assert!(c.open(126, [1, 50, 120, 152], false, t));
     let b = c.tick(t).unwrap();
-    assert!(b[1] > 152 && b[2] <= 704);
+    assert!(b[1] > 152 && b[2] <= 712);
     assert!(c.deadline().is_some());
     c.close(t + 32_000_000);
     c.tick(t + 220_000_000);

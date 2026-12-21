@@ -12,7 +12,20 @@ const PASTE: u16 = 5;
 const UNDO: u16 = 6;
 const MORE: u16 = 7;
 const HEIGHT: i32 = 120;
-const INK: &[u8; 7 * 144 * 84] = include_bytes!("edit-art.bin");
+// Keep the Studio masks within Open's fixed package window. Decode only
+// visible scanlines, once per cell, with no heap allocation during drawing.
+fn scanline(action: u16, row: i32, dst: &mut [u8; 144]) {
+    const INK: &[u8] = include_bytes!("edit-art.bin");
+    let i = ((action as usize - 1) * 84 + row as usize) * 2;
+    let mut src = 7 * 84 * 2 + u16::from_le_bytes([INK[i], INK[i + 1]]) as usize;
+    let mut x = 0;
+    while x < dst.len() {
+        let end = x + INK[src] as usize;
+        dst[x..end].fill(INK[src + 1]);
+        x = end;
+        src += 2;
+    }
+}
 
 #[derive(Default)]
 pub struct Clipboard {
@@ -182,7 +195,7 @@ impl Clipboard {
     pub fn tick(&mut self, now: u64) -> Option<[u32; 4]> {
         if let Some(m) = self.menu.as_mut().filter(|m| m.next.is_some_and(|t| t <= now)) {
             let b = m.bounds();
-            let done = m.reduced || now.saturating_sub(m.since) >= if m.closing { 160_000_000 } else { 300_000_000 };
+            let done = m.reduced || now.saturating_sub(m.since) >= if m.closing { 160_000_000 } else { 370_000_000 };
             m.next = (!done).then_some(now + 8_333_333);
             m.progress = if done { 1. } else { m.sample(now).0 };
             if done && m.closing {
@@ -200,20 +213,24 @@ impl Clipboard {
         if p <= 0. {
             return;
         }
-        let scale = 0.72 + 0.28 * p;
+        // iOS 27 UITextView recording: 52 of 320 points on the first
+        // visible frame. Keep a 120 px hit target around the compact pill.
+        let scale = 0.16 + 0.84 * m.progress.clamp(0., 1.01);
         let w = (m.width as f32 * scale + 0.5) as i32;
-        let h = (HEIGHT as f32 * scale + 0.5) as i32;
+        let h = (100. * (0.62 + 0.38 * p) + 0.5) as i32;
         let x = m.left + ((m.origin - m.left) as f32 * (1. - scale)) as i32;
-        let y = if m.above { m.top + HEIGHT - h } else { m.top };
+        let y = if m.above { m.top + HEIGHT - h - 10 } else { m.top + 10 };
         let [x0, y0, x1, y1] = clip.map(|a| a as i32);
         if x0 <= x && x1 >= x + w && y0 <= y && y1 >= y + h && p >= 0.8 && m.visible_at.is_none() {
             m.visible_at = Some(now);
         }
-        let r = (38. * scale) as i32;
+        let r = h.min(w) / 2;
         for j in y.max(y0)..(y + h).min(y1) {
-            let row = (j - y) * HEIGHT / h;
+            let row = (j - y) * 100 / h;
             let dy = (j - y).max(h - 1 - (j - y)) - (h - 1 - r);
             let mut col = 0;
+            let mut decoded = 0;
+            let mut mask = [0u8; 144];
             for i in x.max(x0)..(x + w).min(x1) {
                 let dx = (i - x).max(w - 1 - (i - x)) - (w - 1 - r);
                 let edge = if dx > 0 && dy > 0 {
@@ -231,13 +248,17 @@ impl Clipboard {
                 let (action, right) = m.cells[col];
                 let left = if col == 0 { 0 } else { m.cells[col - 1].1 };
                 let bg = if m.held == Some((action, true)) { 224 } else { 240 };
-                let (a, b) = (u - (left + right) / 2 + 72, row - 18);
+                let (a, b) = (u - (left + right) / 2 + 72, row - 8);
                 let ink = if (0..144).contains(&a) && (0..84).contains(&b) {
-                    INK[(action as usize - 1) * 144 * 84 + (b * 144 + a) as usize] as u32
+                    if action != decoded {
+                        scanline(action, b, &mut mask);
+                        decoded = action;
+                    }
+                    mask[a as usize] as u32
                 } else {
                     0
                 };
-                let tone = if col > 0 && u - left < 2 && (30..90).contains(&row) {
+                let tone = if col > 0 && u - left < 2 && (26..74).contains(&row) {
                     216
                 } else {
                     bg * (255 - ink) / 255
@@ -315,14 +336,14 @@ impl Menu {
             visible_at: None,
             since: now,
             next: Some(now),
-            start: (0., 0.),
+            start: (0., 6.),
             progress: 0.,
             reduced,
             closing: false,
         })
     }
     fn bounds(&self) -> [u32; 4] {
-        [self.left, self.top, self.left + self.width, self.top + HEIGHT].map(|a| a as u32)
+        [self.left - 8, self.top, self.left + self.width + 8, self.top + HEIGHT].map(|a| a as u32)
     }
     fn hit(&self, x: i32, y: i32) -> Option<u16> {
         if x < self.left || !(self.top..self.top + HEIGHT).contains(&y) {
