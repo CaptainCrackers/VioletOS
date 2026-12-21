@@ -130,8 +130,8 @@ fn shadow_fades_from_the_rim_and_falls_slightly_below_the_bar() {
     assert!((10..=17).contains(&shade(697, 550)));
     assert!((688..697).all(|x| shade(x, 550) <= shade(x + 1, 550)));
     assert_eq!(shade(699, 550), 0);
-    assert!(shade(705, 616) > shade(705, 381));
-    assert_eq!(shade(705, 626), 0);
+    assert!(shade(705, 624) > shade(705, 373));
+    assert_eq!(shade(705, 634), 0);
 }
 
 #[test]
@@ -165,22 +165,24 @@ fn both_ends_remain_long_and_thin_until_the_button_is_released() {
             if t < 190 { continue; }
             let (height, width) = dimensions(f);
             match t {
-                200 => assert!((231..=237).contains(&height)),
+                200 => assert!((247..=253).contains(&height)),
                 800..=1490 => {
-                    assert!((263..=265).contains(&height), "t={t} h={height}");
+                    assert!((279..=281).contains(&height), "t={t} h={height}");
                     assert!((9..=10).contains(&width), "t={t} w={width}");
                 }
-                1550 => assert!((245..264).contains(&height)),
+                1550 => assert!((261..280).contains(&height)),
                 2050.. => {
-                    assert_eq!(height, 230);
+                    assert_eq!(height, 246);
                     assert_eq!(width, 14);
                 }
                 _ => {}
             }
             length.push(height);
+            // Even the stretched lower end and its shadow clear the power key.
+            assert_eq!(row(f, volume_hud::POWER[1]), [0xffe0dfd7; 720]);
         }
         assert!(length.windows(2).all(|a| a[0].abs_diff(a[1]) <= 4));
-        assert!(length.iter().rev().take(50).any(|&h| h < 230), "missing rebound");
+        assert!(length.iter().rev().take(50).any(|&h| h < 246), "missing rebound");
         assert_eq!(h.level(), Some(limit));
     }
 }
@@ -237,7 +239,7 @@ fn consecutive_physical_steps_and_steady_limit_do_not_drop_or_duplicate_cues() {
     }
     tail[4] = 0;
     assert_eq!(h.observe(15, tail, None, 660 * MS), None);
-    assert_eq!(dimensions(h.advance(1100 * MS)), (230, 14));
+    assert_eq!(dimensions(h.advance(1100 * MS)), (246, 14));
 }
 
 #[test]
@@ -280,7 +282,10 @@ fn idle_glass_and_the_opposite_edge_pass_through_to_the_app() {
         assert_eq!(h.touch(x, 427, true, true, 10 * MS), (false, None));
     }
     assert_eq!(h.touch(719, 572, true, true, 20 * MS), (true, Some(Action::Step(-1))));
-    assert_eq!(h.touch(696, 407, true, true, 50 * MS), (true, Some(Action::Set(14))));
+    assert_eq!(h.touch(696, 407, true, true, 50 * MS), (true, Some(Action::Set(13))));
+    assert_eq!(h.touch(696, 392, true, true, 60 * MS), (true, Some(Action::Set(14))));
+    assert_eq!(h.touch(696, 376, true, true, 70 * MS), (true, Some(Action::Set(15))));
+    assert_eq!(h.touch(696, 622, true, true, 80 * MS), (true, Some(Action::Set(0))));
     assert_eq!(h.repeating(460 * MS), None);
     h.touch(0, 0, false, true, 500 * MS);
     assert!(!h.captured());

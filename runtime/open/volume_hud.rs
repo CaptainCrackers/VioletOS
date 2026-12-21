@@ -27,9 +27,10 @@ const LOADING: tokens::Spring = preset(0.40, 0.87);
 const RELEASE: tokens::Spring = preset(0.36, 0.70);
 const HIDE: tokens::Spring = preset(0.25, 0.93);
 const SWEEP: tokens::Spring = preset(0.225, 0.95);
-const TOP: f32 = 384.;
-const BOTTOM: f32 = 614.;
-const MID: f32 = (TOP + BOTTOM) / 2.;
+const MID: f32 = 499.;
+const BAR_HEIGHT: f32 = 246.;
+const TOP: f32 = MID - BAR_HEIGHT * 0.5;
+const BOTTOM: f32 = MID + BAR_HEIGHT * 0.5;
 const CENTER: f32 = 15.;
 const BAR_WIDTH: f32 = 14.;
 const SHADOW_REACH: f32 = 10.;
@@ -189,7 +190,7 @@ impl Hud {
             return (true, None);
         }
         let x = (WIDTH as i32 - 1).saturating_sub(x);
-        let seam = BOTTOM - (BOTTOM - TOP) * self.frame.fill;
+        let seam = BOTTOM - BAR_HEIGHT * self.frame.fill;
         match self.contact {
             // A grab on the fill boundary may become a drag. Wait for
             // intent so picking up a quiet slider never briefly mutes it.
@@ -212,10 +213,10 @@ impl Hud {
         }
         self.virtual_dir = 0;
         self.contact = Some(Contact::Slider);
-        let raw = (BOTTOM - y as f32) / (BOTTOM - TOP);
+        let raw = (BOTTOM - y as f32) / BAR_HEIGHT;
         let value = raw.clamp(0., 1.);
         let excess = raw - value;
-        let over = excess * (BOTTOM - TOP);
+        let over = excess * BAR_HEIGHT;
         self.pressure = over.signum() * PULL
             * (1. - math::expf(-over.abs() / studio::stretch::REACH));
         self.drag = Some(value);
