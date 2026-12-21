@@ -21,7 +21,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use keyboard::{Key, Keyboard};
-use violet::device::{TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
+use violet::clipboard::{Action, Editor, Field, Hold, Policy, LIMIT};
+use violet::device::{EDIT, LIFECYCLE, TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
 use violet::faceplate::{self as fp, tokens::gesture, Typography};
 use violet::{colors::*, mix, rgb, Canvas, Fonts, Rect, Screen, W};
 
@@ -82,6 +83,10 @@ struct App {
     down: bool,
     typing: bool,
     text: String,
+    editor: Editor,
+    hold: Hold,
+    /// The original text, never the words after display wrapping.
+    selected: Option<(String, Rect)>,
     keyboard: Keyboard,
     pressed: Option<Hit>,
     last_announce: Instant,
@@ -311,7 +316,6 @@ impl App {
                 }
                 peer.seen = Instant::now();
                 let text = String::from_utf8_lossy(&p.content().unwrap_or_default()).into_owned();
-                println!("bitchat: <{}> {}", peer.nickname, text);
                 let from = peer.nickname.clone();
                 let at = self.seconds();
                 self.lines.push(Line { from, text, mine: false, at });
@@ -332,42 +336,126 @@ impl App {
     }
 
     fn say(&mut self) {
+        if !self.can_send() { return; }
         let text = self.text.trim().to_string();
-        if text.is_empty() {
-            return;
-        }
         let Some(me) = &self.me else { return };
         let p = me.message(&text, self.clock());
         self.send(&p, None);
-        println!("bitchat: <{}> {}", self.nickname, text);
         let at = self.seconds();
         self.lines.push(Line { from: self.nickname.clone(), text, mine: true, at });
         self.text.clear();
+        self.editor.reset("");
         // what you said is seen: the page goes to its end
         self.pinned = true;
     }
 
-    /// A Bluetooth keyboard: characters into the message, Backspace, and Enter sends.
+    /// Hardware and touch input replace the same range in the same draft.
     fn hardware(&mut self, e: &violet::Event) -> bool {
-        use violet::device::{KEY_BACKSPACE, KEY_ENTER, TEXT};
-        match (e.kind, e.code) {
-            (TEXT, _) => {
-                if let Some(c) = char::from_u32(e.value as u32).filter(|c| !c.is_control()) {
-                    if self.text.len() + c.len_utf8() <= MAX_TEXT {
-                        self.text.push(c);
-                    }
-                }
-            }
-            (_, KEY_BACKSPACE) => {
-                self.text.pop();
-            }
-            (_, KEY_ENTER) if !self.text.is_empty() => self.say(),
-            _ => return false,
-        }
-        true
+        let Some(key) = violet::keyboard::from_event(e) else { return false };
+        self.selected = None;
+        self.apply(vec![key])
     }
 
-    fn touch_classic(&mut self, kind: u16, x: i32, y: i32) -> bool {
+    fn field(&self) -> Field {
+        if self.studio {
+            studio::field(studio::field_top(self.floor()))
+        } else {
+            let frame = self.composer().0;
+            Field::new(studio::field_style(), frame.x0 as f32 / fp::SCALE + 10.0,
+                       frame.y0 as f32 / fp::SCALE + 6.0, frame.width() as f32 / fp::SCALE - 20.0)
+        }
+    }
+
+    fn show_menu(&self, t: &Typography) {
+        if let Some((text, rect)) = &self.selected {
+            let mut read_only = Editor::default();
+            read_only.select(text, 0..text.len());
+            read_only.menu(text, Policy::ReadOnly, *rect);
+        } else {
+            // The field moves up with the keyboard. Use its resting frame.
+            let field = if self.studio && self.typing {
+                studio::field(studio::field_top(800.0 - violet::keyboard::HEIGHT))
+            } else {
+                self.field()
+            };
+            self.editor.menu(&self.text, Policy::Editable, field.anchor(t, &self.editor, &self.text));
+        }
+    }
+
+    fn edit_action(&mut self, e: &violet::Event, t: &Typography) {
+        if let Some((mut text, _)) = self.selected.take() {
+            let mut read_only = Editor::default();
+            read_only.select(&text, 0..text.len());
+            read_only.handle(e, &mut text, 0, Policy::ReadOnly);
+            return;
+        }
+        self.editor.handle(e, &mut self.text, LIMIT, Policy::Editable);
+        if Action::from_event(e) == Some(Action::SelectAll) { self.show_menu(t); }
+    }
+
+    fn place_caret(&mut self, t: &Typography, x: f32, hold: bool) {
+        let pos = self.field().hit(t, &self.editor, &self.text, x);
+        if hold {
+            if !self.editor.selection().contains(&pos) { self.editor.word(&self.text, pos); }
+        } else {
+            self.editor.select(&self.text, pos..pos);
+        }
+        if self.studio { self.type_on(true); } else { self.typing = true; }
+        if hold { self.show_menu(t); }
+    }
+
+    fn bubble(&self, x: i32, y: i32) -> Option<(String, Rect)> {
+        let scroll = self.flow.shown();
+        let mut spoken = self.lines.iter().filter(|l| l.mine || !l.from.is_empty());
+        for part in &self.laid.parts {
+            if let studio::Part::Bubble { x: left, y: top, w, h, .. } = part {
+                let line = spoken.next()?;
+                let page = fp::bounds(0.0, 0.0, 360.0, studio::field_top(self.floor()));
+                let rect = fp::bounds(*left, top - scroll, *w, *h).intersect(page);
+                if rect.contains(x, y) { return Some((line.text.clone(), rect)); }
+            }
+        }
+        None
+    }
+
+    fn touch(&mut self, e: &violet::Event, t: &Typography) -> bool {
+        match e.kind {
+            TOUCH_DOWN => {
+                self.hold.finish();
+                self.selected = None;
+                let field = if self.studio {
+                    let hit = studio::hit(e.x as f32 / fp::SCALE, e.y as f32 / fp::SCALE, self.floor());
+                    hit == studio::Hit::Field || (hit == studio::Hit::Page && !self.flow.moving()
+                        && (!self.typing || e.y < violet::keyboard::TOP) && self.bubble(e.x, e.y).is_some())
+                } else {
+                    self.hit(e.x, e.y) == Some(Hit::Composer)
+                };
+                if field { self.hold.begin(e.x, e.y); }
+            }
+            TOUCH_MOVE => self.hold.moved(e.x, e.y),
+            TOUCH_UP if self.hold.finish() => return true,
+            _ => {}
+        }
+        if self.studio {
+            self.touch_studio(e, t)
+        } else {
+            self.touch_classic(e.kind, e.x, e.y, t)
+        }
+    }
+
+    fn long_press(&mut self, t: &Typography, x: i32, y: i32) {
+        self.finger = None;
+        self.pressed = None;
+        self.flow.cancel(Instant::now());
+        if self.studio && studio::hit(x as f32 / fp::SCALE, y as f32 / fp::SCALE, self.floor()) == studio::Hit::Page {
+            self.selected = self.bubble(x, y);
+            if self.selected.is_some() { self.show_menu(t); }
+        } else {
+            self.place_caret(t, x as f32 / fp::SCALE, true);
+        }
+    }
+
+    fn touch_classic(&mut self, kind: u16, x: i32, y: i32, t: &Typography) -> bool {
         match kind {
             TOUCH_DOWN => {
                 if self.typing {
@@ -385,12 +473,18 @@ impl App {
             }
             TOUCH_UP => {
                 if let Some(k) = self.keyboard.pressed.take() {
-                    self.keyboard.press(k, &mut self.text, MAX_TEXT);
+                    if k == Key::Back {
+                        self.apply(vec![violet::keyboard::Key::Back]);
+                    } else {
+                        let mut insert = String::new();
+                        self.keyboard.press(k, &mut insert, 4);
+                        if !insert.is_empty() { self.editor.replace(&mut self.text, &insert, LIMIT); }
+                    }
                     return true;
                 }
                 match self.pressed.take() {
                     Some(Hit::Home) => violet::home(),
-                    Some(Hit::Composer) => self.typing = !self.typing,
+                    Some(Hit::Composer) => self.place_caret(t, x as f32 / fp::SCALE, false),
                     Some(Hit::Send) => {
                         self.say();
                         self.typing = false;
@@ -456,7 +550,7 @@ impl App {
     }
 
     fn can_send(&self) -> bool {
-        self.host.ready && self.me.is_some() && !self.text.trim().is_empty()
+        self.host.ready && self.me.is_some() && self.text.len() <= MAX_TEXT && !self.text.trim().is_empty()
     }
 
     /// Keys from the system's keyboard into the field; its return key sends.
@@ -470,7 +564,7 @@ impl App {
                     self.say();
                 }
             } else {
-                self.keys.press(k, &mut self.text, MAX_TEXT);
+                self.editor.press(&mut self.keys, k, &mut self.text, LIMIT);
             }
         }
         any
@@ -490,7 +584,7 @@ impl App {
     }
 
     /// A touch on Messages: the keyboard's keys, the field, the send key, the page that scrolls.
-    fn touch_studio(&mut self, e: &violet::Event) -> bool {
+    fn touch_studio(&mut self, e: &violet::Event, t: &Typography) -> bool {
         let (x, y) = (e.x as f32 / fp::SCALE, e.y as f32 / fp::SCALE);
         let now = Instant::now();
         let stamp = fp::scroll::stamp(e.t_us, now);
@@ -541,7 +635,7 @@ impl App {
                     self.flow.up(stamp, now);
                 } else if !f.moved {
                     match f.hit {
-                        studio::Hit::Field => self.type_on(true),
+                        studio::Hit::Field => self.place_caret(t, x, false),
                         studio::Hit::Send if self.can_send() => {
                             fp::feel::haptic("press");
                             self.say();
@@ -582,7 +676,7 @@ impl App {
 
     fn draw(&mut self, c: &mut Canvas, f: &Fonts, t: &Typography) {
         if !self.studio {
-            return self.draw_classic(c, f);
+            return self.draw_classic(c, f, t);
         }
         self.relayout(t);
         let page = studio::Page {
@@ -591,6 +685,8 @@ impl App {
             scroll: self.flow.offset(),
             floor: self.floor(),
             text: &self.text,
+            editor: &self.editor,
+            selected: self.selected.as_ref().map(|(_, rect)| *rect),
             typing: self.typing,
             can_send: self.can_send(),
             send_down: self.send_down,
@@ -601,7 +697,7 @@ impl App {
         }
     }
 
-    fn draw_classic(&self, c: &mut Canvas, f: &Fonts) {
+    fn draw_classic(&self, c: &mut Canvas, f: &Fonts, t: &Typography) {
         c.fill(c.bounds(), BACKGROUND);
         violet::header(c, f, "bitchat");
         let small = f.regular(26.0);
@@ -678,22 +774,14 @@ impl App {
         // The composer.
         let lit = |h: Hit| self.pressed == Some(h);
         c.round_rect(composer, 22.0, if lit(Hit::Composer) { mix(PANEL, INK, 0.2) } else { PANEL });
-        let shown = if self.text.is_empty() && !self.typing { "Message #mesh".to_string() } else { format!("{}{}", self.text, if self.typing { "|" } else { "" }) };
-        let ink = if self.text.is_empty() && !self.typing { MUTED } else { INK };
-        let tf = f.regular(30.0);
-        let fitted = if tf.width(&shown) > composer.width() - 40 {
-            // Show the end of a long message.
-            let chars: Vec<char> = shown.chars().collect();
-            let mut k = 0;
-            while k < chars.len() && tf.width(&chars[k..].iter().collect::<String>()) > composer.width() - 40 {
-                k += 1;
-            }
-            chars[k..].iter().collect()
+        if self.typing {
+            self.field().draw(c, t, &self.editor, &self.text, INK);
         } else {
-            shown
-        };
-        tf.draw(c, &fitted, composer.x0 + 20, composer.y0 + 43, ink);
-        let can_send = self.host.ready && !self.text.trim().is_empty() && self.me.is_some();
+            let face = f.regular(30.0);
+            let (shown, ink) = if self.text.is_empty() { ("Message #mesh", MUTED) } else { (self.text.as_str(), INK) };
+            face.draw(c, &face.fit(shown, composer.width() - 40), composer.x0 + 20, composer.y0 + 43, ink);
+        }
+        let can_send = self.can_send();
         violet::button(c, &f.medium(28.0), send, "Send", if lit(Hit::Send) || can_send { ACCENT } else { PANEL }, if can_send { BACKGROUND } else { MUTED });
         if self.typing {
             small.draw(c, &format!("{}/{MAX_TEXT}", self.text.len()), 40, composer.y1 + 18, MUTED);
@@ -806,7 +894,7 @@ fn main() {
             Ok(f) => Some(std::sync::Arc::new(f)),
             Err(e) => {
                 println!("bitchat: no Bluetooth controller: {e}");
-                return;
+                None // Offline editing still works. Do not attempt to send.
             }
         }
     };
@@ -849,6 +937,9 @@ fn main() {
         down: false,
         typing: false,
         text: String::new(),
+        editor: Editor::default(),
+        hold: Hold::default(),
+        selected: None,
         keyboard: Keyboard::default(),
         pressed: None,
         last_announce: Instant::now(),
@@ -869,8 +960,10 @@ fn main() {
     println!("bitchat: starting");
     if let Some(text) = &fixed {
         fixture(&mut app, text);
-    } else {
+    } else if hci.is_some() {
         app.host.start();
+    } else {
+        app.status = "Bluetooth unavailable".into();
     }
     let mut dirty = true;
     let mut retried = Instant::now();
@@ -904,6 +997,7 @@ fn main() {
         } else {
             Duration::from_secs(1)
         };
+        let wait = app.hold.wait().map_or(wait, |d| wait.min(d));
         let mut next = match rx.recv_timeout(wait) {
             Ok(i) => Some(i),
             Err(mpsc::RecvTimeoutError::Timeout) => None,
@@ -913,9 +1007,21 @@ fn main() {
         while let Some(input) = next {
             match input {
                 Input::Touch(e) if e.kind == violet::device::TEXT || e.kind == violet::device::KEY_DOWN => dirty |= app.hardware(&e),
-                Input::Touch(e) if app.studio => dirty |= app.touch_studio(&e),
-                Input::Touch(e) => dirty |= app.touch_classic(e.kind, e.x, e.y),
+                Input::Touch(e) if e.kind == EDIT => {
+                    app.edit_action(&e, &type_);
+                    dirty = true;
+                }
+                Input::Touch(e) if e.kind == LIFECYCLE => {
+                    app.hold.finish();
+                    app.selected = None;
+                    app.finger = None;
+                    app.pressed = None;
+                    app.send_down = false;
+                }
+                Input::Touch(e) => dirty |= app.touch(&e, &type_),
                 Input::Focus => {
+                    app.hold.finish();
+                    app.selected = None;
                     // a setting of Design may have changed while another application was in front
                     fp::refresh();
                     app.studio = fp::studio::on();
@@ -945,6 +1051,10 @@ fn main() {
                 }
             }
             next = rx.try_recv().ok();
+        }
+        if let Some((x, y)) = app.hold.take() {
+            app.long_press(&type_, x, y);
+            dirty = true;
         }
         if app.studio {
             let (keys, redraw) = app.keys.tick();

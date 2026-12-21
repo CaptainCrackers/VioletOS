@@ -8,6 +8,7 @@
 //!
 //! Every length is a logical point (360 × 800) measured on the reference; the canvas is in device
 //! pixels (× SCALE). The page scrolls as one (`.mg-scroll`) and stands at its end.
+use violet::clipboard::{Editor, Field};
 use violet::faceplate::{self as fp, interactions::messages as im, studio as st, Style, Typography};
 use violet::{Canvas, Color, Rect};
 
@@ -239,6 +240,8 @@ pub struct Page<'a> {
     /// Where the room ends: the bottom edge, or the keyboard's top.
     pub floor: f32,
     pub text: &'a str,
+    pub editor: &'a Editor,
+    pub selected: Option<Rect>,
     pub typing: bool,
     pub can_send: bool,
     pub send_down: bool,
@@ -288,6 +291,9 @@ pub fn draw(cv: &mut Canvas, f: &Typography, p: &Page) {
             _ => {}
         }
     }
+    if let Some(rect) = p.selected {
+        cv.round_rect_alpha(rect, CORNER * fp::SCALE, 0xFF808080, 0.32);
+    }
     cv.set_shift_y(was);
     // the ground over the last of what runs under the field, while words pass under it (at the
     // page's end, where the design's picture has the last bubble whole and crisp 24 over the
@@ -298,7 +304,7 @@ pub fn draw(cv: &mut Canvas, f: &Typography, p: &Page) {
     st::head_edge(cv, 0.0, st::HEAD_EDGE, head);
     st::foot_edge(cv, foot, low);
     cv.set_clip(full);
-    draw_foot(cv, f, foot, p.text, p.typing, p.can_send, p.send_down);
+    draw_foot(cv, f, foot, p);
 }
 
 /// `fp::studio::foot_edge` over the foot whose top is `top`, by `amount` (0: none, 1: all of it),
@@ -307,8 +313,19 @@ pub fn soft_edge(cv: &mut Canvas, top: f32, amount: f32) {
     st::foot_edge(cv, top, amount);
 }
 
+pub fn field(top: f32) -> Field {
+    let (sx, _, _) = send_frame(top);
+    Field::new(field_style(), SIDE + FIELD_IN, top + (FIELD - 20.0) / 2.0, sx - (SIDE + FIELD_IN) - 4.0)
+}
+
 /// The foot: the field (52, corner 26) with the words 20 in, and the send key inside its end.
-pub fn draw_foot(cv: &mut Canvas, f: &Typography, top: f32, text: &str, typing: bool, can_send: bool, send_down: bool) {
+fn draw_foot(cv: &mut Canvas, f: &Typography, top: f32, p: &Page) {
+    let (text, typing) = (p.text, p.typing);
+    if text.len() > super::MAX_TEXT {
+        let limit = format!("Shorten to {} bytes to send", super::MAX_TEXT);
+        cv.round_rect(r(SIDE, top - 28.0, WIDE, 24.0), 12.0 * fp::SCALE, st::GROUND);
+        f.label_mid(cv, body(), &limit, SIDE, 360.0 - SIDE, top - 26.0, st::TILE_INK);
+    }
     cv.round_rect(r(SIDE, top, WIDE, FIELD), FIELD / 2.0 * fp::SCALE, if typing { FIELD_TYPING } else { st::TILE });
     let (sx, sy, side) = send_frame(top);
     let style = field_style();
@@ -316,19 +333,13 @@ pub fn draw_foot(cv: &mut Canvas, f: &Typography, top: f32, text: &str, typing: 
     let line_top = top + (FIELD - 20.0) / 2.0;
     if text.is_empty() {
         fp::parts::one_line(cv, f, style, PLACEHOLDER, SIDE + FIELD_IN, line_top, room, st::SOFT);
-    } else if typing {
-        // what is being typed: its end in view
-        let shown = end_of(f, style, text, room - 4.0);
-        let w = f.width(style, &shown);
-        f.label(cv, style, &shown, SIDE + FIELD_IN, line_top, st::INK);
-        cv.fill(r(SIDE + FIELD_IN + w + 1.0, top + 15.0, 1.5, 22.0), st::INK);
-    } else {
-        fp::parts::one_line(cv, f, style, text, SIDE + FIELD_IN, line_top, room, st::INK);
+    } else if !typing {
+        fp::parts::one_line(cv, f, style, &text.replace(['\r', '\n'], " "), SIDE + FIELD_IN, line_top, room, st::INK);
     }
-    if typing && text.is_empty() {
-        cv.fill(r(SIDE + FIELD_IN, top + 15.0, 1.5, 22.0), st::INK);
+    if typing {
+        field(top).draw(cv, f, p.editor, text, st::INK);
     }
-    send_key(cv, sx, sy, side, can_send, send_down);
+    send_key(cv, sx, sy, side, p.can_send, p.send_down);
 }
 
 /// The black round send key with its arrow up (20 across, 1.8 on 24); at 18 % while nothing can be sent.
@@ -350,20 +361,6 @@ pub fn send_key(cv: &mut Canvas, x: f32, y: f32, side: f32, can_send: bool, down
     let (l, t, rr) = (at(6.0, 11.0), at(12.0, 5.0), at(18.0, 11.0));
     cv.line(l.0, l.1, t.0, t.1, w, arrow);
     cv.line(t.0, t.1, rr.0, rr.1, w, arrow);
-}
-
-/// The end of `text` that fits in `w` (what is being typed scrolls to its end).
-fn end_of(f: &Typography, style: Style, text: &str, w: f32) -> String {
-    let line: String = text.split('\n').collect::<Vec<_>>().join(" ");
-    if f.width(style, &line) <= w {
-        return line;
-    }
-    let chars: Vec<char> = line.chars().collect();
-    let mut k = 0;
-    while k < chars.len() && f.width(style, &chars[k..].iter().collect::<String>()) > w {
-        k += 1;
-    }
-    chars[k..].iter().collect()
 }
 
 #[cfg(test)]
@@ -441,6 +438,25 @@ mod tests {
         assert_eq!(lines[4], ["Can confirm, just filled two", "bottles."]);
         assert_eq!(lines[5], ["Good to know. Is the north exit", "open?"]);
         assert!(lines[1].len() == 1 && lines[2].len() == 1 && lines[6].len() == 1);
+    }
+
+    #[test]
+    fn a_draft_keeps_line_breaks_and_places_the_caret_after_multibyte_text() {
+        let f = Typography::load();
+        let field = field(field_top(500.0));
+        let mut editor = Editor::default();
+        let mut text = String::from("ab");
+        editor.select(&text, 1..1);
+        let insert = "é\n🌱";
+        assert!(editor.replace(&mut text, insert, super::super::LIMIT));
+        assert_eq!(text, "aé\n🌱b");
+        assert_eq!(editor.caret(), 1 + insert.len());
+        let rect = field.anchor(&f, &editor, &text);
+        assert_eq!(rect.x0, fp::px(SIDE + FIELD_IN + f.width(field_style(), "aé 🌱")));
+        assert_eq!(field.hit(&f, &editor, &text, SIDE + FIELD_IN), 0);
+        assert!(editor.undo(&mut text));
+        assert_eq!(text, "ab");
+        assert_eq!(editor.caret(), 1);
     }
 
     /// The foot: the field 12 from the sides and the bottom, 52 high; the send key 44 inside its end

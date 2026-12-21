@@ -97,6 +97,16 @@ impl Url {
         is_private_or_local_host(self.host())
     }
 
+    /// The complete address, including an anchor when sharing a deep link.
+    pub fn address(&self) -> String {
+        let mut address = self.document();
+        if let Some(fragment) = &self.fragment {
+            address.push('#');
+            address.push_str(fragment);
+        }
+        address
+    }
+
     /// The URL without its fragment.
     pub fn document(&self) -> String {
         format!(
