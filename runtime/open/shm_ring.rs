@@ -99,6 +99,8 @@ pub const TF_AGENT_ON: u32 = 1 << 7;
 pub const TF_HOME_READY: u32 = 1 << 8;
 
 // Shared H2G_CMD_HEADER Offsets (4 KiB RO in OPEN_RT)
+// Optional virtual accelerometer: even sequence, X/Y/Z signed milli-g.
+pub const H2G_OFF_MOTION: usize = 0x100;
 pub const H2G_OFF_MAGIC: usize = 0x00;
 pub const H2G_OFF_VERSION: usize = 0x04;
 pub const H2G_OFF_SESSION: usize = 0x08;

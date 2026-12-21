@@ -689,6 +689,9 @@ impl Runtime {
         let app = self.foreground.filter(|&f| self.apps[f].is_some());
         let indicators = (device::mic::active() as u32) * SYNC_MIC | ((self.camera && device::camera::wanted()) as u32) * SYNC_CAM;
         let mut flags = indicators | (self.focused as u32) * SYNC_FOCUSED | (st().asleep as u32) * SYNC_ASLEEP;
+        if self.power.raised && self.focused && !self.power.asleep {
+            flags |= SYNC_RAISE;
+        }
         let (title, installed) = app.map_or((String::new(), false), |f| self.app_title(f));
         if app.is_some() {
             flags |= SYNC_APP | (installed as u32) * SYNC_INSTALLED;
@@ -796,6 +799,7 @@ impl Runtime {
             m.tail[7] = drop;
             let r = call(m);
             if r.op == OK {
+                if flags & SYNC_RAISE != 0 { self.power.raised = false; }
                 self.ui_events(r.arg, u32::from_le_bytes([r.data[0], r.data[1], r.data[2], r.data[3]]), now);
             }
         }
@@ -852,6 +856,9 @@ impl Runtime {
 
     /// What happened in Display since the last SYNC.
     fn ui_events(&mut self, events: u32, answered: u32, now: u64) {
+        if events & EV_GLANCE_OVER != 0 && locked() && !self.power.asleep {
+            self.screen_off();
+        }
         if events & EV_WRONG != 0 {
             note("wrong passcode");
         }

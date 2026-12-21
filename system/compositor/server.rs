@@ -811,6 +811,10 @@ pub struct Display {
     bt_state: u32,
     /// Panel backlight brightness (0..=100 percent), restored on screen wake.
     brightness: u8,
+    /// Motion only illuminates a trusted lock. A touch ends the glance
+    /// timeout, without changing how Display handles the touch.
+    glance_until: Option<u64>,
+    ramp: Option<(u64, u8)>,
     /// Ephemeral user-authorized screen share grant bound to a foreground pid.
     screen_share: Option<ScreenShare>,
     /// The person is being asked about a whole system or USB access (trusted.rs `is_system_cap`).
@@ -911,6 +915,8 @@ impl Display {
             front_pid: 0,
             bt_state: 0,
             brightness: 100,
+            glance_until: None,
+            ramp: None,
             screen_share: None,
             system: None,
             usb_word: None,
@@ -1101,6 +1107,9 @@ impl Display {
             self.comp.clear(hw);
             self.comp.scene.set_power(false);
             self.off = true;
+            self.glance_until = None;
+            self.ramp = None;
+            self.events &= !EV_GLANCE_OVER;
             self.clear_snapshot();
             hw.set_brightness(0);
             // The screen going off locks the phone, if there is a passcode.
@@ -1254,6 +1263,7 @@ impl Display {
             SCREEN_BRIGHTNESS => {
                 if m.value <= 100 {
                     self.brightness = m.value as u8;
+                    self.finish_ramp(hw);
                     if !self.off {
                         hw.set_brightness(self.brightness);
                     }
@@ -1414,6 +1424,7 @@ impl Display {
         let covered = self.ui.mode() != Mode::App && self.focused && !self.off;
         let mut ms = None;
         let mut at = |m: u32| ms = Some(ms.map_or(m, |n: u32| n.min(m)));
+        if self.ramp.is_some() { at(16); }
         if self.ui.pass.busy() {
             at(CHECKING_MS);
         }
@@ -1590,9 +1601,17 @@ impl Display {
         let was_off = self.off;
         self.focus(m.value & SYNC_FOCUSED != 0 && !asleep);
         if was_off && !self.off {
-            hw.set_brightness(self.brightness);
+            if m.value & SYNC_RAISE != 0 && self.ui.mode() == Mode::Lock {
+                self.glance_until = Some(now + 6_000_000_000);
+                self.ramp = Some((now, 0));
+            } else {
+                hw.set_brightness(self.brightness);
+            }
         }
         self.front_pid = u32::from_le_bytes([m.tail[0], m.tail[1], m.tail[2], m.tail[3]]);
+        if m.tail[7] & 0x40 != 0 {
+            self.finish_ramp(hw);
+        }
         self.voice.update(m.tail[4], m.tail[5], m.tail[6], m.tail[7], m.data[31]);
         self.island.update([m.data[28], m.data[29], m.data[30], m.data[31]], m.tail[4] & VOICE_ACTIVE != 0);
         self.drop_top = m.tail[7] & 1 != 0;
@@ -1898,6 +1917,9 @@ impl Display {
     /// on the band (held a second, it goes Home; short tap on left/right ear
     /// controls the voice session).
     fn system_touch(&mut self, x: i32, y: i32, down: bool, now: u64) {
+        if down {
+            self.glance_until = None;
+        }
         if self.ui.snapshot_prompt {
             if self.snapshot.state == SnapshotState::Waiting && self.snapshot.armed && now < self.snapshot.until {
                 if let Some(button) = self.ui.taps.touch(trusted::snapshot_hit(x, y, self.ui.studio), down, now) {
@@ -2402,7 +2424,41 @@ impl Display {
         if !self.over_app || !hw.open_layer_alpha() || self.comp.layer.is_none() || self.ask_out_ns != 0 {
             self.alpha_band_live = false;
         }
+        if mode != Mode::Lock || self.off || !self.focused {
+            self.glance_until = None;
+            self.finish_ramp(hw);
+        } else if self.glance_until.is_some_and(|end| now >= end) {
+            self.glance_until = None;
+            self.events |= EV_GLANCE_OVER;
+        }
         self.draw(hw, mode, now);
+    }
+
+    fn finish_ramp(&mut self, hw: &mut impl Board) {
+        if self.ramp.take().is_some() && !self.off {
+            hw.set_brightness(self.brightness);
+            self.dirty = true;
+            self.drawn_band = None;
+        }
+    }
+
+    /// Interpolate the observed rise without luminance overshoot. Never sleep
+    /// the compositor, and never expose the previous application's pixels.
+    fn ramp_level(&mut self, now: u64) -> Option<u8> {
+        let (start, last) = self.ramp?;
+        // Approximate normalized screen luma at 30 fps (MacStories iOS 10
+        // lift, frames 25..32). The panel transfer function is board-specific.
+        const LEVELS: [u64; 8] = [1, 30, 42, 52, 65, 83, 96, 100];
+        let time = now.saturating_sub(start) / 1000 * 30;
+        let frame = (time / 1_000_000).min(6) as usize;
+        let t = (time - frame as u64 * 1_000_000).min(1_000_000);
+        let level = (LEVELS[frame] + (LEVELS[frame + 1] - LEVELS[frame]) * t / 1_000_000) as u8;
+        if time >= 7_000_000 {
+            self.ramp = None;
+        } else {
+            self.ramp = Some((start, level));
+        }
+        (level != last).then_some(level)
     }
 
     /// The liquid round the screen: it pours out of the droplet while the agent is there with the
@@ -3350,6 +3406,18 @@ impl Display {
             return;
         }
         self.comp.flush_uncover_copy(hw);
+        let light = self.ramp_level(now);
+        // QEMU has no backlight. Repaint from trusted state, then shade
+        // that frame once, never the already shaded previous frame.
+        #[cfg(qemu_board)]
+        let shade = if self.ramp.is_some() && (light.is_some() || self.dirty || self.drawn_band != Some((mode, self.band))) {
+            self.ramp.map(|(_, n)| n)
+        } else { None };
+        #[cfg(qemu_board)]
+        if shade.is_some() || light.is_some() {
+            self.dirty = true;
+            self.drawn_band = None;
+        }
         let clip = self.comp.scene.system_region();
         if mode == Mode::App && self.ask_out_ns != 0 {
             if self.ask_frame(hw, now) {
@@ -3438,6 +3506,18 @@ impl Display {
             }
             hw.scanout_wrote(Rect::new(0, 0, W, BAND_H));
             self.comp.finish(hw, t0, (W * BAND_H) as u64, 0, BAND_H);
+        }
+        #[cfg(qemu_board)]
+        if let Some(level) = shade {
+            let k = level as u32 * 256 / 100;
+            for px in hw.scanout().iter_mut().take((W * H) as usize) {
+                *px = 0xff00_0000 | (((*px & 0xff00ff) * k >> 8) & 0xff00ff)
+                    | (((*px & 0xff00) * k >> 8) & 0xff00);
+            }
+            hw.scanout_wrote(Rect::new(0, 0, W, H));
+        }
+        if let Some(level) = light {
+            hw.set_brightness(((level as u16 * self.brightness as u16 + 50) / 100) as u8);
         }
         // The client's rows that show someone else's pixels (it came back
         // to the front, or an overlay went): from its surface, now.

@@ -12,6 +12,8 @@ extern crate alloc;
 
 #[path = "../../protocol.rs"]
 mod protocol;
+#[path = "../raise.rs"]
+mod raise;
 #[path = "../../../services/power/policy.rs"]
 mod policy;
 
@@ -411,4 +413,53 @@ fn wakelock_command() {
         "accel state=1 chip=lis2doc id=0x03 seq=99 x=0 y=-9806650 z=12345\n"
     );
     ACCEL.with(|a| *a.borrow_mut() = None);
+}
+
+#[test]
+fn lift_from_quiet_rest_requires_new_samples_and_a_stable_finish() {
+    use raise::{Detector, Sample};
+    let desk = [0,0,1000];
+    let view = [35,850,525];
+    let mut d = Detector::default();
+    for (i, base) in [desk, [10,-980,100], [950,0,60]].into_iter().enumerate() {
+        let t = i as u64 * 3000;
+        for step in 0..=2 {
+            assert!(!d.feed(t+200*step,Some(Sample(step as u32,base))));
+        }
+        for (k, v) in [[0,425,900], [0,600,800],view,view,view,view].into_iter().enumerate() {
+            assert_eq!(d.feed(t+600+40*k as u64, Some(Sample(k as u32+3,v))), k==5);
+        }
+        for k in 0..10 {
+            assert!(!d.feed(t+900+200*k,Some(Sample(k as u32,view))));
+        }
+    }
+}
+
+#[test]
+fn no_wake_for_lock_in_hand_jolts_missing_or_stale_samples_or_background_motion() {
+    use raise::{Detector,Sample};
+    let desk = [0,0,1000];
+    let view = [0,840,540];
+    for n in 0..10 {
+        let mut d = Detector::default();
+        d.reset(700);
+        for t in (0..6000).step_by(40) {
+            let sign = if t/200%2==0 { 1 } else { -1 };
+            let v = match n {
+                0 => view, // still in hand
+                1 => [0,sign*85,990], // vibrating on a desk
+                2 => [sign*300,sign*245,890], // cornering, braking
+                3 => [100,-980+sign*190,sign*255], // walking in pocket
+                4 if t < 1600 => [0,0,-1000], // face down
+                5 if (1600..1800).contains(&t) => [0,i32::MIN,0],
+                _ if t < 1600 => desk,
+                6 => [0,820,-540],
+                7 => [0,820,sign*240+400], // unstable finish
+                _ => view,
+            };
+            let seq = if n==8 {t.min(1600)} else {t};
+            let sample = (n!=9 || !(1600..2000).contains(&t)).then_some(Sample(seq,v));
+            assert!(!d.feed(t as u64,sample), "case {n} at {t}");
+        }
+    }
 }

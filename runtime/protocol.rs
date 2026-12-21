@@ -701,6 +701,8 @@ pub const SYNC_INSTALLED: u32 = 4;
 pub const SYNC_MIC: u32 = 8;
 pub const SYNC_CAM: u32 = 16;
 pub const SYNC_ASLEEP: u32 = 32;
+/// A motion wake, consumed only on a dark-to-locked transition.
+pub const SYNC_RAISE: u32 = 1 << 7;
 pub const SYNC_HAS_GROUND: u32 = 1 << 6;
 
 /// Pack an active theme ground color (`0xAARRGGBB` / `0x00RRGGBB`) into `SCREEN_SYNC` `value`
@@ -772,6 +774,8 @@ pub const EV_AGENT_OPEN: u32 = 1024;
 pub const EV_AGENT_AWAY: u32 = 2048;
 /// Display revoked an active screen-share grant (band indicator tap, lock, sleep, etc.).
 pub const EV_SCREEN_REVOKED: u32 = 4096;
+/// Display saw no interaction during the brief glance.
+pub const EV_GLANCE_OVER: u32 = 8192;
 /// Voice glow state flags in SCREEN_SYNC request tail[4].
 pub const VOICE_ACTIVE: u8 = 1;
 pub const VOICE_MUTED: u8 = 2;

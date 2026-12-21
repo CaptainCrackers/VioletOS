@@ -4635,3 +4635,40 @@ fn in_studio_dark_a_prompt_keeps_light_band_ink() {
     let bright: usize = (16..48).map(|y| (30..130).filter(|&x| ui::luma(p.pixel(x, y)) > 200).count()).sum();
     assert!(bright > 150, "Studio dark prompt band must keep light ink ({bright})");
 }
+
+#[test]
+fn a_lift_only_lights_the_lock_and_respects_the_saved_level_and_interruptions() {
+    let (mut d, mut p) = phone(Some("4826"));
+    call(&mut d, &mut p, Message::new(EXECUTE, SCREEN_BRIGHTNESS, 65));
+    let off = Message::new(EXECUTE, POWER, 1);
+    let wake = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP | SYNC_RAISE);
+    d.call(&mut p, RUNTIME_BADGE, off);
+    p.lit.clear();
+    let r = call(&mut d, &mut p, wake);
+    assert_ne!(r.value & ST_LOCKED, 0);
+    assert_eq!(mode(&mut d, &mut p), Mode::Lock);
+    for _ in 0..17 {
+        p.now += 16_000_000;
+        d.tick(&mut p);
+    }
+    assert!(p.lit.len() >= 10 && p.lit.windows(2).all(|w| w[0] <= w[1]));
+    assert_eq!(p.lit.last(), Some(&65));
+    p.now += 6_000_000_000;
+    let r = sync(&mut d, &mut p, SYNC_FOCUSED, "");
+    assert_ne!(r.arg & EV_GLANCE_OVER, 0);
+    d.call(&mut p, RUNTIME_BADGE, off);
+    call(&mut d, &mut p, wake);
+    p.now += 70_000_000;
+    d.tick(&mut p);
+    d.call(&mut p, RUNTIME_BADGE, off);
+    p.now += 400_000_000;
+    d.tick(&mut p);
+    assert_eq!(p.lit.last(), Some(&0));
+    let mut reduced = wake;
+    reduced.tail[7] = 0x40;
+    call(&mut d, &mut p, reduced);
+    assert_eq!(p.lit.last(), Some(&65));
+    assert_ne!(enter(&mut d, &mut p, "4826") & EV_OPENED, 0);
+    p.now += 7_000_000_000;
+    assert_eq!(sync(&mut d, &mut p, SYNC_FOCUSED, "").arg & EV_GLANCE_OVER, 0);
+}

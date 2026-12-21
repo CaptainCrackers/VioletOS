@@ -76,6 +76,8 @@ pub const OPTIONS: &[(&str, &[&str])] = &[
     ("accentKey", &["plain", "grain", "live"]),
     // round 25: how the map is drawn (os/apps/maps.js SHEETS, chosen in Maps itself)
     ("mapStyle", &["system", "line", "survey", "chart", "blueprint"]),
+    // Settings › Display. Requires a lock that Display can protect.
+    ("raise", &["off", "on"]),
     // Settings › Sound and touch › Reduce motion: parts change place without moving, and
     // pictures stay on their rest pose.
     ("reduce", &["off", "on"]),

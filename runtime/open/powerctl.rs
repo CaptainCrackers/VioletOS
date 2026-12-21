@@ -72,7 +72,7 @@ pub fn left_ns(pid: u32, left: u64, now_ns: u64) -> u64 {
     if holds(pid, now_ns) { left.max(now_ns.wrapping_sub(GRACE_NS)) } else { left }
 }
 
-fn word(m: &Message, i: usize) -> u32 {
+pub(super) fn word(m: &Message, i: usize) -> u32 {
     u32::from_le_bytes([m.data[i * 4], m.data[i * 4 + 1], m.data[i * 4 + 2], m.data[i * 4 + 3]])
 }
 fn long(m: &Message, i: usize) -> u64 {

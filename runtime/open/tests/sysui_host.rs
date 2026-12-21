@@ -516,6 +516,8 @@ fn sys_command_table() {
     assert!(may("set", Some("relay"), &usb).is_ok() && may("set", Some("stun"), &system).is_ok());
     // Biometric unlock toggle: only Settings in front while unlocked, or USB.
     assert!(may("set", Some("fp.unlock"), &settings).is_ok());
+    assert!(may("set", Some("fp.raise"), &settings).is_ok());
+    assert!(may("set", Some("fp.raise"), &front).is_err());
     assert!(may("set", Some("fp.unlock"), &usb).is_ok());
     assert!(may("set", Some("fp.unlock"), &app).is_err());
     assert!(may("set", Some("fp.unlock"), &front).is_err());

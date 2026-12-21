@@ -110,6 +110,7 @@ pub mod hotswap;
 pub mod overlay;
 pub mod twin;
 pub mod lock;
+pub mod raise;
 pub mod power;
 
 use crate::protocol::*;

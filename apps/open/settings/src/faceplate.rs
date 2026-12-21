@@ -585,22 +585,19 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
         // is left out (VioletOS reads no light sensor), as are the typeface (the handset
         // carries one) and the status bar (Display draws the band, not an application).
         // (9 Dec, settings.js `display` in Studio: no theme to pick, Studio has no colour)
-        Page::Display if studio::on() => vec![
-            Part::Slider { key: "brightness", glyph: "sun" },
-            rows(None, vec![switch("Dark appearance", None, "appearance", "dark", "light")]),
-        ],
-        // (9 Dec, settings.js `display`: "in Studio no theme to pick, Studio has no colour") the
-        // owner's phone: the themes' list stood unseen under Dark appearance in Studio, and a touch
-        // there put Ivory on every app
-        Page::Display if studio::on() => vec![
-            Part::Slider { key: "brightness", glyph: "sun" },
-            rows(None, vec![switch("Dark appearance", None, "appearance", "dark", "light")]),
-        ],
-        Page::Display => vec![
-            Part::Slider { key: "brightness", glyph: "sun" },
-            rows(None, vec![switch("Dark appearance", None, "appearance", "dark", "light")]),
-            Part::Themes { label: "Theme" },
-        ],
+        Page::Display => {
+            let mut parts = vec![
+                Part::Slider { key: "brightness", glyph: "sun" },
+                rows(None, vec![
+                    switch("Dark appearance", None, "appearance", "dark", "light"),
+                    switch("Raise to Wake", Some("Lift to view the lock screen. Passcode required."), "raise", "on", "off"),
+                ]),
+            ];
+            if !studio::on() {
+                parts.push(Part::Themes { label: "Theme" });
+            }
+            parts
+        }
         // settings.js `sound`: the volume, touch signals and reduced motion. "Key click" is left
         // out: the system's click is played by the one sound service and would stop a sound
         // that is playing.
@@ -3473,7 +3470,7 @@ mod tests {
         let table: &[(Page, &[&str])] = &[
             (Page::Look, &["look", "corner", "typeScale", "keys", "density", "tones", "fullIcon", "depth", "iconTheme", "pixelGrid", "notesIcon", "switchStyle", "agentDrop", "agentShade", "recKeys", "buildIcon", "agentKey"]),
             (Page::Colours, &["presets", "ground", "box"]),
-            (Page::Display, &["appearance", "theme"]),
+            (Page::Display, &["appearance", "raise", "theme"]),
             (Page::Home, &["home", "searchBar", "topEdge", "dots", "join", "icons", "motion", "searchMove"]),
             (Page::Agent, &["agentSpeakMac", "agentLook", "edgeRows"]),
             (Page::Sound, &["haptics", "reduce"]),
@@ -3683,7 +3680,10 @@ mod tests {
         assert_eq!(rows[0].0.caption.as_deref(), Some("The handset answers a press with a tap"));
         let display = page(Page::Display, &st);
         assert!(matches!(display[0], Part::Slider { key: "brightness", .. }));
-        assert_eq!(row_labels(&display[1]), ["Dark appearance"]);
+        assert_eq!(row_labels(&display[1]), ["Dark appearance", "Raise to Wake"]);
+        let Part::Rows { rows, .. } = &display[1] else { panic!() };
+        assert_eq!(rows[1].0.trail, Trail::Switch(0.0));
+        assert_eq!(rows[1].1, Act::Switch { key: "raise", on: "on", off: "off" });
         assert!(matches!(display[2], Part::Themes { label: "Theme" }));
         // thrown: the setting takes the other value
         let mut menu = Menu::new();

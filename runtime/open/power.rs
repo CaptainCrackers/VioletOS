@@ -27,6 +27,9 @@ pub struct Power {
     quiet: bool,
     /// The screen is off.
     pub asleep: bool,
+    lift: super::raise::Detector,
+    monitor: bool,
+    pub(super) raised: bool,
 }
 
 impl Runtime {
@@ -40,7 +43,8 @@ impl Runtime {
             if key.op != OK {
                 return;
             }
-            match self.power.key.update(key.value & 1 != 0, key.arg, now, !self.power.asleep) {
+            let press = self.power.key.update(key.value & 1 != 0, key.arg, now, !self.power.asleep);
+            match press {
                 Some(Press::Short) if self.power.asleep => self.screen_on(),
                 // (9 Dec, the owner: "to close the agent you should just need to press the button again
                 // once: while the agent is on you can't put the phone out until you close the agent
@@ -54,6 +58,7 @@ impl Runtime {
                 // once, two presses power off; os/interactions.js powerKey)
                 Some(Press::Double) => self.power_sheet(),
                 Some(Press::Long) => self.power_hold(now),
+                None if key.value & 1 == 0 => self.lift_tick(now / 1_000_000),
                 None => {}
             }
             return;
@@ -103,6 +108,36 @@ impl Runtime {
         }
     }
 
+    // Sample the latest hub reading on the existing key cadence. No timer, wake lock or sensor request
+    // while disabled. A key transition always wins over a coincident lift.
+    fn lift_tick(&mut self, now: u64) {
+        if !self.power.asleep || !self.power.monitor || !self.power.lift.due(now) {
+            return;
+        }
+        if !trusted_ui::locked() {
+            self.power.monitor = false;
+            return;
+        }
+        #[cfg(fogona_board)]
+        let sample = {
+            use super::powerctl::word;
+            let r = request(GET, POWER, POWER_ACCEL);
+            (r.op == OK && r.value == 1).then(|| super::raise::Sample(
+                word(&r, 0), [1, 2, 3].map(|i| word(&r, i) as i32 / 9807),
+            ))
+        };
+        #[cfg(all(qemu_board, target_arch = "aarch64"))]
+        let sample = super::shm::motion();
+        #[cfg(not(any(fogona_board, all(qemu_board, target_arch = "aarch64"))))]
+        let sample = None;
+
+        if self.power.lift.feed(now, sample) {
+            log!("raise: lift accepted at {} ms", now);
+            self.screen_on();
+            self.power.raised = true;
+        }
+    }
+
     pub(super) fn screen_off(&mut self) {
         // With a passcode set, the trusted UI's lock screen is what comes back.
         trusted_ui::screen_off();
@@ -116,6 +151,10 @@ impl Runtime {
         self.focused = false;
         super::device::fill(0, 0, super::device::WIDTH, super::device::HEIGHT, 0xff00_0000);
         self.power.asleep = true;
+        self.power.raised = false;
+        self.power.monitor = cfg!(any(fogona_board, all(qemu_board, target_arch = "aarch64")))
+            && trusted_ui::locked() && self.setting("fp.raise").as_deref() == Some("on");
+        self.power.lift.reset(sys::now_ns() / 1_000_000 + 700);
         log!("screen off{}", if trusted_ui::locked() { ", locked" } else { "" });
         request(EXECUTE, POWER, 1);
     }
@@ -124,6 +163,8 @@ impl Runtime {
     /// the app in front, or the lock screen over it.
     pub(super) fn screen_on(&mut self) {
         self.power.asleep = false;
+        self.power.monitor = false;
+        self.power.raised = false;
         trusted_ui::screen_on();
         super::device::fp::sync_lock_sensor(
             self.fp,

@@ -63,6 +63,18 @@ mod imp {
         unsafe { (addr as *mut u64).write_volatile(val) }
     }
 
+    /// Optional emulator accelerometer. A host publishes one sample at a
+    /// time in the unused tail of the VSHM command header (sequence lock).
+    pub fn motion() -> Option<super::super::raise::Sample> {
+        let p = H2G_CMD_HDR_VA + H2G_OFF_MOTION;
+        let seq = ro_u32(p);
+        if seq == 0 || seq & 1 != 0 { return None; }
+        fence(Ordering::Acquire);
+        let xyz = [4, 8, 12].map(|i| ro_u32(p+i) as i32);
+        fence(Ordering::Acquire);
+        (ro_u32(p) == seq).then_some(super::super::raise::Sample(seq, xyz))
+    }
+
     fn zero_pages(base: usize, bytes: usize) {
         let mut off = 0usize;
         while off < bytes {
@@ -1054,4 +1066,6 @@ mod imp {
     }
 }
 
+#[cfg(all(qemu_board, target_arch = "aarch64"))]
+pub use imp::motion;
 pub use imp::{early_init, write_log, Shm};
