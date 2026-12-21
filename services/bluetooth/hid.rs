@@ -252,6 +252,8 @@ pub struct Keyboard {
 impl Keyboard {
     pub fn report(&mut self, now: &[u32]) -> Vec<Key> {
         let mut out = Vec::new();
+        // Shortcuts have a key event but must not also type their letter.
+        let command = now.iter().any(|&u| matches!(u, 0x07_00e0 | 0x07_00e3 | 0x07_00e4 | 0x07_00e7));
         let shift = now.iter().any(|&u| u == 0x07_00e1 || u == 0x07_00e5);
         for &u in &self.held {
             if !now.contains(&u) {
@@ -260,7 +262,7 @@ impl Keyboard {
         }
         for &u in now {
             if !self.held.contains(&u) {
-                let text = if u >> 16 == KEYBOARD as u32 { typed(u & 0xffff, shift) } else { None };
+                let text = if !command && u >> 16 == KEYBOARD as u32 { typed(u & 0xffff, shift) } else { None };
                 out.push(Key { usage: u, down: true, text });
             }
         }

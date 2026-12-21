@@ -38,7 +38,8 @@ use tabs::{ErrorInfo, Location, ReaderArticle, SecurityKind, TabManager};
 use url::Url;
 use vds::{GlassClient, GlassConfig, GlassMode, VdsPage};
 use video::{VideoPlayer, VideoSource};
-use violet::device::{LIFECYCLE, TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
+use violet::clipboard::{Action, Editor, Hold, Policy};
+use violet::device::{EDIT, LIFECYCLE, TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
 use violet::faceplate::{
     self as fp,
     parts,
@@ -48,6 +49,16 @@ use violet::faceplate::{
 };
 use violet::keyboard::{self, Key, Keyboard};
 use violet::{mix, rgb, Canvas, Fonts, Rect, Screen};
+
+static PRIVATE_INPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+macro_rules! page_trace {
+    ($($args:tt)*) => {{
+        if !PRIVATE_INPUT.load(Ordering::Relaxed) {
+            println!($($args)*);
+        }
+    }};
+}
 
 /// A page fetched, parsed, and styled on the worker thread, ready for fast UI layout.
 struct Fetched {
@@ -254,7 +265,7 @@ impl GlassScrollWorker {
                         }));
                     }
                     Err(e) => {
-                        println!("ladybird: glass scroll-frame error: {e}");
+                        page_trace!("ladybird: glass scroll-frame error: {e}");
                         needs_keyframe = true;
                         // Always notify UI so `scroll_inflight` clears cleanly on transient error.
                         let _ = tx.send(MainMsg::GlassScrollFrame(GlassScrollFrameResult {
@@ -373,7 +384,7 @@ impl GlassTileWorker {
                     }
                     Err(e) => {
                         let not_found = e.contains("HTTP 404");
-                        println!("ladybird: glass tile idx={} error: {e}", job.idx);
+                        page_trace!("ladybird: glass tile idx={} error: {e}", job.idx);
                         GlassTileResult {
                             tab_id: job.tab_id,
                             session: job.session,
@@ -624,7 +635,7 @@ fn prepare_or_escalate(
     };
 
     if let Some(hydrated) = hydrate::try_hydrate_youtube(&page.url, &html) {
-        println!("ladybird: hydrated youtube {}", page.url.document());
+        page_trace!("ladybird: hydrated youtube {}", page.url.document());
         let document = dom::parse(&hydrated);
         let parse_ms = started.elapsed().as_millis();
         return LoadPayload::Native(finish_native_fetched(
@@ -644,7 +655,7 @@ fn prepare_or_escalate(
         && let Some((cfg, session, dark)) = glass_ctx
         && let Some(reason) = vds::detect_escalation_reason(&page.url, page.status, &raw_doc, &html)
     {
-        println!(
+        page_trace!(
             "ladybird: auto-escalating {} to VioletGlass ({reason})",
             page.url.document()
         );
@@ -662,13 +673,13 @@ fn prepare_or_escalate(
                 };
             }
             Err(e) => {
-                println!("ladybird: VioletGlass unavailable ({e}), staying Native");
+                page_trace!("ladybird: VioletGlass unavailable ({e}), staying Native");
             }
         }
     }
 
     let (document, fetch_sheets) = if let Some(fallback) = hydrate::try_hydrate_spa_fallback(&page.url, &html, &raw_doc) {
-        println!("ladybird: hydrated spa-fallback {}", page.url.document());
+        page_trace!("ladybird: hydrated spa-fallback {}", page.url.document());
         (dom::parse(&fallback), false)
     } else {
         (raw_doc, fetch_sheets)
@@ -709,12 +720,12 @@ fn prepare_or_escalate(
             blocked_trackers = batch.blocked_count;
             for item in batch.items {
                 if item.blocked {
-                    println!("ladybird: style sheet {} blocked by privacy shield", item.url.document());
+                    page_trace!("ladybird: style sheet {} blocked by privacy shield", item.url.document());
                     continue;
                 }
                 if let Some(css) = item.page {
                     if css.status == 200 {
-                        println!(
+                        page_trace!(
                             "ladybird: style sheet {} ({}{} bytes)",
                             item.url.document(),
                             if item.from_cache { "cached, " } else { "" },
@@ -723,7 +734,7 @@ fn prepare_or_escalate(
                         sheets.push(String::from_utf8_lossy(&css.body).into_owned());
                     }
                 } else if let Some(err) = item.error {
-                    println!("ladybird: style sheet {} failed: {err}", item.url.document());
+                    page_trace!("ladybird: style sheet {} failed: {err}", item.url.document());
                 }
             }
         }
@@ -825,9 +836,20 @@ struct ActiveForm {
     name: String,
     placeholder: String,
     value: String,
+    password: bool,
     hidden_inputs: Vec<(String, String)>,
     /// Set when editing an input on a VioletGlass (`Live`) page.
     glass_input_id: Option<String>,
+}
+
+impl ActiveForm {
+    fn policy(&self) -> Policy {
+        if self.password { Policy::Password } else { Policy::Editable }
+    }
+
+    fn display_value(&self) -> String {
+        if self.password { "•".repeat(self.value.chars().count()) } else { self.value.clone() }
+    }
 }
 
 enum EditMode {
@@ -845,16 +867,12 @@ struct Notice {
 struct TouchState {
     x0: i32,
     y0: i32,
-    down_at: Instant,
     moved: bool,
     scrolling: bool,
     caught_scroll: bool,
     on_keys: bool,
-    long_fired: bool,
     /// Link under finger on touch down (resolved href, highlight rect in page coords).
     down_link: Option<(String, String, Rect)>,
-    /// Start bookmark URL under finger for long press.
-    down_start_url: Option<String>,
 }
 
 struct Browser {
@@ -866,6 +884,10 @@ struct Browser {
     store_path: String,
     edit: EditMode,
     keys: Keyboard,
+    editor: Editor,
+    hold: Hold,
+    /// A read-only value is frozen at the menu invocation, independent of page reloads.
+    selection: Option<(String, Option<String>, Rect)>,
     sheet: Option<Sheet>,
     sheet_hits: Vec<SheetHit>,
     start_hits: Vec<StartHit>,
@@ -910,7 +932,7 @@ impl Browser {
         let glass_config = GlassConfig::discover(store.glass_url.as_deref());
         let (glass_scroll_worker, glass_tile_worker) = match glass_config.as_ref() {
             Some(cfg) => {
-                println!("ladybird: VioletGlass configured at {}", cfg.base_url);
+                page_trace!("ladybird: VioletGlass configured at {}", cfg.base_url);
                 (
                     Some(GlassScrollWorker::start(cfg.clone(), msg_tx.clone())),
                     Some(GlassTileWorker::start(cfg.clone(), msg_tx.clone())),
@@ -930,6 +952,9 @@ impl Browser {
             store_path,
             edit: EditMode::None,
             keys: Keyboard::address(),
+            editor: Editor::default(),
+            hold: Hold::default(),
+            selection: None,
             sheet: None,
             sheet_hits: Vec::new(),
             start_hits: Vec::new(),
@@ -1095,7 +1120,7 @@ impl Browser {
     }
 
     fn log_start_loaded(&self) {
-        println!(
+        page_trace!(
             "ladybird: loaded about:home status=200 elements=12 rules=7 links={} height=1200 title=\"Ladybird\" parse=0ms layout=0ms",
             self.store.bookmarks.len()
         );
@@ -1167,6 +1192,7 @@ impl Browser {
                 self.focus_rev = self.focus_rev.wrapping_add(1);
             }
             self.edit = EditMode::None;
+            self.editor.reset("");
             self.keys.hide();
         }
     }
@@ -1176,17 +1202,25 @@ impl Browser {
         if matches!(self.edit, EditMode::Form(_)) {
             self.focus_rev = self.focus_rev.wrapping_add(1);
         }
+        self.selection = None;
+        self.editor.reset(&initial);
+        self.editor.select(&initial, 0..initial.len());
         self.edit = EditMode::Address(initial);
         self.keys = Keyboard::address();
         self.keys.show();
-        println!("ladybird: editing address");
+        page_trace!("ladybird: editing address");
     }
 
     fn start_editing_form(&mut self, form: ActiveForm) {
         self.sheet = None;
+        self.selection = None;
+        self.editor.reset(&form.value);
+        let password = form.password;
         self.edit = EditMode::Form(form);
         self.focus_rev = self.focus_rev.wrapping_add(1);
         self.keys = Keyboard::with_action("go");
+        self.keys.exact = password;
+        if password { PRIVATE_INPUT.store(true, Ordering::Relaxed); }
         self.keys.show();
     }
 
@@ -1245,7 +1279,7 @@ impl Browser {
         if is_active {
             self.cancel_gen.store(load_gen, Ordering::Relaxed);
         }
-        println!("ladybird: navigate {}", to.text());
+        page_trace!("ladybird: navigate {}", to.text());
 
         let was_glass = self.glass_tabs.contains_key(&tab_id);
         if matches!(to, Location::Start) || nav_mode == NavMode::ForceNative {
@@ -1374,7 +1408,7 @@ impl Browser {
                                     return;
                                 }
                                 glass_unavailable = vds::is_glass_unavailable_error(&e);
-                                println!("ladybird: VioletGlass unavailable ({e}), falling back to Native");
+                                page_trace!("ladybird: VioletGlass unavailable ({e}), falling back to Native");
                             }
                         }
                     }
@@ -1452,7 +1486,7 @@ impl Browser {
                 let title = document.title();
 
                 let shown_as = page.url.document();
-                println!(
+                page_trace!(
                     "ladybird: loaded {} status={} elements={} rules={} links={} height={} title={:?} parse={}ms layout={}ms{}",
                     shown_as,
                     page.status,
@@ -1575,7 +1609,7 @@ impl Browser {
                         page.tile_count = ((page.h / page.tile_h.max(64.0)).ceil() as u32)
                             .clamp(1, vds::MAX_VDS_TILES);
                     }
-                    println!(
+                    page_trace!(
                         "ladybird: glass tile idx={} {}x{} y={:.0} h={:.0} seq={}",
                         t.idx, t.img.width, t.img.height, t.tile_y, t.tile_h, page.seq
                     );
@@ -1589,7 +1623,7 @@ impl Browser {
 
                 let reader = vds::vds_to_reader(&page);
                 let logged_h = fp::px(page.h).max(1);
-                println!(
+                page_trace!(
                     "ladybird: loaded {} status=200 elements={} rules=0 links={} height={} title={:?} parse={}ms layout={}ms glass={} bytes={}",
                     url_doc,
                     page.tile_count,
@@ -1602,7 +1636,7 @@ impl Browser {
                     page.raw_bytes,
                 );
                 if let Some(ref f) = frame {
-                    println!(
+                    page_trace!(
                         "ladybird: glass frame {}x{} scroll={:.0} mode={}",
                         f.width,
                         f.height,
@@ -1687,7 +1721,7 @@ impl Browser {
             }
             Err(err_msg) => {
                 let url_text = loaded.location.text();
-                println!("ladybird: failed {} {err_msg}", url_text);
+                page_trace!("ladybird: failed {} {err_msg}", url_text);
                 let lower = err_msg.to_ascii_lowercase();
                 let is_tls = lower.contains("tls") || lower.contains("cert") || lower.contains("handshake");
                 let title = if is_tls {
@@ -1876,7 +1910,7 @@ impl Browser {
                 let tile_h = gs.page.tile_h.max(64.0);
                 let center_idx = ((scroll_y + view_h * 0.5) / tile_h).floor() as i32;
 
-                println!(
+                page_trace!(
                     "ladybird: glass tile idx={} {}x{} y={:.0} h={:.0} seq={}",
                     msg.idx, img.width, img.height, msg.tile_y, msg.tile_h, msg.seq
                 );
@@ -1951,7 +1985,7 @@ impl Browser {
             self.native_override_hosts.insert(norm);
             self.save_store();
             self.close_glass_session(tab_id);
-            println!("ladybird: glass toggle -> native {}", url.document());
+            page_trace!("ladybird: glass toggle -> native {}", url.document());
             self.notify("Native Mode", "Local Phone 0-JS");
             self.navigate_tab_mode(
                 tab_id,
@@ -1967,7 +2001,7 @@ impl Browser {
             self.glass_backoff_until = None;
             self.store.set_live_host(url.host(), true);
             self.save_store();
-            println!("ladybird: glass toggle -> live {}", url.document());
+            page_trace!("ladybird: glass toggle -> live {}", url.document());
             self.notify("Live Mode", "Mac WKWebView Companion");
             self.navigate_tab_mode(
                 tab_id,
@@ -2044,7 +2078,7 @@ impl Browser {
         gs.page.scroll_y = msg.scroll_y;
         gs.page.seq = msg.seq;
         self.glass_backoff_until = None;
-        println!(
+        page_trace!(
             "ladybird: glass frame {}x{} scroll={:.0} mode={} seq={}{}{}",
             fw,
             fh,
@@ -2151,7 +2185,7 @@ impl Browser {
                     .map(|(idx, inp)| (idx, inp.clone()));
 
                 if let Some(ref f) = frame {
-                    println!(
+                    page_trace!(
                         "ladybird: glass frame {}x{} scroll={:.0} mode={} seq={}",
                         f.width,
                         f.height,
@@ -2202,7 +2236,7 @@ impl Browser {
                 }
                 if let Some((title, url_doc)) = visit_record {
                     let logged_h = fp::px(page.h).max(1);
-                    println!(
+                    page_trace!(
                         "ladybird: loaded {} status=200 elements={} rules=0 links={} height={} title={:?} parse=0ms layout=0ms glass={} bytes={}",
                         url_doc,
                         page.tile_count,
@@ -2237,7 +2271,7 @@ impl Browser {
                             page.tile_count = ((page.h / page.tile_h.max(64.0)).ceil() as u32)
                                 .clamp(1, vds::MAX_VDS_TILES);
                         }
-                        println!(
+                        page_trace!(
                             "ladybird: glass tile idx={} {}x{} y={:.0} h={:.0} seq={}",
                             t.idx, t.img.width, t.img.height, t.tile_y, t.tile_h, page.seq
                         );
@@ -2307,6 +2341,7 @@ impl Browser {
                             name: inp.id.clone(),
                             placeholder: inp.ph,
                             value: inp.val,
+                            password: inp.kind.eq_ignore_ascii_case("password"),
                             hidden_inputs: Vec::new(),
                             glass_input_id: Some(inp.id),
                         });
@@ -2315,7 +2350,7 @@ impl Browser {
                 true
             }
             Err(e) => {
-                println!("ladybird: glass interaction error: {e}");
+                page_trace!("ladybird: glass interaction error: {e}");
                 if is_active {
                     self.ensure_tiles_for_scroll();
                 }
@@ -2347,7 +2382,7 @@ impl Browser {
         let page_scroll = page.scroll_y;
         let reader = vds::vds_to_reader(&page);
         let logged_h = fp::px(page.h).max(1);
-        println!(
+        page_trace!(
             "ladybird: glass refreshed {} tiles={} links={} height={} mode={} seq={}",
             page.url,
             page.tile_count,
@@ -2461,7 +2496,7 @@ impl Browser {
         tab.blocked_trackers = entry.blocked_trackers;
         tab.scroll = restore_scroll;
         tab.form_values.clear();
-        println!(
+        page_trace!(
             "ladybird: loaded {} status=200 elements=0 rules=0 links={} height={} title={:?} parse=0ms layout=0ms bfcache",
             url_doc, links, height, title
         );
@@ -2480,7 +2515,7 @@ impl Browser {
         let cur_scroll = self.tabs.current().scroll;
         self.tabs.current_mut().forward_stack.push((cur_loc.clone(), cur_scroll));
         if let Location::Web(u) = &prev_loc {
-            println!("ladybird: back to {}", u.document());
+            page_trace!("ladybird: back to {}", u.document());
         }
         if cur_loc.same_document(&prev_loc) && self.tabs.current().layout.is_some() {
             self.tabs.current_mut().scroll = prev_scroll;
@@ -2556,7 +2591,7 @@ impl Browser {
             self.open_video(src);
             return;
         }
-        println!("ladybird: link {href} -> {}", target.document());
+        page_trace!("ladybird: link {href} -> {}", target.document());
         if let Location::Web(base) = &self.tabs.current().location
             && target.document() == base.document()
             && let Some(frag) = &target.fragment
@@ -2591,9 +2626,9 @@ impl Browser {
         self.close_keyboard();
         self.sheet = None;
         if !VideoPlayer::is_supported() {
-            println!("ladybird: video requested (not supported on this host build)");
+            page_trace!("ladybird: video requested (not supported on this host build)");
         } else {
-            println!("ladybird: video start");
+            page_trace!("ladybird: video start");
         }
         let player = VideoPlayer::start(source.clone());
         self.last_video_seq = 0;
@@ -2605,7 +2640,7 @@ impl Browser {
     fn close_video(&mut self) {
         if let Some((player, _, _)) = self.active_player.take() {
             player.stop();
-            println!("ladybird: video closed");
+            page_trace!("ladybird: video closed");
         }
     }
 
@@ -2632,6 +2667,7 @@ impl Browser {
         };
         self.keys.hide();
         self.tabs.current_mut().form_values.insert(form.form_idx, form.value.clone());
+        self.editor.reset("");
         if let Some(glass_id) = form.glass_input_id {
             self.send_glass_input(glass_id, form.value, true);
             return;
@@ -2917,7 +2953,7 @@ impl Browser {
             Location::Start => None,
         };
         let focused_form: Option<(usize, String)> = match &self.edit {
-            EditMode::Form(f) => Some((f.form_idx, f.value.clone())),
+            EditMode::Form(f) => Some((f.form_idx, f.display_value())),
             _ => None,
         };
 
@@ -3144,6 +3180,7 @@ impl Browser {
         let tab = self.tabs.current();
         self.active_player.is_none()
             && self.sheet.is_none()
+            && self.selection.is_none()
             && self.notice.is_none()
             && matches!(self.edit, EditMode::None)
             && !self.keys.moving()
@@ -3253,10 +3290,14 @@ impl Browser {
             self.draw_web_page(cv, VIEW_TOP, view_bottom);
         }
 
+        if let Some((_, _, rect)) = self.selection.as_ref() {
+            cv.round_rect_alpha(*rect, 6.0, fp::g().ink_1, 0.16);
+        }
+
         // 2. Top chrome bar + progress
         let loading_phase = (self.started_at.elapsed().as_millis() % 1100) as f32 / 1100.0;
         let editing_addr = match &self.edit {
-            EditMode::Address(s) => Some(s.as_str()),
+            EditMode::Address(s) => Some((s.as_str(), &self.editor)),
             _ => None,
         };
         let glass_badge = self.glass_badge_for_current();
@@ -3279,6 +3320,8 @@ impl Browser {
                 &self.fp_fonts,
                 &f.placeholder,
                 &f.value,
+                &self.editor,
+                f.password,
                 kb_up,
                 self.pressed,
                 &self.presses,
@@ -3439,7 +3482,7 @@ impl Browser {
             );
             let resolved = self
                 .resolve_href(&lk.href)
-                .map(|u| u.document())
+                .map(|u| u.address())
                 .unwrap_or_else(|| lk.href.clone());
             return Some((lk.href.clone(), resolved, r));
         }
@@ -3454,9 +3497,144 @@ impl Browser {
             })?;
         let resolved = self
             .resolve_href(href)
-            .map(|u| u.document())
+            .map(|u| u.address())
             .unwrap_or_else(|| href.clone());
         Some((href.clone(), resolved, *r))
+    }
+
+    fn field_at(&self, x: i32, y: i32) -> bool {
+        let tab = self.tabs.current();
+        let address = chrome::hit_chrome(x, y, matches!(self.edit, EditMode::Address(_)),
+            matches!(self.edit, EditMode::Form(_)), self.kb_up(), tab.location != Location::Start,
+            tab.reader.is_some(), self.glass_badge_for_current().is_visible());
+        matches!(address, Some(ChromeKey::Address))
+            || matches!(self.edit, EditMode::Form(_)) && chrome::form_frame(self.kb_up()).contains(x, y)
+    }
+
+    fn place_caret(&mut self, x: i32, y: i32, hold: bool) {
+        let (field, text) = match &self.edit {
+            EditMode::Address(text) => (chrome::address_field(), text),
+            EditMode::Form(form) if chrome::form_frame(self.kb_up()).contains(x, y) =>
+                (chrome::form_field(self.kb_up(), form.password), &form.value),
+            _ => {
+                self.handle_chrome_tap(ChromeKey::Address);
+                if hold { self.show_menu(); }
+                return;
+            }
+        };
+        let pos = field.hit(&self.fp_fonts, &self.editor, text, x as f32 / fp::SCALE);
+        if hold {
+            if matches!(self.edit, EditMode::Address(_)) {
+                self.editor.select(text, 0..text.len());
+            } else if !self.editor.selection().contains(&pos) {
+                self.editor.word(text, pos);
+            }
+            self.show_menu();
+        } else {
+            self.editor.select(text, pos..pos);
+        }
+    }
+
+    fn show_menu(&mut self) {
+        let (text, policy, anchor) = match &self.edit {
+            EditMode::Address(text) => (text, Policy::Editable,
+                chrome::address_field().anchor(&self.fp_fonts, &self.editor, text)),
+            EditMode::Form(form) => (&form.value, form.policy(),
+                chrome::form_field(self.kb_up(), form.password).anchor(&self.fp_fonts, &self.editor, &form.value)),
+            EditMode::None => {
+                let Some((text, href, anchor)) = &self.selection else { return };
+                (text, if href.is_some() { Policy::Link } else { Policy::ReadOnly }, *anchor)
+            }
+        };
+        self.editor.menu(text, policy, anchor);
+    }
+
+    fn page_selection(&self, x: i32, y: i32) -> Option<(String, Option<String>, Rect)> {
+        let tab = self.tabs.current();
+        if tab.location == Location::Start {
+            let item = self.start_hits.iter().find(|h| h.rect.contains(x, y))?;
+            let (StartTarget::Bookmark(url) | StartTarget::History(url)) = &item.target else { return None };
+            return Some((url.clone(), Some(url.clone()), item.rect));
+        }
+        if tab.reader_mode {
+            let (rect, href) = self.reader_links.iter().find(|(rect, _)| rect.contains(x, y))?;
+            let url = self.resolve_href(href).map(|u| u.address()).unwrap_or_else(|| href.clone());
+            return Some((url, Some(href.clone()), *rect));
+        }
+        let dy = fp::px(VIEW_TOP) - fp::px(self.flow.shown());
+        if let Some((href, url, rect)) = self.web_link_at(x, y) {
+            return Some((url, Some(href), rect.offset(0, dy)));
+        }
+        if self.web_form_at(x, y).is_some() || tab.error.is_some() || self.glass_tabs.contains_key(&tab.id) {
+            return None;
+        }
+        // Only real page text runs, never the text backing a form control.
+        let layout = tab.layout.as_ref()?;
+        for item in layout.items.iter().rev() {
+            let layout::Item::Text { x: left, baseline, text, size, bold, .. } = item else { continue };
+            let base = baseline + dy;
+            if (base - y).abs() > *size as i32 * 2 { continue; }
+            let face = if *bold { self.web_fonts.bold(*size) } else { self.web_fonts.regular(*size) };
+            let rect = Rect::new(*left, base - face.ascent(), left + face.width(text), base - face.descent());
+            if rect.contains(x, y) && !text.is_empty() {
+                return Some((text.clone(), None, rect));
+            }
+        }
+        None
+    }
+
+    fn long_press(&mut self, x: i32, y: i32) {
+        self.down = None;
+        self.pressed = None;
+        self.flow.cancel(Instant::now());
+        if self.field_at(x, y) {
+            self.place_caret(x, y, true);
+        } else if matches!(self.edit, EditMode::None)
+            && let Some((text, href, rect)) = self.page_selection(x, y)
+        {
+            let viewport = Rect::new(0, fp::px(VIEW_TOP), violet::W as i32, fp::px(self.view_bottom()));
+            let visible = rect.intersect(viewport);
+            if visible.is_empty() { return; }
+            self.editor.reset(&text);
+            self.editor.select(&text, 0..text.len());
+            self.selection = Some((text, href, visible));
+            self.show_menu();
+        }
+    }
+
+    fn edit_action(&mut self, event: &violet::Event) {
+        if self.sheet.is_some() || self.active_player.is_some() { return; }
+        let Some(action) = Action::from_event(event) else { return };
+        // URL, page and error traces on background workers can all contain submitted input.
+        // Once the clipboard participates, keep these diagnostics off until process exit.
+        PRIVATE_INPUT.store(true, Ordering::Relaxed);
+        match &mut self.edit {
+            EditMode::Address(text) => {
+                self.editor.handle(event, text, 4096, Policy::Editable);
+            }
+            EditMode::Form(form) => {
+                let policy = form.policy();
+                let before = form.value.clone();
+                self.editor.handle(event, &mut form.value, 512, policy);
+                if before != form.value {
+                    self.tabs.current_mut().form_values.insert(form.form_idx, form.value.clone());
+                    self.focus_rev = self.focus_rev.wrapping_add(1);
+                }
+            }
+            EditMode::None => {
+                let Some((mut text, href, anchor)) = self.selection.take() else { return };
+                if action == Action::More {
+                    if let Some(href) = href {
+                        self.sheet = Some(Sheet::Link { href, resolved: text });
+                    }
+                    return;
+                }
+                let policy = if href.is_some() { Policy::Link } else { Policy::ReadOnly };
+                self.editor.handle(event, &mut text, 0, policy);
+                if action == Action::SelectAll { self.selection = Some((text, href, anchor)); }
+            }
+        }
+        if action == Action::SelectAll { self.show_menu(); }
     }
 
     fn apply_key(&mut self, key: Key) {
@@ -3464,9 +3642,9 @@ impl Browser {
             EditMode::Address(text) => {
                 if key == Key::Go {
                     let typed = std::mem::take(text);
+                    self.editor.reset("");
                     self.edit = EditMode::None;
                     self.keys.hide();
-                    println!("ladybird: go {typed:?}");
                     if let Some((u, upgraded)) = interpret(&typed) {
                         if let Some(src) = extract_video_source(&u, &host_label(&u.document())) {
                             self.open_video(src);
@@ -3478,14 +3656,14 @@ impl Browser {
                         self.notify("Blocked address", "Only http and https are allowed");
                     }
                 } else {
-                    self.keys.press(key, text, 512);
+                    self.editor.press(&mut self.keys, key, text, 4096);
                 }
             }
             EditMode::Form(form) => {
                 if key == Key::Go {
                     self.submit_active_form();
                 } else {
-                    self.keys.press(key, &mut form.value, 512);
+                    self.editor.press(&mut self.keys, key, &mut form.value, 512);
                     let idx = form.form_idx;
                     let val = form.value.clone();
                     self.tabs.current_mut().form_values.insert(idx, val);
@@ -3500,7 +3678,11 @@ impl Browser {
         match key {
             ChromeKey::Address => {
                 if !matches!(self.edit, EditMode::Address(_)) {
-                    self.start_editing_address(String::new());
+                    let initial = match &self.tabs.current().location {
+                        Location::Start => String::new(),
+                        Location::Web(url) => url.address(),
+                    };
+                    self.start_editing_address(initial);
                 }
             }
             ChromeKey::ClearAddress => {
@@ -3509,6 +3691,7 @@ impl Browser {
                         self.close_keyboard();
                     } else {
                         s.clear();
+                        self.editor.reset("");
                     }
                 }
             }
@@ -3807,6 +3990,16 @@ impl Browser {
         let ly = y as f32 / fp::SCALE;
         let lx = x as f32 / fp::SCALE;
 
+        match kind {
+            TOUCH_DOWN => {
+                self.hold.finish();
+                self.selection = None;
+            }
+            TOUCH_MOVE => self.hold.moved(x, y),
+            TOUCH_UP if self.hold.finish() => return Dirty::Full,
+            _ => {}
+        }
+
         // 1. Route touches on keyboard tray while editing
         if !matches!(self.edit, EditMode::None) && self.sheet.is_none() {
             let kb_top_dev = keyboard::TOP;
@@ -3819,22 +4012,19 @@ impl Browser {
                     self.down = Some(TouchState {
                         x0: x,
                         y0: y,
-                        down_at: now,
                         moved: false,
                         scrolling: false,
                         caught_scroll: false,
                         on_keys: true,
-                        long_fired: false,
                         down_link: None,
-                        down_start_url: None,
                     });
                 }
                 let context = match &self.edit {
-                    EditMode::Address(s) => s.clone(),
-                    EditMode::Form(f) => f.value.clone(),
-                    EditMode::None => String::new(),
+                    EditMode::Address(s) => s.as_str(),
+                    EditMode::Form(f) if !f.password => f.value.as_str(),
+                    _ => "",
                 };
-                let pressed_keys = self.keys.touch(kind, x, y, &context);
+                let pressed_keys = self.keys.touch(kind, x, y, context);
                 for k in pressed_keys {
                     self.apply_key(k);
                 }
@@ -3874,27 +4064,20 @@ impl Browser {
                 } else {
                     None
                 };
-                let down_start_url = if in_viewport && !caught && self.tabs.current().location == Location::Start {
-                    self.start_hits.iter().find(|h| h.rect.contains(x, y)).and_then(|h| match &h.target {
-                        StartTarget::Bookmark(u) | StartTarget::History(u) => Some(u.clone()),
-                        StartTarget::ShieldInfo => None,
-                    })
-                } else {
-                    None
-                };
+                if self.sheet.is_none() && !caught && (self.field_at(x, y) ||
+                    (in_viewport && matches!(self.edit, EditMode::None))) {
+                    self.hold.begin(x, y);
+                }
                 let has_link = down_link.is_some();
 
                 self.down = Some(TouchState {
                     x0: x,
                     y0: y,
-                    down_at: now,
                     moved: false,
                     scrolling: caught,
                     caught_scroll: caught,
                     on_keys: false,
-                    long_fired: false,
                     down_link,
-                    down_start_url,
                 });
                 if pid.is_none() && in_viewport && self.can_viewport_only_redraw() {
                     if has_link || caught { Dirty::Viewport } else { Dirty::None }
@@ -3944,7 +4127,7 @@ impl Browser {
                     self.ensure_tiles_for_scroll();
                     return if had_pressed { Dirty::Full } else { Dirty::Viewport };
                 }
-                if d.moved || d.caught_scroll || d.long_fired {
+                if d.moved || d.caught_scroll {
                     return if had_pressed { Dirty::Full } else { Dirty::Viewport };
                 }
 
@@ -3953,6 +4136,11 @@ impl Browser {
                     if let Some(hit) = self.sheet_hits.iter().find(|h| h.rect.contains(x, y)).cloned() {
                         self.handle_sheet_action(hit.action);
                     }
+                    return Dirty::Full;
+                }
+
+                if self.field_at(x, y) {
+                    self.place_caret(x, y, false);
                     return Dirty::Full;
                 }
 
@@ -4057,6 +4245,7 @@ impl Browser {
                             name: inp.id.clone(),
                             placeholder: inp.ph,
                             value: inp.val,
+                            password: inp.kind.eq_ignore_ascii_case("password"),
                             hidden_inputs: Vec::new(),
                             glass_input_id: Some(inp.id),
                         });
@@ -4108,6 +4297,7 @@ impl Browser {
                                     name: ctrl.name,
                                     placeholder: ctrl.placeholder,
                                     value: current_val,
+                                    password: ctrl.kind == FieldKind::Password,
                                     hidden_inputs: ctrl.hidden_inputs,
                                     glass_input_id,
                                 });
@@ -4158,7 +4348,7 @@ impl Browser {
         let px = fp::px(self.flow.offset()).max(0);
         if (px - self.last_logged_scroll).abs() >= 20 {
             self.last_logged_scroll = px;
-            println!("ladybird: scrolled to {px}");
+            page_trace!("ladybird: scrolled to {px}");
         }
     }
 
@@ -4227,28 +4417,9 @@ impl Browser {
             }
         }
 
-        // Long-press link detection (500ms)
-        if let Some(d) = self.down.as_mut()
-            && !d.moved
-            && !d.scrolling
-            && !d.long_fired
-            && !d.on_keys
-            && self.sheet.is_none()
-            && d.down_at.elapsed().as_secs_f32() * 1000.0 >= gesture::LONG_PRESS
-        {
-            if let Some((href, resolved, _)) = d.down_link.clone() {
-                d.long_fired = true;
-                self.pressed = None;
-                fp::feel::haptic("commit");
-                self.sheet = Some(Sheet::Link { href, resolved });
-                dirty.merge(Dirty::Full);
-            } else if let Some(url) = d.down_start_url.clone() {
-                d.long_fired = true;
-                self.pressed = None;
-                fp::feel::haptic("commit");
-                self.sheet = Some(Sheet::Link { href: url.clone(), resolved: url });
-                dirty.merge(Dirty::Full);
-            }
+        if let Some((x, y)) = self.hold.take() {
+            self.long_press(x, y);
+            dirty.merge(Dirty::Full);
         }
 
         if self.tabs.current().loading_gen.is_some() {
@@ -4293,19 +4464,15 @@ impl Browser {
         if let Some(at) = self.keys.next_tick() {
             consider(at.saturating_duration_since(Instant::now()));
         }
-        if let Some(d) = &self.down
-            && !d.moved
-            && !d.scrolling
-            && !d.long_fired
-            && (d.down_link.is_some() || d.down_start_url.is_some())
-        {
-            let target = Duration::from_millis(gesture::LONG_PRESS as u64);
-            consider(target.saturating_sub(d.down_at.elapsed()));
+        if let Some(delay) = self.hold.wait() {
+            consider(delay);
         }
         soonest
     }
 
     fn let_go(&mut self) {
+        self.hold.finish();
+        self.selection = None;
         self.down = None;
         self.pressed = None;
         self.presses.clear();
@@ -4401,11 +4568,11 @@ fn main() {
         });
     }
 
-    println!("ladybird: starting (Ladybird HTML parser {})", env!("LADYBIRD_COMMIT"));
+    page_trace!("ladybird: starting (Ladybird HTML parser {})", env!("LADYBIRD_COMMIT"));
     let mut b = Browser::new(msg_tx, BASE_PATH.into());
     b.draw(&mut cv);
     screen.show_all(&cv);
-    println!("ladybird: ready");
+    page_trace!("ladybird: ready");
 
     let mut pending: Option<Duration> = None;
     let mut pending_dirty = Dirty::None;
@@ -4489,6 +4656,9 @@ fn main() {
                     } else if matches!(e.kind, TOUCH_DOWN | TOUCH_MOVE | TOUCH_UP) {
                         b.stamp = e.t_us;
                         dirty.merge(b.touch(e.kind, e.x, e.y));
+                    } else if e.kind == EDIT {
+                        b.edit_action(&e);
+                        dirty.merge(Dirty::Full);
                     } else if let Some(k) = keyboard::from_event(&e) {
                         if !matches!(b.edit, EditMode::None) {
                             b.apply_key(k);
@@ -4518,6 +4688,40 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_link_and_selected_address_preserve_query_and_fragment() {
+        let (tx, _rx) = mpsc::channel();
+        let mut browser = Browser::new(tx, "/tmp/ladybird-test-selection.json".into());
+        let raw = "https://example.org/a?q=42#section";
+        browser.tabs.current_mut().location = Location::Web(Url::parse(raw).unwrap());
+        browser.handle_chrome_tap(ChromeKey::Address);
+        assert!(matches!(&browser.edit, EditMode::Address(s) if s == raw));
+        assert_eq!(browser.editor.selection(), 0..raw.len());
+        browser.apply_key(Key::Typed('é'));
+        assert!(matches!(&browser.edit, EditMode::Address(s) if s == "é"));
+        assert_eq!(browser.editor.caret(), 'é'.len_utf8());
+        browser.edit_action(&violet::Event { t_us: 0, kind: EDIT, code: Action::Undo as u16, x: 0, y: 0, value: 0 });
+        assert!(matches!(&browser.edit, EditMode::Address(s) if s == raw));
+        browser.close_keyboard();
+        let mut layout = layout::Layout::default();
+        layout.links.push((Rect::new(12, 40, 256, 100), "/a?q=42#section".into()));
+        browser.tabs.current_mut().layout = Some(layout);
+        let (url, _, rect) = browser.page_selection(80, fp::px(VIEW_TOP) + 60).unwrap();
+        assert_eq!(url, raw);
+        assert_eq!(rect.y0, fp::px(VIEW_TOP) + 40);
+    }
+
+    #[test]
+    fn password_fields_are_masked_in_the_page_and_not_copy_sources() {
+        let form = ActiveForm {
+            form_idx: 0, form_id: 0, action: String::new(), method: "POST".into(),
+            name: "code".into(), placeholder: String::new(), value: "aé😺".into(),
+            password: true, hidden_inputs: vec![], glass_input_id: None,
+        };
+        assert!(form.policy() == Policy::Password);
+        assert_eq!(form.display_value(), "•••");
+    }
 
     #[test]
     fn start_page_respects_system_band_in_both_themes() {

@@ -190,7 +190,7 @@ pub fn ask(profile: &Profile, grants: &Grants, owner: &str, cap: Cap) -> Decisio
 pub fn device_cap(path: &str) -> Result<Option<Cap>, ()> {
     let Some(node) = path.strip_prefix("/dev/violet/") else { return Ok(None) };
     match node {
-        "screen" | "events" | "sys" | "gpu" => Ok(None),
+        "screen" | "events" | "sys" | "gpu" | "clipboard" => Ok(None),
         "audio" => Ok(Some(Cap::AudioOut)),
         "mic" => Ok(Some(Cap::Mic)),
         "camera" => Ok(Some(Cap::Camera)),

@@ -1,4 +1,4 @@
-//! Bake the Go fonts into a glyph atlas for Python apps (tools/build_python_package.py):
+//! Bake Go and Studio's regular Inter into a glyph atlas for Python apps (tools/build_python_package.py):
 //! the same faces and rasterizer as violet::Fonts, at fixed sizes, so a Python
 //! app's text looks like a Rust app's without a font engine on the phone.
 //!
@@ -15,19 +15,28 @@ const EXTRA: &str = "‹›…•°×÷–—‘’“”←→↑↓€£¥±·
 
 fn main() {
     let out = std::env::args().nth(1).expect("usage: font_atlas OUT");
-    let fonts: [(u8, &[u8]); 2] = [
-        (0, include_bytes!("../fonts/Go-Regular.ttf")),
-        (1, include_bytes!("../fonts/Go-Bold.ttf")),
-    ];
     let chars: Vec<char> = (32u8..127).map(char::from).chain(EXTRA.chars()).collect();
+    // Keep the extra coverage at body size. Baking it at every display
+    // size needlessly expands Python's install package.
+    let mut body = chars.clone();
+    body.extend('\u{a0}'..='\u{17f}');
+    body.extend('\u{300}'..='\u{36f}');
+    body.sort_unstable();
+    body.dedup();
+    let fonts: [(u8, &[u8], &[f32], &[char]); 3] = [
+        (0, include_bytes!("../fonts/Go-Regular.ttf"), &SIZES, &chars),
+        (1, include_bytes!("../fonts/Go-Bold.ttf"), &SIZES, &chars),
+        (0, include_bytes!("../fonts/faceplate/Inter-Regular.ttf"), &[28.0], &body),
+    ];
     let mut head = Vec::new();
     let mut blob = Vec::new();
     head.extend_from_slice(b"VFNT");
-    head.extend_from_slice(&((fonts.len() * SIZES.len()) as u16).to_le_bytes());
-    for (weight, bytes) in fonts {
+    let count: usize = fonts.iter().map(|(_, _, sizes, _)| sizes.len()).sum();
+    head.extend_from_slice(&(count as u16).to_le_bytes());
+    for (weight, bytes, sizes, chars) in fonts {
         let font = fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()).expect("font");
         let present: Vec<char> = chars.iter().copied().filter(|&c| c == ' ' || font.lookup_glyph_index(c) != 0).collect();
-        for size in SIZES {
+        for &size in sizes {
             let lines = font.horizontal_line_metrics(size).expect("line metrics");
             head.extend_from_slice(&[weight, 0]);
             head.extend_from_slice(&(size as u16).to_le_bytes());

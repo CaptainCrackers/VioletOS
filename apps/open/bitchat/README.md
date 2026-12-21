@@ -7,7 +7,7 @@ Open **bitchat** from Home. The status line shows:
 - your nickname (`violet` and four hex digits, kept in `/data/bitchat` with your keys)
 - how many people are in range
 
-Tap the message box to type, then **Send**. Messages from others arrive with their nicknames. "joined" and "left" follow their announces.
+Tap the message box to type. Hold it to paste or edit, or hold a conversation bubble to copy its original text. Drafts can hold 16 KiB of UTF-8 even while Bluetooth is unavailable. Shorten a draft to at most 99 bytes to enable **Send**. Messages from others arrive with their nicknames. "joined" and "left" follow their announces.
 
 ## How it works
 

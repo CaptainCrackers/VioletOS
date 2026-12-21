@@ -45,6 +45,7 @@ pub enum Kind {
     /// One framed packet descriptor owned by the image WireGuard service.
     Vpn { owner: u32, claim: u32 },
     Events,
+    Clipboard,
     Sys { pending: Vec<u8> },
     /// Biometrics control & status (/dev/violet/bio; Sentinel `biometrics` cap).
     Bio { pending: Vec<u8> },
@@ -1582,6 +1583,7 @@ impl Runtime {
     /// agent's screen goes back to 1; an app holding it gets its lift where the finger was last
     /// (there is no cancel event yet).
     pub(super) fn touch_lost(&mut self, why: &str) {
+        self.clipboard.cancel_contact();
         if !self.shell.armed {
             // (a finger waited out since coming to the front: it is off the glass now)
             self.shell.armed = true;
@@ -2530,6 +2532,15 @@ impl Runtime {
     }
 
     pub fn event(&mut self, i: usize, e: InputEvent) {
+        if self.foreground == Some(i) && matches!(e.kind, EVENT_KEY_DOWN | EVENT_KEY_UP | EVENT_TEXT) {
+            if let Some(code) = self.clipboard.key(e.kind, e.code) {
+                self.edit_action(i, code);
+                return;
+            }
+            if e.kind == EVENT_TEXT || (e.kind == EVENT_KEY_DOWN && e.code < 0x1e0) {
+                self.clipboard.close(sys::now_ns());
+            }
+        }
         if self.foreground == Some(i) && matches!(e.kind, EVENT_TOUCH_DOWN | EVENT_TOUCH_UP) {
             let now = sys::now_ns();
             self.frames.input_delivered(now);
@@ -2666,6 +2677,7 @@ impl Runtime {
         let now_ns = sys::now_ns();
         let now = now_ns / 1000;
         if value == LIFECYCLE_FOCUS_LOST && self.foreground == Some(i) {
+            self.clipboard.blur();
             self.release_mt_slots(now_ns);
         }
         if value == LIFECYCLE_FOCUS_LOST && self.audio {
@@ -2783,6 +2795,13 @@ impl Runtime {
                     dst += n;
                 }
             }
+            self.clipboard.draw([x0, y0, x1, y1], sys::now_ns(), |x, y, tone, alpha| {
+                // Clipped to the area we just copied, in the back surface.
+                let dst = (fb + y * STRIDE + x * 4) as *mut u32;
+                let old = unsafe { dst.read() };
+                let component = |shift: u32| (((old >> shift) & 255) * (256 - alpha) + tone * alpha) >> 8;
+                unsafe { dst.write(0xff00_0000 | component(16) << 16 | component(8) << 8 | component(0)); }
+            });
             super::scanout::wrote(x0, y0, x1, y1);
             if x0 == 0 && y0 == 0 && x1 == WIDTH as u32 && y1 == HEIGHT as u32 {
                 super::scanout::mark_clean_current(pid, s.presents, s.shown);
@@ -3110,6 +3129,14 @@ impl Runtime {
         // Violet Shield judged a write-only open as a write only: it cannot read.
         let write_only = !super::shield::fd_reads(f.flags);
         let data: Vec<u8> = match &mut f.kind {
+            Kind::Clipboard => {
+                let front = self.edit_pid(i);
+                if write_only { return EBADF; }
+                let Some(bytes) = self.clipboard.read(front, len as usize, sys::now_ns()) else { return EACCES };
+                let result = bytes.to_vec();
+                if !result.is_empty() { self.edit_feedback("press"); }
+                result
+            }
             Kind::File { .. } if write_only => return EBADF,
             Kind::File { path } => {
                 let who = self.who(i, path);
@@ -3858,6 +3885,7 @@ impl Runtime {
                 }
             }
             Some(verb @ ("passcode" | "usb" | "lock" | "brightness" | "consent" | "notify" | "notifications")) => self.ui_sys(i, verb, line),
+            Some("edit") => String::from(self.edit_menu(i, words)),
             // the motor, for the app in front (apps/lib/violet/src/haptic.rs)
             Some("haptic") => match words.next() {
                 Some(kind) if self.foreground == Some(i) || self.home == Some(i) => {
@@ -4587,5 +4615,72 @@ impl Runtime {
                 Ok(())
             }
         }
+    }
+}
+
+impl Runtime {
+    /// Recheck at the actual transfer. Inheriting or passing the descriptor
+    /// conveys no authority, even across a foreground/background round trip.
+    pub(super) fn edit_pid(&self, i: usize) -> Option<u32> {
+        if !self.focused || self.foreground != Some(i) || self.power.asleep ||
+            super::trusted_ui::covers() || super::trusted_ui::locked() || !self.app_shown() {
+            return None;
+        }
+        self.apps.get(i)?.as_ref().map(|a| a.pid)
+    }
+
+    pub(super) fn edit_feedback(&self, kind: &str) {
+        if self.setting("fp.haptics").as_deref() != Some("off") {
+            super::haptic::play(kind);
+        }
+    }
+
+    fn edit_menu(&mut self, i: usize, mut words: core::str::SplitWhitespace<'_>) -> &'static str {
+        if self.edit_pid(i).is_none() { return "error not in front\n"; }
+        let now = sys::now_ns();
+        let Some(mask) = words.next().and_then(|v| v.parse::<u16>().ok()) else { return "error mask\n" };
+        if mask == 0 {
+            self.clipboard.close(now);
+            return "ok\n";
+        }
+        let mut anchor = [0; 4];
+        for n in &mut anchor {
+            let Some(x) = words.next().and_then(|v| v.parse().ok()) else { return "error anchor\n" };
+            *n = x;
+        }
+        let reduced = self.setting("fp.reduce").as_deref() == Some("on");
+        if words.next().is_some() || !self.clipboard.open(mask, anchor, reduced, now) {
+            return "error menu\n";
+        }
+        self.edit_feedback("tick");
+        "ok\n"
+    }
+
+    fn edit_action(&mut self, i: usize, code: u16) {
+        let Some(pid) = self.edit_pid(i) else { return };
+        let now = sys::now_ns();
+        let app = self.apps[i].as_mut().unwrap();
+        if app.events.len() >= 256 { return; }
+        self.clipboard.issue(pid, code, now);
+        app.events.push_back(InputEvent { timestamp_us: now / 1000, kind: EVENT_EDIT, code, ..InputEvent::default() });
+    }
+
+    pub(super) fn edit_touch(&mut self, x: i32, y: i32, down: bool, now: u64) -> bool {
+        let Some(i) = self.foreground else { return false };
+        if !self.shell.armed || self.shell.swallow || self.edit_pid(i).is_none() { return false; }
+        let Some(code) = self.clipboard.touch(x, y, down, self.shell.held, now) else { return false };
+        if code != 0 { self.edit_action(i, code); }
+        true
+    }
+
+    pub(super) fn edit_tick(&mut self, now: u64) {
+        let Some(i) = self.foreground else { return };
+        if !self.focused || self.power.asleep || super::trusted_ui::covers() {
+            self.clipboard.blur();
+            return;
+        }
+        let Some([x,y,x1,y1]) = self.clipboard.tick(now) else { return };
+        let Some(b) = self.apps[i].as_ref().and_then(|a| a.surface.as_ref()).map(|s| s.shown) else { return };
+        self.present(i, PresentRect { x, y, width: x1-x, height: y1-y, buffer_index: b, flags: 0 });
     }
 }

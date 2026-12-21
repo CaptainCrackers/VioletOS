@@ -3,6 +3,7 @@
 //! Link actions, Security info), and native Faceplate error pages.
 use crate::storage::{host_label, Store};
 use crate::tabs::{ErrorInfo, Location, SecurityKind, Tab, TabManager};
+use violet::clipboard::{Editor, Field};
 use violet::faceplate::{
     self as fp,
     parts::{self, Tone, FULL, H, W},
@@ -217,6 +218,26 @@ pub fn top_bar_frames(
     (sec, reader_btn, glass_btn, right_btn, whole)
 }
 
+pub fn address_field() -> Field {
+    let style = fp::t().label;
+    let left = layout::MARGIN + space::S12 + size::ICON_XS + space::S8;
+    let right = layout::MARGIN + FULL - space::S8 - size::CONTROL_SM - space::S8;
+    Field::new(style, left, TOP_BAR_Y + (TOP_BAR_H - style.line) / 2.0, right - left)
+}
+
+pub fn form_frame(kb_up: f32) -> Rect {
+    let y = H - keyboard::HEIGHT * kb_up - FORM_BAR_H - space::S4;
+    fp::bounds(layout::MARGIN + 40.0, y, FULL - 104.0, FORM_BAR_H)
+}
+
+pub fn form_field(kb_up: f32, password: bool) -> Field {
+    let style = fp::t().label;
+    let y = H - keyboard::HEIGHT * kb_up - FORM_BAR_H - space::S4;
+    let left = layout::MARGIN + size::CONTROL_SM + space::S8 + space::S12;
+    let right = layout::MARGIN + FULL - 58.0 - space::S8 - space::S12;
+    Field::new(style, left, y + (FORM_BAR_H - style.line) / 2.0, right - left).password(password)
+}
+
 /// Bottom dock 5 button frames (logical x, y, w, h) in order: Back, Forward, Home, Tabs, Menu.
 pub fn dock_frames() -> [(ChromeKey, f32, f32, f32, f32); 5] {
     let keys = [
@@ -303,7 +324,7 @@ pub fn draw_top_bar(
     cv: &mut Canvas,
     fonts: &Typography,
     tab: &Tab,
-    editing_text: Option<&str>,
+    editing_text: Option<(&str, &Editor)>,
     glass: GlassBadge,
     pressed: Option<u64>,
     presses: &parts::Presses,
@@ -464,21 +485,11 @@ pub fn draw_top_bar(
     let text_x = left_x + size::ICON_XS + space::S8;
     let text_w = (text_right - text_x).max(40.0);
     let text_y = TOP_BAR_Y + (TOP_BAR_H - t.label.line) / 2.0;
-    if let Some(typed) = editing_text {
-        // Tail-fit typed text with accent caret
-        let mut shown: Vec<char> = typed.chars().collect();
-        while fonts.width(t.label, &shown.iter().collect::<String>()) > text_w - 6.0 && !shown.is_empty() {
-            shown.remove(0);
-        }
-        let s: String = shown.into_iter().collect();
-        if s.is_empty() {
+    if let Some((typed, editor)) = editing_text {
+        if typed.is_empty() {
             fonts.label(cv, t.label, "Search or enter URL", text_x, text_y, b.ink_3);
-            cv.fill(fp::bounds(text_x, text_y - 1.0, 2.0, t.label.line + 2.0), b.accent);
-        } else {
-            fonts.label(cv, t.label, &s, text_x, text_y, b.ink_1);
-            let caret_x = text_x + fonts.width(t.label, &s) + 1.0;
-            cv.fill(fp::bounds(caret_x, text_y - 1.0, 2.0, t.label.line + 2.0), b.accent);
         }
+        address_field().draw(cv, fonts, editor, typed, b.ink_1);
     } else if !tab.status.is_empty() {
         parts::clip(cv, fonts, t.label, &tab.status, text_x, text_y, text_w, b.ink_2);
     } else if has_web {
@@ -590,6 +601,8 @@ pub fn draw_form_bar(
     fonts: &Typography,
     placeholder: &str,
     value: &str,
+    editor: &Editor,
+    password: bool,
     kb_up: f32,
     pressed: Option<u64>,
     presses: &parts::Presses,
@@ -653,17 +666,8 @@ pub fn draw_form_bar(
     if value.is_empty() {
         let ph = if placeholder.is_empty() { "Type here" } else { placeholder };
         parts::clip(cv, fonts, t.label, ph, fx + space::S12, text_y, fw - space::S24, b.ink_3);
-        cv.fill(fp::bounds(fx + space::S12, text_y - 1.0, 2.0, t.label.line + 2.0), b.accent);
-    } else {
-        let mut shown: Vec<char> = value.chars().collect();
-        while fonts.width(t.label, &shown.iter().collect::<String>()) > fw - space::S24 - 6.0 && !shown.is_empty() {
-            shown.remove(0);
-        }
-        let s: String = shown.into_iter().collect();
-        fonts.label(cv, t.label, &s, fx + space::S12, text_y, b.ink_1);
-        let caret_x = fx + space::S12 + fonts.width(t.label, &s) + 1.0;
-        cv.fill(fp::bounds(caret_x, text_y - 1.0, 2.0, t.label.line + 2.0), b.accent);
     }
+    form_field(kb_up, password).draw(cv, fonts, editor, value, b.ink_1);
 }
 
 // ---------------------------------------------------------------- Faceplate Error Page

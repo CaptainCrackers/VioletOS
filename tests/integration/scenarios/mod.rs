@@ -6,6 +6,7 @@ mod bluetooth;
 mod btservice;
 mod classic;
 mod closing;
+mod clipboard;
 mod compositor;
 mod corewait;
 mod lifecycle;
