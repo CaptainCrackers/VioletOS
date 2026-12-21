@@ -22,7 +22,8 @@ mod status_band;
 // (9 Dec) Studio's prompts in Inter (the type and the apps' pictures, ~43 KB) only where the band is drawn over
 // the app: the phone, and QEMU built as the phone. The 32-bit QEMU image has one 1 MiB catalog window and
 // keeps the plain prompts (CI: "catalog exceeds boot window").
-#[cfg(band_over_app)]
+#[cfg(any(band_over_app, all(qemu_board, target_arch = "aarch64")))]
+#[allow(dead_code)]
 mod prompt_type;
 pub use status_band::{paint_header, header_colors, HeaderColors, VoiceStyle, CORNER_ROWS};
 pub use status_band::droplet::{self, Droplet};
@@ -393,18 +394,25 @@ impl<'a, B: Hardware> Pen<'a, B> {
     }
 }
 
+/// Shade the lock screen at paint time on targets without a backlight.
+fn lit(color: u32, level: u8) -> u32 {
+    if level == 100 { return color; }
+    let k = level as u32 * 256 / 100;
+    0xff00_0000 | (((color & 0xff00ff) * k >> 8) & 0xff00ff) | (((color & 0xff00) * k >> 8) & 0xff00)
+}
+
 /// MIC, CAM, and SCR in the band while active, and USB while USB access is on.
-fn lamps<B: Hardware>(p: &mut Pen<B>, indicators: u32, mic_x: u32, cam_x: u32) {
+fn lamps<B: Hardware>(p: &mut Pen<B>, indicators: u32, mic_x: u32, cam_x: u32, level: u8) {
     if indicators & 1 != 0 {
-        p.text(mic_x, 44, b"MIC", 3, OK_GREEN);
+        p.text(mic_x, 44, b"MIC", 3, lit(OK_GREEN, level));
     }
     if indicators & 2 != 0 {
-        p.text(cam_x, 44, b"CAM", 3, ALERT);
+        p.text(cam_x, 44, b"CAM", 3, lit(ALERT, level));
     }
     if indicators & 4 != 0 {
-        p.text(cam_x + 72, 44, b"SCR", 3, AMBER);
+        p.text(cam_x + 72, 44, b"SCR", 3, lit(AMBER, level));
     } else if indicators & 8 != 0 {
-        p.text(cam_x + 72, 44, b"USB", 3, AMBER);
+        p.text(cam_x + 72, 44, b"USB", 3, lit(AMBER, level));
     }
 }
 
@@ -412,29 +420,40 @@ fn lamps<B: Hardware>(p: &mut Pen<B>, indicators: u32, mic_x: u32, cam_x: u32) {
 /// (no app's pixels reach these rows at all), and still MIC, CAM and SCR. `studio`: a prompt in
 /// Studio, whose band is ink (`band_studio`); `status` the band's status word.
 pub fn band_system<B: Hardware>(p: &mut Pen<B>, mode: Mode, indicators: u32, status: u32, studio: bool) {
-    band_system_on(p, mode, indicators, status, studio, None);
+    band_system_on(p, mode, indicators, status, studio, None, 100);
 }
 
 /// Like `band_system`, using `ground` when painting Studio's prompt band so dark themes keep legible ink.
-pub fn band_system_on<B: Hardware>(p: &mut Pen<B>, mode: Mode, indicators: u32, status: u32, studio: bool, ground: Option<u32>) {
+pub fn band_system_on<B: Hardware>(p: &mut Pen<B>, mode: Mode, indicators: u32, status: u32, studio: bool, ground: Option<u32>, level: u8) {
     #[cfg(band_over_app)]
     if studio && mode == Mode::Prompt {
         return band_studio(p, status, indicators, ground);
     }
     let _ = (studio, status, ground);
-    p.rect(0, 0, W, BAND_H, ACCENT);
-    p.text(16, 44, b"VIOLET SYSTEM", 3, BG);
+    #[cfg(any(band_over_app, all(qemu_board, target_arch = "aarch64")))]
+    if studio && mode == Mode::Lock {
+        let face = prompt_type::face(0);
+        let ink = lit(0xffeeeeee, level);
+        p.rect(0, 0, W, BAND_H, lit(0xff111111, level));
+        status_band::time(p, (status & 0xffff).min(1439), ink);
+        let title = b"Violet System";
+        face.print(p, ((W - 28) * 16 - face.width(title)) as i32, 16, title, ink, 256);
+        lamps(p, indicators, 230, 302, level);
+        return;
+    }
+    p.rect(0, 0, W, BAND_H, lit(ACCENT, level));
+    p.text(16, 44, b"VIOLET SYSTEM", 3, lit(BG, level));
     let what: &[u8] = match mode {
         Mode::Lock => b"LOCKED",
         Mode::Entry => b"PASSCODE",
         _ => b"PERMISSION",
     };
-    p.text(W - 16 - what.len() as u32 * 18, 44, what, 3, BG);
+    p.text(W - 16 - what.len() as u32 * 18, 44, what, 3, lit(BG, level));
     if indicators != 0 {
         let w = if indicators & 12 != 0 { 216 } else { 144 };
-        p.rect(282, 40, w, 28, BG);
+        p.rect(282, 40, w, 28, lit(BG, level));
     }
-    lamps(p, indicators, 290, 362);
+    lamps(p, indicators, 290, 362, level);
 }
 
 /// Studio's band while the system asks (Faceplate bars.js `fp-band[system]`, handoff/screens/
@@ -496,10 +515,26 @@ pub fn band_app_on<B: Hardware>(p: &mut Pen<B>, status: u32, indicators: u32, vo
 /// The lock screen or the passcode pad, below the band. `wait`: seconds of
 /// back-off left; `notes` and `warnings`: counts the lock screen shows (never
 /// who sent a notification or what it says). `fp_note`: optional biometric hint.
-pub fn overlay<B: Hardware>(p: &mut Pen<B>, ui: &Ui, mode: Mode, wait: u64, notes: u32, warnings: u32, fp_note: &str) {
+pub fn overlay<B: Hardware>(p: &mut Pen<B>, ui: &Ui, mode: Mode, wait: u64, notes: u32, warnings: u32, fp_note: &str, level: u8, studio: bool) {
+    let studio = studio && mode == Mode::Lock && cfg!(any(band_over_app, all(qemu_board, target_arch = "aarch64")));
+    let bg = lit(if studio { 0xff111111 } else { BG }, level);
+    let ink = lit(if studio { 0xfffafafa } else { INK }, level);
+    let panel = lit(if studio { 0xff303030 } else { PANEL }, level);
+    let accent = if studio { ink } else { lit(ACCENT, level) };
+    let label = |p: &mut Pen<B>, y, text: &[u8], scale, color| {
+        #[cfg(any(band_over_app, all(qemu_board, target_arch = "aarch64")))]
+        if studio {
+            let face = prompt_type::face(0);
+            if face.width(text) <= (W - 32) * 16 {
+                face.centre(p, y, text, color, 256);
+                return;
+            }
+        }
+        p.centered(y, text, scale, color);
+    };
     let pass = &ui.pass;
-    p.rect(0, BAND_H, W, H - BAND_H, BG);
-    p.centered(150, pass.title().as_bytes(), 5, INK);
+    p.rect(0, BAND_H, W, H - BAND_H, bg);
+    label(p, 150, if studio { b"Enter passcode" } else { pass.title().as_bytes() }, 5, ink);
     let mut digits = [0u8; 20];
     let mut line = [0u8; 40];
     let n = if wait > 0 {
@@ -507,13 +542,20 @@ pub fn overlay<B: Hardware>(p: &mut Pen<B>, ui: &Ui, mode: Mode, wait: u64, note
     } else {
         join(&mut line, &[pass.note.as_bytes()])
     };
-    p.centered(250, &line[..n], 3, ALERT);
+    label(p, 250, &line[..n], 3, lit(ALERT, level));
     // A dot per character: smaller ones for a long passcode.
     let n = pass.digits.len as u32;
     let pitch = if n > 14 { 20 } else { 48 };
     let x0 = 360u32.saturating_sub((n * pitch) / 2);
     for k in 0..n {
-        p.rect(x0 + k * pitch + pitch / 5, 330, pitch * 5 / 8, pitch * 5 / 8, ACCENT);
+        let side = pitch * 5 / 8;
+        let left = x0 + k * pitch + pitch / 5;
+        #[cfg(any(band_over_app, all(qemu_board, target_arch = "aarch64")))]
+        if studio {
+            rounded(p, left, 330, side, side, side / 2, accent);
+            continue;
+        }
+        p.rect(left, 330, side, side, accent);
     }
     if mode == Mode::Lock {
         if notes > 0 {
@@ -523,27 +565,27 @@ pub fn overlay<B: Hardware>(p: &mut Pen<B>, ui: &Ui, mode: Mode, wait: u64, note
             } else {
                 join(&mut buf, &[trusted::dec(notes as u64, &mut digits), b" NOTIFICATIONS"])
             };
-            p.centered(440, &buf[..n], 3, INK);
+            label(p, 440, &buf[..n], 3, ink);
         }
         if warnings > 0 {
             let mut buf = [0u8; 40];
             let n = join(&mut buf, &[b"SHIELD WARNINGS: ", trusted::dec(warnings as u64, &mut digits)]);
-            p.centered(490, &buf[..n], 3, AMBER);
+            label(p, 490, &buf[..n], 3, lit(AMBER, level));
         }
         if !fp_note.is_empty() {
-            let color = if fp_note == "TOUCH SENSOR TO UNLOCK" { INK } else { ALERT };
-            p.centered(540, fp_note.as_bytes(), 3, color);
+            let color = if fp_note == "TOUCH SENSOR TO UNLOCK" { ink } else { lit(ALERT, level) };
+            label(p, 540, fp_note.as_bytes(), 3, color);
         }
     } else {
-        p.centered(440, b"ON THE SYSTEM KEYPAD", 3, ACCENT);
-        p.centered(480, b"NO APP SEES THESE KEYS", 3, ACCENT);
+        label(p, 440, b"ON THE SYSTEM KEYPAD", 3, accent);
+        label(p, 480, b"NO APP SEES THESE KEYS", 3, accent);
     }
     let cancel = mode == Mode::Entry;
     let shift = pass.shift;
     let key = |p: &mut Pen<B>, key: u8, [x, y, w, h]: [u32; 4]| {
         let lit = key == trusted::SHIFT && shift;
-        p.rect(x, y, w, h, if lit { ACCENT } else { PANEL });
-        let glyph = [if key < 10 { b'0' + key } else { key }];
+
+        let glyph = [if key < 10 { b'0' + key } else if shift { key.to_ascii_uppercase() } else { key }];
         let (label, scale): (&[u8], u32) = match key {
             trusted::DEL => (b"DEL", if pass.keyboard { 3 } else { 4 }),
             trusted::OK => (b"OK", 5),
@@ -552,10 +594,20 @@ pub fn overlay<B: Hardware>(p: &mut Pen<B>, ui: &Ui, mode: Mode, wait: u64, note
             trusted::SHIFT => (b"SHIFT", 3),
             _ => (&glyph, if pass.keyboard { 5 } else { 7 }),
         };
-        // Letters are drawn as capitals (the system font has no others);
-        // they type in lower case unless SHIFT is lit, and in the accent
-        // colour while it is.
-        let ink = if lit { BG } else if shift && key.is_ascii_lowercase() { ACCENT } else { INK };
+        // The classic system font has capitals only. SHIFT also changes its ink.
+        let ink = if lit { bg } else if shift && key.is_ascii_lowercase() { accent } else { ink };
+        let fill = if lit { accent } else { panel };
+        #[cfg(any(band_over_app, all(qemu_board, target_arch = "aarch64")))]
+        if studio {
+            let face = prompt_type::face(0);
+            let width = face.width(label);
+            if width <= w * 16 {
+                rounded(p, x, y, w, h, 38.min(w / 2).min(h / 2), fill);
+                face.print(p, (x * 16 + (w * 16 - width) / 2) as i32, y + (h - face.line) / 2, label, ink, 256);
+                return;
+            }
+        }
+        p.rect(x, y, w, h, fill);
         let tw = (label.len() as u32 * 6 * scale).saturating_sub(scale);
         p.text(x + w.saturating_sub(tw) / 2, y + h.saturating_sub(7 * scale) / 2, label, scale, ink);
     };
@@ -939,7 +991,11 @@ fn lay_scrim<B: Hardware>(p: &mut Pen<B>) {
 /// 128 high is a card), each row's ends smoothed by how much of their pixel the curve covers.
 #[cfg(band_over_app)]
 fn round_rect<B: Hardware>(p: &mut Pen<B>, x: u32, y: u32, w: u32, h: u32, color: u32) {
-    let r = if h > 128 { 54 } else { 38 };
+    rounded(p, x, y, w, h, if h > 128 { 54 } else { 38 }, color);
+}
+
+#[cfg(any(band_over_app, all(qemu_board, target_arch = "aarch64")))]
+fn rounded<B: Hardware>(p: &mut Pen<B>, x: u32, y: u32, w: u32, h: u32, r: u32, color: u32) {
     let c = p.clip;
     for k in 0..h {
         // (only the rows of the pen's clip: a card coming in is drawn a strip at a time)

@@ -3355,7 +3355,7 @@ impl Display {
                 if r < BAND_H {
                     // the band as it stands while the system asks, in its own ink over the scrim
                     let mut pen = Pen { hw: &mut *hw, clip: Rect::new(0, r, W, r + 1), row: Some((r, &mut row[..])) };
-                    ui::band_system_on(&mut pen, Mode::Prompt, indicators, status, true, self.band.ground);
+                    ui::band_system_on(&mut pen, Mode::Prompt, indicators, status, true, self.band.ground, 100);
                 }
                 hw.put_row(r, 0, &row[..]);
             }
@@ -3407,17 +3407,15 @@ impl Display {
         }
         self.comp.flush_uncover_copy(hw);
         let light = self.ramp_level(now);
-        // QEMU has no backlight. Repaint from trusted state, then shade
-        // that frame once, never the already shaded previous frame.
-        #[cfg(qemu_board)]
-        let shade = if self.ramp.is_some() && (light.is_some() || self.dirty || self.drawn_band != Some((mode, self.band))) {
-            self.ramp.map(|(_, n)| n)
-        } else { None };
-        #[cfg(qemu_board)]
-        if shade.is_some() || light.is_some() {
-            self.dirty = true;
-            self.drawn_band = None;
-        }
+        // QEMU scans out continuously. Dim the ink before drawing, so a
+        // reader can never see the undimmed lock between paint and shading.
+        let shade = if cfg!(qemu_board) {
+            if light.is_some() {
+                self.dirty = true;
+                self.drawn_band = None;
+            }
+            self.ramp.map_or(100, |(_, n)| n)
+        } else { 100 };
         let clip = self.comp.scene.system_region();
         if mode == Mode::App && self.ask_out_ns != 0 {
             if self.ask_frame(hw, now) {
@@ -3469,7 +3467,7 @@ impl Display {
                     // (Studio's scrim lies over the band's rows too: ui.rs `lay_scrim`)
                     if studio { (0, H) } else if was_clear { (BAND_H, H) } else { (trusted::PROMPT_Y, trusted::PROMPT_Y + trusted::PROMPT_H) }
                 } else {
-                    ui::overlay(&mut pen, &self.ui, mode, self.wait, self.counts.0, self.counts.1, self.fp_note);
+                    ui::overlay(&mut pen, &self.ui, mode, self.wait, self.counts.0, self.counts.1, self.fp_note, shade, self.band.studio);
                     (BAND_H, H)
                 }
             };
@@ -3499,22 +3497,13 @@ impl Display {
             {
                 let mut pen = Pen::new(&mut *hw, clip);
                 if mode != Mode::App {
-                    ui::band_system_on(&mut pen, mode, self.band.indicators, self.band.status, self.ui.studio, self.band.ground);
+                    ui::band_system_on(&mut pen, mode, self.band.indicators, self.band.status, if mode == Mode::Lock { self.band.studio } else { self.ui.studio }, self.band.ground, shade);
                 } else {
                     ui::band_app_on(&mut pen, self.band.status, self.band.indicators, &self.voice.render(), self.band.studio, self.band.ground);
                 }
             }
             hw.scanout_wrote(Rect::new(0, 0, W, BAND_H));
             self.comp.finish(hw, t0, (W * BAND_H) as u64, 0, BAND_H);
-        }
-        #[cfg(qemu_board)]
-        if let Some(level) = shade {
-            let k = level as u32 * 256 / 100;
-            for px in hw.scanout().iter_mut().take((W * H) as usize) {
-                *px = 0xff00_0000 | (((*px & 0xff00ff) * k >> 8) & 0xff00ff)
-                    | (((*px & 0xff00) * k >> 8) & 0xff00);
-            }
-            hw.scanout_wrote(Rect::new(0, 0, W, H));
         }
         if let Some(level) = light {
             hw.set_brightness(((level as u16 * self.brightness as u16 + 50) / 100) as u8);

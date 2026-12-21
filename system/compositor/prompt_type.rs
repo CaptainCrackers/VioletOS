@@ -5,7 +5,17 @@
 //! design's own code, tools/render_marks.mjs, kept as 8-bit coverage in runs).
 use super::{Hardware, Pen, W};
 
-const ATLAS: &[u8] = include_bytes!("faceplate-prompt.alpha");
+const FULL: &[u8] = include_bytes!("faceplate-prompt.alpha");
+#[cfg(band_over_app)]
+const ATLAS: &[u8] = FULL;
+// Standard QEMU has space for the first Inter face, without pictures or
+// kerning. Face 1's directory starts immediately after face 0's runs.
+#[cfg(not(band_over_app))]
+const ATLAS: &[u8] = {
+    const END: usize = u32::from_le_bytes([FULL[36], FULL[37], FULL[38], FULL[39]]) as usize;
+    const FIRST: [u8; END] = *FULL.first_chunk::<END>().unwrap();
+    &FIRST
+};
 const _: () = assert!(ATLAS[0] == b'F' && ATLAS[1] == b'P' && ATLAS[2] == b'P' && ATLAS[3] == b'2', "faceplate-prompt.alpha: run tools/build_faceplate_prompt.py");
 
 const fn u16_at(i: usize) -> u32 {
@@ -62,7 +72,7 @@ pub const fn face(i: usize) -> Face {
         dir: u32_at(at + 4),
         runs: u32_at(at + 8),
         upm: u16_at(at + 12) as i32,
-        kerned: ATLAS[at + 14] != 0,
+        kerned: cfg!(band_over_app) && ATLAS[at + 14] != 0,
         narrow: 1000,
         track: 0,
     }

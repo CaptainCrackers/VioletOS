@@ -4672,3 +4672,30 @@ fn a_lift_only_lights_the_lock_and_respects_the_saved_level_and_interruptions() 
     p.now += 7_000_000_000;
     assert_eq!(sync(&mut d, &mut p, SYNC_FOCUSED, "").arg & EV_GLANCE_OVER, 0);
 }
+
+#[test]
+#[cfg(all(qemu_board, target_arch = "aarch64"))]
+fn studio_lift_paints_at_the_ramp_level_and_a_touch_keeps_the_lock_awake() {
+    let (mut d, mut p) = phone(Some("4826"));
+    d.call(&mut p, RUNTIME_BADGE, Message::new(EXECUTE, POWER, 1));
+    let mut wake = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_RAISE);
+    wake.tail[7] = 2;
+    call(&mut d, &mut p, wake);
+    let mut previous = 0;
+    for _ in 0..17 {
+        let key = p.pixel(120, 825) & 255;
+        assert!((previous..=48).contains(&key));
+        assert!(p.pixel(0, 0) & 255 <= key);
+        previous = key;
+        p.now += 16_000_000;
+        d.tick(&mut p);
+    }
+    assert_eq!(previous, 48);
+    assert_eq!(p.pixel(40, 800), p.pixel(0, 0)); // Studio key corner
+    key(&mut d, &mut p, 0);
+    p.now += 7_000_000_000;
+    wake.value &= !SYNC_RAISE;
+    let r = call(&mut d, &mut p, wake);
+    assert_eq!(r.arg & EV_GLANCE_OVER, 0);
+    assert_ne!(r.value & ST_LOCKED, 0);
+}

@@ -301,7 +301,7 @@ pub fn number_ink(ink: u32) -> u32 {
 
 /// The time, h:mm without a leading nought, from the band's inset: tabular figures, each at
 /// the whole device px nearest its place (the reference's text lands within half a px of it).
-fn time(p: &mut Pen<impl Hardware>, minute: u32, ink: u32) {
+pub(super) fn time(p: &mut Pen<impl Hardware>, minute: u32, ink: u32) {
     let (hour, minute) = (minute / 60, minute % 60);
     let chars = [(hour / 10) as u8, (hour % 10) as u8, 10, (minute / 10) as u8, (minute % 10) as u8];
     let mut pen = INSET * 16;
