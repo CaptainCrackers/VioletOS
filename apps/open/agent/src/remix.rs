@@ -59,6 +59,68 @@ fn slug(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
 }
+
+// A GitHub identifier has no spaces. Preserve each character, especially the
+// unique suffix a person must see before creating a public repository.
+fn name_lines(text: &str, fits: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for ch in text.chars() {
+        line.push(ch);
+        if !fits(&line) && line.len() > ch.len_utf8() {
+            line.pop();
+            lines.push(std::mem::take(&mut line));
+            line.push(ch);
+        }
+    }
+    lines.push(line);
+    lines
+}
+
+fn review_rows(cv: &mut Canvas, f: &Typography, account: &str, destination: &str, repo: &str) {
+    let fields = [
+        ("GitHub account", account),
+        ("Destination repository", destination),
+        ("Visibility", "Public · Anyone can see this"),
+        ("Upstream source", repo),
+    ];
+    let mut size = 16.;
+    loop {
+        let style = fp::Style {
+            size,
+            line: size + 4.,
+            ..fp::t().title
+        };
+        let rows = fields
+            .map(|(caption, value)| (caption, name_lines(value, |s| f.width(style, s) <= 280.)));
+        let lines: usize = rows.iter().map(|(_, values)| values.len()).sum();
+        let extra = (lines - rows.len()) as f32 * style.line;
+        let height = ((392. - extra) / rows.len() as f32).min(82.);
+        if height < style.line + 42. && size > 9. {
+            size -= 1.;
+            continue;
+        }
+        let mut y = 211.;
+        for (caption, values) in rows {
+            let h = height + (values.len() - 1) as f32 * style.line;
+            st::tile(cv, 20., y, 320., h, st::TILE);
+            let pad = (height - style.line - 24.) / 2.;
+            f.label(cv, fp::t().caption, caption, 40., y + pad, st::TILE_INK);
+            for (i, value) in values.iter().enumerate() {
+                f.label(
+                    cv,
+                    style,
+                    value,
+                    40.,
+                    y + pad + 24. + i as f32 * style.line,
+                    st::INK,
+                );
+            }
+            y += h + 8.;
+        }
+        break;
+    }
+}
 fn valid(v: &Value) -> bool {
     let repo = string(v, "repo");
     let commit = string(v, "commit");
@@ -318,7 +380,12 @@ impl Editor {
         }
         let account = string(v, "account");
         let destination = string(v, "destination");
-        if !slug(account) || !slug(destination) || v["visibility"] != "public" || v["ok"] != true {
+        if !slug(account)
+            || account.len() > 39
+            || !slug(destination)
+            || v["visibility"] != "public"
+            || v["ok"] != true
+        {
             self.fail("GitHub unavailable. Check account");
             return;
         }
@@ -469,14 +536,13 @@ impl Editor {
             fp::parts::clip(cv, f, fp::t().title, value, 40., y + 40., 280., st::INK);
         };
         if self.step == Step::Confirm {
-            row(cv, 224., "GitHub account", &self.account);
-            row(
+            review_rows(
                 cv,
-                312.,
-                "Destination",
-                &format!("{}/{}", self.account, self.destination),
+                f,
+                &self.account,
+                &self.destination,
+                string(&self.job, "repo"),
             );
-            row(cv, 400., "Visibility", "Public · Anyone can see this");
         } else {
             row(
                 cv,
@@ -522,7 +588,9 @@ impl Editor {
                 }
             }
         }
-        row(cv, 494., "Upstream source", string(&self.job, "repo"));
+        if self.step != Step::Confirm {
+            row(cv, 494., "Upstream source", string(&self.job, "repo"));
+        }
         st::words(
             cv,
             f,
@@ -532,7 +600,11 @@ impl Editor {
                 string(&self.job, "license")
             ),
             20.,
-            588.,
+            if self.step == Step::Confirm {
+                632.
+            } else {
+                588.
+            },
             320.,
             st::TILE_INK,
         );
@@ -654,6 +726,14 @@ mod tests {
         assert!(out.contains("violet.save('n', 3)"));
         assert!(out.contains(&format!("example/counter/tree/{}", "a".repeat(40))));
         assert_eq!(v, job());
+    }
+
+    #[test]
+    fn review_never_elides_the_fork_suffix() {
+        let repo = format!("{}/{}-violet", "W".repeat(39), "W".repeat(93));
+        let lines = name_lines(&repo, |s| s.len() <= 21);
+        assert!(lines.iter().all(|line| line.len() <= 21));
+        assert_eq!(lines.concat(), repo);
     }
 
     #[test]
