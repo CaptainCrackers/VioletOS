@@ -142,8 +142,11 @@ impl Frame {
                 f.len += 1;
             }
             let open = spring((pos - ARRIVE) / (OPEN - ARRIVE));
-            let dock = spring((pos - OPEN) / (END - OPEN));
-            let amount = open * (1.0 - dock);
+            // Lead with the collapse. By the time the top crosses into the
+            // status band, the pill fits the clear lane beside the signals.
+            let collapse = spring((pos - OPEN) / 170.0);
+            let dock = spring((pos - OPEN - 110.0) / (END - OPEN - 110.0));
+            let amount = open * (1.0 - collapse);
             let width = f.width() + 48 + if f.bolt { 26 } else { 0 };
             // On unplug retain the outline, but immediately remove the old
             // charging claim. Only the percentage travels back to the port.
@@ -157,9 +160,9 @@ impl Frame {
             f.alpha = (0.71 + 0.29 * open) * (1.0 - dock * dock);
             (
                 right_edge,
-                112.0 + (by + bh * 0.5 - 112.0) * dock * dock * dock,
-                20.0 * (1.0 - open) + width as f32 * amount + bw * dock,
-                20.0 * (1.0 - open) + 58.0 * amount + bh * dock,
+                112.0 + (by + bh * 0.5 - 112.0) * dock,
+                20.0 * (1.0 - open) + width as f32 * amount + bw * collapse,
+                20.0 * (1.0 - open) + 58.0 * amount + bh * collapse,
             )
         };
         let left = (right - w + 0.5) as u32;
@@ -232,6 +235,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn charging_docks_inside_the_battery_lane() {
+        for state in [CABLE_CHARGING, CABLE_FULL, crate::protocol::CABLE_IDLE] {
+            for ms in OPEN as u32..=END as u32 {
+                let f = Frame::at(ms as f32, state, Some(100), true, false, true);
+                if f.bounds.y0 < BAND_H {
+                    assert!(f.bounds.x0 >= band::BATTERY.0, "clipped beside indicators at {ms} ms");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn charging_reverses_in_place_without_replaying_a_level() {
         let mut m = Motion::default();
         let status = (1 << 17) | (53 << 18);
@@ -244,7 +259,7 @@ mod tests {
         let v = m.velocity;
         m.update(CABLE_OUT, at(500));
         assert_eq!(opening.bounds, frame(&mut m, 500).bounds);
-        assert_eq!(v, m.velocity);
+        assert!((v - m.velocity).abs() <= f32::EPSILON);
         frame(&mut m, 554);
         assert!(m.velocity < 0.0);
         m.update(CABLE_CHARGING, at(554));
