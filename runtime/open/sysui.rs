@@ -311,6 +311,7 @@ impl CableTouches {
 pub fn needs_a_hand(line: &str, agent: bool) -> bool {
     let mut w = line.split_whitespace();
     match (w.next(), w.next(), w.next()) {
+        (Some("meter"), Some("allow" | "revoke"), _) => true,
         (Some("update"), Some("hand" | "manifest" | "ask" | "keep" | "back"), _) => !agent,
         (Some("set"), Some("agent.cmd"), Some(value)) => value.split_once(':').is_some_and(|(_, verb)| matches!(verb, "offer_accept" | "offer_try")),
         _ => false,

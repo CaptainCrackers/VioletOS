@@ -215,6 +215,7 @@ pub struct Status {
     pub relay_at: String,
     pub cell_available: bool,
     pub cell_enabled: bool,
+    pub meter_allowed: Option<bool>,
     pub cell_probe: bool,
     pub cell_default: bool,
     pub cell_state: String,
