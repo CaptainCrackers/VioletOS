@@ -241,6 +241,7 @@ pub struct Page<'a> {
     pub floor: f32,
     pub text: &'a str,
     pub editor: &'a Editor,
+    pub gestures: &'a violet::editing::Gestures,
     pub selected: Option<Rect>,
     pub typing: bool,
     pub can_send: bool,
@@ -337,7 +338,8 @@ fn draw_foot(cv: &mut Canvas, f: &Typography, top: f32, p: &Page) {
         fp::parts::one_line(cv, f, style, &text.replace(['\r', '\n'], " "), SIDE + FIELD_IN, line_top, room, st::INK);
     }
     if typing {
-        field(top).draw(cv, f, p.editor, text, st::INK);
+        p.gestures
+            .draw(cv, &field(top).layout(f), p.editor, text, 0., st::INK, true);
     }
     send_key(cv, sx, sy, side, p.can_send, p.send_down);
 }

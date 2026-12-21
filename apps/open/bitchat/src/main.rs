@@ -84,6 +84,7 @@ struct App {
     typing: bool,
     text: String,
     editor: Editor,
+    gestures: violet::editing::Gestures,
     hold: Hold,
     /// The original text, never the words after display wrapping.
     selected: Option<(String, Rect)>,
@@ -389,6 +390,7 @@ impl App {
             read_only.handle(e, &mut text, 0, Policy::ReadOnly);
             return;
         }
+        self.gestures.cancel();
         self.editor.handle(e, &mut self.text, LIMIT, Policy::Editable);
         if Action::from_event(e) == Some(Action::SelectAll) { self.show_menu(t); }
     }
@@ -418,7 +420,35 @@ impl App {
         None
     }
 
+    fn edit_frame(&mut self, t: &Typography) -> bool {
+        if !self.studio || !self.typing {
+            return false;
+        }
+        let l = self.field().layout(t);
+        let mut scroll = 0.;
+        let events = self.keys.take_pad();
+        let changed = !events.is_empty();
+        for p in events {
+            self.gestures.pad(&l, &mut self.editor, &self.text, &mut scroll, p);
+        }
+        self.gestures
+            .tick(&l, &mut self.editor, &self.text, &mut scroll, Instant::now())
+            || changed
+    }
+
     fn touch(&mut self, e: &violet::Event, t: &Typography) -> bool {
+        if self.studio && self.typing {
+            let l = self.field().layout(t);
+            let (x, y) = (e.x as f32 / fp::SCALE, e.y as f32 / fp::SCALE);
+            if self.gestures.tracking()
+                || (e.kind == TOUCH_DOWN && l.contains(x, y) && studio::hit(x, y, self.floor()) == studio::Hit::Field)
+            {
+                self.selected = None;
+                self.gestures
+                    .touch(&l, &mut self.editor, &self.text, &mut 0., e.kind, x, y, Instant::now());
+                return true;
+            }
+        }
         match e.kind {
             TOUCH_DOWN => {
                 self.hold.finish();
@@ -557,6 +587,7 @@ impl App {
     fn apply(&mut self, keys: Vec<violet::keyboard::Key>) -> bool {
         let mut any = false;
         for k in keys {
+            self.gestures.cancel();
             any = true;
             if k == violet::keyboard::Key::Go {
                 if self.can_send() {
@@ -686,6 +717,7 @@ impl App {
             floor: self.floor(),
             text: &self.text,
             editor: &self.editor,
+            gestures: &self.gestures,
             selected: self.selected.as_ref().map(|(_, rect)| *rect),
             typing: self.typing,
             can_send: self.can_send(),
@@ -864,6 +896,7 @@ fn main() {
     let (tx, rx) = mpsc::channel();
     let fixed = std::env::var("VIOLET_BITCHAT_FIXTURE").ok().and_then(|p| std::fs::read_to_string(p).ok());
 
+    let _ = violet::enable_multitouch();
     let touches = violet::events().expect("no events");
     let t = tx.clone();
     std::thread::spawn(move || {
@@ -938,6 +971,7 @@ fn main() {
         typing: false,
         text: String::new(),
         editor: Editor::default(),
+        gestures: Default::default(),
         hold: Hold::default(),
         selected: None,
         keyboard: Keyboard::default(),
@@ -947,7 +981,7 @@ fn main() {
         status: String::new(),
         nearby: Vec::new(),
         studio: fp::studio::on(),
-        keys: keyboard::SystemKeyboard::with_action("send"),
+        keys: keyboard::SystemKeyboard::with_action("send").editing(),
         keys_shown: false,
         flow: fp::scroll::Scroller::new(1.0, 0.0),
         pinned: true,
@@ -997,6 +1031,11 @@ fn main() {
         } else {
             Duration::from_secs(1)
         };
+        let wait = app
+            .gestures
+            .waiting()
+            .filter(|_| app.typing)
+            .map_or(wait, |d| wait.min(d));
         let wait = app.hold.wait().map_or(wait, |d| wait.min(d));
         let mut next = match rx.recv_timeout(wait) {
             Ok(i) => Some(i),
@@ -1012,14 +1051,24 @@ fn main() {
                     dirty = true;
                 }
                 Input::Touch(e) if e.kind == LIFECYCLE => {
+                    app.gestures.cancel();
+                    app.keys.cancel_touch();
                     app.hold.finish();
                     app.selected = None;
                     app.finger = None;
                     app.pressed = None;
                     app.send_down = false;
                 }
-                Input::Touch(e) => dirty |= app.touch(&e, &type_),
+                Input::Touch(mut e) => {
+                    if let Some(kind) = app.keys.route(&e) {
+                        e.kind = kind;
+                        dirty |= app.touch(&e, &type_);
+                    }
+                    dirty |= app.edit_frame(&type_);
+                }
                 Input::Focus => {
+                    app.gestures.cancel();
+                    app.keys.cancel_touch();
                     app.hold.finish();
                     app.selected = None;
                     // a setting of Design may have changed while another application was in front
@@ -1059,6 +1108,7 @@ fn main() {
         if app.studio {
             let (keys, redraw) = app.keys.tick();
             dirty |= app.apply(keys) | redraw;
+            dirty |= app.edit_frame(&type_);
             let moving = app.moving();
             app.advance();
             dirty |= moving;

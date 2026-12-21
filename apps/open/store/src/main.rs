@@ -30,6 +30,10 @@ use std::fs;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 use violet::{
+    clipboard::{Editor, Policy},
+    editing::{Gestures, Layout},
+};
+use violet::{
     device,
     faceplate::{
         self as fp, art, interactions,
@@ -506,6 +510,9 @@ struct Store {
     address: String,
     typing: Option<Field>,
     keyboard: Keyboard,
+    editor: Editor,
+    gestures: Gestures,
+    edit_fonts: Typography,
     /// The finger that is down came down on the keyboard.
     on_keys: bool,
     scroll: f32,
@@ -590,7 +597,10 @@ impl Store {
             query: String::new(),
             address: String::new(),
             typing: None,
-            keyboard: Keyboard::with_action("search"),
+            keyboard: Keyboard::with_action("search").editing(),
+            editor: Editor::default(),
+            gestures: Gestures::default(),
+            edit_fonts: Typography::load(),
             on_keys: false,
             scroll: 0.0,
             list: fp::scroll::Scroller::new(1.0, 0.0),
@@ -1394,6 +1404,34 @@ impl Store {
         github::spawn_install(self.worker_tx.clone(), SHEET_KEY.into(), repo, None, None, branch);
     }
 
+    fn advance_editor(&mut self) -> bool {
+        if self.typing != Some(Field::Search) {
+            return false;
+        }
+        let l = Layout::search(&self.edit_fonts, self.field_top() - self.lift());
+        let mut scroll = 0.;
+        for p in self.keyboard.take_pad() {
+            self.gestures.pad(&l, &mut self.editor, &self.query, &mut scroll, p);
+        }
+        self.gestures
+            .tick(&l, &mut self.editor, &self.query, &mut scroll, Instant::now())
+    }
+
+    fn edit_action(&mut self, event: &violet::Event) {
+        if self.typing != Some(Field::Search) {
+            return;
+        }
+        self.gestures.cancel();
+        self.editor.handle(event, &mut self.query, 256, Policy::Editable);
+        self.scroll = 0.;
+        self.list.set(0.);
+        self.mark_build();
+        if event.code == violet::clipboard::Action::SelectAll as u16 {
+            let l = Layout::search(&self.edit_fonts, self.field_top() - self.lift());
+            self.gestures.menu(&l, &self.editor, &self.query, 0.);
+        }
+    }
+
     fn input(&mut self, key: Key) {
         let Some(field) = self.typing else { return };
         if key == Key::Go {
@@ -1405,7 +1443,12 @@ impl Store {
             Field::Search => &mut self.query,
             Field::Address => &mut self.address,
         };
-        if self.keyboard.press(key, text, 256) {
+        self.gestures.cancel();
+        let changed = match field {
+            Field::Search => self.editor.press(&mut self.keyboard, key, text, 256),
+            Field::Address => self.keyboard.press(key, text, 256),
+        };
+        if changed {
             if field == Field::Search {
                 self.scroll = 0.0;
                 self.list.set(0.0);
@@ -1432,13 +1475,17 @@ impl Store {
             Target::Search | Target::Clear => {
                 if target == Target::Clear {
                     self.query.clear();
+                    self.editor.reset("");
+                    self.gestures.cancel();
                     self.scroll = 0.0;
             self.list.set(0.0);
                     self.mark_build();
                 }
                 if self.typing != Some(Field::Search) {
                     self.typing = Some(Field::Search);
-                    self.keyboard = Keyboard::with_action("search");
+                    self.keyboard = Keyboard::with_action("search").editing();
+                    self.editor.reset(&self.query);
+                    self.gestures.cancel();
                 }
             }
             Target::Add => self.show_sheet(),
@@ -1589,13 +1636,28 @@ impl Store {
                 Some(Field::Address) => self.address.clone(),
                 _ => self.query.clone(),
             };
-            for key in self.keyboard.touch(kind, px, py, &context) {
+            let context = if self.typing == Some(Field::Search) {
+                context.get(..self.editor.selection().start).unwrap_or("")
+            } else {
+                &context
+            };
+            let keys = self.keyboard.touch(kind, px, py, context);
+            self.advance_editor();
+            for key in keys {
                 self.input(key);
             }
             return true;
         }
         let (x, y) = (px as f32 / fp::SCALE, py as f32 / fp::SCALE);
         let now = Instant::now();
+        if self.typing == Some(Field::Search) && (self.gestures.tracking() || kind == TOUCH_DOWN) {
+            let l = Layout::search(&self.edit_fonts, self.field_top() - self.lift());
+            if self.gestures.tracking() || (x < studio::X + studio::W - 48. && l.contains(x, y)) {
+                self.gestures
+                    .touch(&l, &mut self.editor, &self.query, &mut 0., kind, x, y, now);
+                return true;
+            }
+        }
         match kind {
             TOUCH_DOWN => {
                 // a quick tap still showing its press is acted on before this touch is taken
@@ -2009,6 +2071,7 @@ impl Store {
             return held;
         }
         let (keys, redraw) = self.keyboard.tick();
+        held |= self.advance_editor();
         let typed = !keys.is_empty();
         for key in keys {
             self.input(key);
@@ -2024,7 +2087,16 @@ impl Store {
         let worker = (self.refreshing || !self.downloading.is_empty()).then_some(Duration::from_millis(60));
         // a press held back in the list, or a quick tap waiting for its flash to be over
         let held = self.held.wait(now);
-        [keys, notice, worker, held].into_iter().flatten().min()
+        [
+            keys,
+            notice,
+            worker,
+            held,
+            self.gestures.waiting().filter(|_| self.typing == Some(Field::Search)),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     // ---------------------------------------------------------------- drawing
@@ -2154,9 +2226,28 @@ impl Store {
             // section") no figure: the name alone, as every first page
         }
         let field = self.field_top() - lift;
-        studio::search(cv, f, field, "Search applications", &self.query);
+        let editing = self.typing == Some(Field::Search);
+        studio::search(
+            cv,
+            f,
+            field,
+            if editing && !self.query.is_empty() {
+                ""
+            } else {
+                "Search applications"
+            },
+            if editing { "" } else { &self.query },
+        );
         if self.typing == Some(Field::Search) {
-            studio::caret(cv, f, field, &self.query);
+            self.gestures.draw(
+                cv,
+                &Layout::search(f, field),
+                &self.editor,
+                &self.query,
+                0.,
+                studio::INK,
+                true,
+            );
         }
         if !self.query.is_empty() {
             studio::clear_disc(cv, field);
@@ -2677,6 +2768,7 @@ impl Store {
 fn main() {
     let mut scr = Screen::open().expect("display");
     let mut cv = scr.canvas();
+    let _ = violet::enable_multitouch();
     let events = violet::events().expect("input");
     let f = Typography::load();
     let old = Fonts::load();
@@ -2759,6 +2851,8 @@ fn main() {
         // handle everything that queued up, then draw once
         while let Some(e) = next {
             if e.kind == device::LIFECYCLE && e.value == device::FOCUS_LOST {
+                app.keyboard.cancel_touch();
+                app.gestures.cancel();
                 app.leave();
                 active = false;
             } else if e.focus_gained() {
@@ -2776,10 +2870,13 @@ fn main() {
                     app.enter();
                     dirty = true;
                 }
-            } else if matches!(e.kind, device::TOUCH_DOWN | device::TOUCH_MOVE | device::TOUCH_UP) {
+            } else if e.kind == device::EDIT && active {
+                app.edit_action(&e);
+                dirty = true;
+            } else if let Some(kind) = app.keyboard.route(&e) {
                 if active {
                     app.stamp = e.t_us;
-                    dirty |= app.touch(e.kind, e.x, e.y);
+                    dirty |= app.touch(kind, e.x, e.y);
                 }
             } else if let Some(key) = keyboard::from_event(&e) {
                 if active && app.typing.is_some() {

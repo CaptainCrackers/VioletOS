@@ -20,7 +20,7 @@ use violet::faceplate::{
     Style, Typography,
 };
 use violet::{
-    clipboard::{Action, Editor, Field, Hold, Policy},
+    clipboard::{Editor, Policy},
     device,
     keyboard::{self, Key, Keyboard},
     Canvas, Fonts, Rect, Screen,
@@ -232,48 +232,6 @@ fn baseline(fonts: &Typography, style: Style) -> f32 {
     foot as f32 / fp::SCALE - top
 }
 
-/// Break a text into lines no wider than `width`, as a field that is typed in does: every
-/// character is kept (spaces too, so the caret moves with each one), a line breaks after a
-/// space, spaces at the end of a line hang over, and a word wider than a line breaks inside.
-/// Returns the byte range of each line.
-fn lay(fonts: &Typography, style: Style, text: &str, width: f32) -> Vec<(usize, usize)> {
-    let mut lines = Vec::new();
-    let mut base = 0;
-    for para in text.split('\n') {
-        let (mut start, mut at) = (0, 0);
-        while at < para.len() {
-            let rest = &para[at..];
-            let word = rest.find(' ').unwrap_or(rest.len());
-            let spaces = rest[word..].len() - rest[word..].trim_start_matches(' ').len();
-            let end = at + word;
-            if start < at && fonts.width(style, &para[start..end]) > width {
-                lines.push((base + start, base + at));
-                start = at;
-            }
-            // Avoid measuring the entire remaining URL on each wrap of a large paste.
-            while end - start > 128 || fonts.width(style, &para[start..end]) > width {
-                let mut cut = start;
-                for (offset, ch) in para[start..end].char_indices() {
-                    let next = start + offset + ch.len_utf8();
-                    if cut > start && fonts.width(style, &para[start..next]) > width {
-                        break;
-                    }
-                    cut = next;
-                }
-                if cut >= end {
-                    break;
-                }
-                lines.push((base + start, base + cut));
-                start = cut;
-            }
-            at = end + spaces;
-        }
-        lines.push((base + start, base + para.len()));
-        base += para.len() + 1;
-    }
-    lines
-}
-
 /// Cut one corner of a rectangle round again, in the ground's tone: what moves inside a
 /// swiped row is cut by the row's own rounded rectangle (a canvas clips to straight edges).
 fn round_corner(cv: &mut Canvas, r: Rect, right: bool, bottom: bool) {
@@ -398,7 +356,9 @@ struct Notes {
     typing: bool,
     keys: Keyboard,
     editor: Editor,
-    hold: Hold,
+    gestures: Gestures,
+    preview: bool,
+    peek: Option<(usize, Instant)>,
     /// The finger that is down came down on the keyboard.
     on_keys: bool,
     /// How far the list is scrolled, and how far the note in hand.
@@ -444,9 +404,11 @@ impl Notes {
             page: Page::List,
             search: String::new(),
             typing: false,
-            keys: Keyboard::with_action("search"),
+            keys: Keyboard::with_action("search").editing(),
             editor: Editor::default(),
-            hold: Hold::default(),
+            gestures: Gestures::default(),
+            preview: false,
+            peek: None,
             on_keys: false,
             scroll: 0.0,
             text_scroll: 0.0,
@@ -667,24 +629,45 @@ impl Notes {
         let studio = studio_on();
         if studio {
             fp::studio::page(cv);
-            self.fonts.label_mid(cv, studio::name_style(), "Notes", 0.0, W, studio::NAME_TOP, studio::INK);
-            let hint = if self.search.is_empty() { "Search notes" } else { "" };
-            studio::search(cv, &self.fonts, at.search, hint, if typing { "" } else { &self.search });
+            self.fonts
+                .label_mid(cv, studio::name_style(), "Notes", 0.0, W, studio::NAME_TOP, studio::INK);
+            studio::search(
+                cv,
+                &self.fonts,
+                at.search,
+                if typing && !self.search.is_empty() {
+                    ""
+                } else {
+                    "Search notes"
+                },
+                if typing { "" } else { &self.search },
+            );
             if typing {
-                self.search_field().draw(cv, &self.fonts, &self.editor, &self.search, studio::INK);
+                self.gestures.draw(
+                    cv,
+                    &Layout::search(&self.fonts, at.search),
+                    &self.editor,
+                    &self.search,
+                    0.,
+                    studio::INK,
+                    true,
+                );
             }
             if !self.search.is_empty() {
                 studio::clear_disc(cv, at.search);
             }
         } else {
             parts::title(cv, &self.fonts, "Notes", false);
-            parts::search(cv, &self.fonts, layout::MARGIN, at.search, FULL, "Search notes", &self.search, false);
-            if typing {
-                if !self.search.is_empty() {
-                    cv.fill(fp::bounds(layout::MARGIN + space::S16, at.search, FULL - space::S16 - size::CONTROL_MD, field_h()), parts::field_tone());
-                }
-                self.search_field().draw(cv, &self.fonts, &self.editor, &self.search, fp::b().ink_1);
-            }
+            parts::search(
+                cv,
+                &self.fonts,
+                layout::MARGIN,
+                at.search,
+                FULL,
+                "Search notes",
+                &self.search,
+                typing,
+            );
         }
         let (top, foot) = at.window;
         let window = fp::bounds(layout::MARGIN, top, FULL, foot - top);
@@ -774,130 +757,97 @@ impl Notes {
         };
     }
 
-    fn search_field(&self) -> Field {
-        let y = self.frame(self.typing).search;
-        if studio_on() {
-            Field::new(fp::studio::text_style(), studio::X + 46.0, y + 17.0, studio::W - 92.0)
-        } else {
-            let style = fp::t().label;
-            Field::new(style, layout::MARGIN + space::S16, y + (field_h() - style.line) / 2.0,
-                       FULL - space::S16 - size::CONTROL_MD)
+    fn layout<'a>(fonts: &'a Typography, lines: &'a [(usize, usize)], up: f32, preview: bool) -> Layout<'a> {
+        let (_, top, bottom) = page(up);
+        Layout {
+            fonts,
+            lines,
+            left: layout::INSET,
+            top,
+            bottom,
+            width: W - 2. * layout::INSET,
+            style: fp::t().heading,
+            policy: if preview { Policy::ReadOnly } else { Policy::Editable },
         }
-    }
-
-    fn caret_row(&self) -> usize {
-        self.lines.partition_point(|&(start, _)| start <= self.editor.caret()).saturating_sub(1)
     }
 
     fn follow_caret(&mut self) {
-        let (_, top, foot) = page(self.up());
-        let line = fp::t().heading.line;
-        let y = self.caret_row() as f32 * line;
-        self.text_scroll = self.text_scroll.min(y).max(y + line - (foot - top)).clamp(0.0, self.most_text_scroll());
+        Self::layout(
+            &self.fonts,
+            &self.lines,
+            if self.typing { 1. } else { self.up() },
+            self.preview,
+        )
+        .reveal(self.gestures.caret(&self.editor), &mut self.text_scroll);
         self.flow.set(self.text_scroll);
-        self.drawn_foot = None;
     }
 
-    fn hit_text(&self, x: f32, y: f32) -> usize {
-        match self.page {
-            Page::List => self.search_field().hit(&self.fonts, &self.editor, &self.search, x),
-            Page::Edit(i) => {
-                let text = &self.book.notes[i].2;
-                let style = fp::t().heading;
-                let row = ((y + fp::snap(self.text_scroll) - page(self.up()).1) / style.line).floor() as usize;
-                let Some(&(start, end)) = self.lines.get(row) else { return text.len() };
-                let field = Field::new(style, layout::INSET, 0.0, W - layout::INSET * 2.0);
-                start + field.nearest(&self.fonts, &text[start..end], x - layout::INSET)
+    fn edit_parts(&mut self) -> (Layout<'_>, &str, &mut Gestures, &mut Editor, &mut f32) {
+        let (layout, text) = match self.page {
+            Page::List => (
+                Layout::search(&self.fonts, self.frame(self.typing).search),
+                &self.search,
+            ),
+            Page::Edit(i) => (
+                Self::layout(&self.fonts, &self.lines, self.up(), self.preview),
+                &self.book.notes[i].2,
+            ),
+        };
+        (
+            layout,
+            text,
+            &mut self.gestures,
+            &mut self.editor,
+            &mut self.text_scroll,
+        )
+    }
+
+    fn pad(&mut self) {
+        for event in self.keys.take_pad() {
+            let (layout, text, g, e, scroll) = self.edit_parts();
+            g.pad(&layout, e, text, scroll, event);
+            if let Page::Edit(_) = self.page {
+                self.flow.set(self.text_scroll);
             }
         }
     }
 
-    /// Both painting and anchoring use the visible portion of each selected line.
-    fn mark(&self, text: &str, row: usize, y: f32) -> Option<Rect> {
-        let (start, end) = self.lines[row];
-        let selection = self.editor.selection();
-        let style = fp::t().heading;
-        let at = |byte: usize| {
-            let prefix = text.get(start..byte.clamp(start, end)).unwrap_or("");
-            (layout::INSET + self.fonts.width(style, prefix)).min(W - layout::INSET)
-        };
-        if selection.is_empty() {
-            return (row == self.caret_row()).then(|| fp::bounds(at(selection.start), y, 1.5, style.line));
+    fn edit_action(&mut self, event: &violet::Event) {
+        if self.pane.is_some() || (!self.typing && !self.preview) {
+            return;
         }
-        let next = self.lines.get(row + 1).map_or(end, |next| next.0);
-        if selection.start >= next || selection.end <= start {
-            return None;
-        }
-        let left = at(selection.start);
-        let right = at(selection.end) + if selection.end > end && next > end { 5.0 } else { 0.0 };
-        Some(fp::bounds(left, y, (right - left).max(1.5), style.line))
-    }
-
-    fn show_menu(&mut self) {
-        let (text, anchor) = match self.page {
-            Page::List => (&self.search, self.search_field().anchor(&self.fonts, &self.editor, &self.search)),
-            Page::Edit(i) => {
-                let text = &self.book.notes[i].2;
-                let (_, top, foot) = page(self.up());
-                let clip = fp::bounds(0.0, top, W, foot - top);
-                let line = fp::t().heading.line;
-                let first = (self.text_scroll / line).floor() as usize;
-                let mut bounds = Rect::new(0, 0, 0, 0);
-                for row in first..self.lines.len() {
-                    let y = top + row as f32 * line - fp::snap(self.text_scroll);
-                    if y >= foot { break; }
-                    if let Some(rect) = self.mark(text, row, y) {
-                        bounds = bounds.union(rect.intersect(clip));
-                    }
-                }
-                (text, bounds)
-            }
-        };
-        if !anchor.is_empty() {
-            self.editor.menu(text, Policy::Editable, anchor);
-        }
-    }
-
-    fn hold_text(&mut self, x: f32, y: f32) {
-        self.drawn_foot = None;
-        let pos = self.hit_text(x, y);
-        let text = match self.page {
-            Page::List => &self.search,
-            Page::Edit(i) => &self.book.notes[i].2,
-        };
-        self.typing = true;
-        if !self.editor.selection().contains(&pos) {
-            self.editor.word(text, pos);
-        }
-        self.show_menu();
-    }
-
-    fn note_changed(&mut self, i: usize) {
-        self.book.notes[i].1 = violet::time::now_utc();
-        self.save();
-        self.relay();
-        self.follow_caret();
-    }
-
-    fn edit_action(&mut self, e: &violet::Event) {
-        if !self.typing || self.pane.is_some() { return; }
+        self.gestures.cancel();
         match self.page {
             Page::Edit(i) => {
-                let text = &mut self.book.notes[i].2;
-                let before = text.clone();
-                self.editor.handle(e, text, NOTE_MAX, Policy::Editable);
-                if before != *text {
-                    self.note_changed(i);
-                } else {
+                let note = &mut self.book.notes[i];
+                let before = note.2.clone();
+                self.editor.handle(
+                    event,
+                    &mut note.2,
+                    NOTE_MAX,
+                    if self.preview {
+                        Policy::ReadOnly
+                    } else {
+                        Policy::Editable
+                    },
+                );
+                if before != note.2 {
+                    note.1 = violet::time::now_utc();
+                    self.save();
+                    self.relay();
                     self.follow_caret();
                 }
             }
             Page::List => {
-                self.editor.handle(e, &mut self.search, SEARCH_MAX, Policy::Editable);
-                self.scroll = 0.0;
+                self.editor
+                    .handle(event, &mut self.search, SEARCH_MAX, Policy::Editable);
+                self.scroll = 0.;
             }
         }
-        if Action::from_event(e) == Some(Action::SelectAll) { self.show_menu(); }
+        if event.code == violet::clipboard::Action::SelectAll as u16 {
+            let (layout, text, g, e, scroll) = self.edit_parts();
+            g.menu(&layout, e, text, *scroll);
+        }
     }
 
     fn draw_note(&self, cv: &mut Canvas, i: usize, typing: bool) {
@@ -915,29 +865,22 @@ impl Notes {
         if text.is_empty() {
             f.label(cv, heading, "Write", layout::INSET, top, fp::g().ink_4);
         }
-
-        // the text stands at its offset on whole device pixels, its lines moved with it
-        let off = fp::snap(self.text_scroll);
-        cv.shifted(-fp::px(off), |cv| {
-            for (n, &(from, to)) in self.lines.iter().enumerate() {
-                let line = top + n as f32 * heading.line - off;
-                let shown = &text[from.min(text.len())..to.min(text.len())];
-                if line + heading.line > top && line < foot {
-                    if typing {
-                        if let Some(rect) = self.mark(text, n, line) {
-                            let ink = if studio_on() { studio::INK } else { fp::g().accent };
-                            if self.editor.selection().is_empty() {
-                                cv.fill(rect, ink);
-                            } else {
-                                cv.round_rect_alpha(rect, 3.0, ink, 0.17);
-                            }
-                        }
-                    }
-                    f.label(cv, heading, shown, layout::INSET, line, fp::g().ink_1);
-                }
-            }
-        });
         cv.set_clip(clip);
+        let l = Self::layout(
+            f,
+            &self.lines,
+            if typing || self.keys.moving() { self.up() } else { 0. },
+            self.preview,
+        );
+        self.gestures.draw(
+            cv,
+            &l,
+            &self.editor,
+            text,
+            fp::snap(self.text_scroll),
+            fp::g().ink_1,
+            typing,
+        );
     }
 
     // ------------------------------------------------------------ the notice
@@ -1072,13 +1015,16 @@ impl Notes {
     /// Open a note: it arrives from the right; the keyboard comes once it is there.
     fn open(&mut self, i: usize) {
         self.page = Page::Edit(i);
-        self.editor.reset(&self.book.notes[i].2);
         self.typing = false;
         self.pressed = None;
         self.text_scroll = 0.0;
         self.swipe.clear();
         self.swiped = None;
-        self.keys = Keyboard::with_action("return");
+        self.keys = Keyboard::with_action("return").editing();
+        self.gestures.cancel();
+        self.editor.reset(&self.book.notes[i].2);
+        self.preview = false;
+        self.peek = None;
         self.relay();
         let mut shot = self.spare.take().unwrap_or_else(|| Canvas::new(violet::W, violet::H));
         self.shot_into(&mut shot, i, false);
@@ -1110,11 +1056,13 @@ impl Notes {
         }
         self.save();
         self.page = Page::List;
+        self.gestures.cancel();
         self.editor.reset(&self.search);
+        self.preview = false;
         self.typing = false;
         self.pressed = None;
         self.text_scroll = 0.0;
-        self.keys = Keyboard::with_action("search");
+        self.keys = Keyboard::with_action("search").editing();
         self.relay();
         self.scroll = self.scroll.min(self.most_scroll());
         self.pane = Some(pane);
@@ -1157,7 +1105,7 @@ impl Notes {
             if let Some(pane) = self.pane.take() {
                 self.spare = Some(pane.shot);
             }
-            if way == Way::In {
+            if way == Way::In && !self.preview {
                 // the field takes the caret and the keyboard comes up
                 self.typing = true;
                 self.follow_caret();
@@ -1172,15 +1120,6 @@ impl Notes {
         }
         if self.keys.moving() {
             self.keys.advance(now);
-            if self.typing && matches!(self.page, Page::Edit(_)) && self.down.is_none() {
-                let (old, foot) = (self.text_scroll, self.drawn_foot);
-                self.follow_caret();
-                if old == self.text_scroll { self.drawn_foot = foot; }
-            }
-            dirty = true;
-        }
-        if let Some((px, py)) = self.hold.take() {
-            self.hold_text(px as f32 / fp::SCALE, py as f32 / fp::SCALE);
             dirty = true;
         }
         if let Some(notice) = self.notice.as_mut() {
@@ -1197,9 +1136,28 @@ impl Notes {
                 dirty = true;
             }
         }
+        if let Some((i, until)) = self.peek {
+            if now >= until {
+                self.down = None;
+                self.open(i);
+                self.preview = true;
+                fp::feel::haptic("tick");
+                dirty = true;
+            }
+        }
+        if self.gestures.waiting().is_some() {
+            let (l, text, g, e, scroll) = self.edit_parts();
+            dirty |= g.tick(&l, e, text, scroll, now);
+            if self.gestures.dragging() {
+                self.down = None;
+                self.pressed = None;
+                self.flow.set(self.text_scroll);
+            }
+        }
         if self.typing {
             let (keys, redraw) = self.keys.tick();
             dirty |= redraw || !keys.is_empty();
+            self.pad();
             for key in keys {
                 self.input(key);
             }
@@ -1223,23 +1181,48 @@ impl Notes {
             return Some(Duration::ZERO);
         }
         let now = Instant::now();
-        let notice = self.notice.as_ref().filter(|n| !n.leaving).map(|n| (n.since + NOTICE).saturating_duration_since(now));
-        let keys = self.keys.next_tick().filter(|_| self.typing).map(|at| at.saturating_duration_since(now));
-        [notice, keys, self.hold.wait()].into_iter().flatten().min()
+        let notice = self
+            .notice
+            .as_ref()
+            .filter(|n| !n.leaving)
+            .map(|n| (n.since + NOTICE).saturating_duration_since(now));
+        let keys = self
+            .keys
+            .next_tick()
+            .filter(|_| self.typing)
+            .map(|at| at.saturating_duration_since(now));
+        [
+            notice,
+            keys,
+            self.gestures.waiting(),
+            self.peek.map(|(_, t)| t.saturating_duration_since(now)),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     // ------------------------------------------------------------ keys
 
     fn input(&mut self, k: Key) {
+        if self.preview {
+            return;
+        }
+        self.gestures.cancel();
         match self.page {
             Page::Edit(i) => {
-                let text = &mut self.book.notes[i].2;
-                let changed = if k == Key::Go {
-                    self.editor.replace(text, "\n", NOTE_MAX)
-                } else {
-                    self.editor.press(&mut self.keys, k, text, NOTE_MAX)
-                };
-                if changed { self.note_changed(i); }
+                let note = &mut self.book.notes[i];
+                if k == Key::Go {
+                    if !self.editor.replace(&mut note.2, "\n", NOTE_MAX) {
+                        return;
+                    }
+                } else if !self.editor.press(&mut self.keys, k, &mut note.2, NOTE_MAX) {
+                    return;
+                }
+                note.1 = violet::time::now_utc();
+                self.save();
+                self.relay();
+                self.follow_caret();
             }
             Page::List => {
                 if k == Key::Go {
@@ -1290,14 +1273,12 @@ impl Notes {
                     let clear = if studio_on() { x >= studio::X + studio::W - 48.0 } else { parts::search_clear_hit(x, layout::MARGIN, FULL) };
                     if !self.search.is_empty() && clear {
                         self.search.clear();
-                        self.editor.reset("");
-                    } else {
-                        let p = self.hit_text(x, y);
-                        self.editor.select(&self.search, p..p);
                     }
                     if !self.typing {
-                        self.keys = Keyboard::with_action("search");
+                        self.keys = Keyboard::with_action("search").editing();
                     }
+                    self.editor.reset(&self.search);
+                    self.gestures.cancel();
                     self.typing = true;
                 } else {
                     // a touch beside the field takes the caret out of it
@@ -1307,12 +1288,7 @@ impl Notes {
             }
             // a touch on the note puts the caret in it
             None => {
-                if let Page::Edit(i) = self.page {
-                    if y >= page(self.up()).1 {
-                        let p = self.hit_text(x, y);
-                        self.editor.select(&self.book.notes[i].2, p..p);
-                    }
-                }
+                self.preview = false;
                 self.typing = true;
                 self.follow_caret();
             }
@@ -1328,16 +1304,7 @@ impl Notes {
         // left edge (a tenth of the width, 36 px: fp::back::edge), catches it where it is; the
         // finger then carries it, and lets it go with its own speed. (Only a note arriving or coming back: one leaving is the list's.)
         let stamp = fp::scroll::stamp(self.stamp, Instant::now());
-        if kind == TOUCH_MOVE {
-            self.hold.moved(px, py);
-        } else if kind == TOUCH_UP && self.hold.finish() {
-            self.down = None;
-            self.pressed = None;
-            self.flow.cancel(Instant::now());
-            return true;
-        }
         if kind == TOUCH_DOWN {
-            self.hold.finish();
             self.spare_ready = false;
             let (x, y) = (px as f32 / fp::SCALE, py as f32 / fp::SCALE);
             if let (Some(pane), Page::Edit(_)) = (self.pane.as_mut(), self.page) {
@@ -1353,6 +1320,9 @@ impl Notes {
                 }
             }
         }
+        if kind == TOUCH_UP {
+            self.peek = None;
+        }
         if !self.typing {
             self.on_keys = false;
         }
@@ -1363,15 +1333,44 @@ impl Notes {
                 Page::Edit(i) => self.book.notes[i].2.clone(),
                 Page::List => self.search.clone(),
             };
-            for key in self.keys.touch(kind, px, py, &context) {
+            let prefix = context.get(..self.editor.selection().start).unwrap_or("");
+            let keys = self.keys.touch(kind, px, py, prefix);
+            self.pad();
+            for key in keys {
                 self.input(key);
             }
             return true;
         }
         let (x, y) = (px as f32 / fp::SCALE, py as f32 / fp::SCALE);
+        let field = match self.page {
+            Page::Edit(_) => x >= layout::INSET || !self.editor.selection().is_empty(),
+            Page::List => self.typing && studio_on() && x < studio::X + studio::W - 48.,
+        };
+        if self.pane.is_none() && (self.gestures.tracking() || (kind == TOUCH_DOWN && field && !self.flow.moving())) {
+            let (l, text, g, e, scroll) = self.edit_parts();
+            if g.touch(&l, e, text, scroll, kind, x, y, Instant::now()) {
+                self.down = None;
+                self.pressed = None;
+                if let Page::Edit(_) = self.page {
+                    self.flow.set(self.text_scroll);
+                    if self.preview && kind == TOUCH_UP && self.editor.selection().is_empty() {
+                        self.preview = false;
+                        self.typing = true;
+                        self.follow_caret();
+                    }
+                }
+                return true;
+            }
+        }
         match kind {
             TOUCH_DOWN => {
                 self.pressed = self.press_at(x, y);
+                self.peek = match self.pressed {
+                    Some(Press::Bar(i)) if !self.flow.moving() => {
+                        Some((i, Instant::now() + Duration::from_millis(480)))
+                    }
+                    _ => None,
+                };
                 let edge = matches!(self.page, Page::Edit(_)) && x < fp::back::edge() && y >= TOP;
                 let scroll = if self.page == Page::List { self.scroll } else { self.text_scroll };
                 // a list that is still moving is caught where it is; that touch presses nothing
@@ -1386,19 +1385,6 @@ impl Notes {
                     self.pressed = None;
                     self.swiped = None;
                     return true;
-                }
-                if self.pane.is_none() && self.pressed.is_none() {
-                    let within = match self.page {
-                        Page::Edit(_) => {
-                            let (_, top, foot) = page(self.up());
-                            y >= top && y < foot
-                        }
-                        Page::List => {
-                            let top = self.frame(self.typing).search;
-                            y >= top && y < top + field_h() && x < W - 48.0
-                        }
-                    };
-                    if within { self.hold.begin(px, py); }
                 }
                 // New note (strong) and the square keys of a note are felt as they go down
                 if let Some(feel) = key_feel(self.pressed) {
@@ -1427,6 +1413,7 @@ impl Notes {
                 let (dx, dy) = (x - down.x, y - down.y);
                 if !down.moved && dx.hypot(dy) > gesture::SLOP {
                     down.moved = true;
+                    self.peek = None;
                     self.pressed = None;
                 }
                 let (moved, edge, scrolling, began, from) = (down.moved, down.edge, down.scrolling, down.y, down.scroll);
@@ -1528,7 +1515,9 @@ impl Notes {
 
     /// The application left the front in the middle of something: let go of it.
     fn let_go(&mut self) {
-        self.hold.finish();
+        self.keys.cancel_touch();
+        self.gestures.cancel();
+        self.peek = None;
         self.down = None;
         self.pressed = None;
         // (a key held as it went is at rest when the screen is seen again, not springing up)
@@ -1549,6 +1538,7 @@ impl Notes {
 fn main() {
     let mut screen = Screen::open().expect("display");
     let mut cv = screen.canvas();
+    let _ = violet::enable_multitouch();
     let input = violet::events().expect("input");
     let mut notes = match Book::load(BASE) {
         Ok(book) => Notes::new(book, BASE),
@@ -1599,12 +1589,12 @@ fn main() {
                     }
                     dirty = true;
                 }
-            } else if matches!(e.kind, device::TOUCH_DOWN | device::TOUCH_MOVE | device::TOUCH_UP) {
-                notes.stamp = e.t_us;
-                dirty |= notes.touch(e.kind, e.x, e.y);
             } else if e.kind == device::EDIT {
                 notes.edit_action(&e);
                 dirty = true;
+            } else if let Some(kind) = notes.keys.route(&e) {
+                notes.stamp = e.t_us;
+                dirty |= notes.touch(kind, e.x, e.y);
             } else if let Some(k) = keyboard::from_event(&e) {
                 if notes.typing {
                     notes.input(k);
@@ -1678,30 +1668,6 @@ mod tests {
     }
 
     #[test]
-    fn holding_an_empty_note_then_the_pasted_link_anchors_the_menu_to_the_text() {
-        let _look = dressed(&[("form", "studio")]);
-        let mut fresh = fresh("hold");
-        let n = &mut fresh.0;
-        n.write_new();
-        n.pane = None;
-        n.typing = true;
-        let Page::Edit(i) = n.page else { panic!() };
-        let top = page(n.up()).1;
-        n.hold_text(layout::INSET + 4.0, top + 5.0);
-        assert_eq!(n.editor.selection(), 0..0);
-        assert!(!n.mark("", 0, top).unwrap().is_empty());
-        let url = "https://example.com/";
-        assert!(n.editor.replace(&mut n.book.notes[i].2, url, NOTE_MAX));
-        n.note_changed(i);
-        assert_eq!(n.editor.caret(), url.len());
-        n.input(Key::Typed('a'));
-        n.hold_text(layout::INSET + 4.0, top + 5.0);
-        assert_eq!(n.editor.selection(), 0..(url.len() + 1));
-        let rect = n.mark(&n.book.notes[i].2, 0, top).unwrap();
-        assert!(rect.width() > 24 && rect.y0 == fp::px(top));
-    }
-
-    #[test]
     fn multiline_insert_replacement_and_undo_keep_caret_and_saved_bytes_together() {
         let _look = dressed(&[]);
         let mut fresh = fresh("clipboard");
@@ -1712,11 +1678,18 @@ mod tests {
         let Page::Edit(i) = n.page else { panic!() };
         let sample = "Café 🐝\nhttps://example.org/a?q=b#test\nfin";
         assert!(n.editor.replace(&mut n.book.notes[i].2, sample, NOTE_MAX));
-        n.note_changed(i);
+        n.relay();
+        n.follow_caret();
         let row = n.lines.len() - 1;
-        assert_eq!(n.caret_row(), row);
+        assert_eq!(n.lines[row].1, n.editor.caret());
         let (_, top, _) = page(n.up());
-        n.tap(None, layout::INSET, top + row as f32 * fp::t().heading.line + 1.0);
+        for k in [device::TOUCH_DOWN, device::TOUCH_UP] {
+            n.touch(
+                k,
+                fp::px(layout::INSET),
+                fp::px(top + row as f32 * fp::t().heading.line + 1.0),
+            );
+        }
         let pos = sample.find("fin").unwrap();
         assert_eq!(n.editor.caret(), pos);
         n.input(Key::Typed('✨'));
@@ -1726,11 +1699,43 @@ mod tests {
         n.editor.select(&full, pos..full.len());
         n.input(Key::Typed('à'));
         assert_eq!(n.book.notes[i].2, sample.replace("fin", "à"));
-        n.edit_action(&violet::Event { t_us: 0, kind: device::EDIT, code: Action::Undo as u16, x: 0, y: 0, value: 0 });
+        n.edit_action(&violet::Event {
+            t_us: 0,
+            kind: device::EDIT,
+            code: violet::clipboard::Action::Undo as u16,
+            x: 0,
+            y: 0,
+            value: 0,
+        });
         assert_eq!(n.editor.selection(), pos..full.len());
         assert_eq!(Book::load(&n.base).unwrap().notes[i].2, full);
         n.close(0.0);
         assert!(!n.editor.undo(&mut n.search));
+    }
+
+    #[test]
+    fn holding_an_empty_note_then_selecting_text_keeps_the_anchor_in_the_note() {
+        let _look = dressed(&[("form", "studio")]);
+        let mut fresh = fresh("hold");
+        let n = &mut fresh.0;
+        n.write_new();
+        n.pane = None;
+        n.typing = true;
+        let Page::Edit(i) = n.page else { panic!() };
+        let (_, top, _) = page(n.up());
+        let x = fp::px(layout::INSET + 19.);
+        n.touch(device::TOUCH_DOWN, x, fp::px(top + 8.));
+        let (l, text, g, e, scroll) = n.edit_parts();
+        assert!(g.tick(&l, e, text, scroll, Instant::now() + Duration::from_secs(1)));
+        assert!(g.dragging() && e.selection().is_empty());
+        n.touch(device::TOUCH_UP, x, fp::px(top + 8.));
+        assert!(n.editor.replace(&mut n.book.notes[i].2, "garden flowers", NOTE_MAX));
+        n.relay();
+        for _ in 0..2 {
+            n.touch(device::TOUCH_DOWN, x, fp::px(top + 8.));
+            n.touch(device::TOUCH_UP, x, fp::px(top + 8.));
+        }
+        assert_eq!(n.editor.selection(), 0..6);
     }
 
     #[test]
