@@ -2489,7 +2489,9 @@ static void wire(void) {
     // Raw PCM from open apps: a header page and a 16-page ring, at 0x09300000
     // in Audio and 0x09100000 in the Open Runtime, then an 8-page ring of
     // microphone samples for /dev/violet/mic.
-    for (unsigned i = 0; i < 25; i++) {
+    // On AArch64 the last four pages relay the selected output to the
+    // Bluetooth service through the Open Runtime's existing IPC window.
+    for (unsigned i = 0; i < (VM_AARCH64 ? 29 : 25); i++) {
       unsigned frame = create(ram, seL4_ARM_SmallPageObject);
       map_shared(frame, &procs[AUDIO].task, 0x09300000 + i * PAGE, seL4_AllRights);
       if (procs[OPEN_RT].task.pd)

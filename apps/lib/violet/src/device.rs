@@ -198,6 +198,22 @@ pub const POINTER: u16 = 9;
 pub const MT_DOWN: u16 = 10;
 pub const MT_MOVE: u16 = 11;
 pub const MT_UP: u16 = 12;
+/// Media events go to a player that has opted in on its audio descriptor.
+pub const MEDIA: u16 = 13;
+pub const MEDIA_LOST: u16 = 0;
+pub const MEDIA_VOLUME: u16 = 1;
+pub const MEDIA_OUTPUT: u16 = 2;
+pub const MEDIA_PLAY: u16 = 0x44;
+pub const MEDIA_PAUSE: u16 = 0x46;
+pub const MEDIA_NEXT: u16 = 0x4b;
+pub const MEDIA_PREVIOUS: u16 = 0x4c;
+
+/// Register with zero. On a deliberate resume pass MEDIA_LOST's value.
+/// A stale token cannot restart playback after a second interruption.
+pub fn media_controls(file: &File, token: i32) -> bool {
+    use std::os::fd::AsRawFd;
+    unsafe { libc::ioctl(file.as_raw_fd(), 0x5611, token as usize) == 0 }
+}
 /// KEY_DOWN codes of a Bluetooth keyboard: KEY_HID | its HID usage.
 pub const KEY_HID: u16 = 0x100;
 pub const KEY_ENTER: u16 = KEY_HID | 0x28;

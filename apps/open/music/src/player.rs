@@ -25,6 +25,8 @@ pub struct Player {
     pub playing_id: Option<String>,
     frames: Arc<AtomicI64>,
     pub paused: Arc<AtomicBool>,
+    /// Only a new play request may acknowledge the last lost output.
+    interrupted: Option<i32>,
     seek_ms: Arc<AtomicI64>,
     pub failure: Arc<Mutex<String>>,
     bands: Arc<[AtomicU32; BANDS]>,
@@ -39,12 +41,14 @@ impl Player {
             .write(true)
             .custom_flags(VIOLET_AUDIO_NONBLOCK)
             .open("/dev/violet/audio")?;
+        let _ = violet::device::media_controls(&audio, 0);
         let (_, finished) = mpsc::channel();
         Ok(Player {
             audio: Arc::new(Mutex::new(audio)),
             playing_id: None,
             frames: Arc::new(AtomicI64::new(0)),
             paused: Arc::new(AtomicBool::new(false)),
+            interrupted: None,
             seek_ms: Arc::new(AtomicI64::new(-1)),
             failure: Arc::new(Mutex::new(String::new())),
             bands: Arc::new(Default::default()),
@@ -52,6 +56,28 @@ impl Player {
             stop: None,
             finished,
         })
+    }
+
+    pub fn interrupt(&mut self, token: i32) {
+        self.paused.store(true, Relaxed);
+        self.interrupted = Some(token);
+    }
+
+    pub fn allow_play(&mut self) {
+        if let Some(token) = self.interrupted {
+            if violet::device::media_controls(&self.audio.lock().unwrap(), token) {
+                self.interrupted = None;
+            }
+        }
+    }
+
+    pub fn toggle(&mut self) {
+        if self.paused.load(Relaxed) {
+            self.allow_play();
+            self.paused.store(self.interrupted.is_some(), Relaxed);
+        } else {
+            self.paused.store(true, Relaxed);
+        }
     }
 
     pub fn stop(&mut self) {
@@ -68,7 +94,7 @@ impl Player {
         self.playing_id = Some(id.clone());
         self.frames = Arc::new(AtomicI64::new(0));
         self.seek_ms = Arc::new(AtomicI64::new(-1));
-        self.paused = Arc::new(AtomicBool::new(false));
+        self.paused = Arc::new(AtomicBool::new(self.interrupted.is_some()));
         self.failure = Arc::new(Mutex::new(String::new()));
         self.bands = Arc::new(Default::default());
         self.level = Arc::default();

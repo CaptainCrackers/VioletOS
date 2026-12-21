@@ -17,6 +17,14 @@ The service synthesizes the built-in sounds at 48 kHz ([synth.rs](synth.rs)) and
 
 Audio is component 22, beside USB Diagnostics (21), so existing app and service IDs keep their values. It is optional: without it, Runtime reports `OFFLINE` for both keys.
 
+## Bluetooth playback
+
+On AArch64, Settings selects the local output (which follows the jack) or an encrypted A2DP stream. Music's output pill opens the same picker. An acknowledged AVDTP Start makes the headset eligible. The Audio service stops the board output before acknowledging the switch. `GET VOLUME` sets `AUDIO_BLUETOOTH` once Audio has taken the route. The Open Runtime exposes that bit as `bluetooth=1` in `audio`. The existing `headphones` field still reports the physical jack.
+
+[wireless.rs](wireless.rs) uses words 5–12 of the shared PCM header and four additional pages after the microphone. Audio forwards the mixed stereo PCM or a built-in sound before speaker-specific filtering. The Open Runtime clocks it at 48 kHz, limits each service tick to 960 frames, and releases only frames Bluetooth accepted. Bluetooth reads those frames in its existing IPC window. The controller gets SBC over ACL. Bluetooth has no mapping of the audio or microphone rings. The headset handles volume once AVRCP SetAbsoluteVolume succeeds. Until then the service uses Audio's gain, and mute always supplies silence.
+
+A manual switch to the local output keeps playback going. On a lost private route the Open Runtime first interrupts writers and sends a media loss event, then Audio discards the mix before re-enabling local playback. A subsequent reconnect waits for the discard acknowledgement. It never resumes a track on its own. Music opts into media events with `AUDIO_IOC_MEDIA` on its own audio descriptor and supplies the interruption token on an explicit resume. An old token cannot resume a newer interruption. Ordinary interrupted streams receive EPIPE and can open a new stream.
+
 ## Try it
 
 Run `make emulator`, open **Apps → Next → Next → Open** for **Sounds**, and tap **CHIME**. Press the arrow keys to change the volume and **H** to switch to headphones. Tap **RECORD**, speak, then tap **FINISH** (or wait 4 seconds) and **PLAY**. Home shows the level and output in its top-right corner.

@@ -26,6 +26,8 @@ use alloc::vec::Vec;
 
 #[path = "../../services/bluetooth/proto.rs"]
 pub mod proto;
+#[path = "media.rs"]
+pub mod media;
 use proto::*;
 
 /// How requests travel: the service's endpoint and the shared window on
@@ -105,8 +107,9 @@ struct State {
     again: bool,
     ticked_ns: u64,
     data: bool,
+    media: media::Relay,
 }
-const FRESH: State = State { hci: [None; HANDLES], bt: [None; HANDLES], epoch: 0, status: [0; 3], again: true, ticked_ns: 0, data: false };
+const FRESH: State = State { hci: [None; HANDLES], bt: [None; HANDLES], epoch: 0, status: [0; 3], again: true, ticked_ns: 0, data: false, media: media::Relay::new() };
 #[cfg(target_os = "none")]
 struct Shared(core::cell::UnsafeCell<State>);
 #[cfg(target_os = "none")]
@@ -141,6 +144,7 @@ fn call(m: Message) -> Message {
         let s = state();
         s.epoch = s.epoch.wrapping_add(1);
         s.status = [0; 3];
+        s.media.answer(0, 0, 0);
         s.again = true;
         crate::log!("bluetooth: the Bluetooth service faulted and was started again ({} since boot): that request failed (EIO); open Bluetooth devices end, the host reads its bonds again", s.epoch);
     }
@@ -381,13 +385,16 @@ pub mod btlink {
         for e in s.hci.iter_mut().chain(s.bt.iter_mut()).flatten() {
             e.polled = None;
         }
-        let r = call(request(TICK, 0, (data_open as u32) * DATA_OPEN, 0));
+        let req = request(TICK, 0, (data_open as u32) * DATA_OPEN, 0);
+        let req = super::with(|wire| s.media.offer(req, now_ns, wire.window()));
+        let r = call(req);
         let Ok(v) = result(&r) else {
             state().again = true;
             return Vec::new();
         };
         let st = state();
         st.status = [word(&r, 0), word(&r, 1), word(&r, 2)];
+        st.media.answer(word(&r, 3), word(&r, 4), word(&r, 5) as u8);
         st.again = v & AGAIN != 0;
         let mut events = Vec::new();
         let records = get(r.arg as usize);
@@ -433,6 +440,10 @@ pub mod btlink {
     pub fn probe_fault() -> (i32, bool) {
         let got = result(&call(request(PROBE_FAULT, 0, 0, 0))).err().unwrap_or(0);
         (got, boot().is_some())
+    }
+
+    pub fn streaming() -> bool {
+        state().media.active()
     }
 
     /// One pass of the runtime's loop (mod.rs `poll_runtime`): the service's
@@ -488,7 +499,16 @@ pub mod btlink {
                 }
             }
         }
+        if state().media.link.is_none() && super::super::device::audio_present(rt.audio) {
+            state().media.link = Some(unsafe {
+                super::media::wireless::Link::new(super::super::device::PCM_HEADER)
+            });
+        }
         let events = pass(&mut Files(&mut rt.fs), data, sys::now_ns());
+        state().media.dispatch(|code, value| {
+            crate::log!("bluetooth: media event {} value {}", code, value);
+            super::media::notify(rt, code, value);
+        });
         if events.is_empty() {
             return;
         }

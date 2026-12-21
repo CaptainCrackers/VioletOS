@@ -8,6 +8,11 @@ mod mic;
 mod protect;
 #[path = "synth.rs"]
 mod synth;
+#[cfg(target_arch = "aarch64")]
+#[path = "wireless.rs"]
+mod wireless;
+#[cfg(target_arch = "aarch64")]
+const BT: wireless::Link = unsafe { wireless::Link::new(stream::HEADER) };
 
 /// Raw PCM from the Open Runtime (/dev/violet/audio): a header page, then a
 /// ring of 48 kHz interleaved stereo s16 frames. Words: 0 magic, 1 ring frames,
@@ -140,6 +145,10 @@ struct Audio {
     stream_idle_since: Option<u32>,
     /// The Open Runtime's PCM ring is mapped.
     stream: bool,
+    /// The local hardware and wireless ring are mutually exclusive sinks.
+    bluetooth: bool,
+    #[cfg(target_arch = "aarch64")]
+    remote_level: u32,
     /// Developer override over USB: 0 follows the jack, 1 speaker, 2 headphones.
     force: u32,
     mic_mode: u32,
@@ -165,16 +174,19 @@ impl Audio {
         }
     }
     fn flags(&self) -> u32 {
-        self.caps | if self.headphones { AUDIO_HEADPHONES } else { 0 }
+        let mut flags = self.caps;
+        if self.headphones { flags |= AUDIO_HEADPHONES; }
+        if self.bluetooth { flags |= AUDIO_BLUETOOTH; }
+        flags
     }
     fn volume(&self) -> Message {
         let mut r = Message::result(self.level);
         r.arg = self.flags();
         let mut text = *b"SPEAKER VOLUME 00   ";
-        if self.headphones {
+        if self.bluetooth || self.headphones {
             text = *b"HEADPHONE VOLUME 00 ";
         }
-        let at = if self.headphones { 17 } else { 15 };
+        let at = if self.bluetooth || self.headphones { 17 } else { 15 };
         text[at] = b'0' + (self.level / 10) as u8;
         text[at + 1] = b'0' + (self.level % 10) as u8;
         r.put_text(&text);
@@ -205,9 +217,14 @@ impl Audio {
     }
     fn set_level(&mut self, level: u32) {
         self.level = level.min(VOLUME_MAX);
-        board::set_volume(self.level, self.to_headphones());
+        #[cfg(target_arch = "aarch64")]
+        BT.publish(self.level, board::GAIN[self.level as usize]);
+        if !self.bluetooth {
+            board::set_volume(self.level, self.to_headphones());
+        }
     }
     fn reroute(&mut self) {
+        if self.bluetooth { return; }
         self.protect.reset();
         if self.output_on {
             // Follow the plug. A path that is missing ends the sound.
@@ -273,7 +290,7 @@ impl Audio {
             self.outcome = outcome;
         }
         if self.output_on {
-            board::stop();
+            if !self.bluetooth { board::stop(); }
             self.output_on = false;
         }
         self.sync_power_lock();
@@ -302,13 +319,13 @@ impl Audio {
         self.serial = (self.serial + 1) & 0xffff;
         self.sound = sound;
         self.outcome = 0;
-        if self.caps & self.wanted_output() == 0 || !board::start(self.to_headphones()) {
+        if !self.bluetooth && (self.caps & self.wanted_output() == 0 || !board::start(self.to_headphones())) {
             self.outcome = PLAYBACK_NO_OUTPUT;
             return Message::error(OFFLINE);
         }
         self.output_on = true;
         self.sync_power_lock();
-        board::set_volume(self.level, self.to_headphones());
+        if !self.bluetooth { board::set_volume(self.level, self.to_headphones()); }
         self.voice = Some(voice);
         self.playback()
     }
@@ -455,6 +472,8 @@ impl Audio {
             && now.wrapping_sub(self.jack_since) >= JACK_DEBOUNCE_MS * ms
         {
             self.headphones = self.jack_raw;
+            #[cfg(target_arch = "aarch64")]
+            BT.plug(self.headphones);
             self.reroute();
         }
     }
@@ -520,7 +539,72 @@ impl Audio {
         core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
         stream::set(3, at);
     }
+    #[cfg(target_arch = "aarch64")]
+    fn poll_route(&mut self) {
+        let request = BT.requested();
+        if request != BT.acknowledged() {
+            let selected = request & 3 == wireless::HEADSET;
+            if self.bluetooth != selected || request & 3 == wireless::DISCARD {
+                self.finish(PLAYBACK_STOPPED);
+                if request & 3 == wireless::DISCARD {
+                    // Open Runtime has already paused every writer. Drop the
+                    // shared mix before the speaker can see another frame.
+                    stream::set(3, stream::reg(2));
+                }
+                self.bluetooth = selected;
+                if !selected {
+                    board::set_volume(self.level, self.to_headphones());
+                }
+            }
+            BT.acknowledge(request);
+        }
+        let remote = BT.remote();
+        if self.remote_level != remote {
+            self.remote_level = remote;
+            if self.bluetooth {
+                self.set_level(remote & 15);
+            }
+        }
+    }
+
+    /// Send the same sources as local playback, before board-specific
+    /// speaker protection. Bluetooth applies gain only for relative volume.
+    #[cfg(target_arch = "aarch64")]
+    fn pump_bluetooth(&mut self) {
+        if let Some(voice) = self.voice.as_mut() {
+            BT.write(wireless::FRAMES, || [voice.next() as i16; 2]);
+            if voice.done() {
+                self.finish(PLAYBACK_PLAYED);
+            }
+            return;
+        }
+        let (written, mut at) = (stream::reg(2), stream::reg(3));
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+        let queued = written.wrapping_sub(at).min(stream::FRAMES);
+        if queued == 0 && BT.queued() == 0 {
+            if self.output_on { self.finish(PLAYBACK_PLAYED); }
+            return;
+        }
+        if !self.output_on {
+            self.output_on = true;
+            self.sound = SOUND_STREAM;
+            self.sync_power_lock();
+        }
+        let n = BT.write(queued, || {
+            let frame = unsafe { stream::RING.add((at % stream::FRAMES) as usize).read_volatile() };
+            at = at.wrapping_add(1);
+            frame
+        });
+        if n > 0 {
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+            stream::set(3, at);
+        }
+    }
     fn pump(&mut self) {
+        #[cfg(target_arch = "aarch64")]
+        if self.bluetooth {
+            return self.pump_bluetooth();
+        }
         self.pump_stream();
         let gain = board::GAIN[self.level as usize];
         let speaker = !self.to_headphones() && !cfg!(fogona_dsp_protect) && !board::full_range();
@@ -566,6 +650,9 @@ pub fn run() -> ! {
         output_on: false,
         stream_idle_since: None,
         stream: false,
+        bluetooth: false,
+        #[cfg(target_arch = "aarch64")]
+        remote_level: 0,
         force: 0,
         mic_mode: MIC_OFF,
         meter: mic::Meter::default(),
@@ -581,10 +668,17 @@ pub fn run() -> ! {
     stream::set(1, stream::FRAMES);
     stream::set(3, stream::reg(2));
     stream::set(stream::CAPTURE_WRITTEN, 0);
+    #[cfg(target_arch = "aarch64")]
+    {
+        BT.publish(audio.level, board::GAIN[audio.level as usize]);
+        BT.plug(audio.headphones);
+    }
     stream::set(0, stream::MAGIC);
     board::set_volume(audio.level, audio.headphones);
     board::publish(audio.level, audio.flags(), 0, 0);
     loop {
+        #[cfg(target_arch = "aarch64")]
+        audio.poll_route();
         let mut m = Message::default();
         if unsafe { ipc_try_receive(SERVER, &mut m) } != 0 {
             let r = audio.handle(m);

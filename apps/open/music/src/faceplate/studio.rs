@@ -594,6 +594,9 @@ impl Music {
             if Self::round_hit(x, y) {
                 return Some(Hit::Close);
             }
+            if s.output.is_some() && (92.0..268.0).contains(&x) && (36.0..96.0).contains(&y) {
+                return Some(Hit::Output);
+            }
             // (9 Dec) the heart at the top right keeps the title
             if x >= 360.0 - 12.0 - 44.0 - 12.0 && (36.0..96.0).contains(&y) && s.current.is_some() {
                 return Some(Hit::PlayerHeart);
@@ -1361,8 +1364,19 @@ impl Music {
         let Some(t) = s.current else { return };
         let f = &self.k.f;
         let style = body();
-        f.label_mid(cv, style, "Playing from", 0.0, 360.0, 46.0, soft(st::GROUND));
-        f.label_mid(cv, style, &f.fit(style, &tapes::tape_of(t), 220.0), 0.0, 360.0, 66.0, INK);
+        if let Some(name) = s.output {
+            // The tape stays beneath the title. This key reports the sink
+            // acknowledged by Audio, independent of the Bluetooth bond.
+            let fill = st::pressed_fill(TILE, PRESSED, self.tone(Hit::Output));
+            cv.round_rect(st::rect(100.0, 44.0, 160.0, 44.0), 22.0 * SCALE, fill);
+            let glyph = if name == "Bluetooth" { "bluetooth" } else { "volume" };
+            fp::icon(cv, glyph, 112.0, 56.0, 20.0, INK);
+            f.label_mid(cv, style, name, 133.0, 230.0, 56.0, INK);
+            fp::icon(cv, "chevron-down", 232.0, 58.0, 16.0, soft(fill));
+        } else {
+            f.label_mid(cv, style, "Playing from", 0.0, 360.0, 46.0, soft(st::GROUND));
+            f.label_mid(cv, style, &f.fit(style, &tapes::tape_of(t), 220.0), 0.0, 360.0, 66.0, INK);
+        }
         // (9 Dec, faceplate 8157a77) the round heart key at the top right: an outline, filled once
         // the title is kept
         let held = self.pressed == Some(Hit::PlayerHeart);
@@ -1527,6 +1541,7 @@ mod tests {
             bands: [0.; BANDS],
             level: 0.,
             volume: 12,
+            output: Some("Speaker"),
             link: &OFFLINE,
             sync_msg: "",
             mac_status: "",
@@ -1603,6 +1618,9 @@ mod tests {
         let s = scene(&player, &tracks, &[0, 1, 2, 3], Some(&tracks[1]));
         assert_eq!(tap(&mut face, &s, 34., 66.), [Action::ClosePlayer]);
         assert_eq!(tap(&mut face, &s, 326., 66.), [Action::ToggleCurrentFavorite]);
+        assert_eq!(tap(&mut face, &s, 180., 66.), [Action::ChooseOutput]);
+        assert!(face.touch(TOUCH_DOWN, 360, 132, &s).is_empty());
+        assert!(face.touch(TOUCH_UP, 640, 132, &s).is_empty());
         assert_eq!(tap(&mut face, &s, 78., 670.), [Action::Step(-1)]);
         assert_eq!(tap(&mut face, &s, 180., 670.), [Action::Toggle]);
         assert_eq!(tap(&mut face, &s, 282., 670.), [Action::Step(1)]);

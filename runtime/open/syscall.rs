@@ -1533,7 +1533,13 @@ impl Runtime {
                     return Done(ENODEV);
                 }
                 crate::log!("audio: {} (pid {}) opened the output", self.apps[i].as_ref().map_or("?", |a| a.name.as_str()), self.apps[i].as_ref().map_or(0, |a| a.pid));
-                Kind::Audio { channels: 2, pending: Vec::new(), at: None }
+                Kind::Audio {
+                    channels: 2, pending: Vec::new(), at: None,
+                    #[cfg(target_arch = "aarch64")]
+                    media: false,
+                    #[cfg(target_arch = "aarch64")]
+                    interrupted: 0,
+                }
             }
             "/dev/violet/camera" => {
                 if !super::device::camera::present(self.camera) {
@@ -1964,6 +1970,16 @@ impl Runtime {
                 let info = self.vsync_info();
                 Done(if self.wr(i, ptr, &info) { 0 } else { EFAULT })
             }
+            #[cfg(target_arch = "aarch64")]
+            AUDIO_IOC_MEDIA => match &mut f.borrow_mut().kind {
+                Kind::Audio { media, interrupted, .. } if *interrupted == arg => {
+                    *media = true;
+                    *interrupted = 0;
+                    Done(0)
+                }
+                Kind::Audio { .. } => Done(EAGAIN),
+                _ => Done(ENOTTY),
+            },
             // AUDIO_IOC_CONFIG: 48 kHz s16, one or two channels.
             0x5610 => {
                 let Some(b) = self.rd(i, ptr, 16) else { return Done(EFAULT) };

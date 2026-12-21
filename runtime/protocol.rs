@@ -411,6 +411,7 @@ pub const AUDIO_HEADPHONE_OUT: u32 = 1 << 2; // The headphone path is available.
 pub const AUDIO_BUTTONS: u32 = 1 << 3; // Hardware volume buttons are being read.
 pub const AUDIO_JACK: u32 = 1 << 4; // Jack detection is being read.
 pub const AUDIO_MIC: u32 = 1 << 5; // The microphone can record.
+pub const AUDIO_BLUETOOTH: u32 = 1 << 6; // The active output is A2DP.
 /// PLAYBACK: EXECUTE value is a sound (SOUND_STOP stops). For SOUND_TONE, arg is
 /// frequency in hertz in the low 16 bits and duration in milliseconds in the high 16.
 /// Replies carry the sound now playing in value (0 when idle) and, in arg, the

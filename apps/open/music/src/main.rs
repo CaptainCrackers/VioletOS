@@ -29,12 +29,22 @@ use violet::{
     Fonts, Screen,
 };
 
-fn read_volume() -> u32 {
-    violet::device::fields(&violet::device::sys("audio"))
-        .get("volume")
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or(12)
-        .min(15)
+fn output_name(output: i32) -> &'static str {
+    match output {
+        2 => "Bluetooth",
+        1 => "Headphones",
+        _ => "Speaker",
+    }
+}
+
+fn audio_state() -> (u32, Option<&'static str>) {
+    let fields = violet::device::fields(&violet::device::sys("audio"));
+    let level = fields.get("volume").and_then(|v| v.parse::<u32>().ok()).unwrap_or(12).min(15);
+    let output = fields.get("bluetooth").map(|active| {
+        let wired = fields.get("headphones").is_some_and(|v| v == "1");
+        output_name(if active == "1" { 2 } else { wired as i32 })
+    });
+    (level, output)
 }
 
 fn set_volume(cmd: &str) -> Option<u32> {
@@ -196,7 +206,7 @@ fn main() {
     let mut gen_count: u32 = 5;
     let mut gen_picker: Option<Picker> = None;
 
-    let mut volume = read_volume();
+    let (mut volume, mut output) = audio_state();
     let mut vinyl_angle = 0.0f32;
     let mut eq_phase = 0u32;
     let mut focused = true;
@@ -214,7 +224,8 @@ fn main() {
 
     let mut filtered = compute_filtered(&tracks, &view, &query);
 
-    let play_track = |id: String,
+    let play_track = |explicit: bool,
+                      id: String,
                       tracks: &mut [Track],
                       local_ids: &HashSet<String>,
                       player: &mut Option<player::Player>,
@@ -223,6 +234,9 @@ fn main() {
                       sync_tx: &mpsc::Sender<SyncCmd>,
                       sync_msg: &mut String,
                       sync_msg_until: &mut Option<Instant>| {
+        if explicit {
+            if let Some(p) = player.as_mut() { p.allow_play(); }
+        }
         *current_id = Some(id.clone());
         if let Some(tr) = tracks.iter_mut().find(|t| t.id == id) {
             tr.played = true;
@@ -315,6 +329,7 @@ fn main() {
                 bands,
                 level,
                 volume,
+                output,
                 link: &link,
                 sync_msg: &sync_msg,
                 mac_status: &mac_status,
@@ -377,7 +392,7 @@ fn main() {
                         };
                         let id = tracks[i].id.clone();
                         held = None;
-                        play_track(id, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
+                        play_track(true, id, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
                         if let (Some(at), Some(p)) = (hold_ms, player.as_ref()) {
                             p.seek(at + 200);
                         }
@@ -391,7 +406,7 @@ fn main() {
                     if let Some(t) = tracks.iter().find(|t| t.id == id) {
                         queue = tapes::genre_queue(&tracks, tapes::genre_of(t));
                         held = None;
-                        play_track(id, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
+                        play_track(true, id, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
                         prev_view = view.clone();
                         view = View::NowPlaying;
                         face.rest();
@@ -475,6 +490,10 @@ fn main() {
                     let action = if gen_mode == 2 { "disarm" } else { "stop" };
                     let _ = sync_tx.send(SyncCmd::Control(action.into()));
                 }
+                Action::ChooseOutput => {
+                    let _ = violet::sys("set ui.settings output");
+                    let _ = violet::sys("open /apps/settings");
+                }
                 Action::OpenPlayer => {
                     prev_view = view.clone();
                     view = View::NowPlaying;
@@ -489,9 +508,9 @@ fn main() {
                     if held.take().is_none() {
                         if let Some(p) = player.as_mut() {
                             if p.playing_id.is_some() {
-                                p.paused.fetch_xor(true, Relaxed);
+                                p.toggle();
                             } else if let Some(cid) = current_id.clone() {
-                                play_track(cid, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
+                                play_track(true, cid, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
                             }
                         }
                     }
@@ -504,7 +523,7 @@ fn main() {
                             p.seek(0);
                         }
                     } else if let Some(id) = pick_next(&queue, &current_id, false, 0, d) {
-                        play_track(id, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
+                        play_track(true, id, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
                     }
                 }
                 Action::Seek(ms) => {
@@ -638,7 +657,7 @@ fn main() {
                         filtered = compute_filtered(&tracks, list_view, &query);
                     }
                     queue = vec![tr.id.clone()];
-                    play_track(
+                    play_track(false,
                         tr.id,
                         &mut tracks,
                         &local_ids,
@@ -662,7 +681,7 @@ fn main() {
                     // the last tape of a genre played through: the player stops there (os/apps/music.js `step`)
                     let at_end = face.native && queue.last() == current_id.as_ref();
                     if let Some(next_id) = pick_next(&queue, &current_id, shuffle, repeat, 1).filter(|_| !at_end) {
-                        play_track(
+                        play_track(false,
                             next_id,
                             &mut tracks,
                             &local_ids,
@@ -748,9 +767,34 @@ fn main() {
         };
         while let Some(e) = first_ev.take().or_else(|| events.try_recv().ok()) {
             touched = true;
+            if e.kind == violet::device::MEDIA {
+                use violet::device::{MEDIA_LOST, MEDIA_VOLUME, MEDIA_PLAY, MEDIA_PAUSE, MEDIA_NEXT, MEDIA_PREVIOUS};
+                match e.code {
+                    MEDIA_LOST => {
+                        if let Some(p) = player.as_mut() { p.interrupt(e.value); }
+                        held = None;
+                        println!("music: headphones disconnected, paused");
+                    }
+                    MEDIA_VOLUME => volume = e.value.clamp(0, 15) as u32,
+                    violet::device::MEDIA_OUTPUT => output = Some(output_name(e.value)),
+                    MEDIA_PLAY if !player.as_ref().is_some_and(|p| p.is_playing()) => {
+                        carry_out!(Action::Toggle);
+                    }
+                    MEDIA_PAUSE => {
+                        if let Some(p) = player.as_ref() { p.paused.store(true, Relaxed); }
+                    }
+                    MEDIA_NEXT | MEDIA_PREVIOUS => {
+                        let dir = if e.code == MEDIA_NEXT { 1 } else { -1 };
+                        carry_out!(Action::Step(dir));
+                    }
+                    _ => {}
+                }
+                dirty = true;
+                continue;
+            }
             if e.focus_gained() {
                 focused = true;
-                volume = read_volume();
+                (volume, output) = audio_state();
                 // a setting may have changed while another application was in front
                 violet::faceplate::refresh();
                 dirty = true;
@@ -904,14 +948,14 @@ fn main() {
                     } else if ui::MINI_PLAY.contains(x, y) {
                         if let Some(p) = player.as_mut() {
                             if p.playing_id.is_some() {
-                                p.paused.store(!p.paused.load(Relaxed), Relaxed);
+                                p.toggle();
                             } else if let Some(cid) = current_id.clone() {
-                                play_track(cid, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
+                                play_track(true, cid, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
                             }
                         }
                     } else if ui::MINI_NEXT.contains(x, y) {
                         if let Some(nid) = pick_next(&queue, &current_id, prefs.shuffle, prefs.repeat, 1) {
-                            play_track(nid, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
+                            play_track(true, nid, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
                         }
                     } else {
                         prev_view = view.clone();
@@ -946,7 +990,7 @@ fn main() {
                             let favs: Vec<String> = tracks.iter().filter(|t| t.favorite).map(|t| t.id.clone()).collect();
                             if let Some(first) = favs.first().cloned() {
                                 queue = favs;
-                                play_track(first, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
+                                play_track(true, first, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
                             }
                         } else if ui::fav_hero_sync_rect(sc).contains(x, y) {
                             let favs: Vec<String> = tracks.iter().filter(|t| t.favorite).map(|t| t.id.clone()).collect();
@@ -999,7 +1043,7 @@ fn main() {
                             let ids: Vec<String> = filtered.iter().map(|&i| tracks[i].id.clone()).collect();
                             if let Some(first) = ids.first().cloned() {
                                 queue = ids;
-                                play_track(first, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
+                                play_track(true, first, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
                             }
                         } else if !search_active && ui::PL_SHUFFLE_BTN.contains(x, y) {
                             prefs.shuffle = !prefs.shuffle;
@@ -1008,7 +1052,7 @@ fn main() {
                                 let ids: Vec<String> = filtered.iter().map(|&i| tracks[i].id.clone()).collect();
                                 queue = ids;
                                 if let Some(nid) = pick_next(&queue, &current_id, true, prefs.repeat, 1) {
-                                    play_track(nid, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
+                                    play_track(true, nid, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
                                 }
                             }
                         } else if !search_active && ui::PL_ACTION_BTN.contains(x, y) {
@@ -1040,7 +1084,7 @@ fn main() {
                                     let _ = sync_tx.send(SyncCmd::ToggleFavorite(tid));
                                 } else {
                                     queue = filtered.iter().map(|&i| tracks[i].id.clone()).collect();
-                                    play_track(tid, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
+                                    play_track(true, tid, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
                                 }
                             }
                         }
@@ -1101,23 +1145,23 @@ fn main() {
                         } else if ui::NP_PLAY.contains(x, y) {
                             if let Some(p) = player.as_mut() {
                                 if p.playing_id.is_some() {
-                                    p.paused.store(!p.paused.load(Relaxed), Relaxed);
+                                    p.toggle();
                                 } else if let Some(cid) = current_id.clone() {
-                                    play_track(cid, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
+                                    play_track(true, cid, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
                                 }
                             }
                         } else if ui::NP_PREV.contains(x, y) {
                             let pos = player.as_ref().map(|p| p.position_ms()).unwrap_or(0);
                             if pos > 3000 {
                                 if let Some(cid) = current_id.clone() {
-                                    play_track(cid, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
+                                    play_track(true, cid, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
                                 }
                             } else if let Some(pid) = pick_next(&queue, &current_id, prefs.shuffle, prefs.repeat, -1) {
-                                play_track(pid, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
+                                play_track(true, pid, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
                             }
                         } else if ui::NP_NEXT.contains(x, y) {
                             if let Some(nid) = pick_next(&queue, &current_id, prefs.shuffle, prefs.repeat, 1) {
-                                play_track(nid, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
+                                play_track(true, nid, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
                             }
                         } else if ui::NP_SHUFFLE.contains(x, y) {
                             prefs.shuffle = !prefs.shuffle;

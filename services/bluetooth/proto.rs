@@ -50,7 +50,24 @@ pub const USB: u32 = 12;
 /// clients); `arg` bytes of records in the window,
 /// each [kind, length (u16), bytes]: LOG a log line, INPUT a HID device's
 /// event for the app in front (abi.rs InputEvent, INPUT_BYTES).
+/// An A2DP tick may also carry `arg` bytes of 48 kHz stereo s16le PCM
+/// in the same window before the records replace them. Request word 0
+/// holds the fallback Q15 gain. `key` = 1 + a changed volume level (0..15)
+/// or zero if unchanged. Reply words 3..6: audio flags, frames taken, one
+/// AVRCP press or zero (0x80..0xff carries an absolute volume).
 pub const TICK: u32 = 13;
+pub const AUDIO_ACTIVE: u32 = 1;
+pub const AUDIO_LOCAL: u32 = 2;
+pub const AUDIO_ABSOLUTE: u32 = 4;
+/// At most 20 ms of stereo per tick, even on a sluggish controller.
+pub const AUDIO_FRAMES: u32 = 960;
+
+pub fn to_remote(level: u32) -> u8 {
+    ((level.min(15) * 127 + 7) / 15) as u8
+}
+pub fn from_remote(level: u8) -> u32 {
+    (u32::from(level.min(127)) * 15 + 63) / 127
+}
 /// The bond store, `arg` bytes in the window (none: an empty store).
 pub const STORE_GIVE: u32 = 14;
 /// The bond store to write: `value` its length in the window.

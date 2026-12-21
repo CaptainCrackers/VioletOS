@@ -422,6 +422,7 @@ impl<B: Board> Server<B> {
             }
             TICK => {
                 self.pass(m.value & DATA_OPEN != 0);
+                let audio = self.audio(m, &window[..len]);
                 let (n, left) = self.records(window);
                 let mut v = (left || self.wanted()) as u32 * AGAIN;
                 if self.store.wanted && !self.svc.loaded() {
@@ -430,7 +431,8 @@ impl<B: Board> Server<B> {
                 if self.store.save.is_some() {
                     v |= SAVE_STORE;
                 }
-                with_words(answer(Ok(v)).with_arg(n), &self.status())
+                let [status, bonds, clients] = self.status();
+                with_words(answer(Ok(v)).with_arg(n), &[status, bonds, clients, audio[0], audio[1], audio[2]])
             }
             STORE_GIVE => {
                 // Once: the store a running host has read is not replaced from outside.
@@ -473,10 +475,36 @@ impl<B: Board> Server<B> {
         }
     }
 
+    /// Only a live, selected, negotiated stream may receive the mix.
+    /// Gain lives in one place: the headset with Absolute Volume, here
+    /// otherwise. The radio service never acquires a mapping of Audio's RAM.
+    fn audio(&mut self, m: &Message, bytes: &[u8]) -> [u32; 3] {
+        let host = &mut self.svc.host;
+        if !host.audio_active() {
+            return [host.audio_local() as u32 * AUDIO_LOCAL, 0, 0];
+        }
+        let absolute = host.audio_absolute();
+        let flags = AUDIO_ACTIVE | (absolute as u32 * AUDIO_ABSOLUTE);
+        let key = host.audio_key().unwrap_or(0);
+        if (1..=16).contains(&m.key) && key < 0x80 {
+            host.audio_level(to_remote(m.key - 1));
+        }
+        let mut taken = 0;
+        if !bytes.is_empty() && bytes.len() % 4 == 0 && bytes.len() <= AUDIO_FRAMES as usize * 4 {
+            let gain = word(m, 0).min(32767) as i32;
+            let stereo: Vec<i16> = bytes.chunks_exact(2).map(|b| {
+                let s = i16::from_le_bytes([b[0], b[1]]);
+                if absolute && gain > 0 { s } else { ((i32::from(s) * gain) >> 15) as i16 }
+            }).collect();
+            taken = host.audio_pcm(&stereo).min(bytes.len() / 4) as u32;
+        }
+        [flags, taken, u32::from(key)]
+    }
+
     /// STATUS's words: UP | READY, the bonds kept, the multiplexer's clients.
     fn status(&self) -> [u32; 3] {
         let ready = self.svc.host.state == bluetooth::bt::host::State::Ready;
-        [(self.b.up() as u32) * UP | (ready as u32) * READY, self.svc.host.bonds.len() as u32, self.b.clients() as u32]
+        [(self.b.up() as u32) * UP | (ready as u32) * READY, self.svc.host.bond_count() as u32, self.b.clients() as u32]
     }
 
     /// Whether the next pass of the Open Runtime should tick: something

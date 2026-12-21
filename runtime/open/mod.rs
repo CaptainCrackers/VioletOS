@@ -2524,6 +2524,11 @@ impl Runtime {
         if self.hotswap.ready && self.hotswap.is_hot(self.last_poll) {
             return 1_000_000;
         }
+        // Keep A2DP moving at 48 kHz even with a dark display.
+        #[cfg(target_arch = "aarch64")]
+        if btlink::streaming() {
+            return 4_000_000;
+        }
         if !busy {
             return 50_000_000;
         }

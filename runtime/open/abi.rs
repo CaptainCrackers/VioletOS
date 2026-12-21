@@ -70,6 +70,9 @@ pub struct PresentRect {
 // Audio service mixes all open streams and applies hardware volume & headphone routing.
 
 pub const AUDIO_IOC_CONFIG: u32 = 0x5610;
+/// With zero, opt into EVENT_MEDIA. A nonzero argument is the loss
+/// generation from EVENT_MEDIA, supplied on an explicit resume.
+pub const AUDIO_IOC_MEDIA: u32 = 0x5611;
 pub const AUDIO_FMT_S16LE: u32 = 1;
 pub const AUDIO_FMT_F32LE: u32 = 2;
 
@@ -150,6 +153,9 @@ pub const EVENT_POINTER: u16 = 9;
 pub const EVENT_TOUCH_SLOT_DOWN: u16 = 10;
 pub const EVENT_TOUCH_SLOT_MOVE: u16 = 11;
 pub const EVENT_TOUCH_SLOT_UP: u16 = 12;
+/// code 0: route lost, value = resume token. 1: volume, value = 0..15.
+/// 2: output (0 local, 1 wired, 2 Bluetooth). The remaining codes are AVRCP operation IDs 0x44, 0x46, 0x4b and 0x4c.
+pub const EVENT_MEDIA: u16 = 13;
 
 pub const KEY_VOL_UP: u16 = 1;
 pub const KEY_VOL_DOWN: u16 = 2;
