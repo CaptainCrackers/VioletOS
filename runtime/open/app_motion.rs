@@ -4049,6 +4049,6 @@ mod tests {
 
 /// Reuse Home's analytic spring so reversing a menu keeps its current speed.
 pub fn edit_spring(d: f32, v: f32, t: f32, closing: bool) -> (f32, f32) {
-    let response = if closing { 0.16 } else { 0.26 };
-    spring_at(&tokens::Spring { response, damping_ratio: 0.88, stiffness: 0., damping: 0. }, d, v, t)
+    let response = if closing { 0.16 } else { 0.245 };
+    spring_at(&tokens::Spring { response, damping_ratio: 0.84, stiffness: 0., damping: 0. }, d, v, t)
 }

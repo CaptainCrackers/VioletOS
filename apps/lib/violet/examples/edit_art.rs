@@ -10,6 +10,7 @@ fn main() {
     let fonts = Typography::load();
     let style = fp::look::STUDIO_TYPE.body;
     let mut bytes = Vec::new();
+    let mut runs = Vec::new();
     for (name, label) in [
         ("expand", "Select All"),
         ("copy", "Copy"),
@@ -39,7 +40,18 @@ fn main() {
         let width = fonts.width(style, label);
         assert!(width <= 71.);
         fonts.label(&mut cv, style, label, (36. - width / 2.).round(), 22., studio::GROUND);
-        bytes.extend(cv.px.iter().map(|c| *c as u8));
+        // One offset per scanline, followed by lossless (length, ink) runs.
+        for row in cv.px.chunks_exact(144) {
+            bytes.extend_from_slice(&u16::try_from(runs.len()).unwrap().to_le_bytes());
+            let mut start = 0;
+            while start < row.len() {
+                let ink = row[start] as u8;
+                let n = row[start..].iter().take_while(|c| **c as u8 == ink).count();
+                runs.extend_from_slice(&[n as u8, ink]);
+                start += n;
+            }
+        }
     }
+    bytes.extend(runs);
     std::fs::write(std::env::args().nth(1).unwrap(), bytes).unwrap();
 }
