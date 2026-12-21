@@ -54,4 +54,6 @@ The 12 later templates build on the order confirmation in PR #346 at e7882042. S
 
 The examples in designs show the original sample releases. For rendered updates the handwritten prefix appears only when the release title starts with “What’s new in ”. Custom titles remain live text. Keep the prefix, product, summary, features and sample comment pairs intact. The OS 9 screenshot stays in its example and is left out of generated releases as before.
 
+The tracking field in Shipped and Delivered uses a decorative background and live text. Keep the full number in a single selectable span, even when it wraps. Recipients can select the number and use their mail app’s Copy action. Standard HTML email cannot run clipboard JavaScript. Keep browser preview controls out of outgoing email.
+
 Run node artwork/build.cjs to redraw the current series after editing artwork/series.cjs. Commit the generated artwork along with the HTML. Run npm test to check all 13 designs. Run python3 preview.py shipped.eml shipped or replace shipped with the template name after its numeric prefix. The generated examples contain fictional links and must stay out of customer sends.

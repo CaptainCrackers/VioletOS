@@ -31,7 +31,9 @@ test('shipment artwork follows the event and its link needs a valid tracking URL
     const mail=renderEmail(kind,fixtures);
     assert.ok(mail.html.includes('ink-route-'+kind+'.png'));
     const missing=renderEmail(kind,{...fixtures,tracker:{tracking_code:'T'.repeat(42)}});
-    assert.ok(missing.html.includes('T'.repeat(42)));
+    assert.match(missing.html,/class="tracking-field"[^>]*ink-tracking-frame\.png/);
+    assert.match(missing.html,/<span class="tracking"[^>]*user-select:all[^>]*>T{42}<\/span>/);
+    assert.doesNotMatch(mail.html,/<script|onclick=|navigator\.clipboard/i);
     assert.doesNotMatch(missing.html,/ink-track\.png|ink-details\.png|href=""/);
     assert.match(missing.text,/Download/);
   }

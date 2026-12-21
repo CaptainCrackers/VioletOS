@@ -34,29 +34,33 @@ function button(text,w,h=66){
 }
 // The three centers align to the thirds of the live label table below the illustration.
 function route(delivered) {
- // Simple, evenly weighted symbols. Freehand strokes belong only to the selection.
- const parcel='<path d="M0-21 19-11V11L0 21-19 11V-11Z M-19-11 0-1 19-11 M0-1V21 M-9.5-16 9.5-6V1"/>'
- const truck='<path d="M-20 10H-23V-14H5V10H-10M5-7H15L23 2V10H20M5 10H10M12-7V2H23"/><circle cx="-15" cy="10" r="5"/><circle cx="15" cy="10" r="5"/>'
- const home='<path d="M-18-4 0-20 18-4V16Q18 18 16 18H-16Q-18 18-18 16Z"/>' +
-   (delivered ? '<path d="M-8 1  -2 7  9-4" stroke-width="4"/>' : '<path d="M-5 18V3H5V18"/>')
- const ink=`<g transform="rotate(-10)" stroke="#fffdf4">
-   <path fill="#fffdf4" stroke-width="2" d="M-2-35C16-37 35-25 36-5Q38 9 32 19C25 33 8 36-5 35C-24 33-38 21-37 1Q-37-15-27-24C-20-32-10-34-2-35Z"/>
-   <path stroke-width="2.6" d="M32-22C20-41-10-48-31-27C-48-12-44 15-28 29C-14 43 11 42 30 27C48 12 43-15 23-30"/>
-   <path stroke-width="2" d="M-36 24C-52-1-31-35-7-39C18-44 37-29 39-7C45 14 23 38 3 41Q-16 44-31 28"/>
+ // Draw each edge as a pen stroke. The paper shows through the current step.
+ const parcel='<path d="M-19-10 Q-10-16 0-21 Q10-17 19-11 Q20-2 18 11 L0 21 Q-10 16-19 10 Q-20 2-19-11 M-18-10 Q-9-4 0-1 L18-10 M0-1 Q-1 11 0 21 M-10-15 Q-3-11 9-6 L9 1"/>'
+ const truck='<path d="M-20 9 L-24 9 Q-23-4-24-15 Q-11-16 4-14 L5 9 Q-1 10-10 9 M5-8 Q11-9 15-8 L23 1 L24 9 L20 9 M5 9L10 9 M12-7 L12 1 Q18 2 22 1 M-14 4 C-21 3-22 14-15 14 C-8 15-8 4-15 4 M15 4 C9 3 8 14 15 14 C22 15 22 4 15 4"/>'
+ const home='<path d="M-22-1 Q-11-13 0-21 Q9-13 22-2 M-17-6 Q-18 6-17 17 Q1 18 17 16 Q18 9 17-6"/>' +
+   (delivered ? '<path d="M-8 1Q-5 6-2 8Q3 2 9-5" stroke-width="4.2"/>' : '<path d="M-5 17L-5 3Q0 2 5 3L6 16"/>')
+ const ink=`<g transform="rotate(-10)" stroke-width="3.3">
+   <path d="M22-31C5-44-20-39-33-21Q-44-6-39 10C-34 31-13 43 6 40C30 37 44 16 41-5C40-24 23-42 0-41Q-15-41-27-31"/>
+   <path stroke-width="1.9" d="M-24-33C-46-19-51 12-31 31Q-15 45 7 43C24 41 38 27 42 14"/>
  </g>`
  const step=(x,icon,active,done)=>`<g transform="translate(${x} 50)">
    ${active ? ink : ''}
-   <g stroke="${active?'#263234':'#fffdf4'}" opacity="${active?1:done?.78:.52}" stroke-width="3.2" transform="scale(${active?1:.86})">${icon}</g>
+   <g opacity="${active?1:done?.8:.55}" stroke-width="${active?3.55:3.1}" transform="scale(${active?1:.88}) rotate(-3)">${icon}</g>
  </g>`
- const left=delivered?'M115 50H220':'M115 50H198'
- const right=delivered?'M284 50H366':'M306 50H389'
+ const left=delivered?'M115 50 Q162 48 219 50':'M115 50 Q151 51 196 49'
+ const right=delivered?'M285 50 Q332 51 364 49':'M307 50 Q334 49 388 50'
  return wrap(504,100,
    `<path d="${left}" stroke-width="2" opacity=".63"/><path d="${right}" stroke-width="2" opacity="${delivered?.63:.45}" stroke-dasharray="${delivered?'none':'5 8'}"/>`+
    step(84,parcel,false,true)+step(252,truck,!delivered,true)+step(420,home,delivered,false))
 }
+function trackingFrame() {
+ return wrap(384,94,`<path opacity=".84" stroke-width="1.85" d="M17 6 Q99 3 181 5 T367 4 Q379 3 379 14 L380 76 Q381 87 370 87 Q273 90 178 88 Q113 87 16 90 Q4 90 5 77 Q6 48 4 17 Q3 6 17 6Z"/>
+ <path opacity=".63" stroke-width="1.25" d="M3 36 Q1 6 11 5 Q50 2 99 4 M277 91 Q340 91 372 89 Q384 88 381 56"/>`)
+}
 exports.route=route
 exports.build=async function build(root,sharp){
  const images={
+  'tracking-frame':trackingFrame(),
   'route-shipped':route(false),'route-delivered':route(true),
   'while':subhead(['While you wait'],'wait'),
   'steps':subhead(['Three steps to','your first app'],'first'),
