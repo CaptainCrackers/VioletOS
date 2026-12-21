@@ -365,6 +365,10 @@ def usb_test_defines(environ):
 
 def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmware=None, speaker_acdb=None, speaker_profile=None, audio_bench=False, cores=8, fp_probe=False, fp_service=False, fp_radio_raw=None, gpu_firmware=None, gpu_zap_dir=None, ipa_firmware=None, firmware_source="ufs", allow_any_signed_modem=True, initfs_layout="auto"):
     usb_test = usb_test_defines(os.environ)
+    usb_host = os.environ.get("VIOLET_FOGONA_USB_HOST") == "1"
+    if usb_host:
+        if os.environ.get("VIOLET_RELEASE") != "0" or timeout_sec <= 0 or usb_test:
+            raise SystemExit("USB host requires a timed developer trial without USB test prompts")
     touch_fw_path = touch_path()
     touch_bytes = require_touch(touch_fw_path)
     if firmware_source not in ("ufs", "embed"):
@@ -415,6 +419,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         "-DVIOLET_FOGONA",
         f"-DVIOLET_FOGONA_TIMEOUT_SEC={timeout_sec}",
         *usb_test,
+        *(["-DFOGONA_USB_HOST"] if usb_host else []),
     ]
 
     def run(cmd, **kwargs):
@@ -516,6 +521,8 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         "-c", REPO / "system/package-manager/verify_crypto.c", "-o", "verify-crypto.o",
     ])
     rust = stack.rust_flags(rustc, {"arch": ARCH, "cpu": "cortex-a53"})
+    if usb_host:
+        run(rust + ["--crate-type=lib", "--emit=obj", HERE / "usb_host.rs", "-o", "usb_host.o"])
     run(rust + ["--crate-type=lib", "--emit=obj", REPO / "system/package-manager/verify.rs", "-o", "package-verify.o"])
     run(rust + ["--crate-type=staticlib", "--cfg", "package_volume", REPO / "system/package-manager/volume.rs", "-o", "volume.a"])
     run(common + [f"-DROOT_BYTES={ROOT_BYTES:#x}", "-c", loader_dir / "root64.S", "-o", "supervisor-entry.o"])
@@ -531,7 +538,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
     )
     run([
         ld, "--gc-sections", "-z", "max-page-size=4096", "-T", "root.ld",
-        "supervisor-entry.o", "supervisor.o", "strings.o", "volume.a",
+        "supervisor-entry.o", "supervisor.o", "strings.o", *(["usb_host.o"] if usb_host else []), "volume.a",
         "catalog.o", "package-verify.o", "verify-crypto.o", build_crypto(REPO, out, common)[1],
         "-o", "root.elf",
     ])
