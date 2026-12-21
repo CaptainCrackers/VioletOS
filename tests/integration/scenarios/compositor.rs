@@ -377,3 +377,32 @@ fn queued_contact_frames_preserve_crossings_times_and_the_first_lift() {
     }
     assert_eq!(primary, [(0x89, 100, 1), (0x89, 520, 1), (0x89, 520, 0)]);
 }
+
+#[test]
+fn a_replacement_in_one_frame_is_not_a_second_pointer_press() {
+    let mut w = phone();
+    w.install("recorder", "");
+    w.open_app("recorder");
+    let finger = |id, x, down| display::server::TouchSlot { id, x, y: 650, down, ..Default::default() };
+    for (k, slots) in [
+        vec![finger(3, 180, true)],
+        vec![finger(2, 420, true), finger(3, 180, false)],
+        vec![finger(2, 480, true)],
+        vec![finger(2, 480, false)],
+    ].iter().enumerate() {
+        let mut frame = display::server::TouchSample::default();
+        frame.count = slots.len();
+        frame.slots[..frame.count].copy_from_slice(slots);
+        frame.any_down = slots.iter().any(|s| s.down);
+        frame.primary_id = slots[0].id;
+        display::with(|_, b| b.frames.push_back((frame, 1_000_000 * (k as u64 + 1))));
+        let m = crate::open::trusted_ui::call(Message::new(EXECUTE, SCREEN_TOUCH, 0));
+        assert_ne!(m.value & ST_TOUCH_FRAME, 0);
+        assert_eq!(m.arg & 15, u32::from(k < 2));
+        if k == 0 { continue; }
+        if k == 1 { assert_eq!((m.data[4], m.data[5]), (0, 0x83)); }
+        assert_ne!(m.value & ST_MULTI, 0);
+        let r = crate::open::trusted_ui::call(Message::new(EXECUTE, SCREEN_TOUCH_SLOTS, 0));
+        assert_eq!((r.data[4], r.data[5] & 1), (2, u8::from(k != 3)));
+    }
+}
