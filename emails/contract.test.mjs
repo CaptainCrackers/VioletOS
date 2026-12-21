@@ -57,7 +57,9 @@ test('shipping and welcome preview the Mac app, delivery shows the phone',()=>{
   for(const kind of ['shipped','signup','delivered']){
     const {html}=renderEmail(kind,fixtures);
     assert.equal(html.includes('/ink-mac.png'),kind!=='delivered');
-    assert.equal(html.includes('/violet-phone-in-hand.png'),kind==='delivered');
+    assert.doesNotMatch(html,/violet-phone-in-hand\.png/);
+    assert.equal(html.includes('/phone-order-build.png'),kind==='delivered');
+    if(kind==='delivered') assert.match(html,/What do you want to build\?/);
   }
 });
 test('each tracking email identifies exactly one current step in live text',()=>{

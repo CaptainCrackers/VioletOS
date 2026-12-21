@@ -34,22 +34,25 @@ function button(text,w,h=66){
 }
 // The three centers align to the thirds of the live label table below the illustration.
 function route(delivered) {
- const parcel = '<path d="M-19 -11L0 -19L19 -12L19 11L1 20L-19 12Z M-19 -11L0 -3L19 -12M0 -3L1 20M-10 -15L10 -7L10 1L6 1L5 5L5 -5L-14 -13"/>'
- const van = '<path d="M-20 11H-24L-23 -14Q-8 -15 5 -14L5 11H-10M5 -9H16L24 1L24 10L20 11M5 11H10M11 -8V1L23 1M-13 -4L-10 -1L-4 -8"/><circle cx="-15" cy="11" r="4.7"/><circle cx="15" cy="11" r="4.7"/>'
- const house = '<path d="M-23 0L0 -20L23 0M-18 -4L-17 18Q0 17 18 18L18 -4M9 -13L9 -19L15 -19L15 -8"/>' +
-   (delivered ? '<path d="M-9 2L-2 9L10 -4" stroke-width="4.5"/>' : '<path d="M-5 17L-5 3L5 3L5 17"/>')
- const current = '<path stroke="none" fill="#fffdf4" d="M2 -36C23 -36 36 -20 36 0C36 21 20 36 0 36C-21 36 -37 20 -36 -1C-35 -22 -19 -37 2 -36Z"/>' +
-   '<path stroke-width="2.8" d="M-34 -31L-41 -37M-21 -40L-24 -49M-43 -19L-51 -22M32 -32L40 -40M42 -18L51 -20"/>'
- const step = (x,icon,active,done) => {
-   const art = active ? current+`<g stroke="#273234" stroke-width="3.1">${icon}</g>`
-     : `<g opacity="${done ? .73 : .5}" stroke-width="2.9" transform="scale(.88)">${icon}</g>`
-   return `<g transform="translate(${x} 54)">${art}</g>`
- }
- const first = delivered ? 'M112 55Q165 52 219 54' : 'M112 55Q158 52 203 54'
- const last = delivered ? 'M285 54Q329 56 371 54' : 'M301 54Q345 56 389 54'
- return wrap(504,98,
-   `<path d="${first}" stroke-width="2.2" opacity=".68"/><path d="${last}" stroke-width="2.2" opacity="${delivered ? .68 : .45}" stroke-dasharray="${delivered ? 'none' : '5 8'}"/>`+
-   step(84,parcel,false,true)+step(252,van,!delivered,true)+step(420,house,delivered,false))
+ // Simple, evenly weighted symbols. Freehand strokes belong only to the selection.
+ const parcel='<path d="M0-21 19-11V11L0 21-19 11V-11Z M-19-11 0-1 19-11 M0-1V21 M-9.5-16 9.5-6V1"/>'
+ const truck='<path d="M-20 10H-23V-14H5V10H-10M5-7H15L23 2V10H20M5 10H10M12-7V2H23"/><circle cx="-15" cy="10" r="5"/><circle cx="15" cy="10" r="5"/>'
+ const home='<path d="M-18-4 0-20 18-4V16Q18 18 16 18H-16Q-18 18-18 16Z"/>' +
+   (delivered ? '<path d="M-8 1  -2 7  9-4" stroke-width="4"/>' : '<path d="M-5 18V3H5V18"/>')
+ const ink=`<g transform="rotate(-10)" stroke="#fffdf4">
+   <path fill="#fffdf4" stroke-width="2" d="M-2-35C16-37 35-25 36-5Q38 9 32 19C25 33 8 36-5 35C-24 33-38 21-37 1Q-37-15-27-24C-20-32-10-34-2-35Z"/>
+   <path stroke-width="2.6" d="M32-22C20-41-10-48-31-27C-48-12-44 15-28 29C-14 43 11 42 30 27C48 12 43-15 23-30"/>
+   <path stroke-width="2" d="M-36 24C-52-1-31-35-7-39C18-44 37-29 39-7C45 14 23 38 3 41Q-16 44-31 28"/>
+ </g>`
+ const step=(x,icon,active,done)=>`<g transform="translate(${x} 50)">
+   ${active ? ink : ''}
+   <g stroke="${active?'#263234':'#fffdf4'}" opacity="${active?1:done?.78:.52}" stroke-width="3.2" transform="scale(${active?1:.86})">${icon}</g>
+ </g>`
+ const left=delivered?'M115 50H220':'M115 50H198'
+ const right=delivered?'M284 50H366':'M306 50H389'
+ return wrap(504,100,
+   `<path d="${left}" stroke-width="2" opacity=".63"/><path d="${right}" stroke-width="2" opacity="${delivered?.63:.45}" stroke-dasharray="${delivered?'none':'5 8'}"/>`+
+   step(84,parcel,false,true)+step(252,truck,!delivered,true)+step(420,home,delivered,false))
 }
 exports.route=route
 exports.build=async function build(root,sharp){
