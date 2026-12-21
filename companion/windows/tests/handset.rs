@@ -7,9 +7,9 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use violet_windows_companion::{
     client::{Client, Room},
-    install, link,
+    direct, install, link,
     pairing::{self, Invitation},
-    profile::{Profile, Store},
+    profile::{Peer, Profile, Store},
     secure,
     service::{self, Provider},
 };
@@ -461,4 +461,129 @@ fn pairing_invitation_requires_either_the_pinned_phone_or_secret_proof() {
     assert!(invitation
         .answer(&desktop, &other_offer.message, None)
         .is_none());
+}
+
+#[test]
+#[ignore = "requires local Chariot relay"]
+fn direct_path_then_relay_fallback() {
+    use ring::hmac;
+    use std::net::{SocketAddr, UdpSocket};
+
+    fn udp_record(
+        socket: &UdpSocket,
+        transport: &mut direct::Transport,
+        auth: &hmac::Key,
+        host: SocketAddr,
+    ) -> Vec<u8> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut buffer = [0u8; 2048];
+        while Instant::now() < deadline {
+            for datagram in transport.outgoing(Instant::now()) {
+                socket.send_to(&datagram, host).unwrap();
+            }
+            let Ok((size, source)) = socket.recv_from(&mut buffer) else {
+                continue;
+            };
+            if source != host {
+                continue;
+            }
+            let Some(packet) = direct::parse(auth, &buffer[..size]) else {
+                continue;
+            };
+            if packet.kind == direct::PROBE {
+                socket
+                    .send_to(
+                        &direct::packet(auth, direct::PROBE_ACK, packet.seq, 0, 0, &[]),
+                        source,
+                    )
+                    .unwrap();
+            } else if let Some(record) = transport.receive(&packet).into_iter().next() {
+                return record;
+            }
+        }
+        panic!("timed out waiting for a direct record");
+    }
+
+    let relay = std::env::var("VIOLET_WINDOWS_TEST_RELAY").unwrap();
+    assert!(relay.starts_with("http://127.0.0.1:"));
+    let phone = secure::Identity::from_seed([9; 32]);
+    let phone_key = phone.public();
+    let desktop = secure::Identity::from_seed([8; 32]);
+    let desktop_key = desktop.public();
+    let room_id = secure::session_room(&phone_key, &desktop_key);
+    let peer = Peer {
+        key: phone_key,
+        relay: relay.clone(),
+        name: "Direct fixture".into(),
+        confirmed: true,
+    };
+    let fixture = std::thread::spawn(move || {
+        let room = Room::open(&relay, room_id, "phone");
+        let mut session = handshake(&room, &phone, &desktop_key, &room_id, secure::SESSION, None);
+        hello(&room, &mut session, vec![]);
+        let _ = receive(&room, &mut session, "hello");
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_millis(30)))
+            .unwrap();
+        let key = [3; 32];
+        let auth = hmac::Key::new(hmac::HMAC_SHA256, &key);
+        let mut transport = direct::Transport::new(&key);
+        send(
+            &room,
+            &mut session,
+            json!({"t":"direct","key":secure::hex(&key),"cands":[socket.local_addr().unwrap().to_string()]}),
+        );
+        let answer = receive(&room, &mut session, "direct");
+        let host: SocketAddr = answer["cands"][0].as_str().unwrap().parse().unwrap();
+        assert!(host.ip().is_loopback());
+        let first = udp_record(&socket, &mut transport, &auth, host);
+        let plain = session.open(&first).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&plain[1..]).unwrap()["t"],
+            "apps"
+        );
+        let mut response = vec![0x10];
+        response.extend(serde_json::to_vec(&json!({"t":"apps","apps":[],"via":"direct"})).unwrap());
+        transport.queue(session.seal(&response));
+        let second = udp_record(&socket, &mut transport, &auth, host);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&session.open(&second).unwrap()[1..]).unwrap()["t"],
+            "apps"
+        );
+        // Leave the second record unacknowledged and tell the desktop the path
+        // failed. It must relay exactly the same ciphertext, not reseal it.
+        send(
+            &room,
+            &mut session,
+            json!({"t":"direct","down":"fixture loss"}),
+        );
+        assert_eq!(message(&room), second);
+        assert!(session.open(&second).is_none());
+        send(
+            &room,
+            &mut session,
+            json!({"t":"apps","apps":[],"via":"relay"}),
+        );
+        std::thread::sleep(Duration::from_millis(300));
+    });
+    let mut client = Client::connect(desktop, &peer);
+    client.wait_hello(Duration::from_secs(25)).unwrap();
+    client.announce(false).unwrap();
+    let cancel = AtomicBool::new(false);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !client.direct_ready() && Instant::now() < deadline {
+        client.poll(Duration::from_millis(50)).unwrap();
+    }
+    assert!(client.direct_ready(), "authenticated UDP path never opened");
+    assert_eq!(
+        install::inventory(&mut client, &cancel).unwrap()["via"],
+        "direct"
+    );
+    assert_eq!(
+        install::inventory(&mut client, &cancel).unwrap()["via"],
+        "relay"
+    );
+    assert!(!client.direct_ready());
+    fixture.join().unwrap();
 }

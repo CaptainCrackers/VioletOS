@@ -25,7 +25,7 @@ Open `companion/windows/target/release/violet-desktop.exe`.
 - **History** — starting a new conversation archives the typed and transcribed voice turns under the current Windows user’s DPAPI protection. Browse previous conversations from the desktop History page or the CLI with `history` and `history CONVERSATION_ID`. Forgetting the handset clears its archives. Conversations retired before this feature was installed cannot be recovered.
 - **Apps** — stop the chat companion, refresh the phone's app inventory, open or uninstall installed apps, and select an existing compatible ARM ELF or packaged Violet Python app. Uninstalling permanently removes that app and its data after confirmation. The companion checks the handset's reported architecture and Python capability, sends the program and waits for the matching receipt.
 
-The relay is the official Chariot endpoint by default, with WebSocket and HTTP-polling fallback. The wire role is still `mac` for compatibility with existing handsets. Only one process may use each profile. An alternate development profile can be passed as `--profile DIRECTORY` to either executable.
+The relay is the official Chariot endpoint by default, with WebSocket and HTTP-polling fallback. After the paired handset offers direct candidates, the companion also negotiates the existing authenticated UDP path. App transfers and chat can use that path, with unacknowledged encrypted records returned to the relay on loss. Set `VIOLET_AGENT_STUN=off` to opt out of direct negotiation. The wire role is still `mac` for compatibility with existing handsets. Only one process may use each profile. An alternate development profile can be passed as `--profile DIRECTORY` to either executable.
 
 ## Build a portable Windows package
 
@@ -145,7 +145,7 @@ See the repository's [contribution guide](../../CONTRIBUTING.md) and [Violet Age
 ## Remaining work
 
 - Real handset pairing and app-install acceptance, including phones with the currently shipped firmware.
-- Direct UDP transport and physical handset voice/dictation and app-model acceptance.
+- Physical handset direct UDP, voice/dictation and app-model acceptance on real networks and devices.
 - Automatic Python runtime provisioning, native app toolchain and agent-driven app building.
 - Automatic upgrades, signed Windows installer and broader Mac feature parity. A portable ZIP build is available for alpha testers.
 

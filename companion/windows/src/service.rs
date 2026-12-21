@@ -619,6 +619,7 @@ pub fn serve_with_voice(
     let _warmup = ModelWarmup::start(&provider, done_tx.clone());
     let mut worker: Option<Arc<AtomicBool>> = None;
     let mut microphone_seen = false;
+    let mut direct_seen = false;
     let revision = secure::hex(&secure::random::<16>());
     let mut sequence = 0u64;
     notify(ServiceUpdate::Status {
@@ -850,6 +851,21 @@ pub fn serve_with_voice(
                 }
                 _ => {}
             },
+        }
+        let direct_now = client.direct_ready();
+        if direct_now != direct_seen {
+            direct_seen = direct_now;
+            if client.ready() {
+                notify(ServiceUpdate::Status {
+                    text: if direct_now {
+                        "Connected over direct UDP."
+                    } else {
+                        "Direct UDP unavailable; using encrypted relay."
+                    }
+                    .into(),
+                    online: true,
+                });
+            }
         }
         if let Some(commands) = commands {
             while let Ok(command) = commands.try_recv() {

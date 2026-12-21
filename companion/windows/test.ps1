@@ -38,6 +38,8 @@ try {
             if ($LASTEXITCODE -ne 0) { throw "$mode encrypted relay test failed" }
             cargo test --locked --manifest-path $manifest paired_chat_and_install_round_trip -- --ignored
             if ($LASTEXITCODE -ne 0) { throw "$mode handset workflow test failed" }
+            cargo test --locked --manifest-path $manifest direct_path_then_relay_fallback -- --ignored
+            if ($LASTEXITCODE -ne 0) { throw "$mode direct transport fallback test failed" }
         } finally {
             if (!$relay.HasExited) { Stop-Process -Id $relay.Id }
         }

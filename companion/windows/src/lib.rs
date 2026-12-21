@@ -1,5 +1,8 @@
 //! Windows companion protocol foundation. The handset's platform-independent
 //! implementations are compiled directly, keeping both peers on one protocol.
+#[path = "../../../apps/open/agent/src/direct.rs"]
+pub mod direct;
+mod direct_host;
 #[path = "../../../apps/open/agent/src/link.rs"]
 pub mod link;
 #[path = "../../../apps/open/agent/src/secure.rs"]
