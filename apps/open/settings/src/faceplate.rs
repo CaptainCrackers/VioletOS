@@ -56,6 +56,7 @@ pub enum Action {
     Relay(bool),
     /// Cellular data, on or off.
     Cellular(bool),
+    Meter(bool),
     CellularApnPreset(usize),
     CellularIpFamily(usize),
     NewCode,
@@ -175,6 +176,7 @@ enum Act {
     Usb(bool),
     Relay(bool),
     Cellular(bool),
+    Meter(bool),
     NewCode,
     City(usize),
     Passcode(&'static str),
@@ -1094,6 +1096,12 @@ fn cellular_page(st: &Status) -> Vec<Part> {
             ],
         ),
     ];
+    if let Some(allowed) = st.meter_allowed {
+        out.push(rows(None, vec![(Row::new("Allow Meter to control data")
+            .caption("All apps, including in the background")
+            .trail(Trail::Switch(if allowed { 1.0 } else { 0.0 })), Act::Meter(!allowed))]));
+        out.push(Part::Note("Meter can turn mobile data on or off and stops it at 100 MB per day. Turn this off to remove the limit."));
+    }
     if usable && st.cell_sim != "absent" {
         let carrier = match (st.cell_carrier.is_empty(), st.cell_plmn.is_empty()) {
             (false, _) => st.cell_carrier.clone(),
@@ -2857,7 +2865,7 @@ impl Menu {
                 if self.switch_row(st, n, i) {
                     return Some(Touch::Knob(n, i));
                 }
-                let choice = matches!(act, Act::Set(..) | Act::Switch { .. } | Act::UsePreset(_) | Act::City(_) | Act::Shield(_) | Act::ScreenAccess(_) | Act::Usb(_) | Act::Relay(_) | Act::Cellular(_) | Act::May(..) | Act::Choose(..) | Act::Grant(..) | Act::Roaming);
+                let choice = matches!(act, Act::Set(..) | Act::Switch { .. } | Act::UsePreset(_) | Act::City(_) | Act::Shield(_) | Act::ScreenAccess(_) | Act::Usb(_) | Act::Relay(_) | Act::Cellular(_) | Act::Meter(_) | Act::May(..) | Act::Choose(..) | Act::Grant(..) | Act::Roaming);
                 // a strong or accent key is felt as its press shows (fp-button)
                 let felt = matches!(self.parts(st).get(n), Some(Part::Key { tone: Tone::Strong | Tone::Accent, .. }));
                 (!choice).then_some(Touch::Row(n, i, felt))
@@ -3092,6 +3100,7 @@ impl Menu {
             }
             Act::Shield(on) => Some(Action::Shield(on)),
             Act::Relay(on) => Some(Action::Relay(on)),
+            Act::Meter(on) => Some(Action::Meter(on)),
             Act::Cellular(on) => Some(Action::Cellular(on)),
             Act::ScreenAccess(on) => Some(Action::ScreenAccess(on)),
             Act::Usb(on) => Some(Action::Usb(on)),
