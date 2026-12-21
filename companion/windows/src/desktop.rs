@@ -14,7 +14,7 @@ use violet_windows_companion::{
     client::{Client, Event},
     install,
     pairing::{self, Invitation},
-    profile::{Profile, Store},
+    profile::{ArchiveSummary, ArchivedConversation, Profile, Store},
     service::{self, Provider, ServiceCommand, ServiceUpdate},
     voice::VoiceChoice,
     Result,
@@ -31,6 +31,7 @@ const PANEL: Color32 = Color32::from_rgb(29, 25, 41);
 enum Page {
     Connection,
     Chat,
+    History,
     Apps,
 }
 
@@ -71,6 +72,9 @@ enum Update {
     Qr(String),
     History(Vec<Turn>),
     Partial(String, String),
+    Archives(Vec<ArchiveSummary>),
+    Archived(ArchivedConversation),
+    ArchiveError(String),
     Apps(Value),
     Models(Vec<String>),
     Done(std::result::Result<(), String>),
@@ -81,6 +85,9 @@ struct Desktop {
     page: Page,
     profile: ViewProfile,
     partial: Option<(String, String)>,
+    archives: Vec<ArchiveSummary>,
+    selected_archive: Option<String>,
+    archive: Option<ArchivedConversation>,
     local_models: Vec<String>,
     enable_voice: bool,
     voice_choice: VoiceChoice,
@@ -160,6 +167,9 @@ impl Desktop {
             page: Page::Connection,
             profile,
             partial: None,
+            archives: Vec::new(),
+            selected_archive: None,
+            archive: None,
             local_models: Vec::new(),
             enable_voice: false,
             voice_choice: VoiceChoice::Automatic,
@@ -278,6 +288,15 @@ impl Desktop {
                     ServiceUpdate::Partial { id, text } => {
                         let _ = tx.send(Update::Partial(id, text));
                     }
+                    ServiceUpdate::Archives(archives) => {
+                        let _ = tx.send(Update::Archives(archives));
+                    }
+                    ServiceUpdate::Archived(archive) => {
+                        let _ = tx.send(Update::Archived(archive));
+                    }
+                    ServiceUpdate::ArchiveError(error) => {
+                        let _ = tx.send(Update::ArchiveError(error));
+                    }
                 },
                 voice_choice,
             )
@@ -371,9 +390,7 @@ impl Desktop {
 
     fn forget(&mut self) {
         self.start(|store, profile, tx, _| {
-            profile.peer = None;
-            profile.chat = Default::default();
-            store.save(profile)?;
+            store.forget_peer(profile)?;
             notify(
                 tx,
                 "Local pairing removed. Unpair in the phone's Settings as well.",
@@ -392,6 +409,11 @@ impl Desktop {
                     self.online = online;
                 }
                 Update::Profile(profile) => {
+                    if profile.name.is_none() {
+                        self.archives.clear();
+                        self.archive = None;
+                        self.selected_archive = None;
+                    }
                     self.profile = profile;
                 }
                 Update::Qr(code) => {
@@ -408,6 +430,23 @@ impl Desktop {
                     self.profile.history = turns;
                 }
                 Update::Partial(id, text) => self.partial = Some((id, text)),
+                Update::Archives(archives) => {
+                    if self
+                        .selected_archive
+                        .as_ref()
+                        .is_some_and(|scope| !archives.iter().any(|a| &a.scope == scope))
+                    {
+                        self.selected_archive = None;
+                        self.archive = None;
+                    }
+                    self.archives = archives;
+                }
+                Update::Archived(archive) => {
+                    if self.selected_archive.as_ref() == Some(&archive.scope) {
+                        self.archive = Some(archive);
+                    }
+                }
+                Update::ArchiveError(error) => self.error = Some(error),
                 Update::Apps(value) => self.inventory = Some(value),
                 Update::Models(models) => {
                     if !models.contains(&self.selected_model) {
@@ -660,6 +699,103 @@ impl Desktop {
         }
     }
 
+    fn refresh_archives(&mut self) {
+        if let Some(service) = self.service.as_ref() {
+            let _ = service.send(ServiceCommand::ListArchives);
+        } else if !self.busy {
+            self.start(|store, profile, tx, _| {
+                let _ = tx.send(Update::Archives(store.list_archives(profile)?));
+                Ok(())
+            });
+        }
+    }
+
+    fn select_archive(&mut self, scope: String) {
+        self.selected_archive = Some(scope.clone());
+        self.archive = None;
+        if let Some(service) = self.service.as_ref() {
+            let _ = service.send(ServiceCommand::ReadArchive(scope));
+        } else if !self.busy {
+            self.start(move |store, profile, tx, _| {
+                let _ = tx.send(Update::Archived(store.read_archive(profile, &scope)?));
+                Ok(())
+            });
+        }
+    }
+
+    fn history(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.heading("Conversation history");
+            if ui
+                .add_enabled(
+                    !self.busy || self.service.is_some(),
+                    egui::Button::new("Refresh"),
+                )
+                .clicked()
+            {
+                self.refresh_archives();
+            }
+        });
+        if self.archives.is_empty() {
+            ui.label(RichText::new("Ended conversations will appear here.").color(MUTED));
+            return;
+        }
+        ui.columns(2, |columns| {
+            let mut selection = None;
+            egui::ScrollArea::vertical()
+                .id_salt("archive-list")
+                .show(&mut columns[0], |ui| {
+                    for archive in &self.archives {
+                        if ui
+                            .add_enabled(
+                                !self.busy || self.service.is_some(),
+                                egui::Button::new(&archive.title).selected(
+                                    self.selected_archive.as_ref() == Some(&archive.scope),
+                                ),
+                            )
+                            .clicked()
+                        {
+                            selection = Some(archive.scope.clone());
+                        }
+                        ui.label(
+                            RichText::new(format!("{} turns", archive.turns))
+                                .small()
+                                .color(MUTED),
+                        );
+                        ui.separator();
+                    }
+                });
+            if let Some(scope) = selection {
+                self.select_archive(scope);
+            }
+            egui::ScrollArea::vertical()
+                .id_salt("archive-turns")
+                .show(&mut columns[1], |ui| {
+                    if let Some(archive) = &self.archive {
+                        for turn in &archive.turns {
+                            ui.label(RichText::new("You").color(ACCENT).strong());
+                            ui.label(&turn.text);
+                            match &turn.outcome {
+                                Outcome::Done(text) => {
+                                    ui.label(RichText::new("Violet").color(GREEN).strong());
+                                    ui.label(text);
+                                }
+                                Outcome::Failed(error) => {
+                                    ui.label(RichText::new(error).color(MUTED));
+                                }
+                                Outcome::Queued | Outcome::Running => {
+                                    ui.label(RichText::new("Conversation ended").color(MUTED));
+                                }
+                            }
+                            ui.separator();
+                        }
+                    } else {
+                        ui.label(RichText::new("Select a conversation to read it.").color(MUTED));
+                    }
+                });
+        });
+    }
+
     fn apps(&mut self, ui: &mut egui::Ui) {
         ui.heading("Phone apps");
         ui.label(
@@ -778,10 +914,14 @@ impl eframe::App for Desktop {
                 for (page, label) in [
                     (Page::Connection, "Connection"),
                     (Page::Chat, "Conversation"),
+                    (Page::History, "History"),
                     (Page::Apps, "Apps"),
                 ] {
                     if ui.selectable_label(self.page == page, label).clicked() {
                         self.page = page;
+                        if page == Page::History {
+                            self.refresh_archives();
+                        }
                     }
                 }
                 ui.add_space(10.0);
@@ -830,6 +970,7 @@ impl eframe::App for Desktop {
             .show(ctx, |ui| match self.page {
                 Page::Connection => self.connection(ui),
                 Page::Chat => self.chat(ui),
+                Page::History => self.history(ui),
                 Page::Apps => self.apps(ui),
             });
     }

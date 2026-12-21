@@ -11,7 +11,7 @@ use violet_windows_companion::{
 };
 
 fn help() {
-    println!("Violet Agent for Windows — development CLI\n\n  pair [--relay URL]         Show a QR for the phone to scan\n  pair-code                  Read the phone's invitation from standard input\n  status                     Show the saved phone\n  serve --codex              Enable typed chat via signed-in Codex (cloud)\n  serve --echo-test          Test typed chat locally\n  serve --ollama MODEL       Use an installed local Ollama model\n  models                     List installed Ollama models\n  apps                       List installed phone apps\n  open NAME                  Launch an app on the phone\n  chat-once --echo-test TEXT   Send one local test conversation turn\n  install NAME TITLE FILE    Install a compatible packaged Violet app\n  unpair                     Send unpair to the connected phone\n  forget                     Remove local pairing (unpair the phone separately)\n\nOptional: --profile DIRECTORY before the command. Add --voice after a serve provider to enable experimental local speech.");
+    println!("Violet Agent for Windows — development CLI\n\n  pair [--relay URL]         Show a QR for the phone to scan\n  pair-code                  Read the phone's invitation from standard input\n  status                     Show the saved phone\n  serve --codex              Enable typed chat via signed-in Codex (cloud)\n  serve --echo-test          Test typed chat locally\n  serve --ollama MODEL       Use an installed local Ollama model\n  models                     List installed Ollama models\n  apps                       List installed phone apps\n  open NAME                  Launch an app on the phone\n  chat-once --echo-test TEXT   Send one local test conversation turn\n  install NAME TITLE FILE    Install a compatible packaged Violet app\n  unpair                     Send unpair to the connected phone\n  history [CONVERSATION_ID]   List or view local archived conversations\n  forget                     Remove local pairing (unpair the phone separately)\n\nOptional: --profile DIRECTORY before the command. Add --voice after a serve provider to enable experimental local speech.");
 }
 
 fn connect(profile: &mut Profile, store: &Store) -> Result<(Client, serde_json::Value)> {
@@ -338,19 +338,26 @@ fn run() -> Result<()> {
                     client.poll(Duration::from_millis(100))?,
                     Event::Disconnected
                 ) {
-                    profile.peer = None;
-                    profile.chat = Default::default();
-                    store.save(&profile)?;
+                    store.forget_peer(&mut profile)?;
                     println!("Disconnected after unpair request. Local pairing removed. Check the phone shows no pairing.");
                     return Ok(());
                 }
             }
             return Err("The phone did not disconnect after the unpair request. Check the phone and use forget if it has unpaired.".into());
         }
+        "history" => match args.get(1).map(String::as_str) {
+            Some(scope) if args.len() == 2 => println!(
+                "{}",
+                serde_json::to_string_pretty(&store.read_archive(&profile, scope)?)?
+            ),
+            None => println!(
+                "{}",
+                serde_json::to_string_pretty(&store.list_archives(&profile)?)?
+            ),
+            _ => return Err("Use history or history CONVERSATION_ID".into()),
+        },
         "forget" => {
-            profile.peer = None;
-            profile.chat = Default::default();
-            store.save(&profile)?;
+            store.forget_peer(&mut profile)?;
             println!("Local pairing removed. Unpair on the phone as well.");
         }
         _ => {

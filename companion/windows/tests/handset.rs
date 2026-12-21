@@ -140,6 +140,7 @@ fn paired_chat_and_install_round_trip() {
     let (install_done_tx, install_done_rx) = mpsc::channel();
     let (service_start_tx, service_start_rx) = mpsc::channel();
     let (commands_tx, commands_rx) = mpsc::channel();
+    let (archive_tx, archive_rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let fixture_cancel = cancel.clone();
     let fixture = std::thread::spawn(move || {
@@ -238,6 +239,28 @@ fn paired_chat_and_install_round_trip() {
             receive(&room, &mut session, "conversation_status")["status"],
             "accepted"
         );
+        commands_tx
+            .send(service::ServiceCommand::ListArchives)
+            .unwrap();
+        let archives = archive_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        match archives {
+            service::ServiceUpdate::Archives(items) => {
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].scope, SCOPE);
+                assert_eq!(items[0].turns, 2);
+            }
+            _ => panic!("Expected archive list"),
+        }
+        commands_tx
+            .send(service::ServiceCommand::ReadArchive(SCOPE.into()))
+            .unwrap();
+        match archive_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            service::ServiceUpdate::Archived(archive) => {
+                assert_eq!(archive.turns[0].text, "Hello Violet");
+                assert_eq!(archive.turns[1].text, "Hello from desktop");
+            }
+            _ => panic!("Expected archived transcript"),
+        }
         send(
             &room,
             &mut session,
@@ -292,11 +315,21 @@ fn paired_chat_and_install_round_trip() {
         Provider::EchoTest,
         &cancel,
         Some(&commands_rx),
-        |_| {},
+        |update| {
+            if matches!(update, service::ServiceUpdate::Archives(ref items) if !items.is_empty())
+                || matches!(
+                    update,
+                    service::ServiceUpdate::Archived(_) | service::ServiceUpdate::ArchiveError(_)
+                )
+            {
+                archive_tx.send(update).unwrap();
+            }
+        },
     )
     .unwrap();
     fixture.join().unwrap();
     assert!(store.load().unwrap().peer.is_none());
+    assert_eq!(std::fs::read_dir(dir.join("archives")).unwrap().count(), 0);
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }

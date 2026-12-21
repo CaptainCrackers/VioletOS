@@ -55,7 +55,7 @@ pub fn transcript(scope: &str, id: &str, text: &str) -> Value {
 }
 
 impl Journal {
-    pub fn reset(&mut self, scope: &str) -> Result<(), &'static str> {
+    pub fn validate_reset(&self, scope: &str) -> Result<(), &'static str> {
         if !valid_id(scope) {
             return Err("Invalid conversation identifier.");
         }
@@ -64,6 +64,14 @@ impl Journal {
         }
         if self.retired.iter().any(|id| id == scope) {
             return Err("That conversation has already ended.");
+        }
+        Ok(())
+    }
+
+    pub fn reset(&mut self, scope: &str) -> Result<(), &'static str> {
+        self.validate_reset(scope)?;
+        if self.scope == scope {
+            return Ok(());
         }
         if !self.scope.is_empty() {
             self.retired.push(std::mem::take(&mut self.scope));

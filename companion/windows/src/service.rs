@@ -1,7 +1,7 @@
 use crate::{
     chat::{self, Outcome},
     client::{Client, Event},
-    profile::{Profile, Store},
+    profile::{ArchiveSummary, ArchivedConversation, Profile, Store},
     secure,
     voice::{Update as VoiceUpdate, Voice, VoiceChoice},
     Result,
@@ -406,6 +406,8 @@ fn trimmed(mut text: String) -> String {
 pub enum ServiceCommand {
     Text(String),
     NewConversation,
+    ListArchives,
+    ReadArchive(String),
 }
 
 #[derive(Clone, Debug)]
@@ -413,6 +415,9 @@ pub enum ServiceUpdate {
     Status { text: String, online: bool },
     History(Vec<crate::chat::Turn>),
     Partial { id: String, text: String },
+    Archives(Vec<ArchiveSummary>),
+    Archived(ArchivedConversation),
+    ArchiveError(String),
 }
 
 pub fn serve(
@@ -540,7 +545,8 @@ pub fn serve_with_voice(
                     let phone_scope = packet["conversation_id"].as_str().unwrap_or("");
                     if profile.chat.scope.is_empty() || packet["reset_pending"] == true {
                         let previous = profile.chat.scope.clone();
-                        if profile.chat.reset(phone_scope).is_ok() {
+                        if profile.chat.validate_reset(phone_scope).is_ok() {
+                            store.reset_conversation(profile, phone_scope)?;
                             if previous != phone_scope {
                                 if let Some(active) = worker.as_ref() {
                                     active.store(true, Ordering::Relaxed);
@@ -637,18 +643,19 @@ pub fn serve_with_voice(
                     }
                     let scope = packet["conversation_id"].as_str().unwrap_or("");
                     let previous = profile.chat.scope.clone();
-                    match profile.chat.reset(scope) {
+                    match store.reset_conversation(profile, scope) {
                         Ok(()) => {
                             if previous != scope {
                                 if let Some(active) = worker.as_ref() {
                                     active.store(true, Ordering::Relaxed);
                                 }
                             }
-                            store.save(profile)?;
                             notify(ServiceUpdate::History(recent_history(profile)));
                             client.send(&chat::reset_receipt(scope, None))?;
                         }
-                        Err(error) => client.send(&chat::reset_receipt(scope, Some(error)))?,
+                        Err(error) => {
+                            client.send(&chat::reset_receipt(scope, Some(&error.to_string())))?
+                        }
                     }
                 }
                 "chat_models" => {
@@ -682,14 +689,13 @@ pub fn serve_with_voice(
                     if let Some(active) = worker.as_ref() {
                         active.store(true, Ordering::Relaxed);
                     }
-                    profile.peer = None;
-                    profile.chat = Default::default();
-                    store.save(profile)?;
+                    store.forget_peer(profile)?;
                     notify(ServiceUpdate::Status {
                         text: "Phone unpaired.".into(),
                         online: false,
                     });
                     notify(ServiceUpdate::History(Vec::new()));
+                    notify(ServiceUpdate::Archives(Vec::new()));
                     return Ok(());
                 }
                 _ => {}
@@ -697,6 +703,23 @@ pub fn serve_with_voice(
         }
         if let Some(commands) = commands {
             while let Ok(command) = commands.try_recv() {
+                let command = match command {
+                    ServiceCommand::ListArchives => {
+                        match store.list_archives(profile) {
+                            Ok(archives) => notify(ServiceUpdate::Archives(archives)),
+                            Err(error) => notify(ServiceUpdate::ArchiveError(error.to_string())),
+                        }
+                        continue;
+                    }
+                    ServiceCommand::ReadArchive(scope) => {
+                        match store.read_archive(profile, &scope) {
+                            Ok(archive) => notify(ServiceUpdate::Archived(archive)),
+                            Err(error) => notify(ServiceUpdate::ArchiveError(error.to_string())),
+                        }
+                        continue;
+                    }
+                    command => command,
+                };
                 if !client.ready() || !chat::valid_id(&profile.chat.scope) {
                     notify(ServiceUpdate::Status {
                         text: "Wait for the phone's conversation to connect.".into(),
@@ -726,17 +749,14 @@ pub fn serve_with_voice(
                             client.send(&json!({"t":"audio","ctl":{"type":"stop"}}))?;
                         }
                         let scope = secure::hex(&secure::random::<16>());
-                        profile
-                            .chat
-                            .reset(&scope)
-                            .map_err(|error| error.to_string())?;
+                        store.reset_conversation(profile, &scope)?;
                         if let Some(active) = worker.as_ref() {
                             active.store(true, Ordering::Relaxed);
                         }
-                        store.save(profile)?;
                         client.send(&json!({"t":"new_conversation","conversation_id":scope}))?;
                         notify(ServiceUpdate::History(recent_history(profile)));
                     }
+                    ServiceCommand::ListArchives | ServiceCommand::ReadArchive(_) => unreachable!(),
                 }
             }
         }
