@@ -175,7 +175,7 @@ impl Store {
                 f.label(cv, fp::t().title, "Screenshots", 20., y, st::INK);
                 y += 32.;
                 for (i, pic) in d.screenshots.iter().enumerate() {
-                    let x = 20. + i as f32 * 164.;
+                    let x = if d.screenshots.len() == 1 {102.} else {20. + i as f32 * 164.};
                     st::tile(cv, x, y, 156., 278., st::TILE);
                     shot(cv, pic, x + 8., y + 8.);
                 }

@@ -883,13 +883,11 @@ impl Store {
         self.mix() && self.query.trim().is_empty()
     }
 
-    /// The rows of the first page: the switch's kind's most fetched (three) and then every
-    /// application of that kind, the most fetched first (faceplate 8332971: the switch at the top
-    /// chooses both); and how many of them are the most fetched.
+    /// The first three rows lead discovery. The remaining rows never repeat them.
     fn mix_rows(&self) -> (Vec<&Entry>, usize) {
         let shown = self.mix_kind();
         let n = shown.len().min(studio::MOST);
-        (shown.iter().take(n).copied().chain(shown.iter().copied()).collect(), n)
+        (shown, n)
     }
 
     /// Every application of the switch's kind, the most fetched first (All: the Store's own).
@@ -904,7 +902,15 @@ impl Store {
     }
 
     fn mix_layout(&self) -> studio::Mix {
-        studio::mix(self.mix_rows().1)
+        let mut m = studio::mix(self.mix_rows().1);
+        if !self.entries.iter().any(Entry::mine) {
+            let gap = m.most_name - m.yours_name;
+            m.most_name -= gap;
+            m.most -= gap;
+            m.list_name -= gap;
+            m.list -= gap;
+        }
+        m
     }
 
     /// Where the search field stands in Studio: under the figure on the first page.
@@ -1257,7 +1263,7 @@ impl Store {
         if self.offline.is_some() && (40.0..104.0).contains(&(y+lift)) && x>196.0 {return Target::Refresh;}
         if self.mix_page() {
             let m = self.mix_layout();
-            if (m.yours - lift..m.yours - lift + studio::YOURS_H).contains(&y) {
+            if self.entries.iter().any(Entry::mine) && (m.yours - lift..m.yours - lift + studio::YOURS_H).contains(&y) {
                 return Target::Yours;
             }
             if studio::see_all_hit(x, y, m.most_name - lift) {
@@ -2310,20 +2316,14 @@ impl Store {
         let (_, foot) = self.window();
         let lift = self.lift();
         let outer = cv.clip();
-        // (9 Dec, evening, the scroll edge: faceplate 3b48da0) what scrolls runs on under the key at
-        // the foot to the screen's bottom edge (never under the keyboard); the key floats over it
-        let low = if self.up() > 0.0 { foot } else { H };
+        // Keep list text clear of the fixed action and the home indicator.
+        let low = foot;
         let window = outer.intersect(fp::bounds(0.0, 0.0, W, low));
         cv.set_clip(window);
         // (its words move with it by whole device pixels)
         let shift = cv.shift_by(-fp::px(lift));
         f.label(cv,fp::Style{size:32.,line:38.,weight:400,..studio::name_style()},"Store",20.,studio::NAME_TOP-lift-8.,studio::INK);
         if let Some(text)=&self.offline {f.label(cv,fp::t().caption,text,202.,studio::NAME_TOP-lift+4.,fp::studio::TILE_INK);}
-        if self.mix() {
-            // (9 Dec, mix) the number of applications the Store lists as the page's figure
-            // (9 Dec, the owner: "Store mix: I don't want the 20 apps text at the top, just remove that
-            // section") no figure: the name alone, as every first page
-        }
         let field = self.field_top() - lift;
         studio::search(cv, f, field, "Search applications", &self.query);
         if self.typing == Some(Field::Search) {
@@ -2335,11 +2335,17 @@ impl Store {
         if self.mix_page() {
             let m = self.mix_layout();
             let mine: Vec<String> = self.entries.iter().filter(|e| e.mine()).map(|e| e.picture.clone()).collect();
-            studio::group(cv, f, "Yours", &mine.len().to_string(), false, m.yours_name - lift);
-            studio::yours(cv, f, m.yours - lift, &mine, self.pressed == Some(Target::Yours), |cv, name, x, y| picture(cv, name, 0, x, y, studio::PIC, studio::INK));
+            if !mine.is_empty() {
+                studio::group(cv, f, "Yours", &mine.len().to_string(), false, m.yours_name - lift);
+                studio::yours(cv, f, m.yours - lift, &mine, self.pressed == Some(Target::Yours), |cv, name, x, y| picture(cv, name, 0, x, y, studio::PIC, studio::INK));
+            }
             studio::group(cv, f, "Trending", "See all", true, m.most_name - lift);
             studio::switch(cv, f, m.switch - lift, self.kind2);
-            studio::group(cv, f, studio::list_name(self.kind2), &self.mix_kind().len().to_string(), false, m.list_name - lift);
+            let remaining = self.mix_kind().len().saturating_sub(studio::MOST);
+            if remaining > 0 {
+                let title = if self.kind2 == 0 { "More apps".into() } else { format!("More {}", studio::list_name(self.kind2).to_lowercase()) };
+                studio::group(cv, f, &title, &remaining.to_string(), false, m.list_name - lift);
+            }
         } else if self.drill.is_some() && self.query.trim().is_empty() {
             let name = match self.kind {
                 catalogue::MINE => "Yours",
@@ -2753,13 +2759,25 @@ impl Store {
         let h = Self::key_h();
         let state = self.state(entry);
         if studio_on() {
+            let stage = self.downloading.get(&entry.key);
             let word=if self.transfers.get(&entry.key).is_some_and(|h|h.cancelled()){"Canceling…".into()}
-                else if let Some(s)=self.downloading.get(&entry.key){format!("{} · Cancel",product::status(*s))}
+                else if let Some(s)=stage {
+                    match s {
+                        github::InstallStage::Bytes(n, d) => format!("{}% · Cancel", n.saturating_mul(100) / (*d).max(1)),
+                        github::InstallStage::Installing => "Installing".into(),
+                        github::InstallStage::Verifying => "Verifying".into(),
+                        _ => "Cancel".into(),
+                    }
+                }
                 else if entry.installed{"Open".into()}else if self.no_release.contains(&entry.key){"Build in Agent".into()}
                 else if self.failed.contains(&entry.key){"Retry".into()}else if self.page_repo(entry).is_none(){"Ask Violet".into()}else{"Get".into()};
             let st=fp::studio::text_style();
             cv.round_rect(fp::bounds(x,deck,get_w,h),h*fp::SCALE/2.,if self.pressed==Some(Target::PageGet){fp::studio::KEY_PRESSED}else{fp::studio::KEY});
-            f.label_mid(cv,st,&f.fit(st,&word,get_w-20.),x,x+get_w,deck+(h-st.line)/2.,fp::studio::GROUND);
+            let inset = if stage.is_some() {
+                self.progress(cv, entry, x + 31., deck + h / 2.);
+                34.
+            } else { 0. };
+            f.label_mid(cv, st, &f.fit(st, &word, get_w - inset - 20.), x + inset, x + get_w, deck + (h - st.line) / 2., fp::studio::GROUND);
         } else if state == KeyState::Busy {
             block_key(cv, f, x, deck, get_w, h, "", None, false, Tone::Strong, false, self.travel(Target::PageGet));
             let spun = self.fetching.get(&entry.key).map_or(0.0, |began| since(*began));
@@ -3843,6 +3861,9 @@ mod product_tests {
     #[test]
     fn author_search_and_category_intersect(){
         let mut s=sample();
+        let rows = s.results();
+        assert_eq!(rows.len(),rows.iter().map(|e| &e.key).collect::<HashSet<_>>().len());
+        assert_eq!(s.hit(56.,310.), Target::Row(0));
         s.query="wonderdawg".into();
         s.kind2=1;
         assert!(!s.results().is_empty());
