@@ -96,7 +96,28 @@ def echo_server():
     return server
 
 
-def main():
+class SliceWindow:
+    """A non-buffer memory adapter that mimics a remote guest window."""
+    def __init__(self, backing):
+        self.backing = backing
+        self.polls = 0
+        self.closed = False
+
+    def __getitem__(self, key):
+        return self.backing[key]
+
+    def __setitem__(self, key, value):
+        self.backing[key] = value
+
+    def begin_poll(self, offset, length):
+        assert (offset, length) == (HEADERS, SLOTS * HEADER)
+        self.polls += 1
+
+    def close(self):
+        self.closed = True
+
+
+def main(use_window=False):
     server = echo_server()
     port = server.getsockname()[1]
     udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -125,19 +146,24 @@ def main():
     longest = ".".join(["a" * 63, "b" * 63, "c" * 63, "d" * 61]).encode()
     assert len(longest) == 253
 
-    with tempfile.NamedTemporaryFile() as ram:
-        ram.truncate(net_relay.SIZE)
-        relay = net_relay.Relay(ram.name, offset=0)
+    with tempfile.TemporaryDirectory() as directory:
+        ram = Path(directory) / "guest.ram"
+        with ram.open("wb") as stream:
+            stream.truncate(net_relay.SIZE)
+        backing = bytearray(net_relay.SIZE) if use_window else None
+        window = SliceWindow(backing) if use_window else None
+        relay = net_relay.Relay(memory=window) if use_window else net_relay.Relay(ram, offset=0)
+        guest = backing if use_window else relay.mem
         relay.hosts = {"echo.test": f"127.0.0.1:{port}", longest.decode(): f"127.0.0.1:{port}",
                        "hole.test": "hole.test:9", "late.test": "late.test:9", "nowhere.test": "nowhere.test:80"}
         relay.socks_proxy = None
         net_relay.local_companion = lambda: None
-        app = App(relay.mem)
+        app = App(guest)
         relay.mem[HOLE:HOLE_END] = b"\xa5" * (HOLE_END - HOLE)
         relay.start()
         try:
-            until("the relay's header", lambda: struct.unpack_from("<I", relay.mem, 0)[0] == 0x3254454E)
-            assert struct.unpack_from("<IIII", relay.mem, 4) == (3, 32, 8192, 16384)
+            until("the relay's header", lambda: struct.unpack_from("<I", guest, 0)[0] == 0x3254454E)
+            assert struct.unpack_from("<IIII", guest, 4) == (3, 32, 8192, 16384)
             assert rings(8) + TX + RX <= HOLE and rings(9) == HOLE_END and rings(31) + TX + RX == net_relay.SIZE
 
             # A connect that never answers is taken at once and holds nobody up.
@@ -335,8 +361,12 @@ def main():
             relay.stop()
             server.close()
             udp.close()
-    print("net_relay.py: all tests passed")
+            net_relay.Relay.dial = staticmethod(real_dial)
+        if window:
+            assert window.polls > 0 and window.closed
+    print(f"net_relay.py ({'slice window' if use_window else 'mmap'}): all tests passed")
 
 
 if __name__ == "__main__":
     main()
+    main(use_window=True)

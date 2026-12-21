@@ -104,6 +104,9 @@ def rings(slot):
 
 def local_companion():
     """Read the same-user companion's loopback endpoints on each new connection."""
+    # Windows launchers supply explicit host mappings; discovery is POSIX-only.
+    if os.name == "nt":
+        return None
     try:
         fd = os.open(LOCAL_COMPANION, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd) as stream:
@@ -125,10 +128,16 @@ def local_companion():
 
 
 class Relay(threading.Thread):
-    def __init__(self, ram_path, offset=PAGE):
+    def __init__(self, ram_path=None, offset=PAGE, *, memory=None):
         super().__init__(daemon=True)
-        self.ram = open(ram_path, "r+b")
-        self.mem = mmap.mmap(self.ram.fileno(), SIZE, offset=offset)
+        # The legacy mmap path is unchanged. Windows QEMU has no file-backed
+        # guest RAM; its launcher provides a bounded slice-addressable view.
+        self.ram = None
+        if memory is None:
+            self.ram = open(ram_path, "r+b")
+            self.mem = mmap.mmap(self.ram.fileno(), SIZE, offset=offset)
+        else:
+            self.mem = memory
         self.socks = [None] * SLOTS
         self.udp = [False] * SLOTS
         # Sending was shut down (word 11 is the Open Runtime's to write).
@@ -156,10 +165,12 @@ class Relay(threading.Thread):
         self.stopped = threading.Event()
 
     def word(self, slot, i):
-        return struct.unpack_from("<I", self.mem, HEADERS + slot * HEADER + 4 * i)[0]
+        at = HEADERS + slot * HEADER + 4 * i
+        return struct.unpack("<I", self.mem[at:at + 4])[0]
 
     def put(self, slot, i, v):
-        struct.pack_into("<I", self.mem, HEADERS + slot * HEADER + 4 * i, v & 0xFFFFFFFF)
+        at = HEADERS + slot * HEADER + 4 * i
+        self.mem[at:at + 4] = struct.pack("<I", v & 0xFFFFFFFF)
 
     def drop(self, slot):
         if self.listening[slot]:
@@ -529,10 +540,14 @@ class Relay(threading.Thread):
 
     def run(self):
         # The magic goes in last: the layout words are there when it is seen.
-        struct.pack_into("<III", self.mem, 4, 3, SLOTS, TX)
-        struct.pack_into("<I", self.mem, 16, RX)
-        struct.pack_into("<I", self.mem, 0, MAGIC)
+        self.mem[4:20] = struct.pack("<IIII", 3, SLOTS, TX, RX)
+        self.mem[0:4] = struct.pack("<I", MAGIC)
+        snapshot = getattr(self.mem, "begin_poll", None)
         while not self.stopped.is_set():
+            # Optional Windows guest-memory backend snapshots the small header
+            # region once instead of issuing many cross-process word reads.
+            if snapshot is not None:
+                snapshot(HEADERS, SLOTS * HEADER)
             self.finish()
             for slot in range(SLOTS):
                 seq = self.word(slot, 0)
@@ -558,7 +573,7 @@ class Relay(threading.Thread):
                         self.put(slot, 3, IDLE)
                     self.put(slot, 2, seq)
                 self.pump(slot)
-            time.sleep(0.002)
+            self.stopped.wait(0.002)
 
     def stop(self):
         self.stopped.set()
@@ -568,4 +583,5 @@ class Relay(threading.Thread):
             self.drop(slot)
         self.finish()  # connections that were still being dialled
         self.mem.close()
-        self.ram.close()
+        if self.ram is not None:
+            self.ram.close()
