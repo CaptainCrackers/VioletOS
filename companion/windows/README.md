@@ -47,6 +47,16 @@ python -B companion/windows/emulator.py --state companion/windows/target/accepta
 
 Start Ollama locally and have at least one model installed. Select it from the desktop provider menu or use `serve --ollama MODEL`. The companion connects only to the loopback Ollama API and does not download models. The emulator acceptance run also supports `--local-model MODEL` to exercise a local model through the real guest.
 
+## Offline speech development
+
+The speech engine currently provides local English transcription (CPU int8 Whisper) and Windows speech synthesis. Prepare its isolated Python environment and run a synthetic speech round-trip:
+
+```powershell
+python -B companion/windows/prepare_voice.py
+```
+
+This downloads the English base model once. To repeat the test offline, run `companion/windows/target/voice-runtime/Scripts/python.exe -B companion/windows/voice_worker.py --self-test`. The speech engines communicate through a bounded binary pipe and keep audio in memory. Handset microphone and speaker streaming integration is still under development.
+
 ## Build a Python app on Windows
 
 Python 3.12 and the repository's SDK are sufficient to package a Python app without WSL or a handset. The builder validates syntax and uses Violet's existing VMF1 envelope implementation. With trusted source, `--check` also runs the app against the upstream fake screen, touch and data interfaces.
