@@ -21,6 +21,7 @@ use violet::faceplate::{
 };
 use violet::{
     clipboard::{Editor, Policy},
+    editing::{wrap as lay, Gestures, Layout},
     device,
     keyboard::{self, Key, Keyboard},
     Canvas, Fonts, Rect, Screen,
