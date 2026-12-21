@@ -20,6 +20,7 @@ const ZONE: Zone = Zone { warm: 60_000, hot: 75_000, critical: 95_000, hysteresi
 #[derive(Default)]
 struct Hardware {
     temperature: Option<Reading>,
+    charger: u32,
     load: Option<u32>,
     khz: u32,
     uv: u32,
@@ -30,6 +31,9 @@ struct Hardware {
 }
 struct Fixture(Rc<RefCell<Hardware>>);
 impl Board for Fixture {
+    fn charge(&mut self, _: Option<i32>, _: u64) -> [u32; 2] {
+        [self.0.borrow().charger, 0]
+    }
     fn temperature(&mut self) -> Reading {
         self.0.borrow().temperature.unwrap_or(Reading::Absent)
     }
@@ -269,6 +273,9 @@ fn fogona_power_off_sets_ps_hold_and_restores_it_if_firmware_returns() {
 
 #[test]
 fn charger_reports_distinguish_a_connection_from_a_bolt_and_a_missing_sample() {
+    let mut manager = Manager::new(ZONE, 3);
+    let mut board = Fixture(Rc::new(RefCell::new(Hardware { khz: 2_000_000, uv: 950_000, ..Hardware::default() })));
+    let mut now = 0;
     let mut state = 0;
     let mut plugs = 0;
     let mut unplugs = 0;
@@ -279,11 +286,20 @@ fn charger_reports_distinguish_a_connection_from_a_bolt_and_a_missing_sample() {
         (0x13, CABLE_FULL), (0x14, CABLE_IDLE), (0x15, CABLE_IDLE),
         (0x16, CABLE_IDLE), (0x17, CABLE_IDLE), (1, CABLE_OUT), (1, CABLE_OUT),
     ] {
-        let next = cable_state(report, state);
+        board.0.borrow_mut().charger = report;
+        manager.tick(&mut board, now);
+        assert_eq!(manager.charge_report(), report);
+        assert_eq!(board.0.borrow().shown.charge[0], report);
+        let next = cable_state(manager.charge_report() as u8, state);
         assert_eq!(next, expected);
         plugs += usize::from(state == CABLE_OUT && next != state);
         unplugs += usize::from(state > CABLE_OUT && next == CABLE_OUT);
         state = next;
+        // The key poll can run many times before the next governor sample.
+        board.0.borrow_mut().charger = 0;
+        manager.tick(&mut board, now + 40);
+        assert_eq!(manager.charge_report(), report);
+        now += power::SAMPLE_MS;
     }
     assert_eq!((plugs, unplugs), (1, 1));
 }
