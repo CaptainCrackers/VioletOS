@@ -3,7 +3,10 @@ import Foundation
 extension HostModel {
     @MainActor func installDirectoryApp(_ app: DirectoryApp, onInstalling: @escaping () -> Void,
                                         done: @escaping (Bool, String) -> Void) {
-        let local = app.bundledGame
+        // Only use the bundled copy for an exact match, or where no release exists.
+        let bundledWest = app.package == "dead-west" && app.release?.assetID == 913755121 && app.release?.size == 11955206
+            && app.release?.modified == "2026-12-21T03:14:57Z"
+        let local = (app.release == nil || bundledWest) ? app.bundledGame : nil
         guard local != nil || app.release.map({ AppDirectory.isCompatibleRelease($0, repo: app.repo, package: app.package) }) == true else {
             done(false, "No compatible published release is available. Refresh Apps and try again.")
             return

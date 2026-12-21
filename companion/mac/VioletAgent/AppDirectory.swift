@@ -7,6 +7,10 @@ struct DirectoryRelease: Equatable, Codable, Sendable {
     var url: URL
     var size: Int
     var architecture: String
+    // A replacement upload can keep the same URL, tag and byte count.
+    var assetID: Int64? = nil
+    var modified: String? = nil
+    var published: String? = nil
 }
 
 /// One app in the directory: shared on GitHub, or one Violet comes with.
@@ -34,7 +38,7 @@ struct DirectoryApp: Identifiable, Equatable, Codable, Sendable {
     var bundledGame: URL? {
         guard !builtIn, owner == "Leanderlorenzo", kind == .games else { return nil }
         switch (repo, package) {
-        case ("Leanderlorenzo/violetos-dead-west", "dead-west"), ("Leanderlorenzo/Violet-Apps", "roadkill"):
+        case ("Leanderlorenzo/Dead-West-Violet-OS", "dead-west"), ("Leanderlorenzo/Violet-Apps", "roadkill"):
             return Bundle.main.url(forResource: package, withExtension: "elf", subdirectory: "MacGames")
         default: return nil
         }
@@ -86,7 +90,8 @@ enum AppDirectory {
     /// The app's name on the phone: 1 to 12 of a-z, 0-9, - and _, never one the system keeps.
     static func derivePackage(fullName: String, repoName: String) -> String? {
         let repo = unscopedRepositoryName(repoName).lowercased()
-        let byFullName = ["leanderlorenzo/violetos-mulholland-drive": "mulholland",
+        let byFullName = ["leanderlorenzo/dead-west-violet-os": "dead-west",
+                          "leanderlorenzo/violetos-mulholland-drive": "mulholland",
                           "ladybirdbrowser/ladybird": "ladybird", "nskpaun/skybreak-arena": "skybreak", "nskpaun/violet-app-store": "violet-repos"]
         let byRepo = [
             "skybreak-arena": "skybreak", "violetos-moonlander": "moonlander", "violetos-hypernova": "hypernova",
@@ -181,7 +186,7 @@ enum AppDirectory {
     /// Published native AArch64 executables and standalone Violet Python programs are installable.
     static func releaseAsset(_ data: Data, for app: DirectoryApp) throws -> DirectoryRelease? {
         guard let releases = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { throw Malformed() }
-        for release in releases {
+        for release in releases.sorted(by: { ($0["published_at"] as? String ?? "") > ($1["published_at"] as? String ?? "") }) {
             guard release["draft"] as? Bool == false, release["prerelease"] as? Bool == false,
                   release["published_at"] as? String != nil,
                   let assets = release["assets"] as? [[String: Any]] else { continue }
@@ -191,7 +196,9 @@ enum AppDirectory {
                       let url = URL(string: rawURL), url.scheme == "https", url.host == "github.com",
                       url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
                       url.path.hasPrefix("/" + app.repo + "/releases/download/") else { continue }
-                let selected = DirectoryRelease(name: name, url: url, size: size, architecture: name.lowercased().hasSuffix(".py") ? "python" : "aarch64")
+                let selected = DirectoryRelease(name: name, url: url, size: size, architecture: name.lowercased().hasSuffix(".py") ? "python" : "aarch64",
+                    assetID: asset["id"] as? Int64, modified: asset["updated_at"] as? String,
+                    published: release["published_at"] as? String)
                 if isCompatibleRelease(selected, repo: app.repo, package: app.package) { return selected }
             }
         }
@@ -203,6 +210,7 @@ enum AppDirectory {
         guard ["aarch64", "python"].contains(release.architecture), release.size > 0, release.size <= 32 * 1024 * 1024,
               normalizeRepo(repo) == repo, url.scheme == "https", url.host == "github.com",
               url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
+              url.lastPathComponent == release.name,
               url.path.hasPrefix("/" + repo + "/releases/download/") else { return false }
         // These v2 apps stream from a companion Mac. Keep Preview on the standalone builds.
         switch repo.lowercased() {
@@ -212,7 +220,8 @@ enum AppDirectory {
             guard package == "mulholland", release.name == "mulholland-aarch64.elf",
                   url.lastPathComponent == release.name else { return false }
         case "leanderlorenzo/violetos-synth", "leanderlorenzo/violetos-scanner":
-            guard url.path == "/\(repo)/releases/download/v1.0.0/\(package)-aarch64.elf" else { return false }
+            guard url.path != "/\(repo)/releases/download/v2.0.0/\(package)-aarch64.elf",
+                  release.name == package + "-aarch64.elf", url.lastPathComponent == release.name else { return false }
         default: break
         }
         let lower = release.name.lowercased()
@@ -320,7 +329,9 @@ struct DirectorySelection: Codable {
         var title: String; var package: String; var kind: DirectoryApp.Kind
         var owner: String? = nil
         var artwork: String? = nil
+        var repository: String? = nil
         func matches(_ app: DirectoryApp) -> Bool {
+            if let repository, repository.lowercased() != app.repo.lowercased() { return false }
             if let owner {
                 return !app.builtIn && owner.lowercased() == app.owner.lowercased()
                     && package == app.package
@@ -344,8 +355,16 @@ struct DirectorySelection: Codable {
     static func key(_ value: String) -> String { value.lowercased().replacingOccurrences(of: "&", with: "and").filter { $0.isLetter || $0.isNumber } }
     func apply(_ apps: [DirectoryApp]) -> [DirectoryApp] {
         entries.compactMap { entry in
-            if entry.owner == "Leanderlorenzo", entry.kind == .games {
+            if builtIns != nil && Self.systemPackages.contains(entry.package) { return nil }
+            if entry.owner == "Leanderlorenzo", entry.kind == .games,
+               ["madmax", "roadkill"].contains(entry.package) {
                 let repo = "Leanderlorenzo/Violet-Apps"
+                if let native = apps.first(where: { entry.matches($0) && $0.release != nil }) {
+                    var result = native
+                    result.title = entry.title
+                    result.kind = entry.kind
+                    return result
+                }
                 if entry.package == "madmax" {
                     let name = "madmax-aarch64.elf"
                     let url = URL(string: "https://github.com/Leanderlorenzo/Violet-Apps/releases/download/madmax-native-preview.1/madmax-aarch64.elf")!
@@ -407,10 +426,16 @@ enum HostedDirectory {
             guard !isPrivate, topics.contains("violetos"),
                   AppDirectory.normalizeRepo(rawRepo) == rawRepo else { continue }
             let repoData = try JSONSerialization.data(withJSONObject: ["items": [item]])
-            guard var app = try AppDirectory.parseSearch(repoData).first, seen.insert(app.id).inserted else { continue }
-            app.release = try AppDirectory.releaseAsset(JSONSerialization.data(withJSONObject: releases), for: app)
-            if let release = app.release, AppDirectory.isCompatibleRelease(release, repo: app.repo, package: app.package) {
-                eligible.append(app)
+            guard let base = try AppDirectory.parseSearch(repoData).first else { continue }
+            let data = try JSONSerialization.data(withJSONObject: releases)
+            // Shared collections publish a separate native asset for each package.
+            let packages = rawRepo == "Leanderlorenzo/Violet-Apps" ? ["madmax", "roadkill"] : [base.package]
+            for package in packages {
+                var app = base
+                app.package = package
+                guard seen.insert(app.id).inserted else { continue }
+                app.release = try AppDirectory.releaseAsset(data, for: app)
+                if app.release != nil { eligible.append(app) }
             }
         }
         return Snapshot(generatedAt: generated, apps: eligible)
@@ -468,7 +493,7 @@ final class AppDirectoryStore: ObservableObject {
         var loadedCache = false
         // Old topic-only caches never establish that an app has a downloadable release.
         if let cache, let data = try? Data(contentsOf: cache),
-           let saved = try? JSONDecoder().decode(Cache.self, from: data), saved.version == 2 {
+           let saved = try? JSONDecoder().decode(Cache.self, from: data), saved.version == 3 {
             loadedCache = true
             checked = saved.checked
             let eligible = saved.apps.filter { app in
@@ -490,6 +515,14 @@ final class AppDirectoryStore: ObservableObject {
     }
     struct Throttled: Error {}
 
+    func refreshWhileVisible() async {
+        repeat {
+            await refresh()
+            do { try await Task.sleep(nanoseconds: 60_000_000_000) }
+            catch { return }
+        } while !Task.isCancelled
+    }
+
     func refresh(force: Bool = false, now: Date = Date()) async {
         if status == .loading { return }
         if let hosted {
@@ -503,7 +536,7 @@ final class AppDirectoryStore: ObservableObject {
                 let selected = DirectorySelection.load(beside: cache)?.apply(eligible) ?? eligible
                 let records = Dictionary(uniqueKeysWithValues: eligible.map { ($0.id, Checked(checkedAt: now, release: $0.release)) })
                 if let cache {
-                    let data = try JSONEncoder().encode(Cache(version: 2, apps: eligible, checked: records))
+                    let data = try JSONEncoder().encode(Cache(version: 3, apps: eligible, checked: records))
                     try FileManager.default.createDirectory(at: cache.deletingLastPathComponent(), withIntermediateDirectories: true)
                     try data.write(to: cache, options: .atomic)
                 }
@@ -567,7 +600,7 @@ final class AppDirectoryStore: ObservableObject {
             checked = checked.filter { ids.contains($0.key) }
             fetched = now
             status = partial ? .failed(throttled ? "GitHub’s request limit was reached. Some releases may be missing." : "Some releases couldn’t be checked.") : .idle
-            if let cache, let data = try? JSONEncoder().encode(Cache(version: 2, apps: eligible, checked: checked)) {
+            if let cache, let data = try? JSONEncoder().encode(Cache(version: 3, apps: eligible, checked: checked)) {
                 try? FileManager.default.createDirectory(at: cache.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try? data.write(to: cache, options: .atomic)
             }
@@ -594,5 +627,32 @@ final class AppDirectoryStore: ObservableObject {
         if let http = response as? HTTPURLResponse, [403, 429].contains(http.statusCode) { throw Throttled() }
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw AppDirectory.Malformed() }
         return data
+    }
+}
+
+// Receipts belong to this Preview profile. Never mark a failed install as current.
+struct CatalogReceipts {
+    private let file: URL
+    private var installed: [String: DirectoryRelease]
+    init(directory: URL) {
+        file = directory.appendingPathComponent("catalog-installs.json")
+        installed = (try? JSONDecoder().decode([String: DirectoryRelease].self, from: Data(contentsOf: file))) ?? [:]
+    }
+    func offersUpdate(_ app: DirectoryApp) -> Bool {
+        guard !app.builtIn, let next = app.release else { return false }
+        guard let previous = installed[app.id] else { return true }
+        // Never offer a bundled fallback over a newer live release.
+        if let old = previous.published {
+            guard let new = next.published, new >= old else { return false }
+        }
+        if previous.url == next.url, let old = previous.modified, let new = next.modified, new < old { return false }
+        return previous != next
+    }
+    mutating func record(_ app: DirectoryApp) throws {
+        guard !app.builtIn, let release = app.release else { return }
+        var updated = installed
+        updated[app.id] = release
+        try JSONEncoder().encode(updated).write(to: file, options: .atomic)
+        installed = updated
     }
 }

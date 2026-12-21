@@ -5,136 +5,167 @@
       "package": "arrakis",
       "kind": "games",
       "owner": "Leanderlorenzo",
-      "artwork": "leanderlorenzo-arrakis"
+      "artwork": "leanderlorenzo-arrakis",
+      "repository": "Leanderlorenzo/violetos-arrakis"
     },
     {
       "title": "Synth",
       "package": "synth",
       "kind": "media",
       "owner": "Leanderlorenzo",
-      "artwork": "leanderlorenzo-synth"
+      "artwork": "leanderlorenzo-synth",
+      "repository": "Leanderlorenzo/violetos-synth"
     },
     {
       "title": "MAD MAX",
       "package": "madmax",
       "kind": "games",
       "owner": "Leanderlorenzo",
-      "artwork": "leanderlorenzo-madmax"
+      "artwork": "leanderlorenzo-madmax",
+      "repository": "Leanderlorenzo/Violet-Apps"
     },
     {
       "title": "Pluck",
       "package": "pluck",
-      "kind": "media"
+      "kind": "media",
+      "owner": "wonderdawg",
+      "repository": "wonderdawg/violetos-pluck"
     },
     {
       "title": "Dead Air",
       "package": "dead-air",
       "kind": "games",
       "owner": "Leanderlorenzo",
-      "artwork": "leanderlorenzo-hurlink"
+      "artwork": "leanderlorenzo-hurlink",
+      "repository": "Leanderlorenzo/violetos-dead-air"
     },
     {
       "title": "Sketch",
       "package": "sketch",
       "kind": "tools",
       "owner": "nskpaun",
-      "artwork": "nskpaun-sketch"
+      "artwork": "nskpaun-sketch",
+      "repository": "nskpaun/sketch"
     },
     {
       "title": "Mulholland Drive",
       "package": "mulholland",
       "kind": "games",
       "owner": "Leanderlorenzo",
-      "artwork": "leanderlorenzo-mulholland"
+      "artwork": "leanderlorenzo-mulholland",
+      "repository": "Leanderlorenzo/violetos-mulholland-drive"
     },
     {
       "title": "Scanner",
       "package": "scanner",
       "kind": "tools",
       "owner": "Leanderlorenzo",
-      "artwork": "leanderlorenzo-scanner"
+      "artwork": "leanderlorenzo-scanner",
+      "repository": "Leanderlorenzo/violetos-scanner"
     },
     {
       "title": "Sunslip",
       "package": "sunslip",
       "kind": "games",
       "owner": "Leanderlorenzo",
-      "artwork": "leanderlorenzo-sunslip"
+      "artwork": "leanderlorenzo-sunslip",
+      "repository": "Leanderlorenzo/violetos-sunslip"
     },
     {
       "title": "Roadkill",
       "package": "roadkill",
       "kind": "games",
       "owner": "Leanderlorenzo",
-      "artwork": "leanderlorenzo-roadkill"
+      "artwork": "leanderlorenzo-roadkill",
+      "repository": "Leanderlorenzo/Violet-Apps"
     },
     {
       "title": "Typewriter",
       "package": "typewriter",
       "kind": "tools",
       "owner": "Leanderlorenzo",
-      "artwork": "leanderlorenzo-typewriter"
+      "artwork": "leanderlorenzo-typewriter",
+      "repository": "Leanderlorenzo/violetos-typewriter"
     },
     {
       "title": "Night Shift",
       "package": "night-shift",
       "kind": "games",
       "owner": "Leanderlorenzo",
-      "artwork": "leanderlorenzo-nightshift"
+      "artwork": "leanderlorenzo-nightshift",
+      "repository": "Leanderlorenzo/violetos-night-shift"
     },
     {
       "title": "Dead West",
       "package": "dead-west",
       "kind": "games",
       "owner": "Leanderlorenzo",
-      "artwork": "leanderlorenzo-highmoon"
+      "artwork": "leanderlorenzo-highmoon",
+      "repository": "Leanderlorenzo/Dead-West-Violet-OS"
     },
     {
       "title": "Moon Lander",
       "package": "moonlander",
-      "kind": "games"
+      "kind": "games",
+      "owner": "wonderdawg",
+      "repository": "wonderdawg/violetos-moonlander"
     },
     {
       "title": "Meld",
       "package": "meld",
-      "kind": "games"
+      "kind": "games",
+      "owner": "wonderdawg",
+      "repository": "wonderdawg/violetos-meld"
     },
     {
       "title": "Hypernova",
       "package": "hypernova",
-      "kind": "games"
+      "kind": "games",
+      "owner": "wonderdawg",
+      "repository": "wonderdawg/violetos-hypernova"
     },
     {
       "title": "Converter",
       "package": "converter",
-      "kind": "tools"
+      "kind": "tools",
+      "owner": "ConProgramming",
+      "repository": "ConProgramming/violet-converter"
     },
     {
       "title": "Sandwake",
       "package": "sandwake",
       "kind": "games",
       "owner": "Leanderlorenzo",
-      "artwork": "leanderlorenzo-sandwake"
+      "artwork": "leanderlorenzo-sandwake",
+      "repository": "Leanderlorenzo/violetos-sandwake"
     },
     {
       "title": "Ink and Water",
       "package": "inkwater",
-      "kind": "tools"
+      "kind": "tools",
+      "owner": "wonderdawg",
+      "repository": "wonderdawg/violetos-inkwater"
     },
     {
       "title": "Metronome",
       "package": "metro",
-      "kind": "media"
+      "kind": "media",
+      "owner": "wonderdawg",
+      "repository": "wonderdawg/violetos-metro"
     },
     {
       "title": "Watercolor",
       "package": "watercolor",
-      "kind": "tools"
+      "kind": "tools",
+      "owner": "wonderdawg",
+      "repository": "wonderdawg/violetos-watercolor"
     },
     {
       "title": "Window Seat",
       "package": "windowseat",
-      "kind": "games"
+      "kind": "games",
+      "owner": "wonderdawg",
+      "repository": "wonderdawg/violetos-windowseat"
     }
   ],
   "builtIns": [

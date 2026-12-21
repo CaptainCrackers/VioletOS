@@ -84,6 +84,9 @@ enum GitHubApps {
             case ("leanderlorenzo/violetos-dead-air", "dead-air"):
                 ref = "120e9eea608c7ccc19c0e7645f6819f8b8be6b58"
                 about = ""
+            case ("leanderlorenzo/dead-west-violet-os", "dead-west"):
+                ref = "b632644837abbef1c7d8b14b8218bb6867b8c38b"
+                about = ""
             case ("leanderlorenzo/violetos-dead-west", "dead-west"):
                 ref = "cb8d3b2ad1eea83e6e4c3e02409cc64209859106"
                 about = ""

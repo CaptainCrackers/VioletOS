@@ -40,7 +40,7 @@ enum ReleasedAppDownload {
     }
     static func download(url: URL, expectedSize: Int, into directory: URL, python: Bool = false) async throws -> URL {
         guard expectedSize > 0, expectedSize <= limit else { throw Failure("This release is too large.") }
-        var request = URLRequest(url: url, timeoutInterval: 60)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 60)
         request.setValue("Violet-Agent", forHTTPHeaderField: "User-Agent")
         let (temporary, response) = try await URLSession.shared.download(for: request)
         defer { try? FileManager.default.removeItem(at: temporary) }

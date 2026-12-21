@@ -51,16 +51,18 @@ enum AppDirectoryHost {
         let mac = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
         let resources = mac.appendingPathComponent("VioletAgent")
         let selection = try JSONDecoder().decode(DirectorySelection.self, from: Data(contentsOf: resources.appendingPathComponent("catalog-selection.json")))
-        let approved = selection.entries.filter { $0.artwork != nil }
-        precondition(approved.count == 13)
+        let approved = selection.entries
+        precondition(approved.count == 22)
         var items: [[String: Any]] = []
         for entry in approved {
-            let full = entry.owner! + "/" + entry.package
+            let full = entry.repository!
             var item = repo(full)
             item["private"] = false
-            item["releases"] = try JSONSerialization.jsonObject(with: releases(full))
-            items.append(item)
-            for n in 1...2 {
+            item["releases"] = try JSONSerialization.jsonObject(with: releases(full, name: entry.package + "-aarch64.elf"))
+            if let i = items.firstIndex(where: { $0["full_name"] as? String == full }) {
+                items[i]["releases"] = (items[i]["releases"] as! [Any]) + (item["releases"] as! [Any])
+            } else { items.append(item) }
+            for n in 1...2 where entry.artwork != nil {
                 let image = resources.appendingPathComponent("DirectoryArt/directory-\(entry.artwork!)-\(n).jpg")
                 precondition((try? Data(contentsOf: image).count) ?? 0 > 1000)
             }
@@ -79,6 +81,61 @@ enum AppDirectoryHost {
         for entry in approved {
             let matches = selected.filter { entry.matches($0) }
             precondition(matches.count == 1 && matches[0].owner == entry.owner && matches[0].title == entry.title)
+        }
+        let profile = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: profile, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: profile) }
+        var receipts = CatalogReceipts(directory: profile)
+        for original in selected {
+            precondition(receipts.offersUpdate(original))
+            try receipts.record(original)
+        }
+        receipts = CatalogReceipts(directory: profile)
+        for original in selected {
+            precondition(!receipts.offersUpdate(original))
+            var replacement = original
+            replacement.release?.assetID = 123456
+            precondition(receipts.offersUpdate(replacement))
+            replacement.release?.published = "2026-12-18T00:00:00Z"
+            precondition(!receipts.offersUpdate(replacement))
+            replacement.release?.published = "2026-12-20T00:00:00Z"
+            precondition(receipts.offersUpdate(replacement))
+            try receipts.record(replacement)
+            precondition(!receipts.offersUpdate(original))
+            precondition(!receipts.offersUpdate(replacement))
+        }
+        // Exercise the JSON boundary too. A same-tag asset replacement must
+        // beat an older release even when the server lists the older one first.
+        let changed = items.map { item -> [String: Any] in
+            var copy = item
+            let old = item["releases"] as! [[String: Any]]
+            let newer = old.map { source -> [String: Any] in
+                var row = source
+                row["published_at"] = "2026-12-21T00:00:00Z"
+                var assets = row["assets"] as! [[String: Any]]
+                assets[0]["id"] = 987654321
+                assets[0]["updated_at"] = "2026-12-21T00:00:01Z"
+                row["assets"] = assets
+                return row
+            }
+            copy["releases"] = old + newer
+            return copy
+        }
+        let fresh = try HostedDirectory.parse(payload(changed), allowOld: true)
+        let updates = selection.apply(fresh.apps)
+        precondition(updates.count == 22)
+        for app in updates {
+            precondition(app.release?.assetID == 987654321 && receipts.offersUpdate(app))
+            try receipts.record(app)
+            precondition(!receipts.offersUpdate(app))
+            var replaced = app
+            replaced.release?.assetID = 987654322
+            precondition(receipts.offersUpdate(replaced))
+            replaced = app
+            replaced.release?.modified = "2026-12-21T00:00:02Z"
+            precondition(receipts.offersUpdate(replaced))
+            replaced.release?.modified = "2026-12-20T00:00:00Z"
+            precondition(!receipts.offersUpdate(replaced))
         }
         let noReleases = items.map { item -> [String: Any] in var copy = item; copy["releases"] = []; return copy }
         let absent = try HostedDirectory.parse(payload(noReleases), allowOld: true)
@@ -128,7 +185,7 @@ enum AppDirectoryHost {
         let snapshot = path.map { URL(fileURLWithPath: $0) } ?? resources.appendingPathComponent("catalog-snapshot.json")
         let production = try HostedDirectory.parse(Data(contentsOf: snapshot), allowOld: true)
         let currentlySelected = selection.apply(production.apps)
-        print("Approved gallery: 13 future releases selected; absent/draft releases excluded; current catalog: \(currentlySelected.count) selected, \(currentlySelected.filter { app in approved.contains { $0.matches(app) } }.count) approved titles live")
+        print("Approved gallery: 22 future releases selected; absent/draft releases excluded; current catalog: \(currentlySelected.count) selected, \(currentlySelected.filter { app in approved.contains { $0.matches(app) } }.count) approved titles live")
     }
 
     @MainActor static func main() async throws {
@@ -222,7 +279,7 @@ enum AppDirectoryHost {
         let directoryCache = temp.appendingPathComponent("app-directory.json")
         let marked = DirectorySelection.load(beside: directoryCache, bundled: resource)!
         precondition(marked.entries.count == 22)
-        precondition(marked.apply([ink, lander]).map(\.package) == ["madmax", "moonlander", "ink-water"])
+        precondition(marked.apply([ink, lander]).map(\.package) == ["madmax"], "unrelated repositories cannot replace catalog packages")
         try JSONEncoder().encode(selection).write(to: local)
         precondition(DirectorySelection.load(beside: directoryCache, bundled: resource)?.entries.count == selection.entries.count)
         try Data("invalid".utf8).write(to: local)

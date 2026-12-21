@@ -233,7 +233,24 @@ enum Phi {
     @Published var notice: String?
 
     @Published private var livePackages: Set<String>?
+    private var receipts = CatalogReceipts(directory: Emulator.shared.supportDirectory)
     private var revision = 0
+
+    func update(_ app: DirectoryApp, get: (DirectoryApp) -> Void) -> Bool {
+        guard receipts.offersUpdate(app) else { return false }
+        let alert = NSAlert()
+        alert.messageText = "Update " + app.title + "?"
+        alert.informativeText = "Install the current release from " + app.repo + " in Preview. This replaces the installed app. Your separate Mods stay in place."
+        alert.addButton(withTitle: "Update")
+        alert.addButton(withTitle: "Open Installed Version")
+        alert.addButton(withTitle: "Cancel")
+        switch alert.runModal() {
+        case .alertFirstButtonReturn: get(app)
+        case .alertSecondButtonReturn: return false
+        default: break
+        }
+        return true
+    }
 
     // Stale Home icons can outlive an uninstall. Read actual packages outside
     // the UI thread, once on entry and whenever the inventory changes.
@@ -264,6 +281,12 @@ enum Phi {
             self?.installing = true
         }) { [weak self] ok, message in
             if ok {
+                do { try self?.receipts.record(app) }
+                catch {
+                    self?.active = nil
+                    self?.notice = "Installed, but Violet couldn’t save the update history."
+                    return
+                }
                 self?.revision += 1
                 self?.livePackages?.insert(app.package)
             }
@@ -274,11 +297,12 @@ enum Phi {
 
     func label(_ app: DirectoryApp, installed: Bool, open: String) -> String {
         if active?.id == app.id { return installing ? "Installing…" : "Getting…" }
+        if installed && receipts.offersUpdate(app) { return "Update" }
         return installed ? open : "Get"
     }
 
     func busy(_ app: DirectoryApp, installed: Bool) -> Bool {
-        active != nil && (active?.id == app.id || !installed)
+        active != nil && (active?.id == app.id || !installed || receipts.offersUpdate(app))
     }
 }
 
@@ -405,7 +429,7 @@ struct AppsPage: View {
         .background(Violet.ground)
         .safeAreaInset(edge: .bottom, spacing: 0) { DirectoryInstallNotice(install: install) }
         .task(id: installed) { await install.refreshInventory() }
-        .task { await directory.refresh() }
+        .task { await directory.refreshWhileVisible() }
         .task(id: builders.map(\.id).joined(separator: "|") + (publishingAccount.name ?? "") + String(describing: directory.status)) {
             if publishingAccount.name == nil { publishingAccount.refresh() }
             for b in builders { publications.adoptCatalogRelease(b.build, workspace: b.sourceWorkspace) }
@@ -618,6 +642,7 @@ struct AppsPage: View {
 
     private func act(_ app: DirectoryApp) {
         guard install.present(app, fallback: installed) else { return get(app) }
+        if install.update(app, get: get) { return }
         if canOpenOnPhone, let openApp { openApp(app.package) } else { showPhone() }
     }
 }

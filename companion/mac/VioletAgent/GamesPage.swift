@@ -66,7 +66,7 @@ struct GamesPage: View {
         .background(Violet.ground)
         .safeAreaInset(edge: .bottom, spacing: 0) { DirectoryInstallNotice(install: install) }
         .task(id: installed) { await install.refreshInventory() }
-        .task { await directory.refresh() }
+        .task { await directory.refreshWhileVisible() }
         // a game's box stands over the page; a click anywhere outside it, or Escape, puts it away
         .overlay {
             if let game = shown {
@@ -99,6 +99,7 @@ struct GamesPage: View {
     private func act(_ app: DirectoryApp) {
         if app.isMacGame && !onPhone(app) { MacGamePlayer.play(app); return }
         guard onPhone(app) else { return get(app) }
+        if install.update(app, get: get) { return }
         if canOpenOnPhone, let openApp { openApp(app.package) } else { showPhone() }
     }
 }
