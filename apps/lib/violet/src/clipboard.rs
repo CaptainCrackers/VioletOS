@@ -15,6 +15,7 @@ use std::{
     io::{Read, Write},
     ops::Range,
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 pub const LIMIT: usize = 16 * 1024;
 const DEVICE: &str = "/dev/violet/clipboard";
@@ -102,21 +103,31 @@ impl Editor {
         self.range.clone()
     }
     pub fn select(&mut self, text: &str, r: Range<usize>) {
-        let a = text.floor_char_boundary(r.start);
-        let b = text.floor_char_boundary(r.end);
+        let a = crate::editing::boundary(text, r.start);
+        let b = crate::editing::boundary(text, r.end);
         self.range = a.min(b)..a.max(b);
     }
 
     pub fn word(&mut self, text: &str, at: usize) {
-        let at = text.floor_char_boundary(at);
-        let token = |c: char| !c.is_whitespace();
-        if text[at..].starts_with(char::is_whitespace) {
-            self.range = at..at;
-            return;
+        let pos = crate::editing::boundary(text, at);
+        let mut previous = 0..0;
+        for (a, part) in text.split_word_bound_indices() {
+            let b = a + part.len();
+            if pos < b {
+                self.range = if part.trim().is_empty() {
+                    if pos == a {
+                        previous
+                    } else {
+                        pos..pos
+                    }
+                } else {
+                    a..b
+                };
+                return;
+            }
+            previous = a..b;
         }
-        let a = text[..at].trim_end_matches(token).len();
-        let b = text.len() - text[at..].trim_start_matches(token).len();
-        self.range = a..b;
+        self.range = previous;
     }
 
     fn actions(&self, text: &str, policy: Policy) -> u16 {
@@ -231,6 +242,12 @@ impl Editor {
         self.undo = Some((text.clone(), self.range.clone()));
         let end = self.range.start + insert.len();
         text.replace_range(self.range.clone(), insert);
+        let stop = crate::editing::boundary(text, end);
+        let end = if stop == end {
+            end
+        } else {
+            stop + text[stop..].graphemes(true).next().unwrap().len()
+        };
         self.range = end..end;
         true
     }
@@ -240,7 +257,10 @@ impl Editor {
     pub fn press(&mut self, keys: &mut Keyboard, key: Key, text: &mut String, max: usize) -> bool {
         if key == Key::Back {
             if self.range.is_empty() {
-                let Some((pos, _)) = text.get(..self.caret()).and_then(|s| s.char_indices().next_back()) else {
+                let Some((pos, _)) = text
+                    .get(..self.caret())
+                    .and_then(|s| s.grapheme_indices(true).next_back())
+                else {
                     return false;
                 };
                 self.range.start = pos;

@@ -14,6 +14,24 @@ pub struct Field {
 }
 
 impl Field {
+    /// The editable projection, in the same coordinate space as this field.
+    pub fn layout<'a>(&self, fonts: &'a Typography) -> crate::editing::Layout<'a> {
+        crate::editing::Layout {
+            fonts,
+            style: self.style,
+            left: self.left,
+            width: self.width,
+            top: self.top,
+            bottom: self.top + self.style.line,
+            lines: &[],
+            policy: if self.password {
+                super::Policy::Password
+            } else {
+                super::Policy::Editable
+            },
+        }
+    }
+
     pub fn new(style: Style, left: f32, top: f32, width: f32) -> Self {
         Self { style, left, top, width, password: false }
     }
@@ -62,7 +80,7 @@ impl Field {
                 lo = next;
             }
         }
-        lo
+        crate::editing::boundary(text, lo)
     }
 
     pub fn anchor(&self, f: &Typography, editor: &Editor, text: &str) -> Rect {

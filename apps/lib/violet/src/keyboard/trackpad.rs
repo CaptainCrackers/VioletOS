@@ -3,7 +3,9 @@
 use super::{fp, Duration, Instant, Key, Keyboard, TOP};
 use crate::{device::*, Event};
 
-const HOLD: Duration = Duration::from_millis(350);
+// Safari simulator capture: first pressed frame 45.560, first trackpad
+// frame 45.930. Key legend contrast fell through the next 87 ms.
+const HOLD: Duration = Duration::from_millis(370);
 const SLOP: f32 = 10.;
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -47,7 +49,7 @@ impl Keyboard {
     }
 
     pub(super) fn arm_space(&mut self, now: Instant) {
-        self.pad.deadline = Some(now + HOLD);
+        self.pad.deadline = self.pad.enabled.then_some(now + HOLD);
     }
 
     pub(super) fn update_pad(&mut self, now: Instant) -> bool {
@@ -88,7 +90,9 @@ impl Keyboard {
         }
         self.update_pad(now);
         if !self.pad.active && kind == TOUCH_DOWN {
-            if self.pad.deadline.take().is_some() {
+            if self.pad.deadline.take().is_some()
+                || (!self.pad.enabled && self.pressed == Some(Key::Space))
+            {
                 out.push(Key::Space);
             }
             return false;
@@ -114,7 +118,9 @@ impl Keyboard {
                     self.pad.active = false;
                     self.pad.fade.aim(0.);
                     self.update_pad(now);
-                } else if self.pad.deadline.take().is_some() {
+                } else if self.pad.deadline.take().is_some()
+                    || (!self.pad.enabled && self.pressed == Some(Key::Space))
+                {
                     out.push(Key::Space);
                 }
                 self.held = None;
@@ -128,6 +134,10 @@ impl Keyboard {
     /// Normalize the duplicated primary/slot streams. The primary stream also
     /// works alone (QEMU, mouse, accessibility and older touch controllers).
     pub fn route(&mut self, e: &Event) -> Option<u16> {
+        if e.kind == MT_DOWN && self.pad.deadline.is_some() {
+            // A slot transition may precede the frame that would have fired the hold.
+            self.update_pad(Instant::now());
+        }
         let p = &mut self.pad;
         match e.kind {
             MT_DOWN if p.owner.is_none() && p.secondary.is_none() => {
@@ -170,6 +180,16 @@ mod tests {
         assert_eq!(k.key_at(350, 1510), Some(Key::Space));
         assert!(k.touch(TOUCH_DOWN, 350, 1510, "").is_empty());
     }
+    #[test]
+    fn a_control_without_an_editor_still_gets_one_space() {
+        let mut k = Keyboard::default();
+        space(&mut k);
+        assert!(k.next_tick().is_none());
+        k.update_pad(Instant::now() + HOLD);
+        assert_eq!(k.touch(TOUCH_UP, 350, 1510, ""), [Key::Space]);
+        assert!(k.take_pad().is_empty());
+    }
+
     #[test]
     fn tap_cancel_rollover_and_blur() {
         let mut k = Keyboard::default().editing();
