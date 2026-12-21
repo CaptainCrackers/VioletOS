@@ -230,9 +230,17 @@ fn compare(before: BTreeMap<&str, String>, after: BTreeMap<&str, String>) -> Cha
     keys.into_iter()
         .filter(|key| before.get(key) != after.get(key))
         .map(|key| {
-            let old = before.get(key).map_or("Default", String::as_str);
-            let new = after.get(key).map_or("Default", String::as_str);
-            (key.to_string(), format!("{old} → {new}"))
+            let default = match key {
+                "Reduce Motion" => "Default (off)",
+                "Touch Signals" => "Default (on)",
+                _ => "Default",
+            };
+            let old = before.get(key).map_or(default, String::as_str);
+            let new = after.get(key).map_or(default, String::as_str);
+            (
+                key.to_string(),
+                format!("Now · {old}\nAfter restore · {new}"),
+            )
         })
         .collect()
 }
@@ -370,7 +378,10 @@ mod tests {
         let then = br#"{"order":["b","a"],"hidden":["b","a"]}"#;
         assert_eq!(
             describe_home(now, then).unwrap(),
-            [("Home order".into(), "a, b → b, a".into())]
+            [(
+                "Home order".into(),
+                "Now · a, b\nAfter restore · b, a".into()
+            )]
         );
         assert!(
             describe_home(&[], br#"{"hidden":[],"known_installed":null}"#)
@@ -390,8 +401,10 @@ mod tests {
         assert_eq!(changes.len(), 3);
         assert!(changes
             .iter()
-            .any(|(_, detail)| detail == "London → Oakland"));
-        assert!(changes.iter().any(|(_, detail)| detail == "Off → Default"));
+            .any(|(_, detail)| detail == "Now · London\nAfter restore · Oakland"));
+        assert!(changes
+            .iter()
+            .any(|(_, detail)| detail == "Now · Off\nAfter restore · Default (off)"));
         assert!(!format!("{changes:?}").contains("private"));
     }
 }

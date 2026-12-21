@@ -297,6 +297,7 @@ impl History {
     pub fn blur(&mut self) {
         self.page = Page::Locked;
         self.live = None;
+        self.rail.set(0.);
         self.past.clear();
         self.rows.clear();
         self.plan = None;
