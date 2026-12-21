@@ -1,36 +1,74 @@
-# Violet Agent for Windows (development)
+# Violet Agent for Windows (community alpha)
 
-A community companion for VioletOS aimed at native Windows support. This project starts with the encrypted handset link, using the exact Rust implementations shipped in VioletOS. It is a protocol foundation and development test harness. Phone pairing and the desktop UI are upcoming milestones.
+A native Windows companion for VioletOS, built with Rust and egui. The companion compiles the handset's existing cryptography and relay code directly so both peers use the same encrypted protocol. It remains a development build pending physical handset testing.
 
-## Development
+## Run the desktop application
 
-Install Rust for Windows (the MSVC toolchain and its C build tools) and Python 3. From the repository root:
-
-```powershell
-cargo test --manifest-path companion/windows/Cargo.toml
-```
-
-The tests include the existing VioletOS handset crypto and transport tests and a desktop-side authenticated handshake test. For a live transport check, start the upstream relay in a separate terminal:
+Install Rust for Windows with a working C toolchain, then from the VioletOS repository root run:
 
 ```powershell
-python tools/chariot-relay/relay.py --host 127.0.0.1 --port 8787
+cargo run --locked --manifest-path companion/windows/Cargo.toml --features desktop --bin violet-desktop
 ```
 
-Then run:
+For a standalone release build:
 
 ```powershell
-$env:VIOLET_WINDOWS_TEST_RELAY = "http://127.0.0.1:8787"
-cargo test --manifest-path companion/windows/Cargo.toml relay_round_trip -- --ignored
+cargo build --locked --release --manifest-path companion/windows/Cargo.toml --features desktop --bins
 ```
 
-Repeat with `--poll-only` on the relay to exercise Chariot's HTTP fallback. The test exchanges encrypted records in both directions between synthetic phone and desktop identities. No handset is required.
+Open `companion/windows/target/release/violet-desktop.exe`.
 
-## Roadmap
+- **Connection** — generate a QR invitation and scan it from Violet Agent on the phone, or paste an invitation displayed by the phone. The companion saves the peer and key with Windows DPAPI under `%LOCALAPPDATA%/Violet Agent Windows`.
+- **Conversation** — start the ChatGPT companion (requires an installed, signed-in Codex CLI), then send and receive typed messages from either device. The echo test exercises the same protocol without calling an AI provider. ChatGPT mode submits conversation context to the signed-in account.
+- **Apps** — stop the chat companion, refresh the phone's app inventory, and select an existing compatible ARM ELF or packaged Violet Python app. The companion checks the handset's reported architecture and Python capability, sends the program and waits for the matching receipt.
 
-1. Securely pair a real phone using its QR invitation and persist its identity through Windows protected storage. Reconnect across network changes and support explicit unpairing.
-2. Implement handset hello, typed messages and durable acknowledgement semantics. Connect a user-selected AI provider, initially Codex.
-3. Port the app-building pipeline and transfer a known-good example through the authenticated session.
-4. Build a Windows desktop interface, installer and Windows CI checks.
-5. Add speech, local model support and emulator integration in separate contributions.
+The relay is the official Chariot endpoint by default, with WebSocket and HTTP-polling fallback. The wire role is still `mac` for compatibility with existing handsets. Only one process may use each profile. An alternate development profile can be passed as `--profile DIRECTORY` to either executable.
 
-Protocol documentation: [Violet Agent protocol](../../docs/agent-protocol.md). The relay wire role remains `mac` for compatibility with existing handsets. Contributions should follow the repository's [contribution guide](../../CONTRIBUTING.md).
+## Build a Python app on Windows
+
+Python 3.12 and the repository's SDK are sufficient to package a Python app without WSL or a handset. The builder validates syntax and uses Violet's existing VMF1 envelope implementation. With trusted source, `--check` also runs the app against the upstream fake screen, touch and data interfaces.
+
+For example, package the upstream counter app:
+
+```powershell
+python -B companion/windows/build_python.py tools/agent-workspace/pyexample companion/windows/target/packages/counter --check
+```
+
+In the desktop app, open Apps and install the generated package as `counter` with title `Counter`. The handset must already have its official Python runtime installed. Native ARM Rust and C builds currently require a separately prepared toolchain. This alpha transfers native packages but does not yet provision that toolchain.
+
+## Command-line companion
+
+```powershell
+cargo run --locked --manifest-path companion/windows/Cargo.toml -- --help
+cargo run --locked --manifest-path companion/windows/Cargo.toml -- pair
+cargo run --locked --manifest-path companion/windows/Cargo.toml -- serve --codex
+```
+
+The CLI additionally exposes `pair-code`, `status`, `apps`, `install NAME TITLE FILE`, `unpair` and `forget`. Pairing confirms only after an authenticated phone hello. The single-phone profile is protected using DPAPI, and accepted chat requests are persisted before acknowledging or dispatching them. Interrupted requests are failed explicitly on recovery. Duplicate requests replay saved outcomes.
+
+## Contribute and test
+
+Run the native Windows test suite from the repository root:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File companion/windows/test.ps1
+```
+
+The script builds the GUI, runs Rust and Python tests, and starts the real upstream Chariot server on loopback. Both WebSocket and HTTP polling are tested with a synthetic handset. The integration fixture scans a real desktop invitation, completes the encrypted handshake, reconnects, verifies a multi-chunk install, exercises acknowledged phone and desktop chat, replays completed replies, resets a conversation and unpairs. It uses deterministic test content and an echo provider.
+
+An optional smoke test sends a synthetic message using the signed-in ChatGPT account:
+
+```powershell
+cargo test --locked --manifest-path companion/windows/Cargo.toml codex_smoke -- --ignored
+```
+
+See the repository's [contribution guide](../../CONTRIBUTING.md) and [Violet Agent protocol](../../docs/agent-protocol.md). This test harness does not need a full seL4 image or a macOS build. The existing upstream OS test workflows are separate.
+
+## Remaining work
+
+- Real handset pairing and app-install acceptance, including phones with the currently shipped firmware.
+- Direct UDP transport, app-invoked model requests, production voice recognition and speech synthesis.
+- Automatic Python runtime provisioning, native app toolchain and agent-driven app building.
+- QEMU handset preview, local model support, automatic upgrades, signed Windows installer and broader Mac feature parity.
+
+The GUI, encrypted relay and app packaging are working development components. This is a community alpha pending real-device acceptance.

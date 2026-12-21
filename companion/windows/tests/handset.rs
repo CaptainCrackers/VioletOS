@@ -1,0 +1,346 @@
+#![cfg(windows)]
+use serde_json::{json, Value};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc, Arc,
+};
+use std::time::{Duration, Instant};
+use violet_windows_companion::{
+    client::{Client, Room},
+    install, link,
+    pairing::{self, Invitation},
+    profile::{Profile, Store},
+    secure,
+    service::{self, Provider},
+};
+
+const SCOPE: &str = "11111111111111111111111111111111";
+const MESSAGE: &str = "22222222222222222222222222222222";
+const NEW_SCOPE: &str = "33333333333333333333333333333333";
+fn app() -> Vec<u8> {
+    let mut data = b"#!/bin/python3\nprint('Hello from Windows')\n".to_vec();
+    for _ in 0..12000 {
+        data.extend_from_slice(b"# test transfer bytes\n");
+    }
+    data
+}
+
+struct CancelOnPanic(Arc<AtomicBool>);
+impl Drop for CancelOnPanic {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+fn wait<T>(room: &Room, mut select: impl FnMut(link::Net) -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let event = room
+            .incoming
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("relay event timeout");
+        if let Some(result) = select(event) {
+            return result;
+        }
+    }
+}
+fn peer_up(room: &Room) {
+    wait(room, |event| {
+        matches!(event, link::Net::PeerUp).then_some(())
+    });
+}
+fn message(room: &Room) -> Vec<u8> {
+    wait(room, |event| match event {
+        link::Net::Message(bytes) => Some(bytes),
+        _ => None,
+    })
+}
+fn send_record(room: &Room, session: &mut secure::Session, record: &[u8]) {
+    room.outgoing.send(session.seal(record)).unwrap();
+}
+fn send(room: &Room, session: &mut secure::Session, value: Value) {
+    let mut record = vec![0x10];
+    record.extend(serde_json::to_vec(&value).unwrap());
+    send_record(room, session, &record);
+}
+fn record(room: &Room, session: &mut secure::Session) -> Vec<u8> {
+    loop {
+        let bytes = message(room);
+        if let Some(data) = session.open(&bytes) {
+            return data;
+        }
+    }
+}
+fn receive(room: &Room, session: &mut secure::Session, kind: &str) -> Value {
+    loop {
+        let bytes = record(room, session);
+        if let Some(body) = bytes.strip_prefix(&[0x10]) {
+            let value: Value = serde_json::from_slice(body).unwrap();
+            if value["t"] == kind {
+                return value;
+            }
+        }
+    }
+}
+fn handshake(
+    room: &Room,
+    phone: &secure::Identity,
+    desktop: &[u8; 32],
+    room_id: &[u8; 16],
+    mode: u8,
+    secret: Option<&[u8; 32]>,
+) -> secure::Session {
+    peer_up(room);
+    let offer = secure::offer(phone, secure::PHONE, mode, room_id, secret);
+    room.outgoing.send(offer.message.clone()).unwrap();
+    let reply = secure::parse_hello(&message(room), room_id).unwrap();
+    assert_eq!(reply.role, secure::MAC);
+    assert_eq!(reply.mode, mode);
+    assert_eq!(reply.ed, *desktop);
+    assert_eq!(reply.answer, offer.x);
+    secure::complete(
+        offer,
+        &reply,
+        secure::PHONE,
+        room_id,
+        &phone.public(),
+        desktop,
+    )
+    .unwrap()
+}
+fn hello(room: &Room, session: &mut secure::Session, ids: Vec<&str>) {
+    send(
+        room,
+        session,
+        json!({"t":"hello","name":"Fixture handset","version":1,"python":true,"arch":"aarch64","conversation_id":SCOPE,"typed_status":true,"message_ids":ids,"reset_pending":false}),
+    );
+}
+
+#[test]
+#[ignore = "requires local Chariot relay"]
+fn paired_chat_and_install_round_trip() {
+    let relay = std::env::var("VIOLET_WINDOWS_TEST_RELAY").unwrap();
+    assert!(relay.starts_with("http://127.0.0.1:"));
+    let dir = std::env::temp_dir().join(format!(
+        "violet-e2e-{}",
+        secure::hex(&secure::random::<8>())
+    ));
+    let store = Store::open(dir.clone()).unwrap();
+    let mut profile = store.load().unwrap();
+    // The fixture reads the actual desktop QR invitation just as Agent does.
+    let invitation = Invitation::desktop(&relay).unwrap();
+    let code = invitation.code(&profile.identity()).unwrap();
+    let scanned = secure::parse_invitation(&code).unwrap();
+    assert!(scanned.from_mac);
+    let phone = secure::Identity::from_seed([83; 32]);
+    let phone_key = phone.public();
+    let desktop_key = profile.identity().public();
+    let (install_done_tx, install_done_rx) = mpsc::channel();
+    let (service_start_tx, service_start_rx) = mpsc::channel();
+    let (commands_tx, commands_rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let fixture_cancel = cancel.clone();
+    let fixture = std::thread::spawn(move || {
+        let _guard = CancelOnPanic(fixture_cancel);
+        let pairing_room = secure::pairing_room(&scanned.secret);
+        let pair_link = Room::open(&relay, pairing_room, "phone");
+        let _ = handshake(
+            &pair_link,
+            &phone,
+            &desktop_key,
+            &pairing_room,
+            secure::PAIRING,
+            Some(&scanned.secret),
+        );
+        drop(pair_link);
+        let room_id = secure::session_room(&phone_key, &desktop_key);
+        let room = Room::open(&relay, room_id, "phone");
+        let mut session = handshake(&room, &phone, &desktop_key, &room_id, secure::SESSION, None);
+        hello(&room, &mut session, vec![]);
+        let _ = receive(&room, &mut session, "hello");
+        let header = receive(&room, &mut session, "install");
+        assert_eq!(header["name"], "hello");
+        assert_eq!(header["size"], app().len());
+        let mut bytes = vec![];
+        loop {
+            let data = record(&room, &mut session);
+            if data[0] == 0x30 {
+                let offset = u32::from_le_bytes(data[1..5].try_into().unwrap()) as usize;
+                assert_eq!(offset, bytes.len());
+                bytes.extend_from_slice(&data[5..]);
+            } else if data[0] == 0x10 {
+                let payload: Value = serde_json::from_slice(&data[1..]).unwrap();
+                if payload["t"] == "install_end" {
+                    break;
+                }
+            }
+        }
+        assert_eq!(bytes, app());
+        assert_eq!(header["sha256"], secure::hex(&secure::sha256(&[&bytes])));
+        send(
+            &room,
+            &mut session,
+            json!({"t":"installed","name":"hello","request":header["request"],"ok":true}),
+        );
+        install_done_tx.send(()).unwrap();
+        // A fresh relay connection exercises the persisted peer identity.
+        service_start_rx
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap();
+        drop(room);
+        let room = Room::open(&relay, room_id, "phone");
+        let mut session = handshake(&room, &phone, &desktop_key, &room_id, secure::SESSION, None);
+        hello(&room, &mut session, vec![]);
+        assert_eq!(receive(&room, &mut session, "hello")["typed_status"], true);
+        let typed =
+            json!({"t":"typed","conversation_id":SCOPE,"message_id":MESSAGE,"text":"Hello Violet"});
+        send(&room, &mut session, typed.clone());
+        assert_eq!(
+            receive(&room, &mut session, "typed_status")["status"],
+            "accepted"
+        );
+        let answer = receive(&room, &mut session, "transcript");
+        assert!(answer["text"].as_str().unwrap().contains("Hello Violet"));
+        send(&room, &mut session, typed);
+        assert_eq!(
+            receive(&room, &mut session, "typed_status")["status"],
+            "accepted"
+        );
+        assert_eq!(receive(&room, &mut session, "transcript"), answer);
+        // Reconnect and ask for the terminal answer again, without dispatching a duplicate request.
+        drop(room);
+        let room = Room::open(&relay, room_id, "phone");
+        let mut session = handshake(&room, &phone, &desktop_key, &room_id, secure::SESSION, None);
+        hello(&room, &mut session, vec![MESSAGE]);
+        assert_eq!(receive(&room, &mut session, "hello")["typed_status"], true);
+        assert_eq!(
+            receive(&room, &mut session, "typed_status")["status"],
+            "accepted"
+        );
+        assert_eq!(receive(&room, &mut session, "transcript"), answer);
+        commands_tx
+            .send(service::ServiceCommand::Text("Hello from desktop".into()))
+            .unwrap();
+        let desktop_message = receive(&room, &mut session, "transcript");
+        assert_eq!(desktop_message["who"], "user");
+        assert_eq!(desktop_message["text"], "Hello from desktop");
+        let desktop_reply = receive(&room, &mut session, "transcript");
+        assert_eq!(desktop_reply["who"], "agent");
+        assert_eq!(desktop_reply["message_id"], desktop_message["message_id"]);
+        send(
+            &room,
+            &mut session,
+            json!({"t":"new_conversation","conversation_id":NEW_SCOPE}),
+        );
+        assert_eq!(
+            receive(&room, &mut session, "conversation_status")["status"],
+            "accepted"
+        );
+        send(
+            &room,
+            &mut session,
+            json!({"t":"new_conversation","conversation_id":SCOPE}),
+        );
+        assert_eq!(
+            receive(&room, &mut session, "conversation_status")["status"],
+            "error"
+        );
+        commands_tx
+            .send(service::ServiceCommand::NewConversation)
+            .unwrap();
+        let reset = receive(&room, &mut session, "new_conversation");
+        assert_ne!(reset["conversation_id"], NEW_SCOPE);
+        send(
+            &room,
+            &mut session,
+            json!({"t":"conversation_status","conversation_id":reset["conversation_id"],"status":"accepted"}),
+        );
+        send(&room, &mut session, json!({"t":"unpair"}));
+        // Keep link alive until its queued unpair record is sent.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while room.outgoing.queued() > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    });
+    let (mut client, hello) =
+        pairing::pair(&mut profile, &invitation, Duration::from_secs(30), |p| {
+            store.save(p)
+        })
+        .unwrap();
+    assert_eq!(profile.peer.as_ref().unwrap().key, phone_key);
+    assert!(profile.peer.as_ref().unwrap().confirmed);
+    assert!(store.load().unwrap().peer.unwrap().confirmed);
+    client.announce(false).unwrap();
+    assert_eq!(
+        install::install(&mut client, &hello, "hello", "Hello", &app()).unwrap()["ok"],
+        true
+    );
+    install_done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    drop(client);
+    let mut loaded = store.load().unwrap();
+    let client = Client::connect(loaded.identity(), loaded.peer.as_ref().unwrap());
+    service_start_tx.send(()).unwrap();
+    service::serve_controlled(
+        client,
+        &mut loaded,
+        &store,
+        Provider::EchoTest,
+        &cancel,
+        Some(&commands_rx),
+        |_| {},
+    )
+    .unwrap();
+    fixture.join().unwrap();
+    assert!(store.load().unwrap().peer.is_none());
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn pairing_invitation_requires_either_the_pinned_phone_or_secret_proof() {
+    let profile = Profile::fresh();
+    let desktop = profile.identity();
+    let phone = secure::Identity::from_seed([5; 32]);
+    let other = secure::Identity::from_seed([6; 32]);
+    let invitation = Invitation::desktop("http://127.0.0.1:8787").unwrap();
+    let parsed = secure::parse_invitation(&invitation.code(&desktop).unwrap()).unwrap();
+    let room = secure::pairing_room(&parsed.secret);
+    let unsigned = secure::offer(&phone, secure::PHONE, secure::PAIRING, &room, None);
+    assert!(invitation
+        .answer(&desktop, &unsigned.message, None)
+        .is_none());
+    let proven = secure::offer(
+        &phone,
+        secure::PHONE,
+        secure::PAIRING,
+        &room,
+        Some(&parsed.secret),
+    );
+    assert!(invitation
+        .answer(&desktop, &proven.message, Some(other.public()))
+        .is_none());
+    assert!(invitation.answer(&desktop, &proven.message, None).is_some());
+    let secret = [12; 32];
+    let code = format!(
+        "violet-agent:1?r=http://127.0.0.1:8787&k={}&s={}&n=Phone",
+        secure::b64url(&phone.public()),
+        secure::b64url(&secret)
+    );
+    let invitation = Invitation::phone(&code).unwrap();
+    let room = secure::pairing_room(&secret);
+    let offer = secure::offer(&phone, secure::PHONE, secure::PAIRING, &room, None);
+    let (_, reply) = invitation.answer(&desktop, &offer.message, None).unwrap();
+    assert!(secure::proof_ok(
+        &secret,
+        &secure::parse_hello(&reply, &room).unwrap()
+    ));
+    let other_offer = secure::offer(&other, secure::PHONE, secure::PAIRING, &room, None);
+    assert!(invitation
+        .answer(&desktop, &other_offer.message, None)
+        .is_none());
+}

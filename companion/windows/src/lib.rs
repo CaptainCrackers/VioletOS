@@ -5,6 +5,16 @@ pub mod link;
 #[path = "../../../apps/open/agent/src/secure.rs"]
 pub mod secure;
 
+pub mod chat;
+pub mod client;
+pub mod install;
+pub mod pairing;
+pub mod profile;
+pub mod service;
+
+pub type Error = Box<dyn std::error::Error + Send + Sync>;
+pub type Result<T> = std::result::Result<T, Error>;
+
 /// Respond to a signature-verified handset in the expected session or pairing
 /// room. The handset leads the handshake and the desktop answers its offer.
 /// During phone-initiated pairing, the invitation pins the handset's identity.
