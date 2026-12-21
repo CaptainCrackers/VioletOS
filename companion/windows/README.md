@@ -47,7 +47,7 @@ python -B companion/windows/emulator.py --state companion/windows/target/accepta
 
 Start Ollama locally and have at least one model installed. Select it from the desktop provider menu or use `serve --ollama MODEL`. The companion connects only to the loopback Ollama API and does not download models. The emulator acceptance run also supports `--local-model MODEL` to exercise a local model through the real guest.
 
-## Local voice (experimental)
+## Local voice
 
 Prepare the isolated English Whisper runtime and Windows speech synthesizer once:
 
@@ -55,7 +55,7 @@ Prepare the isolated English Whisper runtime and Windows speech synthesizer once
 python -B companion/windows/prepare_voice.py
 ```
 
-In the desktop companion, enable **local speech** before starting a provider. In the emulator viewer, enable its host microphone and speaker, then start a voice conversation on the virtual handset. The microphone opens only when the guest asks for capture. The CLI equivalent is `serve --ollama MODEL --voice` or `serve --echo-test --voice`. Recognition and synthesis run locally. The selected AI provider determines where conversation text is processed.
+In the desktop companion, enable **local speech** before starting a provider. In the emulator viewer, enable its host microphone and speaker, then start a voice conversation on the virtual handset. The viewer prefers the Windows WASAPI audio endpoints, lets you select the input and output, and displays a live microphone level. The microphone opens only when the guest asks for capture. The CLI equivalent is `serve --ollama MODEL --voice` or `serve --echo-test --voice`. Recognition and synthesis run locally. The selected AI provider determines where conversation text is processed.
 
 Run a synthetic voice round-trip on the real guest without physical audio devices:
 
@@ -63,7 +63,21 @@ Run a synthetic voice round-trip on the real guest without physical audio device
 python -B companion/windows/emulator.py --state companion/windows/target/voice-acceptance --voice-acceptance --screenshot companion/windows/target/voice-acceptance.png
 ```
 
-Speech uses the handset's existing encrypted PCM/µ-law stream, endpointing, and acknowledged playback. The first implementation is English and half-duplex, with a 20-second utterance limit. Interrupt using the phone's stop control. Full-duplex barge-in, voice dictation, physical-device audio and live microphone acceptance remain to be verified or implemented.
+For a direct local voice session, choose an installed Ollama model:
+
+```powershell
+python -B companion/windows/emulator.py --conversation qwen3:30b-instruct --live-audio
+```
+
+Tap the orange voice button on the guest to start talking. Speak while Violet is replying to interrupt. The companion pauses playback when it detects sustained speech, rejects recognizable echoes of its own reply and resumes playback when the interruption is rejected. Confirmed new speech stops the old reply and cancels an active model request. The handset's own noise/echo gate remains in use. Headphones reduce acoustic coupling on challenging speaker/microphone setups.
+
+The current speech model recognizes English and has a 20-second utterance limit. The real guest interruption acceptance test injects a second independent phrase during playback:
+
+```powershell
+python -B companion/windows/emulator.py --state companion/windows/target/barge-test --barge-acceptance --screenshot companion/windows/target/barge-test/acceptance.png
+```
+
+Voice dictation and physical-device acceptance remain outstanding.
 
 ## Build a Python app on Windows
 
@@ -108,7 +122,7 @@ See the repository's [contribution guide](../../CONTRIBUTING.md) and [Violet Age
 ## Remaining work
 
 - Real handset pairing and app-install acceptance, including phones with the currently shipped firmware.
-- Direct UDP transport, app-invoked model requests, full-duplex voice, dictation and production speech acceptance.
+- Direct UDP transport, app-invoked model requests, voice dictation and physical handset speech acceptance.
 - Automatic Python runtime provisioning, native app toolchain and agent-driven app building.
 - Automatic upgrades, signed Windows installer and broader Mac feature parity.
 

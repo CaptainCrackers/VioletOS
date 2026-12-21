@@ -314,6 +314,7 @@ pub fn serve_with_voice(
     }
     let (done_tx, done_rx) = mpsc::channel::<(String, String, Outcome)>();
     let mut worker: Option<Arc<AtomicBool>> = None;
+    let mut microphone_seen = false;
     let revision = secure::hex(&secure::random::<16>());
     let mut sequence = 0u64;
     notify(ServiceUpdate::Status {
@@ -325,6 +326,10 @@ pub fn serve_with_voice(
         if cancel.load(Ordering::Relaxed) {
             if let Some(active) = worker.as_ref() {
                 active.store(true, Ordering::Relaxed);
+                let _ = done_rx.recv_timeout(Duration::from_secs(3));
+            }
+            if voice.is_some() && client.ready() {
+                let _ = client.send(&json!({"t":"audio","ctl":{"type":"stop"}}));
             }
             if profile.chat.recover() {
                 store.save(profile)?;
@@ -337,6 +342,7 @@ pub fn serve_with_voice(
         }
         match client.poll(Duration::from_millis(100))? {
             Event::Disconnected => {
+                microphone_seen = false;
                 if let Some(voice) = voice.as_mut() {
                     voice.hello(false, false);
                 }
@@ -347,7 +353,19 @@ pub fn serve_with_voice(
             }
             Event::Audio(record) => {
                 if let Some(voice) = voice.as_mut() {
-                    voice.microphone(&record, worker.is_some())?;
+                    if !microphone_seen {
+                        microphone_seen = true;
+                        notify(ServiceUpdate::Status {
+                            text: "Phone microphone stream received.".into(),
+                            online: true,
+                        });
+                    }
+                    if voice.microphone(&record, &mut client)? {
+                        notify(ServiceUpdate::Status {
+                            text: "Voice reply paused for speech.".into(),
+                            online: true,
+                        });
+                    }
                 }
             }
             Event::Idle => {}
@@ -400,7 +418,11 @@ pub fn serve_with_voice(
                 }
                 "mic" => {
                     if let Some(voice) = voice.as_mut() {
-                        voice.mic_gate(&packet, worker.is_some())?;
+                        if voice.mic_gate(&packet, &mut client)? {
+                            if let Some(active) = worker.as_ref() {
+                                active.store(true, Ordering::Relaxed);
+                            }
+                        }
                     }
                 }
                 "audio_report" => {
@@ -567,7 +589,16 @@ pub fn serve_with_voice(
         if client.ready() {
             if let Some(voice) = voice.as_mut() {
                 match voice.tick(&mut client)? {
-                    Some(VoiceUpdate::Transcript(text)) => {
+                    Some(VoiceUpdate::Transcript { text, interrupted }) => {
+                        if let Some(active) = worker.as_ref() {
+                            active.store(true, Ordering::Relaxed);
+                        }
+                        if interrupted {
+                            notify(ServiceUpdate::Status {
+                                text: "Voice reply interrupted.".into(),
+                                online: true,
+                            });
+                        }
                         let scope = profile.chat.scope.clone();
                         let id = secure::hex(&secure::random::<16>());
                         match profile.chat.accept(&scope, &id, &text) {
@@ -582,6 +613,18 @@ pub fn serve_with_voice(
                                 online: true,
                             }),
                         }
+                    }
+                    Some(VoiceUpdate::Resumed) => {
+                        notify(ServiceUpdate::Status {
+                            text: "Voice conversation continued.".into(),
+                            online: true,
+                        });
+                    }
+                    Some(VoiceUpdate::PlaybackStarted) => {
+                        notify(ServiceUpdate::Status {
+                            text: "Voice reply started.".into(),
+                            online: true,
+                        });
                     }
                     Some(VoiceUpdate::NoSpeech) => {
                         client.send(&chat::state(&profile.chat.scope, "listening"))?

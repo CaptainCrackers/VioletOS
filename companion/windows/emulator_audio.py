@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from array import array
 import struct
 
 SOUND_PAGE = 0x49204000
@@ -67,21 +68,60 @@ class AudioRing:
         return data + bytes((frames - count) * 4)
 
 
-class HostAudio:
-    """Open the speaker on explicit opt-in; open the microphone on guest demand."""
+def audio_devices():
+    """Prefer Windows' low-latency shared WASAPI defaults and expose alternatives."""
+    import sounddevice as sd
 
-    def __init__(self, ring: AudioRing):
+    devices = sd.query_devices()
+    apis = sd.query_hostapis()
+    preferred = next((api for api in apis if api["name"] == "Windows WASAPI"), None)
+    defaults = list(sd.default.device)
+    if preferred:
+        for index, key in enumerate(("default_input_device", "default_output_device")):
+            if preferred[key] >= 0:
+                defaults[index] = preferred[key]
+    choices = []
+    for direction in ("input", "output"):
+        choices.append(
+            {
+                index: f"{device['name']} ({apis[device['hostapi']]['name']})"
+                for index, device in enumerate(devices)
+                if device[f"max_{direction}_channels"] > 0
+                and (
+                    apis[device["hostapi"]]["name"] == "Windows WASAPI"
+                    or index in defaults
+                )
+            }
+        )
+    return defaults, choices
+
+
+class HostAudio:
+    """Open the speaker on opt-in; open the microphone only on guest demand."""
+
+    def __init__(self, ring: AudioRing, input_device=None, output_device=None):
         import sounddevice as sd
 
         self.sd = sd
         self.ring = ring
         self.input = None
         self.error = None
+        self.input_frames = 0
+        self.output_frames = 0
+        self.input_peak = 0
+        self.input_overflows = 0
+        self.output_underflows = 0
+        defaults, _ = audio_devices()
+        self.input_device = defaults[0] if input_device is None else input_device
+        self.output_device = defaults[1] if output_device is None else output_device
         self.output = sd.RawOutputStream(
+            device=self.output_device,
             samplerate=48000,
             channels=2,
             dtype="int16",
             blocksize=960,
+            latency="low",
+            extra_settings=self.extra_settings(self.output_device),
             callback=self.play,
         )
         try:
@@ -90,16 +130,31 @@ class HostAudio:
             self.output.close()
             raise
 
-    def play(self, outdata, frames, _timing, _status):
+    def extra_settings(self, device):
+        host = self.sd.query_devices(device)["hostapi"]
+        if self.sd.query_hostapis(host)["name"] == "Windows WASAPI":
+            return self.sd.WasapiSettings(auto_convert=True)
+        return None
+
+    def play(self, outdata, frames, _timing, status):
         try:
             outdata[:] = self.ring.playback(frames)
+            self.output_frames += frames
+            self.output_underflows += int(status.output_underflow)
         except (OSError, RuntimeError, ValueError) as error:
             self.error = error
             outdata[:] = bytes(len(outdata))
 
-    def capture(self, indata, _frames, _timing, _status):
+    def capture(self, indata, frames, _timing, status):
         try:
-            self.ring.capture(bytes(indata))
+            pcm = bytes(indata)
+            self.ring.capture(pcm)
+            self.input_frames += frames
+            self.input_overflows += int(status.input_overflow)
+            # A live level indicator confirms the selected device is receiving
+            # samples. Nothing from the physical microphone is saved to disk.
+            peak = max((abs(sample) for sample in array("h", pcm)), default=0)
+            self.input_peak = max(peak, int(self.input_peak * 0.85))
         except (OSError, RuntimeError, ValueError) as error:
             self.error = error
 
@@ -109,10 +164,13 @@ class HostAudio:
         wanted = self.ring.wants_mic()
         if wanted and self.input is None:
             self.input = self.sd.RawInputStream(
+                device=self.input_device,
                 samplerate=16000,
                 channels=1,
                 dtype="int16",
                 blocksize=320,
+                latency="low",
+                extra_settings=self.extra_settings(self.input_device),
                 callback=self.capture,
             )
             try:
@@ -124,6 +182,7 @@ class HostAudio:
         elif not wanted and self.input is not None:
             self.input.close()
             self.input = None
+            self.input_peak = 0
 
     def close(self):
         try:

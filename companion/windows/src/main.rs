@@ -151,8 +151,14 @@ fn run() -> Result<()> {
             }
         }
         "serve" => {
-            let enable_voice = args.last().is_some_and(|arg| arg == "--voice");
-            if enable_voice {
+            let mut enable_voice = false;
+            let mut stop_on_eof = false;
+            while let Some(flag) = args.last().map(String::as_str) {
+                match flag {
+                    "--voice" if !enable_voice => enable_voice = true,
+                    "--stop-on-eof" if !stop_on_eof => stop_on_eof = true,
+                    _ => break,
+                }
                 args.pop();
             }
             let provider = match &args[1..] {
@@ -178,12 +184,21 @@ fn run() -> Result<()> {
             };
             let phone = profile.peer.as_ref().ok_or("Pair a phone first")?;
             let client = Client::connect(profile.identity(), phone);
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            if stop_on_eof {
+                let signal = cancel.clone();
+                std::thread::spawn(move || {
+                    let mut discarded = std::io::sink();
+                    let _ = std::io::copy(&mut std::io::stdin().lock(), &mut discarded);
+                    signal.store(true, std::sync::atomic::Ordering::Relaxed);
+                });
+            }
             return service::serve_with_voice(
                 client,
                 &mut profile,
                 &store,
                 provider,
-                &std::sync::atomic::AtomicBool::new(false),
+                &cancel,
                 None,
                 |event| {
                     if let service::ServiceUpdate::Status { text, .. } = event {

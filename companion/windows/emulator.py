@@ -29,7 +29,7 @@ sys.path.append(str(ROOT / "tools"))
 import net_relay  # noqa: E402
 import root_key  # noqa: E402
 from emulator_push import push_memory  # noqa: E402
-from emulator_audio import AudioRing, HostAudio
+from emulator_audio import AudioRing, HostAudio, audio_devices
 from windows_qemu import (
     RAM_BASE,
     RAM_SIZE,
@@ -423,13 +423,14 @@ def provision(cli: Path, args, relay: LocalRelay) -> Emulator:
     raise AssertionError("Unreachable provisioning state")
 
 
-def view(emulator: Emulator):
+def view(emulator: Emulator, live_audio: bool = False, service=None):
     import tkinter as tk
+    from tkinter import ttk
     from PIL import ImageTk, Image
 
     root = tk.Tk()
     root.title("VioletOS Phone · Windows emulator")
-    height = min(900, root.winfo_screenheight() - 120)
+    height = min(850, root.winfo_screenheight() - 220)
     width = round(height * WIDTH / HEIGHT)
     canvas = tk.Canvas(
         root, width=width, height=height, background="#130f1e", highlightthickness=0
@@ -438,12 +439,45 @@ def view(emulator: Emulator):
     audio = None
     audio_on = tk.BooleanVar(value=False)
     audio_status = tk.StringVar(value="")
+    input_choice = tk.StringVar()
+    output_choice = tk.StringVar()
+    device_ids = []
+    selectors = []
+    try:
+        defaults, choices = audio_devices()
+        for default, devices, variable, label in zip(
+            defaults, choices, (input_choice, output_choice), ("Microphone", "Speaker")
+        ):
+            entries = {f"{index}: {name}": index for index, name in devices.items()}
+            device_ids.append(entries)
+            variable.set(
+                next((name for name, index in entries.items() if index == default), "")
+            )
+            tk.Label(root, text=label).pack(anchor="w")
+            selector = ttk.Combobox(
+                root,
+                textvariable=variable,
+                values=list(entries),
+                state="readonly",
+                width=40,
+            )
+            selector.pack(fill="x")
+            selectors.append(selector)
+    except Exception as error:
+        audio_status.set(f"Audio unavailable: {error}")
+    mic_level = tk.IntVar(value=0)
 
     def toggle_audio():
         nonlocal audio
         if audio_on.get():
             try:
-                audio = HostAudio(AudioRing(emulator.ram))
+                audio = HostAudio(
+                    AudioRing(emulator.ram),
+                    device_ids[0][input_choice.get()],
+                    device_ids[1][output_choice.get()],
+                )
+                for selector in selectors:
+                    selector.configure(state="disabled")
                 audio_status.set("Audio enabled; microphone follows phone")
             except Exception as error:
                 audio_on.set(False)
@@ -452,6 +486,9 @@ def view(emulator: Emulator):
             audio.close()
             audio = None
             audio_status.set("")
+            mic_level.set(0)
+            for selector in selectors:
+                selector.configure(state="readonly")
 
     tk.Checkbutton(
         root,
@@ -460,6 +497,10 @@ def view(emulator: Emulator):
         command=toggle_audio,
     ).pack()
     tk.Label(root, textvariable=audio_status, wraplength=width).pack()
+    ttk.Progressbar(root, variable=mic_level, maximum=100).pack(fill="x")
+    if live_audio:
+        audio_on.set(True)
+        toggle_audio()
     previous = None
     photo = None
     held = False
@@ -467,9 +508,21 @@ def view(emulator: Emulator):
 
     def update():
         nonlocal previous, photo
+        if service is not None and service.poll() is not None:
+            audio_on.set(False)
+            toggle_audio()
+            audio_status.set(
+                "Local companion stopped. See conversation.log in the emulator state."
+            )
         if audio is not None:
             try:
                 audio.update()
+                mic_level.set(min(100, audio.input_peak * 100 // 10000))
+                audio_status.set(
+                    "Microphone live"
+                    if audio.input is not None
+                    else "Microphone idle · waiting for phone"
+                )
             except Exception as error:
                 audio_on.set(False)
                 toggle_audio()
@@ -551,28 +604,77 @@ def exercise_app(guest: Emulator, state: Path):
         raise
 
 
+def stop_companion(service: subprocess.Popen):
+    if service.stdin is not None:
+        service.stdin.close()
+    try:
+        service.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        service.terminate()
+        service.wait(timeout=10)
+
+
+def converse(guest: Emulator, cli: Path, state: Path, model: str, live_audio: bool):
+    companion_command(cli, state, "open", "agent", timeout=100)
+    with (state / "conversation.log").open("wb") as log:
+        service = subprocess.Popen(
+            [
+                str(cli),
+                "--profile",
+                str(state / "companion-profile"),
+                "serve",
+                "--ollama",
+                model,
+                "--voice",
+                "--stop-on-eof",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        try:
+            view(guest, live_audio, service)
+        finally:
+            stop_companion(service)
+
+
 def synthetic_voice_turn(
-    guest: Emulator, cli: Path, state: Path, model: str | None = None
+    guest: Emulator,
+    cli: Path,
+    state: Path,
+    model: str | None = None,
+    barge: bool = False,
 ):
     """Inject a known waveform in the real guest mic and verify its reply."""
     voice_python = CACHE.parent / "voice-runtime/Scripts/python.exe"
     if not voice_python.is_file():
         raise RuntimeError("Run prepare_voice.py before voice acceptance")
+
     # Use the same real local speech synthesizer, then resample to the phone's
     # microphone rate. The fixture never accesses physical audio devices.
-    waveform = subprocess.check_output(
-        [
-            str(voice_python),
-            "-B",
-            "-c",
-            "import sys; from voice_worker import synthesize; import numpy as np; "
-            "x=np.frombuffer(synthesize('Violet voice test'),dtype='<i2'); "
-            "sys.stdout.buffer.write(np.interp(np.arange(0,len(x),1.5),np.arange(len(x)),x).astype('<i2').tobytes())",
-        ],
-        cwd=Path(__file__).resolve().parent,
-        timeout=60,
-        creationflags=subprocess.CREATE_NO_WINDOW,
+    def waveform(phrase):
+        return subprocess.check_output(
+            [
+                str(voice_python),
+                "-B",
+                "-c",
+                "import sys; from voice_worker import synthesize; import numpy as np; "
+                "x=np.frombuffer(synthesize(sys.argv[1]),dtype='<i2'); "
+                "sys.stdout.buffer.write(np.interp(np.arange(0,len(x),1.5),np.arange(len(x)),x).astype('<i2').tobytes())",
+                phrase,
+            ],
+            cwd=Path(__file__).resolve().parent,
+            timeout=60,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+
+    first = waveform(
+        "Violet voice test please keep talking while I listen"
+        if barge
+        else "Violet voice test"
     )
+    second = waveform("Wait a moment I have a different question") if barge else None
     profile_file = state / "companion-profile/profile.dpapi"
 
     def turns():
@@ -591,7 +693,9 @@ def synthetic_voice_turn(
                 "serve",
                 *provider,
                 "--voice",
+                "--stop-on-eof",
             ],
+            stdin=subprocess.PIPE,
             stdout=log,
             stderr=subprocess.STDOUT,
             creationflags=subprocess.CREATE_NO_WINDOW,
@@ -607,51 +711,108 @@ def synthetic_voice_turn(
                 if service.poll() is not None or time.monotonic() > deadline:
                     raise TimeoutError("The guest did not activate its microphone")
                 time.sleep(0.2)
-            # Lead and trailing silence are samples, delivered at the guest rate.
-            samples = bytes(16000) + waveform + bytes(64000)
-            next_tick = time.monotonic()
-            for offset in range(0, len(samples), 640):
-                ring.capture(samples[offset : offset + 640])
-                next_tick += 0.02
-                time.sleep(max(0, next_tick - time.monotonic()))
-            deadline = time.monotonic() + 90
-            matched = False
-            heard = False
-            while time.monotonic() < deadline:
-                if service.poll() is not None:
-                    raise RuntimeError(
-                        "Voice companion stopped; check voice-service.log"
-                    )
-                for turn in turns():
-                    if (
-                        turn["id"] not in existing
-                        and "voice test" in turn["text"].lower()
-                    ):
-                        outcome = turn["outcome"]
-                        if isinstance(outcome, dict) and "Done" in outcome:
-                            matched = True
-                words = ring.controls()
-                if matched and words[10] > 200 and words[11] > 24000 and words[3] & 1:
-                    heard = True
-                completed = (
-                    b"Voice reply played." in (state / "voice-service.log").read_bytes()
+
+            def feed(speech, tail=1.5, lead=0.6):
+                samples = (
+                    bytes(round(lead * 32000)) + speech + bytes(round(tail * 32000))
                 )
-                if matched and heard and completed:
-                    break
-                time.sleep(0.2)
-            if not (matched and heard and completed):
+                next_tick = time.monotonic()
+                for offset in range(0, len(samples), 640):
+                    ring.capture(samples[offset : offset + 640])
+                    next_tick = max(next_tick + 0.02, time.monotonic())
+                    time.sleep(max(0, next_tick - time.monotonic()))
+
+            def wait_for(predicate, timeout=90):
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    if service.poll() is not None:
+                        raise RuntimeError(
+                            "Voice companion stopped; check voice-service.log"
+                        )
+                    status = (state / "voice-service.log").read_text(encoding="utf-8")
+                    if predicate(status, ring.controls()):
+                        return
+                    ring.capture(bytes(640))
+                    time.sleep(0.02)
                 raise TimeoutError(
-                    "Voice acceptance did not verify both the transcript and speaker output"
+                    "Voice acceptance timed out; check voice-service.log"
                 )
-            print(
-                "Real guest voice acceptance passed: recognized speech, completed AI turn, and acknowledged guest speaker PCM.",
-                flush=True,
-            )
+
+            def completed_turn(current, phrase):
+                return any(
+                    phrase in turn["text"].lower()
+                    and isinstance(turn["outcome"], dict)
+                    and "Done" in turn["outcome"]
+                    for turn in current
+                )
+
+            feed(first)
+            if barge:
+                wait_for(
+                    lambda status, words: (
+                        "Voice reply started." in status and words[3] & 1
+                    )
+                )
+                # Interrupt before the previous reply reports completion. The
+                # second phrase is acoustically and semantically independent.
+                assert (
+                    "Voice reply played."
+                    not in (state / "voice-service.log").read_text()
+                )
+                feed(second, tail=1.5, lead=0.1)
+                wait_for(
+                    lambda status, words: (
+                        "Voice reply paused for speech." in status
+                        and "Voice reply interrupted." in status
+                        and status.count("Voice reply started.") >= 2
+                        and "Voice reply played." in status
+                    )
+                )
+
+            else:
+                heard = False
+
+                def played(status, words):
+                    nonlocal heard
+                    if (
+                        "Voice reply started." in status
+                        and words[10] > 200
+                        and words[11] > 24000
+                        and words[3] & 1
+                    ):
+                        heard = True
+                    return heard and "Voice reply played." in status
+
+                wait_for(played)
+
             _, frame = guest.frame()
             frame.save(state / "agent-voice.png")
+        except Exception:
+            _, failed_frame = guest.frame()
+            failed_frame.save(state / "voice-failure.png")
+            raise
         finally:
-            service.terminate()
-            service.wait(timeout=10)
+            stop_companion(service)
+    # Inspect the journal after the companion releases its profile. Opening
+    # the DPAPI file while Windows replaces it would interfere with the save.
+    current = [turn for turn in turns() if turn["id"] not in existing]
+    # ASR need not reproduce every word verbatim. Distinctive content from
+    # both independent utterances must be present in their completed turns.
+    first_intent = "keep talking" if barge else "voice test"
+    if not completed_turn(current, first_intent):
+        raise AssertionError("Missing completed voice test turn")
+    if barge:
+        if not completed_turn(current, "different question"):
+            raise AssertionError("Missing completed interruption turn")
+        print(
+            "Real guest interruption passed: paused playback, accepted new speech, stopped previous reply, and played the follow-up.",
+            flush=True,
+        )
+    else:
+        print(
+            "Real guest voice acceptance passed: recognized speech, completed AI turn, and acknowledged guest speaker PCM.",
+            flush=True,
+        )
 
 
 def main():
@@ -681,6 +842,11 @@ def main():
         help="Boot, capture the guest's actual framebuffer, then stop",
     )
     parser.add_argument(
+        "--live-audio",
+        action="store_true",
+        help="Enable host audio when the interactive viewer opens",
+    )
+    parser.add_argument(
         "--standalone",
         action="store_true",
         help="Boot without local companion provisioning",
@@ -689,6 +855,11 @@ def main():
         "--verify",
         action="store_true",
         help="Verify the real guest responds to the Windows companion app inventory request",
+    )
+    parser.add_argument(
+        "--conversation",
+        metavar="MODEL",
+        help="Open the virtual handset with an installed local Ollama voice provider",
     )
     parser.add_argument(
         "--launch-companion",
@@ -701,6 +872,11 @@ def main():
         help="Install and exercise an actual guest display/touch app and chat session",
     )
     parser.add_argument(
+        "--barge-acceptance",
+        action="store_true",
+        help="Interrupt a real spoken reply with a second synthetic utterance",
+    )
+    parser.add_argument(
         "--voice-acceptance",
         action="store_true",
         help="Exercise speech in the actual guest using synthetic microphone audio",
@@ -710,6 +886,19 @@ def main():
         help="Also exercise a real Ollama reply with this already-installed model",
     )
     args = parser.parse_args()
+    if args.conversation and (
+        args.standalone
+        or args.screenshot
+        or args.launch_companion
+        or args.acceptance
+        or args.verify
+        or args.local_model
+        or args.voice_acceptance
+        or args.barge_acceptance
+    ):
+        parser.error(
+            "--conversation is an interactive mode; use --live-audio to opt into host audio"
+        )
     args.state = args.state.resolve()
     with StateLock(args.state):
         if args.standalone:
@@ -722,7 +911,7 @@ def main():
                     args.screenshot.parent.mkdir(parents=True, exist_ok=True)
                     frame.save(args.screenshot)
                 else:
-                    view(guest)
+                    view(guest, args.live_audio)
             finally:
                 guest.close()
             return
@@ -798,7 +987,7 @@ def main():
                         "Real guest install, open, and desktop chat acceptance passed.",
                         flush=True,
                     )
-                if args.local_model:
+                if args.local_model and not args.barge_acceptance:
                     print(
                         companion_command(args.cli, args.state, "open", "agent"),
                         flush=True,
@@ -820,8 +1009,19 @@ def main():
                     _, frame = guest.frame()
                     frame.save(args.state / "agent-local.png")
                     print("Real guest local Ollama chat passed.", flush=True)
-                if args.voice_acceptance:
-                    synthetic_voice_turn(guest, args.cli, args.state, args.local_model)
+                if args.voice_acceptance or args.barge_acceptance:
+                    synthetic_voice_turn(
+                        guest,
+                        args.cli,
+                        args.state,
+                        args.local_model,
+                        args.barge_acceptance,
+                    )
+                if args.conversation:
+                    converse(
+                        guest, args.cli, args.state, args.conversation, args.live_audio
+                    )
+                    return
                 if args.launch_companion:
                     desktop = args.cli.with_name("violet-desktop.exe")
                     subprocess.Popen(
@@ -837,7 +1037,7 @@ def main():
                     args.screenshot.parent.mkdir(parents=True, exist_ok=True)
                     frame.save(args.screenshot)
                 else:
-                    view(guest)
+                    view(guest, args.live_audio)
             finally:
                 guest.close()
 
