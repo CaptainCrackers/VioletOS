@@ -1,0 +1,1 @@
+{"private":true,"type":"module","scripts":{"test":"python3 compile.py && node --test render-email.test.mjs"}}
