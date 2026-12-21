@@ -492,7 +492,9 @@ fn main() {
                 }
                 Action::ChooseOutput => {
                     let _ = violet::sys("set ui.settings output");
-                    let _ = violet::sys("open /apps/settings");
+                    if violet::faceplate::request_open("settings").is_err() {
+                        let _ = violet::sys("set ui.settings -");
+                    }
                 }
                 Action::OpenPlayer => {
                     prev_view = view.clone();

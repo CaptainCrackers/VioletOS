@@ -200,7 +200,9 @@ pub fn publish(level: u32, flags: u32, serial: u32, sound: u32) {
     set(8, serial);
     set(9, sound);
     #[cfg(qemu_vaud)]
-    vaud_mut().publish(level, flags & AUDIO_HEADPHONES != 0, serial, sound);
+    // VAUD represents only the local sink. Bluetooth feeds a separate ring.
+    let local = if flags & AUDIO_BLUETOOTH != 0 { 0 } else { sound };
+    vaud_mut().publish(level, flags & AUDIO_HEADPHONES != 0, serial, local);
     #[cfg(not(qemu_vaud))]
     let _ = (level, flags);
 }

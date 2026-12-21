@@ -958,9 +958,11 @@ fn main() {
                     }
                 } else {
                     app.refresh();
+                    // First focus can follow a request to show the output
+                    // sheet. Keep its state and drain pending host events.
                     if app.section == Section::Fingerprint {
                         app.fp.set_behind(false, app.status.passcode);
-                    } else {
+                    } else if app.section != Section::Bluetooth {
                         app.go(app.section);
                     }
                 }
