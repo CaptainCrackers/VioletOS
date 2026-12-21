@@ -167,25 +167,25 @@ impl Keyboard {
 mod tests {
     use super::*;
     fn space(k: &mut Keyboard) {
-        assert_eq!(k.key_at(350, 1440), Some(Key::Space));
-        assert!(k.touch(TOUCH_DOWN, 350, 1440, "").is_empty());
+        assert_eq!(k.key_at(350, 1510), Some(Key::Space));
+        assert!(k.touch(TOUCH_DOWN, 350, 1510, "").is_empty());
     }
     #[test]
     fn tap_cancel_rollover_and_blur() {
         let mut k = Keyboard::default().editing();
         space(&mut k);
-        assert_eq!(k.touch(TOUCH_UP, 350, 1440, ""), [Key::Space]);
-        assert!(k.touch(TOUCH_UP, 350, 1440, "").is_empty());
+        assert_eq!(k.touch(TOUCH_UP, 350, 1510, ""), [Key::Space]);
+        assert!(k.touch(TOUCH_UP, 350, 1510, "").is_empty());
         space(&mut k);
-        k.touch(TOUCH_MOVE, 380, 1440, "");
-        assert!(k.touch(TOUCH_UP, 350, 1440, "").is_empty());
+        k.touch(TOUCH_MOVE, 380, 1510, "");
+        assert!(k.touch(TOUCH_UP, 350, 1510, "").is_empty());
         space(&mut k);
         assert_eq!(k.touch(TOUCH_DOWN, 40, TOP + 75, ""), [Key::Space]);
         assert_eq!(k.touch(TOUCH_UP, 40, TOP + 75, ""), [Key::Char('q')]);
         space(&mut k);
         k.cancel_touch();
         assert!(k.next_tick().is_none());
-        assert!(k.touch(TOUCH_UP, 350, 1440, "").is_empty());
+        assert!(k.touch(TOUCH_UP, 350, 1510, "").is_empty());
     }
     #[test]
     fn either_lift_order_preserves_one_anchor_and_no_key() {
@@ -195,7 +195,7 @@ mod tests {
                 kind,
                 code,
                 x: 350,
-                y: 1440,
+                y: 1510,
                 t_us: 0,
                 value: 0,
             };
@@ -220,11 +220,11 @@ mod tests {
             }
             assert_eq!(
                 k.take_pad(),
-                [Pad::Begin, Pad::Anchor, Pad::Move(-65., -45.), Pad::End]
+                [Pad::Begin, Pad::Anchor, Pad::Move(-65., -80.), Pad::End]
             );
             assert!(k.held.is_none());
             space(&mut k);
-            assert_eq!(k.touch(TOUCH_UP, 350, 1440, ""), [Key::Space]);
+            assert_eq!(k.touch(TOUCH_UP, 350, 1510, ""), [Key::Space]);
         }
     }
 }

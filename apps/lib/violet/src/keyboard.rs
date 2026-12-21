@@ -912,10 +912,10 @@ mod tests {
         assert!(k.touch(TOUCH_DOWN, x, y, "").is_empty());
         assert_eq!(k.shown.map(|s| s.0), Some(Key::Char('h')), "the letter stands above the finger");
         assert_eq!(k.touch(TOUCH_UP, x, y, ""), vec![Key::Char('h')]);
-        // space acts on touch-down
+        // Space is deferred so a hold never needs a compensating deletion.
         let (sx, sy) = at(Key::Space);
-        assert_eq!(k.touch(TOUCH_DOWN, sx, sy, "h"), vec![Key::Space]);
-        assert!(k.touch(TOUCH_UP, sx, sy, "h ").is_empty());
+        assert!(k.touch(TOUCH_DOWN, sx, sy, "h").is_empty());
+        assert_eq!(k.touch(TOUCH_UP, sx, sy, "h"), vec![Key::Space]);
     }
 
     #[test]
