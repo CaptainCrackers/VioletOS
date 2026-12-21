@@ -251,6 +251,10 @@ private final class GuestVaudHarness {
         violet_atomic_store_release_u32(guestPtr.advanced(by: 0x00).assumingMemoryBound(to: UInt32.self), VaudABI.guestMagic)
     }
 
+    func setGuestVolume(_ level: UInt32) {
+        violet_atomic_store_relaxed_u32(guestPtr.advanced(by: 0x34).assumingMemoryBound(to: UInt32.self), level)
+    }
+
     func setGuestFlags(_ flags: UInt32, activeSound: UInt32 = 0) {
         violet_atomic_store_release_u32(guestPtr.advanced(by: 0x38).assumingMemoryBound(to: UInt32.self), activeSound)
         violet_atomic_store_release_u32(guestPtr.advanced(by: 0x30).assumingMemoryBound(to: UInt32.self), flags)
@@ -343,6 +347,13 @@ struct EmulatorAudioHost {
         precondition(harness.hostGuestSessionAck() == 0xCAFE_BABE_0001, "host must ack guest session ID")
         precondition((harness.hostFlags() & VaudABI.hostFlagSleeping) != 0, "HOST_SLEEPING must be set when empty")
         precondition(sink.startCalls == 0, "sink must not start on empty ring")
+
+        // No frames, clock tick or explicit evaluation between a volume
+        // change and the control server asking for the current level.
+        harness.setGuestVolume(8)
+        let status = try JSONSerialization.jsonObject(with: engine.statsJSONData()!) as? [String: Any]
+        precondition(status?["guest_volume"] as? Int == 8, "stale volume in idle guest status")
+        precondition(sink.startCalls == 0, "volume feedback must not wake playback")
 
         engine.detachSync()
     }

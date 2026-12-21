@@ -956,7 +956,9 @@ final class EmulatorAudioEngine {
 
     /// Encodes the live telemetry dictionary as JSON `Data` for `/v1/status` & `/v1/shm/stats`.
     func statsJSONData() -> Data? {
-        telemetrySnapshot().encodeJSONData()
+        // A rocker press updates VAUD even while playback is idle. There may
+        // be no audio callback to refresh the cached snapshot before this RPC.
+        telemetrySnapshotSync().encodeJSONData()
     }
 
     // MARK: - Deterministic Test / Stepping Entry Points (Internal)
