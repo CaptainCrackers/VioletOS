@@ -2,6 +2,8 @@
 
 A native Windows companion for VioletOS, built with Rust and egui. The companion compiles the handset's existing cryptography and relay code directly so both peers use the same encrypted protocol. It remains a development build pending physical handset testing.
 
+[See the emulator running typed chat, local dictation and an Ollama acceptance test](docs/emulator-chat.png). The image was captured from a separate test profile containing synthetic messages.
+
 ## Run the desktop application
 
 Install Rust for Windows with a working C toolchain, then from the VioletOS repository root run:
@@ -127,7 +129,7 @@ See the repository's [contribution guide](../../CONTRIBUTING.md) and [Violet Age
 ## Remaining work
 
 - Real handset pairing and app-install acceptance, including phones with the currently shipped firmware.
-- Direct UDP transport, app-invoked model requests, voice dictation and physical handset speech acceptance.
+- Direct UDP transport, app-invoked model requests and physical handset voice/dictation acceptance.
 - Automatic Python runtime provisioning, native app toolchain and agent-driven app building.
 - Automatic upgrades, signed Windows installer and broader Mac feature parity.
 
