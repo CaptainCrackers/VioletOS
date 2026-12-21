@@ -292,6 +292,20 @@ struct Page {
 }
 
 impl Page {
+    /// Selecting an older release can finish before or after the default
+    /// branch metadata arrives. Never hand that other revision to Agent.
+    fn discard_stale_source(&mut self) -> bool {
+        let Some(receipt) = &self.receipt else { return false };
+        let Some(pin) = &receipt.commit else { return false };
+        let Some(Ok(details)) = &self.details else { return false };
+        if details.commit == *pin || !receipt.repo.eq_ignore_ascii_case(&details.repo) {
+            return false;
+        }
+        self.details = None;
+        self.copying = false;
+        true
+    }
+
     /// A page that comes in from `from` (the right edge, or where one on its way out stood).
     fn new(id: &str, from: f32) -> Self {
         let mut at = Glide::at(from);
@@ -779,6 +793,9 @@ impl Store {
                     }
                 },
             }
+        }
+        if changed && self.page.as_mut().is_some_and(Page::discard_stale_source) {
+            self.load_details();
         }
         changed
     }
@@ -3844,6 +3861,32 @@ mod product_tests {
         assert!(s.page.is_none());
         assert_eq!(s.scroll,141.);
     }
+    #[test]
+    fn installing_an_older_version_invalidates_a_late_detail_response() {
+        let mut s = sample();
+        let mut page = Page::new("counter", 0.);
+        page.receipt = Some(github::versions::Receipt {
+            repo: "Test/Counter".into(), version: "v1".into(), commit: Some("a".repeat(40)),
+            digest: "0".repeat(64), bytes: 1, verified: true, fresh_only: false,
+        });
+        page.copying = true;
+        s.page = Some(page);
+        for rev in ["b", "a"] {
+            s.page.as_mut().unwrap().loading = true;
+            let details = github::detail::Details {
+                repo: "test/counter".into(), license: "MIT".into(), commit: rev.repeat(40),
+                release: None, notes: String::new(), manifest: None, screenshots: vec![],
+            };
+            s.worker_tx.send(github::WorkerMsg::Detail {
+                key: "counter".into(), result: Ok(details),
+            }).unwrap();
+            assert!(s.poll_worker());
+            let p = s.page.as_ref().unwrap();
+            assert_eq!(p.details.is_some(), rev == "a");
+            assert!(!p.copying);
+        }
+    }
+
     #[test]
     fn offline_and_rate_limit_keep_the_catalog(){
         let mut s=sample();
