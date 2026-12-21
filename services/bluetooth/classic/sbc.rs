@@ -218,11 +218,11 @@ impl Reader<'_> {
 fn window(m: usize) -> Vec<f32> {
     let n = 10 * m;
     let beta = 8.0f64;
-    let bessel = |x: f64| {
-        // I0 by its series.
+    let bessel = |x_squared: f64| {
+        // I0 by its series. Use x² directly so the bare-metal host needs no sqrt.
         let (mut sum, mut term) = (1.0f64, 1.0f64);
         for k in 1..30 {
-            term *= (x / 2.0) * (x / 2.0) / (k * k) as f64;
+            term *= x_squared / 4.0 / (k * k) as f64;
             sum += term;
         }
         sum
@@ -234,7 +234,7 @@ fn window(m: usize) -> Vec<f32> {
             let x = t / (2.0 * m as f64);
             let sinc = if t == 0.0 { 1.0 } else { libm_sin(core::f64::consts::PI * x) / (core::f64::consts::PI * x) };
             let r = t / mid;
-            let w = if r.abs() >= 1.0 { 0.0 } else { bessel(beta * (1.0 - r * r).sqrt()) / bessel(beta) };
+            let w = if r.abs() >= 1.0 { 0.0 } else { bessel(beta * beta * (1.0 - r * r)) / bessel(beta * beta) };
             // The window changes sign every 2M taps: the 2M-point cosine
             // matrix repeats with a sign flip, and the folding (Y) does not.
             let sign = if (i / (2 * m)) % 2 == 1 { -1.0 } else { 1.0 };
@@ -245,7 +245,7 @@ fn window(m: usize) -> Vec<f32> {
 fn libm_sin(x: f64) -> f64 {
     // Range-reduced Taylor series: enough for a filter table built once.
     let pi = core::f64::consts::PI;
-    let mut x = x % (2.0 * pi);
+    let mut x = x - ((x / (2.0 * pi)) as i32 as f64) * (2.0 * pi);
     if x > pi {
         x -= 2.0 * pi;
     } else if x < -pi {

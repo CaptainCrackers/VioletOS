@@ -191,6 +191,7 @@ impl Session {
         }
         match kind {
             COMMAND => self.answer(label, signal, p, &mut ev),
+            _ if label != self.label => {}
             ACCEPT => self.accepted(signal, p, &mut ev),
             REJECT => {
                 ev.push(Event::Rejected { signal, code: *p.last().unwrap_or(&0) });
@@ -289,20 +290,28 @@ impl Session {
     fn accepted(&mut self, signal: u8, p: &[u8], ev: &mut Vec<Event>) {
         match (signal, self.setup) {
             (DISCOVER, Setup::Discovering) => {
-                self.remote = p.chunks_exact(2).map(|c| (c[0] >> 2, c[1] >> 3 & 1 == 1, c[0] >> 1 & 1 == 1)).collect();
+                self.remote = p.chunks_exact(2).filter(|c| c[1] >> 4 == AUDIO && (1..63).contains(&(c[0] >> 2))).map(|c| (c[0] >> 2, c[1] >> 3 & 1 == 1, c[0] >> 1 & 1 == 1)).collect();
                 match self.remote.iter().find(|r| r.1 && !r.2) {
                     Some(&(seid, _, _)) => {
                         self.setup = Setup::Capabilities(seid);
                         self.command(GET_CAPABILITIES, &[seid << 2]);
                     }
-                    None => self.setup = Setup::None,
+                    None => { self.setup = Setup::None; ev.push(Event::Rejected { signal, code: BAD_ACP_SEID }); }
                 }
             }
             (GET_CAPABILITIES, Setup::Capabilities(remote)) => {
                 let Some(src) = self.source() else { return };
                 let ours = self.endpoints.iter().find(|e| e.seid == src).unwrap().caps;
                 let Some(chosen) = Self::sbc_of(p).and_then(|theirs| theirs.choose(&ours)) else {
-                    self.setup = Setup::None;
+                    // Some headsets list AAC or vendor codecs ahead of SBC.
+                    self.remote.retain(|r| r.0 != remote);
+                    if let Some(&(next, _, _)) = self.remote.iter().find(|r| r.1 && !r.2) {
+                        self.setup = Setup::Capabilities(next);
+                        self.command(GET_CAPABILITIES, &[next << 2]);
+                    } else {
+                        self.setup = Setup::None;
+                        ev.push(Event::Rejected { signal, code: UNSUPPORTED_CONFIGURATION });
+                    }
                     return;
                 };
                 let e = self.local(src).unwrap();

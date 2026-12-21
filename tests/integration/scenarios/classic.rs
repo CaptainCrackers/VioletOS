@@ -261,3 +261,103 @@ fn hfp_service_level_connection_over_rfcomm() {
     let (_, ep) = rf_exchange(&mut headset, &mut phone);
     assert_eq!(ep, [Rf::Closed(6)]);
 }
+
+/// An independent endpoint, with its own CID namespace, AAC listed first,
+/// and no room for more than a few SBC frames per media packet.
+#[test]
+fn source_negotiates_stereo_and_tracks_the_sample_clock() {
+    use crate::classic::{l2cap, source::Source};
+    for (freq, rate) in [(1, 48000), (2, 44100)] {
+        let mut src = Source::new();
+        let mut peer = Signalling::new(&[PSM_AVDTP, l2cap::PSM_AVCTP]);
+        peer.connect(0x01);
+        peer.out.clear();
+        let mut sink = Session::new(vec![Endpoint {
+            seid: 4, sink: true, caps: SbcCaps { freq, ..SbcCaps::ALL },
+            state: State::Idle, config: None, peer: 0,
+        }]);
+        let (mut signal, mut media, mut control) = (0, 0, 0);
+        src.volume(50);
+        let mut transactions = Vec::new();
+        for _ in 0..30 {
+            if src.out.is_empty() { break; }
+            for (cid, p) in std::mem::take(&mut src.out) {
+                if cid == 1 {
+                    for e in peer.receive(&p) {
+                        if let L2::Open { local, psm, .. } = e {
+                            if psm == l2cap::PSM_AVCTP { control = local; }
+                            else if signal == 0 { signal = local; }
+                            else { media = local; }
+                        }
+                    }
+                    for mut answer in peer.out.drain(..) {
+                        if answer[0] == 4 {
+                            answer[10..12].copy_from_slice(&360u16.to_le_bytes());
+                        }
+                        src.receive(1, &answer);
+                    }
+                } else if cid == signal {
+                    let other = peer.remote_of(cid).unwrap();
+                    if p[1] == avdtp::DISCOVER {
+                        src.receive(other, &[p[0] | 2, 1, 12, 8, 16, 8]);
+                    } else if p[1] == avdtp::GET_CAPABILITIES && p[2] == 12 {
+                        src.receive(other, &[p[0] | 2, 2, 1, 0, 7, 2, 0, 2]);
+                    } else {
+                        if p[1] == avdtp::START {
+                            assert!(!src.ready && media != 0);
+                        }
+                        sink.receive(&p);
+                        for a in sink.out.drain(..) { src.receive(other, &a); }
+                    }
+                } else {
+                    assert_eq!(cid, control);
+                    transactions.push(p);
+                }
+            }
+        }
+        assert!(src.ready && !src.failed);
+        assert_eq!(transactions.iter().map(|p| p[9]).collect::<Vec<_>>(), [0x31, 0x50]);
+        assert_eq!(transactions[1][13], 50);
+        let other = peer.remote_of(control).unwrap();
+        let mut accepted = transactions[1].clone();
+        accepted[0] |= 2;
+        accepted[3] = 9;
+        src.receive(other, &accepted);
+        assert!(src.absolute && src.remote_volume.is_none());
+        let changed = [transactions[0][0] | 2, 0x11, 0x0e, 13, 0x48, 0, 0, 0x19, 0x58, 0x31, 0, 0, 2, 13, 25];
+        src.receive(other, &changed);
+        assert_eq!(src.remote_volume.take(), Some(25));
+        assert_eq!(src.out.pop().unwrap().1[9], 0x31, "subscribe again after Changed");
+        src.receive(other, &changed);
+        assert!(src.remote_volume.is_none(), "a stale notification cannot reset volume");
+        for key in [0x44, 0x46, 0x4b, 0x4c, 0x41, 0x42, 0x31] {
+            for op in [key, key, key | 128] {
+                src.receive(other, &[0x70, 0x11, 0x0e, 0, 0x48, 0x7c, op, 0]);
+                let (cid, p) = src.out.pop().unwrap();
+                assert_eq!((cid, p[0], p[3], p[6]), (control, 0x72, if key == 0x31 {8} else {9}, op));
+            }
+        }
+        assert_eq!(src.controls, [0x44, 0x46, 0x4b, 0x4c, 0x41, 0x42]);
+        let mut frames = 0;
+        let mut sequence = 0;
+        for input in vec![500i16; 9600].chunks(958) {
+            src.pcm(input);
+            for (cid, packet) in src.out.drain(..) {
+                assert!(cid == media && packet.len() <= 360);
+                let (seq, ts, decoded) = avdtp::media_frames(&packet).unwrap();
+                assert_eq!((seq, ts), (sequence, frames * 128));
+                assert!(decoded.iter().all(|f| f.cfg.rate == rate && f.cfg.channels() == 2));
+                frames += decoded.len() as u32;
+                sequence += 1;
+            }
+        }
+        assert_eq!(frames, rate / 10 / 128);
+        src.receive(peer.remote_of(signal).unwrap(), &[0x90, avdtp::SUSPEND, 4]);
+        assert!(!src.ready);
+        src.out.clear();
+        src.pcm(&[0; 512]);
+        assert!(src.out.is_empty());
+        src.resume();
+        assert_eq!(src.out.pop().unwrap().1[1], avdtp::START);
+    }
+}

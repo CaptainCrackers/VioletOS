@@ -1,8 +1,7 @@
-//! Classic (BR/EDR) profiles, host-tested only: L2CAP signalling, AVDTP and
-//! A2DP with SBC, RFCOMM and HFP's service level connection. Not built into
-//! the Open Runtime: the multiplexer (runtime/open/hcimux.rs) carries no
-//! BR/EDR links yet, and the phone's audio path to the controller is not set
-//! up (services/bluetooth/README.md says what blocks each on the handset).
+//! BR/EDR profiles. The AArch64 host uses the A2DP source and AVRCP.
+//! RFCOMM and HFP are still exercised on the host only.
+pub mod source;
+mod avrcp;
 pub mod avdtp;
 pub mod hfp;
 pub mod l2cap;
