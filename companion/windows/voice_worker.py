@@ -3,6 +3,7 @@
 import argparse
 import base64
 import hashlib
+from functools import lru_cache
 import os
 from pathlib import Path
 import subprocess
@@ -14,6 +15,14 @@ SPEECH_RATE = 24000
 MAX_MIC_SAMPLES = SAMPLE_RATE * 20
 ROOT = Path(__file__).resolve().parent
 MODEL_DIR = ROOT / "target" / "voice-model"
+KOKORO_DIR = MODEL_DIR / "kokoro"
+KOKORO_RELEASE = (
+    "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/"
+)
+KOKORO_HASHES = {
+    "kokoro-v1.0.int8.onnx": "ae315a79b623f244700e4afb9246c46a26066782e049ba174bf3ba433970ee9c",
+    "voices-v1.0.bin": "bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d",
+}
 MODEL_REVISION = "3d3d5dee26484f91867d81cb899cfcf72b96be6c"
 MODEL_HASHES = {
     "config.json": "f3bc3821e9fc76a27bae538e11ae5b677dcdd352b4600429ce7951d398569aeb",
@@ -23,8 +32,8 @@ MODEL_HASHES = {
 }
 
 
-def verified_model(path: Path = MODEL_DIR) -> bool:
-    for name, expected in MODEL_HASHES.items():
+def verified_files(path: Path, hashes: dict[str, str]) -> bool:
+    for name, expected in hashes.items():
         artifact = path / name
         if not artifact.is_file():
             return False
@@ -32,6 +41,10 @@ def verified_model(path: Path = MODEL_DIR) -> bool:
             if hashlib.file_digest(source, "sha256").hexdigest() != expected:
                 return False
     return True
+
+
+def verified_model(path: Path = MODEL_DIR) -> bool:
+    return verified_files(path, MODEL_HASHES)
 
 
 # The input is UTF-8 on stdin; no conversational text enters a command string.
@@ -56,7 +69,7 @@ try {
 """
 
 
-def synthesize(text: str) -> bytes:
+def sapi_synthesize(text: str) -> bytes:
     """Return mono 24 kHz PCM16 samples produced by the Windows speech engine."""
     if not text.strip() or len(text) > 4096:
         raise ValueError("Speech text must contain 1–4096 characters")
@@ -76,6 +89,64 @@ def synthesize(text: str) -> bytes:
     if not pcm or len(pcm) % 2:
         raise ValueError("Unexpected Windows speech audio format")
     return pcm
+
+
+class NeuralSpeech:
+    """Keep the quantized Kokoro ONNX model resident, sharing CPU with the guest."""
+
+    def __init__(self):
+        import onnxruntime as ort
+        from kokoro_onnx import Kokoro
+
+        if not verified_files(KOKORO_DIR, KOKORO_HASHES):
+            raise ValueError(
+                "Neural voice assets failed verification; run prepare_voice.py"
+            )
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = min(8, max(1, (os.cpu_count() or 4) // 2))
+        options.inter_op_num_threads = 1
+        session = ort.InferenceSession(
+            str(KOKORO_DIR / "kokoro-v1.0.int8.onnx"),
+            sess_options=options,
+            providers=["CPUExecutionProvider"],
+        )
+        self.engine = Kokoro.from_session(session, str(KOKORO_DIR / "voices-v1.0.bin"))
+        self.voice = os.environ.get("VIOLET_WINDOWS_TTS_VOICE", "af_heart")
+        if self.voice not in self.engine.get_voices():
+            raise ValueError("Unknown Kokoro voice")
+
+    def __call__(self, text: str) -> bytes:
+        import numpy as np
+
+        if not text.strip() or len(text) > 4096:
+            raise ValueError("Speech text must contain 1–4096 characters")
+        samples, rate = self.engine.create(
+            text,
+            voice=self.voice,
+            speed=1.05,
+            lang="en-us",
+            sentence_pause=0.18,
+            clause_pause=0.08,
+        )
+        if rate != SPEECH_RATE or samples.size == 0:
+            raise ValueError("Unexpected neural speech audio format")
+        return (np.clip(samples, -1.0, 1.0) * 32767).astype("<i2").tobytes()
+
+
+@lru_cache(maxsize=1)
+def speech_engine():
+    mode = os.environ.get("VIOLET_WINDOWS_TTS", "auto").lower()
+    if mode not in ("auto", "kokoro", "sapi"):
+        raise ValueError("Choose auto, kokoro, or sapi for VIOLET_WINDOWS_TTS")
+    if mode == "kokoro" or (
+        mode == "auto" and all((KOKORO_DIR / name).is_file() for name in KOKORO_HASHES)
+    ):
+        return NeuralSpeech()
+    return sapi_synthesize
+
+
+def synthesize(text: str) -> bytes:
+    return speech_engine()(text)
 
 
 class Recognizer:
@@ -123,6 +194,7 @@ def serve():
     source = sys.stdin.buffer
     destination = sys.stdout.buffer
     recognizer = Recognizer()
+    speech_engine()
     write_frame(destination, 0, b"")
     while header := source.read(5):
         if len(header) != 5:

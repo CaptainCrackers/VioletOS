@@ -73,6 +73,8 @@ python -B companion/windows/emulator.py --conversation qwen3:30b-instruct --live
 
 Tap the orange voice button on the guest to start talking. Speak while Violet is replying to interrupt. The companion pauses playback when it detects sustained speech, rejects recognizable echoes of its own reply and resumes playback when the interruption is rejected. Confirmed new speech stops the old reply and cancels an active model request. The handset's own noise/echo gate remains in use. Headphones reduce acoustic coupling on challenging speaker/microphone setups.
 
+Ollama replies stream directly to the phone and Windows conversation as they are generated. Speech phrases are queued before the full answer finishes. The prepared voice runtime includes Kokoro, a neural English voice running locally on CPU. Models are checksum-verified and remain loaded during the conversation. To use Windows speech instead, set `VIOLET_WINDOWS_TTS=sapi` before launching. To choose a different installed Kokoro voice, set `VIOLET_WINDOWS_TTS_VOICE` (default `af_heart`).
+
 The current speech model recognizes English and has a 20-second utterance limit. The real guest interruption acceptance test injects a second independent phrase during playback:
 
 ```powershell

@@ -7,7 +7,7 @@ use crate::{
     Result,
 };
 use serde_json::{json, Value};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{
@@ -30,11 +30,16 @@ impl Provider {
             Self::EchoTest | Self::Ollama { .. } => "local",
         }
     }
-    fn reply(&self, prompt: &str, stopped: Arc<AtomicBool>) -> Result<String> {
+    fn reply(
+        &self,
+        prompt: &str,
+        stopped: Arc<AtomicBool>,
+        progress: impl FnMut(&str),
+    ) -> Result<String> {
         match self {
             Self::EchoTest => Ok(format!("Windows companion test: {prompt}")),
             Self::Codex { workspace } => codex_reply(workspace, prompt, stopped),
-            Self::Ollama { model } => ollama_reply(model, prompt, stopped),
+            Self::Ollama { model } => ollama_reply(model, prompt, stopped, progress),
         }
     }
 }
@@ -190,30 +195,122 @@ pub fn local_models() -> Result<Vec<String>> {
         .collect())
 }
 
-fn ollama_reply(model: &str, prompt: &str, stopped: Arc<AtomicBool>) -> Result<String> {
+/// Accumulate complete NDJSON records. Reasoning is never spoken or displayed; only answer content.
+fn accept_ollama_chunk(line: &str, answer: &mut String) -> Result<bool> {
+    let value: Value = serde_json::from_str(line)?;
+    if let Some(error) = value["error"].as_str() {
+        return Err(format!("Ollama: {error}").into());
+    }
+    if let Some(delta) = value["message"]["content"].as_str() {
+        let remaining = 16384usize.saturating_sub(answer.len());
+        let mut n = remaining.min(delta.len());
+        while !delta.is_char_boundary(n) {
+            n -= 1;
+        }
+        answer.push_str(&delta[..n]);
+    }
+    Ok(value["done"] == true)
+}
+
+fn ollama_reply(
+    model: &str,
+    prompt: &str,
+    stopped: Arc<AtomicBool>,
+    mut progress: impl FnMut(&str),
+) -> Result<String> {
     if model.trim().is_empty() {
         return Err("Choose an installed Ollama model".into());
     }
     let mut command = ollama_command("/api/chat", "180");
     command.args([
+        "--no-buffer",
         "-H",
         "Content-Type: application/json",
         "--data-binary",
         "@-",
     ]);
     let input = serde_json::to_vec(
-        &json!({"model":model,"stream":false,"messages":[{"role":"system","content":CHAT_INSTRUCTIONS},{"role":"user","content":prompt}],"options":{"num_predict":512,"num_ctx":8192},"keep_alive":"5m"}),
+        &json!({"model":model,"stream":true,"messages":[{"role":"system","content":CHAT_INSTRUCTIONS},{"role":"user","content":prompt}],"options":{"num_predict":512,"num_ctx":8192},"keep_alive":"10m"}),
     )?;
-    let output =
-        run_process(command, &input, stopped, Duration::from_secs(185)).map_err(|error| {
-            format!("Ollama: {error}. Verify that the local server and selected model are ready.")
-        })?;
-    let value: Value = serde_json::from_str(&output)?;
-    value["message"]["content"]
-        .as_str()
-        .filter(|text| !text.trim().is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| "Ollama returned no answer".into())
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut stdin = child.stdin.take().ok_or("Provider stdin unavailable")?;
+    if let Err(error) = stdin.write_all(&input) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error.into());
+    }
+    drop(stdin);
+    let stdout = child.stdout.take().ok_or("Provider stdout unavailable")?;
+    let (send, receive) = mpsc::sync_channel(16);
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            if send.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(185);
+    let result = (|| -> Result<String> {
+        let mut answer = String::new();
+        let mut done = false;
+        let mut emitted = 0;
+        let mut updated = Instant::now();
+        loop {
+            if stopped.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                return Err("Request stopped or timed out.".into());
+            }
+            match receive.recv_timeout(Duration::from_millis(40)) {
+                Ok(line) => {
+                    if done {
+                        return Err("Unexpected response after Ollama completed".into());
+                    }
+                    done = accept_ollama_chunk(&line?, &mut answer)?;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            if answer.len() != emitted
+                && (emitted == 0 || updated.elapsed() >= Duration::from_millis(70) || done)
+            {
+                progress(&answer);
+                emitted = answer.len();
+                updated = Instant::now();
+            }
+        }
+        if !done || answer.trim().is_empty() {
+            return Err("Ollama returned an incomplete or empty answer".into());
+        }
+        loop {
+            if stopped.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                return Err("Request stopped or timed out.".into());
+            }
+            if let Some(status) = child.try_wait()? {
+                if !status.success() {
+                    return Err(format!("Ollama exited with {status}").into());
+                }
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(answer)
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    drop(receive);
+    let _ = reader.join();
+    result
+}
+
+#[derive(Debug)]
+enum ProviderUpdate {
+    Partial(String, String, String),
+    Finished(String, String, Outcome),
 }
 
 fn send_if_ready(client: &mut Client, messages: impl IntoIterator<Item = Value>) -> Result<()> {
@@ -261,6 +358,7 @@ pub enum ServiceCommand {
 pub enum ServiceUpdate {
     Status { text: String, online: bool },
     History(Vec<crate::chat::Turn>),
+    Partial { id: String, text: String },
 }
 
 pub fn serve(
@@ -312,7 +410,7 @@ pub fn serve_with_voice(
     if profile.chat.recover() {
         store.save(profile)?;
     }
-    let (done_tx, done_rx) = mpsc::channel::<(String, String, Outcome)>();
+    let (done_tx, done_rx) = mpsc::channel::<ProviderUpdate>();
     let mut worker: Option<Arc<AtomicBool>> = None;
     let mut microphone_seen = false;
     let revision = secure::hex(&secure::random::<16>());
@@ -326,7 +424,13 @@ pub fn serve_with_voice(
         if cancel.load(Ordering::Relaxed) {
             if let Some(active) = worker.as_ref() {
                 active.store(true, Ordering::Relaxed);
-                let _ = done_rx.recv_timeout(Duration::from_secs(3));
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+                    match done_rx.recv_timeout(remaining) {
+                        Ok(ProviderUpdate::Partial(..)) => continue,
+                        _ => break,
+                    }
+                }
             }
             if voice.is_some() && client.ready() {
                 let _ = client.send(&json!({"t":"audio","ctl":{"type":"stop"}}));
@@ -562,7 +666,25 @@ pub fn serve_with_voice(
                 }
             }
         }
-        while let Ok((scope, id, outcome)) = done_rx.try_recv() {
+        while let Ok(update) = done_rx.try_recv() {
+            let (scope, id, outcome) = match update {
+                ProviderUpdate::Partial(scope, id, text) => {
+                    if scope == profile.chat.scope
+                        && worker
+                            .as_ref()
+                            .is_some_and(|active| !active.load(Ordering::Relaxed))
+                        && client.ready()
+                    {
+                        client.send(&json!({"t":"transcript","conversation_id":scope,"message_id":id,"who":"agent","text":text,"final":false}))?;
+                        if let Some(voice) = voice.as_mut() {
+                            voice.stream_turn(&id, &text);
+                        }
+                        notify(ServiceUpdate::Partial { id, text });
+                    }
+                    continue;
+                }
+                ProviderUpdate::Finished(scope, id, outcome) => (scope, id, outcome),
+            };
             worker = None;
             let reply = match &outcome {
                 Outcome::Done(text) => Some(text.clone()),
@@ -572,8 +694,11 @@ pub fn serve_with_voice(
                 store.save(profile)?;
                 notify(ServiceUpdate::History(recent_history(profile)));
                 send_if_ready(&mut client, profile.chat.responses(&id))?;
+                if reply.is_none() && client.ready() {
+                    client.send(&json!({"t":"transcript","conversation_id":scope,"message_id":id,"who":"agent","text":"","final":false}))?;
+                }
                 let speaking = if let Some(voice) = voice.as_mut() {
-                    voice.complete_turn(&id, reply.as_deref())?
+                    voice.complete_turn(&id, reply.as_deref(), &mut client)?
                 } else {
                     false
                 };
@@ -621,6 +746,7 @@ pub fn serve_with_voice(
                         });
                     }
                     Some(VoiceUpdate::PlaybackStarted) => {
+                        client.send(&chat::state(&profile.chat.scope, "speaking"))?;
                         notify(ServiceUpdate::Status {
                             text: "Voice reply started.".into(),
                             online: true,
@@ -661,12 +787,18 @@ pub fn serve_with_voice(
                 let tx = done_tx.clone();
                 let provider = provider.clone();
                 std::thread::spawn(move || {
-                    let outcome = match provider.reply(&prompt, stop.clone()) {
+                    let outcome = match provider.reply(&prompt, stop.clone(), |text| {
+                        let _ = tx.send(ProviderUpdate::Partial(
+                            scope.clone(),
+                            id.clone(),
+                            text.to_owned(),
+                        ));
+                    }) {
                         Ok(text) if !stop.load(Ordering::Relaxed) => Outcome::Done(trimmed(text)),
                         Ok(_) => Outcome::Failed("Request stopped.".into()),
                         Err(error) => Outcome::Failed(error.to_string()),
                     };
-                    let _ = tx.send((scope, id, outcome));
+                    let _ = tx.send(ProviderUpdate::Finished(scope, id, outcome));
                 });
             }
         }
@@ -763,6 +895,22 @@ fn recent_history(profile: &Profile) -> Vec<crate::chat::Turn> {
 mod provider_tests {
     use super::*;
     #[test]
+    fn ollama_stream_excludes_reasoning_and_requires_done() {
+        let mut answer = String::new();
+        assert!(!accept_ollama_chunk(
+            r#"{"message":{"thinking":"private","content":"Hello "},"done":false}"#,
+            &mut answer
+        )
+        .unwrap());
+        assert!(accept_ollama_chunk(
+            r#"{"message":{"content":"Violet!"},"done":true}"#,
+            &mut answer
+        )
+        .unwrap());
+        assert_eq!(answer, "Hello Violet!");
+        assert!(accept_ollama_chunk(r#"{"error":"failed"}"#, &mut answer).is_err());
+    }
+    #[test]
     #[ignore = "uses an already-installed local Ollama model"]
     fn ollama_smoke() {
         let model =
@@ -772,6 +920,7 @@ mod provider_tests {
             &model,
             "User: Reply with just the word VIOLET_OK.",
             Arc::new(AtomicBool::new(false)),
+            |part| assert!(!part.is_empty()),
         )
         .unwrap();
         assert!(answer.contains("VIOLET_OK"), "unexpected local model reply");

@@ -69,6 +69,7 @@ enum Update {
     Profile(ViewProfile),
     Qr(String),
     History(Vec<Turn>),
+    Partial(String, String),
     Apps(Value),
     Models(Vec<String>),
     Done(std::result::Result<(), String>),
@@ -78,6 +79,7 @@ struct Desktop {
     root: PathBuf,
     page: Page,
     profile: ViewProfile,
+    partial: Option<(String, String)>,
     local_models: Vec<String>,
     enable_voice: bool,
     selected_model: String,
@@ -155,6 +157,7 @@ impl Desktop {
             root,
             page: Page::Connection,
             profile,
+            partial: None,
             local_models: Vec::new(),
             enable_voice: false,
             selected_model: String::new(),
@@ -268,6 +271,9 @@ impl Desktop {
                     ServiceUpdate::Status { text, online } => notify(tx, &text, online),
                     ServiceUpdate::History(turns) => {
                         let _ = tx.send(Update::History(turns));
+                    }
+                    ServiceUpdate::Partial { id, text } => {
+                        let _ = tx.send(Update::Partial(id, text));
                     }
                 },
                 enable_voice,
@@ -388,7 +394,17 @@ impl Desktop {
                 Update::Qr(code) => {
                     self.qr = qr_texture(ctx, &code).ok();
                 }
-                Update::History(turns) => self.profile.history = turns,
+                Update::History(turns) => {
+                    if self.partial.as_ref().is_some_and(|(id, _)| {
+                        !turns
+                            .iter()
+                            .any(|turn| turn.id == *id && turn.outcome == Outcome::Running)
+                    }) {
+                        self.partial = None;
+                    }
+                    self.profile.history = turns;
+                }
+                Update::Partial(id, text) => self.partial = Some((id, text)),
                 Update::Apps(value) => self.inventory = Some(value),
                 Update::Models(models) => {
                     if !models.contains(&self.selected_model) {
@@ -578,10 +594,16 @@ impl Desktop {
                             ui.label(RichText::new("Queued").color(MUTED));
                         }
                         Outcome::Running => {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label("Thinking…");
-                            });
+                            if let Some((_, text)) =
+                                self.partial.as_ref().filter(|(id, _)| *id == turn.id)
+                            {
+                                ui.label(text);
+                            } else {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label("Thinking…");
+                                });
+                            }
                         }
                         Outcome::Done(text) => {
                             ui.label(text);

@@ -701,7 +701,7 @@ def synthetic_voice_turn(
                 str(voice_python),
                 "-B",
                 "-c",
-                "import sys; from voice_worker import synthesize; import numpy as np; "
+                "import sys; from voice_worker import sapi_synthesize as synthesize; import numpy as np; "
                 "x=np.frombuffer(synthesize(sys.argv[1]),dtype='<i2'); "
                 "sys.stdout.buffer.write(np.interp(np.arange(0,len(x),1.5),np.arange(len(x)),x).astype('<i2').tobytes())",
                 phrase,

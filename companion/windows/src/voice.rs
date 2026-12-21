@@ -6,6 +6,7 @@ use crate::{
     Result,
 };
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -21,6 +22,38 @@ const SEGMENT_BYTES: usize = 24_000 * 2;
 const BARGE_SAMPLES: usize = SAMPLE_RATE / 5;
 const PRE_ROLL_BYTES: usize = SAMPLE_RATE * 2 * 320 / 1000;
 const ECHO_TAIL: Duration = Duration::from_millis(800);
+
+// Queue phrases as soon as a sentence or useful clause is available. Avoid
+// splitting UTF-8 or speaking an unfinished word from a model token stream.
+fn speech_boundary(text: &str, final_chunk: bool) -> Option<usize> {
+    let mut whitespace = None;
+    for (index, ch) in text.char_indices() {
+        let end = index + ch.len_utf8();
+        if ch.is_whitespace() {
+            whitespace = Some(index);
+        }
+        if end >= 24
+            && matches!(ch, '.' | '!' | '?' | '\n' | ';' | ':')
+            && (text
+                .get(end..)
+                .and_then(|rest| rest.chars().next())
+                .is_some_and(char::is_whitespace)
+                || final_chunk)
+        {
+            return Some(end);
+        }
+        if end >= 160 {
+            if let Some(boundary) = whitespace.filter(|boundary| *boundary >= 24) {
+                return Some(boundary);
+            }
+            // Bound even unusually long unbroken strings.
+            if end >= 320 {
+                return Some(end);
+            }
+        }
+    }
+    final_chunk.then_some(text.len()).filter(|n| *n > 0)
+}
 
 // The phone already gates acoustic echo. Compare the remaining transcription
 // with the current reply to catch residual speaker audio, including its tail.
@@ -298,7 +331,9 @@ pub struct Voice {
     candidate_echo: Option<bool>,
     paused: bool,
     queued_capture: Option<Vec<u8>>,
-    deferred_reply: Option<String>,
+    speech_queue: VecDeque<String>,
+    streamed_bytes: usize,
+    playback_started: bool,
 }
 
 impl Voice {
@@ -321,7 +356,9 @@ impl Voice {
             candidate_echo: None,
             paused: false,
             queued_capture: None,
-            deferred_reply: None,
+            speech_queue: VecDeque::new(),
+            streamed_bytes: 0,
+            playback_started: false,
         })
     }
 
@@ -331,13 +368,16 @@ impl Voice {
         self.pending = None;
         self.voice_id = None;
         self.speech.clear();
+        self.offset = 0;
         self.waiting = None;
         self.reply_text.clear();
         self.echo_tail_until = Instant::now();
         self.candidate_echo = None;
         self.paused = false;
         self.queued_capture = None;
-        self.deferred_reply = None;
+        self.speech_queue.clear();
+        self.streamed_bytes = 0;
+        self.playback_started = false;
     }
 
     pub fn hello(&mut self, listening: bool, speech_mulaw: bool) {
@@ -350,6 +390,9 @@ impl Voice {
             || !self.speech.is_empty()
             || self.capture.voiced > 0
             || self.queued_capture.is_some()
+            || !self.speech_queue.is_empty()
+            || self.waiting.is_some()
+            || self.playback_started
     }
 
     fn capture_pending(&self) -> bool {
@@ -366,7 +409,7 @@ impl Voice {
     }
 
     fn pause(&mut self, client: &mut Client) -> Result<()> {
-        if !self.paused && !self.speech.is_empty() {
+        if !self.paused && (self.waiting.is_some() || !self.speech.is_empty()) {
             client.send(&json!({"t":"audio","ctl":{"type":"pause"}}))?;
             self.paused = true;
         }
@@ -382,21 +425,22 @@ impl Voice {
                 self.waiting = Some(Instant::now());
             }
         }
-        if let Some(reply) = self.deferred_reply.take() {
-            self.reply_text = reply.clone();
-            self.request(Operation::Synthesize, reply.into_bytes())?;
-            return Ok(true);
-        }
-        Ok(resumed || !self.speech.is_empty() || self.voice_id.is_some())
+        Ok(resumed
+            || !self.speech.is_empty()
+            || !self.speech_queue.is_empty()
+            || self.voice_id.is_some())
     }
 
     fn interrupt(&mut self, client: &mut Client) -> Result<bool> {
-        let active =
-            self.voice_id.is_some() || !self.speech.is_empty() || self.deferred_reply.is_some();
-        if !self.speech.is_empty() || self.paused {
+        let active = self.voice_id.is_some()
+            || !self.speech.is_empty()
+            || !self.speech_queue.is_empty()
+            || self.playback_started
+            || self.pending == Some(Operation::Synthesize);
+        if !self.speech.is_empty() || self.paused || self.waiting.is_some() {
             client.send(&json!({"t":"audio","ctl":{"type":"stop"}}))?;
         }
-        let heard_reply = if !self.speech.is_empty() || self.paused {
+        let heard_reply = if !self.speech.is_empty() || self.paused || self.waiting.is_some() {
             Some(self.reply_text.clone())
         } else {
             None
@@ -465,25 +509,55 @@ impl Voice {
     }
     pub fn set_turn(&mut self, id: String) {
         self.voice_id = Some(id);
+        self.streamed_bytes = 0;
+        self.playback_started = false;
     }
-    pub fn complete_turn(&mut self, id: &str, reply: Option<&str>) -> Result<bool> {
+
+    fn queue_reply(&mut self, text: &str, final_chunk: bool) {
+        let mut limit = text.len().min(16384);
+        while !text.is_char_boundary(limit) {
+            limit -= 1;
+        }
+        while let Some(remaining) = text.get(self.streamed_bytes..limit) {
+            let Some(boundary) = speech_boundary(remaining, final_chunk) else {
+                break;
+            };
+            self.streamed_bytes += boundary;
+            let phrase = remaining[..boundary].trim();
+            if !phrase.is_empty() {
+                self.speech_queue.push_back(phrase.to_owned());
+            }
+        }
+    }
+
+    pub fn stream_turn(&mut self, id: &str, text: &str) {
+        if self.voice_id.as_deref() == Some(id) {
+            self.queue_reply(text, false);
+        }
+    }
+
+    pub fn complete_turn(
+        &mut self,
+        id: &str,
+        reply: Option<&str>,
+        client: &mut Client,
+    ) -> Result<bool> {
         if self.voice_id.as_deref() != Some(id) {
             return Ok(false);
         }
-        self.voice_id = None;
         if let Some(text) = reply {
-            let text: String = text.chars().take(4096).collect();
-            if self.capture_pending() || self.capture.voiced > 0 {
-                self.deferred_reply = Some(text);
-            } else {
-                self.reply_text = text.clone();
-                self.request(Operation::Synthesize, text.into_bytes())?;
-            }
-            Ok(true)
+            self.queue_reply(text, true);
+            self.voice_id = None;
+            Ok(self.playback_started
+                || !self.speech_queue.is_empty()
+                || !self.speech.is_empty()
+                || self.pending == Some(Operation::Synthesize))
         } else {
+            self.interrupt(client)?;
             Ok(false)
         }
     }
+
     pub fn report(&mut self, packet: &Value) {
         let msg = &packet["msg"];
         if self.waiting.is_some() && msg["seg"].as_u64() == Some(self.segment as u64) {
@@ -534,8 +608,11 @@ impl Voice {
                             return Ok(Some(Update::Transcript { text, interrupted }));
                         }
                         Ok(body) if !body.is_empty() && body.len() % 2 == 0 => {
-                            self.speech = body;
+                            // PCM already handed to the guest can be discarded.
+                            // Append the next phrase while the previous one plays.
+                            self.speech.drain(..self.offset);
                             self.offset = 0;
+                            self.speech.extend(body);
                             if let Some(pcm) = self.queued_capture.take() {
                                 self.begin_recognition(pcm)?;
                             }
@@ -566,10 +643,15 @@ impl Voice {
         if self.paused || self.capture_pending() || self.capture.voiced > 0 {
             return Ok(None);
         }
-        // A short, rejected noise burst may end before recognition is started.
-        // If the model finished in that interval, release its deferred reply.
-        if self.pending.is_none() && self.deferred_reply.is_some() {
-            self.resume(client)?;
+        if self.pending.is_none() && self.speech.len().saturating_sub(self.offset) < 24_000 * 2 * 6
+        {
+            if let Some(phrase) = self.speech_queue.pop_front() {
+                if !self.reply_text.is_empty() {
+                    self.reply_text.push(' ');
+                }
+                self.reply_text.push_str(&phrase);
+                self.request(Operation::Synthesize, phrase.into_bytes())?;
+            }
         }
         if let Some(at) = self.waiting {
             if at.elapsed() > Duration::from_secs(6) {
@@ -579,13 +661,26 @@ impl Voice {
                     "Phone speech playback timed out".into(),
                 )));
             }
-        } else if !self.speech.is_empty() {
+        } else {
             if self.offset == self.speech.len() {
+                if !self.speech.is_empty() {
+                    self.echo_tail_until = Instant::now() + ECHO_TAIL;
+                }
                 self.speech.clear();
-                self.echo_tail_until = Instant::now() + ECHO_TAIL;
-                return Ok(Some(Update::PlaybackComplete));
+                self.offset = 0;
+                if self.playback_started
+                    && self.voice_id.is_none()
+                    && self.pending.is_none()
+                    && self.speech_queue.is_empty()
+                {
+                    self.playback_started = false;
+                    self.echo_tail_until = Instant::now() + ECHO_TAIL;
+                    return Ok(Some(Update::PlaybackComplete));
+                }
+                return Ok(None);
             }
-            let first = self.offset == 0;
+            let first = !self.playback_started;
+            self.playback_started = true;
             let end = (self.offset + SEGMENT_BYTES).min(self.speech.len());
             self.segment = self.segment.wrapping_add(1);
             let samples = &self.speech[self.offset..end];
@@ -610,6 +705,15 @@ impl Voice {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn streamed_phrase_boundaries_are_utf8_safe() {
+        let text = "Hello, this is a first sentence. A partial";
+        let boundary = speech_boundary(text, false).unwrap();
+        assert_eq!(&text[..boundary], "Hello, this is a first sentence.");
+        assert_eq!(speech_boundary(&text[boundary..], false), None);
+        assert_eq!(speech_boundary("éclair", true), Some("éclair".len()));
+        assert!(speech_boundary(&"é".repeat(500), false).is_some_and(|n| n % 2 == 0));
+    }
     #[test]
     fn echo_filter_preserves_short_and_novel_replies() {
         let reply = "The weather today is fine and sunny. Would you like to go outside?";
