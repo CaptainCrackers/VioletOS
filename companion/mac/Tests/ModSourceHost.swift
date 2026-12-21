@@ -43,6 +43,21 @@ import Foundation
         let untrusted = root.appendingPathComponent("untrusted")
         try fm.copyItem(at: builtIn, to: untrusted)
         do { try ModSource.copy(source: untrusted, destination: root.appendingPathComponent("refused"), package: "modbad", original: "store", title: "Bad"); fatalError("untrusted sibling read allowed") } catch {}
+        let west = root.appendingPathComponent("west")
+        for path in ["src/dead-west.c", "build/west.js", "build/west-art/frame.z", "build/unsafe.o", "build/private.key", "originals/web.js"] {
+            let file = west.appendingPathComponent(path)
+            try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try "/data/dead-west.web".write(to: file, atomically: true, encoding: .utf8)
+        }
+        let westCopy = root.appendingPathComponent("west-copy")
+        try ModSource.copy(source: west, destination: westCopy, package: "modwest12345", original: "dead-west", title: "West")
+        for path in ["build/west.js", "build/west-art/frame.z", "manifest.txt"] {
+            precondition(fm.fileExists(atPath: westCopy.appendingPathComponent(path).path))
+        }
+        for path in ["build/unsafe.o", "build/private.key", "originals/web.js"] {
+            precondition(!fm.fileExists(atPath: westCopy.appendingPathComponent(path).path))
+        }
+        precondition(try! String(contentsOf: westCopy.appendingPathComponent("src/dead-west.c"), encoding: .utf8) == "/data/modwest12345.web")
         print("ModSource: independent identity, author credit, original preserved, secrets/saves excluded, collisions/symlinks rejected")
     }
 }

@@ -430,24 +430,28 @@ def build_c_app(work, name):
     return 0
 
 
-def build_roadkill_app(work, name):
-    import roadkill_build
+def build_game_app(work, name, game):
     import elf_check
     start = time.monotonic()
     app = work / "apps" / name
     if app.is_symlink() or any(p.is_symlink() for p in app.rglob("*")):
-        raise SystemExit("Roadkill source must contain regular files and folders")
+        raise SystemExit("Native game source must contain regular files and folders")
     if build_initfs.arch_of() != "aarch64":
-        raise SystemExit("Roadkill requires AArch64")
+        raise SystemExit("Native game requires AArch64")
     clang = tc.find_llvm_bin("clang", repo=ROOT)
     if clang is None:
-        raise SystemExit("Roadkill needs the shipped LLVM toolchain")
+        raise SystemExit("Native game needs the shipped LLVM toolchain")
     toolchain = Path(clang).parent.parent
-    out = work / "target/roadkill" / name
-    elf = roadkill_build.build(app, out, toolchain, ROOT / "tools/roadkill-renderer/renderer.a")
+    out = work / "target" / game / name
+    if game == "dead-west":
+        import deadwest_build
+        elf = deadwest_build.build(app, out, toolchain)
+    else:
+        import roadkill_build
+        elf = roadkill_build.build(app, out, toolchain, ROOT / "tools/roadkill-renderer/renderer.a")
     info = elf_check.inspect(elf.read_bytes())
     if info is None or elf_check.problems(info) or not info["pie"]:
-        raise SystemExit("Roadkill output failed the VioletOS loader check")
+        raise SystemExit("Native game output failed the VioletOS loader check")
     artifact = work / "target/agent-out" / name
     artifact.parent.mkdir(parents=True, exist_ok=True)
     artifact.write_bytes(with_manifest(app, elf.read_bytes()))
@@ -496,8 +500,10 @@ def build(work, name):
             candidate = app / filename
             if candidate.is_file() and re.search(r"^\s*caps\s*:", candidate.read_text(), re.MULTILINE):
                 raise SystemExit(f"Put the app capabilities in {app / build_initfs.MANIFEST} before building; {filename} is ignored.")
+    if (rust_app / "src/dead-west.c").is_file() and (rust_app / "build/west.js").is_file():
+        return build_game_app(work, name, "dead-west")
     if is_roadkill:
-        return build_roadkill_app(work, name)
+        return build_game_app(work, name, "roadkill")
     if is_python:
         return build_python(work, name)
     if is_c:

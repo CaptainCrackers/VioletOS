@@ -68,6 +68,8 @@ COMPANION_SCRIPTS = (
 REQUIRED_FILES = (
     "tools/agent_build.py",
     "tools/roadkill_build.py",
+    "tools/deadwest_build.py",
+    "tools/deadwest-engine.json.gz",
     "tools/roadkill-renderer/renderer.a.gz",
     "tools/roadkill-renderer/renderer.a.sha256",
     "tools/build_initfs.py",

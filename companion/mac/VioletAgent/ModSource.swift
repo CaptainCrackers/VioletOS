@@ -12,20 +12,34 @@ enum ModSource {
         var complete = false
         defer { if !complete { try? fm.removeItem(at: destination) } }
         let excluded: Set<String> = ["target", "build", "data", "saves", "node_modules", "__pycache__", "credentials.json", "secrets.json", "auth.json", "pairings.json"]
+        // This edition tracks its game script, sound bank and compressed art in build/.
+        // Only those inputs belong to the derivative, never binaries or repository scripts.
+        let west = original == "dead-west" && fm.fileExists(atPath: source.appendingPathComponent("src/dead-west.c").path)
+        let sourcePath = source.resolvingSymlinksInPath().path
         let keys: [URLResourceKey] = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
         guard let files = fm.enumerator(at: source, includingPropertiesForKeys: keys) else { throw CocoaError(.fileReadUnknown) }
         var total = 0
         for case let file as URL in files {
             let name = file.lastPathComponent
             let info = try file.resourceValues(forKeys: Set(keys))
-            if name.hasPrefix(".") || excluded.contains(name.lowercased()) || ["pem", "key", "p12", "pfx"].contains(file.pathExtension.lowercased()) {
-                if info.isDirectory == true { files.skipDescendants() }; continue
-            }
-            guard info.isSymbolicLink != true else { throw CocoaError(.fileReadNoPermission) }
-            let sourcePath = source.resolvingSymlinksInPath().path
             let filePath = file.standardizedFileURL.path
             guard filePath.hasPrefix(sourcePath + "/") else { throw CocoaError(.fileReadNoPermission) }
             let relative = String(filePath.dropFirst(sourcePath.count + 1))
+            var skip = excluded.contains(name.lowercased())
+            if west {
+                if relative == "build" { skip = false }
+                else if relative.hasPrefix("build/") {
+                    let allowed = ["build/west.js", "build/timing.z", "build/bank.ul", "build/textures.h",
+                                   "build/west_art.h", "build/west-art"]
+                    skip = !allowed.contains(relative) && !(relative.hasPrefix("build/west-art/") && relative.hasSuffix(".z") && relative.split(separator: "/").count == 3)
+                } else if ["originals", "build.py", "rebuild.sh", "art.py", "compare.cjs"].contains(relative) {
+                    skip = true
+                }
+            }
+            if name.hasPrefix(".") || skip || ["pem", "key", "p12", "pfx"].contains(file.pathExtension.lowercased()) {
+                if info.isDirectory == true { files.skipDescendants() }; continue
+            }
+            guard info.isSymbolicLink != true else { throw CocoaError(.fileReadNoPermission) }
             let out = destination.appendingPathComponent(relative)
             if info.isDirectory == true { try fm.createDirectory(at: out, withIntermediateDirectories: true) }
             else if info.isRegularFile == true {
@@ -75,6 +89,9 @@ enum ModSource {
                 let rewritten = code.replacingOccurrences(of: "/data/" + original, with: "/data/" + package)
                 if code != rewritten { try rewritten.write(to: file, atomically: true, encoding: .utf8) }
             }
+        }
+        if west {
+            try "caps: audio-out\n".write(to: destination.appendingPathComponent("manifest.txt"), atomically: true, encoding: .utf8)
         }
         if original == "pluck", fm.fileExists(atPath: destination.appendingPathComponent("pluck.c").path),
            !fm.fileExists(atPath: destination.appendingPathComponent("phone.c").path) {
