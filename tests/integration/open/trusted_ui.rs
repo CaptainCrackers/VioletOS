@@ -14,6 +14,8 @@ use super::Runtime;
 use crate::display::SLOT_DISPLAY;
 use crate::kernel::clock;
 use crate::protocol::*;
+#[path = "../../../runtime/open/notice_wire.rs"]
+mod notice_wire;
 use crate::storage::{writeback, Port};
 use std::cell::RefCell;
 
@@ -449,6 +451,10 @@ impl Runtime {
                 let (title, installed) = self.app_title(i);
                 let text = line.trim_start().strip_prefix("notify").unwrap_or("").trim();
                 with(|s| s.notes.post(&title, installed, text));
+                if self.focused && !covers() && !locked() {
+                    let a = self.apps[i].as_ref().unwrap();
+                    notice_wire::send(a.pid, &a.path, &title, installed, 0, text, false, call);
+                }
                 ok(true)
             }
             ("notifications", None) => with(|s| s.notes.lines()),
@@ -538,6 +544,12 @@ impl Runtime {
         m.tail[..4].copy_from_slice(&front.to_le_bytes());
         let r = call(m);
         if r.op == OK {
+            if r.arg & EV_NOTICE_OPEN != 0 && !covers() && !locked() {
+                let pid = u32::from_le_bytes(r.data[16..20].try_into().unwrap());
+                if let Some(i) = self.apps.iter().position(|a| a.as_ref().is_some_and(|a| a.pid == pid)) {
+                    self.set_foreground(Some(i));
+                }
+            }
             self.ui_events(r.arg, u32::from_le_bytes([r.data[0], r.data[1], r.data[2], r.data[3]]));
         }
         let (to, from) = (mode(), with(|s| s.shown));

@@ -22,8 +22,9 @@ mod status_band;
 // (9 Dec) Studio's prompts in Inter (the type and the apps' pictures, ~43 KB) only where the band is drawn over
 // the app: the phone, and QEMU built as the phone. The 32-bit QEMU image has one 1 MiB catalog window and
 // keeps the plain prompts (CI: "catalog exceeds boot window").
-#[cfg(band_over_app)]
-mod prompt_type;
+#[cfg(any(band_over_app, target_pointer_width = "64"))]
+pub(crate) mod prompt_type;
+pub(crate) use status_band::mix;
 pub use status_band::{paint_header, header_colors, HeaderColors, VoiceStyle, CORNER_ROWS};
 pub use status_band::droplet::{self, Droplet};
 pub use status_band::edge::{self, Edge};

@@ -231,6 +231,7 @@ pub struct Scene {
     /// A part of the client's rows a finger landing in belongs to the system (the power key's
     /// droplet).
     claim: Rect,
+    pub notice: Rect,
     covered: bool,
     on: bool,
     grab: Grab,
@@ -246,6 +247,7 @@ impl Scene {
             band: 0,
             under: false,
             claim: Rect::new(0, 0, 0, 0),
+            notice: Rect::new(0, 0, 0, 0),
             covered: false,
             on: true,
             grab: Grab::None,
@@ -439,7 +441,7 @@ impl Scene {
         if synthetic {
             // Never to system UI, never while it is up or holds a finger,
             // never from an app, and never onto the band.
-            let ok = trusted && self.on && !self.covered && self.grab != Grab::System && self.front != 0 && self.touch_region().contains(x, y);
+            let ok = trusted && self.on && !self.covered && self.grab != Grab::System && self.front != 0 && self.touch_region().contains(x, y) && !self.notice.contains(x, y);
             return if ok { Route::Client(self.front) } else { Route::Nowhere };
         }
         if self.grab == Grab::None {
@@ -447,7 +449,7 @@ impl Scene {
                 return Route::Nowhere;
             }
             // A finger landing decides who has the whole gesture.
-            self.grab = if !self.on || self.covered || self.front == 0 || !self.touch_region().contains(x, y) || self.claim.contains(x, y) {
+            self.grab = if !self.on || self.covered || self.front == 0 || !self.touch_region().contains(x, y) || self.claim.contains(x, y) || self.notice.contains(x, y) {
                 Grab::System
             } else {
                 Grab::Client(self.front)
@@ -477,7 +479,7 @@ impl Scene {
             || self.slot_grabs.iter().any(|&g| matches!(g, Grab::Client(_)));
         // where a first finger is the client's (`route`): never the band's rows, even with the
         // client's pixels under the band, and never what the system claims (the agent's edge)
-        let in_client = self.touch_region().contains(x, y) && !self.claim.contains(x, y);
+        let in_client = self.touch_region().contains(x, y) && !self.claim.contains(x, y) && !self.notice.contains(x, y);
         let front = self.front;
         let Some(slot) = self.slot_grabs.get_mut(id as usize) else {
             return if down && !system_busy && in_client {

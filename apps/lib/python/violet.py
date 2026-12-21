@@ -318,6 +318,11 @@ class Event:
     move = property(lambda self: self.kind == "move")
     focus = property(lambda self: self.kind == "focus")
 
+    @property
+    def notification(self):
+        """The app-local route on a notification tap, otherwise None."""
+        return (self.x & 0xffffffff) | ((self.y & 0xffffffff) << 32) if self.kind == "notification" else None
+
     def inside(self, x, y, w, h):
         return x <= self.x < x + w and y <= self.y < y + h
 
@@ -325,7 +330,7 @@ class Event:
         return f"Event({self.kind}, {self.x}, {self.y})"
 
 
-_KINDS = {1: "down", 2: "move", 3: "up", 4: "key", 5: "key"}
+_KINDS = {1: "down", 2: "move", 3: "up", 4: "key", 5: "key", 13: "notification"}
 
 
 def _decode(raw):
@@ -422,6 +427,11 @@ def _fake_events(timeout):
 
 
 # ---- The system ----
+
+def notify(route, text):
+    """Post an alert. A tap returns the unsigned 64-bit route via Event.notification."""
+    return sys_command(f"notify-at {int(route)} {' '.join(text.split())}").strip() == "ok"
+
 
 def sys_command(line):
     """One command to /dev/violet/sys; returns its answer."""

@@ -4635,3 +4635,126 @@ fn in_studio_dark_a_prompt_keeps_light_band_ink() {
     let bright: usize = (16..48).map(|y| (30..130).filter(|&x| ui::luma(p.pixel(x, y)) > 200).count()).sum();
     assert!(bright > 150, "Studio dark prompt band must keep light ink ({bright})");
 }
+
+#[path = "../../../runtime/open/notice_wire.rs"]
+mod notice_wire;
+
+fn notify(d: &mut Display, p: &mut Phone, pid: u32, route: u64, text: &str, large: bool) {
+    let mut send = |m| call(d, p, m);
+    notice_wire::send(pid, "/apps/notes", "Notes", false, route, text, large, &mut send);
+}
+
+fn advance_notice(d: &mut Display, p: &mut Phone, ms: u64) {
+    p.now += ms * 1_000_000;
+    d.tick(p);
+}
+
+#[test]
+fn notice_keeps_the_pressed_item_and_never_gives_the_app_a_tail() {
+    let (mut d, mut p) = phone(None);
+    let band = p.screen[..(BAND_H * W) as usize].to_vec();
+    notify(&mut d, &mut p, 21, 1, "Old", false);
+    notify(&mut d, &mut p, 21, 2, "New", false);
+    advance_notice(&mut d, &mut p, 600);
+    assert_eq!(&p.screen[..band.len()], &band);
+    assert_eq!(p.pixel(350, 108), 0xfff0f0f0);
+    assert!(finger(&mut d, &mut p, 360, 150, true).is_empty());
+    notify(&mut d, &mut p, 21, 3, "While held", false);
+    notify(&mut d, &mut p, 56, 4, "Other", false);
+    advance_notice(&mut d, &mut p, 100);
+    assert!(finger(&mut d, &mut p, 360, 150, false).is_empty());
+    let r = sync(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "NOTES");
+    assert_ne!(r.arg & EV_NOTICE_OPEN, 0);
+    assert_eq!(u64::from_le_bytes(r.tail), 2);
+    advance_notice(&mut d, &mut p, 600);
+    advance_notice(&mut d, &mut p, 600);
+    assert!(finger(&mut d, &mut p, 360, 152, true).is_empty());
+    advance_notice(&mut d, &mut p, 45);
+    assert!(finger(&mut d, &mut p, 360, 28, true).is_empty());
+    assert!(finger(&mut d, &mut p, 360, 28, false).is_empty());
+    advance_notice(&mut d, &mut p, 600);
+    advance_notice(&mut d, &mut p, 600);
+    assert!(tap(&mut d, &mut p, 320, 168).is_empty());
+    let next = sync(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "NOTES");
+    assert_eq!(u64::from_le_bytes(next.tail), 4);
+    advance_notice(&mut d, &mut p, 600);
+    assert_eq!(p.pixel(350,108), p.surface[(108*W+350) as usize]);
+    assert_eq!(tap(&mut d, &mut p, 360, 150).len(), 2);
+}
+
+#[test]
+fn notice_hold_and_pull_arm_distinct_actions_with_large_labels() {
+    for large in [false, true] {
+        let (mut d, mut p) = phone(None);
+        notify(&mut d, &mut p, 21, u64::MAX, "Ready", large);
+        advance_notice(&mut d, &mut p, 600);
+        assert!(finger(&mut d, &mut p, 360, 155, true).is_empty());
+        if large {
+            advance_notice(&mut d, &mut p, 600);
+            advance_notice(&mut d, &mut p, 15_000);
+        } else {
+            advance_notice(&mut d, &mut p, 140);
+            assert!(finger(&mut d, &mut p, 350, 345, true).is_empty());
+        }
+        assert!(finger(&mut d, &mut p, 350, 345, false).is_empty());
+        advance_notice(&mut d, &mut p, 600);
+        let r = sync(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "NOTES");
+        assert_eq!(r.arg & (EV_NOTICE_HOLD | EV_NOTICE_OPEN), EV_NOTICE_HOLD);
+        assert!(tap(&mut d, &mut p, if large { 350 } else { 510 }, 290).is_empty());
+        let r = sync(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "NOTES");
+        assert_ne!(r.arg & EV_NOTICE_COMMIT, 0);
+        assert_eq!(r.arg & EV_NOTICE_OPEN != 0, large);
+        if large { assert_eq!(r.tail, [255; 8]); }
+    }
+}
+
+#[test]
+fn notice_interrupted_by_lock_discards_queue_action_and_preview() {
+    let (mut d, mut p) = phone(None);
+    let mut set = Message::new(EXECUTE, SCREEN_PASSCODE, 1);
+    set.put_text(&core::array::from_fn::<u8, 32, _>(|i| i as u8 + 1));
+    assert_eq!(call(&mut d, &mut p, set).op, OK);
+    enter(&mut d, &mut p, "4826");
+    enter(&mut d, &mut p, "4826");
+    notify(&mut d, &mut p, 21, 42, "Private", false);
+    advance_notice(&mut d, &mut p, 600);
+    assert!(finger(&mut d, &mut p, 360, 150, true).is_empty());
+    assert!(finger(&mut d, &mut p, 360, 202, true).is_empty());
+    notify(&mut d, &mut p, 42, 43, "Other", false);
+    call(&mut d, &mut p, Message::new(EXECUTE, SCREEN_LOCK, 0));
+    assert_eq!(mode(&mut d, &mut p), Mode::Lock);
+    assert!(d.comp.scene.notice.is_empty());
+    assert!(finger(&mut d, &mut p, 360, 202, false).is_empty());
+    assert_eq!(call(&mut d, &mut p, Message::new(EXECUTE, SCREEN_NOTICE_TEXT, 21)).op, BUSY);
+    enter(&mut d, &mut p, "4826");
+    advance_notice(&mut d, &mut p, 1000);
+    assert_eq!(mode(&mut d, &mut p), Mode::App);
+    assert!(d.comp.scene.notice.is_empty());
+    assert_eq!(sync(&mut d, &mut p, SYNC_FOCUSED, "").arg & EV_NOTICE_OPEN, 0);
+}
+
+#[test]
+fn notice_requires_both_fragments_and_pauses_expiry_during_a_drag() {
+    let (mut d, mut p) = phone(None);
+    let body = Message::new(EXECUTE, SCREEN_NOTICE_TEXT, 32);
+    let header = Message::new(EXECUTE, SCREEN_NOTICE, 32);
+    assert_eq!(call(&mut d, &mut p, body).op, OK);
+    assert_eq!(call(&mut d, &mut p, header).op, INVALID);
+    assert_eq!(call(&mut d, &mut p, body.with_arg(1)).op, INVALID);
+    assert!(d.comp.scene.notice.is_empty());
+    notify(&mut d, &mut p, 32, 45, "Hello", false);
+    advance_notice(&mut d, &mut p, 4400);
+    assert!(finger(&mut d, &mut p, 360, 175, true).is_empty());
+    advance_notice(&mut d, &mut p, 160);
+    assert!(finger(&mut d, &mut p, 360, 144, true).is_empty());
+    advance_notice(&mut d, &mut p, 5500);
+    assert!(!d.comp.scene.notice.is_empty());
+    assert!(finger(&mut d, &mut p, 360, 144, false).is_empty());
+    advance_notice(&mut d, &mut p, 490);
+    assert!(!d.comp.scene.notice.is_empty());
+    advance_notice(&mut d, &mut p, 700);
+    advance_notice(&mut d, &mut p, 600);
+    assert!(d.comp.scene.notice.is_empty());
+    let r = sync(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "NOTES");
+    assert_eq!(r.arg & (EV_NOTICE_OPEN | EV_NOTICE_HOLD | EV_NOTICE_COMMIT), 0);
+}

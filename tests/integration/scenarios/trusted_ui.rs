@@ -291,3 +291,24 @@ fn installing_apps_uses_the_manifest_and_normal_system_consent() {
     w.answer_prompt(false);
     assert_eq!(w.app(store).sys("consent install-apps"), "deny");
 }
+
+#[test]
+fn background_alert_keeps_its_touch_and_opens_only_the_sender() {
+    let mut w = phone();
+    let sender = w.open_app("uiprobe");
+    let receiver = w.open_app("settings");
+    w.present(receiver, RED);
+    assert_eq!(w.app(sender).sys("notify Your recording is ready"), "ok");
+    w.advance_ms(650);
+    w.present(receiver, RED);
+    assert_ne!(w.screen.pixel(360, 170), RED);
+    assert_eq!(w.tap(360, 900), Some(receiver));
+    assert_eq!(w.finger(360, 160, true), None);
+    assert_eq!(w.app(receiver).sys("notify Saved"), "ok");
+    w.advance_ms(60);
+    assert_eq!(w.finger(360, 160, false), None);
+    assert_eq!(w.rt.foreground, Some(sender));
+    w.advance_ms(900);
+    assert_eq!(w.tap(360, 160), None);
+    assert_eq!(w.rt.foreground, Some(receiver));
+}

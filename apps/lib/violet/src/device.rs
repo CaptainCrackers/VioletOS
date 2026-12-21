@@ -198,6 +198,13 @@ pub const POINTER: u16 = 9;
 pub const MT_DOWN: u16 = 10;
 pub const MT_MOVE: u16 = 11;
 pub const MT_UP: u16 = 12;
+pub const NOTIFICATION: u16 = 13;
+
+/// Post a private alert. A tap returns this app-local identifier through events().
+pub fn notify(route: u64, text: &str) -> bool {
+    let clean = text.replace(['\r', '\n', '\t'], " ");
+    sys(&format!("notify-at {route} {clean}")).trim() == "ok"
+}
 /// KEY_DOWN codes of a Bluetooth keyboard: KEY_HID | its HID usage.
 pub const KEY_HID: u16 = 0x100;
 pub const KEY_ENTER: u16 = KEY_HID | 0x28;
@@ -225,6 +232,10 @@ pub struct Event {
 }
 
 impl Event {
+    pub fn notification(&self) -> Option<u64> {
+        (self.kind == NOTIFICATION).then_some(self.x as u32 as u64 | (self.y as u32 as u64) << 32)
+    }
+
     pub fn focus_gained(&self) -> bool {
         self.kind == LIFECYCLE && self.value == FOCUS_GAINED
     }

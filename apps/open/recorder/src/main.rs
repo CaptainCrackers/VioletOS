@@ -604,10 +604,16 @@ impl Recorder {
                 let said = format!("{} · {}", clip.title, short(clip.duration()));
                 self.book.clips.insert(0, clip);
                 self.book.next = id + 1;
-                self.save();
+                if self.book.save().is_err() {
+                    self.say("Nothing was saved", "The library could not be written");
+                    return;
+                }
                 // a recording kept
                 fp::feel::haptic("success");
-                if interrupted {
+                let status = if interrupted { "Recording interrupted" } else { "Saved" };
+                if violet::notify(id, &format!("{status} · {said}")) {
+                    self.notice = None;
+                } else if interrupted {
                     self.say("Recording interrupted", "What was heard is kept")
                 } else {
                     self.say("Saved", &said)
@@ -2238,6 +2244,17 @@ impl Recorder {
 
     /// One event from the system. True when something on the screen may have changed.
     fn event(&mut self, k: &Kit, event: &violet::Event) -> bool {
+        if let Some(id) = event.notification() {
+            if self.page != Page::Live {
+                if let Some(i) = self.book.clips.iter().position(|c| c.source == id && !c.deleted) {
+                    self.let_go();
+                    self.player = None;
+                    self.open(i);
+                    return true;
+                }
+            }
+            return false;
+        }
         if event.kind == device::LIFECYCLE {
             if event.focus_gained() {
                 self.active = true;

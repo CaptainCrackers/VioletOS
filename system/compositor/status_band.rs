@@ -595,7 +595,7 @@ pub fn luma(c: u32) -> u32 {
     (((c >> 16) & 255) * 3 + ((c >> 8) & 255) * 6 + (c & 255)) / 10
 }
 
-pub(super) fn mix(a: u32, b: u32, t: f32) -> u32 {
+pub(crate) fn mix(a: u32, b: u32, t: f32) -> u32 {
     source_over_256(a, b, (t.clamp(0.0, 1.0) * 256.0) as u32)
 }
 

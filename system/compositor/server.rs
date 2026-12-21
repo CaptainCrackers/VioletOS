@@ -27,6 +27,9 @@ use super::trusted::{self, Ask, Info, Mode, State, Ui, Vault, BAND_H, TITLE};
 use super::ui::{self, Pen};
 use crate::protocol::*;
 
+#[path = "notice.rs"]
+mod notice;
+
 #[path = "../../services/storage/vfsproto.rs"]
 pub mod vfsproto;
 /// An owner's update, as its manifest says whose it is (`Display::ask_system`).
@@ -747,6 +750,7 @@ pub struct Display {
     agent_was_front: bool,
     /// Notifications and Shield warnings, the lock screen's counts.
     counts: (u32, u32),
+    notices: notice::Notices,
     /// The Open Runtime is in front (Runtime said so), and the screen is on.
     focused: bool,
     off: bool,
@@ -878,6 +882,7 @@ impl Display {
             key_home: false,
             agent_was_front: false,
             counts: (0, 0),
+            notices: notice::Notices::default(),
             focused: false,
             off: false,
             started: false,
@@ -1250,6 +1255,13 @@ impl Display {
                     Message::result(0).with_arg(self.fp_unlock as u32)
                 }
             }
+            SCREEN_NOTICE | SCREEN_NOTICE_TEXT => {
+                if self.focused && !self.off && self.ui.mode() == Mode::App && self.ask_out_ns == 0 && !self.droplet.covers() {
+                    self.notices.request(&m, now)
+                } else {
+                    Message::error(BUSY)
+                }
+            }
             SCREEN_LIP => self.lip(&m, now),
             SCREEN_BRIGHTNESS => {
                 if m.value <= 100 {
@@ -1286,6 +1298,7 @@ impl Display {
         }
         if m.key == SCREEN_SYNC {
             r.arg = core::mem::take(&mut self.events);
+            self.notices.reply(&mut r);
             // (the runtime has been told to bring the agent's page: its next frame is that page)
             self.agent_asked |= r.arg & EV_AGENT_OPEN != 0;
             r.data[..4].copy_from_slice(&core::mem::take(&mut self.answered).to_le_bytes());
@@ -1315,7 +1328,7 @@ impl Display {
             | (p.step.is_some() as u32) * ST_ENTRY
             | (hw.ring_live() as u32) * ST_RING
             | (self.client_down() as u32) * ST_DOWN
-            | (self.events != 0) as u32 * ST_EVENTS
+            | (self.events | self.notices.events() != 0) as u32 * ST_EVENTS
             | (self.started as u32) * ST_STARTED
             | (p.busy() as u32) * ST_CHECKING
             | (self.client_multi() as u32) * ST_MULTI
@@ -1419,6 +1432,9 @@ impl Display {
         }
         if self.snapshot.state != SnapshotState::Idle {
             at(self.snapshot.until.saturating_sub(now).div_ceil(1_000_000).max(1) as u32);
+        }
+        if self.notices.active() || !self.notices.printed.rect.is_empty() {
+            at(ISLAND_ANIM_MS);
         }
         if self.comp.pending.is_some() {
             at(super::display::FLIP_LATE_MS);
@@ -1813,7 +1829,8 @@ impl Display {
             let Some((x, y, down, slot_meta, t_ns)) = hw.ring_next_meta_ns() else { break };
             ring_primary_seen = true;
             self.sampled = Some((x, y, down));
-            if let Some((x, y, down)) = self.panel(x, y, down, now) {
+            let stamp = if t_ns != 0 && t_ns <= now && now - t_ns < 250_000_000 { t_ns } else { now };
+            if let Some((x, y, down)) = self.panel(x, y, down, stamp) {
                 if let Some((bx, by)) = self.band_down.take() {
                     push(bx, by, true, slot_meta, t_ns, &mut n);
                 }
@@ -1860,7 +1877,8 @@ impl Display {
     /// A report from the panel. Some: the Open Runtime's to pass on.
     pub fn panel(&mut self, x: i32, y: i32, down: bool, now: u64) -> Option<(i32, i32, bool)> {
         let (x, y) = if down || x != 0 || y != 0 { self.last_xy = (x, y); (x, y) } else { self.last_xy };
-        if down && !self.down {
+        let fresh = down && !self.down;
+        if fresh {
             self.touched_ns = now;
         }
         self.down = down;
@@ -1887,7 +1905,9 @@ impl Display {
         match self.comp.scene.route(x, y, down, false, false) {
             Route::Client(c) if c == OPEN && self.focused => Some((x, y, down)),
             Route::System => {
-                self.system_touch(x, y, down, now);
+                if self.ui.mode() != Mode::App || !self.notices.touch(fresh, x, y, down, now) {
+                    self.system_touch(x, y, down, now);
+                }
                 None
             }
             _ => None,
@@ -2394,6 +2414,15 @@ impl Display {
         self.edge_on = edge_on;
         self.settle_droplet(mode, now, fresh);
         self.settle_edge(mode, now, fresh);
+        if mode != Mode::App || self.off || !self.focused || self.ask_out_ns != 0 || self.droplet.covers() {
+            // Never resume a private preview or its pending action after lock.
+            self.notices = notice::Notices::default();
+            self.comp.scene.notice = Rect::default();
+        } else {
+            let changed = self.notices.advance(now, self.voice.reduced);
+            self.drop_dirty |= self.over_app && changed;
+            self.comp.overlay = self.comp.overlay.bound(&self.notices.bounds());
+        }
         self.tell_usb(hw, now);
         // The hardware layer (planes.rs) off before system UI is drawn under
         // it, and while the Open Runtime is not in front or the screen is
@@ -2802,6 +2831,10 @@ impl Display {
                 drop_span = hull(drop_span, (a, b));
             }
         }
+        let notice = self.notices.bounds();
+        if (jd || alpha_layer) && !notice.is_empty() {
+            drop_span = hull(drop_span, (notice.y0, notice.y1));
+        }
         let height = rows_rendered.max(drop_span.1).min(H);
         if alpha_layer {
             hw.set_overlay_height(height);
@@ -2905,6 +2938,8 @@ impl Display {
             self.drop_dirty = false;
             self.drop_force = false;
             *printed() = self.droplet;
+            self.notices.printed = self.notices.frame;
+            self.comp.scene.notice = self.notices.printed.rect;
             if job.ring {
                 self.edge.printed();
                 self.comp.ring = self.edge.frame();
@@ -3076,6 +3111,10 @@ impl Display {
             take(Some((j.left.x0, j.left.x1)));
         }
         if j.drop {
+            let notice = self.notices.bounds();
+            if y >= notice.y0 && y < notice.y1 {
+                take(Some((notice.x0, notice.x1)));
+            }
             let now = if j.now { ui::droplet_row(&self.droplet, &j.on, y, cn) } else { None };
             let was = if j.was { ui::droplet_row(printed(), &j.ow, y, cw) } else { None };
             let on_row = |b: Option<(u32, u32, u32, u32)>| b.filter(|b| y >= b.1 && y < b.3).map(|b| (b.0, b.2));
@@ -3204,6 +3243,7 @@ impl Display {
             let dots = j.dn.is_some_and(|b| y >= b.1 && y < b.3);
             ui::paint_droplet(pen, &self.droplet, &j.on, cols, dots, !self.edge.visible());
         }
+        self.notices.frame.row(pen, y);
         if band_row {
             ui::paint_header(pen, self.band.status, self.band.indicators, &j.voice, j.palette, self.band.studio, self.band.ground);
         }
@@ -3446,6 +3486,24 @@ impl Display {
                 || (hw.open_layer_shadow_latched() && self.comp.pending.is_some()))
         {
             self.comp.compose_open_with(hw, B::scan_line);
+        }
+        // Opaque status band (classic QEMU and non-alpha hardware). Return
+        // the previous pixels from the clean app surface before repainting.
+        let r = self.notices.bounds();
+        if mode == Mode::App && !r.is_empty() &&
+            (self.notices.frame != self.notices.printed || self.comp.overlay_wanted) {
+            let start = hw.ticks();
+            if self.comp.recopy(hw, r) {
+                for y in r.y0..r.y1 {
+                    let mut pen = Pen::new(hw, Rect::new(r.x0, y, r.x1, y+1));
+                    self.notices.frame.row(&mut pen, y);
+                }
+                self.comp.finish(hw, start, r.area(), r.y0, r.y1);
+                self.comp.overlay_left = Rect::default();
+                self.comp.overlay_wanted = false;
+                self.notices.printed = self.notices.frame;
+                self.comp.scene.notice = self.notices.printed.rect;
+            }
         }
     }
 }

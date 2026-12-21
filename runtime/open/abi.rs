@@ -150,6 +150,8 @@ pub const EVENT_POINTER: u16 = 9;
 pub const EVENT_TOUCH_SLOT_DOWN: u16 = 10;
 pub const EVENT_TOUCH_SLOT_MOVE: u16 = 11;
 pub const EVENT_TOUCH_SLOT_UP: u16 = 12;
+/// App notification opened. x/y are the sender's u64 route, low word first.
+pub const EVENT_NOTIFICATION: u16 = 13;
 
 pub const KEY_VOL_UP: u16 = 1;
 pub const KEY_VOL_DOWN: u16 = 2;

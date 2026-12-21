@@ -385,6 +385,8 @@ impl Pane {
 }
 
 struct Notes {
+    /// A save confirmation belongs to a completed edit, never a keystroke.
+    edited: bool,
     /// The touch being handled was sampled at this time (`Event::t_us`): for the list's speed.
     stamp: u64,
     fonts: Typography,
@@ -433,6 +435,7 @@ struct Notes {
 impl Notes {
     fn new(book: Book, base: &str) -> Self {
         Self {
+            edited: false,
             fonts: Typography::load(),
             legacy: Fonts::faceplate(),
             base: base.into(),
@@ -932,6 +935,7 @@ impl Notes {
 
     /// Open a note: it arrives from the right; the keyboard comes once it is there.
     fn open(&mut self, i: usize) {
+        self.edited = false;
         self.page = Page::Edit(i);
         self.typing = false;
         self.pressed = None;
@@ -965,10 +969,17 @@ impl Notes {
         pane.way = Way::Out;
         pane.held = false;
         pane.at.to(W, false, velocity, Instant::now());
-        if self.book.notes[i].2.trim().is_empty() {
+        let empty = self.book.notes[i].2.trim().is_empty();
+        if empty {
             self.book.notes.remove(i);
         }
+        let before = self.book.revision;
         self.save();
+        if !empty && self.edited && self.book.revision != before {
+            let note = &self.book.notes[i];
+            let title: String = note.2.trim().lines().next().unwrap_or_default().chars().take(60).collect();
+            violet::notify(note.0 as u64, &format!("Saved · {title}"));
+        }
         self.page = Page::List;
         self.typing = false;
         self.pressed = None;
@@ -1093,6 +1104,7 @@ impl Notes {
                     return;
                 }
                 note.1 = violet::time::now_utc();
+                self.edited = true;
                 self.save();
                 self.relay();
                 self.follow_caret();
@@ -1405,7 +1417,13 @@ fn main() {
         pending = None;
         // handle everything that queued up, then draw once
         while let Some(e) = next {
-            if e.kind == device::LIFECYCLE {
+            if let Some(created) = e.notification() {
+                if let Some(i) = notes.book.notes.iter().position(|n| n.0 as u64 == created) {
+                    notes.let_go();
+                    notes.open(i);
+                    dirty = true;
+                }
+            } else if e.kind == device::LIFECYCLE {
                 notes.let_go();
                 if e.focus_gained() {
                     // a setting of Appearance may have changed while another application was in front

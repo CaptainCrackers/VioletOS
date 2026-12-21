@@ -50,6 +50,8 @@ enum VoiceAction {
 
 #[path = "voice_header.rs"]
 mod voice_header;
+#[path = "notice_wire.rs"]
+mod notice_wire;
 use voice_header::VoiceUi;
 
 struct State {
@@ -796,6 +798,7 @@ impl Runtime {
             m.tail[7] = drop;
             let r = call(m);
             if r.op == OK {
+                self.notice_events(&r, now);
                 self.ui_events(r.arg, u32::from_le_bytes([r.data[0], r.data[1], r.data[2], r.data[3]]), now);
             }
         }
@@ -1149,6 +1152,39 @@ impl Runtime {
         pending(pid, cap).then_some(super::Wait::Consent { cap })
     }
 
+    fn deliver_notice(&mut self, i: usize, route: u64, text: &str) {
+        let (title, installed) = self.app_title(i);
+        st().notes.post(&title, installed, text);
+        if !self.focused || covers() || locked() || st().asleep { return; }
+        let Some(app) = &self.apps[i] else { return };
+        let pid = app.pid;
+        let large = self.setting("fp.largeAlerts").is_some_and(|v| v.trim() == "on");
+        notice_wire::send(pid, &app.path, &title, installed, route, text, large, call);
+    }
+
+    fn notice_events(&mut self, reply: &Message, now: u64) {
+        let events = reply.arg;
+        if events & (EV_NOTICE_OPEN | EV_NOTICE_HOLD | EV_NOTICE_COMMIT) == 0
+            || !self.focused || covers() || locked() || st().asleep { return; }
+        if !self.setting("fp.haptics").is_some_and(|v| v.trim() == "off") {
+            super::haptic::play(if events & EV_NOTICE_COMMIT != 0 { "commit" } else { "press" });
+        }
+        if events & EV_NOTICE_OPEN == 0 { return; }
+        // The sender cannot nominate an executable, command or another app.
+        let pid = u32::from_le_bytes(reply.data[16..20].try_into().unwrap());
+        let Some(n) = self.apps.iter().position(|a| a.as_ref().is_some_and(|a| a.pid == pid && a.exit_code.is_none())) else { return };
+        if self.foreground != Some(n) {
+            self.set_foreground(Some(n));
+            self.refresh(n);
+            self.lifecycle(n, super::abi::LIFECYCLE_FOCUS_GAINED);
+        }
+        self.event(n, super::abi::InputEvent {
+            timestamp_us: now / 1000, kind: super::abi::EVENT_NOTIFICATION,
+            x: i32::from_le_bytes(reply.tail[..4].try_into().unwrap()),
+            y: i32::from_le_bytes(reply.tail[4..].try_into().unwrap()), ..Default::default()
+        });
+    }
+
     /// The app's name for the band and prompts: the image's title for an
     /// app from the boot image, its file name for anything installed (whose
     /// title the installer chose). At most 20 letters; upper case unless Studio's prompts are on.
@@ -1335,9 +1371,16 @@ impl Runtime {
             }
             ("notify", Some(_)) => {
                 // An installed app's notification says so (sysui.rs `post`).
-                let (title, installed) = self.app_title(i);
                 let text = line.trim_start().strip_prefix("notify").unwrap_or("").trim();
-                st().notes.post(&title, installed, text);
+                self.deliver_notice(i, 0, text);
+                ok(true)
+            }
+            ("notify-at", Some(token)) => {
+                let Ok(route) = token.parse::<u64>() else { return ok(false) };
+                let rest = line.trim_start()[verb.len()..].trim_start();
+                let text = rest[token.len()..].trim();
+                if text.is_empty() { return ok(false); }
+                self.deliver_notice(i, route, text);
                 ok(true)
             }
             ("notifications", None) => st().notes.lines(),
