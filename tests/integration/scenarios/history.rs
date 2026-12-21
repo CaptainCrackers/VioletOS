@@ -2,7 +2,7 @@
 //! The stand-in supplies the clock, app notifications and authenticated
 //! foreground. trusted_ui.rs separately drives the owner check through Display.
 use crate::filebridge::{self as fb, twin};
-use crate::open::{appstore, elf, manifest, policy, sha256, sysui};
+use crate::open::{appstore, bundle, elf, manifest, policy, sha256, sysui};
 use crate::testdisk::TestDisk;
 use history_format::{Snapshot, LIVE, SLOTS, UNDO, WINDOW};
 
@@ -59,6 +59,7 @@ struct Runtime {
     book: manifest::Book,
     apps: Vec<Option<Running>>,
     auth: sysui::HistoryAuth,
+    grants: &'static str,
 }
 
 impl Runtime {
@@ -72,6 +73,7 @@ impl Runtime {
             book,
             apps: Vec::new(),
             auth: Default::default(),
+            grants: "",
         };
         assert!(rt.history_recover());
         rt
@@ -87,7 +89,7 @@ impl Runtime {
         7_000_000_000
     }
     fn consents(&self, _: Option<&str>) -> String {
-        String::new()
+        self.grants.into()
     }
     fn finish_app_change(&mut self, _: &str, wipe: bool) {
         assert!(!wipe)
@@ -294,6 +296,91 @@ fn time_machine_installs_only_a_compatible_version_and_keeps_user_data() {
     let rt = reboot();
     assert_eq!(rt.bytes("/apps/tally"), first);
     assert_eq!(rt.bytes("/data/tally"), b"seven");
+}
+
+#[test]
+fn time_machine_restores_the_companions_single_program_bundle_exactly() {
+    let mut rt = Runtime::boot(TestDisk::new(32768));
+    rt.authenticate();
+    rt.put("/bin/python3", b"test interpreter");
+    rt.put("/data/tick", b"five");
+    let pack = |script: &[u8], manifest: &str| {
+        bundle::encode_with(
+            "bin/tick",
+            manifest,
+            &[("bin/tick", 0o100755, script)],
+            true,
+        )
+        .unwrap()
+    };
+    let install = |r: &mut Runtime, image: &[u8]| {
+        for (i, chunk) in image.chunks(65536).enumerate() {
+            assert!(!r
+                .store
+                .push_bundle_chunk(
+                    r.fs.local_mut(),
+                    &mut data::AppWindow,
+                    "tick",
+                    "Tick",
+                    i as u32 * 65536,
+                    chunk,
+                    1
+                )
+                .unwrap());
+        }
+        r.store
+            .push_bundle_finish_verified(
+                r.fs.local_mut(),
+                &mut data::AppWindow,
+                "tick",
+                image.len() as u32,
+                sha256(image),
+                1,
+            )
+            .unwrap();
+    };
+    let v1 = b"#!/bin/python3\nprint('v1')\n";
+    let v2 = b"#!/bin/python3\nprint('v2')\n";
+    let first = pack(v1, "caps: net\n");
+    let second = pack(v2, "caps: net\n");
+    install(&mut rt, &first);
+    assert_eq!(rt.cmd("save 0 100"), "ok");
+    assert_eq!(
+        rt.read(0).1.apps,
+        vec![("tick".into(), sha256(&first).to_vec())]
+    );
+    assert!(rt.bytes("/data/.history-0").len() < 4096);
+    assert!(rt.history_apps(64).is_empty());
+    let mut compact = rt.history_apps(65536).pop().unwrap().1;
+    *compact.last_mut().unwrap() ^= 1;
+    assert!(history_apps::digest("tick", &compact).is_none());
+    install(&mut rt, &pack(v2, "caps: location\n"));
+    let req = rt.request("app", 0, "tick");
+    assert!(rt.cmd(&req).starts_with("error Incompatible"));
+    assert_eq!(rt.cmd(&format!("read {UNDO}")), "empty");
+    install(&mut rt, &second);
+    let req = rt.request("app", 0, "tick");
+    rt.grants = "net=allow";
+    assert!(rt.cmd(&req).starts_with("error Reset app permissions"));
+    assert_eq!(rt.cmd(&format!("read {UNDO}")), "empty");
+    rt.grants = "net=ask";
+    assert_eq!(rt.cmd(&req), "ok");
+    let check = |r: &mut Runtime, script: &[u8], original: &[u8]| {
+        let code = r.fs.local().bundle_file("/apps/tick/bin/tick").unwrap();
+        assert_eq!(
+            appstore::read_bundle_slice(&mut data::AppWindow, code, 0, 1024).unwrap(),
+            script
+        );
+        assert_eq!(r.bytes("/data/tick"), b"five");
+        r.put("/bin/python3", b"test interpreter");
+        r.authenticate();
+        assert_eq!(r.read(LIVE).1.apps[0].1, sha256(original));
+    };
+    let mut rt = reboot();
+    check(&mut rt, v1, &first);
+    let undo = rt.request("app", UNDO, "tick");
+    assert_eq!(rt.cmd(&undo), "ok");
+    check(&mut reboot(), v2, &second);
 }
 
 #[test]

@@ -102,15 +102,50 @@ pub struct Entry {
 }
 
 impl Entry {
+    fn history_eligible(&self, fs: &Fs) -> bool {
+        !self.package && valid_name(&self.name) && self.name.len() <= NEW_NAME
+            && !matches!(self.name.as_str(), "python" | "agent" | "home" | "settings" | "store")
+            && !fs.has_image_app(&self.name)
+    }
+
+    /// A single-app VBDL1 has one metadata window and one code window.
+    /// Authenticate both and omit only verified zero padding in a checkpoint.
+    pub(crate) fn history_bundle(&self, fs: &Fs, m: &mut dyn Medium, limit: usize) -> Option<Vec<u8>> {
+        let chunk = 1usize << super::bundle::CHUNK_SHIFT;
+        if !self.bundle || !self.history_eligible(fs) || self.len as usize != 2 * chunk {
+            return None;
+        }
+        let path = alloc::format!("/apps/{}/bin/{}", self.name, self.name);
+        let mounted = fs.bundle_file(&path)?;
+        if mounted.first_sector != self.first || mounted.offset as usize != chunk || mounted.len as usize > limit {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(2 * chunk).ok()?;
+        if !m.read(self.first, self.len / 512, &mut bytes) || bytes.len() != 2 * chunk {
+            return None;
+        }
+        let h = super::bundle::parse_header(&bytes).ok()?;
+        let end = h.metadata_end()? as usize;
+        let size = mounted.len as usize;
+        if h.entry_count != 1 || h.total_size != self.len || end + size > limit || end > chunk || size > chunk
+            || super::sha256(&bytes[..end]) != self.hash
+            || !super::bundle::check_chunk(&h, &bytes[..end], 0, &bytes[chunk..])
+            || bytes[end..chunk].iter().chain(&bytes[chunk + size..]).any(|&b| b != 0)
+        {
+            return None;
+        }
+        bytes.copy_within(chunk..chunk + size, end);
+        bytes.truncate(end + size);
+        bytes.shrink_to_fit();
+        Some(bytes)
+    }
+
     /// Recover the exact install envelope of a small raw app. The live file
     /// lacks the manifest trailer, so check the reassembled bytes against
     /// the app store’s hash. This also rejects overlays and compressed apps.
     pub(crate) fn history_program(&self, fs: &Fs, limit: usize) -> Option<Vec<u8>> {
-        if self.bundle || self.package || self.len as usize > limit
-            || !valid_name(&self.name) || self.name.len() > NEW_NAME
-            || matches!(self.name.as_str(), "python" | "agent" | "home" | "settings" | "store")
-            || fs.has_image_app(&self.name)
-        {
+        if self.bundle || self.len as usize > limit || !self.history_eligible(fs) {
             return None;
         }
         let body = fs.contents(&app_path(&self.name))?;

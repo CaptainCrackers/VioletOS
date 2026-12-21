@@ -4,9 +4,9 @@ Open Settings → Time Machine. Set a device passcode first, then unlock with th
 
 ## Coverage
 
-- Notes participates with its versioned two-slot store. Item restore merges by stable ID. A note created since the checkpoint can be removed, an edited note reverted, or a deleted one recovered. A whole Notes restore also restores ordering and pinning.
+- Notes participates with its versioned two-slot store. Item restore merges by stable ID. A note created since the checkpoint can be removed, an edited note reverted, or a deleted one recovered. A whole Notes restore also restores ordering and edit dates.
 - Full restore covers Notes, Home layout and six preferences for appearance, feedback and time. Incompatible layouts, note formats and differences in the participating installed program set can block full restore. No app is installed or removed by full restore.
-- Eligible installed programs are saved within 64 KiB total. Program restore is a separate operation using the app installer. It requires an installed, closed app, matching manifest and executable kind, compatible architecture and loader, and reset permission decisions. The preview compares program hashes. The app's data stays in place. Bundled apps, OS packages, compressed installers and other apps' private data do not participate.
+- Small installed programs share a 64 KiB allowance after reserving space for Notes, Home, preferences and the record seal. Eligible programs include raw executables and the companion’s one-file VBDL1 format with one code chunk. Zero padding is verified and omitted. The installer receives the exact reconstructed bytes. Program restore is a separate operation using the app installer. It requires an installed, closed app, matching manifest and executable kind, compatible architecture and loader, and reset permission decisions. The preview compares program hashes. The app's data stays in place. Built-in apps, multi-file bundles, OS packages, compressed installers and other apps' private data do not participate.
 - The system takes local checkpoints on request. Six dated records rotate oldest first. A separate recovery slot is reserved. Each sealed record is limited to 192 KiB. Temporary writes and filesystem metadata need additional space. Oversize records and failed saves report errors.
 
 ## Boundaries and recovery

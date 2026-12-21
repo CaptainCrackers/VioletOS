@@ -121,13 +121,19 @@ impl Runtime {
     }
     fn history_current(&self) -> Result<Snapshot> {
         let prefs = self.history_read(super::manifest::SETTINGS)?;
-        Ok(Snapshot {
+        let mut current = Snapshot {
             notes: [self.history_read(NOTES[0])?, self.history_read(NOTES[1])?],
             home: self.history_read(HOME)?,
             prefs: select(core::str::from_utf8(&prefs).map_err(|_| BAD)?)?,
-            apps: self.history_apps(),
             ..Default::default()
-        })
+        };
+        // Always budget for Notes, Home, settings and the Sentinel seal
+        // first. Extra versions must not make this checkpoint too large.
+        if !self.store.entries.is_empty() {
+            let room = LIMIT.saturating_sub(current.encode()?.len() + 512);
+            current.apps = self.history_apps(room);
+        }
+        Ok(current)
     }
     fn history_record(&self, slot: usize) -> Result<Option<Snapshot>> {
         let b = self.history_read(&path(slot))?;
@@ -245,8 +251,10 @@ impl Runtime {
                 return Ok(String::from("empty"));
             };
             let id = hex(&s.encode()?);
-            for (_, app) in &mut s.apps {
-                *app = sha256(app).to_vec()
+            for (name, app) in &mut s.apps {
+                *app = super::history_apps::digest(name, app)
+                    .ok_or(CORRUPT)?
+                    .to_vec()
             }
             if !self.fs.replace(WINDOW, &s.encode()?, 0) {
                 return Err(IO);
