@@ -51,11 +51,10 @@ def module(name, path):
     return loaded
 
 ARCH = "aarch64"
-# The root task's window from its link base: image, built-in catalog, stack.
-# The same size as on AArch32 (platform/sel4/loader/build.py), in the board's
-# 4 MiB root region; 64-bit code is larger, and the build says when it no
-# longer leaves the stack its 8 KiB.
-ROOT_BYTES = 0x180000
+# Reserve 192 KiB beyond the maximum 0x170000-byte catalog for the AArch64
+# supervisor, recovery manager and stack. This fits the board's 4 MiB root
+# region. The entry stub and boot manifest use the same padded size.
+ROOT_BYTES = 0x1a0000
 
 
 def rust_flags(rustc, board, out=None):
