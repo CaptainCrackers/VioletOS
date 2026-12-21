@@ -36,6 +36,7 @@ fn start(saved: &[u8]) -> Host {
     command(&mut host, 0x1009, &[1; 6]);
     command(&mut host, 0x1003, &[0, 0, 0, 0, 0, 0, 8, 0]);
     command(&mut host, 0x2002, &[27, 0, 8]);
+    command(&mut host, 0xc01, &[]);
     command(&mut host, 0x1005, &[27, 0, 0, 8, 0, 0, 0]);
     command(&mut host, 0xc56, &[]);
     command(&mut host, 0xc45, &[]);
@@ -217,4 +218,75 @@ fn le_scan_is_independent_and_does_not_claim_to_run_on_a_refusal() {
     event(&mut host, 0x3e, &[2, 1, 0, 0, 6, 5, 4, 3, 2, 1, 3, 2, 9, 65, 0xec]);
     assert_eq!(host.take(app).unwrap(), format!("adv {PEER} -20 0 020941"));
     assert!(host.ask.is_some() && host.out.is_empty());
+}
+
+#[test]
+fn malformed_or_unmatched_configuration_cannot_activate_a_channel() {
+    use l2cap::Event;
+    let mut ch = Signalling::new(&[]);
+    assert_eq!(ch.connect(l2cap::PSM_AVDTP), 0x40);
+    ch.out.clear();
+    // Pending retains id 1. An unrelated refusal, a zero CID, and a
+    // truncated compound tail do not complete or close the request.
+    for data in [
+        &[3, 1, 8, 0, 0, 0, 64, 0, 1, 0, 1, 0][..],
+        &[3, 2, 8, 0, 0, 0, 64, 0, 2, 0, 0, 0],
+        &[3, 1, 8, 0, 0, 0, 64, 0, 0, 0, 0, 0],
+        &[3, 1, 8, 0, 72, 0, 64, 0, 0, 0, 0, 0, 4],
+    ] {
+        assert!(ch.receive(data).is_empty() && ch.out.is_empty());
+    }
+    // Connection Response + peer Configure with a sub-minimum MTU.
+    ch.receive(&[3, 1, 8, 0, 72, 0, 64, 0, 0, 0, 0, 0, 4, 7, 8, 0, 64, 0, 0, 0, 1, 2, 47, 0]);
+    assert_eq!(&ch.out[0][..2], &[4, 2]);
+    assert_eq!(ch.out[1][8], 1, "unacceptable parameters");
+    ch.out.clear();
+    // Truncated TLV and a wrong transaction identifier.
+    assert!(ch.receive(&[4, 8, 7, 0, 64, 0, 0, 0, 1, 2, 120]).is_empty());
+    assert_eq!(ch.out.pop().unwrap()[8], 2);
+    assert!(ch.receive(&[5, 9, 6, 0, 64, 0, 0, 0, 0, 0]).is_empty());
+    // Pending followed by a continuation on each side. Neither opens.
+    assert!(ch.receive(&[5, 2, 6, 0, 64, 0, 0, 0, 4, 0]).is_empty());
+    assert!(ch.receive(&[5, 2, 6, 0, 64, 0, 1, 0, 0, 0]).is_empty());
+    assert_eq!(ch.out.pop().unwrap(), [4, 3, 4, 0, 72, 0, 0, 0]);
+    assert!(ch.receive(&[4, 9, 8, 0, 64, 0, 1, 0, 1, 2, 220, 0]).is_empty());
+    assert_eq!(ch.out.pop().unwrap(), [5, 9, 6, 0, 72, 0, 1, 0, 0, 0]);
+    assert!(ch.receive(&[5, 3, 6, 0, 64, 0, 0, 0, 0, 0]).is_empty());
+    assert_eq!(ch.receive(&[4, 10, 4, 0, 64, 0, 0, 0]), [
+        Event::Open { local: 64, remote: 72, psm: l2cap::PSM_AVDTP, mtu: 220 }
+    ]);
+    assert!(ch.receive(&[7, 10, 4, 0, 72, 0, 64, 0]).is_empty());
+    assert_eq!(ch.remote_of(64), Some(72));
+}
+
+#[test]
+fn controller_failure_during_setup_and_reset_during_pairing_fail_closed() {
+    let mut h = Host::new();
+    h.open(true, b"settings");
+    h.up(0);
+    command(&mut h, 0xc01, &[]);
+    command(&mut h, 0x2001, &[]);
+    command(&mut h, 0x1009, &[1; 6]);
+    command(&mut h, 0x1003, &[0, 0, 0, 0, 0, 0, 8, 0]);
+    command(&mut h, 0x2002, &[27, 0, 8]);
+    h.take(0);
+    h.line_in(0, CONNECT, 100);
+    command(&mut h, 0xc01, &[]);
+    // The mux turns an unanswered Read Buffer Size into status 0x1f.
+    assert_eq!(&h.out.pop_front().unwrap()[..3], &[1, 5, 0x10]);
+    event(&mut h, 14, &[1, 5, 0x10, 0x1f]);
+    assert!(h.out.is_empty(), "never page after refused setup");
+    assert_eq!(h.take(0).unwrap(), format!("audio connecting {PEER}"));
+    assert_eq!(h.take(0).unwrap(), format!("audio failed {PEER} buffers"));
+    assert_eq!(h.take(0).unwrap(), "audio unavailable buffers");
+    h.line_in(0, "scan on", 100);
+    command(&mut h, 0x200b, &[]);
+    command(&mut h, 0x200c, &[]);
+    assert_eq!(h.take(0).unwrap(), "scanning on");
+    let mut h = start(&[]);
+    prompt(&mut h);
+    event(&mut h, 0x10, &[0]);
+    h.answer(33, true);
+    assert!(h.ask.is_none() && !h.audio_active() && h.out.is_empty());
+    assert_eq!(h.save(), b"violet-bt 1\n");
 }

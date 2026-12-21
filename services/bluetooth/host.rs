@@ -342,11 +342,8 @@ impl Host {
         self.now = now;
         self.down_quietly();
         self.state = State::Starting;
-        let mask = EVENT_MASK;
-        #[cfg(target_pointer_width = "64")]
-        let mask = mask | edr::MASK;
         self.features = None;
-        self.command(SET_EVENT_MASK, &mask.to_le_bytes(), NOBODY);
+        self.command(SET_EVENT_MASK, &EVENT_MASK.to_le_bytes(), NOBODY);
         self.command(LE_SET_EVENT_MASK, &LE_EVENT_MASK.to_le_bytes(), NOBODY);
         self.command(READ_BD_ADDR, &[], NOBODY);
         self.command(READ_FEATURES, &[], NOBODY);
@@ -561,6 +558,9 @@ impl Host {
             }
             0x10 => {
                 self.note(String::from("bluetooth: hardware error"));
+                // The next pass re-reads the controller features and buffers.
+                #[cfg(target_pointer_width = "64")]
+                if self.state == State::Ready { self.down(); }
             }
             0x3e if !e.is_empty() => self.meta(e),
             // Inquiry Result (with RSSI, extended): the first answer's address and class.

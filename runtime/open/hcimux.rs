@@ -373,7 +373,10 @@ impl Mux {
             return Err(Refusal::Invalid);
         }
         let Some(system) = self.client(c).map(|cl| cl.system) else { return Err(Refusal::Invalid) };
-        if !self.writable(c) {
+        // A full media queue must never prevent a Disconnect or answer to
+        // a pairing prompt. Command and ACL flow control are independent.
+        let (queue, limit) = if p[0] == 2 { (&self.acl, ACL_LIMIT) } else { (&self.commands, CMD_LIMIT) };
+        if queue.iter().filter(|q| q.0 == c).count() >= limit {
             return Err(Refusal::Full);
         }
         if p[0] == 2 {
@@ -671,7 +674,9 @@ impl Mux {
         }
         for (i, cl) in self.clients.iter_mut().enumerate() {
             if let Some(cl) = cl {
-                hit[i] |= cl.scanning;
+                // The service must restore Simple Pairing Mode and inquiry
+                // mode even after a reset between two headphone connections.
+                hit[i] |= cl.scanning || (CLASSIC && cl.pid == 0 && cl.system);
                 cl.scanning = false;
             }
         }
@@ -744,6 +749,9 @@ impl Mux {
             if matches!(op, CREATE_CONNECTION | EXT_CREATE_CONNECTION) && self.initiator == Some(c) {
                 // It may still be trying: only a cancel or a Connection Complete ends it.
                 self.init_live = true;
+            }
+            if CLASSIC && op == BR_CANCEL {
+                self.paging = None; // orphan any late completion
             }
             if matches!(op, LE_READ_BUFFER_SIZE | READ_BUFFER_SIZE) && self.free.is_none() {
                 // Without the controller's count, one buffer at a time is always safe.
@@ -844,14 +852,15 @@ impl Mux {
             // BR/EDR Connection Complete: status, handle, address, link type,
             // encryption. An unrelated completion must not claim the page.
             0x03 if CLASSIC && e.len() == 11 => {
-                let h = le16(e, 1) & 0xfff;
+                let h = le16(e, 1);
+                if e[0] == 0 && (h > 0x0eff || self.owner(h).is_some()) { return; }
                 let addr: [u8; 6] = e[3..9].try_into().unwrap();
                 let owner = if self.paging.is_some_and(|(_, a)| a == addr) && (e[0] != 0 || e[9] == 1) {
                     self.paging.take().unwrap().0
                 } else {
                     NOBODY
                 };
-                if e[0] == 0 && self.owner(h).is_none() {
+                if e[0] == 0 {
                     self.links.push(Link { handle: h, owner, sent: 0, peer: Some(addr) });
                     if owner == NOBODY {
                         self.let_go(h, now);

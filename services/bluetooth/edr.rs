@@ -22,7 +22,7 @@ const CONFIRM: u16 = 0x042c;
 const REFUSE: u16 = 0x042d;
 const NO_IO: u16 = 0x0434;
 
-pub(super) const MASK: u64 = 1 << 2 | 1 << 5 | 7 << 21 | 1 << 46 | 0x3f << 48;
+const MASK: u64 = 1 << 2 | 1 << 5 | 7 << 21 | 1 << 46 | 0x3f << 48;
 const RETRY_MS: [u64; 3] = [2_000, 5_000, 15_000];
 
 struct Headset {
@@ -134,6 +134,9 @@ impl Host {
             _ => Some("controller"),
         };
         if self.audio.unsupported.is_none() {
+            // The LE-only mask has already been accepted. Extend it only
+            // for a controller that actually advertises BR/EDR and SSP.
+            self.command(SET_EVENT_MASK, &(EVENT_MASK | MASK).to_le_bytes(), NOBODY);
             self.command(READ_BUFFER, &[], NOBODY);
             self.command(WRITE_SSP, &[1], NOBODY);
             self.command(INQUIRY_MODE, &[2], NOBODY); // Extended Inquiry Result
@@ -345,12 +348,13 @@ impl Host {
                 // STP and the H4 transport carry at most 1028 bytes, header included.
                 self.audio.acl_len = (le16(ret, 0) as usize).min(1023);
             }
-            READ_BUFFER | WRITE_SSP if op == READ_BUFFER || status != 0 => {
-                let reason = if op == READ_BUFFER { "buffers" } else { "ssp" };
+            SET_EVENT_MASK | READ_BUFFER | WRITE_SSP if self.state == State::Ready && (op == READ_BUFFER || status != 0) => {
+                let reason = match op { READ_BUFFER => "buffers", WRITE_SSP => "ssp", _ => "controller" };
+                self.cmds.retain(|(p, _)| !matches!(le16(p, 1), READ_BUFFER | WRITE_SSP | INQUIRY_MODE | CREATE | INQUIRY));
                 self.audio.unsupported = Some(reason);
                 self.audio.retry = None;
-                self.stop_audio_scan(true);
-                self.end_audio(Some(reason), true, false);
+                self.stop_audio_scan(false);
+                self.end_audio(Some(reason), false, false);
                 self.notify_audio(String::from("audio unavailable ") + reason);
             }
             INQUIRY if self.audio.scan.is_some() => {
