@@ -463,3 +463,29 @@ fn no_wake_for_lock_in_hand_jolts_missing_or_stale_samples_or_background_motion(
         }
     }
 }
+
+#[test]
+fn lifts_work_across_standby_sample_phases_and_speeds() {
+    use raise::{Detector, Sample};
+    // Sweep when the movement begins relative to the 5 Hz standby read.
+    // An extraction can cross a second rest pose without stopping there.
+    for origin in [0., -86.] {
+        for duration in [300, 460, 600, 800] {
+            for phase in (0..200).step_by(10) {
+                let mut d = Detector::default();
+                let mut wakes = Vec::new();
+                for now in (0..3300).step_by(40) {
+                    let elapsed = now - 1500 - phase;
+                    let t = (elapsed as f64 / duration as f64).clamp(0., 1.);
+                    let pitch = (origin + (57. - origin) * t * t * (3. - 2. * t)).to_radians();
+                    let v = [0, (1000. * pitch.sin()) as i32, (1000. * pitch.cos()) as i32];
+                    if d.feed(now as u64, Some(Sample(now as u32, v))) {
+                        wakes.push(elapsed);
+                    }
+                }
+                assert_eq!(wakes.len(), 1, "{origin} degrees, {duration} ms, phase {phase}");
+                assert!((duration - 150..=duration + 200).contains(&wakes[0]));
+            }
+        }
+    }
+}

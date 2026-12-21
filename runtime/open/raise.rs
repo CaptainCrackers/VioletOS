@@ -72,10 +72,17 @@ impl Detector {
         self.at = now;
         let quiet = (910 * 910..=1090 * 1090).contains(&norm);
         if self.burst.is_none() && origin(v) && quiet {
-            if self.rest.is_none_or(|(base, _)| distance(base, v) > 125) {
-                self.rest = Some((v, now));
+            match self.rest {
+                Some((base, _)) if distance(base, v) <= 125 => return false,
+                // A slow lift starts while still nearly flat. A pocket lift
+                // can even pass through flat between two standby samples.
+                // Keep the armed origin in both cases.
+                Some((_, since)) if now - since >= 360 => {}
+                _ => {
+                    self.rest = Some((v, now));
+                    return false;
+                }
             }
-            return false;
         }
         let Some((base, since)) = self.rest else {
             return false;
@@ -91,7 +98,9 @@ impl Detector {
         let travel = y - base[1];
         if now - start > 1100
             || travel + 210 < self.progress
-            || (now > start && distance(previous.unwrap().1, v) > 425)
+            || (now > start
+                && distance(previous.unwrap().1, v) > 425
+                && (travel <= self.progress + 100 || gap < 35))
         {
             self.reset(now + 600);
             return false;
