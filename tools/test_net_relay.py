@@ -125,7 +125,7 @@ def main():
     longest = ".".join(["a" * 63, "b" * 63, "c" * 63, "d" * 61]).encode()
     assert len(longest) == 253
 
-    with tempfile.NamedTemporaryFile() as ram:
+    with tempfile.NamedTemporaryFile(delete_on_close=False) as ram:
         ram.truncate(net_relay.SIZE)
         relay = net_relay.Relay(ram.name, offset=0)
         relay.hosts = {"echo.test": f"127.0.0.1:{port}", longest.decode(): f"127.0.0.1:{port}",

@@ -58,12 +58,19 @@ impl ViewProfile {
     }
 }
 
+enum ProviderSelection {
+    Codex,
+    Echo,
+    Ollama(String),
+}
+
 enum Update {
     Status(String, bool),
     Profile(ViewProfile),
     Qr(String),
     History(Vec<Turn>),
     Apps(Value),
+    Models(Vec<String>),
     Done(std::result::Result<(), String>),
 }
 
@@ -71,6 +78,9 @@ struct Desktop {
     root: PathBuf,
     page: Page,
     profile: ViewProfile,
+    local_models: Vec<String>,
+    selected_model: String,
+    emulator: Option<std::process::Child>,
     status: String,
     online: bool,
     busy: bool,
@@ -144,6 +154,9 @@ impl Desktop {
             root,
             page: Page::Connection,
             profile,
+            local_models: Vec::new(),
+            selected_model: String::new(),
+            emulator: None,
             status,
             online: false,
             busy: false,
@@ -223,7 +236,7 @@ impl Desktop {
         });
     }
 
-    fn start_service(&mut self, echo: bool) {
+    fn start_service(&mut self, selection: ProviderSelection) {
         if self.busy {
             return;
         }
@@ -232,12 +245,14 @@ impl Desktop {
         self.start(move |store, profile, tx, cancel| {
             let peer = profile.peer.as_ref().ok_or("Pair a Violet phone first")?;
             let client = Client::connect(profile.identity(), peer);
-            let provider = if echo {
-                Provider::EchoTest
-            } else {
-                let workspace = store.root().join("assistant-workspace");
-                std::fs::create_dir_all(&workspace)?;
-                Provider::Codex { workspace }
+            let provider = match selection {
+                ProviderSelection::Echo => Provider::EchoTest,
+                ProviderSelection::Ollama(model) => Provider::Ollama { model },
+                ProviderSelection::Codex => {
+                    let workspace = store.root().join("assistant-workspace");
+                    std::fs::create_dir_all(&workspace)?;
+                    Provider::Codex { workspace }
+                }
             };
             service::serve_controlled(
                 client,
@@ -255,6 +270,47 @@ impl Desktop {
             )
         });
         self.page = Page::Chat;
+    }
+
+    fn launch_emulator(&mut self) {
+        if self.emulator.is_some() {
+            return;
+        }
+        let result = (|| -> Result<std::process::Child> {
+            let executable = std::env::current_exe()?;
+            let script=executable.ancestors().map(|p|p.join("emulator.py")).find(|p|p.is_file()).ok_or("The emulator launcher is not present. Run the companion from the VioletOS source checkout.")?;
+            let directory = script.parent().ok_or("Invalid emulator directory")?;
+            if !directory
+                .join("target/emulator-cache/qemu/qemu-system-aarch64.exe")
+                .is_file()
+            {
+                return Err("Run python companion/windows/prepare_emulator.py first to download the verified guest and QEMU.".into());
+            }
+            let mut command = std::process::Command::new("python");
+            command.args(["-B"]).arg(script).arg("--launch-companion");
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                command.creation_flags(0x08000000);
+            }
+            let state = std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA unavailable")?;
+            let logs = PathBuf::from(state).join("Violet Agent Windows Emulator");
+            std::fs::create_dir_all(&logs)?;
+            let log = std::fs::File::create(logs.join("launcher.log"))?;
+            command
+                .stdout(log.try_clone()?)
+                .stderr(log)
+                .spawn()
+                .map_err(Into::into)
+        })();
+        match result {
+            Ok(child) => {
+                self.emulator = Some(child);
+                self.status = "Starting separate Violet emulator and companion…".into();
+                self.error = None;
+            }
+            Err(error) => self.error = Some(error.to_string()),
+        }
     }
 
     fn refresh_apps(&mut self) {
@@ -330,6 +386,12 @@ impl Desktop {
                 }
                 Update::History(turns) => self.profile.history = turns,
                 Update::Apps(value) => self.inventory = Some(value),
+                Update::Models(models) => {
+                    if !models.contains(&self.selected_model) {
+                        self.selected_model = models.first().cloned().unwrap_or_default();
+                    }
+                    self.local_models = models;
+                }
                 Update::Done(result) => {
                     self.busy = false;
                     self.online = false;
@@ -366,16 +428,56 @@ impl Desktop {
                     )
                     .clicked()
                 {
-                    self.start_service(false);
+                    self.start_service(ProviderSelection::Codex);
                 }
                 if ui
                     .add_enabled(!self.busy, egui::Button::new("Start local echo test"))
                     .clicked()
                 {
-                    self.start_service(true);
+                    self.start_service(ProviderSelection::Echo);
                 }
             });
             ui.label(RichText::new("ChatGPT mode sends conversation text to the signed-in Codex account. The echo test keeps it local.").small().color(MUTED));
+            ui.separator();
+            ui.label(RichText::new("Local AI · Ollama").strong());
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new("Discover installed models"))
+                    .clicked()
+                {
+                    self.start(|_, _, tx, _| {
+                        let models = service::local_models()?;
+                        notify(
+                            tx,
+                            &format!("Found {} installed local models", models.len()),
+                            false,
+                        );
+                        let _ = tx.send(Update::Models(models));
+                        Ok(())
+                    });
+                }
+                egui::ComboBox::from_id_salt("ollama-model")
+                    .selected_text(if self.selected_model.is_empty() {
+                        "Choose local model"
+                    } else {
+                        &self.selected_model
+                    })
+                    .show_ui(ui, |ui| {
+                        for model in &self.local_models {
+                            ui.selectable_value(&mut self.selected_model, model.clone(), model);
+                        }
+                    });
+            });
+            if ui
+                .add_enabled(
+                    !self.busy && !self.selected_model.is_empty(),
+                    egui::Button::new("Start local AI companion"),
+                )
+                .clicked()
+            {
+                self.start_service(ProviderSelection::Ollama(self.selected_model.clone()));
+            }
+
             ui.separator();
             ui.collapsing("Pairing management",|ui|{
                 ui.label("Forget the saved pairing and local conversation history. Also unpair on your Violet phone if it still remembers this computer.");
@@ -606,8 +708,21 @@ impl Drop for Desktop {
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.process_updates(ctx);
-        if self.busy {
+        if self.busy || self.emulator.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        if let Some(child) = self.emulator.as_mut() {
+            if let Ok(Some(status)) = child.try_wait() {
+                self.emulator = None;
+                if status.success() {
+                    self.status = "Emulator stopped".into();
+                } else {
+                    self.error = Some(
+                        "Emulator failed. See Windows Emulator/launcher.log in LocalAppData."
+                            .into(),
+                    );
+                }
+            }
         }
         egui::SidePanel::left("navigation")
             .exact_width(205.0)
@@ -624,6 +739,16 @@ impl eframe::App for Desktop {
                     if ui.selectable_label(self.page == page, label).clicked() {
                         self.page = page;
                     }
+                }
+                ui.add_space(10.0);
+                if ui
+                    .add_enabled(
+                        self.emulator.is_none(),
+                        egui::Button::new("Open phone emulator"),
+                    )
+                    .clicked()
+                {
+                    self.launch_emulator();
                 }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     ui.label(

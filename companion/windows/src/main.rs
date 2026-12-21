@@ -11,7 +11,7 @@ use violet_windows_companion::{
 };
 
 fn help() {
-    println!("Violet Agent for Windows — development CLI\n\n  pair [--relay URL]         Show a QR for the phone to scan\n  pair-code                  Read the phone's invitation from standard input\n  status                     Show the saved phone\n  serve --codex              Enable typed chat via signed-in Codex (cloud)\n  serve --echo-test          Test typed chat locally\n  apps                       List installed phone apps\n  install NAME TITLE FILE    Install a compatible packaged Violet app\n  unpair                     Send unpair to the connected phone\n  forget                     Remove local pairing (unpair the phone separately)\n\nOptional: --profile DIRECTORY before the command.");
+    println!("Violet Agent for Windows — development CLI\n\n  pair [--relay URL]         Show a QR for the phone to scan\n  pair-code                  Read the phone's invitation from standard input\n  status                     Show the saved phone\n  serve --codex              Enable typed chat via signed-in Codex (cloud)\n  serve --echo-test          Test typed chat locally\n  serve --ollama MODEL       Use an installed local Ollama model\n  models                     List installed Ollama models\n  apps                       List installed phone apps\n  open NAME                  Launch an app on the phone\n  chat-once --echo-test TEXT   Send one local test conversation turn\n  install NAME TITLE FILE    Install a compatible packaged Violet app\n  unpair                     Send unpair to the connected phone\n  forget                     Remove local pairing (unpair the phone separately)\n\nOptional: --profile DIRECTORY before the command.");
 }
 
 fn connect(profile: &mut Profile, store: &Store) -> Result<(Client, serde_json::Value)> {
@@ -39,7 +39,8 @@ fn run() -> Result<()> {
         help();
         return Ok(());
     }
-    let root = if args.first().map(String::as_str) == Some("--profile") {
+    let explicit_profile = args.first().map(String::as_str) == Some("--profile");
+    let root = if explicit_profile {
         if args.len() < 3 {
             return Err("--profile needs a directory and command".into());
         }
@@ -52,6 +53,56 @@ fn run() -> Result<()> {
     let store = Store::open(root)?;
     let mut profile = store.load()?;
     match args[0].as_str() {
+        "emulator-profile" => {
+            // The Windows emulator owns a separate, marked profile. Accept
+            // only a loopback relay and the same guest key on later launches.
+            if !explicit_profile
+                || store.root().file_name().and_then(|s| s.to_str()) != Some("companion-profile")
+                || !store
+                    .root()
+                    .parent()
+                    .is_some_and(|p| p.join(".violet-emulator").is_file())
+            {
+                return Err(
+                    "Emulator provisioning requires a dedicated marked emulator profile.".into(),
+                );
+            }
+            let [phone_key, relay] = &args[1..] else {
+                return Err("Usage: emulator-profile PHONE_PUBLIC_KEY RELAY".into());
+            };
+            let url = url::Url::parse(relay)?;
+            if url.scheme() != "http"
+                || url.host_str() != Some("127.0.0.1")
+                || url.port().is_none()
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.path() != "/"
+                || url.query().is_some()
+                || url.fragment().is_some()
+            {
+                return Err("Emulator relay must be a local loopback HTTP endpoint.".into());
+            }
+            let bytes = violet_windows_companion::secure::unhex(phone_key)
+                .ok_or("Invalid emulator public key")?;
+            let key: [u8; 32] = bytes
+                .try_into()
+                .map_err(|_| "Invalid emulator public key length")?;
+            if profile.peer.as_ref().is_some_and(|p| p.key != key) {
+                return Err("This emulator profile already belongs to another guest.".into());
+            }
+            let confirmed = profile.peer.as_ref().is_some_and(|p| p.confirmed);
+            profile.peer = Some(violet_windows_companion::profile::Peer {
+                key,
+                relay: relay.clone(),
+                name: "Violet emulator".into(),
+                confirmed,
+            });
+            store.save(&profile)?;
+            println!(
+                "{}",
+                violet_windows_companion::secure::hex(&profile.identity().public())
+            );
+        }
         "pair" | "pair-code" => {
             if profile.peer.as_ref().is_some_and(|p| p.confirmed) {
                 return Err("A phone is already paired. Unpair it first.".into());
@@ -107,7 +158,19 @@ fn run() -> Result<()> {
                     Provider::Codex { workspace }
                 }
                 [flag] if flag == "--echo-test" => Provider::EchoTest,
-                _ => return Err("Choose serve --codex or serve --echo-test.".into()),
+                [flag, model] if flag == "--ollama" => {
+                    if !service::local_models()?.contains(model) {
+                        return Err("Choose an installed Ollama model using models".into());
+                    }
+                    Provider::Ollama {
+                        model: model.clone(),
+                    }
+                }
+                _ => {
+                    return Err(
+                        "Choose serve --codex, serve --ollama MODEL or serve --echo-test.".into(),
+                    )
+                }
             };
             let phone = profile.peer.as_ref().ok_or("Pair a phone first")?;
             let client = Client::connect(profile.identity(), phone);
@@ -126,6 +189,97 @@ fn run() -> Result<()> {
                 }
             }
             return Err("No app inventory received".into());
+        }
+        "open" => {
+            let [name] = &args[1..] else {
+                return Err("Usage: open NAME".into());
+            };
+            if !(1..=23).contains(&name.len())
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b))
+            {
+                return Err("Invalid app name".into());
+            }
+            let (mut client, _) = connect(&mut profile, &store)?;
+            let agent = name == "agent";
+            let request = u32::from_le_bytes(violet_windows_companion::secure::random::<4>());
+            if agent {
+                client.send(
+                    &json!({"t":"phone","id":request,"action":"open_app","args":{"app":name}}),
+                )?;
+            } else {
+                client.send(&json!({"t":"open","name":name}))?;
+            }
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while Instant::now() < deadline {
+                if let Event::Json(packet) = client.poll(Duration::from_millis(200))? {
+                    if agent && packet["t"] == "phone_result" && packet["id"] == request {
+                        if packet["result"]["status"] == "opened" {
+                            println!("Phone opened {name}");
+                            return Ok(());
+                        }
+                        return Err(format!(
+                            "Phone could not open Agent: {}",
+                            packet["result"]["reason"]
+                                .as_str()
+                                .unwrap_or("unknown error")
+                        )
+                        .into());
+                    }
+                    if packet["t"] == "opened" && packet["name"].as_str() == Some(name.as_str()) {
+                        if packet["ok"] == true {
+                            println!("Phone opened {name}");
+                            return Ok(());
+                        }
+                        return Err(format!(
+                            "Phone could not open {name}: {}",
+                            packet["error"].as_str().unwrap_or("unknown error")
+                        )
+                        .into());
+                    }
+                }
+            }
+            return Err("Phone did not confirm opening the app".into());
+        }
+        "models" => {
+            for model in service::local_models()? {
+                println!("{model}");
+            }
+        }
+        "chat-once" => {
+            let (mode, model, text) =
+                match &args[1..] {
+                    [mode, text] => (mode, None, text),
+                    [mode, model, text] if mode == "--ollama" => (mode, Some(model), text),
+                    _ => return Err(
+                        "Usage: chat-once --echo-test TEXT, --codex TEXT, or --ollama MODEL TEXT"
+                            .into(),
+                    ),
+                };
+            let provider = if mode == "--echo-test" {
+                Provider::EchoTest
+            } else if mode == "--codex" {
+                let workspace = store.root().join("assistant-workspace");
+                std::fs::create_dir_all(&workspace)?;
+                Provider::Codex { workspace }
+            } else if let Some(model) = model {
+                if !service::local_models()?.contains(model) {
+                    return Err("Choose an installed Ollama model using models".into());
+                }
+                Provider::Ollama {
+                    model: model.clone(),
+                }
+            } else {
+                return Err("Choose --echo-test, --codex or --ollama MODEL".into());
+            };
+            let client = Client::connect(
+                profile.identity(),
+                profile.peer.as_ref().ok_or("Pair a phone first")?,
+            );
+            let reply =
+                service::chat_once(client, &mut profile, &store, provider, text.to_owned())?;
+            println!("{reply}");
         }
         "install" => {
             let [name, title, path] = &args[1..] else {

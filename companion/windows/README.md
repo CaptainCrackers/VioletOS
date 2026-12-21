@@ -24,6 +24,29 @@ Open `companion/windows/target/release/violet-desktop.exe`.
 
 The relay is the official Chariot endpoint by default, with WebSocket and HTTP-polling fallback. The wire role is still `mac` for compatibility with existing handsets. Only one process may use each profile. An alternate development profile can be passed as `--profile DIRECTORY` to either executable.
 
+## Run the real phone emulator
+
+With Python 3.12 installed, prepare the portable emulator and build the companion:
+
+```powershell
+python -m pip install -r companion/windows/emulator-requirements.txt
+python -B companion/windows/prepare_emulator.py
+cargo build --locked --release --manifest-path companion/windows/Cargo.toml --features desktop --bins
+python -B companion/windows/emulator.py --launch-companion
+```
+
+The preparation tool checks release and archive hashes and extracts the official VioletOS AArch64 guest from Violet's published Mac release. The native Windows QEMU host boots that guest with touch, display and networking. A local Chariot relay and isolated emulator profile keep the virtual phone separate from a physical handset.
+
+Exercise the actual guest, including an app installation, framebuffer and touch checks, and an encrypted conversation:
+
+```powershell
+python -B companion/windows/emulator.py --state companion/windows/target/acceptance --acceptance --screenshot companion/windows/target/acceptance.png
+```
+
+## Local AI
+
+Start Ollama locally and have at least one model installed. Select it from the desktop provider menu or use `serve --ollama MODEL`. The companion connects only to the loopback Ollama API and does not download models. The emulator acceptance run also supports `--local-model MODEL` to exercise a local model through the real guest.
+
 ## Build a Python app on Windows
 
 Python 3.12 and the repository's SDK are sufficient to package a Python app without WSL or a handset. The builder validates syntax and uses Violet's existing VMF1 envelope implementation. With trusted source, `--check` also runs the app against the upstream fake screen, touch and data interfaces.
@@ -69,6 +92,6 @@ See the repository's [contribution guide](../../CONTRIBUTING.md) and [Violet Age
 - Real handset pairing and app-install acceptance, including phones with the currently shipped firmware.
 - Direct UDP transport, app-invoked model requests, production voice recognition and speech synthesis.
 - Automatic Python runtime provisioning, native app toolchain and agent-driven app building.
-- QEMU handset preview, local model support, automatic upgrades, signed Windows installer and broader Mac feature parity.
+- Automatic upgrades, signed Windows installer and broader Mac feature parity.
 
 The GUI, encrypted relay and app packaging are working development components. This is a community alpha pending real-device acceptance.

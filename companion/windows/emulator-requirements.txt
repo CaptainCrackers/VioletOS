@@ -1,0 +1,3 @@
+# The host viewer and guest identity provisioner. The stock guest runs in QEMU.
+Pillow>=11,<13
+cryptography>=44,<51

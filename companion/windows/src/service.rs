@@ -18,19 +18,21 @@ use std::time::{Duration, Instant};
 pub enum Provider {
     Codex { workspace: PathBuf },
     EchoTest,
+    Ollama { model: String },
 }
 
 impl Provider {
     fn selected(&self) -> &'static str {
         match self {
             Self::Codex { .. } => "codex",
-            Self::EchoTest => "local",
+            Self::EchoTest | Self::Ollama { .. } => "local",
         }
     }
     fn reply(&self, prompt: &str, stopped: Arc<AtomicBool>) -> Result<String> {
         match self {
             Self::EchoTest => Ok(format!("Windows companion test: {prompt}")),
             Self::Codex { workspace } => codex_reply(workspace, prompt, stopped),
+            Self::Ollama { model } => ollama_reply(model, prompt, stopped),
         }
     }
 }
@@ -72,36 +74,32 @@ fn codex_command() -> Command {
     }
 }
 
-fn codex_reply(workspace: &PathBuf, prompt: &str, stopped: Arc<AtomicBool>) -> Result<String> {
-    // The caller opts into the ChatGPT provider explicitly. Only conversation
-    // text is provided on stdin, never passed through a shell argument.
-    let mut command = codex_command();
+const CHAT_INSTRUCTIONS: &str = "You are Violet, a helpful conversational assistant. Answer conversationally and concisely. Use only the supplied phone conversation; do not use tools, inspect files, or access the network.";
+
+fn run_process(
+    mut command: Command,
+    input: &[u8],
+    stopped: Arc<AtomicBool>,
+    timeout: Duration,
+) -> Result<String> {
     let mut child = command
-        .args([
-            "exec",
-            "--sandbox",
-            "read-only",
-            "--ephemeral",
-            "--ignore-user-config",
-            "--skip-git-repo-check",
-            "--json",
-            "-",
-        ])
-        .current_dir(workspace)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
-    let mut input = child.stdin.take().unwrap();
-    input.write_all(b"You are Violet, a helpful conversational assistant. Answer conversationally and concisely. Use only the supplied phone conversation; do not use tools, inspect files, or access the network.\n\n")?;
-    input.write_all(prompt.as_bytes())?;
-    drop(input);
-    let mut stdout = child.stdout.take().unwrap();
+    let mut stdin = child.stdin.take().ok_or("Provider stdin unavailable")?;
+    if let Err(error) = stdin.write_all(input) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error.into());
+    }
+    drop(stdin);
+    let mut stdout = child.stdout.take().ok_or("Provider stdout unavailable")?;
     let output = std::thread::spawn(move || {
         let mut data = String::new();
         stdout.read_to_string(&mut data).map(|_| data)
     });
-    let deadline = Instant::now() + Duration::from_secs(180);
+    let deadline = Instant::now() + timeout;
     let status = loop {
         if stopped.load(Ordering::Relaxed) || Instant::now() >= deadline {
             let _ = child.kill();
@@ -113,20 +111,107 @@ fn codex_reply(workspace: &PathBuf, prompt: &str, stopped: Arc<AtomicBool>) -> R
         }
         std::thread::sleep(Duration::from_millis(100));
     };
-    let raw = output.join().map_err(|_| "Codex output reader stopped")??;
+    let raw = output
+        .join()
+        .map_err(|_| "Provider output reader stopped")??;
     if !status.success() {
-        return Err("Codex could not answer. Check Codex installation and ChatGPT sign-in.".into());
+        return Err(format!("Provider exited with {status}").into());
     }
-    let reply = raw
-        .lines()
+    Ok(raw)
+}
+
+fn codex_reply(workspace: &PathBuf, prompt: &str, stopped: Arc<AtomicBool>) -> Result<String> {
+    // The caller opts into ChatGPT explicitly. Conversation text travels on
+    // stdin rather than through shell arguments.
+    let mut command = codex_command();
+    command
+        .args([
+            "exec",
+            "--sandbox",
+            "read-only",
+            "--ephemeral",
+            "--ignore-user-config",
+            "--skip-git-repo-check",
+            "--json",
+            "-",
+        ])
+        .current_dir(workspace);
+    let input = format!("{CHAT_INSTRUCTIONS}\n\n{prompt}");
+    let raw = run_process(command, input.as_bytes(), stopped, Duration::from_secs(180))
+        .map_err(|error| format!("Codex: {error}. Check installation and ChatGPT sign-in."))?;
+    raw.lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .filter(|event| {
             event["type"] == "item.completed" && event["item"]["type"] == "agent_message"
         })
         .filter_map(|event| event["item"]["text"].as_str().map(str::to_owned))
         .last()
-        .ok_or("Codex finished without an answer")?;
-    Ok(reply)
+        .ok_or_else(|| "Codex finished without an answer".into())
+}
+
+fn ollama_command(path: &str, seconds: &str) -> Command {
+    let mut command = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
+    command.args([
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--noproxy",
+        "*",
+        "--max-time",
+        seconds,
+    ]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    command.arg(format!("http://127.0.0.1:11434{path}"));
+    command
+}
+
+pub fn local_models() -> Result<Vec<String>> {
+    let command = ollama_command("/api/tags", "10");
+    let output = run_process(
+        command,
+        b"",
+        Arc::new(AtomicBool::new(false)),
+        Duration::from_secs(12),
+    )
+    .map_err(|_| "Ollama is not responding at 127.0.0.1:11434. Start Ollama first.")?;
+    let value: Value = serde_json::from_str(&output)?;
+    let models = value["models"]
+        .as_array()
+        .ok_or("Invalid Ollama model list")?;
+    Ok(models
+        .iter()
+        .filter_map(|item| item["name"].as_str().map(str::to_owned))
+        .collect())
+}
+
+fn ollama_reply(model: &str, prompt: &str, stopped: Arc<AtomicBool>) -> Result<String> {
+    if model.trim().is_empty() {
+        return Err("Choose an installed Ollama model".into());
+    }
+    let mut command = ollama_command("/api/chat", "180");
+    command.args([
+        "-H",
+        "Content-Type: application/json",
+        "--data-binary",
+        "@-",
+    ]);
+    let input = serde_json::to_vec(
+        &json!({"model":model,"stream":false,"messages":[{"role":"system","content":CHAT_INSTRUCTIONS},{"role":"user","content":prompt}],"options":{"num_predict":512,"num_ctx":8192},"keep_alive":"5m"}),
+    )?;
+    let output =
+        run_process(command, &input, stopped, Duration::from_secs(185)).map_err(|error| {
+            format!("Ollama: {error}. Verify that the local server and selected model are ready.")
+        })?;
+    let value: Value = serde_json::from_str(&output)?;
+    value["message"]["content"]
+        .as_str()
+        .filter(|text| !text.trim().is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| "Ollama returned no answer".into())
 }
 
 fn send_if_ready(client: &mut Client, messages: impl IntoIterator<Item = Value>) -> Result<()> {
@@ -435,6 +520,78 @@ pub fn serve_controlled(
     }
 }
 
+/// Single-turn command for development and scripted acceptance. It uses the
+/// same durable desktop message queue as the graphical companion rather than
+/// opening a parallel conversation implementation.
+pub fn chat_once(
+    client: Client,
+    profile: &mut Profile,
+    store: &Store,
+    provider: Provider,
+    text: String,
+) -> Result<String> {
+    if text.is_empty() || text.len() > 4096 {
+        return Err("Message is empty or too long".into());
+    }
+    let existing: std::collections::HashSet<_> = profile
+        .chat
+        .turns
+        .iter()
+        .map(|turn| turn.id.clone())
+        .collect();
+    let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let deadline_cancel = cancel.clone();
+    let watchdog = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(225);
+        while !deadline_cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        deadline_cancel.store(true, Ordering::Relaxed);
+    });
+    let mut submitted = false;
+    let mut outcome = None;
+    let result = serve_controlled(
+        client,
+        profile,
+        store,
+        provider,
+        &cancel,
+        Some(&rx),
+        |update| {
+            match update {
+                ServiceUpdate::Status { online: true, .. } if !submitted => {
+                    submitted = tx.send(ServiceCommand::Text(text.clone())).is_ok();
+                }
+                ServiceUpdate::History(turns) if submitted && outcome.is_none() => {
+                    if let Some(turn) = turns.iter().find(|turn| {
+                        !existing.contains(&turn.id)
+                            && turn.text == text
+                            && matches!(turn.outcome, Outcome::Done(_) | Outcome::Failed(_))
+                    }) {
+                        outcome = Some(turn.outcome.clone());
+                        // Give the normal service loop time to send the persisted terminal reply.
+                        let cancel = cancel.clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_secs(1));
+                            cancel.store(true, Ordering::Relaxed);
+                        });
+                    }
+                }
+                _ => {}
+            }
+        },
+    );
+    cancel.store(true, Ordering::Relaxed);
+    let _ = watchdog.join();
+    result?;
+    match outcome {
+        Some(Outcome::Done(reply)) => Ok(reply),
+        Some(Outcome::Failed(error)) => Err(error.into()),
+        _ => Err("No completed reply received from the companion".into()),
+    }
+}
+
 fn recent_history(profile: &Profile) -> Vec<crate::chat::Turn> {
     profile
         .chat
@@ -452,6 +609,21 @@ fn recent_history(profile: &Profile) -> Vec<crate::chat::Turn> {
 #[cfg(test)]
 mod provider_tests {
     use super::*;
+    #[test]
+    #[ignore = "uses an already-installed local Ollama model"]
+    fn ollama_smoke() {
+        let model =
+            std::env::var("VIOLET_WINDOWS_OLLAMA_MODEL").expect("choose an installed local model");
+        assert!(local_models().unwrap().contains(&model));
+        let answer = ollama_reply(
+            &model,
+            "User: Reply with just the word VIOLET_OK.",
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        assert!(answer.contains("VIOLET_OK"), "unexpected local model reply");
+    }
+
     #[test]
     #[ignore = "uses the signed-in ChatGPT account to answer a synthetic test message"]
     fn codex_smoke() {
