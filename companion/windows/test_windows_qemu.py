@@ -9,6 +9,15 @@ from emulator_audio import (
     MIC_OFFSET,
     SPEAKER_OFFSET,
 )
+from emulator_keyboard import (
+    KeyboardRing,
+    HOST,
+    GUEST,
+    COMMANDS,
+    EVENTS,
+    MAGIC,
+    VERSION,
+)
 from windows_qemu import MemoryWindow, StateLock, dpapi, persistent_secret
 
 
@@ -23,6 +32,47 @@ class FakeGuest:
 
     def write(self, address, data):
         self.data[address : address + len(data)] = data
+
+
+class KeyboardTests(unittest.TestCase):
+    class RAM:
+        def __init__(self):
+            self.data = {}
+
+        def write(self, addr, content):
+            for offset, byte in enumerate(content):
+                self.data[addr + offset] = byte
+
+        def read(self, addr, size):
+            return bytes(self.data.get(addr + offset, 0) for offset in range(size))
+
+        def put(self, addr, value):
+            self.write(addr, struct.pack("<I", value))
+
+    def test_ordered_utf8_and_key_acknowledgements(self):
+        ram = self.RAM()
+        keyboard = KeyboardRing(ram)
+        self.assertFalse(keyboard.text("early"))
+        ram.write(GUEST, struct.pack("<5I", MAGIC, VERSION, keyboard.session, 2, 2))
+        self.assertTrue(keyboard.text("héllo"))
+        self.assertTrue(keyboard.key("BackSpace"))
+        self.assertTrue(keyboard.key("Return"))
+        for i, expected in enumerate(
+            ((3, 0, 0, "héllo".encode()), (4, 0x12A, 2, b""), (4, 0x128, 2, b""))
+        ):
+            keyboard.poll()
+            header = struct.unpack("<IHHIIQHH", ram.read(COMMANDS + i * 512, 28))
+            req, op, _, arg0, arg1, _, size, _ = header
+            self.assertEqual(
+                (op, arg0, arg1, ram.read(COMMANDS + i * 512 + 28, size)), expected
+            )
+            self.assertEqual(struct.unpack("<I", ram.read(HOST + 16, 4))[0], i + 1)
+            ram.write(EVENTS + i * 256, struct.pack("<IHHIi", i + 1, 1, 0, req, 0))
+            ram.put(GUEST + 24, i + 1)
+            ram.put(GUEST + 28, i + 1)
+            # The polling loop may immediately publish the next command.
+        keyboard.poll()
+        self.assertTrue(keyboard.idle)
 
 
 class WindowsHostTests(unittest.TestCase):

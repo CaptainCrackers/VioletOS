@@ -47,6 +47,8 @@ python -B companion/windows/emulator.py --state companion/windows/target/accepta
 
 Start Ollama locally and have at least one model installed. Select it from the desktop provider menu or use `serve --ollama MODEL`. The companion connects only to the loopback Ollama API and does not download models. The emulator acceptance run also supports `--local-model MODEL` to exercise a local model through the real guest.
 
+Click the emulated phone screen to focus the host keyboard. Type normally, use Backspace, Return, Tab and arrow keys, or paste text with Ctrl+V. Input is sent through VioletOS’s existing VSHM keyboard command ring and respects guest lock-screen restrictions.
+
 ## Local voice
 
 Prepare the isolated English Whisper runtime and Windows speech synthesizer once:

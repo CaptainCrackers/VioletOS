@@ -30,6 +30,7 @@ import net_relay  # noqa: E402
 import root_key  # noqa: E402
 from emulator_push import push_memory  # noqa: E402
 from emulator_audio import AudioRing, HostAudio, audio_devices
+from emulator_keyboard import KeyboardRing, KEYS
 from windows_qemu import (
     RAM_BASE,
     RAM_SIZE,
@@ -203,6 +204,7 @@ class Emulator:
             self.resources.callback(self.serial.close)
             self.ram = GuestRAM(self.process, self.qmp)
             self.resources.callback(self.ram.close)
+            self.keyboard = KeyboardRing(self.ram)
             key = persistent_secret(work / "root-key.dpapi", 32)
             self.ram.write(root_key.ADDRESS, root_key.blob(key))
             self.network = net_relay.Relay(
@@ -505,6 +507,29 @@ def view(emulator: Emulator, live_audio: bool = False, service=None):
     photo = None
     held = False
     item = canvas.create_image(0, 0, anchor="nw")
+    keyboard_status = tk.StringVar(
+        value="Click the phone screen to type · Ctrl+V pastes"
+    )
+    tk.Label(root, textvariable=keyboard_status, wraplength=width).pack()
+
+    def keypress(event):
+        if event.state & 0x4:  # Control shortcuts stay local except Paste.
+            if event.keysym.lower() == "v":
+                try:
+                    emulator.keyboard.text(root.clipboard_get())
+                except tk.TclError:
+                    pass
+                return "break"
+            return None
+        if event.keysym in KEYS:
+            emulator.keyboard.key(event.keysym)
+            return "break"
+        if event.char and event.char.isprintable():
+            emulator.keyboard.text(event.char)
+            return "break"
+        return None
+
+    canvas.bind("<KeyPress>", keypress)
 
     def update():
         nonlocal previous, photo
@@ -528,6 +553,10 @@ def view(emulator: Emulator, live_audio: bool = False, service=None):
                 toggle_audio()
                 audio_status.set(f"Audio unavailable: {error}")
         try:
+            emulator.keyboard.poll()
+            if emulator.keyboard.error:
+                keyboard_status.set(emulator.keyboard.error)
+                emulator.keyboard.error = ""
             seq = emulator.ram.word(FRAME_ADDR + FRAME_BYTES + 12)
             if seq != previous or photo is None:
                 previous, frame = emulator.frame()
@@ -540,6 +569,7 @@ def view(emulator: Emulator, live_audio: bool = False, service=None):
 
     def press(event):
         nonlocal held
+        canvas.focus_set()
         held = True
         emulator.touch(event.x * WIDTH // width, event.y * HEIGHT // height, True)
 
@@ -588,6 +618,18 @@ def exercise_app(guest: Emulator, state: Path):
         guest.touch(0, 0, False)
         after = wait_color(guest, (15, 128, 80), timeout=20)
         after.save(state / "app-touch.png")
+        assert guest.keyboard.text("VioletX")
+        assert guest.keyboard.key("BackSpace")
+        assert guest.keyboard.text("!")
+        assert guest.keyboard.key("Return")
+        deadline = time.monotonic() + 15
+        while not guest.keyboard.idle and time.monotonic() < deadline:
+            guest.keyboard.poll()
+            time.sleep(0.02)
+        if not guest.keyboard.idle or guest.keyboard.error:
+            raise RuntimeError("Keyboard transport failed: " + guest.keyboard.error)
+        wait_color(guest, (110, 75, 150), timeout=12).save(state / "app-keyboard.png")
+        print("Real guest keyboard text, correction and Return passed.", flush=True)
     except BaseException:
         _, frame = guest.frame()
         frame.save(state / "app-failure.png")
