@@ -1086,6 +1086,15 @@ enum EmulatorControlHost {
         try check(shm.isDisplayReady, "expected isDisplayReady")
         try check(shm.isGuestReady, "expected isGuestReady")
 
+        let step = DispatchSemaphore(value: 0)
+        let boundary = DispatchSemaphore(value: 0)
+        shm.setVolumeFeedbackHandler { limit in (limit ? boundary : step).signal() }
+        gStore32(EmulatorShmRing.offG2HHdr + 0x40, 2)
+        try check(step.wait(timeout: .now() + 1) == .success, "missing volume step")
+        gStore32(EmulatorShmRing.offG2HHdr + 0x40, 5)
+        try check(boundary.wait(timeout: .now() + 1) == .success, "missing volume limit")
+        try check(boundary.wait(timeout: .now() + 0.12) == .timedOut, "repeated volume limit")
+
         // 1. Multi-touch SPSC ring wraparound (>64 frames) + Display doorbell 0x5A + ACK wait
         for idx in 1...80 {
             let contacts = [

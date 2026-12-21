@@ -1696,6 +1696,14 @@ final class Emulator: ObservableObject, CapabilityControlBackend, @unchecked Sen
                 activePIDRecord = nil
             }
 
+            ramInspector.shmRing.setVolumeFeedbackHandler { [weak self] boundary in
+                DispatchQueue.main.async { [weak self] in
+                    guard self?.on == true, NSApp.isActive else { return }
+                    NSHapticFeedbackManager.defaultPerformer.perform(
+                        boundary ? .levelChange : .alignment, performanceTime: .now
+                    )
+                }
+            }
             _ = ramInspector.attach(ramURL: ramURL)
             audioEngine.attach(ramURL: ramURL, resetStaleToWrite: isSnapshotRestore)
             osStore.recordBootLaunch(layer: resolved.layer)

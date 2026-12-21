@@ -197,6 +197,19 @@ final class EmulatorShmRing {
     private var cmdsDone: UInt64 = 0
     private var bulkBytesSent: UInt64 = 0
 
+    // Optional volume cue from Open. The low bit selects an end stop.
+    // Sample on the existing VSHM thread, including when Metal has slowed
+    // the main housekeeping timer to 1 Hz.
+    private static let volumeOffset = offG2HHdr + 0x40
+    private var volumeSequence: UInt32 = 0
+    private var volumeFeedback: ((Bool) -> Void)?
+
+    func setVolumeFeedbackHandler(_ handler: @escaping (Bool) -> Void) {
+        stateLock.lock()
+        volumeFeedback = handler
+        stateLock.unlock()
+    }
+
     private var readerShouldStop = false
     private var readerRunning = false
     private var readerThread: Thread?
@@ -307,6 +320,8 @@ final class EmulatorShmRing {
         self.sessionId = sess
         self.evTail = 0
         self.logTail = 0
+        // Attaching to an existing session must never replay its last cue.
+        self.volumeSequence = Self.loadU32(ptr, Self.volumeOffset) >> 1
         self.readerShouldStop = false
         self.readerRunning = true
         let t = Thread { [weak self] in
@@ -362,6 +377,7 @@ final class EmulatorShmRing {
             let sess = Self.nextNonZeroSessionId()
             Self.initShmMemory(base: ptr, sessionId: sess)
             self.sessionId = sess
+            self.volumeSequence = 0
             self.touchSeq = 0
             self.cmdHead = 0
             self.bulkHead = 0
@@ -1129,7 +1145,20 @@ final class EmulatorShmRing {
             let stop = readerShouldStop
             let ptr = basePtr
             let sess = sessionId
+            var feedback: ((Bool) -> Void)?
+            var boundary = false
+            if !stop, let ptr, volumeFeedback != nil,
+               Self.loadU32(ptr, Self.offG2HHdr) == Self.vshmMagic,
+               Self.loadU32(ptr, Self.offG2HHdr + 8) == sess {
+                let cue = Self.loadU32(ptr, Self.volumeOffset)
+                if cue >> 1 != volumeSequence {
+                    volumeSequence = cue >> 1
+                    feedback = volumeFeedback
+                    boundary = cue & 1 != 0
+                }
+            }
             stateLock.unlock()
+            feedback?(boundary)
 
             if stop || ptr == nil {
                 break
