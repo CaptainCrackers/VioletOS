@@ -23,6 +23,7 @@ pub use crate::display::ui::{ACCENT, BAND_BG, BG, HOME_BAND_BG, INK, PANEL, SCRE
 
 pub struct State {
     pub consent: sysui::Consent,
+    history: sysui::HistoryAuth,
     pub notes: sysui::Notes,
     /// Display's state word as it last answered.
     pub word: u32,
@@ -56,7 +57,7 @@ pub struct State {
 }
 thread_local!(static STATE: RefCell<State> = RefCell::new(fresh()));
 fn fresh() -> State {
-    State { consent: sysui::Consent::default(), notes: sysui::Notes::default(), word: 0, shown: Mode::App, front: 0, asked: None, screen_share: None, screen_prompt: None, screen_denied: None, usb: false, asleep: false, pending: None, other_answer: None, bt_up: None, answers: 0, system: sysui::SystemAsk::default(), usb_asking: false, cable: sysui::CableTouches::default(), cable_sent: 0 }
+    State { history: sysui::HistoryAuth::Closed, consent: sysui::Consent::default(), notes: sysui::Notes::default(), word: 0, shown: Mode::App, front: 0, asked: None, screen_share: None, screen_prompt: None, screen_denied: None, usb: false, asleep: false, pending: None, other_answer: None, bt_up: None, answers: 0, system: sysui::SystemAsk::default(), usb_asking: false, cable: sysui::CableTouches::default(), cable_sent: 0 }
 }
 pub fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.with(|s| f(&mut s.borrow_mut()))
@@ -94,6 +95,7 @@ pub fn mode() -> Mode {
 pub fn screen_off() {
     with(|s| {
         s.asleep = true;
+        s.history = sysui::HistoryAuth::Closed;
         s.screen_share = None;
         s.screen_prompt = None;
         s.screen_denied = None;
@@ -411,6 +413,12 @@ impl Runtime {
     fn app_title(&self, i: usize) -> (String, bool) {
         self.apps[i].as_ref().map_or((String::new(), false), |a| (a.name.to_ascii_uppercase(), a.new_hash))
     }
+    pub fn history_authorized(&self, i: usize) -> bool {
+        let c = self.caller(i);
+        c.settings && c.front && !c.usb && !c.locked && opened()
+            && with(|s| !s.asleep && s.word & ST_PIN_SET != 0 && self.apps[i].as_ref().is_some_and(|a| s.history.valid(a.pid, clock::now_ns())))
+    }
+
     /// trusted_ui.rs `ui_sys`.
     pub fn ui_sys(&mut self, i: usize, verb: &str, line: &str) -> String {
         let mut words = line.split_whitespace().skip(1);
@@ -419,6 +427,25 @@ impl Runtime {
             ("passcode", None) => {
                 let w = with(|s| s.word);
                 String::from(if w & ST_PIN_SET != 0 { "set=1" } else { "set=0" }) + if w & ST_ENTRY != 0 { " busy=1\n" } else { " busy=0\n" }
+            }
+            ("passcode", Some("history")) => {
+                with(|s| s.history = sysui::HistoryAuth::Closed);
+                if with(|s| s.asleep || s.word & ST_PIN_SET == 0) || !opened() {
+                    return ok(false);
+                }
+                let Some(pid) = self.apps[i].as_ref().map(|a| a.pid) else { return ok(false) };
+                let r = call(Message::new(EXECUTE, SCREEN_HISTORY, 0));
+                if r.op == OK && r.value & ST_ENTRY != 0 {
+                    with(|s| s.history = sysui::HistoryAuth::Asking(pid));
+                    ok(true)
+                } else {
+                    ok(false)
+                }
+            }
+            ("passcode", Some("verified")) => ok(self.history_authorized(i)),
+            ("passcode", Some("forget")) => {
+                with(|s| s.history = sysui::HistoryAuth::Closed);
+                ok(true)
             }
             ("passcode", Some(what @ ("set" | "off"))) => {
                 let mut salts = [0u8; 32];
@@ -541,6 +568,7 @@ impl Runtime {
             self.ui_events(r.arg, u32::from_le_bytes([r.data[0], r.data[1], r.data[2], r.data[3]]));
         }
         let (to, from) = (mode(), with(|s| s.shown));
+        with(|s| s.history.update(front, to, r.op == OK && r.arg & EV_HISTORY_VERIFIED != 0, clock::now_ns()));
         if to != from {
             with(|s| s.shown = to);
             if from == Mode::App {

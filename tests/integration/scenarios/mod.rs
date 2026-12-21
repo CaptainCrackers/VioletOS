@@ -25,6 +25,7 @@ mod encryption;
 mod filebridge;
 mod hotswap;
 mod integrity;
+mod history;
 mod time;
 mod trusted_ui;
 mod try_first;

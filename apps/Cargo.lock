@@ -628,6 +628,7 @@ name = "settings"
 version = "0.1.0"
 dependencies = [
  "rustls",
+ "serde_json",
  "violet",
  "webpki-roots 0.26.11",
 ]

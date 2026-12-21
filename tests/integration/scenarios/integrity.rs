@@ -20,7 +20,7 @@ const DATA: usize = 28672;
 const RECORD: usize = DATA + 8 + 2;
 
 /// The Open Runtime's `Medium` (data.rs `AppWindow`) on the shipped Storage.
-struct Io;
+pub(super) struct Io;
 impl Medium for Io {
     fn sectors(&mut self) -> u32 {
         crate::storage::apps(false, 0, 0, &mut []).unwrap_or(0)

@@ -1163,6 +1163,15 @@ impl Display {
             SCREEN_TOUCH => self.touches(hw, &m, now),
             SCREEN_TOUCH_SLOTS => self.touch_slots(),
             SCREEN_PASSCODE => self.passcode(hw, &m),
+            SCREEN_HISTORY => {
+                if self.focused && !self.off && self.system.is_none() && self.ui.mode() == Mode::App && self.ui.pass.history() {
+                    // Never answer a new request with a previous success.
+                    self.events &= !EV_HISTORY_VERIFIED;
+                    Message::result(0)
+                } else {
+                    Message::error(DENIED)
+                }
+            }
             SCREEN_PROMPT if trusted::is_system_cap(m.value) => match self.ask_system(hw, m.arg, m.value) {
                 Ok(()) => Message::result(0),
                 Err(why) => Message::error(why),
@@ -2102,6 +2111,9 @@ impl Display {
         }
         if acts & trusted::REDRAW != 0 {
             self.dirty = true;
+        }
+        if acts & trusted::HISTORY_VERIFIED != 0 {
+            self.events |= EV_HISTORY_VERIFIED;
         }
         if acts & trusted::APPROVED != 0 {
             if let Some(s) = self.system.as_mut() {

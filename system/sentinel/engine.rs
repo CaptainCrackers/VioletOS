@@ -43,7 +43,7 @@ impl Extension for NoExtension {
 /// it: the runtime can neither read the store nor have one made up.
 const GRANTS_LABEL: &str = "grants";
 /// Runtime state OP_SEAL protects: the Shield's saved mode.
-pub const STATE_LABELS: [&str; 1] = ["shield-mode"];
+pub const STATE_LABELS: [&str; 2] = ["shield-mode", "history-v1"];
 
 pub struct Engine {
     sealer: Option<seal::Sealer>,

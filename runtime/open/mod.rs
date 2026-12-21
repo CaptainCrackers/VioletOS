@@ -72,6 +72,9 @@ pub mod sysui;
 pub mod mic_policy;
 pub mod trusted_ui;
 mod snapshot;
+mod history_format;
+mod history;
+mod history_apps;
 pub mod policy;
 pub mod manifest;
 pub mod shield;
@@ -421,6 +424,7 @@ pub struct Runtime {
     last_flush_ns: u64,
     last_focus_ns: u64,
     focus_locked_sent: bool,
+    history_blocked: bool,
 }
 
 /// A request to Runtime, waiting for its ticket like the app SDK does.
@@ -694,6 +698,7 @@ impl Runtime {
             last_flush_ns: 0,
             last_focus_ns: 0,
             focus_locked_sent: false,
+            history_blocked: false,
         })
     }
 
@@ -701,6 +706,7 @@ impl Runtime {
     /// and the answers kept in /data come in now, before Home starts.
     pub fn open_data(&mut self) {
         let listed = data::load(&mut self.fs);
+        self.history_blocked = !self.history_recover();
         btlink::data_ready();
         self.store = appstore::Store::load(self.fs.local_mut(), &mut data::AppWindow);
         self.book = manifest::Book::load(&mut self.fs);
@@ -928,6 +934,13 @@ impl Runtime {
         preset_pid: Option<u32>,
         preset_digest: Option<[u8; 32]>,
     ) -> Result<usize, String> {
+        // Do not start Home or an editor on a half-recovered data set.
+        if self.history_blocked {
+            self.history_blocked = !self.history_recover();
+            if self.history_blocked {
+                return Err(String::from("Storage recovery pending"));
+            }
+        }
         // Loading a program can take a while; Audio and Radio keep running.
         let _lowered = sys::Lowered::new();
         let began = sys::now_ns();
@@ -3402,6 +3415,7 @@ pub fn run() -> ! {
     }
     let rt = boot();
     if trusted_ui::opened() {
+        rt.history_blocked = !rt.history_recover();
         rt.overlay_load();
         rt.twin_load();
     }

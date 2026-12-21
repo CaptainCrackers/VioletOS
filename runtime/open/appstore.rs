@@ -101,6 +101,37 @@ pub struct Entry {
     pub manifest: String,
 }
 
+impl Entry {
+    /// Recover the exact install envelope of a small raw app. The live file
+    /// lacks the manifest trailer, so check the reassembled bytes against
+    /// the app store’s hash. This also rejects overlays and compressed apps.
+    pub(crate) fn history_program(&self, fs: &Fs, limit: usize) -> Option<Vec<u8>> {
+        if self.bundle || self.package || self.len as usize > limit
+            || !valid_name(&self.name) || self.name.len() > NEW_NAME
+            || matches!(self.name.as_str(), "python" | "agent" | "home" | "settings" | "store")
+            || fs.has_image_app(&self.name)
+        {
+            return None;
+        }
+        let body = fs.contents(&app_path(&self.name))?;
+        if body.is_empty() || body.len() > self.len as usize {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(self.len as usize).ok()?;
+        bytes.extend_from_slice(body);
+        if bytes.len() != self.len as usize {
+            if bytes.len() + self.manifest.len() + 6 != self.len as usize {
+                return None;
+            }
+            bytes.extend_from_slice(self.manifest.as_bytes());
+            bytes.extend_from_slice(&u16::try_from(self.manifest.len()).ok()?.to_le_bytes());
+            bytes.extend_from_slice(b"VMF1");
+        }
+        (super::sha256(&bytes) == self.hash).then_some(bytes)
+    }
+}
+
 /// In-flight incremental upload of a VBDL1 bundle (64 KiB chunks from USB/IPC).
 struct BundleUpload {
     name: String,

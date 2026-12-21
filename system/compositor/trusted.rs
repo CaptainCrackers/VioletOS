@@ -384,6 +384,8 @@ pub enum Step {
     Confirm,
     /// The current passcode, for a system the person has just allowed.
     Approve,
+    /// A fresh owner check in Settings. Cannot approve a system or unlock.
+    History,
 }
 
 /// What has been typed, wiped when cleared.
@@ -418,6 +420,7 @@ pub const DONE: u8 = 8;
 pub const REDRAW: u8 = 16;
 /// The volume opened just now: /data can be loaded.
 pub const OPENED: u8 = 32;
+pub const HISTORY_VERIFIED: u8 = 64;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Job {
@@ -591,6 +594,16 @@ impl Pass {
         true
     }
 
+    /// The owner must already have a passcode. Reuse the normal pad,
+    /// Storage check and lockout. The successful result has its own bit.
+    pub fn history(&mut self) -> bool {
+        if !self.opened || !self.approve() {
+            return false;
+        }
+        self.step = Some(Step::History);
+        true
+    }
+
     /// What `approve` asked for is off: its pad goes.
     pub fn approve_off(&mut self) {
         if self.step == Some(Step::Approve) {
@@ -628,7 +641,7 @@ impl Pass {
 
     fn submit(&mut self, step: Step, now: u64) -> u8 {
         match step {
-            Step::Unlock | Step::Current(_) | Step::Approve => {
+            Step::Unlock | Step::Current(_) | Step::Approve | Step::History => {
                 if now < self.not_before {
                     self.digits.clear();
                     self.note = "WAIT";
@@ -742,6 +755,10 @@ impl Pass {
                     DONE | REDRAW
                 }
             }
+            Some(Step::History) => {
+                self.end();
+                HISTORY_VERIFIED | DONE | REDRAW
+            }
             Some(Step::Approve) => {
                 self.end();
                 APPROVED | DONE | REDRAW
@@ -767,6 +784,7 @@ impl Pass {
             Some(Step::New) => "NEW PASSCODE",
             Some(Step::Confirm) => "CONFIRM PASSCODE",
             Some(Step::Approve) => "PASSCODE TO ALLOW",
+            Some(Step::History) => "TIME MACHINE",
             None => "",
         }
     }

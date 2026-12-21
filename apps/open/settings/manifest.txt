@@ -7,4 +7,4 @@ caps: net wifi-admin system audio-out bluetooth biometrics
 # and the certificates Enterprise Wi-Fi networks are checked against.
 data: networks relay certificates
 # /tmp/.ota-chunk: each piece of a system update it stages (src/updates.rs, runtime/open/update.rs).
-tmp: .ota-chunk .faceplate-ask .faceplate-open
+tmp: .time-machine .ota-chunk .faceplate-ask .faceplate-open

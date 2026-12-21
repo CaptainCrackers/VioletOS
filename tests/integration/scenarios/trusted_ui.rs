@@ -291,3 +291,49 @@ fn installing_apps_uses_the_manifest_and_normal_system_consent() {
     w.answer_prompt(false);
     assert_eq!(w.app(store).sys("consent install-apps"), "deny");
 }
+
+#[test]
+fn time_machine_requires_a_fresh_owner_check_in_foreground_settings() {
+    let mut w = phone();
+    let settings = w.open_app("settings");
+    assert_eq!(w.app(settings).sys("passcode history"), "error");
+    assert_eq!(w.app(settings).sys("passcode verified"), "error");
+    let probe = w.open_app("uiprobe");
+    assert_eq!(w.app(probe).sys("passcode history"), "error not allowed");
+    set_passcode(&mut w, "2846");
+    w.front(Some(settings));
+    assert_eq!(w.app(settings).sys("passcode verified"), "error");
+
+    assert_eq!(w.app(settings).sys("passcode history"), "ok");
+    w.settle();
+    assert_eq!(w.mode(), Mode::Entry);
+    w.enter("0123");
+    assert_eq!(w.mode(), Mode::Entry);
+    assert!(!w.rt.history_authorized(settings));
+    let [x, y, width, height] = crate::open::sysui::pad_rect(12); // Cancel
+    w.tap((x + width / 2) as i32, (y + height / 2) as i32);
+    w.settle();
+    assert_eq!(w.mode(), Mode::App);
+    assert_eq!(w.app(settings).sys("passcode verified"), "error");
+
+    let verify = |w: &mut World| {
+        assert_eq!(w.app(settings).sys("passcode history"), "ok");
+        w.settle();
+        w.enter("2846");
+        assert_eq!(w.app(settings).sys("passcode verified"), "ok");
+        assert!(!w.rt.history_authorized(probe));
+    };
+    verify(&mut w);
+    w.front(None);
+    w.front(Some(settings));
+    assert_eq!(w.app(settings).sys("passcode verified"), "error");
+    verify(&mut w);
+    assert_eq!(w.app(settings).sys("passcode forget"), "ok");
+    assert_eq!(w.app(settings).sys("passcode verified"), "error");
+    verify(&mut w);
+    assert_eq!(w.app(settings).sys("lock"), "ok");
+    w.settle();
+    w.enter("2846");
+    assert_eq!(w.app(settings).sys("passcode verified"), "error");
+    assert_eq!(w.app(settings).sys("passcode"), "set=1 busy=0");
+}

@@ -808,3 +808,27 @@ fn the_cable_does_not_agree_to_an_install() {
     t.seen(0, 1000 + CABLE_TOUCH_NS); // another generation of the page
     assert!(t.recent(1000 + CABLE_TOUCH_NS));
 }
+
+#[test]
+fn history_approval_is_scoped_to_one_pad_and_session() {
+    let mut auth = HistoryAuth::Asking(1);
+    auth.update(2, Mode::App, true, 0);
+    assert!(!auth.valid(1, 1) && !auth.valid(2, 1));
+    auth.update(1, Mode::App, true, 1);
+    assert!(!auth.valid(1, 1));
+    auth = HistoryAuth::Asking(1);
+    auth.update(1, Mode::Entry, false, 1);
+    auth.update(1, Mode::App, true, 10);
+    assert!(auth.valid(1, 10));
+    assert!(!auth.valid(2, 10));
+    assert!(auth.valid(1, 120 * S + 9));
+    assert!(!auth.valid(1, 120 * S + 10));
+    for arg in ["history", "verified", "forget"] {
+        let c = Caller { settings: true, front: true, ..Caller::default() };
+        assert!(may("passcode", Some(arg), &c).is_ok());
+        for invalid in [Caller { usb: true, ..c }, Caller { locked: true, ..c }, Caller { covered: true, ..c },
+                        Caller { settings: false, ..c }, Caller { front: false, ..c }] {
+            assert!(may("passcode", Some(arg), &invalid).is_err());
+        }
+    }
+}

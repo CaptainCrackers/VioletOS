@@ -382,6 +382,33 @@ pub fn dec(mut n: u64) -> String {
     String::from(core::str::from_utf8(&b[at..]).unwrap_or(""))
 }
 
+/// In-memory only. A PID must own the pad from request to completion and
+/// stay in front afterwards. A normal unlock or closing the pad grants nothing.
+#[derive(Default, Clone, Copy)]
+pub enum HistoryAuth {
+    #[default]
+    Closed,
+    Asking(u32),
+    Verified { pid: u32, until: u64 },
+}
+
+impl HistoryAuth {
+    pub fn update(&mut self, front: u32, mode: Mode, accepted: bool, now: u64) {
+        *self = match *self {
+            Self::Asking(pid) if pid == front && mode == Mode::Entry => *self,
+            Self::Asking(pid) if pid == front && mode == Mode::App && accepted => {
+                Self::Verified { pid, until: now.saturating_add(120_000_000_000) }
+            }
+            Self::Verified { .. } if mode == Mode::App && self.valid(front, now) => *self,
+            _ => Self::Closed,
+        };
+    }
+
+    pub fn valid(&self, front: u32, now: u64) -> bool {
+        matches!(*self, Self::Verified { pid, until } if pid != 0 && pid == front && now < until)
+    }
+}
+
 // ---- who may give which /dev/violet/sys command ----
 
 #[derive(Clone, Copy, Default)]
@@ -476,6 +503,9 @@ pub fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str
         ("usb", _) => return if c.settings && c.front && !c.usb { Ok(()) } else { Err("error not allowed\n") },
         // Anyone may ask whether a passcode is set; only Settings in front changes it.
         ("passcode", None) => return Ok(()),
+        ("passcode", Some("history" | "verified" | "forget")) => {
+            return if c.settings && c.front && !c.usb && !c.covered && !c.locked { Ok(()) } else { Err("error not allowed\n") };
+        }
         ("passcode", _) => return if c.settings && c.front { Ok(()) } else { Err("error not allowed\n") },
         // The Shield's link to the Mac (shield.rs `link_sys`): the same.
         ("shield-link", None) => return Ok(()),

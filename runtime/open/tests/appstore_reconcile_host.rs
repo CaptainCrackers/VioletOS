@@ -404,3 +404,45 @@ fn update_app_and_verified_chunked_bundle_replace_in_place_and_abort_cleanly() {
     assert_eq!(store.remove(&mut fs, &mut medium, "kino"), Ok(()));
     assert_eq!(fs.resolve_app_entry("/apps/kino"), None);
 }
+
+#[test]
+fn history_collects_only_installed_raw_programs_matching_the_store() {
+    let mut medium = HostMedium::new(2048);
+    let image = leaked_cpio(&[
+        ("apps", &[], 0o040755),
+        ("apps/.home", b"", 0o100644),
+    ]);
+    let mut fs = fs::Fs::new(image);
+    let mut store = appstore::Store::load(&mut fs, &mut medium);
+    let body = b"#!/bin/python3\nprint(1)\n";
+    let mut first = body.to_vec();
+    let manifest = b"caps: net\n";
+    first.extend_from_slice(manifest);
+    first.extend_from_slice(&(manifest.len() as u16).to_le_bytes());
+    first.extend_from_slice(b"VMF1");
+    store.install_bytes(&mut fs, &mut medium, "tally", "Tally", 1, &mut first.clone()).unwrap();
+    assert_eq!(fs.contents("/apps/tally"), Some(body.as_slice()));
+    let v1 = store.entries[0].history_program(&fs, first.len()).unwrap();
+    assert_eq!(v1, first);
+    assert_eq!(store.entries[0].history_program(&fs, first.len() - 1), None);
+    fs.writable("/apps/tally", false, false, 2).unwrap()[0] = b'x';
+    assert_eq!(store.entries[0].history_program(&fs, 65536), None);
+    let mut fs = fs::Fs::new(image);
+    let mut store = appstore::Store::load(&mut fs, &mut medium);
+    assert_eq!(store.entries[0].history_program(&fs, 65536).unwrap(), first);
+    let mut v2 = first.clone();
+    v2[body.len() - 3] = b'2';
+    store.install_bytes(&mut fs, &mut medium, "tally", "Tally", 3, &mut v2.clone()).unwrap();
+    assert_eq!(store.entries[0].history_program(&fs, 65536).unwrap(), v2);
+    store.install_bytes(&mut fs, &mut medium, "tally", "Tally", 4, &mut v1.clone()).unwrap();
+    let mut fs = fs::Fs::new(image);
+    let store = appstore::Store::load(&mut fs, &mut medium);
+    assert_eq!(store.entries[0].history_program(&fs, 65536).unwrap(), first);
+    assert_eq!(store.entries[0].title, "Tally");
+    assert_eq!(store.entries[0].manifest.as_bytes(), manifest);
+    for name in ["settings", "store", "home", "agent", "python", "../tally"] {
+        let mut entry = store.entries[0].clone();
+        entry.name = name.into();
+        assert!(entry.history_program(&fs, 65536).is_none());
+    }
+}

@@ -10,10 +10,8 @@ pub mod bridge;
 
 #[path = "../../../runtime/open/vma.rs"]
 pub mod vma;
-#[path = "../../../runtime/open/fs.rs"]
-pub mod fs;
-#[path = "../../../runtime/open/fileops.rs"]
-pub mod fileops;
+// Share the shipped layer type with the installed-app store.
+pub use crate::open::fs;
 /// runtime/open/mod.rs's `data` on AArch64.
 #[path = "../../../runtime/open/datalink.rs"]
 pub mod data;
@@ -94,7 +92,13 @@ impl data::Link for Wire {
 /// A phone's Storage (a fresh test disk, the volume opened with the root
 /// key) and a file bridge with /data read in, for this thread's runtime side.
 pub fn phone(apps: Vec<Option<App>>) -> (Runtime, Rc<RefCell<Bridge>>) {
-    crate::storage::start(crate::testdisk::TestDisk::new(crate::storage::SECTORS), crate::storage::mount::Root::Given(crate::storage::root_key()));
+    phone_on(apps, crate::testdisk::TestDisk::new(crate::storage::SECTORS))
+}
+
+/// Boot from these sectors, including after a cut without a clean shutdown.
+pub fn phone_on(apps: Vec<Option<App>>, disk: crate::testdisk::TestDisk) -> (Runtime, Rc<RefCell<Bridge>>) {
+    bridge::data::after_fault();
+    crate::storage::start(disk, crate::storage::mount::Root::Given(crate::storage::root_key()));
     let entropy: Vec<u8> = (0..bridge::data::writeback::proto::ENTROPY).map(|i| (i as u8).wrapping_mul(37) ^ 0xa5).collect();
     let b = Rc::new(RefCell::new(Bridge { server: bridge::server::Server::new(1), window: vec![0; bridge::proto::WINDOW], fault_next: false, seen: Vec::new() }));
     data::host::set(Box::new(Wire(b.clone())));

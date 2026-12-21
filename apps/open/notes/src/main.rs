@@ -9,6 +9,7 @@ mod studio;
 
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
+use std::io::Write;
 use std::{fs, io};
 
 use violet::faceplate::{
@@ -25,7 +26,9 @@ use violet::{
     Canvas, Fonts, Rect, Screen,
 };
 
-/// When it was made, when it was last changed, what it says.
+/// Creation time (also Time Machine's immutable item ID), last edit in seconds, and text.
+/// New items carry microseconds so two notes created in a second stay distinguishable.
+/// Keep seconds in older items unchanged so their checkpoints still match.
 type Note = (i64, i64, String);
 struct Book {
     revision: u64,
@@ -41,48 +44,80 @@ const SAMPLE: [(i64, &str); 3] = [
 ];
 
 impl Book {
-    fn load(base: &str) -> io::Result<Self> {
+    fn read(base: &str) -> io::Result<Option<Self>> {
         let mut best = None;
         let mut invalid = false;
         for slot in 0..2 {
             match fs::read(format!("{base}.{slot}")) {
                 Ok(bytes) => match serde_json::from_slice::<(u64, Vec<Note>)>(&bytes) {
-                    Ok((revision, notes))
-                        if best.as_ref().is_none_or(|b: &Book| revision > b.revision) =>
-                    {
-                        best = Some(Book { revision, notes })
+                    Ok((revision, notes)) if revision % 2 == slot => {
+                        if best.as_ref().is_none_or(|b: &Book| revision > b.revision) {
+                            best = Some(Book { revision, notes });
+                        }
                     }
-                    Ok(_) => {}
-                    Err(_) => invalid = true,
+                    _ => invalid = true,
                 },
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
             }
         }
-        if let Some(b) = best {
-            return Ok(b);
-        }
-        if invalid {
+        if best.is_none() && invalid {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Unable to read saved notes",
             ));
         }
+        Ok(best)
+    }
+
+    fn load(base: &str) -> io::Result<Self> {
+        if let Some(book) = Self::read(base)? {
+            return Ok(book);
+        }
+        // Seed only once. Even an unedited book needs stable dates for restore and undo.
         let now = violet::time::now_utc();
         let notes = SAMPLE.into_iter().map(|(age, s)| (now - age, now - age, s.to_owned())).collect();
-        Ok(Self { revision: 0, notes })
+        let mut book = Self { revision: 0, notes };
+        book.save(base)?;
+        Ok(book)
     }
+
     fn save(&mut self, base: &str) -> io::Result<()> {
+        self.save_with(base, fs::File::sync_all)
+    }
+
+    fn save_with(&mut self, base: &str, sync: impl FnOnce(&fs::File) -> io::Result<()>) -> io::Result<()> {
         let next = self.revision.checked_add(1).ok_or(io::ErrorKind::Other)?;
+        // An old editor must never truncate the slot Time Machine just published.
+        if Self::read(base)?.map_or(0, |b| b.revision) != self.revision {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
         let data = serde_json::to_vec(&(next, &self.notes))?;
-        fs::write(format!("{base}.{}", next % 2), data)?;
+        let path = format!("{base}.{}", next % 2);
+        let mut file = fs::File::create(&path)?;
+        // Open Runtime's write-back reports quota and device failures at fsync.
+        // Drop a failed candidate from memory too, so it can't win on refocus.
+        if let Err(e) = file.write_all(&data).and_then(|_| sync(&file)) {
+            drop(file);
+            let _ = fs::remove_file(&path);
+            return Err(e);
+        }
         self.revision = next;
         Ok(())
+    }
+
+    fn creation_id(&self, now: Duration) -> i64 {
+        let mut made = i64::try_from(now.as_micros()).unwrap_or(i64::MAX);
+        while self.notes.iter().any(|n| n.0 == made) {
+            made -= 1;
+        }
+        made
     }
 }
 
 /// The day a note was made: today, yesterday, or the day and the month.
 fn when(time: i64) -> String {
+    let time = if time >= 100_000_000_000_000 { time / 1_000_000 } else { time };
     let day = time.div_euclid(86400);
     match violet::time::now_utc().div_euclid(86400) - day {
         0 => "today".into(),
@@ -500,25 +535,43 @@ impl Notes {
         self.notice = Some(Notice { said, since: Instant::now(), drop, leaving: false });
     }
 
-    fn save(&mut self) {
-        if self.book.save(&self.base).is_err() {
-            self.say(Said::Failed);
+    fn save(&mut self) -> bool {
+        if self.book.save(&self.base).is_ok() {
+            return true;
         }
+        self.say(Said::Failed);
+        false
+    }
+
+    /// A restore can change every index, including the one in a pending swipe or Undo.
+    /// Rebuild the list before resuming gestures. Ordinary app switches keep the editor.
+    fn reload(&mut self) -> io::Result<()> {
+        let saved = Book::read(&self.base)?.ok_or(io::ErrorKind::NotFound)?;
+        if saved.revision != self.book.revision {
+            *self = Self::new(saved, &self.base);
+        }
+        Ok(())
     }
 
     /// Delete a note. It can be had back for as long as the notice says so.
     fn erase(&mut self, i: usize) {
         if i < self.book.notes.len() {
             let note = self.book.notes.remove(i);
-            self.save();
-            self.say(Said::Deleted(i, note));
+            if self.save() {
+                self.say(Said::Deleted(i, note));
+            } else {
+                self.book.notes.insert(i, note);
+            }
         }
     }
 
     fn undo(&mut self) {
         if let Some(Notice { said: Said::Deleted(at, note), .. }) = self.notice.take() {
-            self.book.notes.insert(at.min(self.book.notes.len()), note);
-            self.save();
+            let index = at.min(self.book.notes.len());
+            self.book.notes.insert(index, note);
+            if !self.save() {
+                self.book.notes.remove(index);
+            }
         }
     }
 
@@ -948,8 +1001,8 @@ impl Notes {
     }
 
     fn write_new(&mut self) {
-        let now = violet::time::now_utc();
-        self.book.notes.push((now, now, String::new()));
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        self.book.notes.push((self.book.creation_id(now), now.as_secs() as i64, String::new()));
         self.search.clear();
         self.open(self.book.notes.len() - 1);
     }
@@ -966,9 +1019,11 @@ impl Notes {
         pane.held = false;
         pane.at.to(W, false, velocity, Instant::now());
         if self.book.notes[i].2.trim().is_empty() {
-            self.book.notes.remove(i);
+            let empty = self.book.notes.remove(i);
+            if !self.save() {
+                self.book.notes.insert(i, empty);
+            }
         }
-        self.save();
         self.page = Page::List;
         self.typing = false;
         self.pressed = None;
@@ -1084,6 +1139,7 @@ impl Notes {
         match self.page {
             Page::Edit(i) => {
                 let note = &mut self.book.notes[i];
+                let previous = note.clone();
                 if k == Key::Go {
                     if note.2.len() >= NOTE_MAX {
                         return;
@@ -1093,7 +1149,9 @@ impl Notes {
                     return;
                 }
                 note.1 = violet::time::now_utc();
-                self.save();
+                if !self.save() {
+                    self.book.notes[i] = previous;
+                }
                 self.relay();
                 self.follow_caret();
             }
@@ -1357,6 +1415,11 @@ impl Notes {
         // (a key held as it went is at rest when the screen is seen again, not springing up)
         self.presses.clear();
         self.on_keys = false;
+        // A held backspace must not keep editing after the phone leaves Notes.
+        if self.typing {
+            self.keys = Keyboard::with_action(if self.page == Page::List { "search" } else { "return" });
+            self.keys.stand();
+        }
         if let Some(i) = self.swipe.committed() {
             self.erase(i);
         }
@@ -1377,7 +1440,7 @@ fn main() {
         Ok(book) => Notes::new(book, BASE),
         Err(_) => {
             parts::ground(&mut cv);
-            Typography::load().label(&mut cv, fp::t().body, "Unable to read saved notes", layout::INSET, parts::title_top(false), fp::g().ink_1);
+            Typography::load().label(&mut cv, fp::t().body, "Unable to open notes", layout::INSET, parts::title_top(false), fp::g().ink_1);
             screen.show_all(&cv);
             for _ in input {}
             return;
@@ -1389,8 +1452,10 @@ fn main() {
     // a frame that is wanted before it is due waits for it: frames are drawn on the panel's
     // grid, once a frame, however fast the events come (perf-4's pattern)
     let mut pending: Option<Duration> = None;
+    let mut active = true;
     loop {
-        let mut next = match pending.or_else(|| notes.wait()) {
+        let wait = if active { pending.or_else(|| notes.wait()) } else { None };
+        let mut next = match wait {
             Some(timeout) => match input.recv_timeout(timeout) {
                 Ok(e) => Some(e),
                 Err(RecvTimeoutError::Timeout) => None,
@@ -1401,13 +1466,23 @@ fn main() {
                 Err(_) => return,
             },
         };
-        let mut dirty = notes.step() || pending.is_some();
+        let mut dirty = active && (notes.step() || pending.is_some());
         pending = None;
         // handle everything that queued up, then draw once
         while let Some(e) = next {
             if e.kind == device::LIFECYCLE {
-                notes.let_go();
+                if e.value == device::FOCUS_LOST && active {
+                    notes.let_go();
+                    active = false;
+                }
                 if e.focus_gained() {
+                    active = notes.reload().is_ok();
+                    if !active {
+                        parts::ground(&mut cv);
+                        notes.fonts.label(&mut cv, fp::t().body, "Unable to read saved notes", layout::INSET, parts::title_top(false), fp::g().ink_1);
+                        screen.show_all(&cv);
+                        break;
+                    }
                     // a setting of Appearance may have changed while another application was in front
                     if fp::refresh() {
                         notes.relay();
@@ -1422,18 +1497,18 @@ fn main() {
                     }
                     dirty = true;
                 }
-            } else if matches!(e.kind, device::TOUCH_DOWN | device::TOUCH_MOVE | device::TOUCH_UP) {
+            } else if active && matches!(e.kind, device::TOUCH_DOWN | device::TOUCH_MOVE | device::TOUCH_UP) {
                 notes.stamp = e.t_us;
                 dirty |= notes.touch(e.kind, e.x, e.y);
             } else if let Some(k) = keyboard::from_event(&e) {
-                if notes.typing {
+                if active && notes.typing {
                     notes.input(k);
                     dirty = true;
                 }
             }
             next = input.try_recv().ok();
         }
-        if dirty {
+        if dirty && active {
             let due = violet::frame::due();
             if !due.is_zero() {
                 pending = Some(due);
@@ -1514,6 +1589,67 @@ mod tests {
         let ages: Vec<i64> = notes.book.notes.iter().map(|n| (now - n.0 + 30) / 60).collect();
         assert_eq!(ages, [300, 2880, 8640]);
         assert_eq!(bars[1].day, when(now - 2 * 86400));
+    }
+
+    #[test]
+    fn item_identity_survives_clock_collisions_edits_and_restart() {
+        let _look = dressed(&[]);
+        let mut notes = fresh("identity");
+        assert_eq!(Book::read(&notes.base).unwrap().unwrap().notes, notes.book.notes);
+        let fixed = Duration::from_secs(1_700_000_000);
+        let first = notes.book.creation_id(fixed);
+        notes.book.notes.push((first, 1_700_000_000, "One".into()));
+        let second = notes.book.creation_id(fixed);
+        assert_ne!(first, second);
+        assert_eq!(when(first), when(1_700_000_000));
+        notes.book.notes.push((second, 1_700_000_000, "Two".into()));
+        notes.open(3);
+        notes.input(Key::Typed('!'));
+        let saved = Book::load(&notes.base).unwrap();
+        assert_eq!(saved.notes[3].0, first);
+        assert_eq!(saved.notes[3].2, "One!");
+        assert_eq!(saved.notes[4].0, second);
+    }
+
+    #[test]
+    fn restored_revision_wins_over_stale_edits_and_undo() {
+        let _look = dressed(&[]);
+        let mut notes = fresh("restore");
+        let mut snapshot = Book::load(&notes.base).unwrap();
+        notes.erase(0);
+        notes.open(1);
+        notes.input(Key::Typed('!'));
+        notes.reload().unwrap();
+        assert_eq!(notes.page, Page::Edit(1));
+        notes.let_go();
+        // The Settings writer publishes the saved contents under a fresh revision.
+        snapshot.revision = notes.book.revision;
+        snapshot.save(&notes.base).unwrap();
+        assert!(!notes.save(), "stale writes must not truncate the restored slot");
+        notes.reload().unwrap();
+        assert_eq!(notes.page, Page::List);
+        assert!(notes.pane.is_none() && notes.notice.is_none());
+        notes.undo();
+        assert_eq!(notes.book.notes, snapshot.notes);
+        assert_eq!(Book::load(&notes.base).unwrap().notes, snapshot.notes);
+    }
+
+    #[test]
+    fn out_of_space_or_torn_write_keeps_the_last_good_book() {
+        let _look = dressed(&[]);
+        let notes = fresh("torn");
+        let mut edit = Book::load(&notes.base).unwrap();
+        edit.notes.clear();
+        let error = edit.save_with(&notes.base, |_| Err(io::ErrorKind::StorageFull.into())).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(edit.revision, notes.book.revision);
+        assert_eq!(Book::load(&notes.base).unwrap().notes, notes.book.notes);
+        fs::write(format!("{}.0", notes.base), b"[2,[[1,2,").unwrap();
+        assert_eq!(Book::load(&notes.base).unwrap().notes, notes.book.notes);
+        edit.save(&notes.base).unwrap();
+        assert!(Book::load(&notes.base).unwrap().notes.is_empty(), "an empty book is not a first start");
+        edit.revision = u64::MAX;
+        assert!(edit.save(&notes.base).is_err());
     }
 
     /// handoff/screens/notes.json (Round 23): the head is pinned, the bars follow in the window.

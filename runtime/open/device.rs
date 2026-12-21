@@ -3375,6 +3375,7 @@ impl Runtime {
                 request(EXECUTE, OPEN, LAUNCHER);
                 String::from("ok\n")
             }
+            Some("history") => self.history_command(i, words),
             Some("multitouch") => {
                 let enable = match words.next() {
                     Some("1" | "on") if words.next().is_none() => true,

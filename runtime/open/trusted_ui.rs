@@ -54,6 +54,8 @@ use voice_header::VoiceUi;
 
 struct State {
     consent: sysui::Consent,
+    history: sysui::HistoryAuth,
+    discard_preview: bool,
     notes: sysui::Notes,
     /// Display's state word as it last answered (protocol.rs ST_*).
     word: u32,
@@ -137,6 +139,8 @@ fn st() -> &'static mut State {
     unsafe {
         (*core::ptr::addr_of_mut!(STATE)).get_or_insert_with(|| State {
             consent: sysui::Consent::default(),
+            history: sysui::HistoryAuth::Closed,
+            discard_preview: false,
             notes: sysui::Notes::default(),
             word: 0,
             shown: Mode::App,
@@ -265,6 +269,8 @@ pub fn note_word(w: u32) {
 pub fn screen_off() {
     let s = st();
     s.asleep = true;
+    s.history = sysui::HistoryAuth::Closed;
+    s.discard_preview = true;
     s.screen_share = None;
     s.screen_prompt = None;
     s.screen_denied = None;
@@ -779,6 +785,7 @@ impl Runtime {
             || covers()
             || told != s.told
             || now.wrapping_sub(s.synced_ns) >= sync_period;
+        let mut verified = false;
         if due {
             s.told = told;
             s.synced_ns = now;
@@ -796,10 +803,18 @@ impl Runtime {
             m.tail[7] = drop;
             let r = call(m);
             if r.op == OK {
+                verified = r.arg & EV_HISTORY_VERIFIED != 0;
                 self.ui_events(r.arg, u32::from_le_bytes([r.data[0], r.data[1], r.data[2], r.data[3]]), now);
             }
         }
         let (mode, was) = (Mode::from(st().word & SCREEN_MODE), st().shown);
+        let s = st();
+        let had_session = matches!(s.history, sysui::HistoryAuth::Verified { .. });
+        s.history.update(front, mode, verified, now);
+        if s.discard_preview || (had_session && !s.history.valid(front, now)) {
+            s.discard_preview = false;
+            let _ = self.fs.unlink(super::history_format::WINDOW, false);
+        }
         if mode != was {
             st().shown = mode;
             self.ui_switch(was, mode);
@@ -1242,6 +1257,15 @@ impl Runtime {
         }
     }
 
+    /// Time Machine is available only to the same foreground Settings PID
+    /// that raised Display’s passcode pad. Recheck at the point of use.
+    pub fn history_authorized(&self, i: usize) -> bool {
+        let c = self.caller(i);
+        c.settings && c.front && !c.usb && !c.locked && !st().asleep && opened()
+            && st().word & ST_PIN_SET != 0
+            && self.apps[i].as_ref().is_some_and(|a| st().history.valid(a.pid, sys::now_ns()))
+    }
+
     /// The trusted UI's check of a /dev/violet/sys command, before it runs.
     pub fn ui_may(&self, i: usize, line: &str) -> Result<(), &'static str> {
         let mut w = line.split_whitespace();
@@ -1279,6 +1303,8 @@ impl Runtime {
     /// "passcode" (set=0|1 busy=0|1), "passcode set", "passcode off" (Settings
     /// in front; Display's keypad asks for the digits), "lock", "consent
     /// CAP" (allow, deny or pending), "notify TEXT", "notifications" (Home),
+    /// "passcode history" (open the Time Machine pad), "passcode verified"
+    /// (check its grant), "passcode forget" (close the session),
     /// "usb" (on=0|1 busy=0|1 here=0|1 wait=SECONDS until a touch is a hand's), "usb on" (Settings: Display asks), "usb off".
     pub fn ui_sys(&mut self, i: usize, verb: &str, line: &str) -> String {
         let mut words = line.split_whitespace().skip(1);
@@ -1287,6 +1313,27 @@ impl Runtime {
             ("passcode", None) => {
                 let w = st().word;
                 String::from(if w & ST_PIN_SET != 0 { "set=1" } else { "set=0" }) + if w & ST_ENTRY != 0 { " busy=1\n" } else { " busy=0\n" }
+            }
+            ("passcode", Some("history")) => {
+                st().history = sysui::HistoryAuth::Closed;
+                let _ = self.fs.unlink(super::history_format::WINDOW, false);
+                if st().asleep || !opened() || st().word & ST_PIN_SET == 0 {
+                    return ok(false);
+                }
+                let Some(pid) = self.apps[i].as_ref().map(|a| a.pid) else { return ok(false) };
+                let r = call(Message::new(EXECUTE, SCREEN_HISTORY, 0));
+                if r.op == OK && r.value & ST_ENTRY != 0 {
+                    st().history = sysui::HistoryAuth::Asking(pid);
+                    ok(true)
+                } else {
+                    ok(false)
+                }
+            }
+            ("passcode", Some("verified")) => ok(self.history_authorized(i)),
+            ("passcode", Some("forget")) => {
+                st().history = sysui::HistoryAuth::Closed;
+                let _ = self.fs.unlink(super::history_format::WINDOW, false);
+                ok(true)
             }
             ("passcode", Some(what @ ("set" | "off"))) => {
                 // A salt for the new passcode and one for the key block's

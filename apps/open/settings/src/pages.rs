@@ -11,6 +11,7 @@ pub enum Section {
     Bluetooth,
     Updates,
     Fingerprint,
+    History,
 }
 
 #[derive(Clone, PartialEq, Debug)]

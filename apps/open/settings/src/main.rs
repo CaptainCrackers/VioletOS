@@ -12,6 +12,10 @@ mod fetch;
 mod nettest;
 mod updates;
 mod studio;
+mod history;
+mod history_diff;
+#[path = "../../../../runtime/open/history_format.rs"]
+mod history_format;
 
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
@@ -39,6 +43,7 @@ fn new_code() -> String {
 fn requested_section() -> Option<(Section, bool)> {
     let asked = violet::sys("get ui.settings");
     let res = match asked.trim() {
+        "history" => (Section::History, false),
         "wifi" => (Section::Wifi, false),
         "fingerprint" => (Section::Fingerprint, false),
         "updates" => (Section::Updates, false),
@@ -119,6 +124,7 @@ struct App {
     bt: bluetooth::App,
     updates: updates::App,
     fp: fingerprint::App,
+    history: history::History,
     code: String,
     relay_on: bool,
     /// The system's keypad was asked to set or remove the passcode: what it was before.
@@ -145,11 +151,13 @@ impl App {
 
     fn go(&mut self, section: Section) {
         println!("settings: {:?}", section);
+        if self.section==Section::History && section!=Section::History {self.history.close();}
         self.section = section;
         if section == Section::Menu {
             self.menu.reset();
         }
         self.refresh();
+        if section == Section::History { self.history.enter(self.status.passcode); }
         if section == Section::Wifi {
             self.wifi.enter();
         }
@@ -425,6 +433,7 @@ impl App {
             Section::Wifi => self.wifi.at_top(),
             Section::Bluetooth => self.bt.at_top(),
             Section::Updates => self.updates.at_top(),
+            Section::History => self.history.at_top(),
             Section::Fingerprint => self.fp.at_top(),
         }
     }
@@ -437,6 +446,7 @@ impl App {
             Section::Wifi => self.wifi.draw(cv, fonts),
             Section::Bluetooth => self.bt.draw(cv, fonts),
             Section::Updates => self.updates.draw(cv, fonts),
+            Section::History => self.history.draw(cv),
             Section::Fingerprint => self.fp.draw(cv, fonts),
         }
     }
@@ -457,6 +467,7 @@ impl App {
             Section::Wifi => self.wifi.cancel_touch(),
             Section::Bluetooth => self.bt.pressed = None,
             Section::Updates => self.updates.cancel_touch(),
+            Section::History => self.history.cancel(),
             Section::Fingerprint => self.fp.cancel_touch(),
         }
     }
@@ -499,6 +510,9 @@ impl App {
                 if self.bt.exit {
                     self.go(Section::Menu);
                 }
+            }
+            Section::History => {
+                if self.history.touch(kind, x, y, self.menu.stamp) {self.go(Section::Menu);}
             }
             Section::Fingerprint => {
                 self.fp.touch(kind, x, y);
@@ -746,6 +760,7 @@ fn main() {
         bt: bluetooth::App::new(),
         updates: updates::App::new(),
         fp: fingerprint::App::new(),
+        history: history::History::new(),
         code,
         relay_on,
         passcode_asked: None,
@@ -770,6 +785,7 @@ fn main() {
             Section::Wifi => app.wifi.draw(c, &fonts),
             Section::Bluetooth => app.bt.draw(c, &fonts),
             Section::Updates => app.updates.draw(c, &fonts),
+            Section::History => app.history.draw(c),
             Section::Fingerprint => app.fp.draw(c, &fonts),
         }
     };
@@ -809,6 +825,7 @@ fn main() {
                 // a page of Settings arrives from the right and leaves to the right
                 app.menu.take_slide().filter(|_| app.section == Section::Menu)
             };
+            let asked = if violet::faceplate::look::look().is("reduce","on") {slide=None; None} else {asked};
             match (asked, slide.as_mut()) {
                 // the page that is arriving is sent back: it turns where it is
                 (Some(false), Some(s)) if s.on_top => {
@@ -892,6 +909,7 @@ fn main() {
             // a key on its way down or back
             Section::Wifi => app.wifi.moving(),
             Section::Updates => app.updates.moving(),
+            Section::History => app.history.moving(),
             Section::Fingerprint => app.fp.moving(),
         };
         if moving {
@@ -899,7 +917,7 @@ fn main() {
             dirty = true;
             others = true;
         }
-        let animating = (app.section == Section::Wifi && app.wifi.animating())
+        let animating = (app.section==Section::History && !behind) || (app.section == Section::Wifi && app.wifi.animating())
             || app.section == Section::Bluetooth
             || (app.section == Section::Updates && app.updates.animating())
             || (app.section == Section::Fingerprint && app.fp.animating());
@@ -932,6 +950,7 @@ fn main() {
         while let Some(e) = next {
             if e.kind == violet::device::LIFECYCLE && e.value == violet::device::FOCUS_LOST {
                 behind = true;
+                if app.section==Section::History { app.history.blur(); dirty=true; slide=None; }
                 if app.section == Section::Fingerprint {
                     app.fp.set_behind(true, app.status.passcode);
                 }
@@ -1000,7 +1019,9 @@ fn main() {
             }
             next = events.try_recv().ok();
         }
-        if app.section == Section::Updates {
+        if app.section == Section::History {
+            if !behind { dirty |= app.history.tick(); }
+        } else if app.section == Section::Updates {
             // The download runs in its own thread; follow its progress.
             dirty = true;
             if !behind {
@@ -1047,6 +1068,7 @@ mod swipe_back {
             bt: bluetooth::App::new(),
             updates: updates::App::new(),
             fp: fingerprint::App::new(),
+        history: history::History::new(),
             code: "3FA94C0B17DE".into(),
             relay_on: false,
             passcode_asked: None,
