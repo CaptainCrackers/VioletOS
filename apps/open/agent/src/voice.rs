@@ -173,7 +173,7 @@ impl Route {
     /// From the system's `status` answer ("... volume=8 headphones=0 ...").
     pub fn parse(status: &str) -> Option<Route> {
         let field = |k: &str| status.split_whitespace().find_map(|w| w.strip_prefix(k)?.strip_prefix('=')?.parse::<i32>().ok());
-        if field("headphones") == Some(1) {
+        if field("headphones") == Some(1) || field("bluetooth") == Some(1) {
             return Some(Route::Headphones);
         }
         let v = field("volume")?;
@@ -575,8 +575,16 @@ pub fn speaker(input: Receiver<Speech>, played: Sender<Played>, level: Arc<Atomi
                         out = open_audio();
                     }
                     if let Some(f) = out.as_mut() {
-                        if f.write_all(&upsample(&part, &mut last)).is_err() {
+                        if let Err(err) = f.write_all(&upsample(&part, &mut last)) {
                             out = None;
+                            // A lost private output interrupts this descriptor.
+                            // Reopening it for the next chunk would continue
+                            // the same reply on the speaker without a resume.
+                            if err.kind() == std::io::ErrorKind::BrokenPipe {
+                                paused = true;
+                                last = 0;
+                                break;
+                            }
                         }
                     }
                     let dur = Duration::from_micros(n as u64 * 1_000_000 / RATE as u64);
@@ -873,6 +881,7 @@ mod tests {
     fn route_from_status() {
         assert_eq!(Route::parse("battery=80 volume=8 headphones=0 focused=1"), Some(Route::Speaker(8)));
         assert_eq!(Route::parse("battery=80 volume=8 headphones=1"), Some(Route::Headphones));
+        assert_eq!(Route::parse("volume=8 headphones=0 bluetooth=1"), Some(Route::Headphones));
         assert_eq!(Route::parse("battery=80 volume=-1 headphones=0"), None);
         assert_eq!(Route::parse(""), None);
     }

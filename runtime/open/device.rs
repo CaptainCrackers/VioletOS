@@ -4365,6 +4365,8 @@ impl Runtime {
         push_kv_i(&mut s, " volume=", if volume.op == OK { i64::from(volume.value as i32) } else { -1 });
         push_kv_list(&mut s, &[
             (" headphones=", (volume.op == OK && volume.arg & AUDIO_HEADPHONES != 0) as u64),
+            #[cfg(target_arch = "aarch64")]
+            (" bluetooth=", (volume.op == OK && volume.arg & AUDIO_BLUETOOTH != 0) as u64),
             (" focused=", (self.focused && self.foreground == Some(i)) as u64),
             (" listening=", self.background_listener().is_some() as u64),
             (" paired=", self.agent_paired() as u64),
