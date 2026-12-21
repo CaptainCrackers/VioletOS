@@ -1,0 +1,5 @@
+# The host viewer and guest root-key support. The stock guest runs in QEMU.
+Pillow>=11,<13
+cryptography>=44,<51
+sounddevice>=0.5,<0.6
+aec-audio-processing==1.0.1
