@@ -511,6 +511,23 @@ def cmd_ctl(args: argparse.Namespace) -> int:
     if sub == "hard-reset":
         print(json.dumps(_ctl_json(sock_path, "POST", "/v1/hard-reset", {}, auth_token=auth_token), indent=2))
         return 0
+    if sub == "volume-key":
+        if not 0 <= args.hold_ms <= 10000:
+            raise SystemExit("--hold-ms must be between 0 and 10000")
+        def send(action):
+            return _ctl_json(sock_path, "POST", "/v1/input/key",
+                             {"code": 1 if args.direction == "up" else 2, "action": action},
+                             auth_token=auth_token)
+        if args.hold_ms:
+            try:
+                send(1)
+                time.sleep(args.hold_ms / 1000)
+            finally:
+                result = send(0)
+        else:
+            result = send(2)
+        print(json.dumps(result, indent=2))
+        return 0
     if sub == "power-key":
         print(
             json.dumps(
@@ -862,6 +879,9 @@ def build_parser() -> argparse.ArgumentParser:
     c_reboot.add_argument("--accel", choices=("auto", "hvf", "tcg"), help="Override emulator accelerator policy")
     csp.add_parser("hard-reset")
 
+    c_vol = csp.add_parser("volume-key", help="Press the guest volume rocker")
+    c_vol.add_argument("direction", choices=("up", "down"))
+    c_vol.add_argument("--hold-ms", type=int, default=0)
     c_pkey = csp.add_parser("power-key")
     c_pkey.add_argument("--hold-ms", type=int, default=120)
     csp.add_parser("wake")

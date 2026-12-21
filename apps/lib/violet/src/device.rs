@@ -198,6 +198,8 @@ pub const POINTER: u16 = 9;
 pub const MT_DOWN: u16 = 10;
 pub const MT_MOVE: u16 = 11;
 pub const MT_UP: u16 = 12;
+/// System output level changed while in front. Value is the confirmed step, 0..=15.
+pub const VOLUME_CHANGED: u16 = 13;
 /// KEY_DOWN codes of a Bluetooth keyboard: KEY_HID | its HID usage.
 pub const KEY_HID: u16 = 0x100;
 pub const KEY_ENTER: u16 = KEY_HID | 0x28;

@@ -161,6 +161,13 @@ impl Board for Hardware {
         // Taken and cleared in one exclusive access: a line the host sets
         // between a read and a separate clear would be lost.
         let mut events = take(13);
+        // The viewer reports a button twice: as a held key for the Open
+        // Runtime and as a wake IRQ. While awake, let the key handler finish
+        // its press/hold decision instead of blanking the panel on key-down.
+        // Preserve IRQ-only requests and wakes from either kind of sleep.
+        if get(17) != 0 && get(8) & 1 == 0 && get(12) == 0 && get(1) == 0 {
+            events &= !crate::process::policy::WAKE_KEY;
+        }
         // A process ended the suspend itself: the timekeeper says why.
         if get(12) == 1 && unsafe { crate::process::timekeeper_live() != 0 && timekeeper_state() & TK_FROZEN == 0 } {
             // Whatever it gave as the reason, the suspend is over: say so.

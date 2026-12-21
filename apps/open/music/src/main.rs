@@ -748,6 +748,12 @@ fn main() {
         };
         while let Some(e) = first_ev.take().or_else(|| events.try_recv().ok()) {
             touched = true;
+            if e.kind == violet::device::VOLUME_CHANGED {
+                let level = e.value.clamp(0, 15) as u32;
+                dirty |= volume != level;
+                volume = level;
+                continue;
+            }
             if e.focus_gained() {
                 focused = true;
                 volume = read_volume();

@@ -401,6 +401,12 @@ pub const AUDIO_COMPONENT: u32 = 22;
 /// Runtime's capability slot for the Audio endpoint.
 pub const AUDIO_SLOT: u32 = 2;
 pub const VOLUME_MAX: u32 = 15;
+/// Physical and emulated keys share a hold cadence. A VOLUME reply also
+/// carries in tail[0..4] a little-endian hardware step counter (including
+/// attempts past an end), in tail[4] the held keys and in tail[5] the last
+/// step direction. Bit 0 is up, bit 1 down. The level/flags ABI is unchanged.
+pub const VOLUME_DELAY_MS: u32 = 300;
+pub const VOLUME_REPEAT_MS: u32 = 48;
 /// EXECUTE VOLUME values beside an absolute level 0..=VOLUME_MAX.
 pub const VOLUME_UP: u32 = 0x100;
 pub const VOLUME_DOWN: u32 = 0x101;

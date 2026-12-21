@@ -1585,6 +1585,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
         ("power_policy", "services/power/policy.rs", "build/tests/power_policy", [], [], None, 15),
         ("power_motor", "services/power/motor.rs", "build/tests/power_motor", [], [], None, 15),
         ("haptic_host", "runtime/open/haptic.rs", "build/tests/haptic_host", [], [], None, 15),
+        ("volume_host", "runtime/open/tests/volume_host.rs", "build/tests/volume_host", [], [], None, 15),
         ("motion_draw", "runtime/open/motion_draw.rs", "build/tests/motion_draw", [], [], None, 15),
         ("intf_beam", "targets/moto-g-play-2024/test_intf_beam.rs", "build/tests/intf_beam", [], [], None, 15),
         ("powerctl_host", "runtime/open/tests/powerctl_host.rs", "build/tests/powerctl_host", ["-A", "dead_code"], [], None, 15),

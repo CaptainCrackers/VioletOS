@@ -28,6 +28,7 @@ pub mod flip;
 mod app_motion;
 /// One frame of an app's movement, drawn (device.rs `render_motion`).
 mod motion_draw;
+mod volume_hud;
 pub mod haptic;
 mod location;
 pub mod frames;
@@ -2795,6 +2796,7 @@ impl Runtime {
             self.gesture_tick(now);
             self.beam.tick();
             self.motion_tick(sys::now_ns());
+            self.volume_tick(sys::now_ns());
             self.warm_tick(now);
             self.flush_presents();
             self.location.tick(self.foreground.filter(|_| self.focused && !trusted_ui::covers()), now);

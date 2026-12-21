@@ -961,6 +961,9 @@ fn main() {
                     }
                 }
                 dirty = true;
+            } else if e.kind == violet::device::VOLUME_CHANGED {
+                app.status.volume = e.value.clamp(0, 15);
+                dirty = true;
             } else if matches!(e.kind, TOUCH_DOWN | TOUCH_MOVE | TOUCH_UP) {
                 app.menu.stamp = e.t_us;
                 let now = Instant::now();

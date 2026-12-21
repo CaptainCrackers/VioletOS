@@ -42,8 +42,6 @@ const SNAPSHOT: *mut u32 = 0x0932_0000 as *mut u32;
 const SNAPSHOT_MAGIC: u32 = 0x3154_5341; // "AST1"
 // Volume buttons: one step per press, then repeats while held.
 const DEBOUNCE_MS: u32 = 20;
-const REPEAT_DELAY_MS: u32 = 500;
-const REPEAT_MS: u32 = 150;
 const JACK_DEBOUNCE_MS: u32 = 100;
 const CHUNK: usize = 96;
 /// The recording lives in 128 KiB of private RAM the supervisor maps for Audio.
@@ -96,7 +94,7 @@ impl Button {
         }
         if self.raw && !self.pressed {
             self.pressed = true;
-            self.next_repeat = now.wrapping_add(REPEAT_DELAY_MS * ms);
+            self.next_repeat = now.wrapping_add(VOLUME_DELAY_MS * ms);
             return true;
         }
         if !self.raw {
@@ -104,7 +102,7 @@ impl Button {
             return false;
         }
         if (now.wrapping_sub(self.next_repeat) as i32) >= 0 {
-            self.next_repeat = now.wrapping_add(REPEAT_MS * ms);
+            self.next_repeat = now.wrapping_add(VOLUME_REPEAT_MS * ms);
             return true;
         }
         false
@@ -131,6 +129,8 @@ struct Audio {
     jack_since: u32,
     up: Button,
     down: Button,
+    key_steps: u32,
+    last_key: u8,
     voice: Option<Source>,
     sound: u32,
     serial: u32,
@@ -170,6 +170,9 @@ impl Audio {
     fn volume(&self) -> Message {
         let mut r = Message::result(self.level);
         r.arg = self.flags();
+        r.tail[..4].copy_from_slice(&self.key_steps.to_le_bytes());
+        r.tail[4] = self.up.pressed as u8 | ((self.down.pressed as u8) << 1);
+        r.tail[5] = self.last_key;
         let mut text = *b"SPEAKER VOLUME 00   ";
         if self.headphones {
             text = *b"HEADPHONE VOLUME 00 ";
@@ -441,6 +444,10 @@ impl Audio {
         // Pressing both buttons together changes nothing.
         let up = self.up.update(input.up && !input.down, now, ms);
         let down = self.down.update(input.down && !input.up, now, ms);
+        if up || down {
+            self.key_steps = self.key_steps.wrapping_add(1);
+            self.last_key = if up { 1 } else { 2 };
+        }
         if up {
             self.set_level(self.level + 1);
         }
@@ -559,6 +566,8 @@ pub fn run() -> ! {
         jack_since: 0,
         up: Button { raw: input.up, pressed: input.up, ..Button::default() },
         down: Button { raw: input.down, pressed: input.down, ..Button::default() },
+        key_steps: 0,
+        last_key: 0,
         voice: None,
         sound: 0,
         serial: 0,

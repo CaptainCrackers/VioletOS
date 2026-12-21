@@ -3,6 +3,7 @@
 //! a line-oriented system control file. Also the app list ("shell") the Open
 //! Runtime draws when no app is in front.
 use super::abi::*;
+use super::volume_hud::{self, Action as VolumeAction};
 use super::policy::Cap;
 use super::sys::{self, PAGE};
 use super::vma::Va;
@@ -792,6 +793,7 @@ struct PendingOpen {
 
 #[derive(Default)]
 pub struct Shell {
+    pub(super) volume: volume_hud::Hud,
     motion: Option<super::app_motion::Motion>,
     /// Dirty-rect state for the previous motion frame when Home behind it is static.
     motion_dirty: Option<MotionDirty>,
@@ -1582,6 +1584,11 @@ impl Runtime {
     /// agent's screen goes back to 1; an app holding it gets its lift where the finger was last
     /// (there is no cancel event yet).
     pub(super) fn touch_lost(&mut self, why: &str) {
+        if self.shell.volume.captured() {
+            self.shell.volume.touch(0, 0, false, false, sys::now_ns());
+            self.shell.held = false;
+            return;
+        }
         if !self.shell.armed {
             // (a finger waited out since coming to the front: it is off the glass now)
             self.shell.armed = true;
@@ -2375,6 +2382,7 @@ impl Runtime {
 
     /// Deliver multi-touch slot changes (`EVENT_TOUCH_SLOT_*`) to an opted-in foreground app.
     pub fn touch_slots(&mut self, slots: &[super::touch::MultiSlot], now: u64) {
+        if self.shell.volume.captured() { return; }
         let active_count = slots.iter().filter(|s| s.down).count() as i32;
         if active_count > 0 {
             self.last_touch_ns = now;
@@ -2473,6 +2481,16 @@ impl Runtime {
             self.shell.held = down;
             return;
         };
+        if self.shell.volume.captured() || (!self.shell.held && down && self.audio && self.app_shown()
+            && self.focused && !super::trusted_ui::covers())
+        {
+            let (captured, action) = self.shell.volume.touch(x, y, down, cfg!(qemu_board), now);
+            if captured {
+                self.shell.held = down;
+                if let Some(action) = action { self.change_volume(action, now); }
+                return;
+            }
+        }
         if self.home_contact(i, x, y, down, now) { return; }
         // Holding the top edge for a second returns to the app list.
         if down && !self.shell.held {
@@ -2572,6 +2590,11 @@ impl Runtime {
         // a finger the system holds in the edge strip (undecided, or holding a window) whose
         // movement ends here: the rest of its contact is no one's until it lifts (never a move
         // without its press on the next app)
+        if self.shell.volume.captured() {
+            self.shell.volume.touch(0, 0, false, false, now);
+            self.shell.held = false;
+            self.shell.swallow = true;
+        }
         let edge_held = self.shell.held && self.shell.motion.is_some_and(|m| m.has_contact());
         if !keep {
             self.shell.motion = None;
@@ -2783,8 +2806,28 @@ impl Runtime {
                     dst += n;
                 }
             }
+            // Composite over the app copy, never in its shared buffers. Even a
+            // one-row partial present gets the same ink as a full redraw.
+            let hud = self.shell.volume.frame;
+            if hud.visible() {
+                for [l, t, r, b] in [volume_hud::METER, volume_hud::POWER] {
+                    let (left, right) = (l.max(x0), r.min(x1));
+                    if right <= left { continue; }
+                    for y in t.max(y0)..b.min(y1) {
+                        // SAFETY: target() granted this clipped, freshly copied
+                        // part of the back surface until scanout::show().
+                        let row = unsafe {
+                            core::slice::from_raw_parts_mut(
+                                (fb + y as usize * STRIDE + left as usize * 4) as *mut u32,
+                                (right - left) as usize,
+                            )
+                        };
+                        hud.paint(row, left, y);
+                    }
+                }
+            }
             super::scanout::wrote(x0, y0, x1, y1);
-            if x0 == 0 && y0 == 0 && x1 == WIDTH as u32 && y1 == HEIGHT as u32 {
+            if !hud.visible() && x0 == 0 && y0 == 0 && x1 == WIDTH as u32 && y1 == HEIGHT as u32 {
                 super::scanout::mark_clean_current(pid, s.presents, s.shown);
             }
             s.copy = None;
@@ -2817,6 +2860,90 @@ impl Runtime {
         // The present's cost: the copies to the surface and Display's composition.
         self.frames.presented(start.saturating_sub(copied), end, ((x1 - x0) * (y1 - y0)) as u64);
         true
+    }
+
+    fn volume_reply(&mut self, reply: Message, local: Option<VolumeAction>, now: u64) {
+        if reply.op != OK { return; }
+        if self.shell.volume.level().is_some_and(|old| old != reply.value) {
+            if let Some(i) = self.foreground {
+                self.event(i, InputEvent {
+                    timestamp_us: now / 1000, kind: EVENT_VOLUME_CHANGED, code: 0,
+                    x: 0, y: 0, value: reply.value as i32,
+                });
+            }
+        }
+        if let Some(kind) = self.shell.volume.observe(reply.value, reply.tail, local, now) {
+            if self.setting("fp.haptics").as_deref() != Some("off") {
+                #[cfg(all(qemu_board, target_arch = "aarch64"))]
+                self.publish_volume_feedback(kind == "commit");
+                #[cfg(not(qemu_board))]
+                super::haptic::play(kind);
+            }
+        }
+    }
+
+    fn change_volume(&mut self, action: VolumeAction, now: u64) {
+        let value = match action {
+            VolumeAction::Step(1) => VOLUME_UP,
+            VolumeAction::Step(_) => VOLUME_DOWN,
+            VolumeAction::Set(value) => value,
+        };
+        let reply = request(EXECUTE, VOLUME, value);
+        self.volume_reply(reply, Some(action), now);
+    }
+
+    #[cfg(all(qemu_board, target_arch = "aarch64"))]
+    pub(super) fn volume_key(&mut self, dir: i8, action: u32) -> Option<u32> {
+        if !self.focused || !self.audio || self.power.asleep { return None; }
+        let now = sys::now_ns();
+        if let Some(cmd) = self.shell.volume.key(dir, action, now) {
+            self.change_volume(cmd, now);
+        }
+        self.shell.volume.level()
+    }
+
+    pub(super) fn volume_tick(&mut self, now: u64) {
+        if !self.focused || !self.audio || self.power.asleep || super::trusted_ui::covers() {
+            if self.shell.volume.captured() {
+                self.shell.swallow = true;
+                self.shell.held = false;
+            }
+            self.shell.volume = Default::default();
+            return;
+        }
+        if let Some(cmd) = self.shell.volume.repeating(now) {
+            self.change_volume(cmd, now);
+        }
+        // Audio publishes the debounced buttons alongside its level, including
+        // presses at a limit. No extra IPC to the hardware service on this read.
+        if now >= self.shell.volume.next_poll {
+            self.shell.volume.next_poll = now + 16_000_000;
+            self.volume_reply(request(GET, VOLUME, 0), None, now);
+        }
+        if now < self.shell.volume.next_frame { return; }
+        let old = self.shell.volume.frame;
+        if !old.visible() && self.shell.volume.starting(now) {
+            self.shell.volume.reduce = self.setting("fp.reduce").as_deref() == Some("on");
+        }
+        let new = self.shell.volume.advance(now);
+        if new == old || (!old.visible() && !new.visible()) || !self.app_shown() { return; }
+        let Some(i) = self.foreground else { return; };
+        let Some(s) = self.apps[i].as_mut().and_then(|a| a.surface.as_mut()) else { return; };
+        if !s.has_frame { return; }
+        // Include the former bounds on exit to restore the underlying pixels.
+        // Queue damage without claiming the app submitted a new frame.
+        for (dirty, r) in [
+            (old.meter() || new.meter(), volume_hud::METER),
+            (old.power() || new.power(), volume_hud::POWER),
+        ] {
+            if !dirty { continue; }
+            let union = |p: [u32; 4]| [p[0].min(r[0]), p[1].min(r[1]), p[2].max(r[2]), p[3].max(r[3])];
+            s.copy = Some(s.copy.map_or(r, union));
+            s.pending = Some(match s.pending {
+                Some((p, since, took)) => (union(p), since, took),
+                None => (r, now, 0),
+            });
+        }
     }
 
     /// Presents waiting for the panel to move on.

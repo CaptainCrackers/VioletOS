@@ -318,6 +318,11 @@ mod imp {
             true
         }
 
+        pub(crate) fn publish_volume_feedback(&self, boundary: bool) {
+            let addr = G2H_HDR_VA + G2H_OFF_VOLUME_FEEDBACK;
+            rw_w32(addr, (rw_u32(addr).wrapping_add(2) & !1) | u32::from(boundary));
+        }
+
         fn shm_publish_telemetry(&mut self, now_ns: u64, force: bool) {
             if rw_u32(G2H_HDR_VA + G2H_OFF_MAGIC) != VSHM_MAGIC {
                 return;
@@ -525,6 +530,16 @@ mod imp {
                     let Some(fg) = self.foreground.or(self.home) else {
                         return (-19, 0, 0, format_err_json("no_foreground_app"));
                     };
+                    // Violet ABI rocker codes and keyboard HID volume usages.
+                    // Keep the level in the guest. Host playback gain is independent.
+                    if matches!(keycode, KEY_VOL_UP | KEY_VOL_DOWN | 0x180 | 0x181) {
+                        if action > 2 { return (-22, 0, 0, format_err_json("bad_action")); }
+                        let dir = if matches!(keycode, KEY_VOL_UP | 0x180) { 1 } else { -1 };
+                        let Some(level) = self.volume_key(dir, action) else {
+                            return (-19, 0, 0, format_err_json("no_audio"));
+                        };
+                        return (0, level, action, alloc::format!("{{\"ok\":true,\"volume\":{level}}}").into_bytes());
+                    }
                     let now_us = sys::now_ns() / 1000;
                     if action == 1 || action == 2 {
                         self.event(fg, InputEvent { timestamp_us: now_us, kind: EVENT_KEY_DOWN, code: keycode, x: 0, y: 0, value: 1 });

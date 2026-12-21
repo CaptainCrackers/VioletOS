@@ -122,6 +122,9 @@ pub const G2H_OFF_LOG_HEAD: usize = 0x28;
 pub const G2H_OFF_LAST_TOUCH_SEQ: usize = 0x30;
 pub const G2H_OFF_LARGE_RESP_SEQ: usize = 0x34;
 pub const G2H_OFF_LAST_TOUCH_NS: usize = 0x38;
+/// Optional volume haptic. One aligned word, [31:1] sequence, [0] end stop.
+/// Readers attach at the current sequence so old pulses never replay.
+pub const G2H_OFF_VOLUME_FEEDBACK: usize = 0x40;
 
 // G2H Live Telemetry Block (seqlock-guarded at 0x80..0xe0)
 pub const TELEM_OFF_SEQ: usize = 0x80;
