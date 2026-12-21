@@ -69,6 +69,7 @@ final class ExternalWorkspace: ObservableObject {
     @Published private(set) var status = ""
     @Published private(set) var failed = false
     @Published private(set) var ready = false
+    @Published private(set) var feedback = ""
     private var preparing = false
 
     private init() {
@@ -116,109 +117,66 @@ final class ExternalWorkspace: ObservableObject {
     func reveal() { NSWorkspace.shared.activateFileViewerSelecting([checkout.folder]) }
 
     // Copying the setup never navigates away, changes a chat preference or requires a checkout.
-    func handoff(_ agent: CodingAgent) -> AgentDraft.Outcome {
+    func previewHandoff(_ agent: CodingAgent) -> AgentDraft.Outcome {
         do {
-            try AgentSkill.stage(support: support, explicitProfile: AgentIsolation.requestedSupportDirectory != nil)
+            try AgentSkill.stagePreview(support: support, explicitProfile: AgentIsolation.requestedSupportDirectory != nil)
         } catch {
             return .saveFailed
         }
-        return AgentDraft.share(agent, text: AgentSkill.prompt(support: support, checkout: checkout.folder))
+        let prompt = AgentSkill.previewPrompt(support: support, checkout: checkout.folder)
+        return AgentDraft.share(agent, text: prompt) ? .copied(agent) : .copyFailed
     }
-}
 
-/// Sidebar and compact Preview share a single-click copy action. Keep the result local to this presentation.
-struct AgentSetupButton<Label: View>: View {
-    var showEmulator: (() -> Void)? = nil
-    @ViewBuilder var label: Label
-    @State private var presented = false
-    @State private var result: AgentDraft.Outcome?
+    func clearFeedback() { feedback = "" }
 
-    var body: some View {
-        Button {
-            result = ExternalWorkspace.shared.handoff(.other)
-            presented = true
-        } label: { label }
-        .help("Copy a setup prompt for Codex, Claude Code, or another coding agent")
-        .accessibilityHint("Copies a prompt to connect your coding agent to Violet’s emulator")
-        .popover(isPresented: $presented, arrowEdge: showEmulator == nil ? .top : .trailing) {
-            VStack(alignment: .leading, spacing: 16) {
-                AgentHandoffButtons(result: $result)
-                if let showEmulator {
-                    Button {
-                        presented = false
-                        showEmulator()
-                    } label: {
-                        SwiftUI.Label("Show emulator only", systemImage: "iphone")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(Pill(kind: .dark, height: 36))
-                    .accessibilityIdentifier("handoff.emulator")
-                }
-            }
-            .frame(width: 288)
-            .padding(20)
-            .background(Violet.raised)
+    func handoff(_ agent: CodingAgent) {
+        do {
+            try AgentSkill.stage(support: support)
+        } catch {
+            feedback = "Couldn’t save the skill. Check disk space."
+            return
         }
+        let prompt = AgentSkill.prompt(support: support, checkout: checkout.folder)
+        let copied = AgentDraft.share(agent, text: prompt)
+        feedback = agent.feedback(copied: copied)
     }
 }
 
 struct AgentHandoffButtons: View {
-    @Binding var result: AgentDraft.Outcome?
-    private let installed = CodingAgent.installed
-    var onboarding = false
-
-    private var copyTitle: String {
-        guard let result else { return "Copy setup prompt" }
-        return result.copied ? "Copy again" : "Try again"
-    }
+    @ObservedObject private var workspace = ExternalWorkspace.shared
 
     var body: some View {
-        VStack(alignment: onboarding ? .center : .leading, spacing: 12) {
-            VStack(alignment: onboarding ? .center : .leading, spacing: 8) {
-                if let result {
-                    Label(result.title, systemImage: result.copied ? "checkmark.circle.fill" : "exclamationmark.circle")
-                        .font(Violet.text(15).weight(.semibold))
-                        .foregroundStyle(result.copied ? Violet.ink : Violet.problemInk)
-                        .accessibilityIdentifier("handoff.feedback")
-                }
-                Text(result?.instructions ?? "Copy the prompt and send it in your coding agent. Choose Open emulator to use Violet alongside it.")
-                    .font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
-                    .multilineTextAlignment(onboarding ? .center : .leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("handoff.instructions")
-            }
-            Button {
-                result = ExternalWorkspace.shared.handoff(.other)
-            } label: {
-                Label(copyTitle, systemImage: "doc.on.doc")
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(Pill(kind: onboarding ? .dark : .plain, height: onboarding ? 40 : 34))
-            .accessibilityIdentifier("handoff.other")
-            if !installed.isEmpty {
-                HStack(spacing: 8) {
-                    ForEach(installed, id: \.self) { agent in
-                        Button {
-                            result = ExternalWorkspace.shared.handoff(agent)
-                        } label: {
-                            HStack(spacing: 6) {
-                                mark(agent).frame(width: 16, height: 16).accessibilityHidden(true)
-                                Text(agent.rawValue)
-                                Image(systemName: "arrow.up.right").font(.system(size: 10, weight: .medium))
-                            }
-                            .frame(maxWidth: .infinity)
+        VStack(spacing: 10) {
+            Text("Choose an agent to copy the setup prompt.\nNo prompt? Paste in a new chat with ⌘V.")
+                .font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("handoff.instructions")
+                .padding(.bottom, 10)
+            ForEach(CodingAgent.allCases, id: \.self) { agent in
+                Button {
+                    workspace.handoff(agent)
+                } label: {
+                    HStack(spacing: 8) {
+                        if agent != .other {
+                            Self.mark(agent).frame(width: 21, height: 21).accessibilityHidden(true)
                         }
-                        .buttonStyle(Pill(height: 34))
-                        .accessibilityLabel("Open in " + agent.rawValue)
-                        .help("Copy the prompt and open a draft in " + agent.rawValue)
-                        .accessibilityIdentifier("handoff." + agent.rawValue.lowercased())
+                        Text(agent.rawValue)
                     }
+                    .frame(width: 112)
                 }
+                .buttonStyle(Pill(kind: .dark, height: 44))
+                .accessibilityIdentifier("handoff." + agent.rawValue.lowercased())
             }
+            Text(workspace.feedback.isEmpty ? " " : workspace.feedback)
+                .font(Violet.text(13)).foregroundStyle(Violet.inkSoft)
+                .multilineTextAlignment(.center)
+                .accessibilityIdentifier("handoff.feedback")
         }
+        .onAppear { workspace.clearFeedback() }
     }
 
-    private func mark(_ agent: CodingAgent) -> some View {
+    fileprivate static func mark(_ agent: CodingAgent) -> some View {
         Canvas { context, size in
             context.scaleBy(x: size.width / 24, y: size.height / 24)
             var path = Path()
@@ -242,6 +200,92 @@ struct AgentHandoffButtons: View {
                 }
             }
             context.stroke(path, with: .foreground, style: StrokeStyle(lineWidth: 1.65, lineCap: .round, lineJoin: .round))
+        }
+    }
+}
+
+/// Sidebar and compact Preview share a single-click copy action. Keep the result local to this presentation.
+struct AgentSetupButton<Label: View>: View {
+    var showEmulator: (() -> Void)? = nil
+    @ViewBuilder var label: Label
+    @State private var result: AgentDraft.Outcome?
+
+    var body: some View {
+        Button {
+            result = ExternalWorkspace.shared.previewHandoff(.other)
+        } label: { label }
+        .help("Copy a setup prompt for Codex, Claude Code, or another coding agent")
+        .accessibilityHint("Copies a prompt to connect your coding agent to Violet’s emulator")
+        .popover(isPresented: Binding(get: { result != nil }, set: { if !$0 { result = nil } }),
+                 arrowEdge: showEmulator == nil ? .top : .trailing) {
+            VStack(alignment: .leading, spacing: 16) {
+                if let result {
+                    PreviewHandoffActions(result: result) { self.result = ExternalWorkspace.shared.previewHandoff($0) }
+                }
+                if let showEmulator {
+                    Button {
+                        result = nil
+                        showEmulator()
+                    } label: {
+                        SwiftUI.Label("Show emulator only", systemImage: "iphone")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(Pill(kind: .dark, height: 36))
+                    .accessibilityIdentifier("handoff.emulator")
+                }
+            }
+            .frame(width: 288)
+            .padding(20)
+            .background(Violet.raised)
+        }
+    }
+}
+
+private struct PreviewHandoffActions: View {
+    let result: AgentDraft.Outcome
+    let copy: (CodingAgent) -> Void
+    private let installed = CodingAgent.installed
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 8) {
+                Label(result.title, systemImage: result.copied ? "checkmark.circle.fill" : "exclamationmark.circle")
+                    .font(Violet.text(15).weight(.semibold))
+                    .foregroundStyle(result.copied ? Violet.ink : Violet.problemInk)
+                    .accessibilityIdentifier("handoff.feedback")
+                Text(result.instructions)
+                    .font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("handoff.instructions")
+            }
+            Button {
+                copy(.other)
+            } label: {
+                Label(result.copied ? "Copy again" : "Try again", systemImage: "doc.on.doc")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(Pill(height: 34))
+            .accessibilityIdentifier("handoff.other")
+            if !installed.isEmpty {
+                HStack(spacing: 8) {
+                    ForEach(installed, id: \.self) { agent in
+                        Button {
+                            copy(agent)
+                        } label: {
+                            HStack(spacing: 6) {
+                                AgentHandoffButtons.mark(agent).frame(width: 16, height: 16).accessibilityHidden(true)
+                                Text(agent.rawValue)
+                                Image(systemName: "arrow.up.right").font(.system(size: 10, weight: .medium))
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(Pill(height: 34))
+                        .accessibilityLabel("Open in " + agent.rawValue)
+                        .help("Copy the prompt and open a draft in " + agent.rawValue)
+                        .accessibilityIdentifier("handoff." + agent.rawValue.lowercased())
+                    }
+                }
+            }
         }
     }
 }

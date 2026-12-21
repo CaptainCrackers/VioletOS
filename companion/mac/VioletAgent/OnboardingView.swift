@@ -178,7 +178,7 @@ struct OnboardingView: View {
     @State private var connecting = false
     @State private var choosingWorkflow = false
     @State private var quickStart = false
-    @State private var handoff: AgentDraft.Outcome?
+    @State private var workflow = SetupWorkflow.initial
     @State private var deferredModels = false
 
 
@@ -199,7 +199,7 @@ struct OnboardingView: View {
     var body: some View {
         let plan = plan
         Group {
-            if choosingWorkflow || quickStart {
+            if choosingWorkflow {
                 workflowChoice
             } else {
                 modelChoice(plan)
@@ -279,12 +279,6 @@ struct OnboardingView: View {
             HStack(spacing: 8) {
                 Text(plan.totalLine).font(Violet.text(12.5).monospacedDigit()).foregroundStyle(Violet.inkSoft)
                 Spacer()
-                if plan.chatGPT != .waiting {
-                    Button(SetupWorkflow.externalAgent.title, action: showAgentSetup)
-                        .buttonStyle(Pill(height: 34))
-                        .help("Skip model setup and use Violet’s emulator with your coding agent")
-                        .accessibilityIdentifier("setup.use_own_agent")
-                }
                 if plan.setupLater {
                     Button("Set up later") { deferredModels = true; choosingWorkflow = true }
                         .buttonStyle(Pill(height: 34))
@@ -303,44 +297,46 @@ struct OnboardingView: View {
         }
     }
 
-    private func showAgentSetup() {
-        handoff = nil
-        quickStart = true
-    }
-
     private var workflowChoice: some View {
         VStack(spacing: 0) {
             if quickStart {
                 CodingSetupDoodle()
                     .stroke(Violet.ink, style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
-                    .frame(width: 332, height: 134)
+                    .frame(width: 410, height: 166)
                     .accessibilityHidden(true)
                     .padding(.bottom, 24)
-                Text(SetupWorkflow.externalAgent.title)
+                Text("Quick start")
                     .font(Violet.display(36)).tracking(-0.6)
                     .padding(.bottom, 10)
-                AgentHandoffButtons(result: $handoff, onboarding: true)
-                    .frame(width: 364)
+                AgentHandoffButtons()
                 HStack {
                     Button("Back") { quickStart = false }
                         .accessibilityIdentifier("setup.workflow.back")
                     Spacer()
-                    Button("Open emulator") { finishWorkflow(.externalAgent) }
+                    Button("Next") {
+                        workflow = .externalAgent
+                        finishWorkflow()
+                    }
                     .keyboardShortcut(.defaultAction)
                     .accessibilityIdentifier("setup.workflow.open")
                 }
                 .buttonStyle(Pill(height: 40))
                 .padding(.top, 18)
             } else {
-                Text("Where do you want to work?")
+                Text("Where do you like to code?")
                     .font(Violet.display(36)).tracking(-0.6)
                     .accessibilityAddTraits(.isHeader)
                     .padding(.bottom, 34)
-                workflowRow(.externalAgent, icon: "chevron.left.forwardslash.chevron.right",
-                            id: "setup.workflow.external", action: showAgentSetup)
+                workflowRow(SetupWorkflow.externalAgent.title, icon: "chevron.left.forwardslash.chevron.right",
+                            id: "setup.workflow.external") {
+                    workflow = .externalAgent
+                    quickStart = true
+                    ExternalWorkspace.shared.prepare()
+                }
                 .padding(.bottom, 12)
-                workflowRow(.violet, icon: "ellipsis.bubble", id: "setup.workflow.violet") {
-                    finishWorkflow(.violet)
+                workflowRow(SetupWorkflow.violet.title, icon: "ellipsis.bubble", id: "setup.workflow.violet") {
+                    workflow = .violet
+                    finishWorkflow()
                 }
                 HStack {
                     Button("Back") { choosingWorkflow = false; deferredModels = false }
@@ -355,14 +351,11 @@ struct OnboardingView: View {
         .frame(width: 534)
     }
 
-    private func workflowRow(_ choice: SetupWorkflow, icon: String, id: String, action: @escaping () -> Void) -> some View {
+    private func workflowRow(_ title: String, icon: String, id: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 20) {
                 Image(systemName: icon).font(.system(size: 28, weight: .light)).frame(width: 44)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(choice.title).font(Violet.text(17).weight(.medium))
-                    Text(choice.subtitle).font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
-                }
+                Text(title).font(Violet.text(17).weight(.medium))
                 Spacer()
                 Image(systemName: "chevron.right").font(.system(size: 12, weight: .light))
                     .foregroundStyle(Violet.inkSoft)
@@ -376,10 +369,9 @@ struct OnboardingView: View {
         .accessibilityIdentifier(id)
     }
 
-    private func finishWorkflow(_ workflow: SetupWorkflow) {
+    private func finishWorkflow() {
         guard onboarding.needed else { return }
-        // The shortcut on the first screen bypasses model sign-in and downloads. Back returns to that screen.
-        if deferredModels || !choosingWorkflow {
+        if deferredModels {
             if workflow == .externalAgent { ExternalWorkspace.shared.selectExternal() }
             onboarding.complete(nil, voice: false, installs: [])
         } else {

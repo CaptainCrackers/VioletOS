@@ -634,7 +634,7 @@ struct AgentShell<PhonePage: View>: View {
                     HStack(spacing: 8) {
                         if !sidebarShown {
                             AgentSetupButton {
-                                Label(SetupWorkflow.externalAgent.title, systemImage: "chevron.left.forwardslash.chevron.right")
+                                Label("Use your own agent", systemImage: "chevron.left.forwardslash.chevron.right")
                             }
                             .accessibilityIdentifier("external.workspace.agent")
                         }
@@ -1306,7 +1306,7 @@ struct Sidebar: View {
             AgentSetupButton(showEmulator: showEmulator) {
                 rowLabel(selected: false) {
                     Image(systemName: "chevron.left.forwardslash.chevron.right").font(.system(size: 12)).frame(width: 16)
-                    Text(SetupWorkflow.externalAgent.title)
+                    Text("Use your own agent")
                     Spacer(minLength: 4)
                     Image(systemName: "doc.on.doc").font(.system(size: 12)).foregroundStyle(Violet.inkSoft)
                         .accessibilityHidden(true)
