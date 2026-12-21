@@ -47,6 +47,7 @@ pub struct Model {
     connecting: Option<String>,
     connected: Option<String>,
     active: bool,
+    wired: bool,
     pub bonds: Vec<Bonded>,
     pub nearby: Vec<Nearby>,
     /// The address being paired.
@@ -94,6 +95,10 @@ pub fn failure(code: &str) -> String {
 }
 
 impl Model {
+    fn local(&self) -> &'static str {
+        if self.wired { "Wired headphones" } else { "This phone" }
+    }
+
     fn name(&self, addr: &str) -> String {
         self.bonds.iter().find(|b| b.audio && b.addr == addr).map(|b| b.name.clone())
             .or_else(|| self.nearby.iter().find(|d| d.audio && d.addr == addr).map(|d| d.name.clone()))
@@ -136,7 +141,7 @@ impl Model {
                 self.connected = Some(addr.to_string());
                 self.active = *state == "active";
                 if requested || (switching && self.active != was_active) {
-                    self.note = if *state == "speaker" { "Playing on this phone".into() }
+                    self.note = if *state == "speaker" { self.local().into() }
                         else { format!("{} connected", self.name(addr)) };
                     self.note_bad = false;
                 }
@@ -267,6 +272,7 @@ pub struct App {
     presses: parts::Presses,
     pub exit: bool,
     scan_until: Option<std::time::Instant>,
+    checked_jack: Option<Instant>,
     fonts: Typography,
     scroll: Scroller,
     down_y: Option<f32>,
@@ -300,7 +306,7 @@ fn window_top() -> f32 {
 
 impl App {
     pub fn new() -> App {
-        App { model: Model::default(), dev: None, pressed: None, presses: parts::Presses::default(), exit: false, scan_until: None, fonts: Typography::load(), scroll: Scroller::new(H, 0.0), down_y: None, pressed_addr: None, output: output::Picker::new(), feedback: output::Feedback::default(), dialog: None, closing: None, notice: None }
+        App { model: Model::default(), dev: None, pressed: None, presses: parts::Presses::default(), exit: false, scan_until: None, checked_jack: None, fonts: Typography::load(), scroll: Scroller::new(H, 0.0), down_y: None, pressed_addr: None, output: output::Picker::new(), feedback: output::Feedback::default(), dialog: None, closing: None, notice: None }
     }
     fn say(&mut self, line: &str) {
         println!("settings: bluetooth {line}");
@@ -328,6 +334,7 @@ impl App {
         // (the page is seen anew: the back key, held as it went, is at rest)
         self.presses.clear();
         self.model = Model::default();
+        self.checked_jack = None;
         self.dev = std::fs::OpenOptions::new().read(true).write(true).custom_flags(0o4000).open(DEVICE).ok();
         if self.dev.is_none() {
             self.model.note = "Bluetooth is not available".into();
@@ -360,6 +367,12 @@ impl App {
     pub fn tick(&mut self) -> bool {
         let now = violet::frame::time();
         let mut changed = self.scroll.step(now);
+        if self.checked_jack.is_none_or(|t| now.saturating_duration_since(t).as_millis() >= 750) {
+            self.checked_jack = Some(now);
+            let wired = violet::sys("status").split_whitespace().any(|s| s == "headphones=1");
+            changed |= wired != self.model.wired;
+            self.model.wired = wired;
+        }
         if self.output.rise.moving() { self.output.rise.advance(now); changed = true; }
         let mut buf = [0u8; 1024];
         let said = self.model.note.clone();
@@ -472,7 +485,7 @@ impl App {
                 let kind = if b.hid { Row::new("Keyboard or mouse").caption("Reconnects automatically") } else { Row::new("Paired") };
                 (kind, None, Lamp::Link, false)
             };
-            list(&mut out, &mut y, vec![action, (Row::new("Address").value(b.addr.clone()), None, Lamp::None, false)]);
+            list(&mut out, &mut y, vec![action, (Row::new("Address").value(b.addr.split('/').next().unwrap_or(&b.addr)), None, Lamp::None, false)]);
             y += gap;
             list(&mut out, &mut y, vec![(Row::new("Forget this device").icon("trash"), Some(Hit::Forget), Lamp::None, false)]);
             return out;
@@ -484,8 +497,8 @@ impl App {
         } else if m.unavailable {
             head.push((Row::new("Bluetooth LE").icon("bluetooth").caption("Stereo audio unavailable"), None, Lamp::None, false));
         } else {
-            let name = m.connected.as_deref().filter(|_| m.active).map_or_else(|| "This phone".into(), |addr| m.name(addr));
-            head.push((Row::new("Audio output").icon(if m.active { "bluetooth" } else { "speaker" })
+            let name = m.connected.as_deref().filter(|_| m.active).map_or_else(|| m.local().into(), |addr| m.name(addr));
+            head.push((Row::new("Audio output").icon(if m.active { "bluetooth" } else { "volume" })
                 .caption(name).trail(Trail::Chevron), Some(Hit::Output), Lamp::None, false));
         }
         list(&mut out, &mut y, head);
@@ -805,6 +818,30 @@ mod tests {
         assert!(m.bonds[0].hid);
         m.line("down");
         assert!(!m.ready && !m.le_scan);
+    }
+
+    #[test]
+    fn reduced_motion_commits_the_sheet_feedback_and_forget_dialog_without_travel() {
+        let _guard = fp::look::hold_worn();
+        fp::look::wear(fp::look::settings_from(&[("form", "studio"), ("reduce", "on"), ("haptics", "off")]));
+        let mut m = Model::default();
+        assert_eq!(m.local(), "This phone");
+        m.wired = true;
+        assert_eq!(m.local(), "Wired headphones");
+        let mut sheet = output::Picker::new();
+        sheet.aim(true, 0.);
+        assert!(sheet.visible() && !sheet.rise.moving());
+        sheet.aim(false, 0.);
+        assert!(!sheet.visible());
+        let mut feedback = output::Feedback::default();
+        feedback.show();
+        assert_eq!(feedback.width.value, 1.);
+        feedback.step(violet::frame::time(), false);
+        assert_eq!(feedback.width.value, 0.);
+        let dialog = Dialog::new("Forget?", "", "Forget", Tone::Fault);
+        assert!(!dialog.moving());
+        dialog.close();
+        assert!(dialog.gone());
     }
 
     /// SETTINGS_PREVIEW=dir also draws this page (bluetooth-*.rgba).

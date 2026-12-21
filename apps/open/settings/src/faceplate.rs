@@ -1498,7 +1498,11 @@ pub struct Dialog {
 impl Dialog {
     pub fn new(heading: impl Into<String>, message: impl Into<String>, yes: &'static str, tone: Tone) -> Self {
         let mut rise = Glide::at(0.0);
-        rise.to(1.0, true, 0.0, Instant::now());
+        if fp::look().settings.is("reduce", "on") {
+            rise.set(1.0);
+        } else {
+            rise.to(1.0, true, 0.0, Instant::now());
+        }
         Self { opened: Instant::now(), heading: heading.into(), message: message.into(), yes, tone, pressed: None, presses: parts::Presses::default(), rise: RefCell::new(rise) }
     }
 
@@ -1509,7 +1513,11 @@ impl Dialog {
 
     /// Answered or cancelled: it falls back under the foot (the closing tau).
     pub fn close(&self) {
-        self.rise.borrow_mut().to(0.0, false, 0.0, Instant::now());
+        if fp::look().settings.is("reduce", "on") {
+            self.rise.borrow_mut().set(0.0);
+        } else {
+            self.rise.borrow_mut().to(0.0, false, 0.0, Instant::now());
+        }
     }
 
     /// It was closed and has gone.

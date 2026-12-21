@@ -170,7 +170,7 @@ impl Picker {
         fp::studio::tile(c, 0., top, 360., self.height() + 30., g.chassis);
         c.round_rect(fp::studio::rect(162., top + 10., 36., 4.), 2. * fp::SCALE, g.ink_3);
         f.label_mid(c, fp::t().title, "Audio output", 0., 360., top + 32., g.ink_1);
-        let local = Row::new("This phone").icon("speaker").trail(Trail::Check(!m.active));
+        let local = Row::new(m.local()).icon("volume").trail(Trail::Check(!m.active));
         let y = top + FIRST;
         studio::row(c, f, y, &local, if self.pressed == Some(Choice::Local) { 1. } else { 0. });
         for i in 0..self.peers.len().clamp(1, 6) {
