@@ -35,6 +35,7 @@ macro_rules! shipped {
 }
 shipped! {
     abi = "../../../runtime/open/abi.rs";
+    clipboard = "../../../runtime/open/clipboard.rs";
     shm_ring = "../../../runtime/open/shm_ring.rs";
     app_motion = "../../../runtime/open/app_motion.rs";
     // How an opening or closing is drawn over Home (scenarios/closing.rs).

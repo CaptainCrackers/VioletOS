@@ -150,6 +150,10 @@ pub const EVENT_POINTER: u16 = 9;
 pub const EVENT_TOUCH_SLOT_DOWN: u16 = 10;
 pub const EVENT_TOUCH_SLOT_MOVE: u16 = 11;
 pub const EVENT_TOUCH_SLOT_UP: u16 = 12;
+/// System edit actions: select all, copy, copy all, cut, paste, undo, more (1–7).
+/// A transfer is a single read or write on /dev/violet/clipboard, bound to
+/// the focused process and spent even if its buffer is too small.
+pub const EVENT_EDIT: u16 = 13;
 
 pub const KEY_VOL_UP: u16 = 1;
 pub const KEY_VOL_DOWN: u16 = 2;
