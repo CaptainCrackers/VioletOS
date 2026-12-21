@@ -4,6 +4,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 os.environ["VIOLET_FAKE"] = "1"
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -95,6 +96,164 @@ class Violet(unittest.TestCase):
                 violet._file("longer-key")
         finally:
             violet.FAKE, sys.argv = fake, argv
+
+
+class TextEditing(unittest.TestCase):
+    box = (40, 300, 640, 160)
+
+    def setUp(self):
+        # Fake only the device boundary. A synthetic Event cannot authorize
+        # the real kernel operation. No clipboard exists on a fake screen.
+        self.screen = violet.Screen()
+        device = mock.Mock(path=os.path, O_RDONLY=os.O_RDONLY, O_WRONLY=os.O_WRONLY)
+        for name, value in (("FAKE", False), ("_HOST_SESSION", ""), ("os", device),
+                            ("sys_command", mock.Mock(return_value="ok"))):
+            patcher = mock.patch.object(violet, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.io = violet.os
+        self.io.open.return_value = 123
+        self.io.read.return_value = b""
+        self.io.write.side_effect = lambda fd, data: len(data)
+
+    def event(self, field, kind, code=0, x=0, y=0, value=0, ts=0):
+        raw = violet._EVENT.pack(ts, kind, code, x, y, value)
+        return field.handle(violet._decode(raw), self.box)
+
+    def test_source_exit_exact_transfers_edit_and_undo(self):
+        value = "  https://é.example/👩‍🚀?q=naïve&x=1\r\n抹茶 e\u0301\n"
+        source = violet.TextEditor(value, read_only=True, focused=True)
+        self.assertTrue(self.event(source, 13, violet.COPY_ALL))
+        self.io.write.assert_called_once_with(123, value.encode())
+        self.io.read.return_value = self.io.write.call_args.args[1]
+        del source
+        note = violet.TextEditor("♫old♥", focused=True)
+        note.select(4, 1)
+        self.assertTrue(self.event(note, 13, violet.PASTE))
+        self.io.read.assert_called_once_with(123, 16384)
+        self.assertEqual(note.text, "♫" + value + "♥")
+        self.assertEqual(note.selection, (1 + len(value),) * 2)
+        self.event(note, 13, violet.UNDO)
+        self.assertEqual((note.text, note.selection, note.caret), ("♫old♥", (1, 4), 1))
+        note.select(1)
+        self.event(note, 13, violet.PASTE)
+        self.event(note, 8, value=ord("🪻"))
+        self.assertEqual(note.text, "♫" + value + "🪻old♥")
+        note.select(1, note.caret)
+        self.assertTrue(self.event(note, 13, violet.COPY))
+        self.io.read.return_value = self.io.write.call_args.args[1]
+        draft = violet.TextEditor(focused=True)
+        self.event(draft, 13, violet.PASTE)
+        self.assertEqual(draft.text, value + "🪻")
+        self.assertEqual(draft.caret, len(value) + 1)
+        self.assertTrue(draft.undo())
+        self.assertEqual((draft.text, draft.caret), ("", 0))
+
+    def test_denied_reads_and_incomplete_writes_leave_text_and_selection_unchanged(self):
+        field = violet.TextEditor("this stays", focused=True)
+        field.select(5, 10)
+        self.io.write.side_effect = [PermissionError(), 4]
+        self.io.read.side_effect = [PermissionError(), b"", b"\xff"]
+        for action in (violet.CUT,) * 2 + (violet.PASTE,) * 3:
+            self.assertFalse(self.event(field, 13, action))
+            self.assertEqual((field.text, field.selection), ("this stays", (5, 10)))
+            self.assertFalse(field.undo())
+        self.assertEqual(self.io.close.call_count, 5)
+        self.io.write.side_effect = [5]
+        self.assertTrue(self.event(field, 13, violet.CUT))
+        self.io.write.assert_called_with(123, b"stays")
+        self.assertEqual((field.text, field.caret), ("this ", 5))
+        self.assertTrue(field.undo())
+        self.assertEqual((field.text, field.selection), ("this stays", (5, 10)))
+
+    def test_empty_and_byte_boundaries(self):
+        field = violet.TextEditor(focused=True)
+        for text in ("", "😀" * 4096 + "a", "x" * 16385, "\ud800"):
+            field.text = text
+            field.select(0, len(text))
+            for action in (violet.COPY, violet.COPY_ALL, violet.CUT):
+                self.assertFalse(self.event(field, 13, action))
+                self.assertEqual(field.text, text)
+        self.io.open.assert_not_called()
+        field.text = "😀" * 4096
+        self.assertTrue(self.event(field, 13, violet.COPY_ALL))
+        self.assertEqual(len(self.io.write.call_args.args[1]), 16384)
+
+    def test_password_read_only_and_blur(self):
+        field = violet.TextEditor("secret", password=True, focused=True)
+        self.event(field, 13, violet.SELECT_ALL)
+        self.assertEqual(violet.sys_command.call_args.args[0].split()[:2], ["edit", "32"])
+        for action in (violet.COPY, violet.COPY_ALL, violet.CUT):
+            self.assertFalse(self.event(field, 13, action))
+        with mock.patch.object(self.screen, "text") as draw:
+            field.draw(self.screen, self.box)
+            self.assertTrue(all("secret" not in call.args[2] for call in draw.call_args_list))
+        self.assertFalse(field.undo())
+        other = violet.TextEditor("static", read_only=True, focused=True)
+        other.select(0, 6)
+        for action in (violet.CUT, violet.PASTE, violet.UNDO):
+            self.assertFalse(self.event(other, 13, action))
+        self.assertFalse(other.insert("!"))
+        self.event(field, 7, value=2)  # lost focus
+        self.assertFalse(self.event(field, 13, violet.PASTE))
+        self.io.open.assert_not_called()
+        self.event(field, 7, value=1)
+        self.io.read.return_value = b"new"
+        self.assertTrue(self.event(field, 13, violet.PASTE))
+        self.assertEqual(field.text, "new")
+        self.assertFalse(field.undo())
+
+    def test_held_word_and_menu_have_one_geometry_and_no_preflight_read(self):
+        field = violet.TextEditor("Hello café")
+        self.event(field, 1, x=84, y=380, ts=1_000_000)
+        with mock.patch.object(violet.time, "monotonic_ns", return_value=1_429_000_000):
+            self.assertAlmostEqual(field.timeout(), 0.001)
+            self.assertFalse(field.handle(None, self.box))
+        with mock.patch.object(violet.time, "monotonic_ns", return_value=1_430_000_000):
+            self.assertTrue(field.handle(None, self.box))
+        self.assertIsNone(field.timeout())
+        self.event(field, 3, x=84, y=380, ts=1_600_000)
+        self.assertEqual(field.selection, (0, 5))
+        end = 72 + violet.text_width("Hello", 28)
+        violet.sys_command.assert_called_once_with(f"edit 62 72 360 {end} 400")
+        field.draw(self.screen, self.box)
+        self.assertEqual(pixel(self.screen, 78, 362), 0xC7C7C7)
+        self.event(field, 13, violet.SELECT_ALL)
+        self.assertEqual(field.selection, (0, len(field.text)))
+        # No duplicated Copy All when the selection already covers everything.
+        self.assertEqual(violet.sys_command.call_args.args[0].split()[:2], ["edit", "52"])
+        self.io.open.assert_not_called()
+        self.event(field, 7, value=2)
+        violet.sys_command.assert_called_with("edit 0")
+
+    def test_tap_cursor_multiline_release_and_drift(self):
+        field = violet.TextEditor("café\nnext")
+        self.event(field, 1, x=72, y=400, ts=10_000)
+        self.event(field, 3, x=72, y=400, ts=100_000)
+        self.assertEqual(field.caret, 5)
+        field.draw(self.screen, self.box)
+        self.assertEqual(pixel(self.screen, 72, 400), 0)
+        self.event(field, 4, 0x12A)
+        self.event(field, 5, 0x12A)  # key up does not repeat a delete
+        self.assertEqual((field.text, field.caret), ("cafénext", 4))
+        self.event(field, 4, 0x128)
+        self.assertEqual(field.text, "café\nnext")
+        self.event(field, 1, x=72, y=400, ts=200_000)
+        self.event(field, 2, x=91, y=400, ts=220_000)
+        self.event(field, 3, x=72, y=400, ts=800_000)
+        violet.sys_command.assert_not_called()
+        self.assertIsNone(field.timeout())
+
+    def test_declarative_ui_dispatches_to_the_focused_field(self):
+        first, second = violet.ui.TextEditor(), violet.ui.TextEditor()
+        stream = [violet.Event("down", 100, 480), violet.Event("up", 100, 480),
+                  violet.Event("edit", code=violet.PASTE)]
+        with mock.patch.object(violet, "events", return_value=stream), mock.patch.object(violet, "FAKE", True):
+            # Keep the screen fake and swap in the boundary for this widget test.
+            with mock.patch.object(violet, "_clipboard", return_value="draft") as transfer:
+                violet.ui.run("Text", {}, lambda data: violet.ui.Column(first, second))
+        transfer.assert_called_once_with()
+        self.assertEqual((first.text, second.text), ("", "draft"))
 
 
 class Llm(unittest.TestCase):

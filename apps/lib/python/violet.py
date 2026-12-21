@@ -17,7 +17,8 @@ like any program. The phone runs it with CPython 3.12 (an installed package:
             ...
 
 Text comes from the same Go fonts as the Rust apps, baked at sizes 24, 32, 40,
-48, 64, 88 and 120 px (the nearest is used). Text is blended against `bg`
+48, 64, 88 and 120 px (the nearest is used). Regular 28 px uses Studio's Inter
+when available. Text is blended against `bg`
 (default: the color of the last full-screen fill), so pass bg= when drawing on
 a panel or button of another color.
 
@@ -112,7 +113,7 @@ def _load_faces():
 
 
 def _face(size, bold):
-    faces = [f for f in _load_faces() if f.bold == bold]
+    faces = [f for f in _load_faces() if f.bold == bold and (f.size != 28 or size == 28)]
     if not faces:
         return None
     return min(faces, key=lambda f: abs(f.size - size))
@@ -307,11 +308,12 @@ _screen = None
 # ---- Events ----
 
 class Event:
-    """A touch or lifecycle event. kind: "down", "move", "up", "key", "focus", "blur" or "quit"."""
-    __slots__ = ("kind", "x", "y", "code", "value")
+    """Touch, key (pressed or released), text, edit action or lifecycle event."""
+    __slots__ = ("kind", "x", "y", "code", "value", "t_us", "pressed")
 
-    def __init__(self, kind, x=0, y=0, code=0, value=0):
+    def __init__(self, kind, x=0, y=0, code=0, value=0, t_us=0, pressed=False):
         self.kind, self.x, self.y, self.code, self.value = kind, x, y, code, value
+        self.t_us, self.pressed = t_us, pressed
 
     down = property(lambda self: self.kind == "down")
     up = property(lambda self: self.kind == "up")
@@ -325,16 +327,16 @@ class Event:
         return f"Event({self.kind}, {self.x}, {self.y})"
 
 
-_KINDS = {1: "down", 2: "move", 3: "up", 4: "key", 5: "key"}
+_KINDS = {1: "down", 2: "move", 3: "up", 4: "key", 5: "key", 8: "text", 13: "edit"}
 
 
 def _decode(raw):
-    _, kind, code, x, y, value = _EVENT.unpack(raw)
+    t_us, kind, code, x, y, value = _EVENT.unpack(raw)
     if kind == 7:
         # 4: memory is low, free caches (runtime/open/abi.rs LIFECYCLE_LOW_MEMORY).
         # An unknown value is "other", never "focus" (which means draw again).
         return Event({1: "focus", 2: "blur", 3: "quit", 4: "lowmemory", 5: "appschanged"}.get(value, "other"), value=value)
-    return Event(_KINDS.get(kind, "other"), x, y, code, value)
+    return Event(_KINDS.get(kind, "other"), x, y, code, value, t_us, kind == 4)
 
 
 _swallow = False
@@ -353,6 +355,7 @@ def _home_tap(e):
 def events(timeout=None):
     """Touch and lifecycle events, forever. With a timeout (seconds), None is
     yielded whenever that long passes with no event, for clocks and animations.
+    A callable can return the next timeout or None to sleep until another event.
     Taps on the header's Home button go home without being yielded."""
     if FAKE:
         yield from _fake_events(timeout)
@@ -364,7 +367,8 @@ def events(timeout=None):
         p = select.poll()
         p.register(sock.fileno(), select.POLLIN)
         while True:
-            if timeout is not None and not p.poll(int(timeout * 1000)):
+            wait = timeout() if callable(timeout) else timeout
+            if wait is not None and not p.poll(int(wait * 1000)):
                 yield None
                 continue
             raw = b""
@@ -386,7 +390,8 @@ def events(timeout=None):
     p = select.poll()
     p.register(fd, select.POLLIN)
     while True:
-        if timeout is not None and not p.poll(int(timeout * 1000)):
+        wait = timeout() if callable(timeout) else timeout
+        if wait is not None and not p.poll(int(wait * 1000)):
             yield None
             continue
         raw = os.read(fd, _EVENT.size)
@@ -476,6 +481,294 @@ def ask(cap, timeout=120):
         if said != "pending" or time.monotonic() > end:
             return said == "allow"
         time.sleep(0.2)
+
+
+# ---- Text editing ----
+
+# Codes in /dev/violet/events, shared by the system menu and HID shortcuts.
+SELECT_ALL, COPY, COPY_ALL, CUT, PASTE, UNDO = range(1, 7)
+_CLIP_LIMIT = 16 * 1024
+_HOLD_US = 430_000
+
+
+def _clipboard(write=None):
+    """One atomic operation. Only the runtime can authorize it, once per action.
+
+    This is a binary device. sys_command would strip spaces, split lines and
+    expose the payload to command handling. No host or app-local fallback.
+    """
+    if FAKE or _HOST_SESSION:
+        return None
+    try:
+        if write is not None:
+            if not 0 < len(write) <= _CLIP_LIMIT:
+                return None
+            data = write.encode("utf-8")
+            if len(data) > _CLIP_LIMIT:
+                return None
+        fd = os.open("/dev/violet/clipboard", os.O_RDONLY if write is None else os.O_WRONLY)
+        try:
+            if write is None:
+                return os.read(fd, _CLIP_LIMIT).decode("utf-8") or None
+            return os.write(fd, data) == len(data)
+        finally:
+            os.close(fd)
+    except (OSError, UnicodeError):
+        return None
+
+
+class TextEditor:
+    """A Studio text field with a caret and Python string selection indices.
+
+    Keep one editor per field. Pass events (including idle ticks, focus and
+    blur) to handle, then redraw when it returns True. Only the focused editor
+    handles keys. Runtime draws the menu above or below the visible selection.
+    Use read_only=True for selectable labels, password=True for secrets.
+    """
+
+    def __init__(self, text="", *, read_only=False, password=False, focused=False, height=160):
+        self.read_only, self.password = read_only, password
+        self.height = max(120, height)
+        self.focused = focused
+        self._resume = False
+        self._menu = False
+        self._hold = None
+        self.text = text
+
+    @property
+    def text(self):
+        return self._text
+
+    @text.setter
+    def text(self, value):
+        self._dismiss()
+        self._text = value
+        self._history = []
+        self._top = 0
+        self._anchor = self._caret = 0 if self.read_only else len(value)
+
+    @property
+    def caret(self):
+        return self._caret
+
+    @property
+    def selection(self):
+        return min(self._anchor, self._caret), max(self._anchor, self._caret)
+
+    def select(self, start, end=None):
+        """Set the caret or select text up to, but excluding, end."""
+        self._dismiss()
+        self._anchor = min(len(self.text), max(0, start))
+        self._caret = self._anchor if end is None else min(len(self.text), max(0, end))
+
+    def insert(self, text):
+        """Use for an app's own keyboard. A paste is also one undoable edit."""
+        return self._replace(*self.selection, text)
+
+    def _replace(self, a, b, text):
+        if self.read_only:
+            return False
+        if not text and a == b:
+            return False
+        if not self.password:
+            self._history.append((self.text, self._anchor, self._caret))
+            del self._history[:-16]
+        self._text = self.text[:a] + text + self.text[b:]
+        self.select(a + len(text))
+        return True
+
+    def undo(self):
+        if self.read_only or self.password or not self._history:
+            return False
+        self._dismiss()
+        self._text, self._anchor, self._caret = self._history.pop()
+        return True
+
+    def _actions(self):
+        a, b = self.selection
+        if self.text:
+            if (a, b) != (0, len(self.text)):
+                yield SELECT_ALL
+            if not self.password:
+                yield COPY_ALL
+                if a < b:
+                    yield COPY
+                    if not self.read_only:
+                        yield CUT
+        if not self.read_only:
+            yield PASTE
+            if self._history and not self.password:
+                yield UNDO
+
+    def _edit(self, action, box):
+        if action not in self._actions():
+            return False
+        if action == SELECT_ALL:
+            self.select(0, len(self.text))
+            self._show_menu(box)
+            return True
+        if action == UNDO:
+            return self.undo()
+        if action == PASTE:
+            value = _clipboard()
+            return bool(value) and self.insert(value)
+        a, b = self.selection
+        if not _clipboard(self.text if action == COPY_ALL else self.text[a:b]):
+            return False
+        return self.insert("") if action == CUT else True
+
+    def _dismiss(self):
+        self._hold = None
+        if self._menu:
+            self._menu = False
+            sys_command("edit 0")
+
+    def _show_menu(self, box):
+        mask = sum(1 << action for action in self._actions())
+        if self.selection == (0, len(self.text)):
+            mask &= ~(1 << COPY_ALL)
+        spans = [span for _, _, _, span in self._lines(box) if span]
+        if mask and spans:
+            x0, y0, x1, y1 = zip(*spans)
+            self._menu = sys_command(f"edit {mask} {min(x0)} {min(y0)} {max(x1)} {max(y1)}") == "ok"
+
+    @staticmethod
+    def _advance(f, ch):
+        return (f.glyphs.get(ch) or f.glyphs["?"])[0] if f else 28 * 0.55
+
+    def _lines(self, box):
+        """Use the same visible rows for drawing, hit testing and menu placement."""
+        from bisect import bisect_right
+        x, y, w, h = box
+        left, room = x + 32, max(1, w - 64)
+        text = "•" * len(self.text) if self.password else self.text
+        f = _face(28, False)
+        starts, width = [0], 0.0
+        for i, ch in enumerate(text):
+            if ch == "\r" and text[i + 1:i + 2] == "\n":
+                continue
+            if ch in "\r\n":
+                starts.append(i + 1)
+                width = 0.0
+                continue
+            advance = self._advance(f, ch)
+            if width + advance > room and i > starts[-1]:
+                starts.append(i)
+                width = 0.0
+            width += advance
+        count = max(1, (h - 32) // 40)
+        active = bisect_right(starts, self.caret) - 1
+        self._top = max(0, min(self._top, active, len(starts) - count), active - count + 1)
+        top = y + (h - min(count, len(starts)) * 40) // 2
+        a, b = self.selection
+        for row in range(self._top, min(len(starts), self._top + count)):
+            start = starts[row]
+            stop = starts[row + 1] if row + 1 < len(starts) else len(text)
+            line = text[start:stop].rstrip("\r\n")
+            span = None
+            if (a == b and row == active) or (a < stop and start < b):
+                l = left + text_width(line[:max(0, a - start)], 28)
+                r = left + text_width(line[:b - start], 28)
+                span = (l, top, max(l + 3, r), top + 40)
+            yield start, line, (left, top), span
+            top += 40
+
+    def draw(self, screen, box):
+        """Draw into (x, y, width, height) in screen pixels, at least 120 high."""
+        from unicodedata import normalize
+        tile, chosen = rgb(240, 240, 240), rgb(199, 199, 199)
+        screen.rect(*box, tile, radius=46)
+        a, b = self.selection
+        for start, line, (x, y), span in self._lines(box):
+            top = y + (40 - screen.line_height(28)) // 2
+            if self.focused and span and a != b:
+                l, _, r, _ = span
+                screen.rect(l, y, r - l, 40, chosen, radius=3)
+                i, j = max(0, a - start), b - start
+                # Compose accents only for the atlas. Offsets and the transferred
+                # bytes always refer to the original, unnormalized string.
+                screen.text(x, top, normalize("NFC", line[:i]), 28, BLACK, bg=tile)
+                screen.text(l, top, normalize("NFC", line[i:j]), 28, BLACK, bg=chosen)
+                screen.text(r, top, normalize("NFC", line[j:]), 28, BLACK, bg=tile)
+            else:
+                screen.text(x, top, normalize("NFC", line), 28, BLACK, bg=tile)
+                if self.focused and span and not self.read_only:
+                    screen.rect(span[0], y, 3, 40, BLACK)
+
+    def _hit(self, box, x, y):
+        start, line, (left, _), _ = min(self._lines(box), key=lambda row: abs(row[2][1] + 20 - y))
+        # Choose the nearest inter-character boundary using the same advances as draw.
+        f = _face(28, False)
+        for i, ch in enumerate(line):
+            advance = self._advance(f, ch)
+            if x < left + advance / 2:
+                return start + i
+            left += advance
+        return start + len(line)
+
+    def _long_press(self, at, box):
+        a, b = self.selection
+        if not (a <= at < b):
+            a = b = at
+            if not self.password and not self.text[at:at + 1].isspace():
+                while a and not self.text[a - 1].isspace():
+                    a -= 1
+                while b < len(self.text) and not self.text[b].isspace():
+                    b += 1
+            self.select(a, b)
+        self._show_menu(box)
+
+    def timeout(self):
+        """Pass as events(timeout=editor.timeout) to wake once for a hold."""
+        if self._hold:
+            return max(0, (self._hold[2] + _HOLD_US - time.monotonic_ns() // 1000) / 1_000_000)
+
+    def handle(self, event, box):
+        """Feed every event to each visible field, including hold timeouts."""
+        if event and event.focus:
+            self.focused = self.focused or self._resume
+            self._resume = False
+            return True
+        if event and (event.kind in ("blur", "quit") or (event.down and not event.inside(*box))):
+            redraw = self.focused
+            self._resume = event.kind == "blur" and self.focused
+            self.focused = False
+            self._dismiss()
+            return redraw
+        if event and event.down:
+            self._dismiss()
+            self.focused = True
+            self._hold = (event.x, event.y, event.t_us or time.monotonic_ns() // 1000)
+            return True
+        if not self.focused:
+            return False
+        if self._hold and (event is None or event.move or event.up):
+            x, y, down = self._hold
+            now = (event and event.t_us) or time.monotonic_ns() // 1000
+            if event and (event.x - x) ** 2 + (event.y - y) ** 2 > 18 ** 2:
+                self._hold = None
+            elif now - down >= _HOLD_US:
+                self._hold = None
+                self._long_press(self._hit(box, x, y), box)
+                return True
+            elif event and event.up:
+                self.select(self._hit(box, x, y))
+                return True
+        if event is None:
+            return False
+        if event.kind == "edit":
+            self._menu = False
+            self._hold = None
+            return self._edit(event.code, box)
+        if event.kind == "text" and 32 <= event.value <= 0x10FFFF and not 0xD800 <= event.value <= 0xDFFF:
+            return self.insert(chr(event.value))
+        if event.kind == "key" and event.pressed and not self.read_only:
+            if event.code == 0x128:  # HID Enter
+                return self.insert("\n")
+            if event.code == 0x12A:  # HID Backspace
+                a, b = self.selection
+                return self._replace(a - 1 if a == b and a else a, b, "")
+        return False
 
 
 # ---- The paired Agent's model ----
@@ -828,7 +1121,7 @@ def _measure(w, avail_w):
     if isinstance(w, BigNumber):
         sz = _fit_size(w.text, avail_w, 96, True)
         return max(72, int(sz * 1.2))
-    if isinstance(w, Button):
+    if isinstance(w, (Button, TextEditor)):
         return w.height
     if isinstance(w, Spacer):
         return w.height
@@ -849,6 +1142,10 @@ def _measure(w, avail_w):
 
 
 def _render_widget(scr, w, x, y, width, bg, hits):
+    if isinstance(w, TextEditor):
+        w.draw(scr, (x, y, width, w.height))
+        hits.append((x, y, width, w.height, w))
+        return w.height
     if isinstance(w, Label):
         sz = _fit_size(w.text, width, w.size, w.bold)
         if w.center:
@@ -901,6 +1198,7 @@ def _render_widget(scr, w, x, y, width, bg, hits):
 
 class _UI:
     Label = Label
+    TextEditor = TextEditor
     BigNumber = BigNumber
     Button = Button
     Spacer = Spacer
@@ -925,19 +1223,24 @@ class _UI:
                 _render_widget(scr, root, 40, 260, W - 80, bg, hits)
             scr.show()
 
+        def timeout():
+            waits = [cb.timeout() for *_, cb in hits if isinstance(cb, TextEditor)]
+            return min((t for t in [tick, *waits] if t is not None), default=None)
+
         draw()
-        ev_iter = events(timeout=tick) if tick is not None else events()
-        for e in ev_iter:
-            if e is None:
-                draw()
-            elif e.focus:
-                draw()
-            elif e.down:
+        for e in events(timeout=timeout):
+            redraw = (e is None and tick is not None) or (e and e.focus)
+            for *box, cb in hits:
+                if isinstance(cb, TextEditor) and cb.handle(e, box):
+                    redraw = True
+            if e and e.down:
                 for hx, hy, hw, hh, cb in hits:
-                    if e.inside(hx, hy, hw, hh):
+                    if not isinstance(cb, TextEditor) and e.inside(hx, hy, hw, hh):
                         cb()
-                        draw()
+                        redraw = True
                         break
+            if redraw:
+                draw()
 
 
 ui = _UI()

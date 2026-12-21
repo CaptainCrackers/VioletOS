@@ -126,8 +126,25 @@ value = violet.load("name", default)
 violet.beep(880, 120)                   # a tone; violet.play(pcm) for 48 kHz stereo 16-bit
 ```
 
-- Text sizes are baked at 24, 32, 40, 48, 64, 88 and 120 px (others use the nearest). Pass `bg=` the colour behind the text whenever it is not the screen's fill colour (on a panel or button).
+- Text sizes are baked at 24, 32, 40, 48, 64, 88 and 120 px (others use the nearest). Regular 28 px uses Studio's Inter when available. Pass `bg=` the colour behind the text whenever it is not the screen's fill colour (on a panel or button).
 - Drawing costs time on the phone: redraw only what changed and `s.show(y, h)` those rows when you can; avoid per-pixel loops over large areas.
+
+#### Python text fields
+
+Keep one `violet.TextEditor` per field. Use `read_only=True` for copyable labels and `password=True` for secrets. A hold opens the system menu. The same editor handles keyboard shortcuts. Only a foreground Paste event can read text. Never log field or clipboard contents.
+
+```python
+draft = violet.TextEditor(focused=True)
+box = (40, 320, 640, 200)
+draft.draw(s, box)
+s.show()
+for e in violet.events(timeout=draft.timeout):
+    if draft.handle(e, box):
+        draft.draw(s, box)
+        s.show(box[1], box[3])
+```
+
+`draft.select(i)` sets the caret. `draft.select(i, j)` selects `draft.text[i:j]` in Python string indices. `draft.insert(text)` replaces that range and `draft.undo()` reverses the edit. An empty or over-16-KiB UTF-8 copy leaves the old clipboard and source intact. With `violet.ui.run`, create the editor once outside the view function and return it as a widget.
 
 ## For both
 
