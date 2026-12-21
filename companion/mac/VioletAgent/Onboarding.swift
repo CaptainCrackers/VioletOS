@@ -11,7 +11,11 @@ enum SetupWorkflow: CaseIterable, Hashable {
     static let initial: Self = .violet
 
     var title: String {
-        self == .violet ? "I don’t code" : "Codex, Claude Code, or other"
+        self == .violet ? "Use Violet chat" : "Use your own agent"
+    }
+
+    var subtitle: String {
+        self == .violet ? "Build and test apps right here in Violet." : "Keep using Codex, Claude Code, or another coding agent on this Mac."
     }
 }
 

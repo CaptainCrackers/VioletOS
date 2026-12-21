@@ -151,6 +151,7 @@ struct AgentShell<PhonePage: View>: View {
     @State private var phonePanel = false
     @State private var fitsBothPanels = false
     @State private var previewRequested = false
+    @State private var focusEmulator = false
     @State private var composerFocusRequest = 0
     @State private var coexistingMemo = CoexistingAppsMemo()
     /// the phone beside the conversation; the Violet phone tab already shows the phone itself, so not there
@@ -165,7 +166,18 @@ struct AgentShell<PhonePage: View>: View {
         !chatCollapsed && phonePanel && tab == .agent && place != .settings && place != .buyViolet
             && (fitsBothPanels || !sidebar || previewRequested)
     }
-    private var sidebarShown: Bool { sidebar && (chatCollapsed || fitsBothPanels || !panelShown) }
+    private var sidebarShown: Bool {
+        sidebar && !(chatCollapsed && focusEmulator) && (chatCollapsed || fitsBothPanels || !panelShown)
+    }
+
+    private func showEmulatorOnly() {
+        if tab == .phone { host.cancelCode() }
+        focusEmulator = true
+        if !isChatPlace { place = .current }
+        tab = .agent
+        workspace.setChatHidden(true)
+        preparePreview()
+    }
     @ObservedObject private var host = AppDelegate.shared
     @ObservedObject private var dismissed = DismissedBuilds.shared
 
@@ -439,6 +451,7 @@ struct AgentShell<PhonePage: View>: View {
         }
         .onChange(of: workspace.chatHidden) { _, hidden in
             if hidden { preparePreview() }
+            else { focusEmulator = false }
         }
         .onChange(of: router.pending) { _, request in go(request) }
         .onChange(of: phonePanel) { _, now in router.panel = now }
@@ -494,7 +507,7 @@ struct AgentShell<PhonePage: View>: View {
                         currentSubtitle: chatSubtitle(current),
                         currentMission: current.mission, builders: catalog.builders,
                         buildsProblem: host.tenants.values.compactMap(\.missionBuildError).first, dismiss: dismiss, place: $place,
-                        newChat: newChat, hide: toggle,
+                        newChat: newChat, hide: toggle, showEmulator: showEmulatorOnly,
                         rename: { chats.rename($0, to: $1) },
                         delete: { id in withAnimation(Violet.spring) { chats.delete(id); if place == .chat(id) { place = .current } } },
                         renameCurrent: { chats.renameCurrent(to: $0) },
@@ -602,32 +615,34 @@ struct AgentShell<PhonePage: View>: View {
         return false
     }
 
-    @State private var showingQuickStart = false
-
     private var externalPreview: some View {
         VStack(spacing: 0) {
             PhonePanel(emulator: Emulator.shared,
                        close: { workspace.setChatHidden(false) },
                        pair: { tab = .phone })
                 .frame(maxWidth: .infinity)
-            if workspace.external {
+            if workspace.external || !sidebarShown {
                 VStack(spacing: 10) {
-                    Text(workspace.status)
-                        .font(Violet.text(12.5))
-                        .foregroundStyle(Violet.inkSoft)
-                        .multilineTextAlignment(.center)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityIdentifier("external.workspace.status")
+                    if workspace.external {
+                        Text(workspace.status)
+                            .font(Violet.text(12.5))
+                            .foregroundStyle(Violet.inkSoft)
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("external.workspace.status")
+                    }
                     HStack(spacing: 8) {
-                        Button("Quick start") { showingQuickStart = true }
-                            .popover(isPresented: $showingQuickStart) {
-                                AgentHandoffButtons().padding(18)
+                        if !sidebarShown {
+                            AgentSetupButton {
+                                Label(SetupWorkflow.externalAgent.title, systemImage: "chevron.left.forwardslash.chevron.right")
                             }
-                        if workspace.failed {
+                            .accessibilityIdentifier("external.workspace.agent")
+                        }
+                        if workspace.external && workspace.failed {
                             Button("Try again") { workspace.prepare() }
                                 .accessibilityIdentifier("external.workspace.retry")
                         }
-                        if workspace.ready {
+                        if workspace.external && workspace.ready {
                             Button("Show source") { workspace.reveal() }
                                 .accessibilityIdentifier("external.workspace.reveal")
                         }
@@ -863,6 +878,7 @@ struct AgentShell<PhonePage: View>: View {
         let show = !sidebarShown
         withAnimation(Violet.glide) {
             if !fitsBothPanels && !chatCollapsed { previewRequested = false }
+            focusEmulator = false
             sidebar = show
         }
     }
@@ -1200,6 +1216,7 @@ struct Sidebar: View {
     @Binding var place: AgentPlace
     let newChat: () -> Void
     let hide: () -> Void
+    let showEmulator: () -> Void
     let rename: (UUID, String) -> Void
     let delete: (UUID) -> Void
     var renameCurrent: (String) -> Void = { _ in }
@@ -1286,6 +1303,17 @@ struct Sidebar: View {
             SidebarUpdateItem(updater: updater)
             // the local models while they arrive, and once when local chat is ready; it opens Settings → Models
             SidebarModelsItem(host: AppDelegate.shared, onboarding: AppDelegate.shared.onboarding, open: openModels)
+            AgentSetupButton(showEmulator: showEmulator) {
+                rowLabel(selected: false) {
+                    Image(systemName: "chevron.left.forwardslash.chevron.right").font(.system(size: 12)).frame(width: 16)
+                    Text(SetupWorkflow.externalAgent.title)
+                    Spacer(minLength: 4)
+                    Image(systemName: "doc.on.doc").font(.system(size: 12)).foregroundStyle(Violet.inkSoft)
+                        .accessibilityHidden(true)
+                }
+            }
+            .buttonStyle(SidebarRow())
+            .accessibilityIdentifier("sidebar.use_own_agent")
             row(selected: true, destination: .phone, action: {}) {
                 Image(systemName: "iphone").font(.system(size: 13)).frame(width: 16)
                 Text("Violet")
@@ -1453,23 +1481,27 @@ struct Sidebar: View {
             action()
             tab = destination
         } label: {
-            HStack(spacing: 10) { label() }
-                // moves as one when rows above it come or go
-                .geometryGroup()
-                .font(Violet.text(13.5))
-                .foregroundStyle(Violet.ink)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background {
-                    if selected && tab == destination {
-                        RoundedRectangle(cornerRadius: 11, style: .continuous).fill(Violet.fillSelected)
-                    }
-                }
-                .contentShape(Rectangle())
+            rowLabel(selected: selected && tab == destination, label: label)
         }
         .buttonStyle(SidebarRow())
         .accessibilityAddTraits(selected && tab == destination ? .isSelected : [])
+    }
+
+    private func rowLabel<Label: View>(selected: Bool, @ViewBuilder label: () -> Label) -> some View {
+        HStack(spacing: 10) { label() }
+            // moves as one when rows above it come or go
+            .geometryGroup()
+            .font(Violet.text(13.5))
+            .foregroundStyle(Violet.ink)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background {
+                if selected {
+                    RoundedRectangle(cornerRadius: 11, style: .continuous).fill(Violet.fillSelected)
+                }
+            }
+            .contentShape(Rectangle())
     }
 }
 

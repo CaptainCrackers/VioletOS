@@ -4,30 +4,52 @@ import Foundation
 struct AgentSkill {
     static func prompt(support: URL, checkout: URL) -> String {
         """
-        Set up Violet for this and future chats. Install the Violet skill from \(support.appendingPathComponent("agent-skills/violet").path) in your personal skills folder, including SKILL.md and connection.md. If you use a different format, adapt the guide for future chats.
+        Connect this coding session to Violet Agent’s local Preview emulator on this Mac. Keep my current project and coding setup. Read SKILL.md and connection.md in “\(support.appendingPathComponent("agent-skills/violet").path)”. If you support personal skills, install both together as the Violet skill for future chats, preserving any customizations.
 
-        Violet is preparing the VioletOS and Mac app sources at \(checkout.path). Get ready to build apps and games, modify VioletOS and work on the Mac app. Open Violet Agent if needed and check Preview using \(support.path). Tell me what's ready and ask what I'd like to make.
+        Run the connection checks in connection.md now. Use Violet’s bundled tools and this profile only. Start Preview if off, verify its status and inspect a fresh emulator screenshot. The optional VioletOS sources at “\(checkout.path)” aren’t required to connect. Keep credentials private and leave physical phones untouched.
+
+        Tell me what you verified. If blocked, guide me through one step at a time and retry. Once connected, ask what I’d like to build or test and use Preview to show the result.
         """
     }
 
-    static func stage(support: URL) throws {
+    static func stage(support: URL, explicitProfile: Bool = false) throws {
         let fm = FileManager.default
         let folder = support.appendingPathComponent("agent-skills/violet", isDirectory: true)
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
         let source = Bundle.main.object(forInfoDictionaryKey: "VioletSourceCommit") as? String ?? "unstamped development build"
-        let app = Bundle.main.bundleURL.path
-        let config = """
-        # Local Violet connection
-
-        App path (verify it still exists): \(app)
-        App bundle identifier: \(Bundle.main.bundleIdentifier ?? "unknown")
-        App source revision: \(source)
-        Initial support directory: \(support.path)
-
-        Use these details to find this installation if Violet is closed or multiple copies are running.
-        """
+        let config = connection(app: Bundle.main.bundleURL, support: support, source: source, explicitProfile: explicitProfile)
         try config.write(to: folder.appendingPathComponent("connection.md"), atomically: true, encoding: .utf8)
         try skill.write(to: folder.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
+    }
+
+    private static func connection(app: URL, support: URL, source: String, explicitProfile: Bool) -> String {
+        // Profile and app names may include spaces, apostrophes and shell metacharacters.
+        func quoted(_ path: String) -> String {
+            "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        }
+        let launch = explicitProfile ? #"open "$APP" --args --support-dir "$SUPPORT""# : #"open "$APP""#
+        return """
+        # Local Violet connection
+
+        App bundle identifier: \(Bundle.main.bundleIdentifier ?? "unknown")
+        App source revision: \(source)
+
+        Run locally on the Mac where Violet is installed. Keep these definitions together in the same shell. The bundled client reads the local credentials itself. Never display control.json or pass tokens in chat. If access to the profile or local socket is denied, request permission for that specific operation through your agent’s normal approval flow.
+
+        ```sh
+        APP=\(quoted(app.path))
+        SUPPORT=\(quoted(support.path))
+        violet_ctl() {
+            "$APP/Contents/Helpers/toolchain/bin/python3" -IB "$APP/Contents/Resources/violet-runtime/tools/violet_emu.py" ctl --support-dir "$SUPPORT" "$@"
+        }
+        violet_ctl capabilities
+        violet_ctl status
+        ```
+
+        1. If the app moved, locate this installation before running commands. If closed, use `\(launch)` and retry. If setup is still visible, ask the user to choose Open emulator. For an Xcode build without bundled tools, use the checkout fallback in SKILL.md.
+        2. Confirm supportDir matches this profile. If state is off, run `violet_ctl start`. If starting, wait and retry status for up to a minute. Never reset storage or switch to a physical phone to fix a failed check.
+        3. When running and ramAttached are true, run `violet_ctl screenshot "$SUPPORT/screenshots/preview.png"` and inspect the new PNG. Retry briefly during boot. Report what is visible, or the specific error and the next action. A copied prompt alone does not confirm a connection.
+        """
     }
 
     private static let skill = """
@@ -42,11 +64,9 @@ struct AgentSkill {
 
     ## Find the project and Preview
 
-    VioletOS, its built-in apps and the Mac app share https://github.com/Immortal-Protocols/VioletOS.git. Quick start prepares a checkout in the background. Use the user's existing project or the prepared sources. If the download failed, clone the repo into a free development folder. The root README.md and AGENTS.md cover the build and tests.
+    Start with the adjacent connection.md. Its bundled client works independently of a source download. Use the user's existing project. VioletOS, its built-in apps and the Mac app share https://github.com/Immortal-Protocols/VioletOS.git. Only fetch sources if the task needs them and there is no suitable checkout. Read the root README.md and AGENTS.md for builds and tests.
 
-    For Preview work, use the running Violet Agent or open the app listed in the adjacent connection.md with `open "$APP"`. That file also gives the support directory and source revision for this installation. If the app moved or the profile changed, resolve the current target. When multiple copies match, check which one the user means.
-
-    From the VioletOS checkout, set SUPPORT to that profile's support directory. Define this shell helper for the examples below.
+    For a development build without the bundled client, keep SUPPORT from connection.md and run this alternative helper from the matching VioletOS checkout.
 
     ```sh
     violet_ctl() { python3 tools/violet_emu.py ctl --support-dir "$SUPPORT" "$@"; }
@@ -54,7 +74,7 @@ struct AgentSkill {
     violet_ctl status
     ```
 
-    The CLI handles authentication. Keep control tokens and credentials out of prompts, skills and logs. If Preview is stopped, use `violet_ctl start`. If onboarding is blocking Preview, finish the other setup work and tell the user that Next opens Preview. For startup errors, try `violet_ctl logs host` and `violet_ctl logs runtime`.
+    Follow the same startup and verification steps in connection.md. For startup errors, try `violet_ctl logs host` and `violet_ctl logs runtime`. Keep control tokens and credentials out of prompts, skills and logs.
 
     ## Make an app or game
 
