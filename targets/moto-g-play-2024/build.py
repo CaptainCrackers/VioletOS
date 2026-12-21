@@ -14,6 +14,7 @@ Default output: build/sel4/fogona/boot.img. The handset trials used a temporary
 """
 import argparse
 import fcntl
+import gzip
 import hashlib
 import importlib.util
 import os
@@ -256,6 +257,14 @@ def abl_fdt_pa(ramdisk_bytes_len):
     )
 
 
+def meter_matches_initfs(path, enabled):
+    """Never reuse a dashboard without its packet gate, or a gate without its controller."""
+    data = path.read_bytes()
+    if data.startswith(b"VGZ1"):
+        data = gzip.decompress(data[8:])
+    return (b"etc/cell-meter\0" in data) == enabled
+
+
 def resolve_initfs_layout(requested, embedded_end_pa):
     """Resolve `initfs_layout` ('auto'|'image'|'ramdisk') given embedded loader end PA."""
     if requested not in ("auto", "image", "ramdisk"):
@@ -456,6 +465,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         fp_objects.append(fp_smc_obj)
     if gpu_firmware is not None:
         defines.append("-DFOGONA_GPU")
+    meter_enabled = bool(os.environ.get("VIOLET_METER_DIR"))
     if wlan_firmware is not None:
         defines.append("-DFOGONA_WLAN_LOADER")
         sys.path.insert(0, str(REPO / "targets/moto-g-pure"))
@@ -464,7 +474,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         for source in ["modem_smem.c", "firmware_services.c", "radio_platform.c", "qmi_cellular.c", "qmap.c", "ipa_gsi.c"] + (["audio_transport.c", "../ssc_wire.c", "../fastrpc_vfs.c"] if daily_audio else []):
             src_path = HERE / source[3:] if source.startswith("../") else wlan / source
             obj = out / (src_path.name + ".o")
-            run(common + (["-DFOGONA_METER"] if os.environ.get("VIOLET_METER_DIR") else [])
+            run(common + (["-DFOGONA_METER"] if meter_enabled else [])
                 + (["-DFOGONA_DAILY_AUDIO"] if daily_audio else []) + ["-DFOGONA_RADIO", "-DFOGONA_JOIN", "-DFOGONA_WPA",
                           "-I", bearssl / "inc", "-I", REPO / "services/radio/freestanding",
                           "-I", wlan, "-I", HERE, "-c", src_path, "-o", obj])
@@ -553,7 +563,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
 
     # 3. Build /apps initfs.cpio (reuse existing if --skip-initfs and present).
     initfs_path = out / "initfs.cpio"
-    if not (skip_initfs and initfs_path.exists()):
+    if not (skip_initfs and initfs_path.exists() and meter_matches_initfs(initfs_path, meter_enabled)):
         # (9 Dec) the handset's image has a hard edge, ABL's FDT (0x44bdf000): its apps are built as a
         # release is (fat LTO, one codegen unit), never the quicker development codegen of
         # tools/build_initfs.py `_cargo_dev_profile_env` (thin LTO, 4 units: +520 KiB of apps, past the FDT)
