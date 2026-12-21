@@ -6,6 +6,7 @@
 //! path when the networks allow one, and encrypt end to end:
 //! docs/agent-protocol.md.
 mod code;
+mod remix;
 mod builds;
 mod chat;
 mod models;
@@ -219,6 +220,7 @@ struct OverlayInstall {
 }
 
 struct Agent {
+    editor: Option<remix::Editor>,
     composer: faceplate::Composer,
     chat: chat::Chat,
     models: models::ModelPicker,
@@ -354,6 +356,7 @@ pub(crate) fn test_agent() -> Agent {
     let (speech, _) = mpsc::channel();
     let seed = [7; 32];
     Agent {
+        editor: None,
         composer: faceplate::Composer::new(),
         chat: chat::Chat::new(),
         models: models::ModelPicker::new(),
@@ -995,6 +998,9 @@ impl Agent {
         let t = v["t"].as_str().unwrap_or("");
         let text = |k: &str| v[k].as_str().unwrap_or("").to_string();
         match t {
+            "store_fork_result" if self.session.is_some() => {
+                if let Some(e) = self.editor.as_mut() {e.response(&v); self.dirty=true;}
+            }
             "publisher_proof_request" if self.session.is_some() => {
                 if let Some(id) = v["id"].as_str().filter(|id| id.len() == 36) {
                     self.send_json(json!({"t":"publisher_proof","id":id,"proof":publisher::proof(&v)}));
@@ -2577,6 +2583,7 @@ fn main() {
     let status = violet::sys("status");
     let status = violet::fields(&status);
     let mut a = Agent {
+        editor: None,
         composer: faceplate::Composer::new(),
         chat: chat::Chat::new(),
         models: models::ModelPicker::new(),
@@ -2689,7 +2696,7 @@ fn main() {
     if a.paired() {
         a.builds = builds::Builds::resume(&violet::sys(&format!("get {}", violet::faceplate::building::KEY)));
     }
-    a.receive_handoff();
+    a.receive_handoff(); a.receive_copy();
     let mut touch_start=None;
     a.connect();
     {
@@ -2752,7 +2759,7 @@ fn main() {
                     agent_focus_gained(&mut a);
                     a.ask_sheet();
                     host_phase(&mut a);
-                    a.receive_handoff();
+                    a.receive_handoff(); a.receive_copy();
                     a.update_mic();
                     a.sync_wakelock();
                     a.dirty = true;
@@ -2760,6 +2767,10 @@ fn main() {
                 Msg::Ui(e) if e.kind == violet::device::LIFECYCLE && e.value == violet::device::FOCUS_LOST => {
                     touch_start=None;
                     agent_focus_lost(&mut a);
+                }
+                Msg::Ui(e) if a.editor.is_some() && e.kind!=violet::device::LIFECYCLE => {
+                    a.edit_event(&e);
+                    touched=true;
                 }
                 Msg::Ui(e) if e.kind == violet::device::TOUCH_DOWN => { touched = true; touch_start=Some((e.x,e.y)); a.touch_down(e.x, e.y, e.t_us, &typography); }
                 Msg::Ui(e) if e.kind == violet::device::TOUCH_MOVE => {
@@ -3053,8 +3064,9 @@ fn main() {
         a.step_sheet();
         let opening = a.composer.moving() || a.notice.as_ref().is_some_and(|n| n.moving());
         let motion = faceplate::motion(&a);
-        let moving = a.focused && (opening || motion != faceplate::Motion::Still);
-        if a.focused && (opening || motion == faceplate::Motion::Whole) {
+        if a.editor.as_mut().is_some_and(|e|e.poll()){a.dirty=true;}
+        let moving = a.editor.is_none() && a.focused && (opening || motion != faceplate::Motion::Still);
+        if a.editor.is_none() && a.focused && (opening || motion == faceplate::Motion::Whole) {
             a.dirty = true;
         }
         // the live grain of the orange key steps on eight times a second
@@ -3086,7 +3098,8 @@ fn main() {
                     }
                     None => {
                         a.dirty = false;
-                        faceplate::frame(&a, &mut c, &typography, &fonts);
+                        if let Some(editor)=&a.editor {editor.draw(&mut c,&typography,&fonts);}
+                        else {faceplate::frame(&a, &mut c, &typography, &fonts);}
                         screen.show_all(&c);
                     }
                 }

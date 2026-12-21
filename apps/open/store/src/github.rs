@@ -10,6 +10,46 @@ use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 pub mod versions;
+pub mod detail;
+
+use std::sync::{Arc, atomic::{AtomicU8, Ordering}};
+
+/// Only one side of the cancel/commit race can win. A late tap must never
+/// claim that a package was cancelled after the OS took ownership.
+#[derive(Default, Clone)]
+pub struct Transfer(Arc<AtomicU8>);
+impl Transfer {
+    pub fn cancel(&self) -> bool {
+        self.0.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+    }
+    pub fn cancelled(&self) -> bool { self.0.load(Ordering::SeqCst) == 1 }
+    fn check(&self) -> Result<(), String> {
+        if self.cancelled() { Err("Download canceled".into()) } else { Ok(()) }
+    }
+    fn commit(&self) -> Result<(), String> {
+        self.0.compare_exchange(0, 2, Ordering::SeqCst, Ordering::SeqCst)
+            .map(|_| ()).map_err(|_| "Download canceled".to_string())
+    }
+}
+
+fn read_asset(mut stream: impl Read, asset: &ReleaseAsset, transfer: &Transfer, progress: &impl Fn(InstallStage)) -> Result<Vec<u8>, String> {
+    if asset.size == 0 || asset.size > MAX_ELF_BYTES as u64 { return Err("Invalid release size".into()); }
+    let mut bytes = Vec::with_capacity(asset.size as usize);
+    let mut buf = [0u8; 16384];
+    loop {
+        transfer.check()?;
+        let n = stream.read(&mut buf).map_err(|_| "Download interrupted")?;
+        if n == 0 { break; }
+        if bytes.len() + n > asset.size as usize { return Err("Release larger than expected".into()); }
+        bytes.extend_from_slice(&buf[..n]);
+        progress(InstallStage::Bytes(bytes.len() as u64, asset.size));
+    }
+    transfer.check()?;
+    progress(InstallStage::Verifying);
+    versions::verify_asset(asset, bytes.len() as u64, &sha256_hex(&bytes))?;
+    Ok(bytes)
+}
+
 
 pub const SEARCH_URL: &str =
     "https://api.github.com/search/repositories?q=topic:violetos&sort=stars&order=desc&per_page=100";
@@ -70,6 +110,7 @@ pub struct RemoteRepo {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AssetKind {
     Elf,
+    Python,
     Vbdl,
 }
 
@@ -88,6 +129,8 @@ pub struct ReleaseAsset {
 pub enum InstallStage {
     Checking,
     Downloading,
+    Bytes(u64, u64),
+    Verifying,
     Installing,
 }
 
@@ -114,6 +157,7 @@ pub enum InstallOutcome {
 }
 
 pub enum WorkerMsg {
+    Detail { key: String, result: Result<detail::Details, String> },
     Catalog(Result<Vec<RemoteRepo>, String>),
     Versions { key: String, result: Result<Vec<versions::Version>, String> },
     InstallProgress { key: String, stage: InstallStage },
@@ -993,6 +1037,8 @@ fn pick_asset_in_release(rel: &json::Val, pkg_id: &str, arch: TargetArch) -> Res
                 continue;
             }
             AssetKind::Elf
+        } else if name == "main.py" && size <= MAX_ELF_BYTES as u64 {
+            AssetKind::Python
         } else {
             continue;
         };
@@ -1302,7 +1348,10 @@ fn try_python_fallback(
     progress: &impl Fn(InstallStage),
 ) -> PreparedPayload {
     let branch = resolve_default_branch(repo, known_branch);
-    let commit = versions::resolve_ref(repo, "heads", &branch).ok();
+    let commit = match versions::resolve_ref(repo, "heads", &branch) {
+        Ok(commit) => Some(commit),
+        Err(reason) => return PreparedPayload::Error(reason),
+    };
     let source = commit.as_deref().unwrap_or(&branch);
     let main_url = format!("https://raw.githubusercontent.com/{repo}/{source}/main.py");
     progress(InstallStage::Downloading);
@@ -1410,6 +1459,7 @@ fn stream_vbdl_with_ops<R: Read>(
             return Err(format_install_error(&reply));
         }
         offset += buf.len() as u32;
+        if expected.is_some() { progress(InstallStage::Bytes(u64::from(offset),u64::from(expected_total))); }
         if !finished_stage && offset >= expected_total {
             progress(InstallStage::Installing);
             finished_stage = true;
@@ -1462,6 +1512,7 @@ fn install_or_update_from_github(
     preferred_branch: Option<&str>,
     replace: bool,
     selected: Option<&versions::Version>,
+    transfer: &Transfer,
     progress: impl Fn(InstallStage),
 ) -> InstallOutcome {
     let _guard = INSTALL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1476,6 +1527,10 @@ fn install_or_update_from_github(
     let default_title = preferred_title.map(|t| clean_title(t, &pkg_id))
         .unwrap_or_else(|| derive_title(repo_name, &pkg_id));
     let existing = is_installed(&pkg_id);
+    if transfer.cancelled() { return failed("Download canceled".into()); }
+    if replace && (!existing || !versions::load_receipt(&pkg_id).is_some_and(|r| r.repo.eq_ignore_ascii_case(&repo))) {
+        return failed("Update blocked. The installed app has a different or unknown source".into());
+    }
     let prior_fresh_only = versions::protected_update(&pkg_id);
     if let Err(err) = versions::guard_update(existing || replace, prior_fresh_only, false) {
         return failed(err);
@@ -1486,8 +1541,9 @@ fn install_or_update_from_github(
 
     progress(InstallStage::Checking);
     let release_policy = |asset: &ReleaseAsset, commit: Option<&str>| {
-        if asset.policy.is_some() && commit.is_none() {
-            return Err("Could not resolve the source for this install policy".into());
+        if asset.digest.is_none() { return Err("No published SHA-256. Release not installed".into()); }
+        if commit.is_none() {
+            return Err("Could not verify the release tag".into());
         }
         versions::fresh_only(&pkg_id, asset)
     };
@@ -1530,6 +1586,7 @@ fn install_or_update_from_github(
         }
     };
 
+    if let Err(e) = transfer.check() { return failed(e); }
     let (version, verified) = asset.as_ref().map_or(("Source".to_string(), false), |a| {
         (a.tag.clone().unwrap_or_else(|| "Release".into()), a.digest.is_some())
     });
@@ -1556,9 +1613,9 @@ fn install_or_update_from_github(
             if status != 200 { return failed(format!("Download returned HTTP {status}")); }
             let result = stream_vbdl_with_ops(
                 &mut stream, content_len, Some(asset), &pkg_id, &title,
-                &mut |chunk| fs::write(BUNDLE_CHUNK_FILE, chunk).map_err(|e| format!("Chunk staging failed: {e}")),
+                &mut |chunk| { transfer.check()?; fs::write(BUNDLE_CHUNK_FILE, chunk).map_err(|e| format!("Chunk staging failed: {e}")) },
                 &mut |cmd| violet::sys(cmd),
-                &mut || versions::begin_receipt(&pkg_id),
+                &mut || { transfer.commit()?; versions::begin_receipt(&pkg_id) },
                 &progress,
             );
             let _ = fs::remove_file(BUNDLE_CHUNK_FILE);
@@ -1568,14 +1625,22 @@ fn install_or_update_from_github(
             let payload = match asset {
                 Some(ref asset) => {
                     progress(InstallStage::Downloading);
-                    let resp = match http_get_follow(&asset.url, &[("Accept", "application/octet-stream"), ("User-Agent", "VioletOS")]) {
-                        Ok(r) => r,
-                        Err(e) => return failed(e),
+                    let (status, length, stream) = match violet::http::get_stream_follow(
+                        &asset.url, &[("Accept", "application/octet-stream"), ("User-Agent", "VioletOS")],
+                        &[("User-Agent", "VioletOS")], MAX_REDIRECTS) {
+                        Ok(r) => r, Err(e) => return failed(format!("Network error: {e}")),
                     };
-                    if resp.status != 200 { return failed(format!("Download returned HTTP {}", resp.status)); }
-                    if let Err(e) = versions::verify_asset(asset, resp.body.len() as u64, &sha256_hex(&resp.body)) { return failed(e); }
-                    if let Err(e) = verify_elf(&resp.body, TargetArch::current()) { return failed(e.into()); }
-                    resp.body
+                    if status != 200 { return failed(format!("Download returned HTTP {status}")); }
+                    if length.is_some_and(|len| len != asset.size) { return failed("Release size mismatch".into()); }
+                    let bytes = match read_asset(stream, asset, transfer, &progress) {
+                        Ok(bytes) => bytes, Err(e) => return failed(e),
+                    };
+                    if asset.kind == AssetKind::Python {
+                        if !bytes.starts_with(b"#!/bin/python3\n") || std::str::from_utf8(&bytes).is_err() {
+                            return failed("Invalid Python release".into());
+                        }
+                    } else if let Err(e) = verify_elf(&bytes, TargetArch::current()) { return failed(e.into()); }
+                    bytes
                 }
                 None => match try_python_fallback(&repo, preferred_branch, &title, &progress) {
                     PreparedPayload::Ready { bytes, title: name, commit: source } => {
@@ -1590,7 +1655,7 @@ fn install_or_update_from_github(
                 },
             };
             progress(InstallStage::Installing);
-            install_payload(&pkg_id, &title, &payload, replace, fresh_only)
+            install_payload(&pkg_id, &title, &payload, replace, fresh_only, transfer)
         }
     };
     match outcome {
@@ -1605,8 +1670,10 @@ fn install_or_update_from_github(
     }
 }
 
-fn install_payload(pkg_id: &str, title: &str, payload: &[u8], replace: bool, fresh_only: bool) -> Result<(String, u64), String> {
+fn install_payload(pkg_id: &str, title: &str, payload: &[u8], replace: bool, fresh_only: bool, transfer: &Transfer) -> Result<(String, u64), String> {
+    transfer.check()?;
     ensure_install_consent()?;
+    transfer.commit()?;
     if fresh_only { versions::persist_update_guard(pkg_id)?; }
     let digest = sha256_hex(payload);
     let staged_path = format!("/tmp/get-{digest}");
@@ -1626,46 +1693,6 @@ fn install_payload(pkg_id: &str, title: &str, payload: &[u8], replace: bool, fre
     let result = violet::sys(&cmd);
     let _ = fs::remove_file(&staged_path);
     if result.trim() == "ok" { Ok((digest, payload.len() as u64)) } else { Err(format_install_error(&result)) }
-}
-
-pub fn install_from_github(
-    key: &str,
-    repo: &str,
-    preferred_pkg_id: Option<&str>,
-    preferred_title: Option<&str>,
-    preferred_branch: Option<&str>,
-    progress: impl Fn(InstallStage),
-) -> InstallOutcome {
-    install_or_update_from_github(
-        key,
-        repo,
-        preferred_pkg_id,
-        preferred_title,
-        preferred_branch,
-        false,
-        None,
-        progress,
-    )
-}
-
-pub fn update_from_github(
-    key: &str,
-    repo: &str,
-    preferred_pkg_id: Option<&str>,
-    preferred_title: Option<&str>,
-    preferred_branch: Option<&str>,
-    progress: impl Fn(InstallStage),
-) -> InstallOutcome {
-    install_or_update_from_github(
-        key,
-        repo,
-        preferred_pkg_id,
-        preferred_title,
-        preferred_branch,
-        true,
-        None,
-        progress,
-    )
 }
 
 pub fn uninstall_app(key: &str, pkg_id: &str) -> InstallOutcome {
@@ -1698,68 +1725,23 @@ pub fn spawn_versions(tx: Sender<WorkerMsg>, key: String, repo: String, pkg: Str
     });
 }
 
-pub fn spawn_version_install(
-    tx: Sender<WorkerMsg>, key: String, pkg: String, title: String, replace: bool, version: versions::Version,
-) {
+pub fn spawn_download(
+    tx: Sender<WorkerMsg>, key: String, repo: String, pkg: Option<String>, title: Option<String>,
+    branch: Option<String>, replace: bool, version: Option<versions::Version>,
+) -> Transfer {
+    let handle = Transfer::default();
+    let transfer = handle.clone();
     std::thread::spawn(move || {
         let outcome = install_or_update_from_github(
-            &key, &version.repo, Some(&pkg), Some(&title), None, replace, Some(&version),
+            &key, &repo, pkg.as_deref(), title.as_deref(), branch.as_deref(), replace, version.as_ref(), &transfer,
             |stage| { let _ = tx.send(WorkerMsg::InstallProgress { key: key.clone(), stage }); },
         );
+        let outcome = if transfer.cancelled() {
+            InstallOutcome::Error { key, message: "Download canceled".into() }
+        } else { outcome };
         let _ = tx.send(WorkerMsg::InstallDone(outcome));
     });
-}
-
-pub fn spawn_install(
-    tx: Sender<WorkerMsg>,
-    key: String,
-    repo: String,
-    preferred_pkg_id: Option<String>,
-    preferred_title: Option<String>,
-    preferred_branch: Option<String>,
-) {
-    std::thread::spawn(move || {
-        let outcome = install_from_github(
-            &key,
-            &repo,
-            preferred_pkg_id.as_deref(),
-            preferred_title.as_deref(),
-            preferred_branch.as_deref(),
-            |stage| {
-                let _ = tx.send(WorkerMsg::InstallProgress {
-                    key: key.clone(),
-                    stage,
-                });
-            },
-        );
-        let _ = tx.send(WorkerMsg::InstallDone(outcome));
-    });
-}
-
-pub fn spawn_update(
-    tx: Sender<WorkerMsg>,
-    key: String,
-    repo: String,
-    preferred_pkg_id: Option<String>,
-    preferred_title: Option<String>,
-    preferred_branch: Option<String>,
-) {
-    std::thread::spawn(move || {
-        let outcome = update_from_github(
-            &key,
-            &repo,
-            preferred_pkg_id.as_deref(),
-            preferred_title.as_deref(),
-            preferred_branch.as_deref(),
-            |stage| {
-                let _ = tx.send(WorkerMsg::InstallProgress {
-                    key: key.clone(),
-                    stage,
-                });
-            },
-        );
-        let _ = tx.send(WorkerMsg::InstallDone(outcome));
-    });
+    handle
 }
 
 pub fn spawn_uninstall(tx: Sender<WorkerMsg>, key: String, pkg_id: String) {
@@ -2233,4 +2215,40 @@ mod tests {
         assert!(!cmds.iter().any(|cmd| cmd.starts_with("install-app .bundle-end")));
     }
 
+}
+
+#[cfg(test)]
+mod transfer_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    fn script(data:&[u8])->ReleaseAsset{
+        ReleaseAsset{name:"main.py".into(),url:"https://github.com/a/b/releases/download/v1/main.py".into(),size:data.len() as u64,kind:AssetKind::Python,tag:Some("v1".into()),digest:Some(sha256_hex(data)),policy:None}
+    }
+
+    #[test]
+    fn progress_counts_actual_bytes_and_verification_rejects_changes(){
+        let bytes=vec![42u8;45000];
+        let asset=script(&bytes);
+        let log=RefCell::new(Vec::new());
+        let t=Transfer::default();
+        assert_eq!(read_asset(bytes.as_slice(),&asset,&t,&|stage|log.borrow_mut().push(stage)).unwrap(),bytes);
+        assert_eq!(&*log.borrow(),&[InstallStage::Bytes(16384,45000),InstallStage::Bytes(32768,45000),InstallStage::Bytes(45000,45000),InstallStage::Verifying]);
+        let mut bad=bytes.clone();
+        bad[990]^=1;
+        assert!(read_asset(bad.as_slice(),&asset,&t,&|_|{}).unwrap_err().contains("checksum"));
+        assert!(read_asset(&bytes[..600],&asset,&t,&|_|{}).is_err());
+    }
+
+    #[test]
+    fn cancel_between_chunks_prevents_commit_and_retry_gets_its_own_token(){
+        let data=vec![0u8;32768];
+        let t=Transfer::default();
+        let r=read_asset(data.as_slice(),&script(&data),&t,&|_|{t.cancel();});
+        assert_eq!(r.unwrap_err(),"Download canceled");
+        assert!(t.commit().is_err());
+        let retry=Transfer::default();
+        assert!(retry.commit().is_ok());
+        assert!(!retry.cancel());
+    }
 }

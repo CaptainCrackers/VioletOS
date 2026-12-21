@@ -329,7 +329,7 @@ pub fn build_with_state(home: &str, manifests: &str, installed: &str, remote: &[
 }
 
 /// The entries a search shows: those whose name holds what is typed, the earlier it stands
-/// in the name the higher (`draw` in store.js); then those found by their identifier only.
+/// in the name the higher (`draw` in store.js); then identifier, author and repository matches.
 pub fn narrowed<'a>(entries: &'a [Entry], query: &str) -> Vec<&'a Entry> {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
@@ -337,7 +337,13 @@ pub fn narrowed<'a>(entries: &'a [Entry], query: &str) -> Vec<&'a Entry> {
     }
     let mut found: Vec<(usize, &Entry)> = entries
         .iter()
-        .filter_map(|e| e.title.to_lowercase().find(&q).or_else(|| e.id.contains(&q).then_some(usize::MAX)).map(|at| (at, e)))
+        .filter_map(|e| {
+            let by_author = q.chars().count() >= 2
+                && e.maker.iter().chain(&e.from).any(|s| s.to_lowercase().contains(&q));
+            let at = e.title.to_lowercase().find(&q)
+                .or_else(|| (e.id.contains(&q) || by_author).then_some(usize::MAX))?;
+            Some((at, e))
+        })
         .collect();
     found.sort_by_key(|(at, _)| *at);
     found.into_iter().map(|(_, e)| e).collect()

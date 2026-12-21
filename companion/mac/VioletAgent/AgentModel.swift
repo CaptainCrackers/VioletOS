@@ -395,6 +395,7 @@ final class AgentModel: ObservableObject {
     unowned let host: HostModel
     let shield: Shield
     private var link: PhoneLink!
+    private var pendingStoreFork: (peer: String, session: ObjectIdentifier, request: StoreFork)?
     private var shieldSession: UUID?
     private var idleSince: Date?
     private var started = false
@@ -1646,7 +1647,7 @@ final class AgentModel: ObservableObject {
         ["type": "function", "name": "get_github_app",
          "description": "Download a public GitHub repository tagged with the violetos topic into this workspace's github/ folder. Returns the folder and its files.",
          "inputSchema": ["type": "object", "properties": [
-            "repo": ["type": "string", "description": "OWNER/REPO"]],
+            "repo": ["type": "string", "description": "OWNER/REPO or OWNER/REPO@40-character-commit"]],
                          "required": ["repo"]]],
     ]
 
@@ -3685,6 +3686,35 @@ final class AgentModel: ObservableObject {
 
     private func phoneMessage(_ o: [String: Any]) {
         switch o["t"] as? String {
+        case "store_fork":
+            guard let repo = o["repo"] as? String, let commit = o["commit"] as? String,
+                  let confirm = o["confirm"] as? Bool, o["visibility"] as? String == "public",
+                  let key = phone?.key, let session = link else { return }
+            let expected = pendingStoreFork.flatMap { $0.peer == key && $0.session == ObjectIdentifier(session) ? $0.request : nil }
+            pendingStoreFork = nil
+            if confirm {
+                guard let expected, expected.repo == repo, expected.commit == commit,
+                      expected.account == o["account"] as? String,
+                      expected.destination == o["destination"] as? String else { return }
+            }
+            let gh = AgentSetupTool.githubCLI
+            Task { @MainActor in
+                let reviewed = await Task.detached(priority: .userInitiated) { () -> StoreFork? in
+                    let api: StoreFork.API = { try StoreFork.github(gh, $0) }
+                    do {
+                        if confirm, let expected {
+                            try expected.create(api: api)
+                            return expected
+                        }
+                        return try StoreFork.review(repo: repo, commit: commit, api: api)
+                    } catch { return nil }
+                }.value
+                guard self.phone?.key == key, self.link === session else { return }
+                if !confirm { self.pendingStoreFork = reviewed.map { (key, ObjectIdentifier(session), $0) } }
+                session.send(["t": "store_fork_result", "repo": repo, "commit": commit,
+                              "account": reviewed?.account ?? "", "destination": reviewed?.destination ?? "",
+                              "visibility": "public", "created": confirm && reviewed != nil, "ok": reviewed != nil])
+            }
         case "accept_offer", "dismiss_offer", "offer_status":
             let arch = phoneArch ?? phone?.architecture ?? "aarch64"
             host.promotionService.handlePhoneMessage(o, fromPhoneKey: phone?.key, targetArch: arch)

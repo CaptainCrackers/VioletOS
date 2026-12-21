@@ -286,7 +286,7 @@ pub(super) fn verify_asset(asset: &ReleaseAsset, length: u64, digest: &str) -> R
 }
 
 /// Bounded download for the published install policy.
-fn read_bounded(url: &str, limit: usize) -> Result<Option<Vec<u8>>, String> {
+pub(super) fn read_bounded(url: &str, limit: usize) -> Result<Option<Vec<u8>>, String> {
     let (status, length, stream) = violet::http::get_stream_follow(
         url,
         &[("User-Agent", "VioletOS")],

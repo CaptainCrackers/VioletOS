@@ -1,19 +1,6 @@
-//! Store as Faceplate draws it (os/apps/store.js; HANDOFF section 0, round 15, and 7): the
-//! title and the search field pinned, the list scrolling under them in a window with round
-//! corners, one quiet key in every row, and the accent key that adds your own.
-//!
-//! The catalogue is the image's and the installed package registry's. A request for an
-//! application or a Git repository is handed to the owner's paired Agent: that is what a
-//! fetch is on the handset. The row shows it as the reference does (the bar fills, the key
-//! turns) from the touch until the Agent has the screen, and when the application has
-//! arrived the fill lets go toward the key and a check mark draws itself in the key
-//! (round 17), which then shows the open mark.
-//!
-//! Round 25 (HANDOFF section 0, "The Store"): under the search field, pinned with it, the
-//! kinds Top · Games · Tools · Media · All; in a kind each bar says who made it; a bar of an
-//! application that is not here, touched anywhere but its key, opens its page from the right:
-//! its picture large, its name and maker, three figures, a line about it, what it may use,
-//! its kind and where it comes from, and at the foot Get and the agent's key.
+//! Discover applications, verify releases and open a private or forked
+//! project in Agent. See ../BRIEF.md for the interaction model.
+mod product;
 mod catalogue;
 mod github;
 mod motion;
@@ -152,7 +139,7 @@ fn scrolls(target: Target) -> bool {
 }
 
 fn page_scrolls(target: Target) -> bool {
-    matches!(target, Target::PageBody | Target::PageUpdate | Target::PageRemove | Target::PageVersions | Target::PageVersion(_))
+    matches!(target, Target::PageBody | Target::Copy | Target::Metadata | Target::PageUpdate | Target::PageRemove | Target::PageVersions | Target::PageVersion(_))
 }
 
 fn format_size(bytes: u64) -> String {
@@ -290,6 +277,10 @@ struct Page {
     /// How far what scrolls reaches, as last drawn.
     content: f32,
     /// Two-tap safeguard on removing an installed app from Store.
+    origin: Option<f32>,
+    details: Option<Result<github::detail::Details,String>>,
+    loading: bool,
+    copying: bool,
     confirm_remove: bool,
     receipt: Option<github::versions::Receipt>,
     protected_update: bool,
@@ -312,6 +303,7 @@ impl Page {
             scroll: 0.0,
             list: fp::scroll::Scroller::new(1.0, 0.0),
             content: 0.0,
+            origin: None, details: None, loading: false, copying: false,
             confirm_remove: false,
             receipt: None,
             protected_update: false,
@@ -478,6 +470,7 @@ enum Target {
     PageUpdate,
     PageRemove,
     PageVersions,
+    Copy, Local, Fork, Metadata, Refresh,
     PageVersion(usize),
     PageGrip,
     PageBody,
@@ -545,6 +538,9 @@ struct Store {
     fetching: HashMap<String, Instant>,
     /// Active direct GitHub downloads/installs by entry key (or `SHEET_KEY`).
     downloading: HashMap<String, github::InstallStage>,
+    transfers: HashMap<String, github::Transfer>,
+    failed: HashSet<String>,
+    offline: Option<String>,
     /// Active Store-triggered removals by entry key.
     removing: HashSet<String>,
     /// Entries whose GitHub repo had no matching `.elf` release asset (offer Agent fallback).
@@ -618,6 +614,7 @@ impl Store {
             sheet: Glide::at(0.0),
             fetching: HashMap::new(),
             downloading: HashMap::new(),
+            transfers: HashMap::new(), failed: HashSet::new(), offline: None,
             removing: HashSet::new(),
             no_release: HashSet::new(),
             remote,
@@ -669,11 +666,19 @@ impl Store {
             match msg {
                 github::WorkerMsg::Catalog(Ok(repos)) => {
                     self.refreshing = false;
+                    self.offline = None;
                     github::save_cache(&repos);
                     self.remote = repos;
                     self.rebuild_catalog();
                 }
-                github::WorkerMsg::Catalog(Err(_)) => {
+                github::WorkerMsg::Detail {key,result} => {
+                    if let Some(page)=self.page.as_mut().filter(|p|p.id==key && p.loading) {
+                        page.loading=false;
+                        page.details=Some(result);
+                    }
+                }
+                github::WorkerMsg::Catalog(Err(err)) => {
+                    self.offline = Some(if err.contains("rate limit") {"GitHub limit · Retry"} else {"Offline · Retry"}.into());
                     self.refreshing = false;
                 }
                 github::WorkerMsg::Versions { key, result } => {
@@ -693,6 +698,8 @@ impl Store {
                         if self.entries.iter().any(|e| e.key == key && e.mine()) {
                             mark_mine(&pkg_id);
                         }
+                        self.transfers.remove(&key);
+                        self.failed.remove(&key);
                         self.fetching.remove(&key);
                         self.downloading.remove(&key);
                         self.removing.remove(&key);
@@ -718,6 +725,8 @@ impl Store {
                         if !receipt_saved { self.tell("Installed; source receipt unavailable"); }
                     }
                     github::InstallOutcome::Uninstalled { key, pkg_id } => {
+                        self.transfers.remove(&key);
+                        self.failed.remove(&key);
                         self.fetching.remove(&key);
                         self.downloading.remove(&key);
                         self.removing.remove(&key);
@@ -731,6 +740,8 @@ impl Store {
                         self.rebuild_catalog();
                     }
                     github::InstallOutcome::NoRelease { key, repo, reason } => {
+                        self.transfers.remove(&key);
+                        self.failed.remove(&key);
                         self.fetching.remove(&key);
                         self.downloading.remove(&key);
                         self.removing.remove(&key);
@@ -746,6 +757,8 @@ impl Store {
                         }
                     }
                     github::InstallOutcome::Error { key, message } => {
+                        self.transfers.remove(&key);
+                        self.failed.remove(&key);
                         self.fetching.remove(&key);
                         self.downloading.remove(&key);
                         self.removing.remove(&key);
@@ -757,6 +770,10 @@ impl Store {
                                 page.receipt = github::versions::load_receipt(&entry.id);
                                 page.protected_update = github::versions::protected_update(&entry.id);
                             }
+                        }
+                        if message != "Download canceled" {
+                            self.failed.insert(key);
+                            fp::feel::haptic("error");
                         }
                         self.message = message;
                     }
@@ -836,6 +853,10 @@ impl Store {
     /// What the list shows: the search's finds, or the chosen kind; on Studio's first page the
     /// three most fetched and then every application of the kind its switch has chosen.
     fn results(&self) -> Vec<&Entry> {
+        if studio_on() && self.mix() && !self.query.trim().is_empty() {
+            return catalogue::narrowed(&self.entries,&self.query).into_iter().filter(|e|
+                self.kind2==0 || e.kind==catalogue::Kind::chosen(self.kind2+1)).collect();
+        }
         if self.mix_page() {
             return self.mix_rows().0;
         }
@@ -989,7 +1010,7 @@ impl Store {
     /// (`.st-get`: Get across what is left of the square, a seam apart).
     fn page_deck(&self) -> (f32, f32, f32) {
         let h = Self::key_h();
-        let get_w = FULL - layout::SEAM - h;
+        let get_w = FULL - layout::SEAM - if self.page.as_ref().is_some_and(|p|matches!(p.details,Some(Ok(_)))) {134.} else {h};
         (self.foot() - h, get_w, layout::MARGIN + get_w + layout::SEAM)
     }
 
@@ -1004,6 +1025,14 @@ impl Store {
     }
 
     fn page_hit(&self, x: f32, y: f32) -> Target {
+        if self.page.as_ref().is_some_and(|p|p.copying) {
+            return match y as i32 {
+                297..=401 if (20.0..340.0).contains(&x) => Target::Local,
+                410..=514 if (20.0..340.0).contains(&x) => Target::Fork,
+                541..=605 if (20.0..340.0).contains(&x) => Target::PageBack,
+                _ => Target::Nothing,
+            };
+        }
         if parts::back_hit(x, y) {
             return Target::PageBack;
         }
@@ -1013,7 +1042,7 @@ impl Store {
                 return Target::PageGet;
             }
             if (ask_x..layout::MARGIN + FULL).contains(&x) {
-                return Target::PageAsk;
+                return if self.page.as_ref().is_some_and(|p| matches!(p.details,Some(Ok(_)))){Target::Copy}else{Target::PageAsk};
             }
         }
         // the strip at the left edge draws the page back (os/pane.js, the grip; a tenth of the
@@ -1167,6 +1196,9 @@ impl Store {
                 Target::Sheet
             };
         }
+        if studio_on() && x < 32. && self.page.as_ref().is_some_and(|p| p.leaving && p.at.moving()) {
+            return Target::PageGrip;
+        }
         if self.on_page() {
             return self.page_hit(x, y);
         }
@@ -1222,6 +1254,7 @@ impl Store {
         if (field..field + fp::studio::FIELD_H).contains(&y) {
             return if !self.query.is_empty() && x >= studio::X + studio::W - 48.0 { Target::Clear } else { Target::Search };
         }
+        if self.offline.is_some() && (40.0..104.0).contains(&(y+lift)) && x>196.0 {return Target::Refresh;}
         if self.mix_page() {
             let m = self.mix_layout();
             if (m.yours - lift..m.yours - lift + studio::YOURS_H).contains(&y) {
@@ -1249,7 +1282,7 @@ impl Store {
             return Target::Build;
         }
         // the capsule's target reaches 12 beyond it: the whole end of the row
-        let word = self.results().get(i).map_or("Open", |e| if e.mine() { if e.installed { "Open" } else { "Add" } } else { studio_word(self.state(e)).0 });
+        let word = self.results().get(i).map_or("Open", |e| if self.failed.contains(&e.key) {"Retry"} else if e.mine() { if e.installed { "Open" } else { "Add" } } else { studio_word(self.state(e)).0 });
         if x >= studio::X + studio::W - studio::PILL_END - studio::pill_reach(word) - BETWEEN { Target::RowKey(i) } else { Target::Row(i) }
     }
 
@@ -1308,14 +1341,14 @@ impl Store {
             let branch = self.known_branch(&repo);
             self.fetching.insert(entry.key.clone(), Instant::now());
             self.downloading.insert(entry.key.clone(), github::InstallStage::Checking);
-            github::spawn_install(
+            self.transfers.insert(entry.key.clone(),github::spawn_download(
                 self.worker_tx.clone(),
                 entry.key.clone(),
                 repo,
                 Some(entry.id.clone()),
                 Some(entry.title.clone()),
-                branch,
-            );
+                branch,false,None,
+            ));
             return;
         }
         self.fetching.insert(entry.key.clone(), Instant::now());
@@ -1336,14 +1369,14 @@ impl Store {
         self.fetching.insert(entry.key.clone(), Instant::now());
         self.downloading.insert(entry.key.clone(), github::InstallStage::Checking);
         let branch = self.known_branch(&repo);
-        github::spawn_update(
+        self.transfers.insert(entry.key.clone(),github::spawn_download(
             self.worker_tx.clone(),
             entry.key.clone(),
             repo,
             Some(entry.id.clone()),
             Some(entry.title.clone()),
-            branch,
-        );
+            branch,true,None,
+        ));
     }
 
     /// Remove a Store/Agent-installed app from `APPSTORE`.
@@ -1369,7 +1402,28 @@ impl Store {
             page.receipt = github::versions::load_receipt(&entry.id);
             page.protected_update = github::versions::protected_update(&entry.id);
         }
+        if fp::look().settings.is("reduce","on") {page.at.set(0.0);}
         self.page = Some(page);
+        self.load_details();
+    }
+
+    fn load_details(&mut self) {
+        if cfg!(test) { return; }
+        let Some(entry)=self.page_entry().cloned() else {return};
+        let Some(repo)=self.page_repo(&entry) else{return};
+        let Some(p)=self.page.as_mut() else{return};
+        if p.loading{return;}
+        p.loading=true;
+        let pin=p.receipt.as_ref().filter(|r|r.repo.eq_ignore_ascii_case(&repo)).and_then(|r|r.commit.clone());
+        github::detail::spawn(self.worker_tx.clone(),entry.key,repo,entry.id,pin);
+    }
+
+    fn cancel(&mut self, key:&str) -> bool {
+        if let Some(handle)=self.transfers.get(key) {
+            if handle.cancel() { fp::feel::haptic("tick"); }
+            return true;
+        }
+        false
     }
 
     fn page_repo(&self, entry: &Entry) -> Option<String> {
@@ -1411,10 +1465,10 @@ impl Store {
         page.confirm_version = None;
         self.fetching.insert(entry.key.clone(), Instant::now());
         self.downloading.insert(entry.key.clone(), github::InstallStage::Checking);
-        github::spawn_version_install(
-            self.worker_tx.clone(), entry.key.clone(), entry.id.clone(),
-            entry.title.clone(), entry.installed, version,
-        );
+        self.transfers.insert(entry.key.clone(), github::spawn_download(
+            self.worker_tx.clone(),entry.key.clone(),repo,Some(entry.id.clone()),
+            Some(entry.title.clone()), None, entry.installed,Some(version),
+        ));
     }
 
     /// Send the page away to the right, with the speed of the finger that drew it back if one did.
@@ -1422,6 +1476,7 @@ impl Store {
         if let Some(page) = self.page.as_mut() {
             page.leaving = true;
             page.send(W, velocity);
+            if fp::look().settings.is("reduce","on") {page.at.set(W);}
         }
     }
 
@@ -1476,7 +1531,7 @@ impl Store {
         self.typing = None;
         self.sheet_busy = true;
         self.downloading.insert(SHEET_KEY.into(), github::InstallStage::Checking);
-        github::spawn_install(self.worker_tx.clone(), SHEET_KEY.into(), repo, None, None, branch);
+        self.transfers.insert(SHEET_KEY.into(),github::spawn_download(self.worker_tx.clone(), SHEET_KEY.into(), repo, None, None, branch,false,None));
     }
 
     fn input(&mut self, key: Key) {
@@ -1553,6 +1608,7 @@ impl Store {
                 }
                 let state = self.state(&entry);
                 if matches!(target, Target::RowKey(_)) {
+                    if self.cancel(&entry.key){return;}
                     if entry.installed {
                         self.open(&entry.id);
                     } else {
@@ -1562,7 +1618,9 @@ impl Store {
                     self.open(&entry.id);
                 } else {
                     // anywhere but its key: its page, from the right
+                    let y=self.row_top(i);
                     self.inspect(&entry.key);
+                    if let Some(page)=self.page.as_mut(){page.origin=Some(y);}
                 }
             }
             Target::Kind(i) => {
@@ -1588,9 +1646,23 @@ impl Store {
                     self.kind2 = k;
                 }
             }
+            Target::Refresh => self.start_refresh(),
+            Target::Metadata => self.load_details(),
+            Target::Copy => {if let Some(p)=self.page.as_mut(){p.copying=true;fp::feel::haptic("press");}},
+            Target::Local | Target::Fork => {
+                let Some(entry)=self.page_entry().cloned() else{return};
+                if let Some(p)=self.page.as_mut(){
+                    p.copying=false;
+                    if !p.details.as_ref().and_then(|r|r.as_ref().ok()).is_some_and(|d| d.handoff(&entry.id,&entry.title,target==Target::Fork)){
+                        self.tell("Couldn’t open Violet Agent");
+                    }
+                }
+            }
+            Target::PageBack if self.page.as_ref().is_some_and(|p|p.copying) =>self.page.as_mut().unwrap().copying=false,
             Target::PageBack => self.close_page(0.0),
             Target::PageGet => {
                 let Some(entry) = self.page_entry().cloned() else { return };
+                if self.cancel(&entry.key){return;}
                 if entry.installed {
                     // (a game opens over the Arcade there; the Arcade is its own application)
                     self.open(&entry.id);
@@ -1643,7 +1715,7 @@ impl Store {
                     self.hand_over();
                 }
             }
-            Target::SheetCancel => self.hide_sheet(0.0),
+            Target::SheetCancel => if !self.cancel(SHEET_KEY){ self.hide_sheet(0.0); },
             Target::SheetClear => {
                 fp::feel::haptic("tick");
                 self.address.clear();
@@ -1699,7 +1771,7 @@ impl Store {
                 }
                 let target = self.hit(x, y);
                 // (in Studio a row is pressed too: its tile a step deeper)
-                self.pressed = (matches!(target, Target::RowKey(_) | Target::Build | Target::Add | Target::SheetKey | Target::SheetCancel | Target::Ask | Target::Dismiss | Target::PageBack | Target::PageGet | Target::PageAsk | Target::PageUpdate | Target::PageRemove | Target::PageVersions | Target::PageVersion(_))
+                self.pressed = (matches!(target, Target::RowKey(_) | Target::Build | Target::Add | Target::SheetKey | Target::SheetCancel | Target::Ask | Target::Dismiss | Target::PageBack | Target::Copy | Target::Local | Target::Fork | Target::Metadata | Target::PageGet | Target::PageAsk | Target::PageUpdate | Target::PageRemove | Target::PageVersions | Target::PageVersion(_))
                     || (studio_on() && matches!(target, Target::Row(_) | Target::Yours)))
                 .then_some(target);
                 // only a key that does something answers a touch
@@ -1710,7 +1782,7 @@ impl Store {
                     }
                     _ => false,
                 };
-                if busy {
+                if busy && !matches!(target,Target::RowKey(_)|Target::PageGet) {
                     self.pressed = None;
                 }
                 // what is in the list waits until the finger stays still or lifts, as it may be
@@ -1750,6 +1822,7 @@ impl Store {
                     if target == Target::PageGrip && page.at.moving() {
                         // so is a page on its way, by its grip
                         resume = Some((page.at.target, page.at.target <= 0.0));
+                        page.leaving=false;
                         page.at.set(page.at.value);
                     }
                     from = page.at.value;
@@ -1857,6 +1930,7 @@ impl Store {
                     match (down.resume, down.target) {
                         (Some((to, opening)), Target::PageGrip) => {
                             if let Some(page) = self.page.as_mut() {
+                                page.leaving=!opening;
                                 page.at.to(to, opening, 0.0, now);
                             }
                         }
@@ -2116,7 +2190,7 @@ impl Store {
         // a notice that stands wakes the screen when it is time for it to go
         let notice = self.notice.as_ref().and_then(|(_, _, n)| n.due(now)).filter(|_| held_ms().is_none());
         let worker = (self.refreshing || !self.downloading.is_empty()
-            || self.page.as_ref().is_some_and(|page| page.versions_loading))
+            || self.page.as_ref().is_some_and(|page| page.versions_loading || page.loading))
             .then_some(Duration::from_millis(60));
         // a press held back in the list, or a quick tap waiting for its flash to be over
         let held = self.held.wait(now);
@@ -2182,7 +2256,7 @@ impl Store {
             let landing = self.landed.get(&entry.key).map(|at| since(*at));
             // what filled the bar: growing while it is fetched, cut away toward the key when it has come
             let filled = match (self.fetching.get(&entry.key), landing.and_then(motion::wipe)) {
-                (Some(began), _) => Some((0.0, motion::fill(since(*began)), 1.0)),
+                (Some(_), _) => None,
                 (None, Some((cut, tone))) => Some((cut, 1.0, tone)),
                 _ => None,
             };
@@ -2243,7 +2317,8 @@ impl Store {
         cv.set_clip(window);
         // (its words move with it by whole device pixels)
         let shift = cv.shift_by(-fp::px(lift));
-        f.label_mid(cv, studio::name_style(), "Store", 0.0, W, studio::NAME_TOP - lift, studio::INK);
+        f.label(cv,fp::Style{size:32.,line:38.,weight:400,..studio::name_style()},"Store",20.,studio::NAME_TOP-lift-8.,studio::INK);
+        if let Some(text)=&self.offline {f.label(cv,fp::t().caption,text,202.,studio::NAME_TOP-lift+4.,fp::studio::TILE_INK);}
         if self.mix() {
             // (9 Dec, mix) the number of applications the Store lists as the page's figure
             // (9 Dec, the owner: "Store mix: I don't want the 20 apps text at the top, just remove that
@@ -2325,7 +2400,7 @@ impl Store {
             let landing = self.landed.get(&entry.key).map(|at| since(*at));
             // what filled the row: growing while it is fetched, cut away toward the key when it has come
             let filled = match (self.fetching.get(&entry.key), landing.and_then(motion::wipe)) {
-                (Some(began), _) => Some((0.0, motion::fill(since(*began)), 1.0)),
+                (Some(_), _) => None,
                 (None, Some((cut, tone))) => Some((cut, 1.0, tone)),
                 _ => None,
             };
@@ -2352,35 +2427,30 @@ impl Store {
             // (yours: Add puts it on Home, Open in black when it is there)
             let (word, dark) = if entry.mine() { if entry.installed { ("Open", true) } else { ("Add", false) } } else { studio_word(state) };
             let pill_y = y + (h - studio::PILL_H) / 2.0;
+            let word=if self.failed.contains(&entry.key) && !entry.installed && state!=KeyState::Busy {"Retry"} else if self.no_release.contains(&entry.key) {"Build"} else if entry.from.is_none() && !entry.installed && !entry.mine() {"Ask"} else {word};
             let left = studio::pill(cv, f, x + w - studio::PILL_END, pill_y, word, dark, self.pressed == Some(Target::RowKey(i)));
             if state == KeyState::Busy {
-                let spun = self.fetching.get(&entry.key).map_or(0.0, |began| since(*began));
                 let cx = (left + x + w - studio::PILL_END) / 2.0;
-                spinner(cv, cx, pill_y + studio::PILL_H / 2.0, size::ICON_SM, motion::spin(spun), fp::studio::INK, 0xFFE2E2E2);
+                self.progress(cv,entry,cx,pill_y+studio::PILL_H/2.0);
             }
             // its name, and under it what it is: in Top its kind and how often it was fetched,
             // in a kind or a search who made it
             let second = if let Some((made, open)) = entry.made {
                 Some(format!("Made {made} \u{b7} {}", if open { "open source" } else { "private" }))
-            } else if mix && entry.fetched > 0 {
-                // (one the catalogue has no count for, an application of the system's own, says
-                // who made it, as in a kind)
-                Some(format!("{} \u{b7} {} fetched", entry.kind.map_or("App", |k| k.name()), catalogue::count(entry.fetched)))
-            } else if ranked && entry.fetched > 0 {
-                Some(match entry.kind {
-                    Some(kind) => format!("{} · {} fetched", kind.name(), catalogue::count(entry.fetched)),
-                    None => format!("{} fetched", catalogue::count(entry.fetched)),
-                })
+            } else if let Some(stage)=self.downloading.get(&entry.key) {
+                Some(product::status(*stage))
+            } else if let Some(repo)=entry.from.as_deref().and_then(github::normalize_repo) {
+                Some(format!("{} · {}",entry.kind.map_or("App",|k|k.name()),repo.split('/').next().unwrap_or_default()))
             } else {
-                entry.maker.as_ref().map(|m| format!("by {m}"))
+                entry.maker.as_ref().map(|m|format!("by {m}"))
             };
             let room = left - BETWEEN - name_x;
-            let (style, soft) = if mix { (fp::studio::text_style(), fp::studio::SOFT) } else { (style, fp::studio::INK) };
+            let (style,soft) = (fp::Style{size:16.,..style},fp::studio::TILE_INK);
             match second {
                 Some(line) => {
                     let top = y + ((h - 40.0) / 2.0).floor();
                     parts::clip(cv, f, style, &entry.title, name_x, top, room, studio::INK);
-                    parts::clip(cv, f, style, &line, name_x, top + 20.0, room, soft);
+                    parts::clip(cv, f, fp::t().caption, &line, name_x, top + 23.0, room, soft);
                 }
                 None => parts::clip(cv, f, style, &entry.title, name_x, y + (h - 20.0) / 2.0, room, studio::INK),
             }
@@ -2510,6 +2580,7 @@ impl Store {
     /// may use, its kind and where it comes from; at the foot Get and the agent's key.
     /// Returns how far what scrolls reaches, from the top of its window.
     fn draw_page(&self, cv: &mut Canvas, f: &Typography, entry: &Entry, scroll: f32) -> f32 {
+        if self.page.as_ref().is_some_and(|p|p.copying) {self.choices(cv,f,entry);return self.page.as_ref().unwrap().content;}
         let (g, bx, t) = (fp::g(), fp::b(), fp::t());
         parts::ground(cv);
         let (top, foot) = self.page_window();
@@ -2520,6 +2591,9 @@ impl Store {
         let scroll = fp::snap(scroll);
         let shift = cv.shift_by(-fp::px(scroll));
         let mut y = top + space::S8 - scroll;
+        if studio_on() || self.page.as_ref().is_some_and(|p|p.details.is_some()){
+            y=self.product_header(cv,f,entry,y);
+        }else{
         picture(cv, &entry.picture, 0, layout::INSET, y, HERO, g.ink_1);
         y += HERO + layout::STACK_MD;
         // the name over who made it (`fp-heading` primary and secondary)
@@ -2568,6 +2642,7 @@ impl Store {
         if !rows.is_empty() {
             y = *parts::list(cv, f, x, y, FULL, &rows, None).last().unwrap_or(&y);
         }
+        }
         let page = self.page.as_ref();
         let receipt = page.and_then(|p| p.receipt.as_ref());
         if let Some(receipt) = receipt {
@@ -2594,6 +2669,10 @@ impl Store {
         }
         let mut action_targets = Vec::new();
         let mut action_rows = Vec::new();
+        if page.is_some_and(|p| matches!(p.details,Some(Err(_)))) {
+            action_targets.push(Target::Metadata);
+            action_rows.push(Row::new("Retry details").icon("refresh"));
+        }
         if entry.installed && entry.removable {
             let busy = self.fetching.contains_key(&entry.key);
             let removing = self.removing.contains(&entry.key);
@@ -2673,7 +2752,15 @@ impl Store {
         let (deck, get_w, ask_x) = self.page_deck();
         let h = Self::key_h();
         let state = self.state(entry);
-        if state == KeyState::Busy {
+        if studio_on() {
+            let word=if self.transfers.get(&entry.key).is_some_and(|h|h.cancelled()){"Canceling…".into()}
+                else if let Some(s)=self.downloading.get(&entry.key){format!("{} · Cancel",product::status(*s))}
+                else if entry.installed{"Open".into()}else if self.no_release.contains(&entry.key){"Build in Agent".into()}
+                else if self.failed.contains(&entry.key){"Retry".into()}else if self.page_repo(entry).is_none(){"Ask Violet".into()}else{"Get".into()};
+            let st=fp::studio::text_style();
+            cv.round_rect(fp::bounds(x,deck,get_w,h),h*fp::SCALE/2.,if self.pressed==Some(Target::PageGet){fp::studio::KEY_PRESSED}else{fp::studio::KEY});
+            f.label_mid(cv,st,&f.fit(st,&word,get_w-20.),x,x+get_w,deck+(h-st.line)/2.,fp::studio::GROUND);
+        } else if state == KeyState::Busy {
             block_key(cv, f, x, deck, get_w, h, "", None, false, Tone::Strong, false, self.travel(Target::PageGet));
             let spun = self.fetching.get(&entry.key).map_or(0.0, |began| since(*began));
             spinner(cv, x + get_w / 2.0, deck + h / 2.0, size::ICON_MD, motion::spin(spun), bx.on_strong, bx.strong);
@@ -2687,7 +2774,15 @@ impl Store {
             };
             block_key(cv, f, x, deck, get_w, h, word, Some(glyph), false, Tone::Strong, self.pressed == Some(Target::PageGet), self.travel(Target::PageGet));
         }
-        block_key(cv, f, ask_x, deck, h, h, "", Some("mic"), false, Tone::Accent, self.pressed == Some(Target::PageAsk), self.travel(Target::PageAsk));
+        if page.is_some_and(|p|matches!(p.details,Some(Ok(_)))) {
+            let st=fp::studio::text_style();
+            let w=134.;
+            let x=W-layout::MARGIN-w;
+            cv.round_rect(fp::bounds(x,deck,w,h),h*fp::SCALE/2.,if self.pressed==Some(Target::Copy){fp::studio::CHOSEN}else{fp::studio::TILE});
+            f.label_mid(cv,st,"Make My Own",x,x+w,deck+(h-st.line)/2.,fp::studio::INK);
+        } else {
+            block_key(cv, f, ask_x, deck, h, h, "", Some("mic"), false, Tone::Accent, self.pressed == Some(Target::PageAsk), self.travel(Target::PageAsk));
+        }
         if !self.message.is_empty() {
             self.draw_message(cv, f, foot);
         }
@@ -2739,6 +2834,15 @@ impl Store {
             return;
         };
         let off = (fp::px(at).max(0) as usize).min(cv.w);
+        if let Some(origin)=self.page.as_ref().and_then(|p|p.origin).filter(|_|studio_on() && off>0 && !fp::look().settings.is("reduce","on")){
+            self.draw_store(cv,f,old);
+            let mut shot=self.shot.take().unwrap_or_else(|| Canvas::new(violet::W,violet::H));
+            let reach=self.draw_page(&mut shot,f,&entry,scroll);
+            if let Some(page)=self.page.as_mut(){page.content=reach;}
+            product::expand(cv,&shot,origin,(1.-at/W).clamp(0.,1.));
+            self.shot=Some(shot);
+            return;
+        }
         if off == 0 {
             let reach = self.draw_page(cv, f, &entry, scroll);
             if let Some(page) = self.page.as_mut() {
@@ -3693,4 +3797,55 @@ mod tests {
         assert!(!s.fetching.contains_key("skybreak"));
     }
 
+}
+
+#[cfg(test)]
+mod product_tests {
+    use super::*;
+    use violet::faceplate::look::{settings_from, wear};
+
+    fn sample()->Store{
+        wear(settings_from(&[("form","studio"),("look","Studio"),("theme","studio"),("seam","4"),("reduce","on")]));
+        let mut s=Store::new();
+        s.entries=catalogue::build("","");
+        s
+    }
+    #[test]
+    fn list_position_is_preserved_on_reduce_motion_and_canceled_copy(){
+        let mut s=sample();
+        s.scroll=141.;
+        s.list.set(s.scroll);
+        s.tap(Target::Row(1));
+        assert_eq!(s.page.as_ref().unwrap().at.value,0.);
+        s.tap(Target::Copy);
+        assert_eq!(s.hit(111.,460.),Target::Fork);
+        s.tap(Target::PageBack);
+        assert!(!s.page.as_ref().unwrap().copying);
+        s.tap(Target::PageBack);
+        s.advance();
+        assert!(s.page.is_none());
+        assert_eq!(s.scroll,141.);
+    }
+    #[test]
+    fn offline_and_rate_limit_keep_the_catalog(){
+        let mut s=sample();
+        let old=s.entries.clone();
+        for message in ["Network error","GitHub rate limit reached"]{
+            s.refreshing=true;
+            s.worker_tx.send(github::WorkerMsg::Catalog(Err(message.into()))).unwrap();
+            assert!(s.poll_worker());
+            assert_eq!(s.entries,old);
+            assert!(s.offline.as_ref().unwrap().contains("Retry"));
+            assert!(!s.refreshing);
+        }
+    }
+
+    #[test]
+    fn author_search_and_category_intersect(){
+        let mut s=sample();
+        s.query="wonderdawg".into();
+        s.kind2=1;
+        assert!(!s.results().is_empty());
+        assert!(s.results().iter().all(|e|e.game() && e.maker.iter().chain(&e.from).any(|r|r.to_lowercase().contains("wonderdawg"))));
+    }
 }

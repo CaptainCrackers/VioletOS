@@ -37,7 +37,10 @@ enum GitHubApps {
     /// Fetch OWNER/REPO's default branch into a fresh directory in workspace/github after checking it carries the violetos topic.
     /// Returns the folder and its files, or an error to hand back to the builder.
     static func fetch(_ raw: String, workspace: URL, sourceHelper: URL) async -> (ok: Bool, text: String) {
-        guard let repo = repoName(raw) else { return (false, "Give the repository as OWNER/REPO.") }
+        let input = raw.split(separator: "@", omittingEmptySubsequences: false)
+        let pin = input.count == 2 ? String(input[1]) : nil
+        guard input.count <= 2, let first = input.first, let repo = repoName(String(first)),
+              pin.map(StoreFork.validPin) ?? true else { return (false, "Give the repository as OWNER/REPO.") }
         do {
             var req = URLRequest(url: URL(string: "https://api.github.com/repos/\(repo)")!)
             req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
@@ -52,7 +55,8 @@ enum GitHubApps {
                 return (false, "\(repo) is not tagged with the \(topic) topic, so it is not a VioletOS app.")
             }
             let branch = info["default_branch"] as? String ?? "HEAD"
-            var tarReq = URLRequest(url: URL(string: "https://codeload.github.com/\(repo)/tar.gz/refs/heads/\(branch)")!)
+            let ref = pin ?? "refs/heads/\(branch)"
+            var tarReq = URLRequest(url: URL(string: "https://codeload.github.com/\(repo)/tar.gz/\(ref)")!)
             tarReq.setValue("violet-agent", forHTTPHeaderField: "User-Agent")
             let (tgz, tarResp) = try await URLSession.shared.data(for: tarReq)
             guard (tarResp as? HTTPURLResponse)?.statusCode == 200, !tgz.isEmpty, tgz.count < 32 << 20 else {
@@ -81,9 +85,70 @@ enum GitHubApps {
             complete = true
             let files = listing(dest)
             let about = (info["description"] as? String).map { " (\($0))" } ?? ""
+            if let pin {
+                return (true, "Fetched source at \(repo)@\(pin) into \(dest.path). Files: \(files.sorted().joined(separator: ", ")). For a private copy, use a new, unused package name. Record repo, commit, license and privateCopy=true in .violet-source.json. Do not overwrite, publish, or deploy a backend.")
+            }
             return (true, "Fetched \(repo)\(about) into \(dest.path). Files: \(files.sorted().joined(separator: ", ")). Do not deploy any server or call deploy_backend; copy the client files (including backend_url.txt if present), record {\"repo\":\"\(repo)\"} in .violet-source.json, build, and install.")
         } catch {
             return (false, "Could not fetch \(repo): \(error.localizedDescription)")
+        }
+    }
+}
+
+/// Two-phase public fork. The CLI stays on the Mac. A read-only review
+/// produces one exact target. Check it again before making the sole POST.
+struct StoreFork: Equatable, Sendable {
+    let repo: String
+    let commit: String
+    let account: String
+    let destination: String
+
+    static func validPin(_ pin: String) -> Bool {
+        pin.utf8.count == 40 && pin.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    typealias API = ([String]) throws -> [String: Any]
+
+    static func github(_ gh: String, _ args: [String]) throws -> [String: Any] {
+        let process = Process(), output = Pipe()
+        process.executableURL = URL(fileURLWithPath: gh)
+        process.arguments = ["api", "--hostname", "github.com"] + args
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        process.standardInput = FileHandle.nullDevice
+        try process.run()
+        let bytes = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0,
+              let json = try JSONSerialization.jsonObject(with: bytes) as? [String: Any] else {
+            throw URLError(.badServerResponse)
+        }
+        return json
+    }
+
+    static func review(repo: String, commit: String, api: API) throws -> StoreFork {
+        guard GitHubApps.repoName(repo) == repo, validPin(commit) else { throw URLError(.badURL) }
+        let metadata = try api(["repos/\(repo)"])
+        guard metadata["full_name"] as? String == repo, metadata["visibility"] as? String == "public",
+              (metadata["topics"] as? [String])?.contains("violetos") == true,
+              let account = try api(["user"])["login"] as? String,
+              let name = repo.split(separator: "/").last,
+              let owner = repo.split(separator: "/").first,
+              account.lowercased() != owner.lowercased(),
+              try api(["repos/\(repo)/commits/\(commit)"])["sha"] as? String == commit else {
+            throw URLError(.userAuthenticationRequired)
+        }
+        return StoreFork(repo: repo, commit: commit, account: account, destination: String(name.prefix(93)) + "-violet")
+    }
+
+    func create(api: API) throws {
+        guard try Self.review(repo: repo, commit: commit, api: api) == self else {
+            throw URLError(.userAuthenticationRequired)
+        }
+        let result = try api(["--method", "POST", "repos/\(repo)/forks", "-f", "name=\(destination)"])
+        guard result["full_name"] as? String == "\(account)/\(destination)",
+              result["visibility"] as? String == "public", result["fork"] as? Bool == true else {
+            throw URLError(.badServerResponse)
         }
     }
 }
