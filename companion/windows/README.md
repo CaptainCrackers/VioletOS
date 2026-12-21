@@ -27,6 +27,10 @@ Open `companion/windows/target/release/violet-desktop.exe`.
 
 The relay is the official Chariot endpoint by default, with WebSocket and HTTP-polling fallback. The wire role is still `mac` for compatibility with existing handsets. Only one process may use each profile. An alternate development profile can be passed as `--profile DIRECTORY` to either executable.
 
+## Build a portable Windows package
+
+From the source checkout, run `python companion/windows/package_windows.py` on x64 Windows. The script builds the locked release executables, packages the required host tools, launchers and dependency license notices, and writes a ZIP and SHA-256 checksum under `companion/windows/target/distributions/`. Extract the ZIP and start `Violet Agent.cmd`. Python 3.12 and the optional setup launchers are required only for the emulator and local voice. This is an unsigned community alpha package.
+
 ## Run the real phone emulator
 
 With Python 3.12 installed, prepare the portable emulator and build the companion:
@@ -131,6 +135,6 @@ See the repository's [contribution guide](../../CONTRIBUTING.md) and [Violet Age
 - Real handset pairing and app-install acceptance, including phones with the currently shipped firmware.
 - Direct UDP transport, app-invoked model requests and physical handset voice/dictation acceptance.
 - Automatic Python runtime provisioning, native app toolchain and agent-driven app building.
-- Automatic upgrades, signed Windows installer and broader Mac feature parity.
+- Automatic upgrades, signed Windows installer and broader Mac feature parity. A portable ZIP build is available for alpha testers.
 
 The GUI, encrypted relay and app packaging are working development components. This is a community alpha pending real-device acceptance.

@@ -318,7 +318,13 @@ impl Desktop {
             {
                 return Err("Run python companion/windows/prepare_emulator.py first to download the verified guest and QEMU.".into());
             }
-            let mut command = std::process::Command::new("python");
+            let environment = directory.join("target/host-runtime/Scripts/python.exe");
+            let python = if environment.is_file() {
+                environment
+            } else {
+                PathBuf::from("python")
+            };
+            let mut command = std::process::Command::new(python);
             command.args(["-B"]).arg(script).arg("--launch-companion");
             #[cfg(windows)]
             {
