@@ -687,6 +687,7 @@ def synthetic_voice_turn(
     state: Path,
     model: str | None = None,
     barge: bool = False,
+    dictation: bool = False,
 ):
     """Inject a known waveform in the real guest mic and verify its reply."""
     voice_python = CACHE.parent / "voice-runtime/Scripts/python.exe"
@@ -712,7 +713,9 @@ def synthetic_voice_turn(
         )
 
     first = waveform(
-        "Violet voice test please keep talking while I listen"
+        "Dictation testing on Windows"
+        if dictation
+        else "Violet voice test please keep talking while I listen"
         if barge
         else "Violet voice test"
     )
@@ -744,8 +747,8 @@ def synthetic_voice_turn(
         )
         try:
             time.sleep(7)
-            if not ring.wants_mic():
-                guest.touch(650, 1520, True)
+            if dictation or not ring.wants_mic():
+                guest.touch(576 if dictation else 650, 1520, True)
                 time.sleep(0.2)
                 guest.touch(0, 0, False)
             deadline = time.monotonic() + 30
@@ -789,7 +792,22 @@ def synthetic_voice_turn(
                 )
 
             feed(first)
-            if barge:
+            if dictation:
+                guest.touch(576, 1520, True)
+                time.sleep(0.2)
+                guest.touch(0, 0, False)
+                wait_for(lambda status, words: "Dictation transcribed." in status)
+                _, frame = guest.frame()
+                frame.save(state / "dictation-draft.png")
+                assert guest.keyboard.key("Return")
+                deadline = time.monotonic() + 10
+                while not guest.keyboard.idle and time.monotonic() < deadline:
+                    guest.keyboard.poll()
+                    time.sleep(0.03)
+                if guest.keyboard.error or not guest.keyboard.idle:
+                    raise RuntimeError("Dictation draft submission failed")
+                time.sleep(3)
+            elif barge:
                 wait_for(
                     lambda status, words: (
                         "Voice reply started." in status and words[3] & 1
@@ -840,10 +858,17 @@ def synthetic_voice_turn(
     current = [turn for turn in turns() if turn["id"] not in existing]
     # ASR need not reproduce every word verbatim. Distinctive content from
     # both independent utterances must be present in their completed turns.
-    first_intent = "keep talking" if barge else "voice test"
+    first_intent = (
+        "testing on windows" if dictation else "keep talking" if barge else "voice test"
+    )
     if not completed_turn(current, first_intent):
         raise AssertionError("Missing completed voice test turn")
-    if barge:
+    if dictation:
+        print(
+            "Real guest dictation passed: microphone transcribed into the editable draft and Return submitted the completed text turn.",
+            flush=True,
+        )
+    elif barge:
         if not completed_turn(current, "different question"):
             raise AssertionError("Missing completed interruption turn")
         print(
@@ -919,6 +944,11 @@ def main():
         help="Interrupt a real spoken reply with a second synthetic utterance",
     )
     parser.add_argument(
+        "--dictation-acceptance",
+        action="store_true",
+        help="Exercise the real phone's spoken text composer",
+    )
+    parser.add_argument(
         "--voice-acceptance",
         action="store_true",
         help="Exercise speech in the actual guest using synthetic microphone audio",
@@ -937,6 +967,7 @@ def main():
         or args.local_model
         or args.voice_acceptance
         or args.barge_acceptance
+        or args.dictation_acceptance
     ):
         parser.error(
             "--conversation is an interactive mode; use --live-audio to opt into host audio"
@@ -1051,13 +1082,18 @@ def main():
                     _, frame = guest.frame()
                     frame.save(args.state / "agent-local.png")
                     print("Real guest local Ollama chat passed.", flush=True)
-                if args.voice_acceptance or args.barge_acceptance:
+                if (
+                    args.voice_acceptance
+                    or args.barge_acceptance
+                    or args.dictation_acceptance
+                ):
                     synthetic_voice_turn(
                         guest,
                         args.cli,
                         args.state,
                         args.local_model,
                         args.barge_acceptance,
+                        args.dictation_acceptance,
                     )
                 if args.conversation:
                     converse(

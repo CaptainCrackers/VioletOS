@@ -205,7 +205,7 @@ fn run() -> Result<()> {
                         println!("{text}");
                     }
                 },
-                enable_voice,
+                enable_voice.then_some(violet_windows_companion::voice::VoiceChoice::Automatic),
             );
         }
         "apps" => {

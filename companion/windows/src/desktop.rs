@@ -16,6 +16,7 @@ use violet_windows_companion::{
     pairing::{self, Invitation},
     profile::{Profile, Store},
     service::{self, Provider, ServiceCommand, ServiceUpdate},
+    voice::VoiceChoice,
     Result,
 };
 
@@ -82,6 +83,7 @@ struct Desktop {
     partial: Option<(String, String)>,
     local_models: Vec<String>,
     enable_voice: bool,
+    voice_choice: VoiceChoice,
     selected_model: String,
     emulator: Option<std::process::Child>,
     status: String,
@@ -160,6 +162,7 @@ impl Desktop {
             partial: None,
             local_models: Vec::new(),
             enable_voice: false,
+            voice_choice: VoiceChoice::Automatic,
             selected_model: String::new(),
             emulator: None,
             status,
@@ -247,7 +250,7 @@ impl Desktop {
         }
         let (command_tx, command_rx) = mpsc::channel();
         self.service = Some(command_tx);
-        let enable_voice = self.enable_voice;
+        let voice_choice = self.enable_voice.then_some(self.voice_choice);
         self.start(move |store, profile, tx, cancel| {
             let peer = profile.peer.as_ref().ok_or("Pair a Violet phone first")?;
             let client = Client::connect(profile.identity(), peer);
@@ -276,7 +279,7 @@ impl Desktop {
                         let _ = tx.send(Update::Partial(id, text));
                     }
                 },
-                enable_voice,
+                voice_choice,
             )
         });
         self.page = Page::Chat;
@@ -441,11 +444,19 @@ impl Desktop {
             );
             ui.add_enabled(
                 !self.busy,
-                egui::Checkbox::new(
-                    &mut self.enable_voice,
-                    "Enable local speech (English, experimental)",
-                ),
+                egui::Checkbox::new(&mut self.enable_voice, "Enable local speech (English)"),
             );
+            if self.enable_voice {
+                ui.add_enabled_ui(!self.busy, |ui| {
+                    egui::ComboBox::from_id_salt("voice-choice")
+                        .selected_text(self.voice_choice.label())
+                        .show_ui(ui, |ui| {
+                            for choice in VoiceChoice::ALL {
+                                ui.selectable_value(&mut self.voice_choice, choice, choice.label());
+                            }
+                        });
+                });
+            }
             ui.horizontal(|ui| {
                 if ui
                     .add_enabled(

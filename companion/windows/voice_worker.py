@@ -124,7 +124,7 @@ class NeuralSpeech:
             text,
             voice=self.voice,
             speed=1.05,
-            lang="en-us",
+            lang="en-gb" if self.voice.startswith("b") else "en-us",
             sentence_pause=0.18,
             clause_pause=0.08,
         )

@@ -186,6 +186,61 @@ impl Capture {
     }
 }
 
+const DICTATION_CHUNK: usize = SAMPLE_RATE * 18 * 2;
+const DICTATION_LIMIT: usize = SAMPLE_RATE * 90 * 2;
+const DICTATION_TEXT_LIMIT: usize = 1024;
+
+#[derive(Default)]
+struct Dictation {
+    id: u32,
+    captured: usize,
+    pcm: Vec<u8>,
+    chunks: VecDeque<Vec<u8>>,
+    text: String,
+    finishing: bool,
+}
+
+impl Dictation {
+    fn audio(&mut self, pcm: &[u8]) {
+        if self.finishing || pcm.is_empty() || pcm.len() % 2 != 0 || pcm.len() > 32_000 {
+            return;
+        }
+        let size = pcm.len().min(DICTATION_LIMIT - self.captured);
+        self.captured += size;
+        self.pcm.extend_from_slice(&pcm[..size]);
+        if self.pcm.len() >= DICTATION_CHUNK {
+            let rest = self.pcm.split_off(DICTATION_CHUNK);
+            self.chunks
+                .push_back(std::mem::replace(&mut self.pcm, rest));
+        }
+        if self.captured == DICTATION_LIMIT {
+            self.finish();
+        }
+    }
+
+    fn finish(&mut self) {
+        self.finishing = true;
+        if !self.pcm.is_empty() {
+            self.chunks.push_back(std::mem::take(&mut self.pcm));
+        }
+    }
+
+    fn append_text(&mut self, text: &str) {
+        let text = text.trim();
+        if text.is_empty() || self.text.len() >= DICTATION_TEXT_LIMIT {
+            return;
+        }
+        if !self.text.is_empty() {
+            self.text.push(' ');
+        }
+        let mut size = text.len().min(DICTATION_TEXT_LIMIT - self.text.len());
+        while !text.is_char_boundary(size) {
+            size -= 1;
+        }
+        self.text.push_str(&text[..size]);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Operation {
     Recognize = 1,
@@ -218,6 +273,48 @@ fn read_response(reader: &mut impl Read) -> Result<Vec<u8>> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceChoice {
+    Automatic,
+    Windows,
+    Heart,
+    Sarah,
+    Emma,
+    Michael,
+}
+
+impl VoiceChoice {
+    pub const ALL: [Self; 6] = [
+        Self::Automatic,
+        Self::Heart,
+        Self::Sarah,
+        Self::Emma,
+        Self::Michael,
+        Self::Windows,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Automatic => "Automatic (neural if prepared)",
+            Self::Windows => "Windows speech",
+            Self::Heart => "Heart · American English",
+            Self::Sarah => "Sarah · American English",
+            Self::Emma => "Emma · British English",
+            Self::Michael => "Michael · American English",
+        }
+    }
+
+    fn kokoro_voice(self) -> Option<&'static str> {
+        match self {
+            Self::Heart => Some("af_heart"),
+            Self::Sarah => Some("af_sarah"),
+            Self::Emma => Some("bf_emma"),
+            Self::Michael => Some("am_michael"),
+            _ => None,
+        }
+    }
+}
+
 struct Engine {
     child: Child,
     requests: Option<SyncSender<Request>>,
@@ -226,7 +323,7 @@ struct Engine {
 }
 
 impl Engine {
-    fn start() -> Result<Self> {
+    fn start(choice: VoiceChoice) -> Result<Self> {
         use std::os::windows::process::CommandExt;
         let root = std::env::current_exe()?
             .ancestors()
@@ -237,7 +334,21 @@ impl Engine {
         if !python.is_file() || !root.join("target/voice-model/model.bin").is_file() {
             return Err("Run python -B companion/windows/prepare_voice.py first".into());
         }
-        let mut child = Command::new(python)
+        let mut command = Command::new(python);
+        if choice == VoiceChoice::Windows {
+            command.env("VIOLET_WINDOWS_TTS", "sapi");
+        } else if let Some(voice) = choice.kokoro_voice() {
+            if !root
+                .join("target/voice-model/kokoro/kokoro-v1.0.int8.onnx")
+                .is_file()
+            {
+                return Err("Run prepare_voice.py to install the neural voice model".into());
+            }
+            command
+                .env("VIOLET_WINDOWS_TTS", "kokoro")
+                .env("VIOLET_WINDOWS_TTS_VOICE", voice);
+        }
+        let mut child = command
             .arg("-B")
             .arg(root.join("voice_worker.py"))
             .arg("--serve")
@@ -310,6 +421,7 @@ pub enum Update {
     NoSpeech,
     PlaybackStarted,
     PlaybackComplete,
+    DictationComplete,
     Error(String),
 }
 
@@ -334,12 +446,13 @@ pub struct Voice {
     speech_queue: VecDeque<String>,
     streamed_bytes: usize,
     playback_started: bool,
+    dictation: Option<Dictation>,
 }
 
 impl Voice {
-    pub fn start() -> Result<Self> {
+    pub fn start(choice: VoiceChoice) -> Result<Self> {
         Ok(Self {
-            engine: Engine::start()?,
+            engine: Engine::start(choice)?,
             capture: Capture::default(),
             listening: false,
             speech_mulaw: false,
@@ -359,6 +472,7 @@ impl Voice {
             speech_queue: VecDeque::new(),
             streamed_bytes: 0,
             playback_started: false,
+            dictation: None,
         })
     }
 
@@ -378,6 +492,7 @@ impl Voice {
         self.speech_queue.clear();
         self.streamed_bytes = 0;
         self.playback_started = false;
+        self.dictation = None;
     }
 
     pub fn hello(&mut self, listening: bool, speech_mulaw: bool) {
@@ -386,7 +501,8 @@ impl Voice {
         self.speech_mulaw = speech_mulaw;
     }
     pub fn blocks_dispatch(&self) -> bool {
-        self.pending.is_some()
+        self.dictation.is_some()
+            || self.pending.is_some()
             || !self.speech.is_empty()
             || self.capture.voiced > 0
             || self.queued_capture.is_some()
@@ -463,7 +579,7 @@ impl Voice {
         Ok(())
     }
     pub fn microphone(&mut self, record: &[u8], client: &mut Client) -> Result<bool> {
-        if !self.listening || self.capture_pending() {
+        if self.dictation.is_some() || !self.listening || self.capture_pending() {
             return Ok(false);
         }
         let was_paused = self.paused;
@@ -570,9 +686,97 @@ impl Voice {
             }
         }
     }
+    /// Start, finish or cancel the phone's separate composer dictation stream.
+    /// The id binds every PCM record and result to the active dictation session.
+    pub fn dictation_control(&mut self, packet: &Value, client: &mut Client) -> Result<bool> {
+        let Some(id) = packet["id"].as_u64().and_then(|id| u32::try_from(id).ok()) else {
+            return Ok(false);
+        };
+        match packet["action"].as_str() {
+            Some("start") => {
+                self.interrupt(client)?;
+                self.listening = false;
+                self.dictation = Some(Dictation {
+                    id,
+                    ..Default::default()
+                });
+                client.send(&json!({"t":"dictation","id":id,"ready":true}))?;
+                return Ok(true);
+            }
+            Some("finish") if self.dictation.as_ref().is_some_and(|d| d.id == id) => {
+                self.dictation.as_mut().unwrap().finish();
+            }
+            Some("cancel") if self.dictation.as_ref().is_some_and(|d| d.id == id) => self.reset(),
+            _ => {}
+        }
+        Ok(false)
+    }
+
+    pub fn dictation_audio(&mut self, record: &[u8]) {
+        if record.len() < 5 {
+            return;
+        }
+        let id = u32::from_le_bytes(record[1..5].try_into().unwrap());
+        if let Some(dictation) = self.dictation.as_mut().filter(|d| d.id == id) {
+            dictation.audio(&record[5..]);
+        }
+    }
+
+    fn tick_dictation(&mut self, client: &mut Client) -> Result<Option<Update>> {
+        loop {
+            let response = match self.engine.responses.try_recv() {
+                Ok(response) => response,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    if let Some(dictation) = self.dictation.as_ref() {
+                        client.send(&json!({"t":"dictation","id":dictation.id,"text":dictation.text,"final":true,"error":"Local speech engine stopped"}))?;
+                    }
+                    self.reset();
+                    return Ok(Some(Update::Error("Local speech engine stopped".into())));
+                }
+            };
+            if response.generation != self.generation {
+                continue;
+            }
+            self.pending = None;
+            let Some(dictation) = self.dictation.as_mut() else {
+                return Ok(None);
+            };
+            match response.result {
+                Ok(body) if response.operation == Operation::Recognize => {
+                    dictation.append_text(&String::from_utf8(body)?);
+                    client.send(&json!({"t":"dictation","id":dictation.id,"text":dictation.text,"final":false}))?;
+                }
+                _ => {
+                    client.send(&json!({"t":"dictation","id":dictation.id,"text":dictation.text,"final":true,"error":"Local dictation failed"}))?;
+                    self.reset();
+                    return Ok(Some(Update::Error("Local dictation failed".into())));
+                }
+            }
+        }
+        if self.pending.is_none() {
+            let Some(dictation) = self.dictation.as_mut() else {
+                return Ok(None);
+            };
+            if let Some(chunk) = dictation.chunks.pop_front() {
+                self.request(Operation::Recognize, chunk)?;
+            } else if dictation.finishing {
+                client.send(
+                    &json!({"t":"dictation","id":dictation.id,"text":dictation.text,"final":true}),
+                )?;
+                self.dictation = None;
+                return Ok(Some(Update::DictationComplete));
+            }
+        }
+        Ok(None)
+    }
+
     pub fn tick(&mut self, client: &mut Client) -> Result<Option<Update>> {
         if self.pending.is_some() && self.requested_at.elapsed() > Duration::from_secs(120) {
             return Err("Local speech request timed out".into());
+        }
+        if self.dictation.is_some() {
+            return self.tick_dictation(client);
         }
         // A lost final silence record must not leave the player paused forever.
         if !self.capture_pending()
@@ -705,6 +909,25 @@ impl Voice {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dictation_chunks_and_text_have_hard_limits() {
+        let mut state = Dictation::default();
+        for _ in 0..100 {
+            state.audio(&vec![1; 32000]);
+        }
+        assert_eq!(state.captured, DICTATION_LIMIT);
+        assert!(state.finishing);
+        assert_eq!(
+            state.chunks.iter().map(Vec::len).sum::<usize>(),
+            DICTATION_LIMIT
+        );
+        assert!(state.chunks.iter().all(|p| p.len() <= DICTATION_CHUNK));
+        state.append_text("First sentence.");
+        state.append_text("Second sentence.");
+        assert_eq!(state.text, "First sentence. Second sentence.");
+        state.append_text(&"é".repeat(1024));
+        assert!(state.text.len() <= DICTATION_TEXT_LIMIT);
+    }
     #[test]
     fn streamed_phrase_boundaries_are_utf8_safe() {
         let text = "Hello, this is a first sentence. A partial";

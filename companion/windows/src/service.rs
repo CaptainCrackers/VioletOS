@@ -3,7 +3,7 @@ use crate::{
     client::{Client, Event},
     profile::{Profile, Store},
     secure,
-    voice::{Update as VoiceUpdate, Voice},
+    voice::{Update as VoiceUpdate, Voice, VoiceChoice},
     Result,
 };
 use serde_json::{json, Value};
@@ -307,8 +307,62 @@ fn ollama_reply(
     result
 }
 
+/// Load the selected local model while the handset connects. A cancelled
+/// session also cancels this native request and joins the helper thread.
+struct ModelWarmup {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ModelWarmup {
+    fn start(provider: &Provider, updates: mpsc::Sender<ProviderUpdate>) -> Option<Self> {
+        let Provider::Ollama { model } = provider else {
+            return None;
+        };
+        let model = model.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancel = stop.clone();
+        let thread = std::thread::spawn(move || {
+            let mut command = ollama_command("/api/generate", "120");
+            command.args([
+                "-H",
+                "Content-Type: application/json",
+                "--data-binary",
+                "@-",
+            ]);
+            let input =
+                json!({"model":model,"prompt":"","stream":false,"keep_alive":"10m"}).to_string();
+            if run_process(
+                command,
+                input.as_bytes(),
+                cancel.clone(),
+                Duration::from_secs(125),
+            )
+            .is_ok()
+                && !cancel.load(Ordering::Relaxed)
+            {
+                let _ = updates.send(ProviderUpdate::Warmed);
+            }
+        });
+        Some(Self {
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for ModelWarmup {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 #[derive(Debug)]
 enum ProviderUpdate {
+    Warmed,
     Partial(String, String, String),
     Finished(String, String, Outcome),
 }
@@ -392,7 +446,7 @@ pub fn serve_controlled(
     notify: impl FnMut(ServiceUpdate),
 ) -> Result<()> {
     serve_with_voice(
-        client, profile, store, provider, cancel, commands, notify, false,
+        client, profile, store, provider, cancel, commands, notify, None,
     )
 }
 
@@ -404,13 +458,14 @@ pub fn serve_with_voice(
     cancel: &AtomicBool,
     commands: Option<&mpsc::Receiver<ServiceCommand>>,
     mut notify: impl FnMut(ServiceUpdate),
-    enable_voice: bool,
+    voice_choice: Option<VoiceChoice>,
 ) -> Result<()> {
-    let mut voice = enable_voice.then(Voice::start).transpose()?;
+    let mut voice = voice_choice.map(Voice::start).transpose()?;
     if profile.chat.recover() {
         store.save(profile)?;
     }
     let (done_tx, done_rx) = mpsc::channel::<ProviderUpdate>();
+    let _warmup = ModelWarmup::start(&provider, done_tx.clone());
     let mut worker: Option<Arc<AtomicBool>> = None;
     let mut microphone_seen = false;
     let revision = secure::hex(&secure::random::<16>());
@@ -427,7 +482,7 @@ pub fn serve_with_voice(
                 let deadline = Instant::now() + Duration::from_secs(3);
                 while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
                     match done_rx.recv_timeout(remaining) {
-                        Ok(ProviderUpdate::Partial(..)) => continue,
+                        Ok(ProviderUpdate::Partial(..) | ProviderUpdate::Warmed) => continue,
                         _ => break,
                     }
                 }
@@ -457,18 +512,22 @@ pub fn serve_with_voice(
             }
             Event::Audio(record) => {
                 if let Some(voice) = voice.as_mut() {
-                    if !microphone_seen {
-                        microphone_seen = true;
-                        notify(ServiceUpdate::Status {
-                            text: "Phone microphone stream received.".into(),
-                            online: true,
-                        });
-                    }
-                    if voice.microphone(&record, &mut client)? {
-                        notify(ServiceUpdate::Status {
-                            text: "Voice reply paused for speech.".into(),
-                            online: true,
-                        });
+                    if record.first() == Some(&0x25) {
+                        voice.dictation_audio(&record);
+                    } else {
+                        if !microphone_seen {
+                            microphone_seen = true;
+                            notify(ServiceUpdate::Status {
+                                text: "Phone microphone stream received.".into(),
+                                online: true,
+                            });
+                        }
+                        if voice.microphone(&record, &mut client)? {
+                            notify(ServiceUpdate::Status {
+                                text: "Voice reply paused for speech.".into(),
+                                online: true,
+                            });
+                        }
                     }
                 }
             }
@@ -519,6 +578,21 @@ pub fn serve_with_voice(
                         online: true,
                     });
                     notify(ServiceUpdate::History(recent_history(profile)));
+                }
+                "dictation" => {
+                    if let Some(voice) = voice.as_mut() {
+                        if voice.dictation_control(&packet, &mut client)? {
+                            notify(ServiceUpdate::Status {
+                                text: "Dictation started.".into(),
+                                online: true,
+                            });
+                            if let Some(active) = worker.as_ref() {
+                                active.store(true, Ordering::Relaxed);
+                            }
+                        }
+                    } else if packet["action"] == "start" {
+                        client.send(&json!({"t":"dictation","id":packet["id"],"final":true,"error":"Enable local speech on Windows to dictate"}))?;
+                    }
                 }
                 "mic" => {
                     if let Some(voice) = voice.as_mut() {
@@ -668,6 +742,15 @@ pub fn serve_with_voice(
         }
         while let Ok(update) = done_rx.try_recv() {
             let (scope, id, outcome) = match update {
+                ProviderUpdate::Warmed => {
+                    if worker.is_none() {
+                        notify(ServiceUpdate::Status {
+                            text: "Local model ready.".into(),
+                            online: client.ready(),
+                        });
+                    }
+                    continue;
+                }
                 ProviderUpdate::Partial(scope, id, text) => {
                     if scope == profile.chat.scope
                         && worker
@@ -749,6 +832,12 @@ pub fn serve_with_voice(
                         client.send(&chat::state(&profile.chat.scope, "speaking"))?;
                         notify(ServiceUpdate::Status {
                             text: "Voice reply started.".into(),
+                            online: true,
+                        });
+                    }
+                    Some(VoiceUpdate::DictationComplete) => {
+                        notify(ServiceUpdate::Status {
+                            text: "Dictation transcribed.".into(),
                             online: true,
                         });
                     }

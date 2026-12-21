@@ -57,7 +57,7 @@ Prepare the isolated English Whisper runtime and Windows speech synthesizer once
 python -B companion/windows/prepare_voice.py
 ```
 
-In the desktop companion, enable **local speech** before starting a provider. In the emulator viewer, enable its host microphone and speaker, then start a voice conversation on the virtual handset. The viewer prefers the Windows WASAPI audio endpoints, lets you select the input and output, and displays a live microphone level. The microphone opens only when the guest asks for capture. The CLI equivalent is `serve --ollama MODEL --voice` or `serve --echo-test --voice`. Recognition and synthesis run locally. The selected AI provider determines where conversation text is processed.
+In the desktop companion, enable **local speech** and select a voice before starting a provider. In the emulator viewer, enable its host microphone and speaker, then start a voice conversation on the virtual handset. The viewer prefers the Windows WASAPI audio endpoints, lets you select the input and output, and displays a live microphone level. The microphone opens only when the guest asks for capture. The CLI equivalent is `serve --ollama MODEL --voice` or `serve --echo-test --voice`. Recognition and synthesis run locally. The selected AI provider determines where conversation text is processed.
 
 Run a synthetic voice round-trip on the real guest without physical audio devices:
 
@@ -73,7 +73,7 @@ python -B companion/windows/emulator.py --conversation qwen3:30b-instruct --live
 
 Tap the orange voice button on the guest to start talking. Speak while Violet is replying to interrupt. The companion pauses playback when it detects sustained speech, rejects recognizable echoes of its own reply and resumes playback when the interruption is rejected. Confirmed new speech stops the old reply and cancels an active model request. The handset's own noise/echo gate remains in use. Headphones reduce acoustic coupling on challenging speaker/microphone setups.
 
-Ollama replies stream directly to the phone and Windows conversation as they are generated. Speech phrases are queued before the full answer finishes. The prepared voice runtime includes Kokoro, a neural English voice running locally on CPU. Models are checksum-verified and remain loaded during the conversation. To use Windows speech instead, set `VIOLET_WINDOWS_TTS=sapi` before launching. To choose a different installed Kokoro voice, set `VIOLET_WINDOWS_TTS_VOICE` (default `af_heart`).
+The local model preloads in the background while the phone connects, avoiding a cold load when possible. Ollama replies stream directly to the phone and Windows conversation as they are generated. Speech phrases are queued before the full answer finishes. The prepared voice runtime includes Kokoro, a neural English voice running locally on CPU. Models are checksum-verified and remain loaded during the conversation. To use Windows speech instead, set `VIOLET_WINDOWS_TTS=sapi` before launching. To choose a different installed Kokoro voice, set `VIOLET_WINDOWS_TTS_VOICE` (default `af_heart`).
 
 The current speech model recognizes English and has a 20-second utterance limit. The real guest interruption acceptance test injects a second independent phrase during playback:
 
@@ -81,7 +81,7 @@ The current speech model recognizes English and has a 20-second utterance limit.
 python -B companion/windows/emulator.py --state companion/windows/target/barge-test --barge-acceptance --screenshot companion/windows/target/barge-test/acceptance.png
 ```
 
-Voice dictation and physical-device acceptance remain outstanding.
+Tap the separate microphone icon next to the orange voice button for dictation. Tap the check mark when finished to turn speech into an editable draft, then use Return or the send button. Dictation is local and accepts up to 90 seconds; the normal 20-second conversational endpoint remains independent. Physical-device acceptance remains outstanding.
 
 ## Build a Python app on Windows
 
