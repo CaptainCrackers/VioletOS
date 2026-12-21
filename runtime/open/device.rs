@@ -3439,6 +3439,22 @@ impl Runtime {
                 let admin = self.holds(i, Cap::WifiAdmin);
                 self.wifi.relay(admin, &mut words)
             }
+            #[cfg(fogona_board)]
+            Some("meter") => {
+                let verb = words.next();
+                let image = self.profile(i).origin == super::policy::Origin::Image;
+                let trusted = self.apps[i].as_ref().is_some_and(|a| {
+                    matches!(a.path.as_str(), "/apps/meter" | "/apps/settings")
+                        && (!self.fs.from_layer(&a.path) || self.is_authentic_layer(&a.path, &a.digest))
+                });
+                let settings = self.holds(i, Cap::WifiAdmin) && self.apps[i].as_ref().is_some_and(|a| a.path == "/apps/settings");
+                if !image || !trusted || words.next().is_some() ||
+                    (verb.is_some() && (!self.focused || self.foreground != Some(i) || self.power.asleep
+                        || super::trusted_ui::locked() || super::trusted_ui::covers())) {
+                    return String::from("error denied\n");
+                }
+                self.wifi.meter_cmd(&mut self.fs, settings, verb)
+            }
             // Cellular data modem, APN and SIM status (runtime/open/wifi.rs).
             Some("cellular") => {
                 let admin = self.holds(i, Cap::WifiAdmin);
