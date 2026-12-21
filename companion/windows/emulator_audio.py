@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from array import array
 import struct
+from threading import Lock
 
 SOUND_PAGE = 0x49204000
 SOUND_MAGIC = 0x31445541
@@ -96,6 +97,57 @@ def audio_devices():
     return defaults, choices
 
 
+class EchoCanceller:
+    """WebRTC AEC3 with the actual speaker PCM as the far-end reference."""
+
+    CAPTURE_BYTES = 160 * 2  # 10 ms at 16 kHz mono
+    RENDER_BYTES = 480 * 4  # 10 ms at 48 kHz stereo
+
+    def __init__(self):
+        from aec_audio_processing import AudioProcessor
+
+        self.processor = AudioProcessor(
+            enable_aec=True, enable_ns=False, enable_agc=False, enable_vad=False
+        )
+        self.processor.set_stream_format(16000, 1)
+        self.processor.set_reverse_stream_format(16000, 1)
+        self.lock = Lock()
+        self.render_delay = 0.0
+
+    @staticmethod
+    def render_reference(pcm):
+        # The binding requires matching 16 kHz mono formats. Downmix stereo and
+        # average each group of three 48 kHz samples before decimating.
+        samples = array("h", pcm)
+        return array(
+            "h", (sum(samples[i : i + 6]) // 6 for i in range(0, len(samples), 6))
+        ).tobytes()
+
+    def render(self, pcm, delay):
+        if len(pcm) % self.RENDER_BYTES:
+            raise ValueError("Echo reference must contain complete 10 ms frames")
+        with self.lock:
+            self.render_delay = max(0.0, delay)
+            for offset in range(0, len(pcm), self.RENDER_BYTES):
+                reference = self.render_reference(
+                    pcm[offset : offset + self.RENDER_BYTES]
+                )
+                self.processor.process_reverse_stream(reference)
+
+    def capture(self, pcm, delay):
+        if len(pcm) % self.CAPTURE_BYTES:
+            raise ValueError("Echo input must contain complete 10 ms frames")
+        with self.lock:
+            # PortAudio reports DAC/ADC timestamps in each stream's clock domain.
+            # Relative hardware latency is valid even with independent clocks.
+            total_ms = round((self.render_delay + max(0.0, delay)) * 1000)
+            self.processor.set_stream_delay(min(500, total_ms))
+            return b"".join(
+                self.processor.process_stream(pcm[offset : offset + self.CAPTURE_BYTES])
+                for offset in range(0, len(pcm), self.CAPTURE_BYTES)
+            )
+
+
 class HostAudio:
     """Open the speaker on opt-in; open the microphone only on guest demand."""
 
@@ -105,6 +157,7 @@ class HostAudio:
         self.sd = sd
         self.ring = ring
         self.input = None
+        self.echo = None
         self.error = None
         self.input_frames = 0
         self.output_frames = 0
@@ -136,18 +189,25 @@ class HostAudio:
             return self.sd.WasapiSettings(auto_convert=True)
         return None
 
-    def play(self, outdata, frames, _timing, status):
+    def play(self, outdata, frames, timing, status):
         try:
-            outdata[:] = self.ring.playback(frames)
+            pcm = self.ring.playback(frames)
+            outdata[:] = pcm
+            echo = self.echo
+            if echo is not None:
+                echo.render(pcm, timing.outputBufferDacTime - timing.currentTime)
             self.output_frames += frames
             self.output_underflows += int(status.output_underflow)
         except (OSError, RuntimeError, ValueError) as error:
             self.error = error
             outdata[:] = bytes(len(outdata))
 
-    def capture(self, indata, frames, _timing, status):
+    def capture(self, indata, frames, timing, status):
         try:
             pcm = bytes(indata)
+            echo = self.echo
+            if echo is not None:
+                pcm = echo.capture(pcm, timing.currentTime - timing.inputBufferAdcTime)
             self.ring.capture(pcm)
             self.input_frames += frames
             self.input_overflows += int(status.input_overflow)
@@ -163,6 +223,7 @@ class HostAudio:
             raise self.error
         wanted = self.ring.wants_mic()
         if wanted and self.input is None:
+            self.echo = EchoCanceller()
             self.input = self.sd.RawInputStream(
                 device=self.input_device,
                 samplerate=16000,
@@ -178,10 +239,12 @@ class HostAudio:
             except BaseException:
                 self.input.close()
                 self.input = None
+                self.echo = None
                 raise
         elif not wanted and self.input is not None:
             self.input.close()
             self.input = None
+            self.echo = None
             self.input_peak = 0
 
     def close(self):
@@ -190,4 +253,5 @@ class HostAudio:
                 self.input.close()
                 self.input = None
         finally:
+            self.echo = None
             self.output.close()

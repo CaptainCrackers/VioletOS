@@ -561,7 +561,7 @@ def view(emulator: Emulator, live_audio: bool = False, service=None):
                 audio.update()
                 mic_level.set(min(100, audio.input_peak * 100 // 10000))
                 audio_status.set(
-                    "Microphone live"
+                    "Microphone live · echo cancellation"
                     if audio.input is not None
                     else "Microphone idle · waiting for phone"
                 )

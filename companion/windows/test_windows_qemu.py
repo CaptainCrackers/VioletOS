@@ -1,10 +1,15 @@
+import importlib.util
+import math
+import random
 import struct
+from array import array
 import tempfile
 import unittest
 from pathlib import Path
 from emulator import FRAME_ADDR, FRAME_BYTES, read_frame_snapshot
 from emulator_audio import (
     AudioRing,
+    EchoCanceller,
     SOUND_PAGE,
     SOUND_MAGIC,
     MIC_OFFSET,
@@ -33,6 +38,74 @@ class FakeGuest:
 
     def write(self, address, data):
         self.data[address : address + len(data)] = data
+
+
+class EchoCancellationTests(unittest.TestCase):
+    def test_reverse_stream_downmixes_and_resamples(self):
+        stereo = array("h", [1200, 600] * 480).tobytes()
+        mono = array("h", EchoCanceller.render_reference(stereo))
+        self.assertEqual(len(mono), 160)
+        self.assertTrue(all(sample == 900 for sample in mono))
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("aec_audio_processing"),
+        "install emulator requirements",
+    )
+    def test_delayed_echo_is_reduced_and_overlapping_speech_survives(self):
+        rng = random.Random(123)
+        rate = 16000
+        samples = 8 * rate
+        far = [
+            int(
+                6000 * math.sin(i * 0.13) * math.sin(i * 0.017)
+                + rng.uniform(-2500, 2500)
+            )
+            for i in range(samples)
+        ]
+        near = [
+            int(4000 * math.sin(i * 0.19) * math.sin(i * 0.007)) if i >= 4 * rate else 0
+            for i in range(samples)
+        ]
+        # Simulated room: direct path at 40 ms and a reflected path at 42 ms.
+        mic = [
+            int(0.65 * far[i - 640] if i >= 640 else 0)
+            + int(0.17 * far[i - 672] if i >= 672 else 0)
+            + near[i]
+            for i in range(samples)
+        ]
+        canceller = EchoCanceller()
+        output = array("h")
+        for offset in range(0, samples, 160):
+            reference = array(
+                "h", (v for sample in far[offset : offset + 160] for v in [sample] * 6)
+            )
+            canceller.render(reference.tobytes(), 0.02)
+            output.frombytes(
+                canceller.capture(
+                    array("h", mic[offset : offset + 160]).tobytes(), 0.02
+                )
+            )
+
+        def rms(values):
+            return math.sqrt(sum(v * v for v in values) / len(values))
+
+        # After convergence, require at least 20 dB attenuation of echo alone.
+        self.assertLess(
+            rms(output[2 * rate : 4 * rate]), rms(mic[2 * rate : 4 * rate]) / 10
+        )
+        # Measure the independent near-end signal, allowing for filter latency.
+        clean = output[6 * rate : 7 * rate : 4]
+        clean_rms = rms(clean)
+        self.assertGreater(clean_rms, rms(near[6 * rate : 7 * rate : 4]) * 0.5)
+        correlations = []
+        for lag in range(0, 321, 4):
+            reference = near[6 * rate - lag : 7 * rate - lag : 4]
+            correlations.append(
+                sum(x * y for x, y in zip(clean, reference))
+                / (len(clean) * clean_rms * rms(reference))
+            )
+        self.assertGreater(max(correlations), 0.8)
+        self.assertEqual(len(output), len(mic))
 
 
 class FrameSnapshotTests(unittest.TestCase):
