@@ -1467,7 +1467,7 @@ impl Runtime {
     }
 
     // Own the contact until release, including when the user catches an opening or returning app.
-    fn home_contact(&mut self, i: usize, x: i32, y: i32, down: bool, now: u64) -> bool {
+    fn home_contact(&mut self, i: usize, x: i32, y: i32, down: bool, slot_id: Option<u8>, now: u64) -> bool {
         use super::app_motion::{Edge, Motion, Tile, EDGE, H, MARGIN};
         if self.home == Some(i) || !self.focused || super::trusted_ui::covers() { return false; }
         let Some(app) = self.apps[i].as_ref() else { return false };
@@ -1540,9 +1540,10 @@ impl Runtime {
                 let (x, y) = if down { (x, y) } else { self.shell.last_xy };
                 self.shell.held = down;
                 self.shell.last_xy = (x, y);
-                let t = now / 1000;
-                self.event(i, InputEvent { timestamp_us: t, kind: EVENT_TOUCH_DOWN, code: 0, x: ox, y: oy, value: 0 });
-                self.event(i, InputEvent { timestamp_us: t, kind: if down { EVENT_TOUCH_MOVE } else { EVENT_TOUCH_UP }, code: 0, x, y, value: 0 });
+                // Hand back the same identity used for subsequent movement
+                // and release, including sideways slides off the Home strip.
+                self.app_touch(i, EVENT_TOUCH_DOWN, ox, oy, slot_id, true, now);
+                self.app_touch(i, if down { EVENT_TOUCH_MOVE } else { EVENT_TOUCH_UP }, x, y, slot_id, true, now);
                 return true;
             }
             Edge::Let { home } | Edge::Jumped { home } => {
@@ -2426,40 +2427,31 @@ impl Runtime {
             return;
         }
         let t = now / 1000;
-        let mut seen = [false; 16];
+        // A panel may list the same sample in any order. End missing
+        // contacts first, update the survivors, then anchor new contacts.
+        // In particular, never measure scale from a half-replaced pair.
+        for id in 0..self.shell.mt_slots.len() {
+            let Some((x, y)) = self.shell.mt_slots[id] else { continue };
+            let slot = slots.iter().find(|s| s.id as usize == id);
+            if slot.is_some_and(|s| s.down) { continue; }
+            self.shell.mt_slots[id] = None;
+            let (x, y) = slot.filter(|s| (s.x, s.y) != (0, 0)).map_or((x, y), |s| (s.x, s.y));
+            let value = active_count | (slot.map_or(0, |s| s.p as i32) << 8);
+            self.event(i, InputEvent { timestamp_us: t, kind: EVENT_TOUCH_SLOT_UP, code: id as u16, x, y, value });
+        }
         let mut paired = active_count == 2 && slots.iter().filter(|s| s.down).all(|s| {
             self.shell.mt_slots.get(s.id as usize).is_some_and(|p| p.is_some_and(|xy| xy != (s.x, s.y)))
         });
-        for s in slots {
-            let idx = s.id as usize;
-            if idx >= 16 {
-                continue;
-            }
-            seen[idx] = true;
-            let value = active_count | ((s.p as i32) << 8);
-            if s.down {
-                match self.shell.mt_slots[idx] {
-                    None => {
-                        self.shell.mt_slots[idx] = Some((s.x, s.y));
-                        self.event(i, InputEvent { timestamp_us: t, kind: EVENT_TOUCH_SLOT_DOWN, code: s.id as u16, x: s.x, y: s.y, value });
-                    }
-                    Some(prev) if prev != (s.x, s.y) => {
-                        self.shell.mt_slots[idx] = Some((s.x, s.y));
-                        let value = if core::mem::take(&mut paired) { value | TOUCH_PAIR_MORE } else { value };
-                        self.event(i, InputEvent { timestamp_us: t, kind: EVENT_TOUCH_SLOT_MOVE, code: s.id as u16, x: s.x, y: s.y, value });
-                    }
-                    Some(_) => {}
+        for kind in [EVENT_TOUCH_SLOT_MOVE, EVENT_TOUCH_SLOT_DOWN] {
+            for s in slots.iter().filter(|s| s.down) {
+                let Some(prev) = self.shell.mt_slots.get_mut(s.id as usize) else { continue };
+                if prev.is_none() != (kind == EVENT_TOUCH_SLOT_DOWN) || *prev == Some((s.x, s.y)) {
+                    continue;
                 }
-            } else if let Some((px, py)) = self.shell.mt_slots[idx].take() {
-                let (ux, uy) = if s.x == 0 && s.y == 0 { (px, py) } else { (s.x, s.y) };
-                self.event(i, InputEvent { timestamp_us: t, kind: EVENT_TOUCH_SLOT_UP, code: s.id as u16, x: ux, y: uy, value });
-            }
-        }
-        for id in 0..16usize {
-            if !seen[id] {
-                if let Some((px, py)) = self.shell.mt_slots[id].take() {
-                    self.event(i, InputEvent { timestamp_us: t, kind: EVENT_TOUCH_SLOT_UP, code: id as u16, x: px, y: py, value: active_count });
-                }
+                *prev = Some((s.x, s.y));
+                let mut value = active_count | ((s.p as i32) << 8);
+                if core::mem::take(&mut paired) { value |= TOUCH_PAIR_MORE; }
+                self.event(i, InputEvent { timestamp_us: t, kind, code: s.id as u16, x: s.x, y: s.y, value });
             }
         }
     }
@@ -2488,8 +2480,9 @@ impl Runtime {
             self.last_touch_ns = now;
         }
         if !self.shell.armed {
-            self.shell.armed = !down;
-            self.shell.held = down;
+            // The primary can lift while a contact from the old scene remains.
+            self.shell.armed = !down && !self.ring.down;
+            self.shell.held = !self.shell.armed;
             return;
         }
         // a contact the system ended while the finger was down: no one's until it lifts
@@ -2504,7 +2497,7 @@ impl Runtime {
             self.shell.held = down;
             return;
         };
-        if self.home_contact(i, x, y, down, now) { return; }
+        if self.home_contact(i, x, y, down, slot_id, now) { return; }
         // Holding the top edge for a second returns to the app list.
         if down && !self.shell.held {
             self.shell.down_at = Some((x, y, now));
@@ -2546,6 +2539,11 @@ impl Runtime {
         if self.shell.in_band && !cfg!(band_over_app) {
             return;
         }
+        self.app_touch(i, kind, x, y, slot_id, emit_mt, now);
+    }
+
+    fn app_touch(&mut self, i: usize, kind: u16, x: i32, y: i32, slot_id: Option<u8>, emit_mt: bool, now: u64) {
+        let down = kind != EVENT_TOUCH_UP;
         let mirror = slot_id.is_some() && self.apps[i].as_ref().is_some_and(|a| a.multitouch);
         self.event(i, InputEvent { timestamp_us: now / 1000, kind, code: 0, x, y, value: if mirror { TOUCH_MIRRORED } else { 0 } });
         if emit_mt && mirror {

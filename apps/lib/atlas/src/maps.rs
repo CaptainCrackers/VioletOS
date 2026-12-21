@@ -576,6 +576,12 @@ impl Maps {
         let cam = self.camera();
         let from = self.glide.map_or(f64::from(self.lz.target()), |g| g.l1);
         let z = camera::limited(2f64.powf(from) * factor, true);
+        if fp::look().is("reduce", "on") {
+            let (x, y) = cam.about(px, py, z);
+            self.look_at(x, y, z);
+            self.panned = true;
+            return;
+        }
         self.set_fineness();
         self.glide = Some(Closer::about(&cam, px, py, z));
         self.gl.set(0.0);
@@ -1192,6 +1198,7 @@ impl Maps {
 
     pub fn down(&mut self, x: f32, y: f32, now: Instant) {
         self.travel = (0.0, 0.0);
+        self.pivot = MIDDLE;
         self.zoom_trail = Trail::default();
         let top = self.tray_top();
         let mut from = 0.0;
@@ -1466,6 +1473,7 @@ impl Maps {
             self.last_tap = Some(now);
             return;
         }
+        self.last_tap = None;
         if fp::look().is("reduce", "on") { return; }
         if let Some((sx, sy)) = touch.trail.speed(now) {
             // let go, it runs on and settles
