@@ -76,6 +76,7 @@ enum Update {
     Archived(ArchivedConversation),
     ArchiveError(String),
     Apps(Value),
+    BuiltPackage(PathBuf),
     Models(Vec<String>),
     Done(std::result::Result<(), String>),
 }
@@ -380,6 +381,65 @@ impl Desktop {
         });
     }
 
+    fn build_python_bundle(&mut self) {
+        let Some(source) = rfd::FileDialog::new()
+            .set_title("Choose Python app source folder")
+            .pick_folder()
+        else {
+            return;
+        };
+        let Some(output) = rfd::FileDialog::new()
+            .set_title("Save Violet app bundle")
+            .add_filter("Violet app bundle", &["vbdl"])
+            .set_file_name("app.vbdl")
+            .save_file()
+        else {
+            return;
+        };
+        self.start(move |_, _, tx, cancel| {
+            let executable = std::env::current_exe()?;
+            let script = executable
+                .ancestors()
+                .map(|dir| dir.join("build_python.py"))
+                .find(|path| path.is_file())
+                .ok_or("Python app builder is missing from this companion install")?;
+            let directory = script.parent().ok_or("Invalid app builder directory")?;
+            let host_python = directory.join("target/host-runtime/Scripts/python.exe");
+            let python = if host_python.is_file() {
+                host_python
+            } else {
+                PathBuf::from("python")
+            };
+            if cancel.load(Ordering::Relaxed) {
+                return Err("App build cancelled".into());
+            }
+            notify(tx, "Building the Python app bundle…", false);
+            let mut command = std::process::Command::new(python);
+            command
+                .arg("-B")
+                .arg(script)
+                .arg(source)
+                .arg(&output)
+                .arg("--bundle");
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                command.creation_flags(0x08000000);
+            }
+            let result = command.output()?;
+            if !result.status.success() {
+                return Err(format!(
+                    "Python bundle build failed: {}",
+                    String::from_utf8_lossy(&result.stderr).trim()
+                )
+                .into());
+            }
+            let _ = tx.send(Update::BuiltPackage(output));
+            notify(tx, "Python app bundle is ready to install.", false);
+            Ok(())
+        });
+    }
+
     fn install_python_runtime(&mut self) {
         self.start(|store, profile, tx, cancel| {
             let (mut client, hello) = connect(store, profile, tx, cancel)?;
@@ -483,6 +543,7 @@ impl Desktop {
                 }
                 Update::ArchiveError(error) => self.error = Some(error),
                 Update::Apps(value) => self.inventory = Some(value),
+                Update::BuiltPackage(path) => self.app_file = path.to_string_lossy().into_owned(),
                 Update::Models(models) => {
                     if !models.contains(&self.selected_model) {
                         self.selected_model = models.first().cloned().unwrap_or_default();
@@ -905,6 +966,12 @@ impl Desktop {
         ui.separator();
         ui.heading("Install an app");
         ui.label("Select a packaged ARM ELF or Violet Python app.");
+        if ui
+            .add_enabled(!self.busy, egui::Button::new("Build Python bundle…"))
+            .clicked()
+        {
+            self.build_python_bundle();
+        }
         egui::Grid::new("install-fields")
             .num_columns(2)
             .spacing(Vec2::new(18.0, 10.0))

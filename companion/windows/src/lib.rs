@@ -8,6 +8,11 @@ pub mod link;
 #[path = "../../../apps/open/agent/src/secure.rs"]
 pub mod secure;
 
+extern crate alloc;
+#[allow(dead_code, unexpected_cfgs)]
+#[path = "../../../runtime/open/bundle.rs"]
+mod bundle;
+
 mod app_model;
 pub mod chat;
 pub mod client;

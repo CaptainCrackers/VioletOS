@@ -13,6 +13,12 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Python host tests failed' }
 } finally { Pop-Location }
 
+$oldBundle = $env:VIOLET_WINDOWS_TEST_BUNDLE
+if ($env:VIOLET_WINDOWS_TEST_PYTHON_RUNTIME -eq '1') {
+    $env:VIOLET_WINDOWS_TEST_BUNDLE = Join-Path $PSScriptRoot 'target/test-guest-bundle.vbdl'
+    & $python -B (Join-Path $PSScriptRoot 'build_python.py') (Join-Path $PSScriptRoot 'tests/guest_bundle') $env:VIOLET_WINDOWS_TEST_BUNDLE --bundle --check
+    if ($LASTEXITCODE -ne 0) { throw 'Test bundle preparation failed' }
+}
 $oldRelay = $env:VIOLET_WINDOWS_TEST_RELAY
 try {
     foreach ($mode in @('websocket','poll')) {
@@ -48,4 +54,7 @@ try {
             if (!$relay.HasExited) { Stop-Process -Id $relay.Id }
         }
     }
-} finally { $env:VIOLET_WINDOWS_TEST_RELAY = $oldRelay }
+} finally {
+    $env:VIOLET_WINDOWS_TEST_RELAY = $oldRelay
+    $env:VIOLET_WINDOWS_TEST_BUNDLE = $oldBundle
+}

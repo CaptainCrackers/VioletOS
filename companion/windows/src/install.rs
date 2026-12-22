@@ -1,4 +1,5 @@
 use crate::{
+    bundle,
     client::{Client, Event},
     runtime_package, secure, Result,
 };
@@ -6,14 +7,89 @@ use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-pub fn validate_app(name: &str, title: &str, data: &[u8], hello: &Value) -> Result<()> {
+#[derive(Clone, Copy)]
+struct Requirements {
+    python: bool,
+    https: bool,
+}
+
+fn manifest_needs_network(manifest: &str) -> bool {
+    manifest
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .any(|(key, values)| key == "caps" && values.split_whitespace().any(|cap| cap == "net"))
+}
+
+fn program_requirements(data: &[u8], hello: &Value) -> Result<Requirements> {
+    let (program, https) = if bundle::is_bundle(data) {
+        let meta = bundle::parse_metadata(data)?;
+        let mut names = std::collections::HashSet::new();
+        if meta.files.iter().any(|file| !names.insert(&file.path)) {
+            return Err("Violet app bundle contains duplicate paths".into());
+        }
+        if meta.header.total_size as usize != data.len() {
+            return Err("Violet app bundle length mismatch".into());
+        }
+        if meta.header.chunked() {
+            let start = meta
+                .header
+                .payload_start()
+                .ok_or("Invalid bundle payload")? as usize;
+            for (index, chunk) in data[start..].chunks(1 << bundle::CHUNK_SHIFT).enumerate() {
+                if !bundle::check_chunk(&meta.header, data, index as u32, chunk) {
+                    return Err("Violet app bundle failed a payload checksum".into());
+                }
+            }
+        }
+        let entry = meta
+            .files
+            .iter()
+            .find(|file| file.path == meta.entrypoint)
+            .ok_or("Bundle entrypoint missing")?;
+        if entry.flags == bundle::FLAG_SYMLINK || entry.mode & 0o111 == 0 || entry.len == 0 {
+            return Err("Violet bundle entrypoint must be an executable file".into());
+        }
+        let program = data
+            .get(entry.offset as usize..(entry.offset as usize + entry.len as usize))
+            .ok_or("Bundle entrypoint outside archive")?;
+        (program, manifest_needs_network(&meta.manifest))
+    } else {
+        (data, needs_network(data))
+    };
+    if program.starts_with(b"#!/bin/python3\n") {
+        return Ok(Requirements {
+            python: true,
+            https,
+        });
+    }
+    if program.len() < 20 || !program.starts_with(b"\x7fELF") || program[5] != 1 {
+        return Err(
+            "Expected a little-endian ARM ELF, Violet Python script or VBDL1 app bundle".into(),
+        );
+    }
+    let machine = u16::from_le_bytes([program[18], program[19]]);
+    match (hello["arch"].as_str(), program[4], machine) {
+        (Some("aarch64"), 2, 183) | (Some("aarch32"), 1, 40) => {}
+        _ => {
+            return Err(
+                "ELF architecture does not match the handset's reported architecture".into(),
+            )
+        }
+    }
+    Ok(Requirements {
+        python: false,
+        https: false,
+    })
+}
+
+fn inspect_app(name: &str, title: &str, data: &[u8], hello: &Value) -> Result<Requirements> {
     if !(1..=12).contains(&name.len())
         || !name
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b))
         || ["agent", "python"].contains(&name)
     {
-        return Err("App name must be 1â€“12 lowercase letters, digits, underscores or hyphens; agent and python are reserved.".into());
+        return Err("App name must be 1–12 lowercase letters, digits, underscores or hyphens; agent and python are reserved.".into());
     }
     if title.trim().is_empty() || title.len() > 80 || title.chars().any(char::is_control) {
         return Err("Invalid app title.".into());
@@ -21,23 +97,16 @@ pub fn validate_app(name: &str, title: &str, data: &[u8], hello: &Value) -> Resu
     if data.is_empty() || data.len() > 8 << 20 {
         return Err("App must be between 1 byte and 8 MiB.".into());
     }
-    if data.starts_with(b"#!/bin/python3\n") {
-        if hello["python"] != true {
-            return Err("The phone does not report Python support. Install the official Python package first.".into());
-        }
-    } else {
-        if data.len() < 20 || !data.starts_with(b"\x7fELF") || data[5] != 1 {
-            return Err("Expected a little-endian ARM ELF or a Violet Python script.".into());
-        }
-        let machine = u16::from_le_bytes([data[18], data[19]]);
-        match (hello["arch"].as_str(), data[4], machine) {
-            (Some("aarch64"), 2, 183) | (Some("aarch32"), 1, 40) => {}
-            _ => {
-                return Err(
-                    "ELF architecture does not match the handset's reported architecture.".into(),
-                )
-            }
-        }
+    program_requirements(data, hello)
+}
+
+pub fn validate_app(name: &str, title: &str, data: &[u8], hello: &Value) -> Result<()> {
+    let requirements = inspect_app(name, title, data, hello)?;
+    if requirements.python && hello["python"] != true {
+        return Err(
+            "The phone does not report Python support. Install the official Python package first."
+                .into(),
+        );
     }
     Ok(())
 }
@@ -62,14 +131,9 @@ pub fn install_controlled(
 ) -> Result<Value> {
     // Validate the app before making any changes to the handset. A Python app
     // can be staged once the runtime has been installed, even if it needs a reboot.
-    let python = data.starts_with(b"#!/bin/python3\n");
-    let mut validated = hello.clone();
-    if python {
-        validated["python"] = json!(true);
-    }
-    validate_app(name, title, data, &validated)?;
-    let runtime = if python
-        && (hello["python"] != true || (needs_network(data) && hello["python_https"] != true))
+    let requirements = inspect_app(name, title, data, hello)?;
+    let runtime = if requirements.python
+        && (hello["python"] != true || (requirements.https && hello["python_https"] != true))
     {
         Some(install_python(client, hello, cancel)?)
     } else {
@@ -94,10 +158,7 @@ fn needs_network(data: &[u8]) -> bool {
     let Ok(manifest) = std::str::from_utf8(&data[start..end]) else {
         return false;
     };
-    manifest
-        .lines()
-        .filter_map(|line| line.split_once(':'))
-        .any(|(key, values)| key == "caps" && values.split_whitespace().any(|cap| cap == "net"))
+    manifest_needs_network(manifest)
 }
 
 pub fn install_python(client: &mut Client, hello: &Value, cancel: &AtomicBool) -> Result<Value> {
@@ -306,6 +367,25 @@ mod tests {
         let length_field = program.len() - 6;
         program[length_field] = 0xff;
         assert!(!needs_network(&program));
+    }
+
+    #[test]
+    fn bundle_validation_checks_entry_architecture_permissions_and_hashes() {
+        let code = b"#!/bin/python3\nimport helper\n";
+        let mut bundle = bundle::encode_with(
+            "main.py",
+            "caps: net\n",
+            &[("main.py", 0o755, code), ("helper.py", 0o644, b"value = 1")],
+            true,
+        )
+        .unwrap();
+        let hello = json!({"arch":"aarch64","python":true});
+        let req = inspect_app("sample", "Sample", &bundle, &hello).unwrap();
+        assert!(req.python && req.https);
+        assert!(validate_app("sample", "Sample", &bundle, &json!({"python":false})).is_err());
+        let last = bundle.len() - 1;
+        bundle[last] ^= 1;
+        assert!(inspect_app("sample", "Sample", &bundle, &hello).is_err());
     }
 
     #[test]

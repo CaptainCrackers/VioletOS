@@ -116,6 +116,14 @@ For example, package the upstream counter app:
 python -B companion/windows/build_python.py tools/agent-workspace/pyexample companion/windows/target/packages/counter --check
 ```
 
+For a multi-file app containing `main.py`, optional `manifest.txt`, Python helper modules and assets, build the upstream VBDL1 bundle format:
+
+```powershell
+python -B companion/windows/build_python.py path/to/app companion/windows/target/packages/myapp.vbdl --bundle --check
+```
+
+Use **Build Python bundle…** in the desktop Apps page to select a source folder and output file without a terminal. The bundle mounts its files together on the phone. The builder uses the upstream packer, rejects linked paths, validates Python syntax, and checks trusted app code with all its bundled files available. The companion validates the bundle entrypoint, handset architecture and payload checksums before transferring it. The current handset relay accepts packages up to 8 MiB, including bundle alignment.
+
 In the desktop app, open Apps and install the generated package as `counter` with title `Counter`. The companion automatically provisions a matching Python runtime when a handset reports it missing, or when a Python app requests network access and the handset lacks HTTPS-capable Python. Prepare the official AArch64 runtime once with `python -B companion/windows/prepare_python_runtime.py` after preparing the guest bundle. This verifies the bundle and builds the existing Violet VGZ1 package without executing handset binaries. Use **Install Python runtime** in Apps or `install-python` to provision explicitly. If the handset stages the replacement for its next boot, the companion displays the required restart. For AArch32 or a developer runtime, set `VIOLET_WINDOWS_PYTHON_PACKAGE` to a trusted matching VGZ1 package from `tools/build_python_package.py`. Native ARM Rust and C builds currently require a separately prepared toolchain.
 
 ## Command-line companion

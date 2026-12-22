@@ -604,6 +604,10 @@ fn python_runtime_precedes_app_install() {
         name: "Runtime fixture".into(),
         confirmed: true,
     };
+    let payload = std::env::var_os("VIOLET_WINDOWS_TEST_BUNDLE")
+        .map(|path| std::fs::read(path).unwrap())
+        .unwrap_or_else(app);
+    let expected = payload.clone();
     let fixture = std::thread::spawn(move || {
         let room = Room::open(&relay, room_id, "phone");
         let mut session = handshake(&room, &phone, &desktop_key, &room_id, secure::SESSION, None);
@@ -633,7 +637,7 @@ fn python_runtime_precedes_app_install() {
             if name == "python" {
                 assert!(bytes.starts_with(b"VGZ1"));
             } else {
-                assert_eq!(bytes, app());
+                assert_eq!(bytes, expected);
             }
             send(
                 &room,
@@ -646,7 +650,7 @@ fn python_runtime_precedes_app_install() {
     let mut client = Client::connect(desktop, &peer);
     let hello = client.wait_hello(Duration::from_secs(45)).unwrap();
     client.announce(false).unwrap();
-    let receipt = install::install(&mut client, &hello, "hello", "Hello", &app()).unwrap();
+    let receipt = install::install(&mut client, &hello, "hello", "Hello", &payload).unwrap();
     assert_eq!(receipt["ok"], true);
     assert_eq!(receipt["restart"], true);
     fixture.join().unwrap();

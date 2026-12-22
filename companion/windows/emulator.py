@@ -743,6 +743,21 @@ def exercise_app(guest: Emulator, state: Path):
         raise
 
 
+def exercise_bundle(guest: Emulator, cli: Path, state: Path):
+    """Install a real multi-file bundle and check its helper, asset and touch."""
+    from build_python import build
+
+    package = build(Path(__file__).resolve().parent / "tests/guest_bundle", state / "bundle-check.vbdl", check=True, bundle=True)
+    print(companion_command(cli, state, "install", "bundlecheck", "Bundle Check", str(package), timeout=120), flush=True)
+    print(companion_command(cli, state, "open", "bundlecheck", timeout=100), flush=True)
+    wait_color(guest, (31, 75, 109)).save(state / "bundle-initial.png")
+    guest.touch(360, 800, True)
+    time.sleep(0.2)
+    guest.touch(0, 0, False)
+    wait_color(guest, (15, 128, 80), timeout=15).save(state / "bundle-touched.png")
+    print("Real guest mounted VBDL1, imported its helper, read its asset and received touch.", flush=True)
+
+
 def stop_companion(service: subprocess.Popen):
     if service.stdin is not None:
         service.stdin.close()
@@ -1226,6 +1241,7 @@ def main():
                         flush=True,
                     )
                     exercise_app(guest, args.state)
+                    exercise_bundle(guest, args.cli, args.state)
                     print(
                         companion_command(args.cli, args.state, "open", "agent"),
                         flush=True,
