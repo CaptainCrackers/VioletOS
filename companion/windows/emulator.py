@@ -21,6 +21,7 @@ import struct
 import subprocess
 import sys
 import time
+import traceback
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -441,6 +442,16 @@ def provision(cli: Path, args, relay: LocalRelay) -> Emulator:
     raise AssertionError("Unreachable provisioning state")
 
 
+def home_indicator(x: int, y: int) -> bool:
+    """The small bottom-centre gesture handle, in guest coordinates."""
+    return HEIGHT - 36 <= y < HEIGHT and abs(x - WIDTH // 2) <= WIDTH // 6
+
+
+def home_swipe_reports():
+    """A brisk, continuous upward touch from the guest's bottom edge."""
+    return [(WIDTH // 2, HEIGHT - 10 - 55 * step, True) for step in range(11)] + [(0, 0, False)]
+
+
 def view(emulator: Emulator, live_audio: bool = False, service=None):
     import tkinter as tk
     from tkinter import ttk
@@ -448,7 +459,7 @@ def view(emulator: Emulator, live_audio: bool = False, service=None):
 
     root = tk.Tk()
     root.title("VioletOS Phone · Windows emulator")
-    height = min(850, root.winfo_screenheight() - 220)
+    height = min(800, max(320, root.winfo_screenheight() - 300))
     width = round(height * WIDTH / HEIGHT)
     canvas = tk.Canvas(
         root, width=width, height=height, background="#130f1e", highlightthickness=0
@@ -523,6 +534,8 @@ def view(emulator: Emulator, live_audio: bool = False, service=None):
     last_refresh = 0.0
     photo = None
     held = False
+    pending_home = None
+    swiping = False
     item = canvas.create_image(0, 0, anchor="nw")
     keyboard_status = tk.StringVar(
         value="Click the phone screen to type · Ctrl+V pastes"
@@ -589,24 +602,80 @@ def view(emulator: Emulator, live_audio: bool = False, service=None):
                 last_refresh = now
             root.after(33, update)
         except (OSError, RuntimeError):
+            # Preserve the cause across restarts (guest.log is replaced at boot).
+            with (emulator.work / "viewer-crash.log").open("a", encoding="utf-8") as log:
+                log.write(f"\n{time.strftime('%Y-%m-%d %H:%M:%S')} QEMU exit={emulator.process.poll()}\n")
+                traceback.print_exc(file=log)
+            traceback.print_exc()
             root.destroy()
 
+    def home_action(_event=None):
+        nonlocal held, pending_home, swiping
+        if swiping:
+            return "break"
+        pending_home = None
+        if held:
+            emulator.touch(0, 0, False)
+            held = False
+        swiping = True
+        reports = iter(home_swipe_reports())
+
+        def next_report():
+            nonlocal swiping
+            report = next(reports, None)
+            if report is None:
+                swiping = False
+                return
+            emulator.touch(*report)
+            root.after(22, next_report)
+
+        next_report()
+        return "break"
+
+    def coordinates(event):
+        return event.x * WIDTH // width, event.y * HEIGHT // height
+
     def press(event):
-        nonlocal held
+        nonlocal held, pending_home
+        if swiping:
+            return
         canvas.focus_set()
+        x, y = coordinates(event)
+        if home_indicator(x, y):
+            # A click on the indicator generates a complete swipe. A real drag
+            # starts at the original touch position and follows the mouse.
+            pending_home = (x, y)
+            return
         held = True
-        emulator.touch(event.x * WIDTH // width, event.y * HEIGHT // height, True)
+        emulator.touch(x, y, True)
 
     def drag(event):
+        nonlocal held, pending_home
+        if swiping:
+            return
+        x, y = coordinates(event)
+        if pending_home is not None:
+            start_x, start_y = pending_home
+            if abs(x - start_x) + abs(y - start_y) < 12:
+                return
+            emulator.touch(start_x, start_y, True)
+            held = True
+            pending_home = None
         if held:
-            emulator.touch(event.x * WIDTH // width, event.y * HEIGHT // height, True)
+            emulator.touch(x, y, True)
 
-    def release(_event):
-        nonlocal held
+    def release(event):
+        nonlocal held, pending_home
+        if pending_home is not None:
+            pending_home = None
+            if event.type == tk.EventType.ButtonRelease:
+                home_action()
         if held:
             emulator.touch(0, 0, False)
             held = False
 
+    ttk.Button(root, text="Home (Ctrl+H)", command=home_action).pack(fill="x")
+    root.bind("<Control-h>", home_action)
     canvas.bind("<ButtonPress-1>", press)
     canvas.bind("<B1-Motion>", drag)
     canvas.bind("<ButtonRelease-1>", release)

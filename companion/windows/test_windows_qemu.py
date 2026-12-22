@@ -20,7 +20,7 @@ if sys.platform != "win32":
         unittest.main()
     raise unittest.SkipTest("Windows-only native QEMU host")
 
-from emulator import FRAME_ADDR, FRAME_BYTES, read_frame_snapshot
+from emulator import FRAME_ADDR, FRAME_BYTES, HEIGHT, WIDTH, home_indicator, home_swipe_reports, read_frame_snapshot
 from emulator_audio import (
     AudioRing,
     EchoCanceller,
@@ -154,6 +154,18 @@ class FrameSnapshotTests(unittest.TestCase):
         ram = self.RAM(changes=4)
         self.assertIsNone(read_frame_snapshot(ram))
         self.assertEqual(ram.acks, [])
+
+
+class HomeGestureTests(unittest.TestCase):
+    def test_home_indicator_and_swipe(self):
+        self.assertTrue(home_indicator(WIDTH // 2, HEIGHT - 10))
+        self.assertFalse(home_indicator(0, HEIGHT - 10))
+        self.assertFalse(home_indicator(WIDTH // 2, HEIGHT - 100))
+        reports = home_swipe_reports()
+        self.assertTrue(home_indicator(*reports[0][:2]))
+        self.assertEqual(reports[-1], (0, 0, False))
+        self.assertTrue(all(a[1] > b[1] for a, b in zip(reports[:-2], reports[1:-1])))
+        self.assertTrue(all(report[2] for report in reports[:-1]))
 
 
 class KeyboardTests(unittest.TestCase):
