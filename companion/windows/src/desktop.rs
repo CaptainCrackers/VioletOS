@@ -380,6 +380,25 @@ impl Desktop {
         });
     }
 
+    fn install_python_runtime(&mut self) {
+        self.start(|store, profile, tx, cancel| {
+            let (mut client, hello) = connect(store, profile, tx, cancel)?;
+            notify(
+                tx,
+                "Installing Python runtime. Waiting for the phone receipt…",
+                true,
+            );
+            let receipt = install::install_python(&mut client, &hello, cancel)?;
+            let status = if receipt["restart"] == true {
+                "Python runtime installed. Restart the phone before using Python apps."
+            } else {
+                "Python runtime installed."
+            };
+            notify(tx, status, false);
+            Ok(())
+        });
+    }
+
     fn start_install(&mut self) {
         let name = self.app_name.clone();
         let title = self.app_title.clone();
@@ -395,12 +414,11 @@ impl Desktop {
                 "Sending app to Violet. Waiting for its install receipt…",
                 true,
             );
-            install::install_controlled(&mut client, &hello, &name, &title, &data, cancel)?;
-            notify(
-                tx,
-                &format!("{title} successfully installed on the phone."),
-                false,
-            );
+            let receipt = install::install_controlled(&mut client, &hello, &name, &title, &data, cancel)?;
+            let status = if receipt["restart"] == true {
+                format!("{title} installed. Restart the phone before opening it: the new Python runtime needs a reboot.")
+            } else { format!("{title} successfully installed on the phone.") };
+            notify(tx, &status, false);
             Ok(())
         });
     }
@@ -829,6 +847,12 @@ impl Desktop {
             .clicked()
         {
             self.refresh_apps();
+        }
+        if ui
+            .add_enabled(available, egui::Button::new("Install Python runtime"))
+            .clicked()
+        {
+            self.install_python_runtime();
         }
         let mut action = None;
         if let Some(inventory) = &self.inventory {

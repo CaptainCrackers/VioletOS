@@ -116,7 +116,7 @@ For example, package the upstream counter app:
 python -B companion/windows/build_python.py tools/agent-workspace/pyexample companion/windows/target/packages/counter --check
 ```
 
-In the desktop app, open Apps and install the generated package as `counter` with title `Counter`. The handset must already have its official Python runtime installed. Native ARM Rust and C builds currently require a separately prepared toolchain. This alpha transfers native packages but does not yet provision that toolchain.
+In the desktop app, open Apps and install the generated package as `counter` with title `Counter`. The companion automatically provisions a matching Python runtime when a handset reports it missing, or when a Python app requests network access and the handset lacks HTTPS-capable Python. Prepare the official AArch64 runtime once with `python -B companion/windows/prepare_python_runtime.py` after preparing the guest bundle. This verifies the bundle and builds the existing Violet VGZ1 package without executing handset binaries. Use **Install Python runtime** in Apps or `install-python` to provision explicitly. If the handset stages the replacement for its next boot, the companion displays the required restart. For AArch32 or a developer runtime, set `VIOLET_WINDOWS_PYTHON_PACKAGE` to a trusted matching VGZ1 package from `tools/build_python_package.py`. Native ARM Rust and C builds currently require a separately prepared toolchain.
 
 ## Command-line companion
 
@@ -136,7 +136,7 @@ Run the native Windows test suite from the repository root:
 powershell -ExecutionPolicy Bypass -File companion/windows/test.ps1
 ```
 
-The script builds the GUI, runs Rust and Python tests, and starts the real upstream Chariot server on loopback. Both WebSocket and HTTP polling are tested with a synthetic handset. The integration fixture scans a real desktop invitation, completes the encrypted handshake, reconnects, verifies a multi-chunk install, exercises acknowledged phone and desktop chat, replays completed replies, resets a conversation and unpairs. It uses deterministic test content and an echo provider.
+The script builds the GUI, runs Rust and Python tests, and starts the real upstream Chariot server on loopback. With a prepared AArch64 runtime, set `VIOLET_WINDOWS_TEST_PYTHON_RUNTIME=1` before running the script to exercise the full runtime transfer and restart receipt over both relay modes. Both WebSocket and HTTP polling are tested with a synthetic handset. The integration fixture scans a real desktop invitation, completes the encrypted handshake, reconnects, verifies a multi-chunk install, exercises acknowledged phone and desktop chat, replays completed replies, resets a conversation and unpairs. It uses deterministic test content and an echo provider.
 
 The optional cloud provider requires `OPENAI_API_KEY` and `OPENAI_MODEL` in the companion environment. It uses the OpenAI Responses API with tools disabled and no host files or workspace supplied to the model. The previous Codex CLI mode has been removed. The native tests use synthetic responses instead of making paid API requests.
 
@@ -146,7 +146,7 @@ See the repository's [contribution guide](../../CONTRIBUTING.md) and [Violet Age
 
 - Real handset pairing and app-install acceptance, including phones with the currently shipped firmware.
 - Physical handset direct UDP, voice/dictation and app-model acceptance on real networks and devices.
-- Automatic Python runtime provisioning, native app toolchain and agent-driven app building.
+- Native app toolchain and agent-driven app building.
 - Automatic upgrades, signed Windows installer and broader Mac feature parity. A portable ZIP build is available for alpha testers.
 
 The GUI, encrypted relay and app packaging are working development components. This is a community alpha pending real-device acceptance.

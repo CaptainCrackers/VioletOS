@@ -14,6 +14,7 @@ pub mod client;
 pub mod install;
 pub mod pairing;
 pub mod profile;
+mod runtime_package;
 pub mod service;
 pub mod voice;
 #[path = "../../../apps/open/agent/src/voice_codec.rs"]

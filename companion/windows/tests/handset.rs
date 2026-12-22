@@ -587,3 +587,67 @@ fn direct_path_then_relay_fallback() {
     assert!(!client.direct_ready());
     fixture.join().unwrap();
 }
+
+#[test]
+#[ignore = "requires local Chariot relay and prepared official runtime"]
+fn python_runtime_precedes_app_install() {
+    let relay = std::env::var("VIOLET_WINDOWS_TEST_RELAY").unwrap();
+    assert!(relay.starts_with("http://127.0.0.1:"));
+    let desktop = secure::Identity::from_seed([91; 32]);
+    let phone = secure::Identity::from_seed([92; 32]);
+    let desktop_key = desktop.public();
+    let phone_key = phone.public();
+    let room_id = secure::session_room(&phone_key, &desktop_key);
+    let peer = Peer {
+        key: phone_key,
+        relay: relay.clone(),
+        name: "Runtime fixture".into(),
+        confirmed: true,
+    };
+    let fixture = std::thread::spawn(move || {
+        let room = Room::open(&relay, room_id, "phone");
+        let mut session = handshake(&room, &phone, &desktop_key, &room_id, secure::SESSION, None);
+        send(
+            &room,
+            &mut session,
+            json!({"t":"hello","name":"Runtime fixture","version":1,"arch":"aarch64","python":false,"python_https":false}),
+        );
+        for name in ["python", "hello"] {
+            let header = receive(&room, &mut session, "install");
+            assert_eq!(header["name"], name);
+            let mut bytes = Vec::new();
+            loop {
+                let data = record(&room, &mut session);
+                if data[0] == 0x30 {
+                    let offset = u32::from_le_bytes(data[1..5].try_into().unwrap()) as usize;
+                    assert_eq!(offset, bytes.len());
+                    bytes.extend_from_slice(&data[5..]);
+                } else if data[0] == 0x10
+                    && serde_json::from_slice::<Value>(&data[1..]).unwrap()["t"] == "install_end"
+                {
+                    break;
+                }
+            }
+            assert_eq!(header["size"], bytes.len());
+            assert_eq!(header["sha256"], secure::hex(&secure::sha256(&[&bytes])));
+            if name == "python" {
+                assert!(bytes.starts_with(b"VGZ1"));
+            } else {
+                assert_eq!(bytes, app());
+            }
+            send(
+                &room,
+                &mut session,
+                json!({"t":"installed","name":name,"request":header["request"],"ok":true,"restart":name=="python"}),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    });
+    let mut client = Client::connect(desktop, &peer);
+    let hello = client.wait_hello(Duration::from_secs(45)).unwrap();
+    client.announce(false).unwrap();
+    let receipt = install::install(&mut client, &hello, "hello", "Hello", &app()).unwrap();
+    assert_eq!(receipt["ok"], true);
+    assert_eq!(receipt["restart"], true);
+    fixture.join().unwrap();
+}

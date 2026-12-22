@@ -270,7 +270,10 @@ def main():
     archive = archive_reader(cache)
     qemu = qemu_runtime(cache, archive)
     bundle = release_bundle(cache, archive, args.refresh)
-    print(f"QEMU: {qemu}\nGuest: {bundle}\nBoth are ready.")
+    from prepare_python_runtime import FILENAME, prepare
+
+    runtime = prepare(bundle, cache.parent / "python-runtime" / FILENAME)
+    print(f"QEMU: {qemu}\nGuest: {bundle}\nPython runtime: {runtime}\nAll are ready.")
 
 
 if __name__ == "__main__":

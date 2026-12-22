@@ -1,6 +1,6 @@
 use crate::{
     client::{Client, Event},
-    secure, Result,
+    runtime_package, secure, Result,
 };
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -60,11 +60,77 @@ pub fn install_controlled(
     data: &[u8],
     cancel: &AtomicBool,
 ) -> Result<Value> {
-    validate_app(name, title, data, hello)?;
+    // Validate the app before making any changes to the handset. A Python app
+    // can be staged once the runtime has been installed, even if it needs a reboot.
+    let python = data.starts_with(b"#!/bin/python3\n");
+    let mut validated = hello.clone();
+    if python {
+        validated["python"] = json!(true);
+    }
+    validate_app(name, title, data, &validated)?;
+    let runtime = if python
+        && (hello["python"] != true || (needs_network(data) && hello["python_https"] != true))
+    {
+        Some(install_python(client, hello, cancel)?)
+    } else {
+        None
+    };
+    let mut receipt = transfer(client, name, title, data, cancel)?;
+    if runtime.as_ref().is_some_and(|r| r["restart"] == true) {
+        receipt["restart"] = json!(true);
+    }
+    Ok(receipt)
+}
+
+fn needs_network(data: &[u8]) -> bool {
+    if data.len() < 6 || !data.ends_with(b"VMF1") {
+        return false;
+    }
+    let end = data.len() - 6;
+    let len = u16::from_le_bytes([data[end], data[end + 1]]) as usize;
+    let Some(start) = end.checked_sub(len) else {
+        return false;
+    };
+    let Ok(manifest) = std::str::from_utf8(&data[start..end]) else {
+        return false;
+    };
+    manifest
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .any(|(key, values)| key == "caps" && values.split_whitespace().any(|cap| cap == "net"))
+}
+
+pub fn install_python(client: &mut Client, hello: &Value, cancel: &AtomicBool) -> Result<Value> {
+    let arch = hello["arch"]
+        .as_str()
+        .ok_or("Phone did not report its architecture")?;
+    let data = runtime_package::load(arch)?;
+    transfer(client, "python", "Python", &data, cancel)
+}
+
+fn transfer(
+    client: &mut Client,
+    name: &str,
+    title: &str,
+    data: &[u8],
+    cancel: &AtomicBool,
+) -> Result<Value> {
     let request = secure::hex(&secure::random::<16>());
     client.send(&json!({"t":"install","name":name,"title":title,"request":request,"size":data.len(),"bytes":data.len(),"sha256":secure::hex(&secure::sha256(&[data])),"encoding":"none"}))?;
     let started = Instant::now();
+    let mut next_relay_chunk = started;
     for (index, chunk) in data.chunks(14 * 1024).enumerate() {
+        // A relay can accept TCP bytes far faster than a guest can drain its
+        // small socket ring. Pace the unacknowledged relay path; authenticated
+        // direct UDP already has its own bounded window and acknowledgements.
+        while !client.direct_ready() && Instant::now() < next_relay_chunk {
+            let wait = next_relay_chunk
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(100));
+            if let Some(receipt) = poll_install(client, started, cancel, name, &request, wait)? {
+                return Ok(receipt);
+            }
+        }
         while client.queued() >= 8 {
             if let Some(receipt) = poll_install(
                 client,
@@ -86,6 +152,10 @@ pub fn install_controlled(
         record.extend_from_slice(&((index * 14 * 1024) as u32).to_le_bytes());
         record.extend_from_slice(chunk);
         client.send_record(&record)?;
+        if !client.direct_ready() {
+            next_relay_chunk =
+                Instant::now() + Duration::from_secs_f64(chunk.len() as f64 / (256.0 * 1024.0));
+        }
     }
     client.send(&json!({"t":"install_end"}))?;
     loop {
@@ -223,6 +293,21 @@ fn wait_app_reply(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn network_manifest_requires_https_runtime() {
+        let source = b"#!/bin/python3\nprint('hello')\n";
+        assert!(!needs_network(source));
+        let manifest = b"caps: net audio-out\n";
+        let mut program = source.to_vec();
+        program.extend_from_slice(manifest);
+        program.extend_from_slice(&(manifest.len() as u16).to_le_bytes());
+        program.extend_from_slice(b"VMF1");
+        assert!(needs_network(&program));
+        let length_field = program.len() - 6;
+        program[length_field] = 0xff;
+        assert!(!needs_network(&program));
+    }
+
     #[test]
     fn validates_program_against_handset() {
         let hello = json!({"arch":"aarch64","python":true});

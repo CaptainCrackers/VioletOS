@@ -9,7 +9,7 @@ cargo test --locked --manifest-path $manifest --features desktop
 if ($LASTEXITCODE -ne 0) { throw 'Rust tests failed' }
 Push-Location -LiteralPath $PSScriptRoot
 try {
-    & $python -B -m unittest test_build_python test_windows_qemu
+    & $python -B -m unittest test_build_python test_windows_qemu test_prepare_python_runtime
     if ($LASTEXITCODE -ne 0) { throw 'Python host tests failed' }
 } finally { Pop-Location }
 
@@ -40,6 +40,10 @@ try {
             if ($LASTEXITCODE -ne 0) { throw "$mode handset workflow test failed" }
             cargo test --locked --manifest-path $manifest direct_path_then_relay_fallback -- --ignored
             if ($LASTEXITCODE -ne 0) { throw "$mode direct transport fallback test failed" }
+            if ($env:VIOLET_WINDOWS_TEST_PYTHON_RUNTIME -eq '1') {
+                cargo test --locked --manifest-path $manifest python_runtime_precedes_app_install -- --ignored
+                if ($LASTEXITCODE -ne 0) { throw "$mode Python runtime provisioning test failed" }
+            }
         } finally {
             if (!$relay.HasExited) { Stop-Process -Id $relay.Id }
         }

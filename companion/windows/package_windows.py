@@ -23,6 +23,7 @@ FILES = (
     "companion/windows/emulator_keyboard.py",
     "companion/windows/emulator-requirements.txt",
     "companion/windows/prepare_emulator.py",
+    "companion/windows/prepare_python_runtime.py",
     "companion/windows/prepare_voice.py",
     "companion/windows/setup_portable.py",
     "companion/windows/tests/guest_app/main.py",
