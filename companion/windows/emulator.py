@@ -1326,6 +1326,12 @@ def main():
                     _, frame = guest.frame()
                     args.screenshot.parent.mkdir(parents=True, exist_ok=True)
                     frame.save(args.screenshot)
+                elif not args.launch_companion and (
+                    args.acceptance or args.verify or args.voice_acceptance
+                    or args.barge_acceptance or args.dictation_acceptance
+                    or args.app_model_acceptance or args.local_model
+                ):
+                    return
                 else:
                     view(guest, args.live_audio)
             finally:

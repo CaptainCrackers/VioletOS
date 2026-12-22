@@ -1326,7 +1326,13 @@ pub fn serve_with_voice(
                 notify(ServiceUpdate::History(recent_history(profile)));
                 let scope = profile.chat.scope.clone();
                 let id = turn.id.clone();
-                let prompt = profile.chat.context(&turn);
+                // Echo mode is a deterministic transport fixture. Echoing the
+                // entire journal would recursively expand every subsequent reply.
+                let prompt = if matches!(provider, Provider::EchoTest) {
+                    format!("User: {}", turn.text)
+                } else {
+                    profile.chat.context(&turn)
+                };
                 client.send(&chat::state(&scope, "thinking"))?;
                 let stop = Arc::new(AtomicBool::new(false));
                 worker = Some(stop.clone());

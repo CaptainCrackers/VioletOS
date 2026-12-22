@@ -302,6 +302,10 @@ fn paired_chat_and_install_round_trip() {
         let desktop_reply = receive(&room, &mut session, "transcript");
         assert_eq!(desktop_reply["who"], "agent");
         assert_eq!(desktop_reply["message_id"], desktop_message["message_id"]);
+        assert_eq!(
+            desktop_reply["text"],
+            "Windows companion test: User: Hello from desktop"
+        );
         send(
             &room,
             &mut session,
