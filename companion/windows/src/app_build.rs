@@ -1,0 +1,169 @@
+//! Explicit conversation requests for local Python app builds.
+use crate::{secure, service, Result};
+use std::{
+    path::Path,
+    process::Command,
+    sync::{atomic::AtomicBool, Arc},
+    time::Duration,
+};
+
+pub(crate) struct BuiltApp {
+    pub name: String,
+    pub title: String,
+    pub package: Vec<u8>,
+}
+
+/// Recognize explicit build commands without routing ordinary chat into installation.
+pub(crate) fn request(text: &str) -> Option<&str> {
+    let text = text.trim();
+    let text = if text.to_ascii_lowercase().starts_with("violet,") {
+        text[7..].trim_start()
+    } else {
+        text
+    };
+    let text = if text.to_ascii_lowercase().starts_with("please ") {
+        &text[7..]
+    } else {
+        text
+    };
+    let lower = text.to_ascii_lowercase();
+    for prefix in [
+        "build me an app",
+        "build an app",
+        "build a violet app",
+        "create me an app",
+        "create an app",
+        "make me an app",
+        "make an app",
+        "build app:",
+        "create app:",
+    ] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            if rest.is_empty() || rest.starts_with([' ', ':', ',', '.', '-']) {
+                let description = text[prefix.len()..].trim_start_matches(|c: char| {
+                    c.is_whitespace() || matches!(c, ':' | ',' | '.' | '-')
+                });
+                return Some(description);
+            }
+        }
+    }
+    for verb in ["build ", "create ", "make "] {
+        if let Some(rest) = lower.strip_prefix(verb) {
+            let rest = rest.strip_prefix("me ").unwrap_or(rest);
+            if (rest.starts_with("a ") || rest.starts_with("an "))
+                && rest
+                    .split_whitespace()
+                    .any(|word| word.trim_matches(|c: char| !c.is_ascii_alphabetic()) == "app")
+            {
+                return Some(text[verb.len()..].trim_start_matches("me "));
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn build(
+    model: &str,
+    description: &str,
+    root: &Path,
+    scope: &str,
+    id: &str,
+    stopped: Arc<AtomicBool>,
+) -> Result<BuiltApp> {
+    if description.is_empty() {
+        return Err(
+            "Describe what the app should do, for example: Build me an app that counts taps."
+                .into(),
+        );
+    }
+    let digest = secure::hex(&secure::sha256(&[scope.as_bytes(), id.as_bytes()]));
+    let name = format!("app{}", &digest[..9]);
+    let mut title = String::new();
+    let short = description
+        .split(['.', '\n'])
+        .next()
+        .unwrap_or(description)
+        .trim();
+    for c in short.chars().filter(|c| !c.is_control()) {
+        if title.len() + c.len_utf8() > 64 {
+            break;
+        }
+        title.push(c);
+    }
+    let title = title.trim().to_owned();
+    let title = if title.is_empty() {
+        "Generated app".to_owned()
+    } else {
+        title
+    };
+    let directory = root.join("generated-apps").join(&digest);
+    std::fs::create_dir_all(&directory)?;
+    let package = directory.join("app.vbdl");
+    let executable = std::env::current_exe()?;
+    let script = executable
+        .ancestors()
+        .map(|dir| dir.join("generate_app.py"))
+        .find(|path| path.is_file())
+        .ok_or("Local app generator is missing from the installation.")?;
+    let host = script
+        .parent()
+        .ok_or("Invalid app generator directory")?
+        .join("target/host-runtime/Scripts/python.exe");
+    let mut command = Command::new(if host.is_file() {
+        host
+    } else {
+        "python".into()
+    });
+    command
+        .arg("-B")
+        .arg(script)
+        .arg(&package)
+        .arg("--model")
+        .arg(model)
+        .arg("--service");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let response = service::run_process(
+        command,
+        description.as_bytes(),
+        stopped,
+        Duration::from_secs(300),
+    )?;
+    let response: serde_json::Value = serde_json::from_str(&response)?;
+    if response["ok"] != true {
+        return Err(response["error"]
+            .as_str()
+            .unwrap_or("App generator returned an invalid result")
+            .to_owned()
+            .into());
+    }
+    let package = std::fs::read(package)?;
+    if package.is_empty() || package.len() > 8 << 20 {
+        return Err("Generated application package is invalid.".into());
+    }
+    Ok(BuiltApp {
+        name,
+        title,
+        package,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn recognizes_explicit_commands_only() {
+        assert_eq!(request("Build me an app: a stopwatch"), Some("a stopwatch"));
+        assert_eq!(
+            request("Create an app that counts taps"),
+            Some("that counts taps")
+        );
+        assert_eq!(request("Build app: timer"), Some("timer"));
+        assert_eq!(request("Build an application for me"), None);
+        assert_eq!(request("How can I build an app?"), None);
+        assert_eq!(request("build an app"), Some(""));
+    }
+}

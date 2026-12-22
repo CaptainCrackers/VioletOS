@@ -34,6 +34,23 @@ class GenerateAppTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 generate_app.package_source("print(1)", output)
 
+    def test_definition_only_app_calls_main(self):
+        source = "import violet\ndef main():\n    print('hello')\n"
+        fixed = generate_app.ensure_entrypoint(source)
+        self.assertIn('if __name__ == "__main__":\n    main()', fixed)
+        self.assertEqual(generate_app.ensure_entrypoint(fixed), fixed)
+        self.assertEqual(generate_app.ensure_entrypoint("def main():\n    pass\nmain()\n"), "def main():\n    pass\nmain()\n")
+
+    def test_syntax_repair_runs_at_most_twice(self):
+        with patch.object(generate_app, "generate", return_value="def invalid!"):
+            with patch.object(generate_app, "repair", return_value="print('fixed')") as repair:
+                self.assertEqual(generate_app.generate_checked("local", "app"), "print('fixed')")
+                self.assertEqual(repair.call_count, 1)
+            with patch.object(generate_app, "repair", return_value="def still_invalid!") as repair:
+                with self.assertRaises(SyntaxError):
+                    generate_app.generate_checked("local", "app")
+                self.assertEqual(repair.call_count, 2)
+
     def test_invalid_syntax_does_not_create_package(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "app.vbdl"

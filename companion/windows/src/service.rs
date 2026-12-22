@@ -86,7 +86,7 @@ fn curl_command() -> Command {
 
 const CHAT_INSTRUCTIONS: &str = "You are Violet, a helpful conversational assistant. Answer conversationally and concisely. Use only the supplied phone conversation; do not use tools, inspect files, or access the network.";
 
-fn run_process(
+pub(crate) fn run_process(
     mut command: Command,
     input: &[u8],
     stopped: Arc<AtomicBool>,
@@ -505,11 +505,11 @@ impl Drop for ModelWarmup {
     }
 }
 
-#[derive(Debug)]
 enum ProviderUpdate {
     Warmed,
     Partial(String, String, String),
     Finished(String, String, Outcome),
+    Built(String, String, Result<crate::app_build::BuiltApp>),
 }
 
 fn send_if_ready(client: &mut Client, messages: impl IntoIterator<Item = Value>) -> Result<()> {
@@ -630,6 +630,7 @@ pub fn serve_with_voice(
     let (done_tx, done_rx) = mpsc::channel::<ProviderUpdate>();
     let _warmup = ModelWarmup::start(&provider, done_tx.clone());
     let mut worker: Option<Arc<AtomicBool>> = None;
+    let mut phone_hello: Option<Value> = None;
     let mut microphone_seen = false;
     let mut direct_seen = false;
     let revision = secure::hex(&secure::random::<16>());
@@ -666,6 +667,7 @@ pub fn serve_with_voice(
         match client.poll(Duration::from_millis(100))? {
             Event::Disconnected => {
                 app_model.disconnect();
+                phone_hello = None;
                 microphone_seen = false;
                 if let Some(voice) = voice.as_mut() {
                     voice.hello(false, false);
@@ -700,6 +702,7 @@ pub fn serve_with_voice(
             Event::Idle => {}
             Event::Json(packet) => match packet["t"].as_str().unwrap_or("") {
                 "hello" => {
+                    phone_hello = Some(packet.clone());
                     if let Some(voice) = voice.as_mut() {
                         voice.hello(packet["listening"] == true, packet["speech_mulaw"] == true);
                     }
@@ -965,6 +968,33 @@ pub fn serve_with_voice(
                     continue;
                 }
                 ProviderUpdate::Finished(scope, id, outcome) => (scope, id, outcome),
+                ProviderUpdate::Built(scope, id, build) => {
+                    let outcome = if scope != profile.chat.scope
+                        || worker
+                            .as_ref()
+                            .is_none_or(|stop| stop.load(Ordering::Relaxed))
+                    {
+                        Outcome::Failed("App build stopped.".into())
+                    } else {
+                        match build {
+                            Ok(app) => {
+                                notify(ServiceUpdate::Status {
+                                    text: format!("Installing {}…", app.title),
+                                    online: client.ready(),
+                                });
+                                match phone_hello.as_ref().filter(|_| client.ready()) {
+                                    Some(hello) => match crate::install::install_controlled(&mut client, hello, &app.name, &app.title, &app.package, cancel) {
+                                        Ok(receipt) => Outcome::Done(format!("Built and installed {}.{}", app.title, if receipt["restart"] == true { " Restart your phone to finish Python runtime setup." } else { " You can open it from your apps." })),
+                                        Err(error) => Outcome::Failed(format!("App was built but installation failed: {error}")),
+                                    },
+                                    None => Outcome::Failed("App was built, but the phone disconnected before installation.".into()),
+                                }
+                            }
+                            Err(error) => Outcome::Failed(format!("App build failed: {error}")),
+                        }
+                    };
+                    (scope, id, outcome)
+                }
             };
             worker = None;
             let reply = match &outcome {
@@ -1081,6 +1111,30 @@ pub fn serve_with_voice(
                 worker = Some(stop.clone());
                 let tx = done_tx.clone();
                 let provider = provider.clone();
+                if let Some(description) = crate::app_build::request(&turn.text) {
+                    let description = description.to_owned();
+                    client.send(&json!({"t":"transcript","conversation_id":scope,"message_id":id,"who":"agent","text":"Building your app on Windows…","final":false}))?;
+                    let root = store.root().to_owned();
+                    notify(ServiceUpdate::Status {
+                        text: "Building a Violet app with local AI…".into(),
+                        online: true,
+                    });
+                    std::thread::spawn(move || {
+                        let result = match provider {
+                            Provider::Ollama { model } => crate::app_build::build(
+                                &model,
+                                &description,
+                                &root,
+                                &scope,
+                                &id,
+                                stop,
+                            ),
+                            _ => Err("Select a local Ollama model to build an app.".into()),
+                        };
+                        let _ = tx.send(ProviderUpdate::Built(scope, id, result));
+                    });
+                    continue;
+                }
                 std::thread::spawn(move || {
                     let outcome = match provider.reply(&prompt, stop.clone(), |text| {
                         let _ = tx.send(ProviderUpdate::Partial(
@@ -1122,8 +1176,13 @@ pub fn chat_once(
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let deadline_cancel = cancel.clone();
+    let timeout = if crate::app_build::request(&text).is_some() {
+        400
+    } else {
+        225
+    };
     let watchdog = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(225);
+        let deadline = Instant::now() + Duration::from_secs(timeout);
         while !deadline_cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(100));
         }

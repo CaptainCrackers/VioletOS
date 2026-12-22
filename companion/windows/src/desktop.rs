@@ -81,6 +81,125 @@ enum Update {
     Done(std::result::Result<(), String>),
 }
 
+struct EmbeddedPhone {
+    directory: PathBuf,
+    texture: Option<egui::TextureHandle>,
+    frame_time: Option<std::time::SystemTime>,
+    pressed: bool,
+    audio: bool,
+    error: Option<String>,
+}
+
+impl EmbeddedPhone {
+    fn new(directory: PathBuf) -> Self {
+        Self {
+            directory,
+            texture: None,
+            frame_time: None,
+            pressed: false,
+            audio: false,
+            error: None,
+        }
+    }
+
+    fn send(&mut self, event: Value) {
+        use std::io::Write;
+        match std::fs::OpenOptions::new()
+            .append(true)
+            .open(self.directory.join("input.jsonl"))
+            .and_then(|mut file| writeln!(file, "{event}"))
+        {
+            Ok(()) => self.error = None,
+            Err(error) => self.error = Some(format!("Phone input unavailable: {error}")),
+        }
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Violet phone").strong().size(22.0));
+        let path = self.directory.join("frame.png");
+        if let Ok(modified) = std::fs::metadata(&path).and_then(|meta| meta.modified()) {
+            if self.frame_time != Some(modified) {
+                if let Ok(image) = image::open(&path) {
+                    let rgba = image.into_rgba8();
+                    let size = [rgba.width() as usize, rgba.height() as usize];
+                    let frame = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                    if let Some(texture) = self.texture.as_mut() {
+                        texture.set(frame, egui::TextureOptions::LINEAR);
+                    } else {
+                        self.texture = Some(ui.ctx().load_texture(
+                            "violet-embedded-screen",
+                            frame,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
+                    self.frame_time = Some(modified);
+                }
+            }
+        }
+        if let Some(texture) = self.texture.as_ref() {
+            let width = ui
+                .available_width()
+                .min((ui.available_height() - 86.0).max(180.0) * 720.0 / 1600.0);
+            let size = egui::vec2(width, width * 1600.0 / 720.0);
+            let response =
+                ui.add(egui::Image::new((texture.id(), size)).sense(egui::Sense::click_and_drag()));
+            let down = ui.input(|input| input.pointer.primary_down());
+            if down && (self.pressed || response.hovered()) {
+                if let Some(position) = ui.input(|input| input.pointer.interact_pos()) {
+                    if !self.pressed {
+                        response.request_focus();
+                    }
+                    let x = ((position.x - response.rect.left()) / response.rect.width() * 720.0)
+                        .clamp(0.0, 719.0) as u32;
+                    let y = ((position.y - response.rect.top()) / response.rect.height() * 1600.0)
+                        .clamp(0.0, 1599.0) as u32;
+                    self.send(serde_json::json!({"kind":"touch","x":x,"y":y,"down":true}));
+                    self.pressed = true;
+                }
+            } else if self.pressed {
+                self.send(serde_json::json!({"kind":"touch","x":0,"y":0,"down":false}));
+                self.pressed = false;
+            }
+            if response.has_focus() {
+                for event in ui.input(|input| input.events.clone()) {
+                    match event {
+                        egui::Event::Text(text) | egui::Event::Paste(text) => self.send(serde_json::json!({"kind":"text","text":text.chars().take(4096).collect::<String>()})),
+                        egui::Event::Key { key, pressed: true, modifiers, .. } => {
+                            let symbol = match key {
+                                egui::Key::Backspace => Some("BackSpace"), egui::Key::Enter => Some("Return"),
+                                egui::Key::Escape => Some("Escape"), egui::Key::Tab => Some("Tab"),
+                                egui::Key::ArrowLeft => Some("Left"), egui::Key::ArrowRight => Some("Right"),
+                                egui::Key::ArrowUp => Some("Up"), egui::Key::ArrowDown => Some("Down"),
+                                egui::Key::Home => Some("Home"), egui::Key::End => Some("End"),
+                                _ => None,
+                            };
+                            if key == egui::Key::H && modifiers.ctrl { self.send(serde_json::json!({"kind":"home"})); }
+                            else if let Some(symbol) = symbol { self.send(serde_json::json!({"kind":"key","key":symbol})); }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        } else {
+            ui.spinner();
+            ui.label("Waiting for the guest framebuffer…");
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Home").clicked() {
+                self.send(serde_json::json!({"kind":"home"}));
+            }
+            if ui.checkbox(&mut self.audio, "Host audio").changed() {
+                self.send(serde_json::json!({"kind":"audio","enabled":self.audio}));
+            }
+        });
+        if let Ok(status) = std::fs::read_to_string(self.directory.join("audio-status.txt")) {
+            ui.small(status);
+        }
+        if let Some(error) = &self.error {
+            ui.colored_label(Color32::LIGHT_RED, error);
+        }
+    }
+}
 struct Desktop {
     root: PathBuf,
     page: Page,
@@ -95,6 +214,7 @@ struct Desktop {
     voice_choice: VoiceChoice,
     selected_model: String,
     emulator: Option<std::process::Child>,
+    embedded_phone: Option<EmbeddedPhone>,
     status: String,
     online: bool,
     busy: bool,
@@ -115,7 +235,11 @@ struct Desktop {
 }
 
 impl Desktop {
-    fn new(cc: &eframe::CreationContext<'_>, root: PathBuf) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        root: PathBuf,
+        emulator_session: Option<PathBuf>,
+    ) -> Self {
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = BACKGROUND;
         visuals.override_text_color = Some(TEXT);
@@ -179,6 +303,7 @@ impl Desktop {
             voice_choice: VoiceChoice::Automatic,
             selected_model: String::new(),
             emulator: None,
+            embedded_phone: emulator_session.map(EmbeddedPhone::new),
             status,
             online: false,
             busy: false,
@@ -1164,7 +1289,7 @@ impl eframe::App for Desktop {
                 ui.add_space(10.0);
                 if ui
                     .add_enabled(
-                        self.emulator.is_none(),
+                        self.emulator.is_none() && self.embedded_phone.is_none(),
                         egui::Button::new("Open phone emulator"),
                     )
                     .clicked()
@@ -1202,6 +1327,15 @@ impl eframe::App for Desktop {
                     ui.label(RichText::new(error).color(Color32::LIGHT_RED));
                 }
             });
+        if let Some(phone) = self.embedded_phone.as_mut() {
+            egui::SidePanel::right("embedded_phone")
+                .resizable(true)
+                .default_width(330.0)
+                .min_width(230.0)
+                .frame(egui::Frame::new().fill(PANEL).inner_margin(14.0))
+                .show(ctx, |ui| phone.show(ui));
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BACKGROUND).inner_margin(30.0))
             .show(ctx, |ui| match self.page {
@@ -1332,20 +1466,27 @@ mod generator_tests {
 
 fn main() -> eframe::Result {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let root = if args.len() == 2 && args[0] == "--profile" {
+    let root = if args.len() >= 2 && args[0] == "--profile" {
         PathBuf::from(&args[1])
     } else {
         Store::default_path().expect("Local application data directory unavailable")
     };
+    let emulator_session =
+        (args.len() == 4 && args[2] == "--emulator-session").then(|| PathBuf::from(&args[3]));
+    let window_width = if emulator_session.is_some() {
+        1280.0
+    } else {
+        980.0
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([980.0, 680.0])
+            .with_inner_size([window_width, 760.0])
             .with_min_inner_size([760.0, 540.0]),
         ..Default::default()
     };
     eframe::run_native(
         "Violet for Windows",
         options,
-        Box::new(move |cc| Ok(Box::new(Desktop::new(cc, root)))),
+        Box::new(move |cc| Ok(Box::new(Desktop::new(cc, root, emulator_session)))),
     )
 }

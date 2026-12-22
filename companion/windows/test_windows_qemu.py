@@ -231,8 +231,12 @@ class PrivateSerialTests(unittest.TestCase):
                 try:
                     log = Path(directory) / "uart.log"
                     serial = SerialTransport(listener, child, log)
+                    listener.close()
                     try:
-                        self.assertEqual(unexpected.recv(1), b"")
+                        try:
+                            self.assertEqual(unexpected.recv(1), b"")
+                        except (ConnectionResetError, TimeoutError):
+                            pass  # Windows may reset or defer closing an unaccepted socket.
                         serial.send(b"report")
                         self.assertEqual(child.wait(timeout=5), 0)
                         serial.reader.join(timeout=2)

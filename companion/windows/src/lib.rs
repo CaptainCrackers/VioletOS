@@ -13,6 +13,7 @@ extern crate alloc;
 #[path = "../../../runtime/open/bundle.rs"]
 mod bundle;
 
+mod app_build;
 mod app_model;
 pub mod chat;
 pub mod client;

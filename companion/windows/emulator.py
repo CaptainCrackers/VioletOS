@@ -1155,6 +1155,7 @@ def main():
         "--local-model",
         help="Also exercise a real Ollama reply with this already-installed model",
     )
+    parser.add_argument("--separate-viewer", action="store_true", help="Use the legacy separate phone window with --launch-companion")
     args = parser.parse_args()
     if args.app_model and not args.conversation:
         parser.error("--app-model requires --conversation")
@@ -1315,13 +1316,11 @@ def main():
                     return
                 if args.launch_companion:
                     desktop = args.cli.with_name("violet-desktop.exe")
-                    subprocess.Popen(
-                        [
-                            str(desktop),
-                            "--profile",
-                            str(args.state / "companion-profile"),
-                        ]
-                    )
+                    if not args.separate_viewer:
+                        from embedded_emulator import run
+                        run(guest, desktop, args.state, home_swipe_reports, args.live_audio)
+                        return
+                    subprocess.Popen([str(desktop), "--profile", str(args.state / "companion-profile")])
                 if args.screenshot:
                     time.sleep(3)
                     _, frame = guest.frame()

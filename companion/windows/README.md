@@ -154,7 +154,7 @@ See the repository's [contribution guide](../../CONTRIBUTING.md) and [Violet Age
 
 - Real handset pairing and app-install acceptance, including phones with the currently shipped firmware.
 - Physical handset direct UDP, voice/dictation and app-model acceptance on real networks and devices.
-- Phone-initiated conversational app building and native app generation by AI. The desktop can already generate Python apps with local Ollama.
+- Native app generation by AI and wider natural-language build intents.
 - Published Windows release feed, signed Windows installer and broader Mac feature parity. The portable ZIP supports verified side-by-side startup updates.
 
 The GUI, encrypted relay and app packaging are working development components. This is a community alpha pending real-device acceptance.
@@ -182,3 +182,14 @@ Select an installed local Ollama model in Connection, open Apps, expand **Genera
 When Python 3.12 is available, launch through `Violet Agent.cmd` to check the fork's stable Windows releases automatically. New packages must use tag `windows-vMAJOR.MINOR.PATCH`, include `violet-agent-windows-x64.zip`, carry a SHA-256 asset digest in GitHub's release API, and have matching version metadata created by the Windows packager. The updater validates the archive length, SHA-256, safe members and version, then stages it beside the old version. It starts the newest successfully installed version and falls back if the updated executable immediately fails to start. The existing installation and profile under LocalAppData are retained. Optional emulator, local voice and native build dependencies are installation-specific. The original Setup launchers prepare the current healthy version, including after an update. If the release feed is unavailable, the current version launches offline. Without Python 3.12 the original launcher still starts the companion directly.
 
 To prepare a release, bump the companion Cargo package version, build the portable ZIP with `python -B companion/windows/package_windows.py`, and attach it and its `.zip.sha256` file to a stable Windows release with the matching tag. The updater trusts the pinned fork's HTTPS GitHub release feed and release asset digest. Windows packages are currently unsigned community alpha builds.
+### Conversational app building and debugging
+
+Start the companion with a local Ollama model and a paired phone or emulator. In the phone or desktop conversation, say or type **Build me an app: a focus timer**. Explicit build requests are queued using the same durable conversation journal as chat. The companion generates and syntax-checks a Python bundle, applies bounded syntax repairs, installs it through the authenticated phone link, and reports the installation result. The generated source and package remain in the companion profile's `generated-apps` directory. Generated code is never executed on Windows.
+
+To investigate a Python app's runtime failure, run the isolated emulator debugger with a source file and a new output directory. It installs and launches each attempt on a separate guest, exercises touch, collects new Python tracebacks, asks the selected local model for a correction, and repeats up to the configured limit. Packages, screenshots and diagnostics are retained for review. Passing means no Python traceback was observed during the short startup and touch check, not that every app feature was verified.
+
+```powershell
+python -B companion/windows/debug_app.py path/to/main.py companion/windows/target/debug-result --model qwen3.8-obliterated:27b
+```
+
+The **Open phone emulator** launcher now brings up an embedded phone panel beside the companion workspace. The live framebuffer, pointer, keyboard, Home button and optional host audio use the same guest transports as the separate viewer. To use the original separate windows, pass `--launch-companion --separate-viewer` to `emulator.py`.
