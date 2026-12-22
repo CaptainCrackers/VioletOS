@@ -7,6 +7,7 @@ signatures verify under the key they carry and their boot descriptor matches
 the factory boot image. Without them those checks are skipped.
 """
 import hashlib
+import json
 import os
 import struct
 import subprocess
@@ -116,6 +117,141 @@ class Vbmeta(unittest.TestCase):
         # a signature alone proves nothing until the bootloader pins the key.
         theirs = phone_image.avb_verify(self.make(modulus=other.modulus, sign=other.sign), {"boot": IMAGE})
         self.assertNotEqual(theirs["key_sha256"], phone_image.avb_verify(v)["key_sha256"])
+
+    def test_slot_metadata_checks_every_partition_and_chain(self):
+        parts = {name: (IMAGE + name.encode(), SALT) for name in
+                 ("boot", "init_boot", "vendor_boot", "dtbo", "recovery")}
+        images = {name: image for name, (image, _) in parts.items()}
+        chains = {"vbmeta_system": (2, self.other.modulus)}
+        blob = phone_image.avb_vbmeta_partitions(parts, self.key.modulus, self.key.sign, 16, chains=chains)
+        def verify(data=blob, slot=images, owner=self.key.modulus, floor=16, links=chains):
+            return phone_image.avb_verify_slot(data, slot, owner_key=owner, rollback_floor=floor, chains=links)
+
+        self.assertEqual(len(verify()["descriptors"]), 6)
+        # Swapped A/B image, truncation, and a malicious trailing image all fail.
+        for name, original in images.items():
+            for changed in (original[:-1], original + b"tail", b"X" + original[1:]):
+                with self.assertRaises(ValueError):
+                    verify(slot=dict(images, **{name: changed}))
+        with self.assertRaisesRegex(ValueError, "exactly"):
+            verify(slot={k: v for k, v in images.items() if k != "dtbo"})
+        with self.assertRaisesRegex(ValueError, "pinned owner"):
+            verify(owner=self.other.modulus)
+        with self.assertRaisesRegex(ValueError, "below"):
+            verify(floor=17)
+        for wrong in ({}, {"vbmeta_system": (3, self.other.modulus)}, {"vbmeta_system": (2, self.key.modulus)}):
+            with self.assertRaises(ValueError):
+                verify(links=wrong)
+        # Fully signed but incomplete metadata cannot pass a complete slot policy.
+        partial = phone_image.avb_vbmeta_partitions({"boot": parts["boot"]}, self.key.modulus, self.key.sign, 16)
+        with self.assertRaises(ValueError):
+            verify(data=partial)
+
+    def test_slot_rejects_ambiguous_partition_and_chain_names(self):
+        cases = [
+            ({"boot_a": (IMAGE, SALT)}, {}),
+            ({"boot": (IMAGE, SALT)}, {"boot": (2, self.other.modulus)}),
+            ({"boot": (IMAGE, SALT)}, {"vbmeta_system": (0, self.other.modulus)}),
+            ({"boot": (IMAGE, SALT)}, {"vbmeta_system": (2, self.other.modulus), "vbmeta_vendor": (2, self.key.modulus)}),
+        ]
+        for partitions, chains in cases:
+            with self.assertRaises(ValueError):
+                phone_image.avb_vbmeta_partitions(partitions, self.key.modulus, self.key.sign, 16, chains=chains)
+
+    def test_signed_disabled_or_malformed_descriptors_are_rejected(self):
+        image = self.make()
+        auth_size, = struct.unpack_from(">Q", image, 12)
+        start = 256 + auth_size
+        def resign(changed):
+            header = bytes(changed[:256])
+            auxiliary = bytes(changed[start:])
+            auth = hashlib.sha256(header + auxiliary).digest() + self.key.sign(header + auxiliary)
+            return header + auth.ljust(auth_size, b"\0") + auxiliary
+        for offset, value in ((start + 16 + 52, 1), (start + 16 + 56, 1),
+                              (start + 16 + 40, 255)):
+            bad = bytearray(image)
+            bad[offset] = value
+            with self.assertRaises(ValueError):
+                phone_image.avb_verify_slot(resign(bad), {"boot": IMAGE},
+                                           owner_key=self.key.modulus, rollback_floor=7)
+        disabled = bytearray(image)
+        struct.pack_into(">I", disabled, 120, 2)
+        with self.assertRaises(ValueError):
+            phone_image.avb_verify_slot(resign(disabled), {"boot": IMAGE},
+                                       owner_key=self.key.modulus, rollback_floor=7)
+
+    def test_fogona_offline_preparation(self):
+        import fogona_slot_vbmeta
+        images = {name: IMAGE + name.encode() for name in fogona_slot_vbmeta.REQUIRED_PARTITIONS}
+        child = phone_image.avb_vbmeta(IMAGE, self.other.modulus, self.other.sign, 13, SALT, "system")
+        def prepare(slot=images, metadata=child, top=16, floor=16, system_floor=13, signer=self.key.sign):
+            return fogona_slot_vbmeta.prepare_slot(slot, metadata, owner_key=self.key.modulus,
+                system_key=self.other.modulus, sign=signer, rollback_index=top,
+                rollback_floor=floor, system_floor=system_floor)
+
+        blob, evidence = prepare()
+        self.assertEqual(evidence["rollback_indices"], [16, 13])
+        self.assertEqual(evidence["system_chain_location"], 2)
+        self.assertEqual(evidence["vbmeta_sha256"], hashlib.sha256(blob).hexdigest())
+        self.assertFalse(evidence["child_contents_verified"])
+        for kwargs in (
+            {"slot": {"boot": IMAGE}}, {"top": 15}, {"floor": 15}, {"system_floor": 12},
+            {"system_floor": 14}, {"signer": self.other.sign}, {"metadata": child + b"unexpected"},
+            {"metadata": phone_image.avb_vbmeta(IMAGE, self.key.modulus, self.key.sign, 13, SALT, "system")},
+        ):
+            with self.assertRaises(ValueError):
+                prepare(**kwargs)
+
+    def test_fogona_cli_only_publishes_a_complete_new_image(self):
+        import fogona_slot_vbmeta
+        child = phone_image.avb_vbmeta(IMAGE, self.other.modulus, self.other.sign, 13, SALT, "system")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in fogona_slot_vbmeta.REQUIRED_PARTITIONS:
+                (root / f"{name}_a.img").write_bytes(IMAGE + name.encode())
+            (root / "vbmeta_system_a.img").write_bytes(child)
+            owner_pub = root / "owner.avbpubkey"
+            owner_pub.write_bytes(phone_image.avb_public_key(self.key.modulus))
+            system_pub = root / "system.avbpubkey"
+            system_pub.write_bytes(phone_image.avb_public_key(self.other.modulus))
+            output = root / "vbmeta_a.img"
+            command = [sys.executable, str(ROOT / "tools/fogona_slot_vbmeta.py"), "--slot", "a",
+                       "--inputs", str(root), "--owner-key", str(self.key.pem), "--owner-public-key",
+                       str(owner_pub), "--system-public-key", str(system_pub), "--rollback-index",
+                       "16", "--rollback-floor", "16", "--system-floor", "13", "--output", str(output)]
+            result = subprocess.run(command, check=True, capture_output=True)
+            evidence = json.loads(result.stdout)
+            before = output.read_bytes()
+            self.assertEqual(evidence["slot"], "a")
+            self.assertEqual(evidence["vbmeta_sha256"], hashlib.sha256(before).hexdigest())
+            self.assertNotEqual(subprocess.run(command, capture_output=True).returncode, 0)
+            self.assertEqual(output.read_bytes(), before)
+            command[3] = "b"
+            command[-1] = str(root / "vbmeta_b.img")
+            self.assertNotEqual(subprocess.run(command, capture_output=True).returncode, 0)
+            self.assertFalse((root / "vbmeta_b.img").exists())
+
+    @unittest.skipUnless(os.environ.get("VIOLET_AVBTOOL"), "pinned reference avbtool not supplied")
+    def test_fogona_slot_is_compatible_with_reference_avbtool(self):
+        import fogona_slot_vbmeta
+        reference = Path(os.environ["VIOLET_AVBTOOL"])
+        self.assertEqual(hashlib.sha256(reference.read_bytes()).hexdigest(),
+                         "78a50c8620985709f2e131cf948dcd66ecc43f09ed735e09d75751a7e21e4eb8")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            images = {name: IMAGE + name.encode() for name in fogona_slot_vbmeta.REQUIRED_PARTITIONS}
+            child = phone_image.avb_vbmeta(IMAGE, self.other.modulus, self.other.sign, 13, SALT, "system")
+            blob, _ = fogona_slot_vbmeta.prepare_slot(images, child, owner_key=self.key.modulus,
+                system_key=self.other.modulus, sign=self.key.sign, rollback_index=16,
+                rollback_floor=16, system_floor=13)
+            for name, data in dict(images, system=IMAGE, vbmeta=blob, vbmeta_system=child).items():
+                (root / (name + ".img")).write_bytes(data)
+            (root / "system.avbpubkey").write_bytes(phone_image.avb_public_key(self.other.modulus))
+            subprocess.run([sys.executable, str(reference), "verify_image", "--image", str(root / "vbmeta.img"),
+                            "--key", str(self.key.pem), "--expected_chain_partition",
+                            f"vbmeta_system:2:{root / 'system.avbpubkey'}"], check=True, capture_output=True)
+            subprocess.run([sys.executable, str(reference), "verify_image", "--image", str(root / "vbmeta_system.img"),
+                            "--key", str(self.other.pem)], check=True, capture_output=True)
 
     def test_bad_arguments(self):
         for changes in (dict(image=b""), dict(rollback_index=-1), dict(rollback_index=1 << 64), dict(salt=b"short"),

@@ -1,5 +1,6 @@
 """Rebuild Android boot images locally, including a stock v2 round-trip check."""
 import hashlib
+import re
 import struct
 
 
@@ -208,23 +209,56 @@ def _avb_pad(data, to):
     return bytes(data) + bytes(-len(data) % to)
 
 
+def _avb_partition_name(partition):
+    # AVB uses unsuffixed partition names for A/B partitions. Restrict the
+    # names to the printable partition syntax used by VioletOS tooling.
+    if not isinstance(partition, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", partition):
+        raise ValueError("invalid AVB partition name")
+    if partition.endswith(("_a", "_b")):
+        raise ValueError("AVB A/B partition names must omit the slot suffix")
+    return partition.encode("ascii")
+
+
 def avb_hash_descriptor(image, salt, partition="boot"):
-    name = partition.encode()
+    name = _avb_partition_name(partition)
+    if not image or len(salt) != 32:
+        raise ValueError("AVB hash needs a nonempty image and a 32-byte salt")
     body = struct.pack(">Q32s4I60x", len(image), b"sha256", len(name), len(salt), 32, 0) + name + salt + \
         hashlib.sha256(salt + image).digest()
     body = _avb_pad(body, 8)
     return struct.pack(">QQ", 2, len(body)) + body
 
 
-def avb_vbmeta(image, modulus, sign, rollback_index, salt, partition="boot"):
-    """A vbmeta image for `image` (what the bootloader reads of the partition:
-    v2_payload_length bytes of a VioletOS boot image). `sign(message)` returns
-    the RSA PKCS #1 v1.5 SHA-256 signature by the key whose modulus is given."""
-    if not image or not 0 <= rollback_index < 1 << 64 or len(salt) != 32:
-        raise ValueError("vbmeta needs an image, a 64-bit rollback index and a 32-byte salt")
+def avb_chain_descriptor(partition, location, modulus):
+    name = _avb_partition_name(partition)
+    if not 1 <= location < 32:
+        raise ValueError("AVB chain rollback location must be 1 through 31")
+    key = avb_public_key(modulus)
+    body = _avb_pad(struct.pack(">3I64x", location, len(name), len(key)) + name + key, 8)
+    return struct.pack(">QQ", 4, len(body)) + body
+
+
+def avb_vbmeta_partitions(partitions, modulus, sign, rollback_index, *, chains=None):
+    """Build signed top-level metadata for an explicit slot.
+
+    partitions maps unsuffixed names to (exact authenticated bytes, 32-byte salt).
+    chains maps names to (rollback location, RSA modulus). All names and chain
+    locations must be unique. This writes metadata only, never a device.
+    """
+    chains = {} if chains is None else chains
+    if not partitions or not 0 <= rollback_index < 1 << 64:
+        raise ValueError("vbmeta needs partitions and a 64-bit rollback index")
+    if set(partitions) & set(chains):
+        raise ValueError("a partition cannot be both hashed and chained")
+    locations = [location for location, _ in chains.values()]
+    if len(locations) != len(set(locations)):
+        raise ValueError("duplicate AVB chain rollback location")
     key = avb_public_key(modulus)
     size = modulus.bit_length() // 8
-    descriptors = avb_hash_descriptor(image, salt, partition)
+    descriptors = b"".join(avb_hash_descriptor(image, salt, name)
+                           for name, (image, salt) in sorted(partitions.items()))
+    descriptors += b"".join(avb_chain_descriptor(name, location, child)
+                            for name, (location, child) in sorted(chains.items()))
     aux = _avb_pad(descriptors + key, 64)
     auth_size = 32 + size + (-(32 + size) % 64)
     header = b"AVB0" + struct.pack(
@@ -235,12 +269,50 @@ def avb_vbmeta(image, modulus, sign, rollback_index, salt, partition="boot"):
     if len(signature) != size:
         raise ValueError("the signature is not the key's size")
     vbmeta = header + _avb_pad(hashlib.sha256(header + aux).digest() + signature, 64) + aux
-    # Never hand out metadata its own key would not verify.
-    avb_verify(vbmeta, {partition: image})
+    avb_verify_slot(vbmeta, {name: image for name, (image, _) in partitions.items()},
+                    owner_key=modulus, rollback_floor=rollback_index, chains=chains)
     return vbmeta
 
 
-def avb_verify(vbmeta, images=None):
+def avb_vbmeta(image, modulus, sign, rollback_index, salt, partition="boot"):
+    """Compatibility wrapper for the existing single-partition generator."""
+    return avb_vbmeta_partitions({partition: (image, salt)}, modulus, sign, rollback_index)
+
+
+def avb_verify_slot(vbmeta, images, *, owner_key, rollback_floor, chains=None):
+    """Verify signed top-level metadata against the supplied slot and pinned policy.
+
+    Every hash must cover exactly the provided authenticated image prefix.
+    Each chain declaration must match the expected location and public key.
+    Independently verifying the child metadata and its partition contents is
+    a separate required step before enrolling an owner key or flashing.
+    """
+    chains = {} if chains is None else chains
+    if not images or not 0 <= rollback_floor < 1 << 64:
+        raise ValueError("slot policy needs images and a valid rollback floor")
+    for name in (*images, *chains):
+        _avb_partition_name(name)
+    if set(images) & set(chains):
+        raise ValueError("invalid overlapping slot policy")
+    locations = [location for location, _ in chains.values()]
+    if len(locations) != len(set(locations)) or any(not 1 <= loc < 32 for loc in locations):
+        raise ValueError("invalid slot chain rollback locations")
+    said = avb_verify(vbmeta, images, strict=True)
+    if said["key_sha256"] != hashlib.sha256(avb_public_key(owner_key)).hexdigest():
+        raise ValueError("vbmeta signer does not match the pinned owner key")
+    if said["flags"] != 0 or said["rollback_index_location"] != 0:
+        raise ValueError("top-level vbmeta must enable verification at location zero")
+    if said["rollback_index"] < rollback_floor:
+        raise ValueError("vbmeta rollback index below the required floor")
+    expected = [("hash", name, len(image)) for name, image in images.items()]
+    expected += [("chain", name, location, hashlib.sha256(avb_public_key(child)).hexdigest())
+                 for name, (location, child) in chains.items()]
+    if sorted(said["descriptors"]) != sorted(expected):
+        raise ValueError("vbmeta descriptors do not exactly match the slot policy")
+    return said
+
+
+def avb_verify(vbmeta, images=None, *, strict=False):
     """Check a vbmeta image's signature with the key it carries, and each hash
     descriptor whose partition is in `images`. Returns what it says: the key's
     SHA-256 (what a bootloader compares with its root of trust), rollback
@@ -257,8 +329,14 @@ def avb_verify(vbmeta, images=None):
     aux = vbmeta[AVB_HEADER + auth_size:AVB_HEADER + auth_size + aux_size]
     signed = vbmeta[:AVB_HEADER] + aux
     key = aux[key_at:key_at + key_size]
-    if hash_size != 32 or hash_at + 32 > len(auth) or sig_at + sig_size > len(auth) or len(key) != key_size or key_size < 8:
+    if (hash_size != 32 or hash_at + 32 > len(auth) or sig_at + sig_size > len(auth)
+            or len(key) != key_size or key_size < 8 or desc_at + desc_size > len(aux)
+            or auth_size % 64 or aux_size % 64):
         raise ValueError("vbmeta blocks out of range")
+    if strict and (minor != 0 or hash_at != 0 or sig_at != 32 or desc_at != 0
+                   or key_at != desc_size or _meta_size != 0
+                   or any(aux[key_at + key_size:]) or any(vbmeta[AVB_HEADER + auth_size + aux_size:])):
+        raise ValueError("unsupported strict vbmeta layout")
     bits, = struct.unpack_from(">I", key)
     size = bits // 8
     if AVB_ALGORITHMS.get(bits) != algorithm or key_size != 8 + 2 * size or sig_size != size:
@@ -270,18 +348,28 @@ def avb_verify(vbmeta, images=None):
     if auth[hash_at:hash_at + 32] != digest:
         raise ValueError("vbmeta hash does not match")
     expected = b"\0\1" + b"\xff" * (size - 3 - len(_SHA256_INFO) - 32) + b"\0" + _SHA256_INFO + digest
-    if pow(int.from_bytes(auth[sig_at:sig_at + sig_size], "big"), 65537, modulus).to_bytes(size, "big") != expected:
+    signature = int.from_bytes(auth[sig_at:sig_at + sig_size], "big")
+    if signature >= modulus or pow(signature, 65537, modulus).to_bytes(size, "big") != expected:
         raise ValueError("vbmeta signature is invalid")
     descriptors, at, table = [], 0, aux[desc_at:desc_at + desc_size]
-    while at + 16 <= len(table):
+    while at < len(table):
+        if at + 16 > len(table):
+            raise ValueError("truncated vbmeta descriptor header")
         tag, length = struct.unpack_from(">QQ", table, at)
         body = table[at + 16:at + 16 + length]
         if len(body) != length or length % 8:
             raise ValueError("vbmeta descriptor out of range")
         at += 16 + length
         if tag == 2:
+            if len(body) < 116:
+                raise ValueError("truncated hash descriptor")
             image_size, algorithm_name, name_len, salt_len, digest_len, _flags = struct.unpack_from(">Q32s4I", body)
-            name = body[116:116 + name_len].decode()
+            if 116 + name_len + salt_len + digest_len > len(body):
+                raise ValueError("hash descriptor fields out of range")
+            name = body[116:116 + name_len].decode("ascii")
+            if strict and (_flags or not image_size or salt_len != 32 or digest_len != 32
+                           or any(body[56:116]) or any(body[116 + name_len + salt_len + digest_len:])):
+                raise ValueError("unsupported strict hash descriptor")
             salt = body[116 + name_len:116 + name_len + salt_len]
             stored = body[116 + name_len + salt_len:116 + name_len + salt_len + digest_len]
             if algorithm_name.rstrip(b"\0") != b"sha256" or len(stored) != 32:
@@ -292,8 +380,15 @@ def avb_verify(vbmeta, images=None):
                     raise ValueError(f"{name} does not match its hash descriptor")
             descriptors.append(("hash", name, image_size))
         elif tag == 4:
+            if len(body) < 76:
+                raise ValueError("truncated chain descriptor")
             chain_location, name_len, chain_key_len = struct.unpack_from(">3I", body)
-            descriptors.append(("chain", body[76:76 + name_len].decode(), chain_location,
+            if 76 + name_len + chain_key_len > len(body) or not name_len or not chain_key_len:
+                raise ValueError("chain descriptor fields out of range")
+            if strict and (not 1 <= chain_location < 32 or any(body[12:76])
+                           or any(body[76 + name_len + chain_key_len:])):
+                raise ValueError("unsupported strict chain descriptor")
+            descriptors.append(("chain", body[76:76 + name_len].decode("ascii"), chain_location,
                                 hashlib.sha256(body[76 + name_len:76 + name_len + chain_key_len]).hexdigest()))
         else:
             descriptors.append(({0: "property", 1: "hashtree", 3: "cmdline"}.get(tag, f"tag {tag}"),))

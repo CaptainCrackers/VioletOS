@@ -1,6 +1,6 @@
 # Locking the Moto G Play's bootloader to its owner's key
 
-A plan. Nothing here is built, and no VioletOS tool locks a phone. Do not lock one by hand: today's VioletOS would not start on a locked phone, and a locked phone that does not start may not be recoverable.
+The offline per-slot AVB metadata generator is implemented; the locked boot and OTA path is still a plan. No VioletOS tool locks a phone. Do not lock one by hand: today's VioletOS would not start on a locked phone, and a locked phone that does not start may not be recoverable.
 
 ## What it would add
 
@@ -25,7 +25,7 @@ Not known: whether an enrolled owner key is honoured when locked, which partitio
 
 ## What has to be built first
 
-1. **A `vbmeta` per slot.** It names the exact `boot` and `init_boot` written, and Motorola's `vendor_boot` and `dtbo` for that slot. [tools/phone_image.py](../tools/phone_image.py) can make one for a single partition; this needs several.
+1. **A `vbmeta` per slot.** [tools/fogona_slot_vbmeta.py](../tools/fogona_slot_vbmeta.py) prepares and checks owner-signed metadata offline for the exact authenticated `boot`, `init_boot`, `vendor_boot`, `dtbo` and `recovery` payload prefixes and a pinned `vbmeta_system` chain at rollback location 2. It refuses incomplete slots, wrong keys and low rollback indices. Actual bootloader acceptance and full child content verification remain required.
 2. **Storage writes it.** An update replaces `boot_<target>` but only checks that `vbmeta_<target>` starts with `AVB0`. The new `vbmeta` has to be written and read back with the slot marked unbootable, before the switch, as `boot` already is.
 3. **Two kinds of system, one key.** The bootloader holds one owner key.
    - A system from the owner's Mac comes with a `vbmeta` the Mac signed for it.
