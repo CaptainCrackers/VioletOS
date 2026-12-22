@@ -1,4 +1,5 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+mod desktop_missions;
 use eframe::egui;
 use egui::{Color32, RichText, Vec2};
 use qrcodegen::{QrCode, QrCodeEcc};
@@ -172,6 +173,7 @@ fn read_appearance(root: &std::path::Path) -> egui::ThemePreference {
 enum Page {
     Connection,
     Phone,
+    Missions,
     Chat,
     History,
     Apps,
@@ -379,6 +381,7 @@ struct Desktop {
     sidebar_visible: bool,
     phone_visible: bool,
     active_provider: Option<String>,
+    missions: desktop_missions::MissionPage,
     archives: Vec<ArchiveSummary>,
     selected_archive: Option<String>,
     archive: Option<ArchivedConversation>,
@@ -462,6 +465,7 @@ impl Desktop {
             sidebar_visible: true,
             phone_visible: true,
             active_provider: None,
+            missions: desktop_missions::MissionPage::new(),
             archives,
             selected_archive: None,
             archive: None,
@@ -1104,6 +1108,15 @@ impl Desktop {
         }
     }
 
+    fn draft_mission(&mut self, draft: String) {
+        if self.message.trim().is_empty() {
+            self.message = draft;
+        } else {
+            self.status =
+                "Your existing draft was kept. Send or clear it before drafting a mission.".into();
+        }
+        self.page = Page::Chat;
+    }
     fn new_chat(&mut self) {
         if let Some(service) = &self.service {
             let _ = service.send(ServiceCommand::NewConversation);
@@ -1353,6 +1366,15 @@ impl Desktop {
             .clicked()
         {
             self.new_chat();
+        }
+        if ui
+            .add_sized(
+                [ui.available_width(), 33.0],
+                egui::Button::new("Missions").selected(self.page == Page::Missions),
+            )
+            .clicked()
+        {
+            self.page = Page::Missions;
         }
         if ui
             .add_sized(
@@ -2037,6 +2059,15 @@ impl Desktop {
                 Page::Chat => self.chat(ui),
                 Page::Phone => self.phone_workspace(ui),
                 Page::History => self.history(ui),
+                Page::Missions => {
+                    let draft = egui::ScrollArea::vertical()
+                        .id_salt("missions-page")
+                        .show(ui, |ui| self.missions.show(ui))
+                        .inner;
+                    if let Some(draft) = draft {
+                        self.draft_mission(draft);
+                    }
+                }
                 Page::Connection => {
                     egui::ScrollArea::vertical()
                         .id_salt("connection-settings")
@@ -2248,6 +2279,7 @@ mod workspace_tests {
                 for (page, expected) in [
                     (Page::Chat, "Conversation"),
                     (Page::Phone, "Violet phone"),
+                    (Page::Missions, "Missions"),
                     (Page::Apps, "Your apps"),
                     (Page::History, "Chats"),
                     (Page::Connection, "Your Violet phone"),
@@ -2303,6 +2335,18 @@ mod workspace_tests {
         assert!(!take_send_key(&mut events));
     }
 
+    #[test]
+    fn mission_draft_does_not_overwrite_unsent_message() {
+        let ctx = egui::Context::default();
+        let mut desktop = fixture(&ctx);
+        desktop.message = "my existing message".into();
+        desktop.draft_mission("Build me an app: Timer".into());
+        assert_eq!(desktop.message, "my existing message");
+        desktop.message.clear();
+        desktop.draft_mission("Build me an app: Timer".into());
+        assert_eq!(desktop.message, "Build me an app: Timer");
+        assert!(desktop.page == Page::Chat);
+    }
     #[test]
     fn message_is_preserved_when_service_disappears() {
         let ctx = egui::Context::default();

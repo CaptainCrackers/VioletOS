@@ -193,3 +193,8 @@ python -B companion/windows/debug_app.py path/to/main.py companion/windows/targe
 ```
 
 The **Open phone emulator** launcher now brings up an embedded phone panel beside the companion workspace. The live framebuffer, pointer, keyboard, Home button and optional host audio use the same guest transports as the separate viewer. To use the original separate windows, pass `--launch-companion --separate-viewer` to `emulator.py`.
+### Workspace
+
+The Windows workspace has Agent and Violet phone tabs, an optional navigation rail and resizable phone panel, current and archived chats, a Your apps page with live build stages, and grouped connection settings. The theme menu supports system, light and dark appearance and remembers the choice for the current companion profile. Press Enter to send a conversation message, or Shift+Enter to add a line.
+
+Missions displays the upstream mission index bundled with this build and its snapshot date. Filter open missions by app, OS or security, read their details, or open the corresponding GitHub issue. An open app mission can draft a conversational build request for review in the composer. Sending the request starts the existing local app builder. OS and security missions are browse-only.
