@@ -282,6 +282,91 @@ class TestExplicitAssistantRouting(unittest.TestCase):
         conductor.local.turn.assert_called_once()
         conductor.bus.emit.assert_any_call("error", message="The local model couldn't finish that turn.")
 
+    def test_tool_enabled_build_request_delegates_without_showing_route(self):
+        conductor = self.make_conductor("hybrid")
+        conductor.local = LocalInklingChat(lambda: "", tool_executor=Mock())
+        conductor.local.ready.set()
+        request = "Can you make me a fun unicorn game?"
+        reply = {"choices": [{"message": {"content": "Route: codex"}}]}
+        with patch("violet_voice.local_inkling._chat_completion", return_value=reply) as complete, \
+             patch.object(CodexConductor, "_submit") as cloud:
+            conductor.inject_text_turn(request, origin="mac_text")
+        self.assertTrue(complete.call_args.args[1]["tools"])
+        self.assertEqual([call.args[1] for call in cloud.call_args_list], [request])
+        self.assertEqual(conductor.local.history, [])
+        self.assertFalse(any(call.args[0] in ("assistant_partial", "assistant_turn")
+                             for call in conductor.bus.emit.call_args_list))
+
+    def test_tool_enabled_chat_only_speaks_and_remembers_the_answer(self):
+        chat = LocalInklingChat(lambda: "", tool_executor=Mock())
+        chat.ready.set()
+        spoken = []
+        reply = {"choices": [{"message": {"content": "Route: chat\nSounds fun."}}]}
+        with patch("violet_voice.local_inkling._chat_completion", return_value=reply):
+            answer = chat.turn("I'm excited about the app", spoken.append, lambda: False)
+        self.assertEqual(answer, "Sounds fun.")
+        self.assertEqual("".join(spoken), answer)
+        self.assertEqual(chat.history[-1]["content"], answer)
+
+    def test_hybrid_game_edits_and_answers_bypass_stale_local_replies(self):
+        edit = "Can you make the comet game more colourful?"
+        stale = "I’ll ask Sam what he wants changed."
+        history = [{"user": True, "text": edit}, {"user": False, "text": stale}]
+        for request, context in [(edit, []), ("Please add a level to my puzzle game.", []),
+                                 ("Update the clock app.", []), ("He wants rainbows.", history),
+                                 ("Purple.", history + [{"user": True, "text": "He wants rainbows."},
+                                                        {"user": False, "text": stale}])]:
+            with self.subTest(request=request):
+                conductor = self.make_conductor("hybrid")
+                chat = conductor.local = LocalInklingChat(lambda: "", history=context, tool_executor=Mock())
+                chat.ready.set()
+                before = chat.history.copy()
+                with patch("violet_voice.local_inkling._chat_stream") as stream, \
+                     patch("violet_voice.local_inkling._chat_completion") as complete, \
+                     patch.object(CodexConductor, "_submit") as cloud:
+                    conductor.inject_text_turn(request, origin="phone")
+                self.assertEqual([call.args[1] for call in cloud.call_args_list], [request])
+                stream.assert_not_called()
+                complete.assert_not_called()
+                chat.tool_executor.assert_not_called()
+                self.assertEqual(chat.history, before)
+                self.assertFalse(any(call.args[0] in ("assistant_partial", "assistant_turn")
+                                     for call in conductor.bus.emit.call_args_list))
+
+    def test_edit_route_ends_with_the_question_or_chat(self):
+        chat = LocalInklingChat(lambda: "", tool_executor=Mock())
+        chat.ready.set()
+        edit = {"user": True, "text": "Make that comet game brighter."}
+        question = {"user": False, "text": "Which colors?"}
+
+        def stream(port, payload, emit, cancelled, **kwargs):
+            emit("Route: chat\nHi.")
+            return "Route: chat\nHi.", []
+
+        with patch("violet_voice.local_inkling._chat_stream", side_effect=stream):
+            for message, prior in [("Tell me a joke.", [edit, question]),
+                                   ("I love that game.", [edit, {"user": False, "text": "Installed."}]),
+                                   ("Purple.", [{"user": True, "text": "I am painting."}, question])]:
+                chat.replace_history(prior)
+                self.assertEqual(chat.turn(message, lambda _: None, lambda: False), "Hi.")
+            chat.replace_history([edit, question])
+            self.assertEqual(chat.turn("Purple.", lambda _: None, lambda: True), "")
+            chat.reset()
+            self.assertEqual(chat.turn("Purple.", lambda _: None, lambda: False), "Hi.")
+
+    def test_edit_routing_stays_local_without_a_connected_assistant(self):
+        chat = LocalInklingChat(lambda: "", local_only=True, tool_executor=Mock())
+        chat.ready.set()
+        answer = "Which colors?"
+        with patch("violet_voice.local_inkling._chat_completion",
+                   return_value={"choices": [{"message": {"content": answer}}]}) as complete, \
+             patch("violet_voice.local_inkling._chat_stream") as stream:
+            for request in ("Make the puzzle game brighter.", "Purple."):
+                self.assertEqual(chat.turn(request, lambda _: None, lambda: False), answer)
+                self.assertIn("build_app", [t["function"]["name"] for t in complete.call_args.args[1]["tools"]])
+            stream.assert_not_called()
+            chat.tool_executor.assert_not_called()
+
     def test_connected_violet_uses_inkling_and_delegates_only_on_request(self):
         conductor = self.make_conductor("hybrid")
         conductor.local.turn.side_effect = ["Hello.", None]
