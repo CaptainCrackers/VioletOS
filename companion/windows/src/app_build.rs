@@ -62,6 +62,41 @@ pub(crate) fn request(text: &str) -> Option<&str> {
     None
 }
 
+fn app_title(description: &str) -> String {
+    // The upstream app catalog stores a maximum of 23 bytes for its title.
+    let first = description
+        .split(['.', '\n'])
+        .next()
+        .unwrap_or(description)
+        .trim();
+    let clean = first
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>();
+    let clean = clean
+        .strip_prefix("a ")
+        .or_else(|| clean.strip_prefix("an "))
+        .or_else(|| clean.strip_prefix("that "))
+        .unwrap_or(&clean)
+        .trim();
+    let mut title = String::new();
+    for c in clean.chars() {
+        if title.len() + c.len_utf8() > 23 {
+            break;
+        }
+        title.push(c);
+    }
+    if title.len() < clean.len() {
+        if let Some((words, _)) = title.rsplit_once(' ') {
+            title = words.to_owned();
+        }
+    }
+    if title.trim().is_empty() {
+        "Generated app".to_owned()
+    } else {
+        title
+    }
+}
 pub(crate) fn build(
     model: &str,
     description: &str,
@@ -78,24 +113,7 @@ pub(crate) fn build(
     }
     let digest = secure::hex(&secure::sha256(&[scope.as_bytes(), id.as_bytes()]));
     let name = format!("app{}", &digest[..9]);
-    let mut title = String::new();
-    let short = description
-        .split(['.', '\n'])
-        .next()
-        .unwrap_or(description)
-        .trim();
-    for c in short.chars().filter(|c| !c.is_control()) {
-        if title.len() + c.len_utf8() > 64 {
-            break;
-        }
-        title.push(c);
-    }
-    let title = title.trim().to_owned();
-    let title = if title.is_empty() {
-        "Generated app".to_owned()
-    } else {
-        title
-    };
+    let title = app_title(description);
     let directory = root.join("generated-apps").join(&digest);
     std::fs::create_dir_all(&directory)?;
     let package = directory.join("app.vbdl");
@@ -165,5 +183,17 @@ mod tests {
         assert_eq!(request("Build an application for me"), None);
         assert_eq!(request("How can I build an app?"), None);
         assert_eq!(request("build an app"), Some(""));
+        assert_eq!(
+            request("Violet, please build a timer app"),
+            Some("a timer app")
+        );
+    }
+    #[test]
+    fn title_matches_handset_catalog_limit() {
+        assert_eq!(
+            app_title("a touch color switcher version four. More detail"),
+            "touch color switcher"
+        );
+        assert!(app_title("😀😀😀😀😀😀😀😀").len() <= 23);
     }
 }
