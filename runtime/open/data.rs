@@ -423,7 +423,7 @@ pub fn resize(fs: &mut Fs, path: &str, len: u64, now: u32) -> Result<(), i32> {
     Ok(())
 }
 
-/// Materialize a disk-backed `/data` file into RAM before an in-place write/resize/rename.
+/// Materialize a disk-backed `/data` file into RAM before renaming it.
 #[cfg(any(files_bridge, not(target_os = "none")))]
 pub fn materialize(fs: &mut Fs, path: &str) -> Result<(), i32> {
     let Some(size) = fs.remote_size(path) else { return Ok(()) };

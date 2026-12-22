@@ -4,9 +4,9 @@
 //! against the real server (tests/writeback_tests.rs); runtime/open/data.rs
 //! supplies the window and the files.
 //!
-//! The runtime works on its files in memory. This loads /data from the
-//! volume at start (every folder and file, any size that fits in memory)
-//! and writes back what changed:
+//! The bridge may keep only metadata for a large committed file. Storage
+//! handles those reads, writes and resizes directly, on this same mount
+//! and commit path. For resident files the client writes back what changed:
 //!   - A file is sent whole as a replacement (`PUT`), a piece per pass of the
 //!     runtime's loop (`PASS`), so a save never holds the runtime for long.
 //!     The volume shows none of it before the last piece; then it is the new

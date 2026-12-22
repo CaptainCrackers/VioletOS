@@ -477,7 +477,7 @@ impl Fs {
             Layer { data: Vec::new(), mode: S_IFREG | 0o644, mtime, remote_size: Some(size) },
         );
     }
-    /// Materialize a disk-backed file's bytes into RAM (for in-place writes/resize/rename).
+    /// Materialize a disk-backed file's bytes into RAM for a rename.
     pub fn set_resident(&mut self, path: &str, data: Vec<u8>) {
         if let Some(l) = self.layer.get_mut(path) {
             l.data = data;
