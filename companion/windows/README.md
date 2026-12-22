@@ -170,3 +170,15 @@ python -B companion/windows/build_native.py targets/qemu/open-test-apps/chello c
 ```
 
 Use `--arch aarch32` for a 32-bit handset. A Rust project needs a Cargo.toml, and a C project is built from its top-level `.c` files. Rust packages with multiple binaries can select one with `--bin NAME`. Build trusted source only, as Cargo build scripts execute on the host. An optional `manifest.txt` is packaged using the usual Violet VMF1 envelope. Each output is checked by the upstream ELF validator for the target architecture and static PIE security requirements before it is saved. Select **Build native ARM64…** or **Build native ARM32…** in the Apps page to build from a folder and select the package for installation. The source checkout includes the Violet Rust SDK and sample app.
+### Generate an app with local AI
+
+Select an installed local Ollama model in Connection, open Apps, expand **Generate with local AI**, describe an app, and select a new bundle filename. The generator asks the selected model for a single Python source file, validates its syntax, and builds a VBDL1 package. It also saves an editable `.source/main.py` directory next to the package. Review that source before installing or opening the app on the handset. Generated code runs only after explicit installation and launch on the guest. The generator sends the app description to loopback Ollama, rejects cloud model aliases and tool calls, and does not execute the generated code on Windows.
+
+```powershell
+'A touch counter with a large number and reset button' | python -B companion/windows/generate_app.py counter.vbdl --model qwen3.8-obliterated:27b
+```
+### Portable Windows updates
+
+When Python 3.12 is available, launch through `Violet Agent.cmd` to check the fork's stable Windows releases automatically. New packages must use tag `windows-vMAJOR.MINOR.PATCH`, include `violet-agent-windows-x64.zip`, carry a SHA-256 asset digest in GitHub's release API, and have matching version metadata created by the Windows packager. The updater validates the archive length, SHA-256, safe members and version, then stages it beside the old version. It starts the newest successfully installed version and falls back if the updated executable immediately fails to start. The existing installation and profile under LocalAppData are retained. Optional emulator and local voice tool caches are installation-specific and may need setup in the updated folder. If the release feed is unavailable, the current version launches offline. Without Python 3.12 the original launcher still starts the companion directly.
+
+To prepare a release, bump the companion Cargo package version, build the portable ZIP with `python -B companion/windows/package_windows.py`, and attach it and its `.zip.sha256` file to a stable Windows release with the matching tag. The updater trusts the pinned fork's HTTPS GitHub release feed and release asset digest. Windows packages are currently unsigned community alpha builds.

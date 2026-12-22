@@ -1,0 +1,41 @@
+name: Windows companion development
+
+on:
+  push:
+    branches:
+      - codex/windows-native-build
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    if: github.repository == 'CaptainCrackers/VioletOS'
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Prepare host tools
+        run: |
+          $python = py -3.12 -c 'import sys; print(sys.executable)'
+          Split-Path $python | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & $python -m pip install -r companion/windows/emulator-requirements.txt
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Companion tests
+        run: companion/windows/test.ps1
+      - name: Prepare native ARM toolchains
+        run: python -B companion/windows/prepare_native.py --arch both
+      - name: Build and verify both architectures
+        run: |
+          foreach ($arch in 'aarch64', 'aarch32') {
+            python -B companion/windows/build_native.py companion/windows/tests/native_rust "companion/windows/target/native-rust-$arch.pkg" --arch $arch
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            python -B companion/windows/build_native.py targets/qemu/open-test-apps/chello "companion/windows/target/native-c-$arch.pkg" --arch $arch
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Build portable distribution
+        run: python -B companion/windows/package_windows.py

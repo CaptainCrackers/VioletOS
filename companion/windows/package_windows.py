@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import struct
 import subprocess
+import tomllib
 from zipfile import ZIP_DEFLATED, ZipFile
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -19,6 +20,8 @@ FILES = (
     "companion/windows/Cargo.lock",
     "companion/windows/build_python.py",
     "companion/windows/build_native.py",
+    "companion/windows/generate_app.py",
+    "companion/windows/update_windows.py",
     "companion/windows/prepare_native.py",
     "tools/elf_check.py",
     "tools/relro_seal.rs",
@@ -51,8 +54,9 @@ FILES = (
 )
 
 LAUNCHERS = {
-    "Violet Agent.cmd": '@echo off\r\nstart "" "%~dp0companion\\windows\\target\\release\\violet-desktop.exe"\r\n',
+    "Violet Agent.cmd": '@echo off\r\nwhere py >nul 2>nul\r\nif errorlevel 1 goto fallback\r\npy -3.12 -B "%~dp0companion\\windows\\update_windows.py"\r\nif not errorlevel 1 exit /b 0\r\n:fallback\r\nstart "" "%~dp0companion\\windows\\target\\release\\violet-desktop.exe"\r\n',
     "Setup Emulator.cmd": '@echo off\r\npy -3.12 "%~dp0companion\\windows\\setup_portable.py" --emulator\r\nif errorlevel 1 pause\r\n',
+    "Setup Native Builds.cmd": '@echo off\r\npy -3.12 "%~dp0companion\\windows\\prepare_native.py"\r\nif errorlevel 1 pause\r\n',
     "Setup Local Voice.cmd": '@echo off\r\npy -3.12 "%~dp0companion\\windows\\setup_portable.py" --voice\r\nif errorlevel 1 pause\r\n',
 }
 
@@ -136,6 +140,8 @@ def package(destination):
             for name, contents in LAUNCHERS.items():
                 archive.writestr(name, contents)
             archive.writestr("START HERE.md", QUICKSTART)
+            version = tomllib.loads((WINDOWS / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
+            archive.writestr("windows-release.json", json.dumps({"schema": 1, "repository": "CaptainCrackers/VioletOS", "version": version}))
             dependency_notices(archive)
         with ZipFile(temporary) as archive:
             invalid = archive.testzip()

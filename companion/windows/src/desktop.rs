@@ -111,6 +111,7 @@ struct Desktop {
     app_name: String,
     app_title: String,
     app_file: String,
+    app_prompt: String,
 }
 
 impl Desktop {
@@ -194,6 +195,7 @@ impl Desktop {
             app_name: String::new(),
             app_title: String::new(),
             app_file: String::new(),
+            app_prompt: String::new(),
         }
     }
 
@@ -443,6 +445,89 @@ impl Desktop {
             notify(
                 tx,
                 &format!("{language} app package is ready to install."),
+                false,
+            );
+            Ok(())
+        });
+    }
+
+    fn generate_app_package(&mut self) {
+        let model = self.selected_model.clone();
+        let prompt = self.app_prompt.clone();
+        let Some(output) = rfd::FileDialog::new()
+            .set_title("Save generated app and editable source")
+            .add_filter("Violet app bundle", &["vbdl"])
+            .set_file_name("generated.vbdl")
+            .save_file()
+        else {
+            return;
+        };
+        self.start(move |_, _, tx, cancel| {
+            use std::io::Write;
+            use std::process::Stdio;
+            let executable = std::env::current_exe()?;
+            let script = executable
+                .ancestors()
+                .map(|dir| dir.join("generate_app.py"))
+                .find(|path| path.is_file())
+                .ok_or("App generator is missing from this install")?;
+            let host_python = script
+                .parent()
+                .ok_or("Invalid generator directory")?
+                .join("target/host-runtime/Scripts/python.exe");
+            let python = if host_python.is_file() {
+                host_python
+            } else {
+                PathBuf::from("python")
+            };
+            if cancel.load(Ordering::Relaxed) {
+                return Err("App generation cancelled".into());
+            }
+            notify(tx, "Generating the app using local Ollama…", false);
+            let mut command = std::process::Command::new(python);
+            command
+                .arg("-B")
+                .arg(script)
+                .arg(&output)
+                .arg("--model")
+                .arg(model)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                command.creation_flags(0x08000000);
+            }
+            let mut child = command.spawn()?;
+            child
+                .stdin
+                .take()
+                .ok_or("App generator input unavailable")?
+                .write_all(prompt.as_bytes())?;
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("App generation cancelled".into());
+                }
+                if child.try_wait()?.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let result = child.wait_with_output()?;
+            if !result.status.success() {
+                return Err(format!(
+                    "App generation failed: {}",
+                    String::from_utf8_lossy(&result.stderr).trim()
+                )
+                .into());
+            }
+            let _ = tx.send(Update::BuiltPackage(output));
+            notify(
+                tx,
+                "Generated app is ready. Review its .source folder before installing.",
                 false,
             );
             Ok(())
@@ -992,6 +1077,24 @@ impl Desktop {
                 {
                     self.build_app_package(Some(architecture));
                 }
+            }
+        });
+        ui.collapsing("Generate with local AI", |ui| {
+            ui.label("Describe the app. Select a local Ollama model on the Connection page first.");
+            ui.add(
+                egui::TextEdit::multiline(&mut self.app_prompt)
+                    .hint_text("A touchscreen stopwatch with start and reset buttons")
+                    .desired_rows(3)
+                    .desired_width(460.0),
+            );
+            let can_generate = !self.busy
+                && !self.selected_model.trim().is_empty()
+                && !self.app_prompt.trim().is_empty();
+            if ui
+                .add_enabled(can_generate, egui::Button::new("Generate app…"))
+                .clicked()
+            {
+                self.generate_app_package();
             }
         });
         egui::Grid::new("install-fields")
