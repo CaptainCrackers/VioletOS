@@ -21,7 +21,7 @@ def run(guest, desktop: Path, state: Path, home_reports, live_audio: bool = Fals
         status = directory / "audio-status.txt"
         startup = subprocess.STARTUPINFO()
         startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-        startup.wShowWindow = subprocess.SW_SHOWNORMAL
+        startup.wShowWindow = 1  # Win32 SW_SHOWNORMAL
         process = subprocess.Popen([str(desktop), "--profile", str(state / "companion-profile"), "--emulator-session", str(directory)], startupinfo=startup)
         audio = None
         last_sequence = None
