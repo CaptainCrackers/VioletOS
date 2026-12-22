@@ -488,7 +488,7 @@ def view(emulator: Emulator, live_audio: bool = False, service=None):
                 textvariable=variable,
                 values=list(entries),
                 state="readonly",
-                width=40,
+                width=1,
             )
             selector.pack(fill="x")
             selectors.append(selector)
@@ -680,6 +680,10 @@ def view(emulator: Emulator, live_audio: bool = False, service=None):
     canvas.bind("<B1-Motion>", drag)
     canvas.bind("<ButtonRelease-1>", release)
     root.bind("<FocusOut>", release)
+    # The controls can contain much longer device names than the phone is wide.
+    # Keep the client width equal to the rendered guest and its input coordinates.
+    root.update_idletasks()
+    root.geometry(f"{width}x{root.winfo_reqheight()}")
     root.resizable(False, False)
     root.after(0, update)
     try:
