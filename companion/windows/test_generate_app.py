@@ -27,7 +27,7 @@ class GenerateAppTests(unittest.TestCase):
             output = root / "app.vbdl"
             marker = root / "executed.txt"
             source = f"open({str(marker)!r}, 'w').write('executed')\n"
-            self.assertEqual(generate_app.package_source(source, output), output)
+            self.assertEqual(generate_app.package_source(source, output), output.resolve())
             self.assertTrue(output.read_bytes().startswith(b"VBDL1"))
             self.assertEqual((root / "app.source/main.py").read_text(), source)
             self.assertFalse(marker.exists())

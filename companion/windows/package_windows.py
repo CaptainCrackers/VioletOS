@@ -55,9 +55,9 @@ FILES = (
 
 LAUNCHERS = {
     "Violet Agent.cmd": '@echo off\r\nwhere py >nul 2>nul\r\nif errorlevel 1 goto fallback\r\npy -3.12 -B "%~dp0companion\\windows\\update_windows.py"\r\nif not errorlevel 1 exit /b 0\r\n:fallback\r\nstart "" "%~dp0companion\\windows\\target\\release\\violet-desktop.exe"\r\n',
-    "Setup Emulator.cmd": '@echo off\r\npy -3.12 "%~dp0companion\\windows\\setup_portable.py" --emulator\r\nif errorlevel 1 pause\r\n',
-    "Setup Native Builds.cmd": '@echo off\r\npy -3.12 "%~dp0companion\\windows\\prepare_native.py"\r\nif errorlevel 1 pause\r\n',
-    "Setup Local Voice.cmd": '@echo off\r\npy -3.12 "%~dp0companion\\windows\\setup_portable.py" --voice\r\nif errorlevel 1 pause\r\n',
+    "Setup Emulator.cmd": '@echo off\r\npy -3.12 "%~dp0companion\\windows\\update_windows.py" --setup emulator\r\nif errorlevel 1 pause\r\n',
+    "Setup Native Builds.cmd": '@echo off\r\npy -3.12 "%~dp0companion\\windows\\update_windows.py" --setup native\r\nif errorlevel 1 pause\r\n',
+    "Setup Local Voice.cmd": '@echo off\r\npy -3.12 "%~dp0companion\\windows\\update_windows.py" --setup voice\r\nif errorlevel 1 pause\r\n',
 }
 
 QUICKSTART = """# Violet Agent for Windows — community alpha

@@ -1,5 +1,8 @@
 import importlib.util
 import math
+import socket
+import subprocess
+import time
 import random
 import struct
 import sys
@@ -38,7 +41,8 @@ from emulator_keyboard import (
     MAGIC,
     VERSION,
 )
-from windows_qemu import MemoryWindow, StateLock, dpapi, persistent_secret
+from windows_qemu import (MemoryWindow, StateLock, SerialTransport, dpapi,
+                         persistent_secret, serial_listener)
 
 
 class FakeGuest:
@@ -207,6 +211,38 @@ class KeyboardTests(unittest.TestCase):
             # The polling loop may immediately publish the next command.
         keyboard.poll()
         self.assertTrue(keyboard.idle)
+
+
+class PrivateSerialTests(unittest.TestCase):
+    def test_only_expected_child_can_connect(self):
+        with tempfile.TemporaryDirectory() as directory, serial_listener() as listener:
+            address = listener.getsockname()
+            # A local connection arrives first. It must be closed without
+            # exposing the guest serial channel or supplying its input.
+            with socket.create_connection(address) as unexpected:
+                unexpected.settimeout(2)
+                code = (
+                    "import socket,sys; "
+                    "s=socket.create_connection(('127.0.0.1',int(sys.argv[1]))); "
+                    "s.sendall(b'child'); s.recv(6); s.close()"
+                )
+                child = subprocess.Popen([sys.executable, "-c", code, str(address[1])],
+                                         creationflags=subprocess.CREATE_NO_WINDOW)
+                try:
+                    log = Path(directory) / "uart.log"
+                    serial = SerialTransport(listener, child, log)
+                    try:
+                        self.assertEqual(unexpected.recv(1), b"")
+                        serial.send(b"report")
+                        self.assertEqual(child.wait(timeout=5), 0)
+                        serial.reader.join(timeout=2)
+                    finally:
+                        serial.close()
+                    self.assertEqual(log.read_bytes(), b"child")
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                        child.wait()
 
 
 class WindowsHostTests(unittest.TestCase):

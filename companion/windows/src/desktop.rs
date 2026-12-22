@@ -463,8 +463,6 @@ impl Desktop {
             return;
         };
         self.start(move |_, _, tx, cancel| {
-            use std::io::Write;
-            use std::process::Stdio;
             let executable = std::env::current_exe()?;
             let script = executable
                 .ancestors()
@@ -490,40 +488,13 @@ impl Desktop {
                 .arg(script)
                 .arg(&output)
                 .arg("--model")
-                .arg(model)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
+                .arg(model);
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
                 command.creation_flags(0x08000000);
             }
-            let mut child = command.spawn()?;
-            child
-                .stdin
-                .take()
-                .ok_or("App generator input unavailable")?
-                .write_all(prompt.as_bytes())?;
-            loop {
-                if cancel.load(Ordering::Relaxed) {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("App generation cancelled".into());
-                }
-                if child.try_wait()?.is_some() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            let result = child.wait_with_output()?;
-            if !result.status.success() {
-                return Err(format!(
-                    "App generation failed: {}",
-                    String::from_utf8_lossy(&result.stderr).trim()
-                )
-                .into());
-            }
+            run_app_generator(command, prompt, cancel)?;
             let _ = tx.send(Update::BuiltPackage(output));
             notify(
                 tx,
@@ -1279,6 +1250,84 @@ fn qr_texture(ctx: &egui::Context, code: &str) -> Result<egui::TextureHandle> {
     }
     let image = egui::ColorImage::from_rgba_unmultiplied([side, side], &rgba);
     Ok(ctx.load_texture("pairing-qr", image, egui::TextureOptions::NEAREST))
+}
+
+fn run_app_generator(
+    mut command: std::process::Command,
+    prompt: String,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or("App generator input unavailable")?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or("App generator error stream unavailable")?;
+    let writer = std::thread::spawn(move || stdin.write_all(prompt.as_bytes()));
+    let reader = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
+        let mut diagnostic = Vec::new();
+        stderr.by_ref().take(8192).read_to_end(&mut diagnostic)?;
+        // Keep draining after the diagnostic limit so the process can exit.
+        std::io::copy(&mut stderr, &mut std::io::sink())?;
+        Ok(diagnostic)
+    });
+    let status: Result<_> = loop {
+        if cancel.load(Ordering::Relaxed) {
+            break Err("App generation cancelled".into());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(error) => break Err(error.into()),
+        }
+    };
+    if status.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let written = writer
+        .join()
+        .map_err(|_| "App generator input writer stopped");
+    let diagnostic = reader
+        .join()
+        .map_err(|_| "App generator diagnostic reader stopped");
+    if !status?.success() {
+        return Err(format!(
+            "App generation failed: {}",
+            String::from_utf8_lossy(&diagnostic??).trim()
+        )
+        .into());
+    }
+    written??;
+    diagnostic??;
+    Ok(())
+}
+
+#[cfg(test)]
+mod generator_tests {
+    use super::*;
+    #[test]
+    fn large_diagnostic_does_not_block_generator_exit() {
+        let mut command = std::process::Command::new("python");
+        command.args([
+            "-c",
+            "import sys; sys.stdin.read(); sys.stderr.write('x' * 50000); sys.exit(1)",
+        ]);
+        let error = run_app_generator(command, "test".into(), &AtomicBool::new(false))
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("App generation failed:"));
+        assert!(error.len() < 8300);
+    }
 }
 
 fn main() -> eframe::Result {

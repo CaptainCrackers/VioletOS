@@ -255,6 +255,14 @@ pub fn local_models() -> Result<Vec<String>> {
     Ok(models
         .iter()
         .filter_map(|item| item["name"].as_str().map(str::to_owned))
+        .filter(|model| {
+            validate_local_model(
+                model,
+                Arc::new(AtomicBool::new(false)),
+                Duration::from_secs(10),
+            )
+            .is_ok()
+        })
         .collect())
 }
 
@@ -267,7 +275,7 @@ fn is_local_ollama_model(metadata: &Value) -> bool {
             .is_some_and(|info| !info.is_empty())
 }
 
-pub(crate) fn validate_local_app_model(
+pub(crate) fn validate_local_model(
     model: &str,
     stopped: Arc<AtomicBool>,
     timeout: Duration,
@@ -289,7 +297,7 @@ pub(crate) fn validate_local_app_model(
         timeout,
     )?;
     if !is_local_ollama_model(&serde_json::from_str(&output)?) {
-        return Err("App model requires local model weights; remote inference is disabled.".into());
+        return Err("Ollama requires local model weights; remote inference is disabled.".into());
     }
     Ok(())
 }
@@ -354,6 +362,7 @@ fn ollama_reply(
     if model.trim().is_empty() {
         return Err("Choose an installed Ollama model".into());
     }
+    validate_local_model(model, stopped.clone(), Duration::from_secs(10))?;
     let mut command = ollama_command("/api/chat", "180");
     command.args([
         "--no-buffer",
@@ -456,6 +465,9 @@ impl ModelWarmup {
         let stop = Arc::new(AtomicBool::new(false));
         let cancel = stop.clone();
         let thread = std::thread::spawn(move || {
+            if validate_local_model(&model, cancel.clone(), Duration::from_secs(10)).is_err() {
+                return;
+            }
             let mut command = ollama_command("/api/generate", "120");
             command.args([
                 "-H",

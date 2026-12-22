@@ -1,6 +1,7 @@
 """Check the Windows release feed and launch a verified side-by-side update."""
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -165,8 +166,21 @@ def launch(directory: Path):
         return False
 
 
+def setup(root: Path, component: str) -> int:
+    directory = latest_installed(root) / "companion/windows"
+    if component == "native":
+        args = [str(directory / "prepare_native.py")]
+    else:
+        args = [str(directory / "setup_portable.py"), f"--{component}"]
+    return subprocess.run([sys.executable, "-B", *args], cwd=directory).returncode
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--setup", choices=("emulator", "voice", "native"))
+    args = parser.parse_args()
     root = Path(__file__).resolve().parents[2]
+    if args.setup:
+        return setup(root, args.setup)
     current = latest_installed(root)
     selected = current
     try:

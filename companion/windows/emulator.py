@@ -1,7 +1,7 @@
 """Native Windows QEMU guest host for the real VioletOS AArch64 image.
 
 Windows QEMU has no file-backed RAM backend. The launcher obtains the guest
-RAM mapping through QEMU's own loopback monitor and accesses only its child
+RAM mapping through QEMU's private inherited monitor pipes and accesses only its child
 process, bounded to the guest's declared physical RAM. The existing Violet
 network relay runs on a slice of that mapping, not a substitute network stack.
 """
@@ -39,6 +39,7 @@ from windows_qemu import (
     QMP,
     MemoryWindow,
     SerialTransport,
+    serial_listener,
     StateLock,
     persistent_secret,
     dpapi,
@@ -116,7 +117,7 @@ def escape(path: Path) -> str:
     return str(path.resolve()).replace(",", ",,")
 
 
-def machine_args(bundle: Path, work: Path, port: int, serial_port: int) -> list[str]:
+def machine_args(bundle: Path, work: Path, serial_port: int) -> list[str]:
     manifest, plan, image, initfs = image_bundle(bundle)
     disk, packages = work / "emulator.disk", work / "emulator.packages"
     ensure_disk(disk, RAM_SIZE)
@@ -163,11 +164,11 @@ def machine_args(bundle: Path, work: Path, port: int, serial_port: int) -> list[
         "-device",
         f"loader,file={escape(initfs)},addr=0x4a000000,force-raw=on",
         "-chardev",
-        f"socket,id=serial,host=127.0.0.1,port={serial_port},server=on,wait=off",
+        f"socket,id=serial,host=127.0.0.1,port={serial_port},server=off",
         "-serial",
         "chardev:serial",
         "-qmp",
-        f"tcp:127.0.0.1:{port},server=on,wait=off",
+        "stdio",
     ]
     # The upstream emulator fixtures: a virtual Wi-Fi AP, battery, watchdog,
     # touch scenario and no UART frame doorbell (the viewer polls the dirty tail).
@@ -195,25 +196,23 @@ class Emulator:
     ):
         self.work = work
         work.mkdir(parents=True, exist_ok=True)
-        port = free_port()
-        serial_port = free_port()
-        while serial_port == port:
-            serial_port = free_port()
         self.resources = ExitStack()
         self.log = self.resources.enter_context((work / "guest.log").open("wb"))
         try:
-            args = machine_args(bundle, work, port, serial_port)
+            listener = self.resources.enter_context(serial_listener())
+            args = machine_args(bundle, work, listener.getsockname()[1])
             self.process = subprocess.Popen(
                 [str(qemu.resolve()), *args],
-                stdin=subprocess.DEVNULL,
-                stdout=self.log,
-                stderr=subprocess.STDOUT,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=self.log,
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
             self.resources.callback(self.stop_process, self.process)
-            self.qmp = QMP(port, self.process)
+            self.qmp = QMP(self.process)
             self.resources.callback(self.stop_monitor, self.qmp)
-            self.serial = SerialTransport(serial_port, work / "guest-serial.log")
+            self.serial = SerialTransport(listener, self.process, work / "guest-serial.log")
+            listener.close()
             self.resources.callback(self.serial.close)
             self.ram = GuestRAM(self.process, self.qmp)
             self.resources.callback(self.ram.close)
@@ -458,7 +457,7 @@ def view(emulator: Emulator, live_audio: bool = False, service=None):
     from PIL import ImageTk, Image
 
     root = tk.Tk()
-    root.title("VioletOS Phone · Windows emulator")
+    root.title("VioletOS Phone Â· Windows emulator")
     height = min(800, max(320, root.winfo_screenheight() - 300))
     width = round(height * WIDTH / HEIGHT)
     canvas = tk.Canvas(
@@ -538,7 +537,7 @@ def view(emulator: Emulator, live_audio: bool = False, service=None):
     swiping = False
     item = canvas.create_image(0, 0, anchor="nw")
     keyboard_status = tk.StringVar(
-        value="Click the phone screen to type · Ctrl+V pastes"
+        value="Click the phone screen to type Â· Ctrl+V pastes"
     )
     tk.Label(root, textvariable=keyboard_status, wraplength=width).pack()
 
@@ -574,9 +573,9 @@ def view(emulator: Emulator, live_audio: bool = False, service=None):
                 audio.update()
                 mic_level.set(min(100, audio.input_peak * 100 // 10000))
                 audio_status.set(
-                    "Microphone live · echo cancellation"
+                    "Microphone live Â· echo cancellation"
                     if audio.input is not None
-                    else "Microphone idle · waiting for phone"
+                    else "Microphone idle Â· waiting for phone"
                 )
             except Exception as error:
                 audio_on.set(False)

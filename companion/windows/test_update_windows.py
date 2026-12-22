@@ -3,6 +3,7 @@ import io
 import json
 from pathlib import Path
 import tempfile
+import sys
 import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -77,6 +78,31 @@ class UpdateTests(unittest.TestCase):
             self.assertEqual((root / updater.EXECUTABLE).read_bytes(), b"old")
             (updated / ".launch-failed").touch()
             self.assertEqual(updater.latest_installed(root), root)
+
+    def test_setup_launchers_use_latest_healthy_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = root / updater.EXECUTABLE
+            base.parent.mkdir(parents=True)
+            base.write_bytes(b"old")
+            (root / updater.MANIFEST).write_text(manifest("1.0.0"))
+            new = root / ".violet-versions/1.1.0"
+            exe = new / updater.EXECUTABLE
+            exe.parent.mkdir(parents=True)
+            exe.write_bytes(b"new")
+            (new / updater.MANIFEST).write_text(manifest("1.1.0"))
+            directory = new / "companion/windows"
+            with patch.object(updater.subprocess, "run") as run:
+                run.return_value.returncode = 0
+                for component in ("emulator", "voice", "native"):
+                    self.assertEqual(updater.setup(root, component), 0)
+                    arguments = [str(directory / "prepare_native.py")] if component == "native" else [str(directory / "setup_portable.py"), f"--{component}"]
+                    run.assert_called_with([sys.executable, "-B", *arguments], cwd=directory)
+            (new / ".launch-failed").touch()
+            with patch.object(updater.subprocess, "run") as run:
+                updater.setup(root, "voice")
+                directory = root / "companion/windows"
+                run.assert_called_with([sys.executable, "-B", str(directory / "setup_portable.py"), "--voice"], cwd=directory)
 
     def test_rejects_manifest_mismatch_before_install(self):
         with tempfile.TemporaryDirectory() as tmp:
