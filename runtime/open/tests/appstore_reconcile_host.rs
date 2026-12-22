@@ -113,6 +113,7 @@ struct HostMedium {
     sealed_tag: [u8; 32],
     write_budget: Option<usize>,
     refuse_check: bool,
+    fail_read: Option<u32>,
 }
 
 impl HostMedium {
@@ -124,6 +125,7 @@ impl HostMedium {
             sealed_tag: [0u8; 32],
             write_budget: None,
             refuse_check: false,
+            fail_read: None,
         }
     }
 
@@ -142,7 +144,7 @@ impl appstore::Medium for HostMedium {
     }
     fn read(&mut self, first: u32, count: u32, out: &mut Vec<u8>) -> bool {
         let Some(end) = first.checked_add(count) else { return false };
-        if end as usize > self.sectors.len() {
+        if end as usize > self.sectors.len() || self.fail_read.is_some_and(|at| (first..end).contains(&at)) {
             return false;
         }
         for s in &self.sectors[first as usize..end as usize] {
@@ -441,6 +443,39 @@ fn protected_release_approval_is_bound_to_the_stage_and_directory_survives_cut()
     assert!(!initial.requires_migration_approval());
     store.commit_release(&mut fs, &mut medium, initial, 1).unwrap();
     assert_eq!(store.previous_credential("chat", &d1, "account"), None);
+
+    // The VAPPS1 directory has one normal app and one reserved VGZ1 package,
+    // and the old reader sees the exact legacy table length.
+    let directory = (0..2).map(|copy| &medium.sectors[copy * 4])
+        .find(|raw| u32::from_le_bytes(raw[8..12].try_into().unwrap()) == medium.sealed_gen.unwrap()).unwrap();
+    assert_eq!(&directory[..8], b"VAPPS1\0\0");
+    assert_eq!(u32::from_le_bytes(directory[24..28].try_into().unwrap()), 64);
+    assert_eq!(&directory[96..115], b".protected-releases");
+    let bundle_sector = u32::from_le_bytes(directory[80..84].try_into().unwrap());
+    let records_sector = u32::from_le_bytes(directory[144..148].try_into().unwrap());
+    assert_eq!(&medium.sectors[records_sector as usize][..4], b"VGZ1");
+
+    // Failure reading either the directory or the protected metadata must
+    // preserve flash, refuse writes, and recover when the I/O works again.
+    for sector in [0, 4, records_sector] {
+        medium.fail_read = Some(sector);
+        let mut recovery_fs = fs::Fs::new(image);
+        let mut recovery = appstore::Store::load(&mut recovery_fs, &mut medium);
+        assert!(!recovery.writable());
+        assert!(recovery.remove(&mut recovery_fs, &mut medium, "chat").is_err());
+        medium.fail_read = None;
+    }
+    // A transient app-header read must not make its protected extent free.
+    medium.fail_read = Some(bundle_sector);
+    let mut recovery_fs = fs::Fs::new(image);
+    let mut recovery = appstore::Store::load(&mut recovery_fs, &mut medium);
+    assert!(recovery.is_protected("chat"));
+    assert!(recovery.remove(&mut recovery_fs, &mut medium, "chat").is_err());
+    medium.fail_read = None;
+    let mut fs = fs::Fs::new(image);
+    let mut store = appstore::Store::load(&mut fs, &mut medium);
+    assert!(store.writable());
+    assert!(store.is_protected("chat"));
     let (p2, len2, d2) = stage(&mut store, &mut fs, &mut medium, 2);
     let prepared = store.prepare_release(&mut medium, "chat", len2, p2.clone()).unwrap();
     assert!(prepared.requires_migration_approval());
@@ -450,7 +485,7 @@ fn protected_release_approval_is_bound_to_the_stage_and_directory_survives_cut()
     assert!(store.push_bundle_finish_verified(&mut fs, &mut medium, "chat", len3, p3.artifact, 3).is_err());
     let (p2, len2, _) = stage(&mut store, &mut fs, &mut medium, 2);
     let prepared = store.prepare_release(&mut medium, "chat", len2, p2.clone()).unwrap();
-    medium.write_budget = Some(1); // New table durable, cut before new directory.
+    medium.write_budget = Some(2); // New metadata and hash table durable, cut before directory.
     assert!(store.commit_release(&mut fs, &mut medium, prepared, 2).is_err());
     medium.write_budget = None;
     let mut fs = fs::Fs::new(image);

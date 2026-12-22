@@ -93,21 +93,79 @@ pub fn acknowledge_migration(slot: &str, sealed: &[u8; SEALED_BYTES]) -> io::Res
     result
 }
 
-/// Open the normal wrapper, or recover an approved predecessor through Storage.
-/// The caller must durably replace the wrapped-key file with `persist` before
-/// attempting acknowledgment. Existing host/storage fixtures can keep using
-/// `unwrap` directly.
+/// Complete migration for a declared slot with no wrapper. A missing wrapper
+/// is an explicit app decision; only NotFound is accepted, and its directory
+/// is synced before the old binding is retired. Retry after a restart.
+pub fn acknowledge_absent_migration(slot: &str, path: &std::path::Path) -> io::Result<()> {
+    let absent = || match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+        Ok(_) => Err(io::Error::new(io::ErrorKind::AlreadyExists, "credential wrapper exists")),
+    };
+    absent()?;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    std::fs::File::open(parent)?.sync_all()?;
+    absent()?;
+    acknowledge_migration(slot, &[0; SEALED_BYTES])
+}
+
+/// Open or recover a protected slot. `persist` must replace or confirm the
+/// wrapper durably (including its directory) even when the wrapper is already
+/// current. The subsequent acknowledgement is idempotent after a restart.
+/// Never return the key when either persistence or acknowledgement fails.
 pub fn unwrap_or_migrate(
     slot: &str,
     sealed: &[u8; SEALED_BYTES],
     persist: impl FnOnce(&[u8; SEALED_BYTES]) -> io::Result<()>,
 ) -> io::Result<[u8; KEY_BYTES]> {
-    if let Ok(key) = unwrap(slot, sealed) { return Ok(key); }
-    let replacement = migrate(slot, sealed)?;
-    let mut key = unwrap(slot, &replacement)?;
-    if let Err(error) = persist(&replacement) {
+    complete_migration(sealed, |w| unwrap(slot, w), |w| migrate(slot, w), persist,
+        |w| acknowledge_migration(slot, w))
+}
+
+fn complete_migration(
+    sealed: &[u8; SEALED_BYTES],
+    mut open: impl FnMut(&[u8; SEALED_BYTES]) -> io::Result<[u8; KEY_BYTES]>,
+    migrate: impl FnOnce(&[u8; SEALED_BYTES]) -> io::Result<[u8; SEALED_BYTES]>,
+    persist: impl FnOnce(&[u8; SEALED_BYTES]) -> io::Result<()>,
+    acknowledge: impl FnOnce(&[u8; SEALED_BYTES]) -> io::Result<()>,
+) -> io::Result<[u8; KEY_BYTES]> {
+    let (wrapper, mut key) = match open(sealed) {
+        Ok(key) => (*sealed, key),
+        Err(_) => {
+            let replacement = migrate(sealed)?;
+            (replacement, open(&replacement)?)
+        }
+    };
+    if let Err(error) = persist(&wrapper).and_then(|()| acknowledge(&wrapper)) {
         wipe(&mut key);
         return Err(error);
     }
     Ok(key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn retry_acknowledges_the_durable_current_wrapper_after_restart() {
+        let old = [1; SEALED_BYTES];
+        let new = [2; SEALED_BYTES];
+        let mut saved = old;
+        let open = |w: &[u8; SEALED_BYTES]| if *w == new { Ok([7; KEY_BYTES]) } else { Err(io::Error::other("previous release")) };
+        let first = complete_migration(&old, open, |_| Ok(new), |w| { saved = *w; Ok(()) }, |_| Err(io::Error::other("lost acknowledgement")));
+        assert!(first.is_err());
+        assert_eq!(saved, new);
+        let second = complete_migration(&saved, open, |_| panic!("already current"), |w| { assert_eq!(*w, new); Ok(()) }, |w| { assert_eq!(*w, new); Ok(()) });
+        assert_eq!(second.unwrap(), [7; KEY_BYTES]);
+        let failed_persist = complete_migration(&old, open, |_| Ok(new), |_| Err(io::Error::other("sync failed")), |_| panic!("must not acknowledge"));
+        assert!(failed_persist.is_err());
+    }
+    #[test]
+    fn absent_ack_refuses_an_existing_wrapper_and_other_read_errors() {
+        let file = std::env::temp_dir().join(format!("violet-credential-test-{}", std::process::id()));
+        std::fs::write(&file, b"synthetic").unwrap();
+        assert_eq!(acknowledge_absent_migration("account", &file).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        std::fs::remove_file(&file).unwrap();
+        assert!(acknowledge_absent_migration("account", &file.join("missing")).is_err());
+    }
 }

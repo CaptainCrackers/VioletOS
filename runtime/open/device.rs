@@ -4483,6 +4483,7 @@ impl Runtime {
 
     #[inline(never)]
     pub(super) fn remove_installed(&mut self, name: &str, protect_image: bool) -> Result<(), &'static str> {
+        if !self.store.writable() { return Err("app directory unavailable or incompatible; retry after restart"); }
         let installed = super::appstore::app_path(name);
         let has_image = self.fs.local().has_image_app(name);
         let has_store_entry = self.store.entries.iter().any(|e| e.name == name && !e.package);

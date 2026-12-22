@@ -32,6 +32,19 @@ impl Runtime {
             let binding=self.credential_binding(i,&slot).ok_or(EACCES)?;
             if binding.origin() == Origin::Installed
                 && !self.store.permits_credential(binding.owner(), binding.digest(), &slot) { return Err(EACCES); }
+            // An empty ACK is the app's explicit declaration that this
+            // slot has no durable wrapper. It may retire only its own
+            // declared slot, never obtain a predecessor key.
+            if cmd == abi::IOCTL_ACK_MIGRATION && binding.origin() == Origin::Installed
+                && frame[abi::KEY_START..].iter().all(|b| *b == 0) {
+                if !self.store.is_protected(binding.owner()) { return Err(EACCES); }
+                data::credential_call(wire::VAULT_EPOCH, 0, &[], 0).ok_or(EACCES)?;
+                if !self.credential_binding(i, &slot).is_some_and(|current| current == binding) { return Err(EACCES); }
+                let _lowered = super::sys::Lowered::new();
+                if !self.store.acknowledge_credential(&mut data::AppWindow, binding.owner(), binding.digest(), &slot) { return Err(EACCES); }
+                abi::wipe(&mut frame);
+                return Ok(());
+            }
             let mut migration_value = [0u8; wire::REWRAP_BYTES];
             let mut previous = None;
             let (op,value,expected)=match cmd {
@@ -67,7 +80,8 @@ impl Runtime {
             if !permitted {abi::wipe(&mut response);return Err(EACCES);}
             if cmd == abi::IOCTL_ACK_MIGRATION {
                 let _lowered = super::sys::Lowered::new();
-                if !self.store.acknowledge_credential(&mut data::AppWindow, binding.owner(), binding.digest(), &slot) {
+                if self.store.is_protected(binding.owner())
+                    && !self.store.acknowledge_credential(&mut data::AppWindow, binding.owner(), binding.digest(), &slot) {
                     return Err(EACCES);
                 }
             } else {
