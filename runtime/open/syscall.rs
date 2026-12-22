@@ -1815,14 +1815,14 @@ impl Runtime {
                 let who = self.who(i, &path);
                 // The offset is the app's: bounded and fallible (vma.rs
                 // `resize_file`), never a wrap or an abort.
-                let end = match self.fs.write_as(&who, &path, at.unwrap_or(f.offset), flags & O_APPEND != 0, &data, now) {
-                    Ok(end) => end,
+                let written = match self.fs.write_as(&who, &path, at.unwrap_or(f.offset), flags & O_APPEND != 0, &data, now) {
+                    Ok(w) => w,
                     Err(e) => return e,
                 };
-                if at.is_none() {
-                    f.offset = end;
+                if at.is_none() && written.count > 0 {
+                    f.offset = written.end;
                 }
-                len as i32
+                written.count as i32
             }
             Kind::Screen => {
                 if data.len() < 24 {
@@ -1866,6 +1866,9 @@ impl Runtime {
                 let (shm, s) = (shm.clone(), *seals.borrow());
                 if s & 8 != 0 {
                     return EPERM;
+                }
+                if data.is_empty() {
+                    return 0;
                 }
                 let start = if flags & O_APPEND != 0 { shm.size() } else { at.unwrap_or(f.offset) };
                 let end = start.saturating_add(data.len() as u64);

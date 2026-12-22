@@ -202,6 +202,11 @@ pub const SHARED: u32 = 32;
 /// exists is fine, a file gives way to a folder and an empty folder to a
 /// file (ENOTEMPTY if it is not empty).
 pub const FORCE: u32 = 64;
+/// WRITE at the inode's current size.
+pub const APPEND: u32 = 128;
+/// WRITE replies with end offset and file size (two u64s) alongside the
+/// accepted count in value. Plain WRITE retains its empty reply body.
+pub const WRITE_RESULT: u32 = 256;
 
 pub const ENOENT: i32 = -2;
 pub const EIO: i32 = -5;

@@ -1954,7 +1954,7 @@ impl Runtime {
         let mut pos = 0usize;
         while pos < data.len() {
             let chunk = (data.len() - pos).min(56 * 1024);
-            if self.fs.write_as(&rt_who, &path, (offset + pos) as u64, append, &data[pos..pos + chunk], now).is_err() {
+            if !self.fs.write_as(&rt_who, &path, (offset + pos) as u64, append, &data[pos..pos + chunk], now).is_ok_and(|w| w.count == chunk) {
                 return false;
             }
             pos += chunk;
@@ -1974,8 +1974,7 @@ impl Runtime {
     }
 
     fn replace_twin_data_file(&mut self, path: &str, bytes: &[u8], now: u32) -> bool {
-        // Fs::replace truncates before allocating. Stage separately so allocation,
-        // file bridge, or rename failures cannot empty the existing settings/layout.
+        // Keep the Twin save staged until the destination has been checked.
         let pending = alloc::format!("{}.twin-pending", path);
         let _ = self.fs.mkdir("/data");
         if !self.fs.replace(&pending, bytes, now) {

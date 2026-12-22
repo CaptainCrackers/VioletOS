@@ -469,6 +469,31 @@ impl Saver {
         Ok(port.data().to_vec())
     }
 
+    /// A file represented only by metadata in the bridge has no pending
+    /// PUT. Mutate it on the same mount and commit lane as the write-back.
+    /// Never fall back to writing the empty placeholder on failure.
+    pub fn write_remote(&mut self, v: &mut dyn View, port: &mut dyn Port, path: &str, at: u64,
+                        append: bool, data: &[u8], now: u32) -> Result<(usize, u64, u64), i32> {
+        self.settle(v, port);
+        if !self.ready || self.pending(v, Some(path)) {
+            return Err(EIO);
+        }
+        let flags = WRITE_RESULT | if append { APPEND } else { 0 };
+        let r = self.ask(port, WRITE, flags, at, now, path, data, &mut 0)?;
+        let reply = port.data();
+        if reply.len() != 16 || r.value > data.len() as u64 {
+            return Err(EIO);
+        }
+        Ok((r.value as usize, le64(reply, 0), le64(reply, 8)))
+    }
+    pub fn resize_remote(&mut self, v: &mut dyn View, port: &mut dyn Port, path: &str, len: u64, now: u32) -> Result<(), i32> {
+        self.settle(v, port);
+        if !self.ready || self.pending(v, Some(path)) {
+            return Err(EIO);
+        }
+        self.ask(port, TRUNCATE, 0, len, now, path, &[], &mut 0).map(|_| ())
+    }
+
     /// One pass of the runtime's loop: at most `PASS` requests, and a commit
     /// when due.
     pub fn pass(&mut self, v: &mut dyn View, port: &mut dyn Port) -> u32 {

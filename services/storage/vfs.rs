@@ -772,6 +772,7 @@ impl<D: BlockDev + Clone> Vfs<D> {
                 if parent == 0 {
                     return Err(EISDIR);
                 }
+                let mut size = 0;
                 let owner = if ino == 0 {
                     if r.flags & CREATE == 0 {
                         return Err(ENOENT);
@@ -794,13 +795,23 @@ impl<D: BlockDev + Clone> Vfs<D> {
                     }
                     if r.flags & TRUNC != 0 {
                         fs!(self.truncate(ino, 0));
+                    } else {
+                        size = n.size;
                     }
                     self.limit(n.owner)?;
                     n.owner
                 };
                 let bytes = &win[data.0..data.1];
                 self.room(owner, bytes.len())?;
-                done(self.write_all(ino, r.offset, bytes, true)? as u64)
+                let at = if r.flags & APPEND != 0 { size } else { r.offset };
+                let count = self.write_all(ino, at, bytes, true)? as u64;
+                if r.flags & WRITE_RESULT == 0 {
+                    return done(count);
+                }
+                let end = at + count;
+                put64(win, REPLY, end);
+                put64(win, REPLY + 8, if count == 0 { size } else { size.max(end) });
+                Ok((count, 16, false))
             }
             TRUNCATE => {
                 let (_, ino, n) = self.find(path)?;

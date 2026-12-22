@@ -239,6 +239,27 @@ impl Fs {
         self.layer.remove(path).map(|entry| entry.data)
     }
 
+    /// Install a complete file. For a move from the bridge, check the local
+    /// destination before removing the source. No fallible I/O follows it.
+    pub fn publish(&mut self, path: &str, data: Vec<u8>, now: u32, remove_source: impl FnOnce() -> Result<(), i32>) -> Result<(), i32> {
+        if !keepable(path) {
+            return Err(ENAMETOOLONG);
+        }
+        if !self.dirs.contains(parent(path)) {
+            return Err(super::syscall::ENOENT);
+        }
+        if self.is_dir(path) {
+            return Err(super::syscall::EISDIR);
+        }
+        let mode = self.stat(path).filter(|s| s.mode & S_IFMT == S_IFREG).map_or(S_IFREG | 0o644, |s| s.mode);
+        let name = String::from(path);
+        remove_source()?;
+        self.hidden.remove(path);
+        self.layer.insert(name, Layer { data, mode, mtime: now, remote_size: None });
+        note(&mut self.changed, path);
+        Ok(())
+    }
+
     /// Replace or create a non-directory writable overlay entry for `path` in O(1) ownership transfer.
     pub fn replace_layer_vec(&mut self, path: &str, data: Vec<u8>) -> bool {
         if !self.dirs.contains(parent(path)) || !keepable(path) {
@@ -378,6 +399,9 @@ impl Fs {
     }
 
     pub fn rename(&mut self, from: &str, to: &str) -> Result<(), i32> {
+        if self.is_dir(to) {
+            return Err(super::syscall::EISDIR);
+        }
         if self.contents(from).is_none() {
             return Err(super::syscall::ENOENT);
         }
