@@ -66,3 +66,11 @@ The generator's multi-partition and chain output is independently checked using 
 A sacrificial handset must pass owner-key enrollment, boot of both signed slots, rejection of altered and foreign-signed images, interrupted updates, signed recovery and successful return to a recoverable state. Verify the trusted boot identity against the secure-world service, including locked/unlocked transitions. The signed OS and its update authority must be recoverable after loss of a developer workstation. Only after these acceptance cases and the existing [Fogona lock plan](fogona-bootloader-lock.md) pass should enrollment or locking be offered to an owner.
 
 Reference [AOSP device states](https://source.android.com/docs/security/features/verifiedboot/device-state) and [boot flow](https://source.android.com/docs/security/features/verifiedboot/boot-flow). Fogona-specific owner-key support is still an experimental question.
+
+## Preparation acceptance, 2026-12-22
+
+The signed AArch64 image (SHA-256 `d913956d506cba814b704c05b7b8d76dad4670bac6256175c8a7c213ff7dfea0`) refused a missing platform root on a blank 1 GiB emulator disk. The entire disk hash was unchanged. Supplying the valid root subsequently initialized the disk, and a further reboot reached Home. A separate fixture upgraded from Stage 1, installed another authenticated Communications update, retained network approval and microphone denial, and successfully reached the synthetic messaging service.
+
+The clean pinned host run passed 259 test groups, zero failures (four environment-dependent groups skipped). Storage passed 122 tests, including the missing-key and secure-head fault models. Each integration configuration passed 699 tests with two intentional skips. The independent AVB suite ran 19 tests with 17 passes and two factory-image skips. It verified both generated root and child metadata with AOSP avbtool at the pinned Android 15 source digest. QEMU and Moto AArch64 component compilation passed.
+
+Hardware root derivation, genuine secure-head persistence in RPMB, the full child hashtree payloads, owner-key enrollment and locked A/B OTA and recovery all remain physical acceptance work. No experiment enables these features in a release handset build.
