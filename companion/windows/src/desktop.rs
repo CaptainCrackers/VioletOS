@@ -20,16 +20,158 @@ use violet_windows_companion::{
     Result,
 };
 
-const ACCENT: Color32 = Color32::from_rgb(181, 156, 252);
-const GREEN: Color32 = Color32::from_rgb(124, 211, 166);
-const MUTED: Color32 = Color32::from_rgb(183, 175, 203);
-const BACKGROUND: Color32 = Color32::from_rgb(21, 18, 32);
-const TEXT: Color32 = Color32::from_rgb(239, 235, 248);
-const PANEL: Color32 = Color32::from_rgb(29, 25, 41);
+#[derive(Clone, Copy)]
+struct Palette {
+    background: Color32,
+    rail: Color32,
+    surface: Color32,
+    border: Color32,
+    text: Color32,
+    muted: Color32,
+    accent: Color32,
+    success: Color32,
+    danger: Color32,
+    primary: Color32,
+    hover: Color32,
+}
+impl Palette {
+    fn new(dark: bool) -> Self {
+        if dark {
+            Self {
+                background: Color32::from_rgb(24, 24, 29),
+                rail: Color32::from_rgb(20, 20, 25),
+                surface: Color32::from_rgb(36, 35, 43),
+                border: Color32::from_rgb(57, 56, 66),
+                text: Color32::from_rgb(242, 240, 247),
+                muted: Color32::from_rgb(170, 166, 181),
+                accent: Color32::from_rgb(191, 170, 255),
+                success: Color32::from_rgb(132, 204, 165),
+                danger: Color32::from_rgb(255, 151, 167),
+                primary: Color32::from_rgb(110, 78, 175),
+                hover: Color32::from_rgb(48, 45, 57),
+            }
+        } else {
+            Self {
+                background: Color32::from_rgb(248, 247, 251),
+                rail: Color32::from_rgb(241, 239, 245),
+                surface: Color32::WHITE,
+                border: Color32::from_rgb(222, 219, 229),
+                text: Color32::from_rgb(30, 28, 39),
+                muted: Color32::from_rgb(101, 94, 112),
+                accent: Color32::from_rgb(99, 63, 167),
+                success: Color32::from_rgb(27, 116, 81),
+                danger: Color32::from_rgb(174, 45, 67),
+                primary: Color32::from_rgb(102, 68, 166),
+                hover: Color32::from_rgb(232, 228, 241),
+            }
+        }
+    }
+}
+
+fn palette(ui: &egui::Ui) -> Palette {
+    Palette::new(ui.visuals().dark_mode)
+}
+
+fn primary<'a>(ui: &egui::Ui, label: &'a str) -> egui::Button<'a> {
+    egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(palette(ui).primary)
+}
+
+fn card(ui: &egui::Ui) -> egui::Frame {
+    let colors = palette(ui);
+    egui::Frame::new()
+        .fill(colors.surface)
+        .stroke(egui::Stroke::new(1.0_f32, colors.border))
+        .corner_radius(12)
+        .inner_margin(14)
+}
+
+fn configure_theme(ctx: &egui::Context) {
+    for theme in [egui::Theme::Light, egui::Theme::Dark] {
+        let dark = theme == egui::Theme::Dark;
+        let p = Palette::new(dark);
+        let mut visuals = if dark {
+            egui::Visuals::dark()
+        } else {
+            egui::Visuals::light()
+        };
+        visuals.panel_fill = p.background;
+        visuals.override_text_color = Some(p.text);
+        visuals.window_fill = p.surface;
+        visuals.extreme_bg_color = p.surface;
+        visuals.faint_bg_color = p.rail;
+        visuals.selection.bg_fill = p.hover;
+        visuals.selection.stroke = egui::Stroke::new(1.0_f32, p.accent);
+        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, p.border);
+        visuals.widgets.inactive.bg_fill = p.surface;
+        visuals.widgets.inactive.weak_bg_fill = p.surface;
+        visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, p.border);
+        visuals.widgets.hovered.bg_fill = p.hover;
+        visuals.widgets.active.bg_fill = p.hover;
+        for widget in [
+            &mut visuals.widgets.inactive,
+            &mut visuals.widgets.hovered,
+            &mut visuals.widgets.active,
+            &mut visuals.widgets.open,
+        ] {
+            widget.corner_radius = egui::CornerRadius::same(8);
+            widget.fg_stroke.color = p.text;
+        }
+        let mut style = (*ctx.style_of(theme)).clone();
+        style.visuals = visuals;
+        style.spacing.item_spacing = Vec2::new(9.0, 10.0);
+        style.spacing.button_padding = Vec2::new(12.0, 7.0);
+        for (kind, size) in [
+            (egui::TextStyle::Heading, 27.0),
+            (egui::TextStyle::Body, 15.0),
+            (egui::TextStyle::Button, 14.0),
+            (egui::TextStyle::Small, 12.0),
+            (egui::TextStyle::Monospace, 13.0),
+        ] {
+            let family = if kind == egui::TextStyle::Monospace {
+                egui::FontFamily::Monospace
+            } else {
+                egui::FontFamily::Proportional
+            };
+            style
+                .text_styles
+                .insert(kind, egui::FontId::new(size, family));
+        }
+        ctx.set_style_of(theme, style);
+    }
+}
+
+fn take_send_key(events: &mut Vec<egui::Event>) -> bool {
+    let mut send = false;
+    events.retain(|event| {
+        if let egui::Event::Key {
+            key: egui::Key::Enter,
+            pressed: true,
+            repeat,
+            modifiers,
+            ..
+        } = event
+        {
+            if *modifiers == egui::Modifiers::NONE {
+                send |= !repeat;
+                return false;
+            }
+        }
+        true
+    });
+    send
+}
+fn read_appearance(root: &std::path::Path) -> egui::ThemePreference {
+    match std::fs::read_to_string(root.join("appearance.txt")).as_deref() {
+        Ok("light") => egui::ThemePreference::Light,
+        Ok("dark") => egui::ThemePreference::Dark,
+        _ => egui::ThemePreference::System,
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
     Connection,
+    Phone,
     Chat,
     History,
     Apps,
@@ -72,6 +214,7 @@ enum Update {
     Qr(String),
     History(Vec<Turn>),
     Partial(String, String),
+    BuildProgress(String, service::BuildStage),
     Archives(Vec<ArchiveSummary>),
     Archived(ArchivedConversation),
     ArchiveError(String),
@@ -114,8 +257,19 @@ impl EmbeddedPhone {
         }
     }
 
+    fn release_touch(&mut self) {
+        if self.pressed {
+            self.send(serde_json::json!({"kind":"touch","x":0,"y":0,"down":false}));
+            self.pressed = false;
+        }
+    }
     fn show(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Violet phone").strong().size(22.0));
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Violet phone").strong().size(19.0));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new("Live").small().color(palette(ui).success));
+            });
+        });
         let path = self.directory.join("frame.png");
         if let Ok(modified) = std::fs::metadata(&path).and_then(|meta| meta.modified()) {
             if self.frame_time != Some(modified) {
@@ -139,10 +293,25 @@ impl EmbeddedPhone {
         if let Some(texture) = self.texture.as_ref() {
             let width = ui
                 .available_width()
-                .min((ui.available_height() - 86.0).max(180.0) * 720.0 / 1600.0);
+                .min((ui.available_height() - 95.0).max(150.0) * 720.0 / 1600.0)
+                .max(80.0)
+                - 12.0;
             let size = egui::vec2(width, width * 1600.0 / 720.0);
-            let response =
-                ui.add(egui::Image::new((texture.id(), size)).sense(egui::Sense::click_and_drag()));
+            let response = ui
+                .vertical_centered(|ui| {
+                    egui::Frame::new()
+                        .fill(Color32::from_rgb(17, 17, 21))
+                        .corner_radius(14)
+                        .inner_margin(6)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Image::new((texture.id(), size))
+                                    .sense(egui::Sense::click_and_drag()),
+                            )
+                        })
+                        .inner
+                })
+                .inner;
             let down = ui.input(|input| input.pointer.primary_down());
             if down && (self.pressed || response.hovered()) {
                 if let Some(position) = ui.input(|input| input.pointer.interact_pos()) {
@@ -157,8 +326,7 @@ impl EmbeddedPhone {
                     self.pressed = true;
                 }
             } else if self.pressed {
-                self.send(serde_json::json!({"kind":"touch","x":0,"y":0,"down":false}));
-                self.pressed = false;
+                self.release_touch();
             }
             if response.has_focus() {
                 for event in ui.input(|input| input.events.clone()) {
@@ -184,6 +352,7 @@ impl EmbeddedPhone {
             ui.spinner();
             ui.label("Waiting for the guest framebuffer…");
         }
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
             if ui.button("Home").clicked() {
                 self.send(serde_json::json!({"kind":"home"}));
@@ -196,7 +365,7 @@ impl EmbeddedPhone {
             ui.small(status);
         }
         if let Some(error) = &self.error {
-            ui.colored_label(Color32::LIGHT_RED, error);
+            ui.colored_label(palette(ui).danger, error);
         }
     }
 }
@@ -205,6 +374,11 @@ struct Desktop {
     page: Page,
     profile: ViewProfile,
     partial: Option<(String, String)>,
+    build_progress: Option<(String, service::BuildStage)>,
+    appearance: egui::ThemePreference,
+    sidebar_visible: bool,
+    phone_visible: bool,
+    active_provider: Option<String>,
     archives: Vec<ArchiveSummary>,
     selected_archive: Option<String>,
     archive: Option<ArchivedConversation>,
@@ -235,54 +409,39 @@ struct Desktop {
 }
 
 impl Desktop {
-    fn new(
-        cc: &eframe::CreationContext<'_>,
-        root: PathBuf,
-        emulator_session: Option<PathBuf>,
-    ) -> Self {
-        let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = BACKGROUND;
-        visuals.override_text_color = Some(TEXT);
-        visuals.window_fill = PANEL;
-        visuals.extreme_bg_color = Color32::from_rgb(14, 12, 24);
-        visuals.selection.bg_fill = Color32::from_rgb(92, 64, 155);
-        visuals.widgets.active.bg_fill = Color32::from_rgb(88, 60, 142);
-        visuals.widgets.hovered.bg_fill = Color32::from_rgb(62, 46, 94);
-        visuals.widgets.inactive.bg_fill = PANEL;
-        cc.egui_ctx.set_visuals(visuals);
-        let mut style = (*cc.egui_ctx.style()).clone();
-        style.spacing.item_spacing = Vec2::new(10.0, 10.0);
-        style.spacing.button_padding = Vec2::new(15.0, 10.0);
-        for (style_type, size) in [
-            (egui::TextStyle::Heading, 28.0),
-            (egui::TextStyle::Body, 16.0),
-            (egui::TextStyle::Button, 15.0),
-            (egui::TextStyle::Small, 13.0),
-            (egui::TextStyle::Monospace, 14.0),
-        ] {
-            let family = if style_type == egui::TextStyle::Monospace {
-                egui::FontFamily::Monospace
-            } else {
-                egui::FontFamily::Proportional
-            };
-            style
-                .text_styles
-                .insert(style_type, egui::FontId::new(size, family));
-        }
-        cc.egui_ctx.set_style(style);
-        let (tx, rx) = mpsc::channel();
-        let loaded = Store::open(root.clone()).and_then(|store| store.load());
-        let (profile, error) = match loaded {
-            Ok(p) => (ViewProfile::from_profile(&p), None),
+    fn new(ctx: &egui::Context, root: PathBuf, emulator_session: Option<PathBuf>) -> Self {
+        let loaded = Store::open(root.clone()).and_then(|store| {
+            let profile = store.load()?;
+            let archives = store.list_archives(&profile).unwrap_or_default();
+            Ok((profile, archives))
+        });
+        let (profile, archives, error) = match loaded {
+            Ok((p, archives)) => (ViewProfile::from_profile(&p), archives, None),
             Err(e) => (
                 ViewProfile {
                     name: None,
                     confirmed: false,
                     history: Vec::new(),
                 },
+                Vec::new(),
                 Some(e.to_string()),
             ),
         };
+        Self::from_profile(ctx, root, emulator_session, profile, archives, error)
+    }
+
+    fn from_profile(
+        ctx: &egui::Context,
+        root: PathBuf,
+        emulator_session: Option<PathBuf>,
+        profile: ViewProfile,
+        archives: Vec<ArchiveSummary>,
+        error: Option<String>,
+    ) -> Self {
+        configure_theme(ctx);
+        let appearance = read_appearance(&root);
+        ctx.set_theme(appearance);
+        let (tx, rx) = mpsc::channel();
         let status = if profile.name.is_some() {
             "Saved phone · companion stopped"
         } else {
@@ -291,10 +450,19 @@ impl Desktop {
         .into();
         Self {
             root,
-            page: Page::Connection,
+            page: if emulator_session.is_some() {
+                Page::Chat
+            } else {
+                Page::Connection
+            },
             profile,
             partial: None,
-            archives: Vec::new(),
+            build_progress: None,
+            appearance,
+            sidebar_visible: true,
+            phone_visible: true,
+            active_provider: None,
+            archives,
             selected_archive: None,
             archive: None,
             local_models: Vec::new(),
@@ -390,6 +558,11 @@ impl Desktop {
         }
         let (command_tx, command_rx) = mpsc::channel();
         self.service = Some(command_tx);
+        self.active_provider = Some(match &selection {
+            ProviderSelection::Ollama(model) => model.clone(),
+            ProviderSelection::OpenAi => "OpenAI".into(),
+            ProviderSelection::Echo => "Echo test".into(),
+        });
         let voice_choice = self.enable_voice.then_some(self.voice_choice);
         let allow_app_model =
             self.allow_app_model && matches!(&selection, ProviderSelection::Ollama(_));
@@ -412,6 +585,9 @@ impl Desktop {
                     ServiceUpdate::Status { text, online } => notify(tx, &text, online),
                     ServiceUpdate::History(turns) => {
                         let _ = tx.send(Update::History(turns));
+                    }
+                    ServiceUpdate::BuildProgress { id, stage } => {
+                        let _ = tx.send(Update::BuildProgress(id, stage));
                     }
                     ServiceUpdate::Partial { id, text } => {
                         let _ = tx.send(Update::Partial(id, text));
@@ -712,9 +888,26 @@ impl Desktop {
                     }) {
                         self.partial = None;
                     }
+                    if self.build_progress.as_ref().is_some_and(|(id, _)| {
+                        !turns
+                            .iter()
+                            .any(|turn| turn.id == *id && turn.outcome == Outcome::Running)
+                    }) {
+                        self.build_progress = None;
+                    }
+                    let changed_conversation = !self.profile.history.is_empty() && turns.is_empty();
                     self.profile.history = turns;
+                    if changed_conversation {
+                        if let Some(service) = &self.service {
+                            let _ = service.send(ServiceCommand::ListArchives);
+                        }
+                    }
                 }
                 Update::Partial(id, text) => self.partial = Some((id, text)),
+                Update::BuildProgress(id, stage) => {
+                    self.build_progress = Some((id, stage));
+                    self.phone_visible = true;
+                }
                 Update::Archives(archives) => {
                     if self
                         .selected_archive
@@ -745,6 +938,8 @@ impl Desktop {
                     self.online = false;
                     self.qr = None;
                     self.service = None;
+                    self.active_provider = None;
+                    self.build_progress = None;
                     if let Err(e) = result {
                         self.error = Some(e);
                         self.status = "Operation stopped".into();
@@ -755,240 +950,568 @@ impl Desktop {
     }
 
     fn connection(&mut self, ui: &mut egui::Ui) {
+        let colors = palette(ui);
         ui.heading("Your Violet phone");
-        ui.add_space(6.0);
+        ui.add_space(8.0);
         if let Some(name) = &self.profile.name {
-            ui.label(RichText::new(name).size(24.0).strong());
-            ui.label(
-                RichText::new(if self.profile.confirmed {
-                    "Pairing saved securely on this Windows account"
-                } else {
-                    "Pending pairing confirmation"
-                })
-                .color(MUTED),
-            );
-            ui.add_enabled(
-                !self.busy,
-                egui::Checkbox::new(&mut self.enable_voice, "Enable local speech (English)"),
-            );
-            if self.enable_voice {
-                ui.add_enabled_ui(!self.busy, |ui| {
-                    egui::ComboBox::from_id_salt("voice-choice")
-                        .selected_text(self.voice_choice.label())
-                        .show_ui(ui, |ui| {
-                            for choice in VoiceChoice::ALL {
-                                ui.selectable_value(&mut self.voice_choice, choice, choice.label());
-                            }
-                        });
+            card(ui).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(name).strong().size(20.0));
+                    ui.label(
+                        RichText::new(if self.online {
+                            "Connected"
+                        } else if self.profile.confirmed {
+                            "Paired"
+                        } else {
+                            "Pending"
+                        })
+                        .small()
+                        .color(if self.online {
+                            colors.success
+                        } else {
+                            colors.muted
+                        }),
+                    );
                 });
-            }
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        !self.busy,
-                        egui::Button::new("Start OpenAI API chat")
-                            .fill(Color32::from_rgb(83, 58, 142)),
-                    )
-                    .clicked()
-                {
-                    self.start_service(ProviderSelection::OpenAi);
-                }
-                if ui
-                    .add_enabled(!self.busy, egui::Button::new("Start local echo test"))
-                    .clicked()
-                {
-                    self.start_service(ProviderSelection::Echo);
-                }
-            });
-            ui.label(RichText::new("OpenAI API mode requires OPENAI_API_KEY and OPENAI_MODEL and sends conversation text to the configured API account. API usage may incur charges. The echo test keeps it local.").small().color(MUTED));
-            ui.separator();
-            ui.label(RichText::new("Local AI · Ollama").strong());
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(!self.busy, egui::Button::new("Discover installed models"))
-                    .clicked()
-                {
-                    self.start(|_, _, tx, _| {
-                        let models = service::local_models()?;
-                        notify(
-                            tx,
-                            &format!("Found {} installed local models", models.len()),
-                            false,
-                        );
-                        let _ = tx.send(Update::Models(models));
-                        Ok(())
-                    });
-                }
-                egui::ComboBox::from_id_salt("ollama-model")
-                    .selected_text(if self.selected_model.is_empty() {
-                        "Choose local model"
-                    } else {
-                        &self.selected_model
-                    })
-                    .show_ui(ui, |ui| {
-                        for model in &self.local_models {
-                            ui.selectable_value(&mut self.selected_model, model.clone(), model);
-                        }
-                    });
-            });
-            ui.add_enabled(
-                !self.busy,
-                egui::Checkbox::new(
-                    &mut self.allow_app_model,
-                    "Allow phone apps to use the local model",
-                ),
-            );
-            if ui
-                .add_enabled(
-                    !self.busy && !self.selected_model.is_empty(),
-                    egui::Button::new("Start local AI companion"),
-                )
-                .clicked()
-            {
-                self.start_service(ProviderSelection::Ollama(self.selected_model.clone()));
-            }
-
-            ui.separator();
-            ui.collapsing("Pairing management",|ui|{
-                ui.label("Forget the saved pairing and local conversation history. Also unpair on your Violet phone if it still remembers this computer.");
-                if ui.add_enabled(!self.busy,egui::Button::new("Forget local pairing")).clicked(){self.forget();}
-            });
-        } else {
-            ui.label(
-                RichText::new("Pair over Wi-Fi or cellular through Violet's encrypted relay.")
-                    .color(MUTED),
-            );
-            ui.add_space(16.0);
-            if let Some(qr) = &self.qr {
                 ui.label(
-                    "On the phone, open Agent and choose Scan the Mac's code. Scan this QR code.",
+                    RichText::new("Pairing is stored securely in this Windows profile.")
+                        .small()
+                        .color(colors.muted),
                 );
-                let side = (qr.size()[0] as f32 * 5.0).min(340.0);
-                ui.image((qr.id(), Vec2::splat(side)));
-            } else {
-                if ui
-                    .add_enabled(
-                        !self.busy,
-                        egui::Button::new("Show pairing QR code")
-                            .fill(Color32::from_rgb(83, 58, 142)),
-                    )
-                    .clicked()
-                {
-                    self.start_pair(false);
+                if self.online {
+                    ui.label(
+                        RichText::new("Stop the companion to change its model or speech settings.")
+                            .small()
+                            .color(colors.muted),
+                    );
                 }
-                ui.collapsing("Advanced pairing", |ui| {
-                    ui.label("Relay URL");
-                    ui.add_enabled(
-                        !self.busy,
-                        egui::TextEdit::singleline(&mut self.relay).desired_width(350.0),
-                    );
-                    ui.label("Or paste the invitation shown on your phone");
-                    ui.add_enabled(
-                        !self.busy,
-                        egui::TextEdit::singleline(&mut self.invitation)
-                            .password(true)
-                            .desired_width(350.0),
-                    );
+            });
+            ui.add_space(10.0);
+            card(ui).show(ui, |ui| {
+                ui.label(RichText::new("Local AI").strong().size(18.0));
+                ui.label(
+                    RichText::new("Use an installed Ollama model to chat and build apps.")
+                        .small()
+                        .color(colors.muted),
+                );
+                ui.horizontal_wrapped(|ui| {
                     if ui
-                        .add_enabled(
-                            !self.busy && !self.invitation.is_empty(),
-                            egui::Button::new("Pair using phone invitation"),
-                        )
+                        .add_enabled(!self.busy, egui::Button::new("Discover models"))
                         .clicked()
                     {
-                        self.start_pair(true);
+                        self.start(|_, _, tx, _| {
+                            let models = service::local_models()?;
+                            notify(
+                                tx,
+                                &format!("Found {} installed local models", models.len()),
+                                false,
+                            );
+                            let _ = tx.send(Update::Models(models));
+                            Ok(())
+                        });
                     }
+                    ui.add_enabled_ui(!self.busy, |ui| {
+                        egui::ComboBox::from_id_salt("ollama-model")
+                            .width(ui.available_width().min(260.0).max(100.0))
+                            .selected_text(if self.selected_model.is_empty() {
+                                "Choose model"
+                            } else {
+                                &self.selected_model
+                            })
+                            .show_ui(ui, |ui| {
+                                for model in &self.local_models {
+                                    ui.selectable_value(
+                                        &mut self.selected_model,
+                                        model.clone(),
+                                        model,
+                                    );
+                                }
+                            });
+                    });
                 });
+                ui.add_enabled(
+                    !self.busy,
+                    egui::Checkbox::new(
+                        &mut self.allow_app_model,
+                        "Allow phone apps to use this local model",
+                    ),
+                );
+                if ui
+                    .add_enabled(
+                        !self.busy && !self.selected_model.is_empty(),
+                        primary(ui, "Start local companion"),
+                    )
+                    .clicked()
+                {
+                    self.start_service(ProviderSelection::Ollama(self.selected_model.clone()));
+                }
+            });
+            ui.add_space(10.0);
+            card(ui).show(ui, |ui| {
+                ui.label(RichText::new("Voice").strong().size(18.0));
+                ui.add_enabled(
+                    !self.busy,
+                    egui::Checkbox::new(&mut self.enable_voice, "Enable local speech (English)"),
+                );
+                if self.enable_voice {
+                    ui.add_enabled_ui(!self.busy, |ui| {
+                        egui::ComboBox::from_id_salt("voice-choice")
+                            .selected_text(self.voice_choice.label())
+                            .show_ui(ui, |ui| {
+                                for choice in VoiceChoice::ALL {
+                                    ui.selectable_value(
+                                        &mut self.voice_choice,
+                                        choice,
+                                        choice.label(),
+                                    );
+                                }
+                            });
+                    });
+                }
+            });
+            ui.add_space(10.0);
+            card(ui).show(ui, |ui| {
+                ui.label(RichText::new("Other providers").strong().size(18.0));
+                if ui.add_enabled(!self.busy, egui::Button::new("Start OpenAI API chat")).clicked() { self.start_service(ProviderSelection::OpenAi); }
+                ui.label(RichText::new("Requires OPENAI_API_KEY and OPENAI_MODEL. Conversation text goes to the configured API account; usage may incur charges.").small().color(colors.muted));
+                ui.collapsing("Developer tools", |ui| { if ui.add_enabled(!self.busy, egui::Button::new("Start local echo test")).clicked() { self.start_service(ProviderSelection::Echo); } });
+            });
+            ui.add_space(10.0);
+            ui.collapsing("Pairing management", |ui| {
+                ui.label("Forget the saved pairing and local conversation history. Also unpair on the phone if it remembers this computer.");
+                if ui.add_enabled(!self.busy, egui::Button::new("Forget local pairing")).clicked() { self.forget(); }
+            });
+        } else {
+            card(ui).show(ui, |ui| {
+                ui.label(RichText::new("Pair a phone").strong().size(20.0));
+                ui.label(RichText::new("Connect through Violet's encrypted relay over Wi-Fi or cellular.").color(colors.muted));
+                if let Some(qr) = &self.qr {
+                    ui.label("On the phone, open Agent and choose Scan the Mac's code. Scan this QR code.");
+                    let side = (qr.size()[0] as f32 * 5.0).min(340.0).min(ui.available_width());
+                    ui.image((qr.id(), Vec2::splat(side)));
+                } else {
+                    if ui.add_enabled(!self.busy, primary(ui, "Show pairing QR code")).clicked() { self.start_pair(false); }
+                    ui.collapsing("Advanced pairing", |ui| {
+                        ui.label("Relay URL");
+                        ui.add_enabled(!self.busy, egui::TextEdit::singleline(&mut self.relay).desired_width(ui.available_width()));
+                        ui.label("Or paste the invitation shown on your phone");
+                        ui.add_enabled(!self.busy, egui::TextEdit::singleline(&mut self.invitation).password(true).desired_width(ui.available_width()));
+                        if ui.add_enabled(!self.busy && !self.invitation.is_empty(), egui::Button::new("Pair using phone invitation")).clicked() { self.start_pair(true); }
+                    });
+                }
+                if self.embedded_phone.is_none() && ui.add_enabled(self.emulator.is_none(), egui::Button::new("Open phone emulator")).clicked() { self.launch_emulator(); }
+            });
+        }
+    }
+
+    fn new_chat(&mut self) {
+        if let Some(service) = &self.service {
+            let _ = service.send(ServiceCommand::NewConversation);
+            self.page = Page::Chat;
+        }
+    }
+
+    fn send_message(&mut self) {
+        if self.online && !self.message.trim().is_empty() && self.message.len() <= 4096 {
+            if let Some(service) = &self.service {
+                let message = std::mem::take(&mut self.message);
+                if let Err(error) = service.send(ServiceCommand::Text(message)) {
+                    if let ServiceCommand::Text(text) = error.0 {
+                        self.message = text;
+                    }
+                }
             }
         }
     }
 
     fn chat(&mut self, ui: &mut egui::Ui) {
+        let colors = palette(ui);
+        let connected = self.online && self.service.is_some();
+        let pending_build = self.profile.history.iter().any(|turn| {
+            service::is_app_build_request(&turn.text)
+                && matches!(turn.outcome, Outcome::Queued | Outcome::Running)
+        });
         ui.horizontal(|ui| {
-            ui.heading("Conversation");
-            if ui
-                .add_enabled(
-                    self.online && self.service.is_some(),
-                    egui::Button::new("New conversation"),
-                )
-                .clicked()
-            {
-                if let Some(service) = &self.service {
-                    let _ = service.send(ServiceCommand::NewConversation);
-                }
+            ui.heading(if self.profile.history.is_empty() {
+                "Ask Violet"
+            } else {
+                "Conversation"
+            });
+            if let Some(provider) = &self.active_provider {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.small(RichText::new(provider).color(colors.muted));
+                });
             }
         });
-        if self.profile.history.is_empty() {
-            ui.label(RichText::new("Messages appear here and on the paired phone.").color(MUTED));
-        }
-        let available = (ui.available_height() - 88.0).max(100.0);
+        let available = (ui.available_height() - 128.0).max(96.0);
+        let mut retry = None;
         egui::ScrollArea::vertical()
+            .id_salt("conversation-timeline")
             .max_height(available)
             .auto_shrink([false, false])
             .stick_to_bottom(true)
             .show(ui, |ui| {
-                for turn in &self.profile.history {
-                    ui.label(RichText::new("You").color(ACCENT).strong());
-                    ui.label(&turn.text);
-                    ui.add_space(5.0);
-                    ui.label(RichText::new("Violet").color(GREEN).strong());
-                    match &turn.outcome {
-                        Outcome::Queued => {
-                            ui.label(RichText::new("Queued").color(MUTED));
+                if self.profile.history.is_empty() {
+                    ui.add_space((ui.available_height() * 0.18).min(60.0));
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new("Violet")
+                                .size(36.0)
+                                .strong()
+                                .color(colors.accent),
+                        );
+                        ui.add_space(5.0);
+                        ui.label(RichText::new("What would you like to do?").size(20.0));
+                        ui.add_space(14.0);
+                        ui.label(
+                            RichText::new("Talk with your agent or create an app for your phone.")
+                                .color(colors.muted),
+                        );
+                        if connected && ui.button("Build a focus timer").clicked() {
+                            self.message = "Build me an app: a simple focus timer".into();
                         }
-                        Outcome::Running => {
-                            if let Some((_, text)) =
-                                self.partial.as_ref().filter(|(id, _)| *id == turn.id)
-                            {
+                        if !connected && ui.button("Connect an AI model").clicked() {
+                            self.page = Page::Connection;
+                        }
+                    });
+                }
+                for turn in &self.profile.history {
+                    ui.with_layout(egui::Layout::top_down(egui::Align::RIGHT), |ui| {
+                        egui::Frame::new()
+                            .fill(colors.hover)
+                            .corner_radius(14)
+                            .inner_margin(13)
+                            .show(ui, |ui| {
+                                ui.set_max_width((ui.available_width() * 0.77).max(110.0));
+                                ui.label(&turn.text);
+                            });
+                    });
+                    ui.add_space(7.0);
+                    if service::is_app_build_request(&turn.text) {
+                        if self.build_card(ui, turn, connected) {
+                            retry = Some(turn.text.clone());
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new("Violet")
+                                .strong()
+                                .small()
+                                .color(colors.accent),
+                        );
+                        match &turn.outcome {
+                            Outcome::Queued => {
+                                ui.label(RichText::new("Waiting to send").color(colors.muted));
+                            }
+                            Outcome::Running => {
+                                if let Some((_, text)) =
+                                    self.partial.as_ref().filter(|(id, _)| *id == turn.id)
+                                {
+                                    ui.label(text);
+                                } else {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label("Thinking…");
+                                    });
+                                }
+                            }
+                            Outcome::Done(text) => {
                                 ui.label(text);
-                            } else {
-                                ui.horizontal(|ui| {
-                                    ui.spinner();
-                                    ui.label("Thinking…");
-                                });
+                            }
+                            Outcome::Failed(error) => {
+                                ui.label(RichText::new(error).color(colors.danger));
                             }
                         }
-                        Outcome::Done(text) => {
-                            ui.label(text);
-                        }
-                        Outcome::Failed(error) => {
-                            ui.label(RichText::new(error).color(Color32::LIGHT_RED));
-                        }
                     }
-                    ui.separator();
+                    ui.add_space(17.0);
                 }
             });
-        ui.horizontal(|ui| {
-            let enabled = self.online && self.service.is_some();
-            let width = (ui.available_width() - 95.0).max(120.0);
-            let input = ui.add_enabled(
-                enabled,
-                egui::TextEdit::singleline(&mut self.message)
-                    .hint_text("Message Violet…")
-                    .desired_width(width),
+        if let Some(text) = retry {
+            self.message = text;
+            self.send_message();
+        }
+        ui.add_space(6.0);
+        card(ui).show(ui, |ui| {
+            let id = ui.make_persistent_id("message-composer");
+            let focused = ui.ctx().memory(|memory| memory.has_focus(id));
+            let enter =
+                connected && focused && ui.input_mut(|input| take_send_key(&mut input.events));
+            ui.add_enabled(
+                connected,
+                egui::TextEdit::multiline(&mut self.message)
+                    .id(id)
+                    .hint_text("Ask Violet, or describe an app…")
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY)
+                    .frame(false),
             );
-            let enter = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if (ui
-                .add_enabled(
-                    enabled && !self.message.trim().is_empty() && self.message.len() <= 4096,
-                    egui::Button::new("Send").fill(Color32::from_rgb(83, 58, 142)),
-                )
-                .clicked()
-                || enter)
-                && enabled
-                && !self.message.trim().is_empty()
-            {
-                if let Some(service) = &self.service {
-                    let _ = service.send(ServiceCommand::Text(std::mem::take(&mut self.message)));
+            ui.horizontal(|ui| {
+                let label = self.active_provider.as_deref().unwrap_or("Choose model");
+                if ui.button(label).clicked() {
+                    self.page = Page::Connection;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let valid =
+                        connected && !self.message.trim().is_empty() && self.message.len() <= 4096;
+                    if ui.add_enabled(valid, primary(ui, "Send")).clicked() || (valid && enter) {
+                        self.send_message();
+                    }
+                    if self.message.len() > 4096 {
+                        ui.label(RichText::new("Message too long").color(colors.danger));
+                    } else if pending_build {
+                        ui.label(
+                            RichText::new("Build in progress")
+                                .small()
+                                .color(colors.muted),
+                        );
+                    }
+                });
+            });
+        });
+    }
+
+    fn build_card(&self, ui: &mut egui::Ui, turn: &Turn, connected: bool) -> bool {
+        let colors = palette(ui);
+        let stage = self
+            .build_progress
+            .as_ref()
+            .filter(|(id, _)| *id == turn.id)
+            .map(|(_, stage)| *stage);
+        let mut retry = false;
+        card(ui).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("App build").strong().color(colors.accent));
+                ui.with_layout(
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| match turn.outcome {
+                        Outcome::Running => {
+                            ui.spinner();
+                        }
+                        Outcome::Done(_) => {
+                            ui.label(RichText::new("Installed").small().color(colors.success));
+                        }
+                        Outcome::Failed(_) => {
+                            ui.label(
+                                RichText::new("Needs attention")
+                                    .small()
+                                    .color(colors.danger),
+                            );
+                        }
+                        Outcome::Queued => {
+                            ui.label(RichText::new("Queued").small().color(colors.muted));
+                        }
+                    },
+                );
+            });
+            match &turn.outcome {
+                Outcome::Queued => {
+                    ui.label("Waiting for the agent");
+                }
+                Outcome::Running => {
+                    let text = if stage == Some(service::BuildStage::Installing) {
+                        "Installing the checked app on the phone…"
+                    } else {
+                        "Writing and checking the app with local AI…"
+                    };
+                    ui.label(text);
+                    ui.label(
+                        RichText::new("Generate  ·  Validate  ·  Install")
+                            .small()
+                            .color(colors.muted),
+                    );
+                }
+                Outcome::Done(text) => {
+                    ui.label(text);
+                }
+                Outcome::Failed(error) => {
+                    ui.label(RichText::new(error).color(colors.danger));
+                    retry = ui
+                        .add_enabled(connected, egui::Button::new("Try again"))
+                        .clicked();
                 }
             }
         });
-        if !self.online && !self.busy {
+        retry
+    }
+
+    fn sidebar(&mut self, ui: &mut egui::Ui) {
+        let colors = palette(ui);
+        ui.horizontal(|ui| {
             ui.label(
-                RichText::new("Start a companion from Connection to send messages.")
-                    .small()
-                    .color(MUTED),
+                RichText::new("Violet")
+                    .strong()
+                    .size(23.0)
+                    .color(colors.accent),
             );
+            ui.label(RichText::new("Windows").small().color(colors.muted));
+        });
+        ui.add_space(12.0);
+        if ui
+            .add_enabled(
+                self.online && self.service.is_some(),
+                egui::Button::new("+  New chat").min_size(egui::vec2(ui.available_width(), 34.0)),
+            )
+            .clicked()
+        {
+            self.new_chat();
+        }
+        if ui
+            .add_sized(
+                [ui.available_width(), 33.0],
+                egui::Button::new("Your apps").selected(self.page == Page::Apps),
+            )
+            .clicked()
+        {
+            self.page = Page::Apps;
+        }
+        let builds = self
+            .profile
+            .history
+            .iter()
+            .rev()
+            .filter(|turn| service::is_app_build_request(&turn.text))
+            .take(3);
+        for build in builds {
+            let label = build.text.chars().take(34).collect::<String>();
+            ui.label(RichText::new(label).small().color(colors.text));
+            let status = match build.outcome {
+                Outcome::Queued => "Queued",
+                Outcome::Running => "Building",
+                Outcome::Done(_) => "Installed",
+                Outcome::Failed(_) => "Needs attention",
+            };
+            ui.label(RichText::new(status).small().color(
+                if matches!(build.outcome, Outcome::Done(_)) {
+                    colors.success
+                } else {
+                    colors.muted
+                },
+            ));
+        }
+        ui.add_space(12.0);
+        ui.label(RichText::new("Chats").small().strong().color(colors.muted));
+        let title = self
+            .profile
+            .history
+            .first()
+            .map(|turn| turn.text.chars().take(34).collect::<String>())
+            .unwrap_or_else(|| "Current conversation".into());
+        if ui
+            .add_sized(
+                [ui.available_width(), 32.0],
+                egui::Button::new(title).selected(self.page == Page::Chat),
+            )
+            .clicked()
+        {
+            self.page = Page::Chat;
+        }
+        let mut archive_choice = None;
+        egui::ScrollArea::vertical()
+            .id_salt("sidebar-archives")
+            .max_height((ui.available_height() - 100.0).max(70.0))
+            .show(ui, |ui| {
+                for archive in self.archives.iter().take(18) {
+                    if ui
+                        .add_sized(
+                            [ui.available_width(), 31.0],
+                            egui::Button::new(archive.title.chars().take(36).collect::<String>())
+                                .selected(
+                                    self.page == Page::History
+                                        && self.selected_archive.as_ref() == Some(&archive.scope),
+                                ),
+                        )
+                        .clicked()
+                    {
+                        archive_choice = Some(archive.scope.clone());
+                    }
+                }
+            });
+        if let Some(scope) = archive_choice {
+            self.page = Page::History;
+            self.select_archive(scope);
+        }
+        if ui.button("All conversations").clicked() {
+            self.page = Page::History;
+            self.refresh_archives();
+        }
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+            if ui.button("Connection & models").clicked() {
+                self.page = Page::Connection;
+            }
+            if self.embedded_phone.is_none()
+                && ui
+                    .add_enabled(
+                        self.emulator.is_none(),
+                        egui::Button::new("Open phone emulator"),
+                    )
+                    .clicked()
+            {
+                self.launch_emulator();
+            }
+        });
+    }
+
+    fn phone_workspace(&mut self, ui: &mut egui::Ui) {
+        let colors = palette(ui);
+        if let Some(phone) = self.embedded_phone.as_mut() {
+            ui.heading("Violet phone");
+            ui.columns(2, |columns| {
+                phone.show(&mut columns[0]);
+                card(&columns[1]).show(&mut columns[1], |ui| {
+                    ui.heading("Connection");
+                    ui.label(
+                        self.profile
+                            .name
+                            .as_deref()
+                            .unwrap_or("Virtual Violet phone"),
+                    );
+                    ui.label(
+                        RichText::new(if self.online {
+                            "Agent connected"
+                        } else {
+                            "Start a model to connect the agent"
+                        })
+                        .color(if self.online {
+                            colors.success
+                        } else {
+                            colors.muted
+                        }),
+                    );
+                    ui.label("ARM64 emulator");
+                    if let Some(provider) = &self.active_provider {
+                        ui.label(format!("Model: {provider}"));
+                    }
+                });
+                columns[1].add_space(14.0);
+                if columns[1].button("Connection & models").clicked() {
+                    self.page = Page::Connection;
+                }
+                if columns[1].button("Your apps").clicked() {
+                    self.page = Page::Apps;
+                }
+            });
+        } else {
+            ui.heading("Violet phone");
+            ui.add_space(12.0);
+            card(ui).show(ui, |ui| {
+                ui.label(
+                    RichText::new(self.profile.name.as_deref().unwrap_or("No phone paired"))
+                        .strong(),
+                );
+                ui.label(if self.online {
+                    "Connected to your phone"
+                } else {
+                    "Connect to your phone or start the emulator."
+                });
+                if ui
+                    .add_enabled(self.emulator.is_none(), primary(ui, "Open phone emulator"))
+                    .clicked()
+                {
+                    self.launch_emulator();
+                }
+                if ui.button("Pair or configure phone").clicked() {
+                    self.page = Page::Connection;
+                }
+            });
         }
     }
 
@@ -1017,8 +1540,13 @@ impl Desktop {
     }
 
     fn history(&mut self, ui: &mut egui::Ui) {
+        let colors = palette(ui);
         ui.horizontal(|ui| {
-            ui.heading("Conversation history");
+            ui.heading("Chats");
+            if self.selected_archive.is_some() && ui.button("All chats").clicked() {
+                self.selected_archive = None;
+                self.archive = None;
+            }
             if ui
                 .add_enabled(
                     !self.busy || self.service.is_some(),
@@ -1029,115 +1557,192 @@ impl Desktop {
                 self.refresh_archives();
             }
         });
-        if self.archives.is_empty() {
-            ui.label(RichText::new("Ended conversations will appear here.").color(MUTED));
-            return;
-        }
-        ui.columns(2, |columns| {
-            let mut selection = None;
-            egui::ScrollArea::vertical()
-                .id_salt("archive-list")
-                .show(&mut columns[0], |ui| {
-                    for archive in &self.archives {
-                        if ui
-                            .add_enabled(
-                                !self.busy || self.service.is_some(),
-                                egui::Button::new(&archive.title).selected(
-                                    self.selected_archive.as_ref() == Some(&archive.scope),
-                                ),
-                            )
-                            .clicked()
-                        {
-                            selection = Some(archive.scope.clone());
-                        }
-                        ui.label(
-                            RichText::new(format!("{} turns", archive.turns))
-                                .small()
-                                .color(MUTED),
-                        );
-                        ui.separator();
-                    }
-                });
-            if let Some(scope) = selection {
-                self.select_archive(scope);
+        if let Some(archive) = &self.archive {
+            if let Some(summary) = self
+                .archives
+                .iter()
+                .find(|item| item.scope == archive.scope)
+            {
+                ui.label(RichText::new(&summary.title).size(20.0).strong());
             }
             egui::ScrollArea::vertical()
                 .id_salt("archive-turns")
-                .show(&mut columns[1], |ui| {
-                    if let Some(archive) = &self.archive {
-                        for turn in &archive.turns {
-                            ui.label(RichText::new("You").color(ACCENT).strong());
-                            ui.label(&turn.text);
-                            match &turn.outcome {
-                                Outcome::Done(text) => {
-                                    ui.label(RichText::new("Violet").color(GREEN).strong());
-                                    ui.label(text);
-                                }
-                                Outcome::Failed(error) => {
-                                    ui.label(RichText::new(error).color(MUTED));
-                                }
-                                Outcome::Queued | Outcome::Running => {
-                                    ui.label(RichText::new("Conversation ended").color(MUTED));
-                                }
+                .show(ui, |ui| {
+                    for turn in &archive.turns {
+                        ui.with_layout(egui::Layout::top_down(egui::Align::RIGHT), |ui| {
+                            egui::Frame::new()
+                                .fill(colors.hover)
+                                .corner_radius(12)
+                                .inner_margin(12)
+                                .show(ui, |ui| {
+                                    ui.set_max_width((ui.available_width() * 0.8).max(100.0));
+                                    ui.label(&turn.text);
+                                });
+                        });
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("Violet")
+                                .small()
+                                .strong()
+                                .color(colors.accent),
+                        );
+                        match &turn.outcome {
+                            Outcome::Done(text) => {
+                                ui.label(text);
                             }
-                            ui.separator();
+                            Outcome::Failed(error) => {
+                                ui.label(RichText::new(error).color(colors.danger));
+                            }
+                            Outcome::Queued | Outcome::Running => {
+                                ui.label(RichText::new("Conversation ended").color(colors.muted));
+                            }
                         }
-                    } else {
-                        ui.label(RichText::new("Select a conversation to read it.").color(MUTED));
+                        ui.add_space(15.0);
                     }
                 });
-        });
+        } else if self.selected_archive.is_some() {
+            ui.spinner();
+            ui.label("Loading conversation…");
+        } else if self.archives.is_empty() {
+            ui.label(
+                RichText::new("Previous conversations will appear here when you start a new chat.")
+                    .color(colors.muted),
+            );
+        } else {
+            let mut selected = None;
+            egui::ScrollArea::vertical()
+                .id_salt("archive-list")
+                .show(ui, |ui| {
+                    for archive in &self.archives {
+                        card(ui).show(ui, |ui| {
+                            if ui
+                                .add_enabled(
+                                    !self.busy || self.service.is_some(),
+                                    egui::Button::new(RichText::new(&archive.title).strong())
+                                        .frame(false),
+                                )
+                                .clicked()
+                            {
+                                selected = Some(archive.scope.clone());
+                            }
+                            ui.label(
+                                RichText::new(format!("{} turns", archive.turns))
+                                    .small()
+                                    .color(colors.muted),
+                            );
+                        });
+                    }
+                });
+            if let Some(scope) = selected {
+                self.select_archive(scope);
+            }
+        }
     }
 
     fn apps(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Phone apps");
-        ui.label(RichText::new("Stop the chat companion before managing apps.").color(MUTED));
-        let available = self.profile.name.is_some() && !self.busy;
-        if ui
-            .add_enabled(available, egui::Button::new("Refresh installed apps"))
-            .clicked()
-        {
-            self.refresh_apps();
+        let colors = palette(ui);
+        ui.heading("Your apps");
+        let mut retry = None;
+        let connected = self.online && self.service.is_some();
+        let builds = self
+            .profile
+            .history
+            .iter()
+            .rev()
+            .filter(|turn| service::is_app_build_request(&turn.text))
+            .take(6);
+        for turn in builds {
+            if self.build_card(ui, turn, connected) {
+                retry = Some(turn.text.clone());
+            }
         }
-        if ui
-            .add_enabled(available, egui::Button::new("Install Python runtime"))
-            .clicked()
+        if let Some(text) = retry {
+            self.message = text;
+            self.send_message();
+            self.page = Page::Chat;
+        }
+        if !self
+            .profile
+            .history
+            .iter()
+            .any(|turn| service::is_app_build_request(&turn.text))
         {
-            self.install_python_runtime();
+            card(ui).show(ui, |ui| {
+                ui.label(RichText::new("Build something for your phone").strong());
+                ui.label(
+                    RichText::new(
+                        "Describe an app in a conversation and follow its progress here.",
+                    )
+                    .small()
+                    .color(colors.muted),
+                );
+                if ui.button("Go to agent").clicked() {
+                    self.page = Page::Chat;
+                }
+            });
+        }
+        ui.add_space(12.0);
+        let available = self.profile.name.is_some() && !self.busy;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Installed on the phone").strong().size(18.0));
+            if ui
+                .add_enabled(available, egui::Button::new("Refresh"))
+                .clicked()
+            {
+                self.refresh_apps();
+            }
+        });
+        if self.busy {
+            ui.label(
+                RichText::new("Stop the companion before managing installed packages.")
+                    .small()
+                    .color(colors.muted),
+            );
         }
         let mut action = None;
-        if let Some(inventory) = &self.inventory {
-            if let Some(apps) = inventory["apps"].as_array() {
-                egui::ScrollArea::vertical()
-                    .max_height(220.0)
-                    .show(ui, |ui| {
-                        for app in apps {
-                            let name = app["name"].as_str().unwrap_or("");
-                            let title = app["title"].as_str().unwrap_or(name);
-                            ui.horizontal(|ui| {
-                                ui.vertical(|ui| {
-                                    ui.label(RichText::new(title).strong());
-                                    ui.label(RichText::new(name).small().color(MUTED));
-                                });
-                                if ui
-                                    .add_enabled(available, egui::Button::new("Open"))
-                                    .clicked()
-                                {
-                                    action = Some((install::AppAction::Open, name.to_owned()));
-                                }
-                                if ui
-                                    .add_enabled(
-                                        available && name != "agent",
-                                        egui::Button::new("Uninstall"),
-                                    )
-                                    .clicked()
-                                {
-                                    action = Some((install::AppAction::Uninstall, name.to_owned()));
-                                }
-                            });
+        if let Some(apps) = self
+            .inventory
+            .as_ref()
+            .and_then(|inventory| inventory["apps"].as_array())
+        {
+            if apps.is_empty() {
+                ui.label(RichText::new("No installed apps reported.").color(colors.muted));
+            }
+            for app in apps {
+                let name = app["name"].as_str().unwrap_or("");
+                let title = app["title"].as_str().unwrap_or(name);
+                if name.is_empty() {
+                    continue;
+                }
+                card(ui).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(title).strong());
+                            ui.label(RichText::new(name).small().color(colors.muted));
+                        });
+                        if ui
+                            .add_enabled(available, egui::Button::new("Open"))
+                            .clicked()
+                        {
+                            action = Some((install::AppAction::Open, name.to_owned()));
+                        }
+                        if ui
+                            .add_enabled(
+                                available && name != "agent",
+                                egui::Button::new("Uninstall"),
+                            )
+                            .clicked()
+                        {
+                            action = Some((install::AppAction::Uninstall, name.to_owned()));
                         }
                     });
+                });
             }
+        } else {
+            ui.label(
+                RichText::new("Refresh to see the apps installed on this phone.")
+                    .color(colors.muted),
+            );
         }
         if let Some((action, name)) = action {
             let confirmed = matches!(action, install::AppAction::Open)
@@ -1153,91 +1758,93 @@ impl Desktop {
                 self.app_action(action, name);
             }
         }
-        ui.separator();
-        ui.heading("Install an app");
-        ui.label("Select a packaged ARM ELF or Violet Python app.");
-        if ui
-            .add_enabled(!self.busy, egui::Button::new("Build Python bundle…"))
-            .clicked()
-        {
-            self.build_app_package(None);
-        }
-        ui.horizontal(|ui| {
-            for (architecture, label) in [
-                ("aarch64", "Build native ARM64…"),
-                ("aarch32", "Build native ARM32…"),
-            ] {
-                if ui
-                    .add_enabled(!self.busy, egui::Button::new(label))
-                    .clicked()
-                {
-                    self.build_app_package(Some(architecture));
-                }
-            }
-        });
-        ui.collapsing("Generate with local AI", |ui| {
-            ui.label("Describe the app. Select a local Ollama model on the Connection page first.");
-            ui.add(
-                egui::TextEdit::multiline(&mut self.app_prompt)
-                    .hint_text("A touchscreen stopwatch with start and reset buttons")
-                    .desired_rows(3)
-                    .desired_width(460.0),
-            );
-            let can_generate = !self.busy
-                && !self.selected_model.trim().is_empty()
-                && !self.app_prompt.trim().is_empty();
-            if ui
-                .add_enabled(can_generate, egui::Button::new("Generate app…"))
-                .clicked()
-            {
-                self.generate_app_package();
-            }
-        });
-        egui::Grid::new("install-fields")
-            .num_columns(2)
-            .spacing(Vec2::new(18.0, 10.0))
+        ui.add_space(12.0);
+        egui::CollapsingHeader::new("Build and install manually")
+            .default_open(false)
             .show(ui, |ui| {
-                ui.label("App name");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.app_name)
-                        .hint_text("hello")
-                        .desired_width(320.0),
-                );
-                ui.end_row();
-                ui.label("Title");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.app_title)
-                        .hint_text("Hello Violet")
-                        .desired_width(320.0),
-                );
-                ui.end_row();
-                ui.label("Package");
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.app_file).desired_width(320.0));
+                card(ui).show(ui, |ui| {
+                    ui.label("Prepare a Python bundle or a native ARM package.");
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(!self.busy, egui::Button::new("Build Python bundle…"))
+                            .clicked()
+                        {
+                            self.build_app_package(None);
+                        }
+                        for (architecture, label) in
+                            [("aarch64", "Build ARM64…"), ("aarch32", "Build ARM32…")]
+                        {
+                            if ui
+                                .add_enabled(!self.busy, egui::Button::new(label))
+                                .clicked()
+                            {
+                                self.build_app_package(Some(architecture));
+                            }
+                        }
+                        if ui
+                            .add_enabled(available, egui::Button::new("Install Python runtime"))
+                            .clicked()
+                        {
+                            self.install_python_runtime();
+                        }
+                    });
+                    ui.collapsing("Generate a package with local AI", |ui| {
+                        ui.label("Choose a local model in Settings and describe the app.");
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.app_prompt)
+                                .hint_text("A touchscreen stopwatch with start and reset buttons")
+                                .desired_rows(3)
+                                .desired_width(f32::INFINITY),
+                        );
+                        if ui
+                            .add_enabled(
+                                !self.busy
+                                    && !self.selected_model.trim().is_empty()
+                                    && !self.app_prompt.trim().is_empty(),
+                                egui::Button::new("Generate app…"),
+                            )
+                            .clicked()
+                        {
+                            self.generate_app_package();
+                        }
+                    });
+                    ui.label("App name");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.app_name)
+                            .hint_text("hello")
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.label("Title");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.app_title)
+                            .hint_text("Hello Violet")
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.label("Package");
+                    ui.horizontal(|ui| {
+                        let width = (ui.available_width() - 92.0).max(80.0);
+                        ui.add(egui::TextEdit::singleline(&mut self.app_file).desired_width(width));
+                        if ui
+                            .add_enabled(!self.busy, egui::Button::new("Browse…"))
+                            .clicked()
+                        {
+                            if let Some(path) = rfd::FileDialog::new().pick_file() {
+                                self.app_file = path.to_string_lossy().into_owned();
+                            }
+                        }
+                    });
+                    let valid = available
+                        && !self.app_name.is_empty()
+                        && !self.app_title.is_empty()
+                        && !self.app_file.is_empty();
                     if ui
-                        .add_enabled(!self.busy, egui::Button::new("Browse…"))
+                        .add_enabled(valid, primary(ui, "Send and install"))
                         .clicked()
                     {
-                        if let Some(path) = rfd::FileDialog::new().pick_file() {
-                            self.app_file = path.to_string_lossy().into_owned();
-                        }
+                        self.start_install();
                     }
                 });
-                ui.end_row();
             });
-        let valid = available
-            && !self.app_name.is_empty()
-            && !self.app_title.is_empty()
-            && !self.app_file.is_empty();
-        if ui
-            .add_enabled(
-                valid,
-                egui::Button::new("Send and install").fill(Color32::from_rgb(83, 58, 142)),
-            )
-            .clicked()
-        {
-            self.start_install();
-        }
     }
 }
 
@@ -1247,8 +1854,16 @@ impl Drop for Desktop {
     }
 }
 
-impl eframe::App for Desktop {
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+impl Desktop {
+    fn sidebar_shown(&self, compact: bool) -> bool {
+        self.sidebar_visible
+            && !(compact
+                && self.embedded_phone.is_some()
+                && self.phone_visible
+                && self.page != Page::Phone)
+    }
+
+    fn render(&mut self, ctx: &egui::Context) {
         self.process_updates(ctx);
         if self.busy || self.emulator.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
@@ -1266,87 +1881,181 @@ impl eframe::App for Desktop {
                 }
             }
         }
-        egui::SidePanel::left("navigation")
-            .exact_width(205.0)
-            .frame(egui::Frame::new().fill(PANEL).inner_margin(18.0))
-            .show(ctx, |ui| {
-                ui.label(RichText::new("violet").size(30.0).strong().color(ACCENT));
-                ui.label(RichText::new("for Windows").color(MUTED));
-                ui.add_space(20.0);
-                for (page, label) in [
-                    (Page::Connection, "Connection"),
-                    (Page::Chat, "Conversation"),
-                    (Page::History, "History"),
-                    (Page::Apps, "Apps"),
-                ] {
-                    if ui.selectable_label(self.page == page, label).clicked() {
-                        self.page = page;
-                        if page == Page::History {
-                            self.refresh_archives();
-                        }
-                    }
-                }
-                ui.add_space(10.0);
-                if ui
-                    .add_enabled(
-                        self.emulator.is_none() && self.embedded_phone.is_none(),
-                        egui::Button::new("Open phone emulator"),
-                    )
-                    .clicked()
-                {
-                    self.launch_emulator();
-                }
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    ui.label(
-                        RichText::new("Community development build")
-                            .small()
-                            .color(MUTED),
-                    );
-                });
-            });
-        egui::TopBottomPanel::top("status")
-            .frame(egui::Frame::new().fill(PANEL).inner_margin(14.0))
+        let colors = Palette::new(ctx.style().visuals.dark_mode);
+        let previous_page = self.page;
+        let compact = ctx.input(|input| input.screen_rect().width() < 960.0);
+        egui::TopBottomPanel::top("workspace-toolbar")
+            .frame(
+                egui::Frame::new()
+                    .fill(colors.background)
+                    .inner_margin(12)
+                    .stroke(egui::Stroke::new(1.0_f32, colors.border)),
+            )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(if self.online { "●" } else { "○" }).color(if self.online {
-                            GREEN
+                    if ui
+                        .button(if self.sidebar_shown(compact) {
+                            "Hide sidebar"
                         } else {
-                            MUTED
-                        }),
-                    );
-                    ui.label(&self.status);
+                            "Show sidebar"
+                        })
+                        .clicked()
+                    {
+                        if self.sidebar_shown(compact) {
+                            self.sidebar_visible = false;
+                        } else {
+                            self.sidebar_visible = true;
+                            if compact && self.page != Page::Phone && self.embedded_phone.is_some()
+                            {
+                                self.phone_visible = false;
+                                if let Some(phone) = self.embedded_phone.as_mut() {
+                                    phone.release_touch();
+                                }
+                            }
+                        }
+                    }
+                    if ui
+                        .selectable_label(self.page == Page::Chat, "Agent")
+                        .clicked()
+                    {
+                        self.page = Page::Chat;
+                    }
+                    if ui
+                        .selectable_label(self.page == Page::Phone, "Violet phone")
+                        .clicked()
+                    {
+                        self.page = Page::Phone;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let previous = self.appearance;
+                        egui::ComboBox::from_id_salt("appearance")
+                            .selected_text(match self.appearance {
+                                egui::ThemePreference::System => "System",
+                                egui::ThemePreference::Light => "Light",
+                                egui::ThemePreference::Dark => "Dark",
+                            })
+                            .width(80.0)
+                            .show_ui(ui, |ui| {
+                                for (mode, label) in [
+                                    (egui::ThemePreference::System, "System"),
+                                    (egui::ThemePreference::Light, "Light"),
+                                    (egui::ThemePreference::Dark, "Dark"),
+                                ] {
+                                    ui.selectable_value(&mut self.appearance, mode, label);
+                                }
+                            });
+                        if previous != self.appearance {
+                            ctx.set_theme(self.appearance);
+                            let text = match self.appearance {
+                                egui::ThemePreference::System => "system",
+                                egui::ThemePreference::Light => "light",
+                                egui::ThemePreference::Dark => "dark",
+                            };
+                            if let Err(error) =
+                                std::fs::write(self.root.join("appearance.txt"), text)
+                            {
+                                self.error = Some(format!("Could not save appearance: {error}"));
+                            }
+                        }
+                        if ui
+                            .selectable_label(self.page == Page::Connection, "Settings")
+                            .clicked()
+                        {
+                            self.page = Page::Connection;
+                        }
+                        if self.embedded_phone.is_some() && self.page != Page::Phone {
+                            if ui
+                                .selectable_label(self.phone_visible, "Phone panel")
+                                .clicked()
+                            {
+                                self.phone_visible = !self.phone_visible;
+                                if !self.phone_visible {
+                                    if let Some(phone) = self.embedded_phone.as_mut() {
+                                        phone.release_touch();
+                                    }
+                                }
+                            }
+                        }
+                    });
+                });
+            });
+        if self.sidebar_shown(compact) {
+            egui::SidePanel::left("navigation")
+                .resizable(true)
+                .default_width(218.0)
+                .min_width(170.0)
+                .max_width(285.0)
+                .frame(egui::Frame::new().fill(colors.rail).inner_margin(14))
+                .show(ctx, |ui| self.sidebar(ui));
+        }
+        if previous_page != self.page && (previous_page == Page::Phone || self.page == Page::Phone)
+        {
+            if let Some(phone) = self.embedded_phone.as_mut() {
+                phone.release_touch();
+            }
+        }
+        if self.page != Page::Phone && self.phone_visible {
+            if let Some(phone) = self.embedded_phone.as_mut() {
+                egui::SidePanel::right("embedded_phone")
+                    .resizable(true)
+                    .default_width(310.0)
+                    .min_width(220.0)
+                    .max_width(440.0)
+                    .frame(egui::Frame::new().fill(colors.rail).inner_margin(12))
+                    .show(ctx, |ui| phone.show(ui));
+            }
+        }
+        if self.embedded_phone.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
+        egui::TopBottomPanel::bottom("workspace-status")
+            .frame(egui::Frame::new().fill(colors.rail).inner_margin(8))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(if self.online { "●" } else { "○" }).color(
+                        if self.online {
+                            colors.success
+                        } else {
+                            colors.muted
+                        },
+                    ));
+                    ui.label(RichText::new(&self.status).small().color(colors.muted));
                     if self.busy {
                         ui.spinner();
-                        if ui.button("Stop").clicked() {
+                        if ui.small_button("Stop").clicked() {
                             self.cancel.store(true, Ordering::Relaxed);
                         }
                     }
                 });
                 if let Some(error) = &self.error {
-                    ui.label(RichText::new(error).color(Color32::LIGHT_RED));
+                    ui.label(RichText::new(error).small().color(colors.danger));
                 }
             });
-        if let Some(phone) = self.embedded_phone.as_mut() {
-            egui::SidePanel::right("embedded_phone")
-                .resizable(true)
-                .default_width(330.0)
-                .min_width(230.0)
-                .frame(egui::Frame::new().fill(PANEL).inner_margin(14.0))
-                .show(ctx, |ui| phone.show(ui));
-            ctx.request_repaint_after(Duration::from_millis(80));
-        }
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BACKGROUND).inner_margin(30.0))
+            .frame(egui::Frame::new().fill(colors.background).inner_margin(22))
             .show(ctx, |ui| match self.page {
-                Page::Connection => self.connection(ui),
                 Page::Chat => self.chat(ui),
+                Page::Phone => self.phone_workspace(ui),
                 Page::History => self.history(ui),
-                Page::Apps => self.apps(ui),
+                Page::Connection => {
+                    egui::ScrollArea::vertical()
+                        .id_salt("connection-settings")
+                        .show(ui, |ui| self.connection(ui));
+                }
+                Page::Apps => {
+                    egui::ScrollArea::vertical()
+                        .id_salt("apps-page")
+                        .show(ui, |ui| self.apps(ui));
+                }
             });
     }
 }
 
+impl eframe::App for Desktop {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.render(ctx);
+    }
+}
 fn notify(tx: &mpsc::Sender<Update>, text: &str, online: bool) {
     let _ = tx.send(Update::Status(text.to_owned(), online));
 }
@@ -1464,6 +2173,152 @@ mod generator_tests {
     }
 }
 
+#[cfg(test)]
+mod workspace_tests {
+    use super::*;
+
+    fn fixture(ctx: &egui::Context) -> Desktop {
+        let root = std::env::temp_dir().join(format!(
+            "violet-layout-{}",
+            violet_windows_companion::secure::hex(&violet_windows_companion::secure::random::<8>())
+        ));
+        let profile = ViewProfile {
+            name: Some("Preview phone".into()),
+            confirmed: true,
+            history: vec![
+                Turn {
+                    id: "chat".into(),
+                    text: "Hello Violet".into(),
+                    outcome: Outcome::Done("Hello. What should we build?".into()),
+                },
+                Turn {
+                    id: "build".into(),
+                    text: "Build me an app: a focus timer".into(),
+                    outcome: Outcome::Running,
+                },
+            ],
+        };
+        let archives = vec![ArchiveSummary {
+            scope: "old".into(),
+            title: "Earlier chat".into(),
+            ended_at: 0,
+            turns: 2,
+        }];
+        let mut desktop = Desktop::from_profile(
+            ctx,
+            root.clone(),
+            Some(root.join("emulator")),
+            profile,
+            archives,
+            None,
+        );
+        desktop.online = true;
+        desktop.embedded_phone.as_mut().unwrap().texture = Some(ctx.load_texture(
+            "preview-guest-frame",
+            egui::ColorImage::new([72, 160], Color32::from_rgb(54, 65, 80)),
+            egui::TextureOptions::LINEAR,
+        ));
+        desktop
+    }
+
+    fn painted_text(shape: &egui::epaint::Shape, text: &mut String) {
+        match shape {
+            egui::epaint::Shape::Text(shape) => {
+                text.push_str(shape.galley.text());
+                text.push('\n');
+            }
+            egui::epaint::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    painted_text(shape, text);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn renders_workspace_in_both_themes_at_supported_sizes() {
+        let ctx = egui::Context::default();
+        let mut desktop = fixture(&ctx);
+        desktop.build_progress = Some(("build".into(), service::BuildStage::Installing));
+        for theme in [egui::ThemePreference::Light, egui::ThemePreference::Dark] {
+            ctx.set_theme(theme);
+            desktop.appearance = theme;
+            for size in [[1280.0, 760.0], [980.0, 680.0], [760.0, 540.0]] {
+                for (page, expected) in [
+                    (Page::Chat, "Conversation"),
+                    (Page::Phone, "Violet phone"),
+                    (Page::Apps, "Your apps"),
+                    (Page::History, "Chats"),
+                    (Page::Connection, "Your Violet phone"),
+                ] {
+                    desktop.page = page;
+                    let output = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(size[0], size[1]),
+                            )),
+                            ..Default::default()
+                        },
+                        |ctx| desktop.render(ctx),
+                    );
+                    let mut text = String::new();
+                    for clipped in &output.shapes {
+                        painted_text(&clipped.shape, &mut text);
+                    }
+                    assert!(
+                        text.contains(expected),
+                        "missing {expected} at {size:?} ({theme:?}); painted: {text}"
+                    );
+                    if page == Page::Chat && size[0] >= 980.0 {
+                        assert!(
+                            text.contains("Installing the checked app"),
+                            "missing active build state"
+                        );
+                    }
+                    let primitives = ctx.tessellate(output.shapes, output.pixels_per_point);
+                    assert!(!primitives.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plain_enter_sends_but_shift_enter_remains_for_multiline_input() {
+        let key = |modifiers| egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let mut events = vec![
+            key(egui::Modifiers::SHIFT),
+            key(egui::Modifiers::ALT),
+            key(egui::Modifiers::NONE),
+        ];
+        assert!(take_send_key(&mut events));
+        assert_eq!(events.len(), 2);
+        assert!(!take_send_key(&mut events));
+    }
+
+    #[test]
+    fn message_is_preserved_when_service_disappears() {
+        let ctx = egui::Context::default();
+        let mut desktop = fixture(&ctx);
+        let (tx, rx) = mpsc::channel();
+        desktop.service = Some(tx);
+        desktop.message = "hello".into();
+        desktop.send_message();
+        assert!(matches!(rx.try_recv(), Ok(ServiceCommand::Text(text)) if text == "hello"));
+        assert!(desktop.message.is_empty());
+        drop(rx);
+        desktop.message = "retain this".into();
+        desktop.send_message();
+        assert_eq!(desktop.message, "retain this");
+    }
+}
 fn main() -> eframe::Result {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let root = if args.len() >= 2 && args[0] == "--profile" {
@@ -1485,8 +2340,12 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "Violet for Windows",
+        if emulator_session.is_some() {
+            "Violet for Windows — Emulator"
+        } else {
+            "Violet for Windows"
+        },
         options,
-        Box::new(move |cc| Ok(Box::new(Desktop::new(cc, root, emulator_session)))),
+        Box::new(move |cc| Ok(Box::new(Desktop::new(&cc.egui_ctx, root, emulator_session)))),
     )
 }

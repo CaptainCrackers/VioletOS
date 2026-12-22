@@ -555,9 +555,20 @@ pub enum ServiceCommand {
     ReadArchive(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuildStage {
+    Generating,
+    Installing,
+}
+
+pub fn is_app_build_request(text: &str) -> bool {
+    crate::app_build::request(text).is_some()
+}
+
 #[derive(Clone, Debug)]
 pub enum ServiceUpdate {
     Status { text: String, online: bool },
+    BuildProgress { id: String, stage: BuildStage },
     History(Vec<crate::chat::Turn>),
     Partial { id: String, text: String },
     Archives(Vec<ArchiveSummary>),
@@ -978,6 +989,10 @@ pub fn serve_with_voice(
                     } else {
                         match build {
                             Ok(app) => {
+                                notify(ServiceUpdate::BuildProgress {
+                                    id: id.clone(),
+                                    stage: BuildStage::Installing,
+                                });
                                 notify(ServiceUpdate::Status {
                                     text: format!("Installing {}…", app.title),
                                     online: client.ready(),
@@ -1113,6 +1128,10 @@ pub fn serve_with_voice(
                 let provider = provider.clone();
                 if let Some(description) = crate::app_build::request(&turn.text) {
                     let description = description.to_owned();
+                    notify(ServiceUpdate::BuildProgress {
+                        id: id.clone(),
+                        stage: BuildStage::Generating,
+                    });
                     client.send(&json!({"t":"transcript","conversation_id":scope,"message_id":id,"who":"agent","text":"Building your app on Windows…","final":false}))?;
                     let root = store.root().to_owned();
                     notify(ServiceUpdate::Status {
