@@ -451,6 +451,7 @@ fn protected_release_approval_is_bound_to_the_stage_and_directory_survives_cut()
     assert_eq!(&directory[..8], b"VAPPS1\0\0");
     assert_eq!(u32::from_le_bytes(directory[24..28].try_into().unwrap()), 64);
     assert_eq!(&directory[96..115], b".protected-releases");
+    assert!(!store.list().contains(".protected-releases"));
     let bundle_sector = u32::from_le_bytes(directory[80..84].try_into().unwrap());
     let records_sector = u32::from_le_bytes(directory[144..148].try_into().unwrap());
     assert_eq!(&medium.sectors[records_sector as usize][..4], b"VGZ1");

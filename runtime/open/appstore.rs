@@ -1481,6 +1481,7 @@ impl Store {
     pub fn list(&self) -> String {
         let mut s = String::new();
         for e in &self.entries {
+            if e.name == PROTECTION_ENTRY { continue; }
             // A package (Python) is marked, so Settings does not offer it as an app.
             s.push_str(&e.name);
             s.push('\t');
