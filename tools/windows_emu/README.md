@@ -24,7 +24,7 @@ Preparation extracts the AArch64 guest from Violet's published Mac release and v
 python tools/windows_emu/emulator.py --qemu C:\path\qemu-system-aarch64.exe --bundle C:\path\Emulator --state C:\path\profile
 ```
 
-The guest uses persistent encrypted storage and a Windows DPAPI-protected root key in the profile. A new profile imports Studio + Scrawl preferences through the existing guest mailbox. Later launches preserve the settings you choose in the guest. The viewer supports touch, PC keyboard input, selectable audio devices, and optional microphone/speaker audio with echo cancellation. Use `--live-audio` to enable audio at startup, or `--screenshot path.png` to capture the actual guest framebuffer and exit.
+The guest uses persistent encrypted storage and a Windows DPAPI-protected root key in the profile. A new profile imports Studio + Scrawl preferences through the existing guest mailbox. Later launches preserve the settings you choose in the guest. The viewer supports touch, PC keyboard input, selectable audio devices, and optional microphone/speaker audio with echo cancellation. Click the guest home indicator or the Home button (Ctrl+H) to return to the app grid; ordinary touch swipes still work. Use `--live-audio` to enable audio at startup, or `--screenshot path.png` to capture the actual guest framebuffer and exit.
 
 ## Tests
 
