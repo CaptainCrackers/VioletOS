@@ -142,6 +142,10 @@ impl Saved {
         Some(format!("{}{}", secure::hex(&self.peer?), secure::hex(&self.pairing?)))
     }
 
+    fn app_install_source(&self) -> Option<[u8; 32]> {
+        Some(secure::sha256(&[b"violet-install-source:companion:v1", &self.peer?, &self.pairing?]))
+    }
+
     fn save(&self) {
         if let Err(e) = self.save_to(SAVED) {
             println!("agent: could not save: {e}");
@@ -190,6 +194,7 @@ struct Install {
     name: String,
     request: Option<String>,
     title: String,
+    source: Option<[u8; 32]>,
     /// Bytes on the wire (compressed with raw DEFLATE when `deflate`).
     size: usize,
     /// The program's length and SHA-256 once inflated.
@@ -1284,7 +1289,7 @@ impl Agent {
                 self.send_json(json!({"t": "offer_status", "offer_id": offer_id, "state": "installing", "pct": 20}));
             }
         }
-        self.install = Some(Install { name, request, title, size, bytes, sha256, deflate, data: vec![0; size], started: Instant::now() });
+        self.install = Some(Install { name, request, title, source: self.saved.app_install_source(), size, bytes, sha256, deflate, data: vec![0; size], started: Instant::now() });
     }
 
     fn finish_install(&mut self) {
@@ -1308,13 +1313,28 @@ impl Agent {
         } else {
             data.clone()
         };
-        let r = if data.len() != i.bytes || digest != i.sha256 {
+        let r = if i.source != self.saved.app_install_source() {
+            String::from("error the companion pairing changed during installation")
+        } else if data.len() != i.bytes || digest != i.sha256 {
             format!("error the program arrived damaged ({} of {} bytes)", data.len(), i.bytes)
         } else if let Err(e) = std::fs::write(staged, &stored) {
             let _ = std::fs::remove_file(staged);
             format!("error {e}")
         } else {
-            let result = violet::sys(&format!("install {} {}", i.name, i.title));
+            let command = match i.source {
+                Some(source) => {
+                    let source = secure::hex(&source);
+                    format!("install .source {source} {} {}", i.name, i.title)
+                }
+                _ => format!("install {} {}", i.name, i.title),
+            };
+            let mut result = violet::sys(&command);
+            // Development images can update the Agent before the system
+            // runtime. Older runtimes reject the new syntax before reading
+            // the staged package, so their original install remains usable.
+            if i.source.is_some() && result.trim() == "error usage: install NAME TITLE" {
+                result = violet::sys(&format!("install {} {}", i.name, i.title));
+            }
             let _ = std::fs::remove_file(staged);
             result
         };
@@ -3200,6 +3220,22 @@ pub(crate) mod tests {
         assert_eq!(saved.peer, Some([22; 32]));
         assert_eq!(saved.pairing, Some([23; 16]));
         assert_eq!(saved.peer_name, "Studio Mac");
+    }
+
+    #[test]
+    fn app_update_identity_follows_the_authenticated_pairing() {
+        let mut saved = super::test_agent().saved;
+        assert!(saved.app_install_source().is_none());
+        saved.peer = Some([22; 32]);
+        saved.pairing = Some([23; 16]);
+        let source = saved.app_install_source().unwrap();
+        saved.peer_name = "Renamed computer".into();
+        assert_eq!(saved.app_install_source(), Some(source));
+        saved.pairing = Some([24; 16]);
+        assert_ne!(saved.app_install_source(), Some(source));
+        saved.pairing = Some([23; 16]);
+        saved.peer = Some([25; 32]);
+        assert_ne!(saved.app_install_source(), Some(source));
     }
 
     fn paired_sessions() -> (secure::Session, secure::Session, secure::Identity, [u8; 16]) {

@@ -153,6 +153,10 @@ pub struct Entry {
     /// A read-only VBDL1 bundle mounted at /apps/NAME/... (fs.rs `mount_bundle`).
     pub bundle: bool,
     pub manifest: String,
+    pub hash: [u8; 32],
+}
+impl Entry {
+    pub fn digest(&self) -> &[u8; 32] { &self.hash }
 }
 #[derive(Default)]
 pub struct Store {

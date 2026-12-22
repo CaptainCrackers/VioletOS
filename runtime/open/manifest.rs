@@ -26,6 +26,19 @@ pub const GRANTS: &str = "/data/.grants";
 /// /data/settings, which is the Settings app's own name now.
 pub const SETTINGS: &str = "/data/.settings";
 const OLD_SETTINGS: &str = "/data/settings";
+const UPDATE_SOURCE_LABEL: &str = "app-update-source";
+
+/// The consent answers that may survive an authenticated update. Unknown
+/// sources have no continuity, even if their package names are identical.
+pub(crate) struct AppUpdateConsent {
+    source: [u8; 32],
+    old_answers: Vec<(Cap, Decision)>,
+    same_source: bool,
+}
+
+fn update_source_path(name: &str) -> String {
+    alloc::format!("/data/.u-{}", name)
+}
 
 #[derive(Default)]
 pub struct Book {
@@ -83,6 +96,14 @@ fn answer_word(d: Decision) -> &'static str {
 }
 
 impl Runtime {
+    /// Every process running under an application's permission identity,
+    /// including forked processes and helpers outside its entrypoint.
+    pub(crate) fn processes_owned_by(&self, name: &str) -> Vec<usize> {
+        self.apps.iter().enumerate().filter_map(|(index, app)| {
+            app.as_ref().filter(|app| app.owner == name).map(|_| index)
+        }).collect()
+    }
+
     /// The manifest app `i` runs under.
     pub fn profile(&self, i: usize) -> Profile {
         let Some(app) = self.apps[i].as_ref() else { return Profile::minimal(Origin::Other) };
@@ -281,12 +302,77 @@ impl Runtime {
     /// A program was installed as app `name` (a new one, or over the old):
     /// it starts with none of the answers given to whatever had that name,
     /// neither those kept in /data/.grants nor this boot's in the trusted UI.
-    pub fn forget_consent(&mut self, name: &str) {
+    pub fn forget_consent(&mut self, name: &str) -> bool {
         self.cancel_location();
         self.revoke_mic(name);
         super::trusted_ui::forget_consent(name);
-        self.book.grants.forget(name);
+        let confirmed = self.book.grants.forget(name);
+        self.save_grants() && confirmed
+    }
+
+    /// Bind the authenticated installer identity to the exact installed
+    /// package, using the Sentinel's sealed state and the store's verified
+    /// digest. A record cannot be moved to another app or another version.
+    fn update_source_record(&self, name: &str, source: &[u8; 32]) -> Option<Vec<u8>> {
+        let entry = self.store.entries.iter().find(|e| e.name == name && !e.package)?;
+        let mut record = name.as_bytes().to_vec();
+        record.push(0);
+        record.extend_from_slice(entry.digest());
+        record.extend_from_slice(source);
+        Some(record)
+    }
+
+    pub(crate) fn begin_app_update(&self, name: &str, source: &[u8; 32]) -> AppUpdateConsent {
+        let same_source = self.update_source_record(name, source).is_some_and(|expected| {
+            self.fs.with(&update_source_path(name), |sealed| {
+                policy::unseal_state(UPDATE_SOURCE_LABEL, sealed).as_deref() == Some(expected.as_slice())
+            }).unwrap_or(false)
+        });
+        AppUpdateConsent { source: *source, old_answers: self.answers(name), same_source }
+    }
+
+    /// Invalidate the source of an ordinary install or removal. A replacement
+    /// through a different channel cannot adopt the previous app's identity.
+    pub(crate) fn forget_update_source(&mut self, name: &str) {
+        let _ = self.fs.unlink(&update_source_path(name), false);
+    }
+
+    /// Restore only answers which still correspond to capabilities declared by
+    /// the installed program. Used for both successful updates and failed
+    /// installations which left the prior program intact.
+    pub(crate) fn restore_app_update_answers(&mut self, name: &str, previous: AppUpdateConsent) {
+        let current = self.answers(name);
+        for (cap, answer) in previous.old_answers {
+            if answer != Decision::Ask && current.iter().any(|(c, _)| *c == cap) {
+                self.book.grants.record(name, cap, answer == Decision::Allow);
+            }
+        }
         self.save_grants();
+    }
+
+    /// A storage failure after attempting a commit can leave either version
+    /// on disk. Restore answers only when both versions share the same
+    /// authenticated source, even if the old version is still mounted.
+    pub(crate) fn failed_app_update(&mut self, name: &str, previous: AppUpdateConsent) {
+        if previous.same_source {
+            self.restore_app_update_answers(name, previous);
+        }
+    }
+
+    /// Run after the new program has been committed and the old process reaped.
+    /// Only answers for capabilities declared by both versions survive. The
+    /// normal Sentinel/Display consent path handles every new capability.
+    pub(crate) fn finish_app_update(&mut self, name: &str, previous: AppUpdateConsent) {
+        let source = previous.source;
+        self.forget_update_source(name);
+        if previous.same_source {
+            self.restore_app_update_answers(name, previous);
+        }
+        if let Some(record) = self.update_source_record(name, &source) {
+            if let Some(sealed) = policy::seal_state(UPDATE_SOURCE_LABEL, &record) {
+                let _ = self.fs.replace(&update_source_path(name), sealed.as_bytes(), 0);
+            }
+        }
     }
 
     /// An execve by app `i` of `path`, which Violet Shield gave `owner`
@@ -310,6 +396,7 @@ impl Runtime {
     /// none of its answers and none of its /data.
     pub fn forget_app(&mut self, name: &str) {
         self.forget_consent(name);
+        self.forget_update_source(name);
         for (n, dir) in self.fs.list("/data") {
             if policy::owns_data(name, &n) {
                 self.remove_tree(&alloc::format!("/data/{}", n), dir);
@@ -324,9 +411,9 @@ impl Runtime {
         }
         let _ = self.fs.unlink(path, dir);
     }
-    fn save_grants(&mut self) {
+    fn save_grants(&mut self) -> bool {
         let text = self.book.grants.format();
-        let _ = self.fs.replace(GRANTS, text.as_bytes(), 0);
+        self.fs.replace(GRANTS, text.as_bytes(), 0)
     }
 }
 

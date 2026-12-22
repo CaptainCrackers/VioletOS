@@ -570,6 +570,9 @@ mod imp {
                             // (outside `self.store`). Support uninstalling them cleanly too.
                             let path = appstore::app_path(name);
                             if !self.fs.local().has_image_app(name) && self.fs.stat(&path).is_some() {
+                                if let Err(why) = self.clear_app_permissions_for_change(name) {
+                                    return (-5, 0, 0, format_err_json(why));
+                                }
                                 self.reap_named(name);
                                 let _ = self.fs.unlink(&path, false);
                                 self.remove_home_title(name);
@@ -628,8 +631,8 @@ mod imp {
                 CMD_INSTALL_CHUNK => {
                     let offset = cmd.arg0 as usize;
                     let len = cmd.arg1 as usize;
-                    if len > BULK_RING_BYTES {
-                        return (-22, 0, 0, format_err_json("chunk exceeds bulk ring"));
+                    if len == 0 || len > BULK_RING_BYTES {
+                        return (-22, 0, 0, format_err_json("invalid install chunk size"));
                     }
                     if let Err(e) = self.shm_read_bulk(cmd.arg2, len) {
                         return (e, 0, 0, format_err_json("bulk ring read failed"));
@@ -689,6 +692,10 @@ mod imp {
                         self.finish_raw_app_install_titled(&pi.name, &pi.title, total_len as usize)
                     } else {
                         let _lowered = sys::Lowered::new();
+                        if let Err(why) = self.clear_app_permissions_for_change(&pi.name) {
+                            self.store.abort_bundle_upload(&pi.name);
+                            return (-5, 0, 0, format_err_json(why));
+                        }
                         let now = (timesync::wall_ns(sys::now_ns()) / 1_000_000_000) as u32;
                         let res = match expected_sha {
                             Some(sha) => self.store.push_bundle_finish_verified(

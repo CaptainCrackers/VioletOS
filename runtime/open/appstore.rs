@@ -101,6 +101,12 @@ pub struct Entry {
     pub manifest: String,
 }
 
+impl Entry {
+    pub fn digest(&self) -> &[u8; 32] {
+        &self.hash
+    }
+}
+
 /// In-flight incremental upload of a VBDL1 bundle (64 KiB chunks from USB/IPC).
 struct BundleUpload {
     name: String,

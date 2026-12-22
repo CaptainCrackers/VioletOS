@@ -42,8 +42,8 @@ impl Extension for NoExtension {
 /// The label the consent store is sealed under. OP_SEAL and OP_UNSEAL refuse
 /// it: the runtime can neither read the store nor have one made up.
 const GRANTS_LABEL: &str = "grants";
-/// Runtime state OP_SEAL protects: the Shield's saved mode.
-pub const STATE_LABELS: [&str; 1] = ["shield-mode"];
+/// Runtime state OP_SEAL protects: Shield mode and authenticated app update source bindings.
+pub const STATE_LABELS: [&str; 2] = ["shield-mode", "app-update-source"];
 
 pub struct Engine {
     sealer: Option<seal::Sealer>,

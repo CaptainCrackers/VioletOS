@@ -210,20 +210,23 @@ impl Grants {
     pub fn record(&mut self, owner: &str, cap: Cap, allow: bool) {
         self.update(OP_RECORD, cap as u8, allow as u8, owner);
     }
-    pub fn forget(&mut self, owner: &str) {
-        self.update(OP_FORGET, 0, 0, owner);
+    pub fn forget(&mut self, owner: &str) -> bool {
+        self.update(OP_FORGET, 0, 0, owner)
     }
     /// The Sentinel changes its store before it replies: if the reply is
     /// lost, ask for the store as it stands, so what is saved is what is
     /// enforced. With neither, the text held stays (never an empty one).
-    fn update(&mut self, op: u8, a: u8, b: u8, owner: &str) {
+    fn update(&mut self, op: u8, a: u8, b: u8, owner: &str) -> bool {
         let take = |r: Option<(u32, u32, Vec<u8>)>| match r {
             Some((V_ALLOW, rows, out)) if !out.is_empty() => String::from_utf8(out).ok().map(|t| (rows, t)),
             _ => None,
         };
-        if let Some((rows, sealed)) = take(call_out(op, a, b, &[owner.as_bytes()])).or_else(|| take(call_out(OP_EXPORT, 0, 0, &[]))) {
+        let reply = take(call_out(op, a, b, &[owner.as_bytes()]));
+        let confirmed = reply.is_some();
+        if let Some((rows, sealed)) = reply.or_else(|| take(call_out(OP_EXPORT, 0, 0, &[]))) {
             *self = Grants { rows: Rows(rows), sealed };
         }
+        confirmed
     }
 }
 

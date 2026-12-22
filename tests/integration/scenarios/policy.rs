@@ -267,6 +267,145 @@ fn uninstalling_an_app_removes_its_data_and_answers() {
     assert_eq!(w.app(fresh).sys("consent mic"), "pending", "asked again");
 }
 
+#[test]
+fn verified_updates_keep_only_existing_permission_answers() {
+    let source = [11; 32];
+    let mut w = World::boot(Image::new());
+    w.install_from_source("notes", "caps: net mic\n", &source);
+    let notes = w.open_app("notes");
+    assert_eq!(w.app(notes).sys("consent net"), "pending");
+    w.answer_prompt(true);
+    assert_eq!(w.app(notes).sys("consent mic"), "pending");
+    w.answer_prompt(false);
+    w.rt.end(notes, 0);
+
+    let mut w = w.reboot();
+    w.install_from_source("notes", "caps: net mic camera\n", &source);
+    let notes = w.open_app("notes");
+    assert_eq!(w.app(notes).sys("consent net"), "allow");
+    assert_eq!(w.app(notes).sys("consent mic"), "deny");
+    assert_eq!(w.app(notes).sys("consent camera"), "pending");
+    w.answer_prompt(true);
+    w.rt.end(notes, 0);
+
+    // Removing a capability revokes it, even if a later version asks again.
+    w.install_from_source("notes", "caps: net mic\n", &source);
+    let notes = w.open_app("notes");
+    assert_eq!(w.app(notes).sys("consent camera"), "deny");
+    w.rt.end(notes, 0);
+    w.install_from_source("notes", "caps: net mic camera\n", &source);
+    let notes = w.open_app("notes");
+    assert_eq!(w.app(notes).sys("consent net"), "allow");
+    assert_eq!(w.app(notes).sys("consent camera"), "pending");
+    w.answer_prompt(false);
+    w.rt.end(notes, 0);
+
+    // A new publisher cannot inherit either an allow or a deny.
+    w.install_from_source("notes", "caps: net mic\n", &[22; 32]);
+    let notes = w.open_app("notes");
+    assert_eq!(w.app(notes).sys("consent net"), "pending");
+    w.answer_prompt(true);
+    assert_eq!(w.app(notes).sys("consent mic"), "pending");
+    w.answer_prompt(false);
+    w.rt.end(notes, 0);
+    w.uninstall("notes");
+    w.install_from_source("notes", "caps: net mic\n", &[22; 32]);
+    let notes = w.open_app("notes");
+    assert_eq!(w.app(notes).sys("consent net"), "pending");
+}
+
+#[test]
+fn legacy_replacement_cannot_reuse_an_authenticated_update_source() {
+    let mut w = World::boot(Image::new());
+    let source = [13; 32];
+    w.install_from_source("notes", "caps: net\n", &source);
+    let notes = w.open_app("notes");
+    assert_eq!(w.app(notes).sys("consent net"), "pending");
+    w.answer_prompt(true);
+    w.rt.end(notes, 0);
+    w.install("notes", "caps: net\n");
+    let notes = w.open_app("notes");
+    assert_eq!(w.app(notes).sys("consent net"), "pending");
+    w.answer_prompt(true);
+    w.rt.end(notes, 0);
+    w.install_from_source("notes", "caps: net mic\n", &source);
+    let notes = w.open_app("notes");
+    assert_eq!(w.app(notes).sys("consent net"), "pending");
+}
+
+#[test]
+fn update_source_records_are_sealed_and_failed_updates_keep_the_old_answers() {
+    let mut w = World::boot(Image::new());
+    let source = [14; 32];
+    w.install_from_source("notes", "caps: net\n", &source);
+    let notes = w.open_app("notes");
+    assert_eq!(w.app(notes).sys("consent net"), "pending");
+    w.answer_prompt(true);
+    w.rt.end(notes, 0);
+
+    let previous = w.rt.begin_app_update("notes", &source);
+    assert!(w.rt.forget_consent("notes"));
+    w.rt.failed_app_update("notes", previous);
+    let notes = w.open_app("notes");
+    assert_eq!(w.app(notes).sys("consent net"), "allow");
+    w.rt.end(notes, 0);
+
+    let previous = w.rt.begin_app_update("notes", &[15; 32]);
+    assert!(w.rt.forget_consent("notes"));
+    w.rt.failed_app_update("notes", previous);
+    let notes = w.open_app("notes");
+    assert_eq!(w.app(notes).sys("consent net"), "pending");
+    w.answer_prompt(true);
+    w.rt.end(notes, 0);
+
+    let path = "/data/.u-notes";
+    let sealed = w.rt.fs.contents(path).unwrap();
+    assert!(sealed.starts_with(b"vss1."));
+    let mut damaged = sealed.to_vec();
+    let last = damaged.len() - 1;
+    damaged[last] = if damaged[last] == b'a' { b'b' } else { b'a' };
+    assert!(w.rt.fs.replace(path, &damaged, 0));
+    w.install_from_source("notes", "caps: net mic\n", &source);
+    let notes = w.open_app("notes");
+    assert_eq!(w.app(notes).sys("consent net"), "pending");
+}
+
+#[test]
+fn bundle_updates_use_the_same_permission_continuity_policy() {
+    let mut w = World::boot(Image::new());
+    let source = [42; 32];
+    let files = [("bin/browser", program("bundle-browser"))];
+    w.install_bundle_from_source("browser", "caps: net\n", &source, "bin/browser", &files);
+    let browser = w.open_app("browser");
+    assert_eq!(w.app(browser).sys("consent net"), "pending");
+    w.answer_prompt(true);
+    w.rt.end(browser, 0);
+    let new_files = [("bin/browser", program("bundle-browser-v2"))];
+    w.install_bundle_from_source("browser", "caps: net mic\n", &source, "bin/browser", &new_files);
+    let browser = w.open_app("browser");
+    assert_eq!(w.app(browser).sys("consent net"), "allow");
+    assert_eq!(w.app(browser).sys("consent mic"), "pending");
+}
+
+#[test]
+fn update_identity_covers_forked_processes_and_source_records_are_private() {
+    let mut w = World::boot(Image::new());
+    w.install_from_source("notes", "caps: net\n", &[33; 32]);
+    let notes = w.open_app("notes");
+    let child = w.fork(notes);
+    w.install("other", "caps: net install-apps system\n");
+    let other = w.open_app("other");
+    let processes = w.rt.processes_owned_by("notes");
+    assert!(processes.contains(&notes) && processes.contains(&child));
+    assert!(!processes.contains(&other));
+    assert!(!w.app(other).holds(Cap::System));
+    for path in ["/data/.grants", "/data/.u-notes"] {
+        assert!(w.app(other).read_file(path).is_err());
+        assert!(w.app(other).write_file(path, b"forged").is_err());
+        assert!(w.rt.fs.contents(path).unwrap().starts_with(b"vss1."));
+    }
+}
+
 // ---- the Sentinel (system/sentinel): the process that decides ----
 
 use crate::open::policy::port::{set_fault, Fault};

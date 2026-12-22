@@ -317,11 +317,21 @@ impl World {
     /// What Violet Agent does: /apps/NAME written since boot, with the
     /// manifest it was installed with (appstore.rs keeps it).
     pub fn install(&mut self, name: &str, manifest: &str) {
-        let bytes = program(&format!("installed-{name}"));
         self.rt.forget_consent(name);
+        self.rt.forget_update_source(name);
+        self.install_program(name, manifest);
+    }
+    pub fn install_from_source(&mut self, name: &str, manifest: &str, source: &[u8; 32]) {
+        let previous = self.rt.begin_app_update(name, source);
+        assert!(self.rt.forget_consent(name));
+        self.install_program(name, manifest);
+        self.rt.finish_app_update(name, previous);
+    }
+    fn install_program(&mut self, name: &str, manifest: &str) {
+        let bytes = program(&format!("installed-{name}"));
         let f = self.rt.fs.writable(&format!("/apps/{name}"), true, true, 0).expect("/apps is there");
         f.extend_from_slice(&bytes);
-        let entry = Entry { name: name.to_string(), package: false, bundle: false, manifest: manifest.to_string() };
+        let entry = Entry { name: name.to_string(), package: false, bundle: false, manifest: manifest.to_string(), hash: crate::open::sha256(manifest.as_bytes()) };
         self.rt.store.entries.retain(|e| e.name != name);
         self.rt.store.entries.push(entry.clone());
         self.installed.retain(|e| e.0.name != name);
@@ -332,13 +342,23 @@ impl World {
     /// Each file is `(relative path, bytes)`. Not kept across a restart.
     pub fn install_bundle(&mut self, name: &str, manifest: &str, entrypoint: &str, files: &[(&str, Vec<u8>)]) {
         self.rt.forget_consent(name);
+        self.rt.forget_update_source(name);
+        self.mount_bundle(name, manifest, entrypoint, files);
+    }
+    pub fn install_bundle_from_source(&mut self, name: &str, manifest: &str, source: &[u8; 32], entrypoint: &str, files: &[(&str, Vec<u8>)]) {
+        let previous = self.rt.begin_app_update(name, source);
+        assert!(self.rt.forget_consent(name));
+        self.mount_bundle(name, manifest, entrypoint, files);
+        self.rt.finish_app_update(name, previous);
+    }
+    fn mount_bundle(&mut self, name: &str, manifest: &str, entrypoint: &str, files: &[(&str, Vec<u8>)]) {
         let list: Vec<(&str, u32, u32, u32)> = files.iter().enumerate().map(|(n, (p, b))| (*p, n as u32 * 0x10000, b.len() as u32, 0o100755)).collect();
         self.rt.fs.mount_bundle(name, 0, entrypoint, &list);
         let prefix = format!("/apps/{name}/");
         self.rt.store.bundled.retain(|(p, _)| !p.starts_with(&prefix));
         self.rt.store.bundled.extend(files.iter().map(|(p, b)| (format!("{prefix}{p}"), b.clone())));
         self.rt.store.entries.retain(|e| e.name != name);
-        self.rt.store.entries.push(Entry { name: name.to_string(), package: false, bundle: true, manifest: manifest.to_string() });
+        self.rt.store.entries.push(Entry { name: name.to_string(), package: false, bundle: true, manifest: manifest.to_string(), hash: crate::open::sha256(manifest.as_bytes()) });
     }
     pub fn uninstall(&mut self, name: &str) {
         self.rt.store.entries.retain(|e| e.name != name);

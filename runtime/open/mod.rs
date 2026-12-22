@@ -2179,6 +2179,16 @@ impl Runtime {
             return (true, persisted);
         }
 
+        // The raw development/USB transfer has no authenticated publisher.
+        // Revoke any old answers durably before publishing its new program.
+        {
+            let _lowered = sys::Lowered::new();
+            if self.clear_app_permissions_for_change(name).is_err() {
+                return (false, false);
+            }
+        }
+        self.reap_named(name);
+
         // Persist non-image raw apps into `self.store` (`userdata` / `emulator.disk`) so
         // Preview restarts boot directly from disk without redundant VSHM re-pushes.
         if !self.fs.local().has_image_app(name) {
@@ -2254,9 +2264,18 @@ impl Runtime {
             };
             let now = (timesync::wall_ns(sys::now_ns()) / 1_000_000_000) as u32;
             let slice = if len == 0 { &[][..] } else { data };
-            let ok = match self.store.push_bundle_chunk(self.fs.local_mut(), &mut data::AppWindow, app_name, title, offset as u32, slice, now) {
+            let result = if !appstore::valid_name(app_name) || app_name.len() > appstore::NEW_NAME {
+                Err("invalid bundle name")
+            } else if len == 0 && self.clear_app_permissions_for_change(app_name).is_err() {
+                self.store.abort_bundle_upload(app_name);
+                Err("could not save permission changes")
+            } else {
+                self.store.push_bundle_chunk(self.fs.local_mut(), &mut data::AppWindow, app_name, title, offset as u32, slice, now)
+            };
+            let ok = match result {
                 Ok(true) => {
-                    self.apps_changed();
+                    self.reap_named(app_name);
+                    self.finish_app_change(app_name, false);
                     log!("usb bundle-push installed /apps/{} ({} bytes)", app_name, offset);
                     true
                 }

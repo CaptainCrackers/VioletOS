@@ -3644,7 +3644,7 @@ impl Runtime {
             // app with the system capability (the agent, which takes installs from
             // the paired Mac and alone may write the staged program, and Settings)
             // gives them (checked above, policy.rs `sys_cap`).
-            Some(verb @ ("install" | "uninstall")) => self.sys_install(verb, &mut words),
+            Some(verb @ ("install" | "uninstall")) => self.sys_install(i, verb, &mut words),
             Some("install-app") => match self.sys_install_app(i, &mut words) {
                 Ok(()) => String::from("ok\n"),
                 Err(e) => err_line(e),
@@ -4101,9 +4101,12 @@ impl Runtime {
 
     #[inline(never)]
     pub(super) fn reap_named(&mut self, name: &str) {
-        let installed = super::appstore::app_path(name);
-        if let Some(n) = (0..MAX_APPS).find(|&n| self.started_from(n, &installed)) {
-            self.reap(n);
+        for n in self.processes_owned_by(name) {
+            // Reaping a parent can recursively free a helper slot, and the
+            // shell may reuse that slot. Check its identity again first.
+            if self.apps[n].as_ref().is_some_and(|app| app.owner == name) {
+                self.reap(n);
+            }
         }
     }
 
@@ -4113,8 +4116,47 @@ impl Runtime {
             self.forget_app(name);
         } else {
             self.forget_consent(name);
+            self.forget_update_source(name);
         }
         self.apps_changed();
+    }
+
+    /// Clear and durably save the old answers before publishing the new
+    /// executable. An interrupted update can lose consent, but cannot grant
+    /// an unrelated replacement access to the previous app's privileges.
+    pub(super) fn clear_app_permissions_for_change(&mut self, name: &str) -> Result<(), &'static str> {
+        if self.forget_consent(name) && super::data::sync(&mut self.fs) {
+            Ok(())
+        } else {
+            Err("could not save permission changes")
+        }
+    }
+
+    fn prepare_app_update(&mut self, name: &str, source: Option<&[u8; 32]>) -> Result<Option<super::manifest::AppUpdateConsent>, &'static str> {
+        let previous = source.map(|source| self.begin_app_update(name, source));
+        if let Err(error) = self.clear_app_permissions_for_change(name) {
+            if let Some(previous) = previous {
+                self.restore_app_update_answers(name, previous);
+            }
+            return Err(error);
+        }
+        Ok(previous)
+    }
+
+    fn complete_app_update(&mut self, name: &str, previous: Option<super::manifest::AppUpdateConsent>, installed: bool) {
+        match previous {
+            Some(previous) if installed => {
+                self.reap_named(name);
+                self.finish_app_update(name, previous);
+                if !super::data::sync(&mut self.fs) {
+                    crate::log!("policy: could not durably save updated permissions for {}", name);
+                }
+                self.apps_changed();
+            }
+            Some(previous) => self.failed_app_update(name, previous),
+            None if installed => self.finish_app_change(name, false),
+            None => {}
+        }
     }
 
     #[inline(never)]
@@ -4485,6 +4527,7 @@ impl Runtime {
         if blocked_name || (!has_store_entry && (has_image || image || self.book.reserved(name))) {
             return Err("a built-in app has that name");
         }
+        self.clear_app_permissions_for_change(name)?;
         self.reap_named(name);
         self.store.remove(self.fs.local_mut(), &mut super::data::AppWindow, name)?;
         self.finish_app_change(name, !(has_image || self.book.reserved(name)));
@@ -4492,8 +4535,16 @@ impl Runtime {
     }
 
     #[inline(never)]
-    fn sys_install(&mut self, verb: &str, words: &mut core::str::SplitWhitespace<'_>) -> String {
-        let Some(name) = words.next().filter(|n| super::appstore::valid_name(n)) else {
+    fn sys_install(&mut self, i: usize, verb: &str, words: &mut core::str::SplitWhitespace<'_>) -> String {
+        let first = words.next();
+        let source = if verb == "install" && first == Some(".source") {
+            if !self.is_trusted_installer(i) || self.apps[i].as_ref().is_none_or(|a| a.path != super::appstore::INSTALLER) {
+                return err_line("not allowed");
+            }
+            let Some(source) = words.next().and_then(super::appstore::parse_hex32) else { return err_line("invalid update source") };
+            Some(source)
+        } else { None };
+        let Some(name) = (if source.is_some() { words.next() } else { first }).filter(|n| super::appstore::valid_name(n)) else {
             return err_line(if verb == "install" { "usage: install NAME TITLE" } else { "usage: uninstall NAME" });
         };
         let title = join_words(words);
@@ -4507,9 +4558,11 @@ impl Runtime {
             if installed == super::appstore::INSTALLER || has_image || image || self.book.reserved(name) {
                 return String::from("error a built-in app has that name\n");
             }
-            self.store.install(self.fs.local_mut(), &mut super::data::AppWindow, name, &title, now).map(|(bytes, after_restart)| {
-                self.reap_named(name);
-                self.finish_app_change(name, false);
+            let previous = match self.prepare_app_update(name, source.as_ref()) { Ok(previous) => previous, Err(error) => return err_line(error) };
+            let result = self.store.install(self.fs.local_mut(), &mut super::data::AppWindow, name, &title, now);
+            if result.is_ok() && source.is_none() { self.reap_named(name); }
+            self.complete_app_update(name, previous, result.is_ok());
+            result.map(|(bytes, after_restart)| {
                 let mut out = String::from("ok ");
                 super::appstore::push_u64(&mut out, bytes as u64);
                 if after_restart {
@@ -4581,7 +4634,11 @@ impl Runtime {
                 self.store.push_bundle_chunk(self.fs.local_mut(), &mut super::data::AppWindow, name, &title, offset, &data, now)?;
                 Ok(())
             }
-            Some(".bundle-end") => {
+            Some(action @ (".bundle-end" | ".bundle-end-source")) => {
+                let source = if action == ".bundle-end-source" {
+                    if self.apps[i].as_ref().is_none_or(|a| a.path != super::STORE_APP) { return Err("not allowed"); }
+                    Some(words.next().and_then(super::appstore::parse_hex32).ok_or("invalid update source")?)
+                } else { None };
                 let (Some(name), Some(len_s), Some(digest)) = (words.next(), words.next(), words.next()) else {
                     return Err("bad arguments");
                 };
@@ -4590,14 +4647,20 @@ impl Runtime {
                 if !self.can_install_name(name) {
                     return Err("invalid app details");
                 }
-                self.store.push_bundle_finish_verified(self.fs.local_mut(), &mut super::data::AppWindow, name, total_len, expected, now)?;
-                self.reap_named(name);
-                self.finish_app_change(name, false);
-                Ok(())
+                let previous = self.prepare_app_update(name, source.as_ref())?;
+                let result = self.store.push_bundle_finish_verified(self.fs.local_mut(), &mut super::data::AppWindow, name, total_len, expected, now);
+                if result.is_ok() && source.is_none() { self.reap_named(name); }
+                self.complete_app_update(name, previous, result.is_ok());
+                result
             }
             _ => {
-                let replace = first == Some(".update");
-                let (Some(name), Some(digest)) = (if replace { words.next() } else { first }, words.next()) else {
+                let sourced = matches!(first, Some(".source-install" | ".source-update"));
+                let source = if sourced {
+                    if self.apps[i].as_ref().is_none_or(|a| a.path != super::STORE_APP) { return Err("not allowed"); }
+                    Some(words.next().and_then(super::appstore::parse_hex32).ok_or("invalid update source")?)
+                } else { None };
+                let replace = matches!(first, Some(".update" | ".source-update"));
+                let (Some(name), Some(digest)) = (if replace || sourced { words.next() } else { first }, words.next()) else {
                     return Err("missing download details");
                 };
                 let title = join_words(words);
@@ -4605,20 +4668,26 @@ impl Runtime {
                 if invalid_title(&title) {
                     return Err("invalid app details");
                 }
-                let changed = if replace {
-                    self.store.update_app(self.fs.local_mut(), &mut super::data::AppWindow, name, &title, digest, now)?
+                // A plain installer can add apps, but cannot replace one.
+                // Do not revoke another app's grants on a rejected add/retry.
+                let occupied = self.store.entries.iter().any(|e| e.name == name)
+                    || self.fs.stat(&super::appstore::app_path(name)).is_some();
+                let previous = if !replace && occupied {
+                    None
                 } else {
-                    self.store.add_app(self.fs.local_mut(), &mut super::data::AppWindow, name, &title, digest, now)?
+                    self.prepare_app_update(name, source.as_ref())?
                 };
-                if changed {
-                    if replace {
-                        self.reap_named(name);
-                    }
-                    self.finish_app_change(name, false);
-                } else if !replace {
+                let result = if replace {
+                    self.store.update_app(self.fs.local_mut(), &mut super::data::AppWindow, name, &title, digest, now)
+                } else {
+                    self.store.add_app(self.fs.local_mut(), &mut super::data::AppWindow, name, &title, digest, now)
+                };
+                if replace && source.is_none() && result == Ok(true) { self.reap_named(name); }
+                self.complete_app_update(name, previous, result == Ok(true) || (replace && source.is_some() && result == Ok(false)));
+                if result == Ok(false) && !replace && source.is_none() {
                     self.apps_changed();
                 }
-                Ok(())
+                result.map(|_| ())
             }
         }
     }

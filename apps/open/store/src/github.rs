@@ -77,6 +77,7 @@ pub struct ReleaseAsset {
     pub url: String,
     pub size: u64,
     pub kind: AssetKind,
+    pub sha256: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -915,6 +916,13 @@ pub fn pick_release_asset(
             if name.is_empty() || !valid_download_url(url) || size == 0 {
                 continue;
             }
+            let sha256 = match a.get("digest").and_then(|v| v.as_str()) {
+                Some(digest) => match digest.strip_prefix("sha256:") {
+                    Some(hex) if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) => Some(hex.to_ascii_lowercase()),
+                    _ => continue,
+                },
+                None => None,
+            };
             let lower = name.to_ascii_lowercase();
             let kind = if lower.ends_with(".vbdl") {
                 if size > MAX_BUNDLE_BYTES as u64 {
@@ -966,6 +974,7 @@ pub fn pick_release_asset(
                         url: url.to_string(),
                         size,
                         kind,
+                        sha256,
                     },
                 ));
             }
@@ -1274,12 +1283,15 @@ fn read_chunk_exact_or_eof<R: Read>(reader: &mut R, buf: &mut Vec<u8>, cap: usiz
 }
 
 /// Stream a `.vbdl` release archive directly through `APPSTORE` chunk commands, keeping at most
-/// one 64 KiB chunk buffer in memory and verifying the full-stream SHA-256 at `.bundle-end`.
+/// one 64 KiB chunk buffer in memory and verifying the full-stream SHA-256 at `.bundle-end-source`.
 fn stream_vbdl_with_ops<R: Read>(
     reader: &mut R,
     content_length: Option<u64>,
     pkg_id: &str,
     title: &str,
+    source: &str,
+    expected_digest: Option<&str>,
+    verify_source: &mut impl FnMut() -> Result<(), String>,
     write_chunk: &mut impl FnMut(&[u8]) -> Result<(), String>,
     sys_cmd: &mut impl FnMut(&str) -> String,
     progress: &impl Fn(InstallStage),
@@ -1350,13 +1362,50 @@ fn stream_vbdl_with_ops<R: Read>(
         progress(InstallStage::Installing);
     }
     let sha256 = hasher.finish_hex();
-    let reply = sys_cmd(&format!("install-app .bundle-end {pkg_id} {offset} {sha256}"));
+    if expected_digest.is_some_and(|expected| expected != sha256) {
+        let _ = sys_cmd(&format!("install-app .bundle-abort {pkg_id}"));
+        return Err("Release bundle digest does not match GitHub metadata".into());
+    }
+    if let Err(error) = verify_source() {
+        let _ = sys_cmd(&format!("install-app .bundle-abort {pkg_id}"));
+        return Err(error);
+    }
+    let reply = sys_cmd(&format!("install-app .bundle-end-source {source} {pkg_id} {offset} {sha256}"));
     if reply.trim() == "ok" {
         Ok(())
     } else {
         let _ = sys_cmd(&format!("install-app .bundle-abort {pkg_id}"));
         Err(format_install_error(&reply))
     }
+}
+
+fn repository_update_source(repo: &str, body: &[u8]) -> Option<String> {
+    let root = json::parse(body).ok()?;
+    if !root.get("full_name")?.as_str()?.eq_ignore_ascii_case(repo) {
+        return None;
+    }
+    let id = root.get("id")?.as_u64()?;
+    let owner = root.get("owner")?.get("id")?.as_u64()?;
+    if id == 0 || owner == 0 { return None; }
+    Some(sha256_hex(format!("violet-install-source:github:v1:{owner}:{id}").as_bytes()))
+}
+
+fn github_update_source(repo: &str) -> Result<String, String> {
+    let response = http_get_follow(
+        &format!("https://api.github.com/repos/{repo}"),
+        &[("User-Agent", "VioletOS"), ("Accept", "application/vnd.github+json")],
+    )?;
+    if response.status != 200 {
+        return Err(format!("Could not verify repository identity (HTTP {})", response.status));
+    }
+    repository_update_source(repo, &response.body).ok_or_else(|| "Could not verify repository identity".into())
+}
+
+fn confirm_update_source(repo: &str, expected: &str) -> Result<(), String> {
+    if github_update_source(repo)? != expected {
+        return Err("Repository or publisher identity changed during download".into());
+    }
+    Ok(())
 }
 
 fn install_or_update_from_github(
@@ -1390,6 +1439,12 @@ fn install_or_update_from_github(
         .unwrap_or_else(|| derive_title(repo_name, &pkg_id));
 
     progress(InstallStage::Checking);
+    // The repository and publisher account IDs survive renames but prevent a
+    // repository recreated at the same URL from inheriting old permissions.
+    let source = match github_update_source(&repo) {
+        Ok(source) => source,
+        Err(message) => return InstallOutcome::Error { key: key.to_string(), message },
+    };
     let rel_url = format!("https://api.github.com/repos/{repo}/releases?per_page=3");
     let resp = match http_get_follow(
         &rel_url,
@@ -1463,6 +1518,9 @@ fn install_or_update_from_github(
                 content_len,
                 &pkg_id,
                 &default_title,
+                &source,
+                asset.sha256.as_deref(),
+                &mut || confirm_update_source(&repo, &source),
                 &mut |chunk| {
                     fs::write(BUNDLE_CHUNK_FILE, chunk)
                         .map_err(|e| format!("Chunk staging failed: {e}"))
@@ -1511,6 +1569,9 @@ fn install_or_update_from_github(
                     message: why.into(),
                 };
             }
+            if asset.sha256.as_ref().is_some_and(|expected| *expected != sha256_hex(&bin_resp.body)) {
+                return InstallOutcome::Error { key: key.to_string(), message: "Release digest does not match GitHub metadata".into() };
+            }
             (bin_resp.body, default_title)
         }
         Ok(None) => match try_python_fallback(&repo, preferred_branch, &default_title, &progress) {
@@ -1545,6 +1606,10 @@ fn install_or_update_from_github(
         };
     }
 
+    if let Err(message) = confirm_update_source(&repo, &source) {
+        return InstallOutcome::Error { key: key.to_string(), message };
+    }
+
     let sha256 = sha256_hex(&payload);
     let staged_path = format!("/tmp/get-{sha256}");
     if let Err(e) = fs::write(&staged_path, &payload) {
@@ -1556,9 +1621,9 @@ fn install_or_update_from_github(
     }
 
     let cmd = if replace {
-        format!("install-app .update {pkg_id} {sha256} {title}")
+        format!("install-app .source-update {source} {pkg_id} {sha256} {title}")
     } else {
-        format!("install-app {pkg_id} {sha256} {title}")
+        format!("install-app .source-install {source} {pkg_id} {sha256} {title}")
     };
     let result = violet::sys(&cmd);
     let _ = fs::remove_file(&staged_path);
@@ -1696,6 +1761,20 @@ pub fn spawn_uninstall(tx: Sender<WorkerMsg>, key: String, pkg_id: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_source_is_bound_to_the_repository_and_owner_ids() {
+        let original = br#"{"full_name":"sam/notes","id":123,"owner":{"id":456}}"#;
+        let renamed = br#"{"full_name":"sam/new-notes","id":123,"owner":{"id":456}}"#;
+        let recreated = br#"{"full_name":"sam/notes","id":124,"owner":{"id":456}}"#;
+        let transferred = br#"{"full_name":"sam/notes","id":123,"owner":{"id":457}}"#;
+        let source = repository_update_source("sam/notes", original).unwrap();
+        assert_eq!(repository_update_source("sam/new-notes", renamed).unwrap(), source);
+        assert_ne!(repository_update_source("sam/notes", recreated).unwrap(), source);
+        assert_ne!(repository_update_source("sam/notes", transferred).unwrap(), source);
+        assert!(repository_update_source("other/notes", original).is_none());
+        assert!(repository_update_source("sam/notes", br#"{"full_name":"sam/notes","id":123}"#).is_none());
+    }
 
     fn fake_elf(class: u8, machine: u16, extra: &[u8]) -> Vec<u8> {
         let mut buf = vec![0u8; 64 + extra.len()];
@@ -2012,6 +2091,7 @@ mod tests {
 
         let bundle = make_vbdl_header_blob(BUNDLE_CHUNK_BYTES + 123);
         let expected_sha = sha256_hex(&bundle);
+        let source = sha256_hex(b"example GitHub source");
         assert!(verify_vbdl_header(&bundle).is_ok());
 
         let mut staged = Vec::new();
@@ -2023,6 +2103,9 @@ mod tests {
             Some(bundle.len() as u64),
             "ladybird",
             "Browser",
+            &source,
+            Some(&expected_sha),
+            &mut || Ok(()),
             &mut |chunk| {
                 staged.extend_from_slice(chunk);
                 Ok(())
@@ -2040,10 +2123,28 @@ mod tests {
             vec![
                 "install-app .bundle-chunk ladybird 0 Browser".to_string(),
                 format!("install-app .bundle-chunk ladybird {BUNDLE_CHUNK_BYTES} Browser"),
-                format!("install-app .bundle-end ladybird {} {expected_sha}", bundle.len()),
+                format!("install-app .bundle-end-source {source} ladybird {} {expected_sha}", bundle.len()),
             ]
         );
         assert_eq!(*stages.borrow(), vec![InstallStage::Installing]);
+
+        // A changed publisher identity or asset digest must abort before the
+        // trusted source-aware commit command can be issued.
+        for (digest, source_ok) in [(Some("0".repeat(64)), true), (Some(expected_sha.clone()), false)] {
+            let mut cursor = std::io::Cursor::new(&bundle);
+            let mut rejected = Vec::new();
+            let result = stream_vbdl_with_ops(
+                &mut cursor, Some(bundle.len() as u64), "ladybird", "Browser", &source,
+                digest.as_deref(),
+                &mut || if source_ok { Ok(()) } else { Err("publisher changed".into()) },
+                &mut |_| Ok(()),
+                &mut |cmd| { rejected.push(cmd.to_string()); "ok\n".into() },
+                &|_| {},
+            );
+            assert!(result.is_err());
+            assert_eq!(rejected.last().map(String::as_str), Some("install-app .bundle-abort ladybird"));
+            assert!(!rejected.iter().any(|cmd| cmd.contains(".bundle-end-source")));
+        }
 
         // Truncated download relative to header triggers .bundle-abort.
         let mut truncated = std::io::Cursor::new(&bundle[..BUNDLE_CHUNK_BYTES + 10]);
@@ -2053,6 +2154,9 @@ mod tests {
             None,
             "ladybird",
             "Browser",
+            &source,
+            None,
+            &mut || Ok(()),
             &mut |_| Ok(()),
             &mut |cmd| {
                 abort_cmds.push(cmd.to_string());
@@ -2072,6 +2176,9 @@ mod tests {
             None,
             "ladybird",
             "Browser",
+            &source,
+            None,
+            &mut || Ok(()),
             &mut |_| Ok(()),
             &mut |cmd| {
                 bad_cmds.push(cmd.to_string());
