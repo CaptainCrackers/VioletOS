@@ -755,6 +755,7 @@ pub struct Display {
     /// Storage credential gate acknowledged; only a real Display unlock opens it.
     vault_ready: bool,
     vault_lock_confirmed: bool,
+    vault_recovery_pending: bool,
     /// The overlay as last switched to (drawn and armed), and whether it
     /// must be drawn again.
     shown: Mode,
@@ -886,6 +887,7 @@ impl Display {
             started: false,
             vault_ready: false,
             vault_lock_confirmed: false,
+            vault_recovery_pending: false,
             shown: Mode::App,
             dirty: true,
             clear: false,
@@ -1433,6 +1435,10 @@ impl Display {
         if self.ui.pass.busy() {
             at(CHECKING_MS);
         }
+        if self.vault_recovery_pending && ((!self.vault_lock_confirmed && (self.ui.pass.locked || self.off))
+            || self.can_recover_credential_vault()) {
+            at(100);
+        }
         if self.snapshot.state != SnapshotState::Idle {
             at(self.snapshot.until.saturating_sub(now).div_ceil(1_000_000).max(1) as u32);
         }
@@ -1527,6 +1533,7 @@ impl Display {
         self.disk = info.is_some();
         self.vault_ready = info.as_ref().is_some_and(|i| i.state==State::Open && !i.pin_set);
         self.vault_lock_confirmed = false;
+        self.vault_recovery_pending = false;
         self.ui.pass.boot(info, now);
     }
 
@@ -2027,6 +2034,7 @@ impl Display {
         if vault.opened_credential && !self.ui.pass.locked {
             self.vault_ready=true;
             self.vault_lock_confirmed=false;
+            self.vault_recovery_pending=false;
         }
         if acts != 0 && self.ui.pass.note == "WRONG PASSCODE" {
             self.events |= EV_WRONG;
@@ -2295,22 +2303,37 @@ impl Display {
     /// After every request: overlays coming and going (covering the client
     /// or giving its rows back), an answered prompt, and the drawing.
     /// Lock acknowledgement travels on Display's independent Storage key window.
-    fn close_credential_vault(&mut self, hw:&mut impl Board) {
-        self.vault_ready=false;
-        if self.vault_lock_confirmed {return;}
-        self.vault_lock_confirmed=credential_lock(hw);
+    fn close_credential_vault(&mut self, hw: &mut impl Board) {
+        self.vault_ready = false;
+        if !self.disk { return; }
+        self.vault_recovery_pending = true;
+        if !self.vault_lock_confirmed {
+            self.vault_lock_confirmed = credential_lock(hw);
+        }
     }
-    fn sync_credential_vault(&mut self, hw:&mut impl Board) {
+
+    fn can_recover_credential_vault(&self) -> bool {
+        self.vault_recovery_pending && self.focused && !self.off
+            && self.ui.pass.opened && !self.ui.pass.locked && !self.ui.pass.is_set()
+    }
+
+    fn sync_credential_vault(&mut self, hw: &mut impl Board) {
         if self.ui.pass.locked || self.off {
             self.close_credential_vault(hw);
-        } else if self.focused && self.ui.pass.opened && !self.ui.pass.is_set()
-            && !self.vault_ready && self.vault_lock_confirmed {
+        } else if self.can_recover_credential_vault() {
             // In a no-passcode setup Display independently reauthenticates
-            // the volume when the screen wakes. PIN/biometric unlocks do not
-            // take this path: only the actual PIN key-block call opens it.
-            self.vault_lock_confirmed=false;
-            self.vault_ready=key_call(hw,vfsproto::UNLOCK,&[0;vfsproto::ENTROPY])
-                .is_some_and(|i|i.state==State::Open && !i.pin_set);
+            // Storage on wake. Retry a failed lock first and retain pending
+            // recovery until Storage acknowledges the unlock. PIN unlocks
+            // still require the actual authenticated key-block operation.
+            if !self.vault_lock_confirmed {
+                self.vault_lock_confirmed = credential_lock(hw);
+            }
+            if self.vault_lock_confirmed && key_call(hw, vfsproto::UNLOCK, &[0; vfsproto::ENTROPY])
+                .is_some_and(|i| i.state == State::Open && !i.pin_set) {
+                self.vault_ready = true;
+                self.vault_lock_confirmed = false;
+                self.vault_recovery_pending = false;
+            }
         }
     }
 
