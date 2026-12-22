@@ -2,13 +2,13 @@
  * VioletOS seL4 CapDL specification — target: moto-g-play-2024-fogona
  * Generated directly from C sources by tools/cap_verify/capdl.py.
  * Source SHA-256 provenance:
- *   platform/sel4/include/tasks.h: 02a315515b9c88e6
- *   platform/sel4/include/timekeeper.h: 8369b41b44bf00f5
+ *   platform/sel4/include/tasks.h: 6c7ce9960e3d69f2
+ *   platform/sel4/include/timekeeper.h: 36847a601cd3bd6f
  *   system/supervisor/supervisor.c: 79ef25f634150f78
- *   system/supervisor/timekeeper_thread.h: ec3d9f2eabcb95e9
+ *   system/supervisor/timekeeper_thread.h: 50b142da52c16ef3
  *   targets/moto-g-play-2024/fogona_supervisor.h: a08e92311c5a6228
- *   targets/moto-g-play-2024/gpu_handoff.h: eb3dfb62bc707d4d
- *   targets/moto-g-play-2024/wlan/memory.h: cacbf63e1a7f04f9
+ *   targets/moto-g-play-2024/gpu_handoff.h: 9b0e1ae82f28d33d
+ *   targets/moto-g-play-2024/wlan/memory.h: d25d8be39e09a2c1
  * Active Fogona features: FOGONA_DAILY_AUDIO, FOGONA_FP_SERVICE, FOGONA_GPU, FOGONA_WLAN_LOADER
  */
 

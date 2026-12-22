@@ -16,6 +16,7 @@ import re
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # run as a file: the imports below start at the repository
 
@@ -435,6 +436,18 @@ class TestCapDLExportAndCLI(unittest.TestCase):
         # Committed fogona.cdl must stay in sync with real sources
         self.assertTrue(COMMITTED_CDL.is_file(), "tools/cap_verify/fogona.cdl missing")
         self.assertEqual(COMMITTED_CDL.read_text(encoding="utf-8"), cdl)
+
+    def test_source_hashes_do_not_depend_on_line_endings(self) -> None:
+        cfg = FogonaConfig.full()
+        want = extract_fogona_graph(REPO_ROOT, cfg)
+        read = Path.read_bytes
+
+        def crlf(path: Path) -> bytes:
+            return read(path).replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+
+        with mock.patch.object(Path, "read_bytes", crlf):
+            got = extract_fogona_graph(REPO_ROOT, cfg)
+        self.assertEqual(export_capdl(got), export_capdl(want))
 
     def test_cli_json_and_exit_codes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -1123,7 +1123,8 @@ class FogonaExtractor:
         all_raw_defs: Dict[str, str] = {}
         pp_pairs: List[Tuple[str, str]] = []
         for key, path in ordered:
-            raw = path.read_bytes()
+            # As git stores it, so a CRLF checkout records the same hashes.
+            raw = path.read_bytes().replace(b"\r\n", b"\n")
             rel = self._rel_label(path)
             digest = hashlib.sha256(raw).hexdigest()
             self.source_hashes[rel] = digest
