@@ -20,6 +20,7 @@ import struct
 import subprocess
 import sys
 import time
+import traceback
 
 ROOT = Path(__file__).resolve().parents[2]
 CACHE = Path(__file__).resolve().parent / "target/emulator-cache"
@@ -453,6 +454,11 @@ def view(emulator: Emulator, live_audio: bool = False):
                 last_refresh = now
             root.after(33, update)
         except (OSError, RuntimeError):
+            # Preserve the cause across restarts (guest.log is replaced at boot).
+            with (emulator.work / "viewer-crash.log").open("a", encoding="utf-8") as log:
+                log.write(f"\n{time.strftime('%Y-%m-%d %H:%M:%S')} QEMU exit={emulator.process.poll()}\n")
+                traceback.print_exc(file=log)
+            traceback.print_exc()
             root.destroy()
 
     def press(event):
