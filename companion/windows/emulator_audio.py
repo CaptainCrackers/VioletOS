@@ -156,6 +156,7 @@ class HostAudio:
 
         self.sd = sd
         self.ring = ring
+        self.muted = False
         self.input = None
         self.echo = None
         self.error = None
@@ -221,7 +222,7 @@ class HostAudio:
     def update(self):
         if self.error:
             raise self.error
-        wanted = self.ring.wants_mic()
+        wanted = self.ring.wants_mic() and not self.muted
         if wanted and self.input is None:
             self.echo = EchoCanceller()
             self.input = self.sd.RawInputStream(

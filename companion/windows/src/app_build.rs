@@ -47,15 +47,47 @@ pub(crate) fn request(text: &str) -> Option<&str> {
             }
         }
     }
+    // Only an explicit app object triggers installation. Adjectives before
+    // the noun are allowed, but phrases about apps (guides, lists, ideas)
+    // remain ordinary conversation. Require the noun before any separator.
     for verb in ["build ", "create ", "make "] {
         if let Some(rest) = lower.strip_prefix(verb) {
             let rest = rest.strip_prefix("me ").unwrap_or(rest);
-            if (rest.starts_with("a ") || rest.starts_with("an "))
-                && rest
-                    .split_whitespace()
-                    .any(|word| word.trim_matches(|c: char| !c.is_ascii_alphabetic()) == "app")
-            {
-                return Some(text[verb.len()..].trim_start_matches("me "));
+            let article = rest.strip_prefix("a ").or_else(|| rest.strip_prefix("an "));
+            if let Some(object) = article {
+                let words: Vec<_> = object.split_whitespace().take(6).collect();
+                let app_at = words
+                    .iter()
+                    .position(|word| word.trim_end_matches([':', ',', '.', '-']) == "app");
+                if let Some(index) = app_at {
+                    let qualifiers = &words[..index];
+                    // A short app name/type is fine; a preposition or a request
+                    // for an explanation/list is not an app object.
+                    if !qualifiers.iter().any(|word| {
+                        matches!(
+                            *word,
+                            "list"
+                                | "guide"
+                                | "plan"
+                                | "summary"
+                                | "review"
+                                | "comparison"
+                                | "description"
+                                | "proposal"
+                                | "tutorial"
+                                | "article"
+                                | "of"
+                                | "to"
+                                | "about"
+                                | "for"
+                                | "on"
+                                | "how"
+                                | "and"
+                        )
+                    }) {
+                        return Some(text[verb.len()..].trim_start_matches("me "));
+                    }
+                }
             }
         }
     }
@@ -183,6 +215,9 @@ mod tests {
         assert_eq!(request("Build an application for me"), None);
         assert_eq!(request("How can I build an app?"), None);
         assert_eq!(request("build an app"), Some(""));
+        assert_eq!(request("Make a list of app recommendations"), None);
+        assert_eq!(request("Create a guide to app development"), None);
+        assert_eq!(request("Build a plan for an app"), None);
         assert_eq!(
             request("Violet, please build a timer app"),
             Some("a timer app")

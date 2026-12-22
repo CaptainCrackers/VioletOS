@@ -169,6 +169,165 @@ pub fn install_python(client: &mut Client, hello: &Value, cancel: &AtomicBool) -
     transfer(client, "python", "Python", &data, cancel)
 }
 
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
+const CHUNK: usize = 14 * 1024;
+
+struct Transfer<'a> {
+    name: String,
+    request: String,
+    data: std::borrow::Cow<'a, [u8]>,
+    offset: usize,
+    started: Instant,
+    next_relay_chunk: Instant,
+    sent_end: bool,
+}
+impl<'a> Transfer<'a> {
+    fn start(
+        client: &mut Client,
+        name: &str,
+        title: &str,
+        data: std::borrow::Cow<'a, [u8]>,
+    ) -> Result<Self> {
+        let request = secure::hex(&secure::random::<16>());
+        client.send(&json!({"t":"install","name":name,"title":title,"request":request,"size":data.len(),"bytes":data.len(),"sha256":secure::hex(&secure::sha256(&[&data])),"encoding":"none"}))?;
+        let started = Instant::now();
+        Ok(Self {
+            name: name.into(),
+            request,
+            data,
+            offset: 0,
+            started,
+            next_relay_chunk: started,
+            sent_end: false,
+        })
+    }
+
+    /// Make bounded progress without consuming any inbound events. Direct
+    /// transport already controls its window; pace the unacknowledged relay.
+    fn advance(&mut self, client: &mut Client) -> Result<()> {
+        if !client.ready() {
+            return Err(
+                "Phone disconnected during installation; recheck installed apps before retrying."
+                    .into(),
+            );
+        }
+        if self.started.elapsed() >= TRANSFER_TIMEOUT {
+            return Err("Install timed out. Recheck installed apps before retrying.".into());
+        }
+        if self.sent_end {
+            return Ok(());
+        }
+        for _ in 0..4 {
+            if client.queued() >= 8
+                || (!client.direct_ready() && Instant::now() < self.next_relay_chunk)
+            {
+                break;
+            }
+            if self.offset == self.data.len() {
+                client.send(&json!({"t":"install_end"}))?;
+                self.sent_end = true;
+                break;
+            }
+            let end = (self.offset + CHUNK).min(self.data.len());
+            let chunk = &self.data[self.offset..end];
+            let mut record = Vec::with_capacity(chunk.len() + 5);
+            record.push(0x30);
+            record.extend_from_slice(&(self.offset as u32).to_le_bytes());
+            record.extend_from_slice(chunk);
+            client.send_record(&record)?;
+            self.offset = end;
+            if !client.direct_ready() {
+                self.next_relay_chunk =
+                    Instant::now() + Duration::from_secs_f64(chunk.len() as f64 / (256.0 * 1024.0));
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn receipt(&self, packet: &Value) -> Option<Result<Value>> {
+        if packet["t"] != "installed"
+            || packet["request"] != self.request
+            || packet["name"] != self.name
+        {
+            return None;
+        }
+        Some(if packet["ok"] == true {
+            Ok(packet.clone())
+        } else {
+            Err(format!(
+                "Phone refused installation: {}",
+                packet["error"].as_str().unwrap_or("unknown error")
+            )
+            .into())
+        })
+    }
+}
+
+/// A conversation-driven installation remains in the service event loop.
+/// Runtime provisioning and app installation use separate correlated receipts.
+pub(crate) struct LiveInstall {
+    transfer: Transfer<'static>,
+    app: Option<(String, String, Vec<u8>)>,
+    restart: bool,
+}
+impl LiveInstall {
+    pub(crate) fn start(
+        client: &mut Client,
+        hello: &Value,
+        name: String,
+        title: String,
+        data: Vec<u8>,
+    ) -> Result<Self> {
+        let requirements = inspect_app(&name, &title, &data, hello)?;
+        if requirements.python
+            && (hello["python"] != true || (requirements.https && hello["python_https"] != true))
+        {
+            let arch = hello["arch"]
+                .as_str()
+                .ok_or("Phone did not report its architecture")?;
+            let runtime = runtime_package::load(arch)?;
+            let transfer = Transfer::start(client, "python", "Python", runtime.into())?;
+            Ok(Self {
+                transfer,
+                app: Some((name, title, data)),
+                restart: false,
+            })
+        } else {
+            let transfer = Transfer::start(client, &name, &title, data.into())?;
+            Ok(Self {
+                transfer,
+                app: None,
+                restart: false,
+            })
+        }
+    }
+    pub(crate) fn advance(&mut self, client: &mut Client) -> Result<()> {
+        self.transfer.advance(client)
+    }
+    pub(crate) fn receipt(&mut self, client: &mut Client, packet: &Value) -> Option<Result<Value>> {
+        let mut receipt = match self.transfer.receipt(packet)? {
+            Ok(value) => value,
+            Err(error) => return Some(Err(error)),
+        };
+        if let Some((name, title, package)) = self.app.take() {
+            self.restart = receipt["restart"] == true;
+            match Transfer::start(client, &name, &title, package.into()) {
+                Ok(transfer) => {
+                    self.transfer = transfer;
+                    None
+                }
+                Err(error) => Some(Err(error)),
+            }
+        } else {
+            if self.restart {
+                receipt["restart"] = json!(true);
+            }
+            Some(Ok(receipt))
+        }
+    }
+}
+
 fn transfer(
     client: &mut Client,
     name: &str,
@@ -176,95 +335,19 @@ fn transfer(
     data: &[u8],
     cancel: &AtomicBool,
 ) -> Result<Value> {
-    let request = secure::hex(&secure::random::<16>());
-    client.send(&json!({"t":"install","name":name,"title":title,"request":request,"size":data.len(),"bytes":data.len(),"sha256":secure::hex(&secure::sha256(&[data])),"encoding":"none"}))?;
-    let started = Instant::now();
-    let mut next_relay_chunk = started;
-    for (index, chunk) in data.chunks(14 * 1024).enumerate() {
-        // A relay can accept TCP bytes far faster than a guest can drain its
-        // small socket ring. Pace the unacknowledged relay path; authenticated
-        // direct UDP already has its own bounded window and acknowledgements.
-        while !client.direct_ready() && Instant::now() < next_relay_chunk {
-            let wait = next_relay_chunk
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_millis(100));
-            if let Some(receipt) = poll_install(client, started, cancel, name, &request, wait)? {
-                return Ok(receipt);
-            }
-        }
-        while client.queued() >= 8 {
-            if let Some(receipt) = poll_install(
-                client,
-                started,
-                cancel,
-                name,
-                &request,
-                Duration::from_millis(100),
-            )? {
-                return Ok(receipt);
-            }
-        }
-        if let Some(receipt) =
-            poll_install(client, started, cancel, name, &request, Duration::ZERO)?
-        {
-            return Ok(receipt);
-        }
-        let mut record = vec![0x30];
-        record.extend_from_slice(&((index * 14 * 1024) as u32).to_le_bytes());
-        record.extend_from_slice(chunk);
-        client.send_record(&record)?;
-        if !client.direct_ready() {
-            next_relay_chunk =
-                Instant::now() + Duration::from_secs_f64(chunk.len() as f64 / (256.0 * 1024.0));
-        }
-    }
-    client.send(&json!({"t":"install_end"}))?;
+    let mut transfer = Transfer::start(client, name, title, data.into())?;
     loop {
-        if let Some(receipt) = poll_install(
-            client,
-            started,
-            cancel,
-            name,
-            &request,
-            Duration::from_millis(200),
-        )? {
-            return Ok(receipt);
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Install cancelled. Recheck installed apps before retrying.".into());
+        }
+        transfer.advance(client)?;
+        match client.poll(Duration::from_millis(if transfer.sent_end { 100 } else { 15 }))? {
+            Event::Disconnected => return Err("Phone disconnected during installation; outcome is uncertain. Recheck installed apps before retrying.".into()),
+            Event::Json(packet) => { if let Some(receipt) = transfer.receipt(&packet) { return receipt; } }
+            _ => {}
         }
     }
 }
-
-fn poll_install(
-    client: &mut Client,
-    started: Instant,
-    cancel: &AtomicBool,
-    name: &str,
-    request: &str,
-    timeout: Duration,
-) -> Result<Option<Value>> {
-    if cancel.load(Ordering::Relaxed) || started.elapsed() >= Duration::from_secs(600) {
-        return Err(
-            "Install cancelled or timed out. Recheck installed apps before retrying.".into(),
-        );
-    }
-    let event = client.poll(timeout)?;
-    if !client.ready() || matches!(event, Event::Disconnected) {
-        return Err("Phone disconnected during installation; outcome is uncertain. Recheck installed apps before retrying.".into());
-    }
-    if let Event::Json(packet) = event {
-        if packet["t"] == "installed" && packet["request"] == request && packet["name"] == name {
-            if packet["ok"] == true {
-                return Ok(Some(packet));
-            }
-            return Err(format!(
-                "Phone refused installation: {}",
-                packet["error"].as_str().unwrap_or("unknown error")
-            )
-            .into());
-        }
-    }
-    Ok(None)
-}
-
 /// Retrieve the inventory through the same authenticated session used for app transfers.
 pub fn inventory(client: &mut Client, cancel: &AtomicBool) -> Result<Value> {
     client.send(&json!({"t":"apps"}))?;

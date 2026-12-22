@@ -111,6 +111,7 @@ struct Capture {
     silence: usize,
     voiced: usize,
     last_audio: Option<Instant>,
+    level: u8,
 }
 
 impl Capture {
@@ -128,9 +129,17 @@ impl Capture {
                 } else {
                     body
                 };
-                let voiced = samples
+                let peak = samples
                     .chunks_exact(2)
-                    .any(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs() > 250);
+                    .map(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs())
+                    .max()
+                    .unwrap_or(0);
+                let voiced = peak > 250;
+                self.level = if voiced {
+                    ((u32::from(peak) * 10 / 12000).clamp(1, 10)) as u8
+                } else {
+                    0
+                };
                 if voiced {
                     if self.voiced == 0 {
                         self.pcm.append(&mut self.pre_roll);
@@ -158,6 +167,7 @@ impl Capture {
             0x23 if body.len() == 4 => {
                 let count = u32::from_le_bytes(body.try_into().ok()?) as usize;
                 self.silence = self.silence.saturating_add(count);
+                self.level = 0;
                 if count >= PRE_ROLL_BYTES / 2 {
                     self.pre_roll.clear();
                 }
@@ -182,6 +192,7 @@ impl Capture {
         self.voiced = 0;
         self.last_audio = None;
         self.pre_roll.clear();
+        self.level = 0;
         (voiced >= SAMPLE_RATE / 10).then_some(pcm)
     }
 }
@@ -415,6 +426,30 @@ impl Drop for Engine {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoicePhase {
+    Disabled,
+    Ready,
+    Listening,
+    Capturing,
+    Recognizing,
+    Thinking,
+    Speaking,
+    Interrupted,
+    Dictating,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VoiceStatus {
+    pub phase: VoicePhase,
+    pub level: u8,
+}
+impl VoiceStatus {
+    pub const DISABLED: Self = Self {
+        phase: VoicePhase::Disabled,
+        level: 0,
+    };
+}
 pub enum Update {
     Transcript { text: String, interrupted: bool },
     Resumed,
@@ -499,6 +534,39 @@ impl Voice {
         self.reset();
         self.listening = listening;
         self.speech_mulaw = speech_mulaw;
+    }
+    pub fn status(&self) -> VoiceStatus {
+        let phase = if self.dictation.is_some() {
+            VoicePhase::Dictating
+        } else if self.paused {
+            VoicePhase::Interrupted
+        } else if self.capture_pending() {
+            VoicePhase::Recognizing
+        } else if self.capture.voiced > 0 {
+            VoicePhase::Capturing
+        } else if self.playback_started
+            || !self.speech.is_empty()
+            || self.waiting.is_some()
+            || self.pending == Some(Operation::Synthesize)
+        {
+            VoicePhase::Speaking
+        } else if self.voice_id.is_some() {
+            VoicePhase::Thinking
+        } else if self.listening {
+            VoicePhase::Listening
+        } else {
+            VoicePhase::Ready
+        };
+        let level = if self
+            .capture
+            .last_audio
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(180))
+        {
+            self.capture.level
+        } else {
+            0
+        };
+        VoiceStatus { phase, level }
     }
     pub fn blocks_dispatch(&self) -> bool {
         self.dictation.is_some()

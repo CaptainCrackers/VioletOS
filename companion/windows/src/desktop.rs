@@ -1,4 +1,6 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+mod desktop_community;
+mod desktop_frame;
 mod desktop_missions;
 use eframe::egui;
 use egui::{Color32, RichText, Vec2};
@@ -174,6 +176,7 @@ enum Page {
     Connection,
     Phone,
     Missions,
+    Community,
     Chat,
     History,
     Apps,
@@ -217,10 +220,12 @@ enum Update {
     History(Vec<Turn>),
     Partial(String, String),
     BuildProgress(String, service::BuildStage),
+    Voice(violet_windows_companion::voice::VoiceStatus),
     Archives(Vec<ArchiveSummary>),
     Archived(ArchivedConversation),
     ArchiveError(String),
     Apps(Value),
+    PackageProgress(bool),
     BuiltPackage(PathBuf),
     Models(Vec<String>),
     Done(std::result::Result<(), String>),
@@ -229,9 +234,10 @@ enum Update {
 struct EmbeddedPhone {
     directory: PathBuf,
     texture: Option<egui::TextureHandle>,
-    frame_time: Option<std::time::SystemTime>,
+    reader: Option<desktop_frame::FrameReader>,
     pressed: bool,
     audio: bool,
+    muted: bool,
     error: Option<String>,
 }
 
@@ -240,9 +246,10 @@ impl EmbeddedPhone {
         Self {
             directory,
             texture: None,
-            frame_time: None,
+            reader: None,
             pressed: false,
             audio: false,
+            muted: false,
             error: None,
         }
     }
@@ -272,23 +279,23 @@ impl EmbeddedPhone {
                 ui.label(RichText::new("Live").small().color(palette(ui).success));
             });
         });
-        let path = self.directory.join("frame.png");
-        if let Ok(modified) = std::fs::metadata(&path).and_then(|meta| meta.modified()) {
-            if self.frame_time != Some(modified) {
-                if let Ok(image) = image::open(&path) {
-                    let rgba = image.into_rgba8();
-                    let size = [rgba.width() as usize, rgba.height() as usize];
-                    let frame = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-                    if let Some(texture) = self.texture.as_mut() {
-                        texture.set(frame, egui::TextureOptions::LINEAR);
-                    } else {
-                        self.texture = Some(ui.ctx().load_texture(
-                            "violet-embedded-screen",
-                            frame,
-                            egui::TextureOptions::LINEAR,
-                        ));
-                    }
-                    self.frame_time = Some(modified);
+        if self.reader.is_none() && self.directory.is_dir() {
+            self.reader = Some(desktop_frame::FrameReader::start(
+                self.directory.clone(),
+                ui.ctx().clone(),
+            ));
+        }
+        if let Some(reader) = self.reader.as_ref() {
+            reader.visible(true);
+            if let Some(frame) = reader.take() {
+                if let Some(texture) = self.texture.as_mut() {
+                    texture.set(frame, egui::TextureOptions::LINEAR);
+                } else {
+                    self.texture = Some(ui.ctx().load_texture(
+                        "violet-embedded-screen",
+                        frame,
+                        egui::TextureOptions::LINEAR,
+                    ));
                 }
             }
         }
@@ -382,11 +389,13 @@ struct Desktop {
     phone_visible: bool,
     active_provider: Option<String>,
     missions: desktop_missions::MissionPage,
+    community: desktop_community::CommunityPage,
     archives: Vec<ArchiveSummary>,
     selected_archive: Option<String>,
     archive: Option<ArchivedConversation>,
     local_models: Vec<String>,
     enable_voice: bool,
+    voice_status: violet_windows_companion::voice::VoiceStatus,
     allow_app_model: bool,
     voice_choice: VoiceChoice,
     selected_model: String,
@@ -405,6 +414,7 @@ struct Desktop {
     invitation: String,
     message: String,
     inventory: Option<Value>,
+    package_installing: bool,
     app_name: String,
     app_title: String,
     app_file: String,
@@ -466,11 +476,13 @@ impl Desktop {
             phone_visible: true,
             active_provider: None,
             missions: desktop_missions::MissionPage::new(),
+            community: desktop_community::CommunityPage::new(),
             archives,
             selected_archive: None,
             archive: None,
             local_models: Vec::new(),
             enable_voice: false,
+            voice_status: violet_windows_companion::voice::VoiceStatus::DISABLED,
             allow_app_model: false,
             voice_choice: VoiceChoice::Automatic,
             selected_model: String::new(),
@@ -489,6 +501,7 @@ impl Desktop {
             invitation: String::new(),
             message: String::new(),
             inventory: None,
+            package_installing: false,
             app_name: String::new(),
             app_title: String::new(),
             app_file: String::new(),
@@ -590,6 +603,15 @@ impl Desktop {
                     ServiceUpdate::History(turns) => {
                         let _ = tx.send(Update::History(turns));
                     }
+                    ServiceUpdate::Inventory(value) => {
+                        let _ = tx.send(Update::Apps(value));
+                    }
+                    ServiceUpdate::PackageProgress(active) => {
+                        let _ = tx.send(Update::PackageProgress(active));
+                    }
+                    ServiceUpdate::Voice(status) => {
+                        let _ = tx.send(Update::Voice(status));
+                    }
                     ServiceUpdate::BuildProgress { id, stage } => {
                         let _ = tx.send(Update::BuildProgress(id, stage));
                     }
@@ -661,6 +683,10 @@ impl Desktop {
     }
 
     fn refresh_apps(&mut self) {
+        if let Some(service) = &self.service {
+            let _ = service.send(ServiceCommand::ListApps);
+            return;
+        }
         self.start(|store, profile, tx, cancel| {
             let (mut client, _) = connect(store, profile, tx, cancel)?;
             let packet = install::inventory(&mut client, cancel)?;
@@ -833,6 +859,18 @@ impl Desktop {
         let name = self.app_name.clone();
         let title = self.app_title.clone();
         let path = PathBuf::from(&self.app_file);
+        if let Some(service) = &self.service {
+            if self.online
+                && !self.package_installing
+                && service
+                    .send(ServiceCommand::InstallPackage { name, title, path })
+                    .is_ok()
+            {
+                self.package_installing = true;
+                self.status = "Preparing app installation…".into();
+            }
+            return;
+        }
         self.start(move |store, profile, tx, cancel| {
             if std::fs::metadata(&path)?.len() > 8 << 20 {
                 return Err("App exceeds 8 MiB".into());
@@ -908,6 +946,7 @@ impl Desktop {
                     }
                 }
                 Update::Partial(id, text) => self.partial = Some((id, text)),
+                Update::Voice(status) => self.voice_status = status,
                 Update::BuildProgress(id, stage) => {
                     self.build_progress = Some((id, stage));
                     self.phone_visible = true;
@@ -930,6 +969,7 @@ impl Desktop {
                 }
                 Update::ArchiveError(error) => self.error = Some(error),
                 Update::Apps(value) => self.inventory = Some(value),
+                Update::PackageProgress(active) => self.package_installing = active,
                 Update::BuiltPackage(path) => self.app_file = path.to_string_lossy().into_owned(),
                 Update::Models(models) => {
                     if !models.contains(&self.selected_model) {
@@ -942,7 +982,9 @@ impl Desktop {
                     self.online = false;
                     self.qr = None;
                     self.service = None;
+                    self.package_installing = false;
                     self.active_provider = None;
+                    self.voice_status = violet_windows_companion::voice::VoiceStatus::DISABLED;
                     self.build_progress = None;
                     if let Err(e) = result {
                         self.error = Some(e);
@@ -1137,6 +1179,107 @@ impl Desktop {
         }
     }
 
+    fn voice_controls(&mut self, ui: &mut egui::Ui, connected: bool) {
+        use violet_windows_companion::voice::VoicePhase;
+        let colors = palette(ui);
+        let phase = self.voice_status.phase;
+        if phase == VoicePhase::Disabled {
+            if ui
+                .add_enabled(connected, egui::Button::new("Voice chat"))
+                .clicked()
+            {
+                if let Some(service) = &self.service {
+                    let _ = service.send(ServiceCommand::StartVoice(self.voice_choice));
+                    if let Some(phone) = self.embedded_phone.as_mut() {
+                        if !phone.audio {
+                            phone.audio = true;
+                            phone.send(serde_json::json!({"kind":"audio","enabled":true}));
+                        }
+                        phone.muted = false;
+                        phone.send(serde_json::json!({"kind":"mute","enabled":false}));
+                        self.phone_visible = true;
+                    }
+                }
+            }
+            return;
+        }
+        card(ui).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let text = match phase {
+                    VoicePhase::Ready => "Tap the phone microphone to talk",
+                    VoicePhase::Listening => "Listening",
+                    VoicePhase::Capturing => "Hearing you",
+                    VoicePhase::Recognizing => "Transcribing",
+                    VoicePhase::Thinking => "Thinking",
+                    VoicePhase::Speaking => "Speaking",
+                    VoicePhase::Interrupted => "Listening to your interruption",
+                    VoicePhase::Dictating => "Dictating",
+                    VoicePhase::Disabled => unreachable!(),
+                };
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(52.0, 26.0), egui::Sense::hover());
+                let level = f32::from(self.voice_status.level) / 10.0;
+                for (index, magnitude) in [0.35_f32, 0.68, 1.0, 0.68, 0.35].iter().enumerate() {
+                    let h = 4.0 + 20.0 * magnitude * level;
+                    let x = rect.left() + 5.0 + index as f32 * 10.0;
+                    let bar = egui::Rect::from_center_size(
+                        egui::pos2(x, rect.center().y),
+                        egui::vec2(5.0, h),
+                    );
+                    ui.painter().rect_filled(
+                        bar,
+                        3.0,
+                        if level > 0.0 {
+                            colors.accent
+                        } else {
+                            colors.muted
+                        },
+                    );
+                }
+                ui.label(RichText::new(text).strong());
+                if let Some(phone) = self.embedded_phone.as_mut() {
+                    if ui
+                        .button(if phone.muted {
+                            "Unmute mic"
+                        } else {
+                            "Mute mic"
+                        })
+                        .clicked()
+                    {
+                        phone.muted = !phone.muted;
+                        phone.send(serde_json::json!({"kind":"mute","enabled":phone.muted}));
+                    }
+                }
+                if ui
+                    .add_enabled(connected, egui::Button::new("Interrupt"))
+                    .clicked()
+                {
+                    if let Some(service) = &self.service {
+                        let _ = service.send(ServiceCommand::InterruptVoice);
+                    }
+                }
+                if ui
+                    .add_enabled(connected, egui::Button::new("End voice"))
+                    .clicked()
+                {
+                    if let Some(service) = &self.service {
+                        let _ = service.send(ServiceCommand::EndVoice);
+                    }
+                    if let Some(phone) = self.embedded_phone.as_mut() {
+                        phone.muted = true;
+                        phone.send(serde_json::json!({"kind":"mute","enabled":true}));
+                    }
+                }
+            });
+            if phase == VoicePhase::Ready {
+                ui.label(
+                    RichText::new("Open Agent on the paired phone or emulator to start listening.")
+                        .small()
+                        .color(colors.muted),
+                );
+            }
+        });
+    }
     fn chat(&mut self, ui: &mut egui::Ui) {
         let colors = palette(ui);
         let connected = self.online && self.service.is_some();
@@ -1156,7 +1299,13 @@ impl Desktop {
                 });
             }
         });
-        let available = (ui.available_height() - 128.0).max(96.0);
+        let available = (ui.available_height()
+            - if self.voice_status.phase == violet_windows_companion::voice::VoicePhase::Disabled {
+                154.0
+            } else {
+                212.0
+            })
+        .max(80.0);
         let mut retry = None;
         egui::ScrollArea::vertical()
             .id_salt("conversation-timeline")
@@ -1243,6 +1392,7 @@ impl Desktop {
             self.send_message();
         }
         ui.add_space(6.0);
+        self.voice_controls(ui, connected);
         card(ui).show(ui, |ui| {
             let id = ui.make_persistent_id("message-composer");
             let focused = ui.ctx().memory(|memory| memory.has_focus(id));
@@ -1384,6 +1534,15 @@ impl Desktop {
             .clicked()
         {
             self.page = Page::Apps;
+        }
+        if ui
+            .add_sized(
+                [ui.available_width(), 33.0],
+                egui::Button::new("Community apps").selected(self.page == Page::Community),
+            )
+            .clicked()
+        {
+            self.page = Page::Community;
         }
         let builds = self
             .profile
@@ -1705,10 +1864,35 @@ impl Desktop {
         }
         ui.add_space(12.0);
         let available = self.profile.name.is_some() && !self.busy;
+        let install_available = self.profile.name.is_some()
+            && (!self.busy || self.online && self.service.is_some())
+            && !self.package_installing;
+        if !self.app_file.is_empty() {
+            card(ui).show(ui, |ui| {
+                ui.label(RichText::new("Package ready").strong());
+                ui.label(format!("{} · {}", self.app_title, self.app_name));
+                if self.package_installing {
+                    ui.spinner();
+                } else if ui
+                    .add_enabled(
+                        install_available
+                            && !self.app_name.is_empty()
+                            && !self.app_title.is_empty(),
+                        primary(ui, "Install on phone"),
+                    )
+                    .clicked()
+                {
+                    self.start_install();
+                }
+            });
+        }
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Installed on the phone").strong().size(18.0));
             if ui
-                .add_enabled(available, egui::Button::new("Refresh"))
+                .add_enabled(
+                    available || self.online && self.service.is_some(),
+                    egui::Button::new("Refresh"),
+                )
                 .clicked()
             {
                 self.refresh_apps();
@@ -2027,8 +2211,13 @@ impl Desktop {
                     .show(ctx, |ui| phone.show(ui));
             }
         }
-        if self.embedded_phone.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(80));
+        if let Some(phone) = self.embedded_phone.as_ref() {
+            if let Some(reader) = phone.reader.as_ref() {
+                reader.visible(self.page == Page::Phone || self.phone_visible);
+            }
+            if phone.pressed {
+                ctx.request_repaint_after(Duration::from_millis(16));
+            }
         }
         egui::TopBottomPanel::bottom("workspace-status")
             .frame(egui::Frame::new().fill(colors.rail).inner_margin(8))
@@ -2059,6 +2248,19 @@ impl Desktop {
                 Page::Chat => self.chat(ui),
                 Page::Phone => self.phone_workspace(ui),
                 Page::History => self.history(ui),
+                Page::Community => {
+                    let prepared = egui::ScrollArea::vertical()
+                        .id_salt("community-catalog")
+                        .show(ui, |ui| self.community.show(ui, &self.root))
+                        .inner;
+                    if let Some(app) = prepared {
+                        self.app_name = app.name;
+                        self.app_title = app.title;
+                        self.app_file = app.path.to_string_lossy().into_owned();
+                        self.page = Page::Apps;
+                        self.status = "Community package ready to review and install".into();
+                    }
+                }
                 Page::Missions => {
                     let draft = egui::ScrollArea::vertical()
                         .id_salt("missions-page")
@@ -2280,6 +2482,7 @@ mod workspace_tests {
                     (Page::Chat, "Conversation"),
                     (Page::Phone, "Violet phone"),
                     (Page::Missions, "Missions"),
+                    (Page::Community, "Community apps"),
                     (Page::Apps, "Your apps"),
                     (Page::History, "Chats"),
                     (Page::Connection, "Your Violet phone"),

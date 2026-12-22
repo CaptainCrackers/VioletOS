@@ -4,7 +4,7 @@ use crate::{
     client::{Client, Event},
     profile::{ArchiveSummary, ArchivedConversation, Profile, Store},
     secure,
-    voice::{Update as VoiceUpdate, Voice, VoiceChoice},
+    voice::{Update as VoiceUpdate, Voice, VoiceChoice, VoiceStatus},
     Result,
 };
 use serde_json::{json, Value};
@@ -505,11 +505,45 @@ impl Drop for ModelWarmup {
     }
 }
 
+struct ConversationInstall {
+    conversation: Option<(String, String)>,
+    title: String,
+    transfer: crate::install::LiveInstall,
+}
+impl ConversationInstall {
+    fn finish(self, result: Result<Value>) -> ProviderUpdate {
+        let message = match result {
+            Ok(receipt) => Ok(format!(
+                "Installed {}.{}",
+                self.title,
+                if receipt["restart"] == true {
+                    " Restart your phone to finish Python runtime setup."
+                } else {
+                    " You can open it from your apps."
+                }
+            )),
+            Err(error) => Err(format!("Installation did not complete: {error}")),
+        };
+        if let Some((scope, id)) = self.conversation {
+            let outcome = match message {
+                Ok(text) => Outcome::Done(format!(
+                    "Built and {}",
+                    text.replacen("Installed", "installed", 1)
+                )),
+                Err(error) => Outcome::Failed(error),
+            };
+            ProviderUpdate::Finished(scope, id, outcome)
+        } else {
+            ProviderUpdate::PackageInstalled(message)
+        }
+    }
+}
 enum ProviderUpdate {
     Warmed,
     Partial(String, String, String),
     Finished(String, String, Outcome),
     Built(String, String, Result<crate::app_build::BuiltApp>),
+    PackageInstalled(std::result::Result<String, String>),
 }
 
 fn send_if_ready(client: &mut Client, messages: impl IntoIterator<Item = Value>) -> Result<()> {
@@ -551,6 +585,15 @@ fn trimmed(mut text: String) -> String {
 pub enum ServiceCommand {
     Text(String),
     NewConversation,
+    StartVoice(VoiceChoice),
+    EndVoice,
+    InterruptVoice,
+    ListApps,
+    InstallPackage {
+        name: String,
+        title: String,
+        path: std::path::PathBuf,
+    },
     ListArchives,
     ReadArchive(String),
 }
@@ -568,6 +611,9 @@ pub fn is_app_build_request(text: &str) -> bool {
 #[derive(Clone, Debug)]
 pub enum ServiceUpdate {
     Status { text: String, online: bool },
+    Voice(VoiceStatus),
+    Inventory(Value),
+    PackageProgress(bool),
     BuildProgress { id: String, stage: BuildStage },
     History(Vec<crate::chat::Turn>),
     Partial { id: String, text: String },
@@ -635,6 +681,8 @@ pub fn serve_with_voice(
     };
     let mut app_model = AppModel::new(app_backend);
     let mut voice = voice_choice.map(Voice::start).transpose()?;
+    let mut last_voice_status = VoiceStatus::DISABLED;
+    let mut phone_listening = false;
     if profile.chat.recover() {
         store.save(profile)?;
     }
@@ -642,6 +690,7 @@ pub fn serve_with_voice(
     let _warmup = ModelWarmup::start(&provider, done_tx.clone());
     let mut worker: Option<Arc<AtomicBool>> = None;
     let mut phone_hello: Option<Value> = None;
+    let mut live_install: Option<ConversationInstall> = None;
     let mut microphone_seen = false;
     let mut direct_seen = false;
     let revision = secure::hex(&secure::random::<16>());
@@ -653,7 +702,7 @@ pub fn serve_with_voice(
     notify(ServiceUpdate::History(recent_history(profile)));
     loop {
         if cancel.load(Ordering::Relaxed) {
-            if let Some(active) = worker.as_ref() {
+            if let Some(active) = worker.as_ref().filter(|_| live_install.is_none()) {
                 active.store(true, Ordering::Relaxed);
                 let deadline = Instant::now() + Duration::from_secs(3);
                 while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
@@ -675,10 +724,39 @@ pub fn serve_with_voice(
             });
             return Ok(());
         }
-        match client.poll(Duration::from_millis(100))? {
+        if let Some(active) = live_install.as_mut() {
+            let result = if active.conversation.as_ref().is_some_and(|(scope, _)| {
+                scope != &profile.chat.scope
+                    || worker
+                        .as_ref()
+                        .is_none_or(|stop| stop.load(Ordering::Relaxed))
+            }) {
+                Err("Installation interrupted. Check installed apps before retrying.".into())
+            } else {
+                active.transfer.advance(&mut client)
+            };
+            if let Err(error) = result {
+                if let Some(active) = live_install.take() {
+                    let _ = done_tx.send(active.finish(Err(error)));
+                }
+            }
+        }
+        match client.poll(Duration::from_millis(
+            if live_install.is_some() || voice.is_some() {
+                20
+            } else {
+                100
+            },
+        ))? {
             Event::Disconnected => {
                 app_model.disconnect();
                 phone_hello = None;
+                phone_listening = false;
+                if let Some(active) = live_install.take() {
+                    let _ = done_tx.send(active.finish(Err(
+                        "Phone disconnected; check installed apps before retrying.".into(),
+                    )));
+                }
                 microphone_seen = false;
                 if let Some(voice) = voice.as_mut() {
                     voice.hello(false, false);
@@ -714,6 +792,7 @@ pub fn serve_with_voice(
             Event::Json(packet) => match packet["t"].as_str().unwrap_or("") {
                 "hello" => {
                     phone_hello = Some(packet.clone());
+                    phone_listening = packet["listening"] == true;
                     if let Some(voice) = voice.as_mut() {
                         voice.hello(packet["listening"] == true, packet["speech_mulaw"] == true);
                     }
@@ -775,7 +854,21 @@ pub fn serve_with_voice(
                         client.send(&json!({"t":"dictation","id":packet["id"],"final":true,"error":"Enable local speech on Windows to dictate"}))?;
                     }
                 }
+                "apps" => {
+                    notify(ServiceUpdate::Inventory(packet));
+                }
+                "installed" => {
+                    let receipt = live_install
+                        .as_mut()
+                        .and_then(|active| active.transfer.receipt(&mut client, &packet));
+                    if let Some(result) = receipt {
+                        if let Some(active) = live_install.take() {
+                            let _ = done_tx.send(active.finish(result));
+                        }
+                    }
+                }
                 "mic" => {
+                    phone_listening = packet["listening"] == true;
                     if let Some(voice) = voice.as_mut() {
                         if voice.mic_gate(&packet, &mut client)? {
                             if let Some(active) = worker.as_ref() {
@@ -913,6 +1006,9 @@ pub fn serve_with_voice(
                     command => command,
                 };
                 if !client.ready() || !chat::valid_id(&profile.chat.scope) {
+                    if matches!(command, ServiceCommand::InstallPackage { .. }) {
+                        notify(ServiceUpdate::PackageProgress(false));
+                    }
                     notify(ServiceUpdate::Status {
                         text: "Wait for the phone's conversation to connect.".into(),
                         online: client.ready(),
@@ -933,6 +1029,87 @@ pub fn serve_with_voice(
                                 text: error.into(),
                                 online: true,
                             }),
+                        }
+                    }
+                    ServiceCommand::ListApps => {
+                        client.send(&json!({"t":"apps"}))?;
+                    }
+                    ServiceCommand::InstallPackage { name, title, path } => {
+                        if live_install.is_some() || worker.is_some() {
+                            notify(ServiceUpdate::Status {
+                                text: "Wait for the current response or installation to finish."
+                                    .into(),
+                                online: true,
+                            });
+                            notify(ServiceUpdate::PackageProgress(false));
+                        } else {
+                            let result = (|| -> Result<_> {
+                                if std::fs::metadata(&path)?.len() > 8 << 20 {
+                                    return Err("App exceeds 8 MiB".into());
+                                }
+                                let package = std::fs::read(path)?;
+                                let hello =
+                                    phone_hello.as_ref().ok_or("Wait for phone information")?;
+                                crate::install::LiveInstall::start(
+                                    &mut client,
+                                    hello,
+                                    name,
+                                    title.clone(),
+                                    package,
+                                )
+                            })();
+                            match result {
+                                Ok(transfer) => {
+                                    notify(ServiceUpdate::Status {
+                                        text: format!("Installing {title}…"),
+                                        online: true,
+                                    });
+                                    live_install = Some(ConversationInstall {
+                                        conversation: None,
+                                        title,
+                                        transfer,
+                                    });
+                                    notify(ServiceUpdate::PackageProgress(true));
+                                }
+                                Err(error) => {
+                                    notify(ServiceUpdate::Status {
+                                        text: error.to_string(),
+                                        online: true,
+                                    });
+                                    notify(ServiceUpdate::PackageProgress(false));
+                                }
+                            }
+                        }
+                    }
+                    ServiceCommand::StartVoice(choice) => {
+                        if voice.is_none() {
+                            match Voice::start(choice) {
+                                Ok(mut engine) => {
+                                    engine.hello(
+                                        phone_listening,
+                                        phone_hello
+                                            .as_ref()
+                                            .is_some_and(|hello| hello["speech_mulaw"] == true),
+                                    );
+                                    voice = Some(engine);
+                                }
+                                Err(error) => notify(ServiceUpdate::Status {
+                                    text: format!("Voice unavailable: {error}"),
+                                    online: client.ready(),
+                                }),
+                            }
+                        }
+                    }
+                    ServiceCommand::EndVoice | ServiceCommand::InterruptVoice => {
+                        if let Some(engine) = voice.as_mut() {
+                            engine.reset();
+                            client.send(&json!({"t":"audio","ctl":{"type":"stop"}}))?;
+                            client.send(&chat::state(&profile.chat.scope, "listening"))?;
+                        }
+                        if matches!(command, ServiceCommand::EndVoice) {
+                            voice = None;
+                        } else if let Some(active) = worker.as_ref() {
+                            active.store(true, Ordering::Relaxed);
                         }
                     }
                     ServiceCommand::NewConversation => {
@@ -978,6 +1155,23 @@ pub fn serve_with_voice(
                     }
                     continue;
                 }
+                ProviderUpdate::PackageInstalled(result) => {
+                    notify(ServiceUpdate::PackageProgress(false));
+                    let text = match result {
+                        Ok(text) => {
+                            if client.ready() {
+                                client.send(&json!({"t":"apps"}))?;
+                            }
+                            text
+                        }
+                        Err(error) => error,
+                    };
+                    notify(ServiceUpdate::Status {
+                        text,
+                        online: client.ready(),
+                    });
+                    continue;
+                }
                 ProviderUpdate::Finished(scope, id, outcome) => (scope, id, outcome),
                 ProviderUpdate::Built(scope, id, build) => {
                     let outcome = if scope != profile.chat.scope
@@ -998,10 +1192,16 @@ pub fn serve_with_voice(
                                     online: client.ready(),
                                 });
                                 match phone_hello.as_ref().filter(|_| client.ready()) {
-                                    Some(hello) => match crate::install::install_controlled(&mut client, hello, &app.name, &app.title, &app.package, cancel) {
-                                        Ok(receipt) => Outcome::Done(format!("Built and installed {}.{}", app.title, if receipt["restart"] == true { " Restart your phone to finish Python runtime setup." } else { " You can open it from your apps." })),
-                                        Err(error) => Outcome::Failed(format!("App was built but installation failed: {error}")),
-                                    },
+                                    Some(hello) => {
+                                        let title = app.title.clone();
+                                        match crate::install::LiveInstall::start(&mut client, hello, app.name, app.title, app.package) {
+                                            Ok(transfer) => {
+                                                live_install = Some(ConversationInstall { conversation: Some((scope, id)), title, transfer });
+                                                continue;
+                                            }
+                                            Err(error) => Outcome::Failed(format!("App was built but installation failed: {error}")),
+                                        }
+                                    }
                                     None => Outcome::Failed("App was built, but the phone disconnected before installation.".into()),
                                 }
                             }
@@ -1105,8 +1305,14 @@ pub fn serve_with_voice(
                 }
             }
         }
+        let current_voice_status = voice.as_ref().map_or(VoiceStatus::DISABLED, Voice::status);
+        if current_voice_status != last_voice_status {
+            last_voice_status = current_voice_status;
+            notify(ServiceUpdate::Voice(current_voice_status));
+        }
         let can_dispatch = client.ready()
             && worker.is_none()
+            && live_install.is_none()
             && !voice.as_ref().is_some_and(Voice::blocks_dispatch);
         let chat_waiting = profile
             .chat

@@ -141,6 +141,8 @@ fn paired_chat_and_install_round_trip() {
     let (service_start_tx, service_start_rx) = mpsc::channel();
     let (commands_tx, commands_rx) = mpsc::channel();
     let (archive_tx, archive_rx) = mpsc::channel();
+    let package = dir.join("live-install.pkg");
+    std::fs::write(&package, app()).unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
     let fixture_cancel = cancel.clone();
     let fixture = std::thread::spawn(move || {
@@ -350,6 +352,50 @@ fn paired_chat_and_install_round_trip() {
             &mut session,
             json!({"t":"conversation_status","conversation_id":reset["conversation_id"],"status":"accepted"}),
         );
+        commands_tx
+            .send(service::ServiceCommand::InstallPackage {
+                name: "liveapp".into(),
+                title: "Live app".into(),
+                path: package,
+            })
+            .unwrap();
+        let header = receive(&room, &mut session, "install");
+        assert_eq!(header["name"], "liveapp");
+        let mut bytes = vec![];
+        loop {
+            let data = record(&room, &mut session);
+            if data[0] == 0x30 {
+                let offset = u32::from_le_bytes(data[1..5].try_into().unwrap()) as usize;
+                assert_eq!(offset, bytes.len());
+                bytes.extend_from_slice(&data[5..]);
+            } else if data[0] == 0x10
+                && serde_json::from_slice::<Value>(&data[1..]).unwrap()["t"] == "install_end"
+            {
+                break;
+            }
+        }
+        assert_eq!(bytes, app());
+        // The service must accept handset events while awaiting the install receipt.
+        send(
+            &room,
+            &mut session,
+            json!({"t":"typed", "conversation_id":reset["conversation_id"], "message_id":MESSAGE, "text":"During install"}),
+        );
+        assert_eq!(
+            receive(&room, &mut session, "typed_status")["status"],
+            "accepted"
+        );
+        send(
+            &room,
+            &mut session,
+            json!({"t":"installed","name":"liveapp","request":header["request"],"ok":true}),
+        );
+        let response = receive(&room, &mut session, "transcript");
+        assert_eq!(response["who"], "agent");
+        assert!(response["text"]
+            .as_str()
+            .unwrap()
+            .contains("During install"));
         send(&room, &mut session, json!({"t":"unpair"}));
         // Keep link alive until its queued unpair record is sent.
         let deadline = Instant::now() + Duration::from_secs(5);

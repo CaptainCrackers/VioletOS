@@ -193,6 +193,10 @@ python -B companion/windows/debug_app.py path/to/main.py companion/windows/targe
 ```
 
 The **Open phone emulator** launcher now brings up an embedded phone panel beside the companion workspace. The live framebuffer, pointer, keyboard, Home button and optional host audio use the same guest transports as the separate viewer. To use the original separate windows, pass `--launch-companion --separate-viewer` to `emulator.py`.
+
+The conversation composer includes voice status, microphone level, interruption and end-call controls. Voice uses the paired handset or embedded emulator's audio transport. With the embedded phone, start voice chat and tap the Agent microphone. Mute stops host microphone capture.
+
+**Community apps** discovers public GitHub repositories tagged `violetos`. Select the handset architecture, download a compatible stable release with a published SHA-256 digest, and review the staged package in Your apps before installing. Python release assets are packaged for the guest without executing their code on Windows. Catalog requests and package preparation run in the background.
 ### Workspace
 
 The Windows workspace has Agent and Violet phone tabs, an optional navigation rail and resizable phone panel, current and archived chats, a Your apps page with live build stages, and grouped connection settings. The theme menu supports system, light and dark appearance and remembers the choice for the current companion profile. Press Enter to send a conversation message, or Shift+Enter to add a line.
