@@ -9,7 +9,7 @@ cargo test --locked --manifest-path $manifest --features desktop
 if ($LASTEXITCODE -ne 0) { throw 'Rust tests failed' }
 Push-Location -LiteralPath $PSScriptRoot
 try {
-    & $python -B -m unittest test_build_python test_windows_qemu test_prepare_python_runtime
+    & $python -B -m unittest test_build_python test_windows_qemu test_prepare_python_runtime test_build_native
     if ($LASTEXITCODE -ne 0) { throw 'Python host tests failed' }
 } finally { Pop-Location }
 

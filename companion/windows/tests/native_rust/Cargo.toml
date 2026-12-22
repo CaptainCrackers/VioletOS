@@ -1,0 +1,14 @@
+[package]
+name = "violet-native-check"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+violet = { path = "../../../../apps/lib/violet", default-features = false }
+
+[profile.release]
+opt-level = "z"
+panic = "abort"

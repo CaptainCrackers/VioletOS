@@ -381,17 +381,22 @@ impl Desktop {
         });
     }
 
-    fn build_python_bundle(&mut self) {
+    fn build_app_package(&mut self, native_arch: Option<&'static str>) {
+        let (language, script_name, extension, default_name) = if native_arch.is_some() {
+            ("Native", "build_native.py", "pkg", "app.pkg")
+        } else {
+            ("Python", "build_python.py", "vbdl", "app.vbdl")
+        };
         let Some(source) = rfd::FileDialog::new()
-            .set_title("Choose Python app source folder")
+            .set_title(format!("Choose {language} app source folder"))
             .pick_folder()
         else {
             return;
         };
         let Some(output) = rfd::FileDialog::new()
-            .set_title("Save Violet app bundle")
-            .add_filter("Violet app bundle", &["vbdl"])
-            .set_file_name("app.vbdl")
+            .set_title("Save Violet app package")
+            .add_filter("Violet app package", &[extension])
+            .set_file_name(default_name)
             .save_file()
         else {
             return;
@@ -400,9 +405,9 @@ impl Desktop {
             let executable = std::env::current_exe()?;
             let script = executable
                 .ancestors()
-                .map(|dir| dir.join("build_python.py"))
+                .map(|dir| dir.join(script_name))
                 .find(|path| path.is_file())
-                .ok_or("Python app builder is missing from this companion install")?;
+                .ok_or("App builder is missing from this companion install")?;
             let directory = script.parent().ok_or("Invalid app builder directory")?;
             let host_python = directory.join("target/host-runtime/Scripts/python.exe");
             let python = if host_python.is_file() {
@@ -413,14 +418,14 @@ impl Desktop {
             if cancel.load(Ordering::Relaxed) {
                 return Err("App build cancelled".into());
             }
-            notify(tx, "Building the Python app bundle…", false);
+            notify(tx, &format!("Building the {language} app package…"), false);
             let mut command = std::process::Command::new(python);
-            command
-                .arg("-B")
-                .arg(script)
-                .arg(source)
-                .arg(&output)
-                .arg("--bundle");
+            command.arg("-B").arg(script).arg(source).arg(&output);
+            if let Some(arch) = native_arch {
+                command.args(["--arch", arch]);
+            } else {
+                command.arg("--bundle");
+            }
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
@@ -429,13 +434,17 @@ impl Desktop {
             let result = command.output()?;
             if !result.status.success() {
                 return Err(format!(
-                    "Python bundle build failed: {}",
+                    "{language} app build failed: {}",
                     String::from_utf8_lossy(&result.stderr).trim()
                 )
                 .into());
             }
             let _ = tx.send(Update::BuiltPackage(output));
-            notify(tx, "Python app bundle is ready to install.", false);
+            notify(
+                tx,
+                &format!("{language} app package is ready to install."),
+                false,
+            );
             Ok(())
         });
     }
@@ -970,8 +979,21 @@ impl Desktop {
             .add_enabled(!self.busy, egui::Button::new("Build Python bundle…"))
             .clicked()
         {
-            self.build_python_bundle();
+            self.build_app_package(None);
         }
+        ui.horizontal(|ui| {
+            for (architecture, label) in [
+                ("aarch64", "Build native ARM64…"),
+                ("aarch32", "Build native ARM32…"),
+            ] {
+                if ui
+                    .add_enabled(!self.busy, egui::Button::new(label))
+                    .clicked()
+                {
+                    self.build_app_package(Some(architecture));
+                }
+            }
+        });
         egui::Grid::new("install-fields")
             .num_columns(2)
             .spacing(Vec2::new(18.0, 10.0))
