@@ -39,3 +39,11 @@ jobs:
           }
       - name: Build portable distribution
         run: python -B companion/windows/package_windows.py
+      - name: Preserve the tested Windows package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: violet-agent-windows-x64
+          path: |
+            companion/windows/target/distributions/violet-agent-windows-x64.zip
+            companion/windows/target/distributions/violet-agent-windows-x64.zip.sha256
+          if-no-files-found: error

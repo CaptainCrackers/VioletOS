@@ -154,8 +154,8 @@ See the repository's [contribution guide](../../CONTRIBUTING.md) and [Violet Age
 
 - Real handset pairing and app-install acceptance, including phones with the currently shipped firmware.
 - Physical handset direct UDP, voice/dictation and app-model acceptance on real networks and devices.
-- Native app toolchain and agent-driven app building.
-- Automatic upgrades, signed Windows installer and broader Mac feature parity. A portable ZIP build is available for alpha testers.
+- Phone-initiated conversational app building and native app generation by AI. The desktop can already generate Python apps with local Ollama.
+- Published Windows release feed, signed Windows installer and broader Mac feature parity. The portable ZIP supports verified side-by-side startup updates.
 
 The GUI, encrypted relay and app packaging are working development components. This is a community alpha pending real-device acceptance.
 
