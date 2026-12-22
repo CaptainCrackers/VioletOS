@@ -26,7 +26,7 @@ fn snapshot(
     reader.read_exact(&mut header)?;
     let sequence = u64::from_le_bytes(header[..8].try_into().unwrap());
     let slot = u64::from_le_bytes(header[8..].try_into().unwrap());
-    if sequence == 0 || sequence == previous || slot > 1 {
+    if sequence == 0 || sequence == previous || slot != sequence & 1 {
         return Ok(None);
     }
     reader.seek(SeekFrom::Start(HEADER + slot * FRAME as u64))?;
@@ -134,13 +134,16 @@ mod tests {
     #[test]
     fn reads_only_new_committed_frame() {
         let mut data = vec![0u8; HEADER as usize + 2 * FRAME];
-        data[..8].copy_from_slice(&2u64.to_le_bytes());
+        data[..8].copy_from_slice(&1u64.to_le_bytes());
         data[8..16].copy_from_slice(&1u64.to_le_bytes());
         data[HEADER as usize + FRAME..].fill(42);
         let mut cursor = std::io::Cursor::new(data);
         let mut pixels = vec![0u8; FRAME];
-        assert_eq!(snapshot(&mut cursor, 0, &mut pixels).unwrap(), Some(2));
+        assert_eq!(snapshot(&mut cursor, 0, &mut pixels).unwrap(), Some(1));
         assert!(pixels.iter().all(|value| *value == 42));
-        assert_eq!(snapshot(&mut cursor, 2, &mut pixels).unwrap(), None);
+        assert_eq!(snapshot(&mut cursor, 1, &mut pixels).unwrap(), None);
+        // A partially written generation/slot header cannot be displayed.
+        cursor.get_mut()[..8].copy_from_slice(&2u64.to_le_bytes());
+        assert_eq!(snapshot(&mut cursor, 1, &mut pixels).unwrap(), None);
     }
 }
