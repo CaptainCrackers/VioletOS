@@ -12,8 +12,8 @@
 //! it is not older than the one already held (within one start: across
 //! restarts there is nowhere to keep the number, so after a restart an older
 //! store this key sealed is accepted, see README.md). With no key (`unkeyed`:
-//! no device root key where one is required) nothing is sealed, opened or
-//! loaded: answers hold for this start only.
+//! before volume unlock or when no device root key is available) nothing is
+//! sealed, opened or loaded. Transient answers are discarded on key installation.
 #![allow(dead_code)]
 #[path = "common.rs"]
 pub mod common;
@@ -70,6 +70,20 @@ impl Engine {
     /// No sealing key: every seal, open and load is refused.
     pub fn unkeyed() -> Engine {
         Engine { sealer: None, grants: Grants::default(), generation: 0 }
+    }
+
+    pub fn has_key(&self) -> bool {
+        self.sealer.is_some()
+    }
+
+    /// Accept Storage's derived key once. Pre-unlock transient consent is
+    /// discarded before any persistent state can be authenticated.
+    pub fn install_key(&mut self, master: [u8; 32]) -> bool {
+        if self.has_key() || master.iter().all(|b| *b == 0) {
+            return false;
+        }
+        *self = Self::new(master);
+        true
     }
 
     /// Answer the request `frame`, announced with `seq` and `crc`.

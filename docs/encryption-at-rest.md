@@ -122,7 +122,7 @@ The installed apps' extent is not erased: under a new volume key an old app stor
 
 ## QEMU: the provisioning blob (a stand-in)
 
-On QEMU the root key comes from a 64-byte blob that [tools/root_key.py](../tools/root_key.py) makes (`<disk>.rootkey`, mode 0600, beside the disk image and never inside it; `VIOLET_ROOT_KEY` names another). [tools/run.py](../tools/run.py) makes it for every disk and loads it into guest memory at `0x49003000`; the supervisor maps that page into Storage only and read-only (and into the Sentinel, which derives its sealing key from it), and `crypt::provision::from_page` reads it when Storage starts. On QEMU the page is also in the emulator's guest RAM on the Mac. Deleting the blob makes the volume unreadable for good (`DATA KEY`).
+On QEMU the root key comes from a 64-byte blob that [tools/root_key.py](../tools/root_key.py) makes (`<disk>.rootkey`, mode 0600, beside the disk image and never inside it; `VIOLET_ROOT_KEY` names another). [tools/run.py](../tools/run.py) makes it for every disk and loads it into guest memory at `0x49003000`; the supervisor maps that page into Storage only and read-only; Sentinel receives a separate derived sealing key after the volume opens, and `crypt::provision::from_page` reads it when Storage starts. On QEMU the page is also in the emulator's guest RAM on the Mac. Deleting the blob makes the volume unreadable for good (`DATA KEY`).
 
 This models where a hardware key would come from, not a security boundary: anyone with the Mac's files has both the disk and the key.
 

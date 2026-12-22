@@ -159,8 +159,8 @@ fn image_apps_are_contained_only_in_strict_mode_and_nothing_in_monitor() {
 #[test]
 fn the_saved_mode_can_only_make_a_build_stricter() {
     // /data/.shield-mode is not authenticated: it never weakens the build's mode.
-    assert_eq!(Mode::at_boot(Mode::Enforce, Some(Mode::Monitor)), Mode::Enforce);
-    assert_eq!(Mode::at_boot(Mode::Enforce, Some(Mode::Strict)), Mode::Strict);
+    assert_eq!(Mode::at_boot(Mode::Enforce, Some(Some(Mode::Monitor))), Mode::Enforce);
+    assert_eq!(Mode::at_boot(Mode::Enforce, Some(Some(Mode::Strict))), Mode::Strict);
     assert_eq!(Mode::at_boot(Mode::Strict, None), Mode::Strict);
 }
 

@@ -680,3 +680,36 @@ fn fogona_chooses_the_disk_key_and_only_accepts_an_authenticated_legacy_key() {
     assert_eq!(why,"DATA ROOT LOST");
     assert!(dev.image() == original);
 }
+
+#[test]
+fn sentinel_key_follows_the_device_root_and_volume_unlock() {
+    let dev = TestDisk::new(QEMU);
+    let (mut b, why) = Boot::start(&dev, None, mount::Root::OnDisk);
+    assert!(why.is_empty(), "{why}");
+    let key = b.m.derived(mount::SENTINEL_SEAL).expect("first boot");
+    assert_ne!(Some(key), b.m.derived(mount::BLUETOOTH_SEAL));
+
+    let mut data = vec![7u8; ENTROPY];
+    data.extend_from_slice(&KEY_NEW.to_le_bytes());
+    data.extend_from_slice(&1000u32.to_le_bytes());
+    data.extend_from_slice(&[3; 16]);
+    data.extend_from_slice(&[0; 32]);
+    data.extend_from_slice(&[5; 32]);
+    let n = encode(&mut b.win, &Req { op: SETPIN, ..Req::default() }, b"", b"", b"", &data).unwrap();
+    assert!(b.m.serve(&mut b.d, &mut b.win, n, 0, mount::Caller::Display));
+    drop(b);
+
+    let (mut b, _) = Boot::start(&dev, None, mount::Root::OnDisk);
+    assert_eq!(b.m.derived(mount::SENTINEL_SEAL), None);
+    assert_eq!(b.unlock(Some(&[6; 32])).state, WRONG);
+    assert_eq!(b.m.derived(mount::SENTINEL_SEAL), None);
+    assert_eq!(b.unlock(Some(&[5; 32])).state, crate::vfsproto::OPEN);
+    assert_eq!(b.m.derived(mount::SENTINEL_SEAL), Some(key));
+
+    let other = TestDisk::new(QEMU);
+    ENTROPY_SEED.with(|s| s.set(17));
+    let (c, why) = Boot::start(&other, None, mount::Root::OnDisk);
+    ENTROPY_SEED.with(|s| s.set(3));
+    assert!(why.is_empty(), "{why}");
+    assert_ne!(c.m.derived(mount::SENTINEL_SEAL), Some(key));
+}

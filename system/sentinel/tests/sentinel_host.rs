@@ -444,6 +444,13 @@ fn the_sealing_key_is_the_phones() {
     assert_eq!(serve(&mut mine, 3, wire::OP_LOAD, 0, 0, &[&store]).0[2], wire::V_DENY, "another phone's store");
     let mode = serve(&mut theirs, 4, wire::OP_SEAL, 0, 0, &[b"shield-mode", b"monitor"]).1;
     assert_eq!(serve(&mut mine, 5, wire::OP_UNSEAL, 0, 0, &[b"shield-mode", &mode]).0[2], wire::V_DENY, "another phone's mode");
+    let source = serve(&mut theirs, 9, wire::OP_SEAL, 0, 0, &[b"app-update-source", b"trusted-source"]).1;
+    assert_eq!(serve(&mut mine, 10, wire::OP_UNSEAL, 0, 0, &[b"app-update-source", &source]).0[2], wire::V_DENY);
+    // A previous image's shared secret is equivalent to a foreign master.
+    let mut legacy = Engine::new(seal::master(&[0x77; 32]));
+    let legacy_store = serve(&mut legacy, 11, wire::OP_RECORD, Cap::Net as u8, 1, &[b"notes"]).1;
+    assert_eq!(serve(&mut mine, 12, wire::OP_LOAD, 0, 0, &[&legacy_store]).0[2], wire::V_DENY);
+    assert_eq!(mine.grants().answer("notes", decide::Cap::Net), None);
     let mut again = Engine::new(seal::master(&other));
     assert_eq!(serve(&mut again, 6, wire::OP_LOAD, 0, 0, &[&store]).0[2], wire::V_ALLOW, "the same phone after a restart");
     // Unkeyed: nothing.
@@ -837,4 +844,24 @@ fn any_bytes_as_events_never_panic_the_scorer() {
         let t = turn(&mut engine, &mut remote, round, mode, next() % 4 == 0, next() as u32, next(), &subjects, &events).expect("well formed");
         assert!(t.locals.len() <= scorer::PER_TICK);
     }
+}
+
+#[path = "../key_page.rs"]
+mod key_page;
+
+#[test]
+fn unlock_key_discards_unsealed_consent_and_is_installed_once() {
+    let mut engine = Engine::unkeyed();
+    let master = engine::seal::master(&[21; 32]);
+    let mut previous = Engine::new(master);
+    let store = serve(&mut previous, 1, wire::OP_RECORD, Cap::Mic as u8, 0, &[b"notes"]).1;
+    assert_eq!(serve(&mut engine, 2, wire::OP_LOAD, 0, 0, &[&store]).0[2], wire::V_DENY);
+    serve(&mut engine, 3, wire::OP_RECORD, Cap::Net as u8, 1, &[b"notes"]);
+    assert!(!engine.install_key([0; 32]));
+    assert!(engine.install_key(master));
+    assert_eq!(engine.grants().answer("notes", decide::Cap::Net), None);
+    assert_eq!(serve(&mut engine, 4, wire::OP_LOAD, 0, 0, &[&store]).0[2], wire::V_ALLOW);
+    assert_eq!(engine.grants().answer("notes", decide::Cap::Mic), Some(false));
+    assert!(!engine.install_key([22; 32]));
+    assert_eq!(engine.grants().answer("notes", decide::Cap::Mic), Some(false));
 }

@@ -350,15 +350,9 @@ impl Runtime {
         self.shield.ring.emit(ev);
     }
 
-    /// The Shield's mode at start: the build's, or the saved one if that is
-    /// stricter (`Mode::at_boot`). The saved file is sealed by the Sentinel,
-    /// so an edited file is not read back. Sealing does not say when or by
-    /// whom: an older file this phone sealed opens too, on the handset (a
-    /// build key) so does one from another phone of the same build, and a
-    /// compromised runtime can have any mode sealed. So a saved mode can
-    /// only make the Shield stricter, never switch enforcement off
-    /// (system/sentinel/README.md). The mode goes into the measurement chain
-    /// on every start.
+    /// The saved mode can strengthen the build default. An unreadable
+    /// existing envelope (including legacy build-key state) selects Strict
+    /// until the user establishes a fresh authenticated preference.
     fn load_shield_mode(&mut self) {
         let stored = self.fs.with(MODE_FILE, |d| policy::unseal_state(MODE_LABEL, d));
         let saved = stored.clone().flatten();
@@ -366,7 +360,7 @@ impl Runtime {
         if saved.is_none() && stored.is_some() {
             crate::log!("shield: .shield-mode not opened");
         }
-        let mode = Mode::at_boot(self.shield.mode, saved);
+        let mode = Mode::at_boot(self.shield.mode, stored.map(|_| saved));
         if saved.is_some() && saved != Some(mode) {
             crate::log!("shield: saved mode {} is weaker than this build's and is ignored", saved.map_or("", Mode::name));
         }

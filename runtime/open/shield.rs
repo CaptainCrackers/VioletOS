@@ -147,14 +147,13 @@ impl Mode {
     pub fn build_default() -> Mode {
         option_env!("VIOLET_SHIELD_MODE").and_then(Mode::parse).unwrap_or(Mode::Enforce)
     }
-    /// The mode a restart begins in. The saved file is sealed by the Sentinel
-    /// (guard.rs `load_shield_mode`), but with the build's key, not one held
-    /// in this phone's hardware, so it may only make the build's mode
-    /// stricter, never weaker: a choice of `Monitor` on an enforcing build
-    /// lasts until the phone restarts.
-    pub fn at_boot(build: Mode, saved: Option<Mode>) -> Mode {
+    /// Absent saved mode starts with the build default; a valid saved mode
+    /// can only strengthen that default. An existing but unreadable saved
+    /// mode fails closed to Strict.
+    pub fn at_boot(build: Mode, saved: Option<Option<Mode>>) -> Mode {
         match saved {
-            Some(s) if s as u8 > build as u8 => s,
+            Some(None) => Mode::Strict,
+            Some(Some(s)) if s as u8 > build as u8 => s,
             _ => build,
         }
     }
@@ -1554,13 +1553,13 @@ pub mod tests {
     #[test]
     fn a_saved_mode_can_only_strengthen_the_build() {
         use Mode::*;
-        assert_eq!(Mode::at_boot(Enforce, Some(Monitor)), Enforce, "an unauthenticated file cannot switch enforcement off");
-        assert_eq!(Mode::at_boot(Strict, Some(Enforce)), Strict);
-        assert_eq!(Mode::at_boot(Enforce, Some(Strict)), Strict);
-        assert_eq!(Mode::at_boot(Monitor, Some(Enforce)), Enforce);
-        assert_eq!(Mode::at_boot(Monitor, Some(Monitor)), Monitor);
+        assert_eq!(Mode::at_boot(Enforce, Some(Some(Monitor))), Enforce, "an unauthenticated file cannot switch enforcement off");
+        assert_eq!(Mode::at_boot(Strict, Some(Some(Enforce))), Strict);
+        assert_eq!(Mode::at_boot(Enforce, Some(Some(Strict))), Strict);
+        assert_eq!(Mode::at_boot(Monitor, Some(Some(Enforce))), Enforce);
+        assert_eq!(Mode::at_boot(Monitor, Some(Some(Monitor))), Monitor);
         assert_eq!(Mode::at_boot(Enforce, None), Enforce);
-        assert_eq!(Mode::at_boot(Enforce, Mode::parse("garbage")), Enforce);
+        assert_eq!(Mode::at_boot(Enforce, Some(Mode::parse("garbage"))), Strict);
     }
 
     #[test]

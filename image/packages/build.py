@@ -69,49 +69,6 @@ def companion_key(repo, dest):
     return out
 
 
-def sentinel_key_path(repo, environ=None):
-    """Where the handset Sentinel's build secret is kept (QEMU uses none).
-
-    VIOLET_SENTINEL_SEAL names the file. A release (VIOLET_RELEASE=1) must name
-    it: the build fails rather than invent one. A developer build keeps it
-    beside the developer signing key when VIOLET_DEVELOPER_KEY_DIR is set
-    (image/packages/sign.py), so every worktree shares it, else in this tree.
-    """
-    environ = os.environ if environ is None else environ
-    if environ.get("VIOLET_SENTINEL_SEAL"):
-        return Path(environ["VIOLET_SENTINEL_SEAL"])
-    if environ.get("VIOLET_RELEASE") == "1":
-        raise SystemExit("VIOLET_RELEASE=1 needs VIOLET_SENTINEL_SEAL: the Sentinel's sealing secret (system/sentinel/README.md)")
-    if environ.get("VIOLET_DEVELOPER_KEY_DIR"):
-        return Path(environ["VIOLET_DEVELOPER_KEY_DIR"]) / "sentinel-seal.bin"
-    return repo / "build/sentinel/seal-secret.bin"
-
-
-def sentinel_key(repo, dest):
-    """The handset Sentinel's sealing secret (system/sentinel/seal.rs), built into its package only.
-
-    32 random bytes, made once where `sentinel_key_path` says. Phones built
-    from the same file share it, and a Sentinel built with another secret
-    opens nothing the old one sealed. A QEMU Sentinel has no build secret: it
-    derives its key from the device root key (cfg device_root_key).
-    """
-    key = sentinel_key_path(repo)
-    if not key.exists() and os.environ.get("VIOLET_SENTINEL_SEAL"):
-        raise SystemExit(f"VIOLET_SENTINEL_SEAL: {key} not found")
-    if not key.exists():
-        key.parent.mkdir(parents=True, exist_ok=True)
-        tmp = key.with_suffix(".new")
-        tmp.write_bytes(os.urandom(32))
-        tmp.chmod(0o600)
-        tmp.replace(key)
-    secret = key.read_bytes()
-    if len(secret) != 32:
-        raise SystemExit(f"{key} is not a 32-byte sealing secret")
-    out = dest / "sentinel_key.rs"
-    out.write_text("pub const SEAL_SECRET: [u8; 32] = [" + ",".join(map(str, secret)) + "];\n")
-    return out
-
-
 BASE = 0x100000
 
 
@@ -378,8 +335,6 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             )
         if name == "open":
             modules["companion_key"] = companion_key(repo, dest)
-        if name == "sentinel" and target == "moto":
-            modules["sentinel_key"] = sentinel_key(repo, dest)
         body = "process::run()"
         if name == "runtime":
             modules["lanes"] = repo / "runtime/lanes.rs"
@@ -468,7 +423,6 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             *(["--cfg", "display_overlay"] if target == "moto" and name == "display" and arch == "aarch64"
               and env_snapshot.get("VIOLET_DISPLAY_OVERLAY") != "0" else []),
             *(["--cfg", "sentinel_fault"] if name == "open" and env_snapshot.get("VIOLET_SENTINEL_FAULT") == "1" else []),
-            *(["--cfg", "device_root_key"] if name == "sentinel" and target != "moto" else []),
             *(["--cfg", "open_fault_probe"] if name == "open" and env_snapshot.get("VIOLET_TEST_FAULT") == "1"
               and env_snapshot.get("VIOLET_RELEASE") != "1" else []),
             *(["--cfg", "net_fault_probe"] if name in ("open", "net") and target == "qemu" and arch == "aarch64"

@@ -177,10 +177,6 @@ def crates(target, out, with_open):
             key = out / "companion_key.rs"
             write_if_changed(key, b"pub const COMPANION_KEY: [u8; 65] = [4" + b",0" * 64 + b"];\n")
             modules["companion_key"] = key
-        if name == "sentinel" and target == "moto":
-            seal = out / "sentinel_key.rs"
-            write_if_changed(seal, b"pub const SEAL_SECRET: [u8; 32] = [0; 32];\n")
-            modules["sentinel_key"] = seal
         body = "process::run()"
         if name == "runtime":
             modules["lanes"] = REPO / "runtime/lanes.rs"
@@ -214,8 +210,6 @@ def crates(target, out, with_open):
         if name == "procmgr":
             # Its heap reports what is free (image/packages/build.py).
             flags += ["--cfg", "heap_free"]
-        if name == "sentinel" and target != "moto":
-            flags += ["--cfg", "device_root_key"]
         if target == "moto" and name == "storage":
             flags += ["--cfg", "boot_trace", "--cfg", "package_catalog", "--cfg", "disk_root_key"]
         result.append((name, item["id"], text, flags))

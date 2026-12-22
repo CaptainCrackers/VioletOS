@@ -658,7 +658,7 @@ def _check_theorem_c_confidentiality(graph: CapGraph, closure: AuthorityClosure)
     forbidden_subjects = graph.untrusted_subjects() | ({"PROCMGR"} if "PROCMGR" in graph.components else set())
 
     sensitive_categories: List[Tuple[str, List[CapObject], Set[str]]] = [
-        ("FG_PA_ROOT_KEY", graph.objects_by_tag("root_key"), {"STORAGE", "SENTINEL"}),
+        ("FG_PA_ROOT_KEY", graph.objects_by_tag("root_key"), {"STORAGE"}),
         ("Touch SPI (FG_PA_QUP_SPI0)", graph.objects_by_tag("touch_spi"), {"TOUCH"}),
         ("Touch GPIO80 (FG_PA_TLMM_GPIO80)", graph.objects_by_tag("touch_gpio"), {"TOUCH"}),
         ("Touch mailbox (FG_PA_TOUCH_MBOX)", graph.objects_by_tag("touch_mbox"), {"TOUCH", "SUPERVISOR"}),
@@ -666,6 +666,7 @@ def _check_theorem_c_confidentiality(graph: CapGraph, closure: AuthorityClosure)
         ("UFSHCI controller (0x04804000)", graph.objects_by_tag("ufshci"), {"STORAGE"}),
         ("UFS DMA buffers", graph.objects_by_tag("ufs_dma"), {"STORAGE"}),
         ("Sentinel private heap/image", graph.objects_by_tag("sentinel_private"), {"SENTINEL"}),
+        ("Sentinel sealing key (STORAGE_SENTINEL_KEY)", graph.objects_by_tag("storage_sentinel_key"), {"STORAGE", "SENTINEL"}),
         ("Bluetooth sealing key (STORAGE_BT_KEY)", graph.objects_by_tag("storage_bt_key"), {"STORAGE", "BT"}),
     ]
 
@@ -737,6 +738,15 @@ def _check_theorem_c_confidentiality(graph: CapGraph, closure: AuthorityClosure)
                         witness=closure.witness(w, AUTH_WRITE, rk.obj_id),
                     )
                 )
+
+    # Exactly one writer and one read-only recipient for the derived master.
+    for key_page in graph.objects_by_tag("storage_sentinel_key"):
+        holders = graph.holders_of_object(key_page.obj_id)
+        if holders != {"STORAGE": Rights.READ_WRITE, "SENTINEL": Rights.READ}:
+            violations.append(Violation(
+                summary=f"Sentinel key page {key_page.obj_id} has unexpected mappings: {holders}",
+                obj_id=key_page.obj_id, source=key_page.source,
+            ))
 
     # Extra check: OPEN_RT / OPEN_APP must have zero SMC capabilities
     if "smc_root" in graph.objects:

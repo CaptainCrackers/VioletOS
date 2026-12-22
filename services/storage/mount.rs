@@ -185,6 +185,8 @@ pub fn commit_root(d: &mut Disk, key: &RootKey) -> Result<(), &'static [u8]> {
 /// The label of the Bluetooth service's sealing key (services/bluetooth/
 /// server.rs: its bond store, which travels through the Open Runtime).
 pub const BLUETOOTH_SEAL: &[u8] = b"violet bluetooth seal v1";
+/// Keep this label compatible with earlier QEMU Sentinel envelopes.
+pub const SENTINEL_SEAL: &[u8] = b"violet sentinel seal v1";
 
 /// Where the device root key comes from.
 pub enum Root {
@@ -305,8 +307,8 @@ impl Mount {
     }
     /// A key for another component's own sealing, HMAC(device root key,
     /// `label`), once the volume is open (the root key is known then, on
-    /// the handset too); None before. storage.rs hands BLUETOOTH_SEAL's to
-    /// the Bluetooth service.
+    /// the handset too); None before. storage.rs publishes only the dedicated
+    /// Bluetooth and Sentinel derivations to those respective services.
     pub fn derived(&self, label: &[u8]) -> Option<[u8; 32]> {
         match &self.root {
             Root::Given(k) if self.is_open() => Some(crypt::hmac(k.expose(), &[label])),

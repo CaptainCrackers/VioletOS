@@ -118,12 +118,16 @@ class TestRealFogonaExtraction(unittest.TestCase):
         total_pool_bytes = sum(o.size_bytes or 0 for o in pools)
         self.assertEqual(total_pool_bytes, 2 * 1024 * 1024 * 1024)
 
-        # Verify FG_PA_ROOT_KEY is RO in STORAGE and SENTINEL only
+        # Verify the raw root and the isolated derived master separately
         rks = graph.objects_by_tag("root_key")
         self.assertEqual(len(rks), 1)
         self.assertEqual(rks[0].paddr, 0xC5013000)
         rk_holders = graph.holders_of_object(rks[0].obj_id)
-        self.assertEqual(rk_holders, {"STORAGE": Rights.READ, "SENTINEL": Rights.READ})
+        self.assertEqual(rk_holders, {"STORAGE": Rights.READ})
+        keys = graph.objects_by_tag("storage_sentinel_key")
+        self.assertEqual(len(keys), 1)
+        self.assertEqual(graph.holders_of_object(keys[0].obj_id),
+                         {"STORAGE": Rights.READ_WRITE, "SENTINEL": Rights.READ})
 
         # Verify Fingerprint 14 badged SMC caps + Power 2 badged SMC caps (power-off + PSCI SYSTEM_RESET)
         smc_edges = [e for e in graph.edges if e.obj_id == "smc_root" and e.subject != "SUPERVISOR"]
@@ -220,13 +224,17 @@ class TestLiveSourceMutationDetection(unittest.TestCase):
         sup_tasks = [
             ("1a", "sup", "seL4_CapRights_new(!server, 0, server, !server)", "seL4_CapRights_new(!server, 1, server, !server)", None, "replace"),
             ("1b", "sup", "grant(&procs[OPEN_RT].task, OPEN_SLOT_SENTINEL, procs[SENTINEL].ep, OPEN_RUNTIME_BADGE, false);", "give_open(OPEN_SLOT_SENTINEL, procs[SENTINEL].ep);", None, "replace"),
+            ("seal-leak", "sup", None,
+             "map_shared(frame, &procs[SENTINEL].task, SENTINEL_SEAL_KEY, seL4_CanRead);\n"
+             "    map_shared(frame, &procs[OPEN_RT].task, 0x09330000, seL4_CanRead);",
+             "map_shared(frame, &procs[SENTINEL].task, SENTINEL_SEAL_KEY, seL4_CanRead);", "anchor"),
             ("5", "sup", None, "map_shared(window, d, 0x09810000, seL4_AllRights);\n      map_shared(window, &procs[OPEN_RT].task, 0x09810000, seL4_CanRead);", "map_shared(window, d, 0x09810000, seL4_AllRights);", "anchor"),
             ("7", "sup",
              "  check(\n      seL4_ARM_Page_Map(copy, t->pd, va, rights,\n                        seL4_ARM_Default_VMAttributes | seL4_ARM_ExecuteNever));",
              "  check(\n      seL4_ARM_Page_Map(copy, t->pd, va, seL4_AllRights,\n                        seL4_ARM_Default_VMAttributes | seL4_ARM_ExecuteNever));",
              None, "replace"),
         ]
-        fg_2a_anchor = "if (d.pa == FG_PA_ROOT_KEY && procs[SENTINEL].task.pd) {"
+        fg_2a_anchor = "if (d.pa == FG_PA_OPEN_LOG) {"
         fg_2a_leak = (
             "if (d.pa == FG_PA_ROOT_KEY && procs[OPEN_RT].task.pd) {\n"
             "      seL4_CPtr leak_copy = next_slot++;\n"
@@ -298,14 +306,20 @@ class TestLiveSourceMutationDetection(unittest.TestCase):
         self.assertFalse(report.theorem("C").passed)
 
     def test_mutation_1b_grant_on_sentinel_endpoint_caught(self) -> None:
-        """Giving OPEN_RT Grant on procs[SENTINEL].ep must fail D1, D, AND C (transitive root key leak!)."""
+        """Giving OPEN_RT Grant on procs[SENTINEL].ep must fail D1, D, AND C (transitive derived key leak!)."""
         report = self._report("1b")
         self.assertFalse(report.theorem("D1").passed)
         self.assertTrue(any(v.obj_id == "ep_sentinel" for v in report.theorem("D1").violations))
         self.assertFalse(report.theorem("C").passed)
         self.assertTrue(
-            any("FG_PA_ROOT_KEY" in v.summary and v.subject == "OPEN_RT" for v in report.theorem("C").violations)
+            any("STORAGE_SENTINEL_KEY" in v.summary and v.subject == "OPEN_RT" for v in report.theorem("C").violations)
         )
+
+    def test_derived_key_page_cannot_be_mapped_into_runtime(self) -> None:
+        report = self._report("seal-leak")
+        self.assertFalse(report.theorem("C").passed)
+        self.assertTrue(any("STORAGE_SENTINEL_KEY" in v.summary and v.subject == "OPEN_RT"
+                            for v in report.theorem("C").violations))
 
     def test_mutation_2a_root_key_mapped_into_open_rt_code_caught(self) -> None:
         """Mapping FG_PA_ROOT_KEY into OPEN_RT inside fogona_map_devices() must fail Theorem C."""
@@ -368,6 +382,9 @@ class TestLiveSourceMutationDetection(unittest.TestCase):
         self.assertTrue(
             any("Sentinel" in v.summary and "OPEN_RT" in v.subject for v in report.theorem("C").violations)
         )
+
+        self.assertTrue(any("Sentinel key page" in v.summary and "unexpected mappings" in v.summary
+                            for v in report.theorem("C").violations))
 
     def test_mutation_8_gpu_pool_loop_overlap_fp_shm_caught(self) -> None:
         """Changing the GPU pool loop start from 0x1c00000u to 0x1400000u (0xf2400000..0xf3ffffff)

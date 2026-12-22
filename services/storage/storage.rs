@@ -403,6 +403,22 @@ fn publish_bluetooth_key() {
     }
 }
 
+#[path = "../../system/sentinel/key_page.rs"]
+mod sentinel_key_page;
+
+/// Publish before replying to either caller that can unlock the volume,
+/// so the first authenticated load after unlock cannot race the publication.
+fn publish_sentinel_key() {
+    let page = 0x0d37_0000 as *mut u8;
+    if unsafe { sentinel_key_page::ready(page) } {
+        return;
+    }
+    if let Some(mut key) = data().derived(mount::SENTINEL_SEAL) {
+        unsafe { sentinel_key_page::publish(page, &key) };
+        crypt::wipe(&mut key);
+    }
+}
+
 /// /data: the filesystem server (vfs.rs) on the volume mount.rs places.
 /// The server is a static that outlives every borrow of the disk, so the
 /// disk is lent to it for the length of one call.
@@ -526,6 +542,7 @@ pub extern "C" fn storage_task() {
         // Before each request: the volume may have opened in the last one.
         #[cfg(all(target_arch = "aarch64", target_os = "none"))]
         publish_bluetooth_key();
+        publish_sentinel_key();
         // What the disk's runs moved (DISK_INFO's rate), for the
         // supervisor's status (the Moto G Play's USB status).
         if let Some(d) = disk.as_ref() {
@@ -649,6 +666,7 @@ pub extern "C" fn storage_task() {
                 None if had_disk => Message::error(INVALID),
                 None => Message::error(OFFLINE),
             };
+            publish_sentinel_key();
             response.reply();
             continue;
         }
@@ -733,6 +751,7 @@ pub extern "C" fn storage_task() {
                 None if had_disk => Message::error(INVALID),
                 None => Message::error(OFFLINE),
             };
+            publish_sentinel_key();
             response.reply();
             continue;
         }

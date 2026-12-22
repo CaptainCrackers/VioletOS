@@ -1,7 +1,7 @@
 //! Sealing: what the Sentinel keeps on storage it does not control. The
 //! consent store and the Shield's saved state are written by the Open Runtime
 //! into /data, so the Sentinel hands them over only sealed with a key that
-//! exists in the Sentinel's address space alone: encrypted, and authenticated
+//! Storage derives and publishes to Sentinel: encrypted, and authenticated
 //! so that nothing but text this Sentinel's key sealed is ever taken back.
 //!
 //! The construction is encrypt-then-MAC from HMAC-SHA-256 alone (the one hash
@@ -15,12 +15,10 @@
 //! The nonce is derived, not random (the Sentinel has no entropy source of
 //! its own), so equal plaintexts seal to equal text and nothing else leaks.
 //!
-//! The master key (`master`): on QEMU it is derived from the device root key
-//! (the blob tools/root_key.py makes, in a page the supervisor maps into
-//! Storage and, read-only, into this process: never into the Open Runtime,
-//! never in any package or update), so a sealed text opens only on the phone
-//! that sealed it. The handset has no device root key yet: there the master
-//! comes from a build secret compiled into this package (README.md, "The key").
+//! Storage derives the master from the software device root after volume
+//! unlock and publishes it in the private, read-only Sentinel key page.
+//! No package embeds the master or the root; the original QEMU derivation
+//! is retained for compatibility (the tests below exercise that format).
 //! Sealing proves where a text came from, not when: a text this phone sealed
 //! earlier still opens after a restart (no monotonic counter exists).
 #![allow(dead_code)]
@@ -101,7 +99,7 @@ pub fn root_key(blob: &[u8]) -> Option<[u8; 32]> {
     (bad == 0 && key.iter().any(|b| *b != 0)).then_some(key)
 }
 
-/// The sealing master key from a device or build secret. Its own label, so it
+/// The original sealing master derivation (retained as a compatibility test helper). Its own label, so it
 /// shares nothing with what Storage derives from the same root key
 /// (services/storage/crypt/keys.rs uses "violet keyblock seal v1", "violet kek v1").
 pub fn master(secret: &[u8; 32]) -> [u8; 32] {

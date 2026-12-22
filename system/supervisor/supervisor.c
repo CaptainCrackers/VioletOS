@@ -83,7 +83,7 @@ enum { SENTINEL = CAMERA + 1, OPEN_SLOT_SENTINEL = 9, SENTINEL_HEAP = 0x02800000
        SENTINEL_HEAP_BYTES = 0x10000, SENTINEL_WINDOW_PAGES = 2,
        SENTINEL_REQUEST = 0x09300000, SENTINEL_REPLY = 0x09310000,
        OPEN_SENTINEL_REQUEST = 0x09140000, OPEN_SENTINEL_REPLY = 0x09148000 };
-enum { SENTINEL_ROOT_KEY = 0x09320000 };
+enum { SENTINEL_SEAL_KEY = 0x09320000, STORAGE_SENTINEL_KEY = 0x0d370000 };
 // The process manager (27, system/procmgr/) holds open apps' memory: the
 // pool, the ASID pool and the kernel memory their page directories, CNodes
 // and threads are made from. The Open Runtime holds none of it and asks over
@@ -2398,6 +2398,13 @@ static void wire(void) {
     map_shared(frame, &bootstrap, STORAGE_READY_VA, seL4_CanRead);
     storage_ready = (volatile const unsigned *)STORAGE_READY_VA;
   }
+  // Only Storage writes this fresh frame and only Sentinel reads it.
+  // Neither the runtime nor any app holds a mapping or a frame capability.
+  if (procs[STORAGE].task.pd || procs[SENTINEL].task.pd) {
+    unsigned frame = create(ram, seL4_ARM_SmallPageObject);
+    if (procs[STORAGE].task.pd) map_shared(frame, &procs[STORAGE].task, STORAGE_SENTINEL_KEY, seL4_AllRights);
+    if (procs[SENTINEL].task.pd) map_shared(frame, &procs[SENTINEL].task, SENTINEL_SEAL_KEY, seL4_CanRead);
+  }
 #if VM_AARCH64
   // The Bluetooth service's sealing key for its bond store, which travels
   // through the Open Runtime and the file bridge: Storage derives it from the
@@ -2609,22 +2616,7 @@ static void wire(void) {
                             seL4_ARM_ExecuteNever));
 #endif
   }
-  // The Sentinel derives its sealing key from the device root key
-  // (system/sentinel/seal.rs `master`): the same blob page, read-only, with
-  // Storage's attributes. Never the Open Runtime's.
-  for (unsigned i = 0; i < sizeof(devices) / sizeof(*devices); i++)
-    if (devices[i].pa == 0x49003000 && procs[SENTINEL].task.pd) {
-      unsigned copy = next_slot++;
-      check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH, seL4_CapInitThreadCNode,
-                            devices[i].frame, SEL4_DEPTH, seL4_CanRead));
-      ensure_table(&procs[SENTINEL].task, SENTINEL_ROOT_KEY);
-      check(seL4_ARM_Page_Map(copy, procs[SENTINEL].task.pd, SENTINEL_ROOT_KEY, seL4_CanRead,
-#if VM_AARCH64
-                              seL4_ARM_PageCacheable | seL4_ARM_ExecuteNever));
-#else
-                              seL4_ARM_ExecuteNever));
-#endif
-    }
+
 #endif
 #else
   boot_stage(1);

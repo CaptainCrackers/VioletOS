@@ -2701,13 +2701,6 @@ static void fogona_map_devices(void) {
       check(seL4_ARM_Page_Map(copy, bootstrap.pd, FG_VA_TOUCH_MBOX, seL4_AllRights, ram_attrs));
       fg_touch_mbox_mapped = 1;
     }
-    if (d.pa == FG_PA_ROOT_KEY && procs[SENTINEL].task.pd) {
-      seL4_CPtr copy = next_slot++;
-      check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
-                            seL4_CapInitThreadCNode, d.frame, SEL4_DEPTH, seL4_CanRead));
-      check(seL4_ARM_Page_Map(copy, procs[SENTINEL].task.pd, SENTINEL_ROOT_KEY,
-                              seL4_CanRead, ram_attrs));
-    }
   }
   fg_wire_stage = 5;
 }
