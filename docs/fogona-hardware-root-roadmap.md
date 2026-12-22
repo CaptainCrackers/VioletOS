@@ -6,6 +6,14 @@ Storage owns the current software device root and derives a Sentinel-only master
 
 A copied handset disk containing the software root can reproduce this key. Full-device rollback is still possible, and the unlocked bootloader can run altered software. The code change must undergo a temporary boot trial and storage-preserving upgrade on both supported handset boards before physical deployment.
 
+### Emulator acceptance, 2026-12-22
+
+The signed AArch64 developer image (SHA-256 `cc2bf2860d8589e1199ca52d5edfb6a32b0b566f438c2d01f76b0b03fe65249d`) passed an upgrade and another authenticated Communications update. The previous network approval and microphone denial remained effective. The installed malicious-app probe could neither alter protected consent and update-source files nor bypass its denied and undeclared capabilities.
+
+A PIN-protected fixture rejected an incorrect PIN and resumed with the correct one. A separate clone containing the encrypted disk from one emulator and the independent root of another remained locked with a storage error. A SHA-256 comparison showed the entire cloned disk remained byte-for-byte unchanged.
+
+The pinned Rust 1.91.1 host test run passed 259 test groups with zero failures (four environment-dependent groups skipped). Each of the 4 KiB and 64 KiB integration configurations passed 699 tests, with two intentional skips per configuration. The capability verifier passed 23 tests, including mutations granting access to the derived key page. The Moto AArch64 component type-check also passed. Physical boot, key migration and power-cut acceptance remain required on the real handset.
+
 ## Hardware identity and preflight
 
 Confirm the actual model, board, region, firmware build, bootloader, current slot and unlock state. Keep the matching factory package and recovery artifacts verified by digest. On the expected XT2413-2 RETUS (fogona), compare the bootloader and its AVB descriptors with [the existing investigation](fogona-bootloader-lock.md). The presence of owner-key-related strings in ABL is evidence of code, not evidence that owner-key enrollment and recovery work.
