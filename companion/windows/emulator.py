@@ -457,7 +457,7 @@ def view(emulator: Emulator, live_audio: bool = False, service=None):
     from PIL import ImageTk, Image
 
     root = tk.Tk()
-    root.title("VioletOS Phone Â· Windows emulator")
+    root.title("VioletOS Phone · Windows emulator")
     height = min(800, max(320, root.winfo_screenheight() - 300))
     width = round(height * WIDTH / HEIGHT)
     canvas = tk.Canvas(
@@ -537,7 +537,7 @@ def view(emulator: Emulator, live_audio: bool = False, service=None):
     swiping = False
     item = canvas.create_image(0, 0, anchor="nw")
     keyboard_status = tk.StringVar(
-        value="Click the phone screen to type Â· Ctrl+V pastes"
+        value="Click the phone screen to type · Ctrl+V pastes"
     )
     tk.Label(root, textvariable=keyboard_status, wraplength=width).pack()
 
@@ -573,9 +573,9 @@ def view(emulator: Emulator, live_audio: bool = False, service=None):
                 audio.update()
                 mic_level.set(min(100, audio.input_peak * 100 // 10000))
                 audio_status.set(
-                    "Microphone live Â· echo cancellation"
+                    "Microphone live · echo cancellation"
                     if audio.input is not None
-                    else "Microphone idle Â· waiting for phone"
+                    else "Microphone idle · waiting for phone"
                 )
             except Exception as error:
                 audio_on.set(False)
