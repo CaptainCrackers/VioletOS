@@ -344,7 +344,7 @@ impl Question {
                     message: "App request timed out.",
                 })?;
             if let Backend::Ollama(model) = backend {
-                service::validate_local_app_model(model, stop.clone(), remaining.min(Duration::from_secs(10)))
+                service::validate_local_model(model, stop.clone(), remaining.min(Duration::from_secs(10)))
                     .map_err(|_| AppError { code: "unavailable", message: "App requests require an available local model. Remote Ollama models are disabled." })?;
             }
             let payload = self.payload(model, retry)?;
