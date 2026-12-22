@@ -39,6 +39,10 @@ mod mount;
 mod mount_tests;
 // /data's metadata integrity (violetfs/seal.rs).
 mod integrity_tests;
+// Experimental secure-head transaction, exercised on the host until a trusted provider exists.
+#[path = "../rollback.rs"]
+mod rollback;
+mod rollback_tests;
 // The Open Runtime's own file layer, to run it against the server.
 #[path = "../../../runtime/open/fs.rs"]
 mod fs;
