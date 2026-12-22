@@ -200,6 +200,18 @@ pub enum Root {
     OnDiskOrLegacy(RootKey),
 }
 
+impl Root {
+    /// A platform-selected key source, including a future hardware provider.
+    /// A missing, rejected or zero key leaves the volume closed. This path
+    /// never searches or creates the disk's software root.
+    pub fn provided(key: Option<RootKey>) -> Self {
+        match key {
+            Some(key) if !crypt::same(key.expose(), &[0; 32]) => Root::Given(key),
+            _ => Root::Missing,
+        }
+    }
+}
+
 /// Keep it where it does not move (a static; a Box in the tests): the
 /// filesystem's device points at `lent`.
 pub struct Mount {
@@ -326,6 +338,12 @@ impl Mount {
     /// runtime's UNLOCK (`key`). Returns what is wrong for the diagnostic,
     /// empty when the volume is waiting for its key.
     pub fn open(&mut self, d: &mut Disk) -> &[u8] {
+        // Finding a volume may persist a placement record on a blank disk.
+        // A rejected platform key must close storage before that first write.
+        if matches!(self.root, Root::Missing) {
+            self.vfs.refuse(b"DATA NO ROOT KEY");
+            return self.vfs.diag();
+        }
         match place(d) {
             Err(why) => self.vfs.refuse(why),
             Ok((p, fresh)) => {

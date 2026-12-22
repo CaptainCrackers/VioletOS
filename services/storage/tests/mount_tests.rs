@@ -713,3 +713,83 @@ fn sentinel_key_follows_the_device_root_and_volume_unlock() {
     assert!(why.is_empty(), "{why}");
     assert_ne!(c.m.derived(mount::SENTINEL_SEAL), Some(key));
 }
+
+// Model only: the future secure-world implementation must enforce this
+// decision itself, using its authenticated boot identity and rollback floor.
+// Neither the candidate OS nor the test fixture's disk supplies that identity.
+#[test]
+fn platform_key_rejection_never_falls_back_to_a_handset_disk_root() {
+    let dev = TestDisk::new(QEMU);
+    let (mut b, why) = Boot::start(&dev, None, mount::Root::OnDisk);
+    assert!(why.is_empty(), "{why}");
+    b.put("root-provider-fixture", b"existing data");
+    let expected = b.m.derived(mount::SENTINEL_SEAL).unwrap();
+    drop(b);
+    let before = dev.image();
+    for rejected in [None, Some(crate::crypt::RootKey::new(&[0; 32])),
+                     Some(crate::crypt::RootKey::new(&[49; 32]))] {
+        let (locked, why) = Boot::start(&dev, None, mount::Root::provided(rejected));
+        assert!(!why.is_empty());
+        assert!(!locked.m.is_open());
+        assert_eq!(locked.m.derived(mount::SENTINEL_SEAL), None);
+        assert!(dev.image() == before, "a rejected platform key altered the original disk");
+    }
+    let (mut recovered, why) = Boot::start(&dev, None, mount::Root::OnDisk);
+    assert!(why.is_empty());
+    assert_eq!(recovered.read("root-provider-fixture"), Ok(b"existing data".to_vec()));
+    assert_eq!(recovered.m.derived(mount::SENTINEL_SEAL), Some(expected));
+}
+
+#[test]
+fn a_secure_provider_model_keeps_identity_across_only_authorized_boots() {
+    // Synthetic HUK and owner-key fingerprints. The simulated provider
+    // verifies locked state and boot identity before issuing a stable key.
+    fn issue(device: &[u8; 32], actual_owner: &[u8; 32], locked: bool,
+             verified: bool, version: u64) -> Option<crate::crypt::RootKey> {
+        let authorized_owner = [71; 32];
+        if !locked || !verified || actual_owner != &authorized_owner || version < 16 {
+            return None;
+        }
+        Some(crate::crypt::RootKey::new(&crate::crypt::hmac(device,
+            &[b"test-only violet trusted root", &authorized_owner])))
+    }
+    let owner = [71; 32];
+    let device = [34; 32];
+    let dev = TestDisk::new(QEMU);
+    let (mut first, why) = Boot::start(&dev, None,
+        mount::Root::provided(issue(&device, &owner, true, true, 16)));
+    assert!(why.is_empty(), "{why}");
+    first.put("key-fixture", b"durable");
+    let sealed = first.m.derived(mount::SENTINEL_SEAL);
+    drop(first);
+    let image = dev.image();
+    for denied in [
+        issue(&device, &owner, false, true, 16),
+        issue(&device, &owner, true, false, 16),
+        issue(&device, &[72; 32], true, true, 16),
+        issue(&device, &owner, true, true, 15),
+        issue(&[35; 32], &owner, true, true, 16),
+    ] {
+        let (locked, why) = Boot::start(&dev, None, mount::Root::provided(denied));
+        assert!(!why.is_empty());
+        assert!(!locked.m.is_open());
+        assert_eq!(locked.m.derived(mount::SENTINEL_SEAL), None);
+        assert!(dev.image() == image);
+    }
+    let (mut upgraded, why) = Boot::start(&dev, None,
+        mount::Root::provided(issue(&device, &owner, true, true, 17)));
+    assert!(why.is_empty(), "{why}");
+    assert_eq!(upgraded.read("key-fixture"), Ok(b"durable".to_vec()));
+    assert_eq!(upgraded.m.derived(mount::SENTINEL_SEAL), sealed);
+}
+
+#[test]
+fn a_missing_platform_key_does_not_initialize_blank_handset_storage() {
+    let disk = TestDisk::new(QEMU);
+    let before = disk.image();
+    let (locked, why) = Boot::start(&disk, None, mount::Root::provided(None));
+    assert!(!why.is_empty());
+    assert!(!locked.m.is_open());
+    assert_eq!(locked.m.derived(mount::SENTINEL_SEAL), None);
+    assert!(disk.image() == before);
+}

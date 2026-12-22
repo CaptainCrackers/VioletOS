@@ -466,14 +466,13 @@ fn seconds() -> u64 {
 fn root() -> mount::Root {
     #[cfg(disk_root_key)]
     return mount::Root::OnDisk;
-    #[cfg(not(disk_root_key))]
-    match unsafe { crypt::provision::from_page(crypt::provision::QEMU_PAGE) } {
-        #[cfg(preserve_plain_volume)]
+    #[cfg(all(not(disk_root_key), preserve_plain_volume))]
+    return match unsafe { crypt::provision::from_page(crypt::provision::QEMU_PAGE) } {
         Some(k) => mount::Root::OnDiskOrLegacy(k),
-        #[cfg(not(preserve_plain_volume))]
-        Some(k) => mount::Root::Given(k),
         None => mount::Root::Missing,
-    }
+    };
+    #[cfg(all(not(disk_root_key), not(preserve_plain_volume)))]
+    mount::Root::provided(unsafe { crypt::provision::from_page(crypt::provision::QEMU_PAGE) })
 }
 
 #[no_mangle]
@@ -492,22 +491,21 @@ pub extern "C" fn storage_task() {
     if disk.as_mut().is_some_and(|d| d.on_trial()) {
         unsafe { READY_PAGE.add(7).write_volatile(ON_TRIAL) };
     }
-    // The installed apps move to Android's userdata partition once VioletOS has claimed it.
-    // Only a failed move is reported (the Open Runtime logs the room the apps have).
-    if let Some(device) = disk.as_mut() {
-        let adopted = device.adopt_userdata();
-        if adopted.starts_with(b"APPS MOVE") || adopted == b"USERDATA READ" {
-            diagnostic = adopted;
-        }
-    }
-    // /data's volume. A disk that is there always answers for it: a volume
-    // that does not open (or has no room, or is not where it was made)
-    // answers ENODEV and is reported, never OFFLINE ("nothing kept").
-    // A disk lost after this (a failed read below or a timed-out commit)
-    // does not turn into "no disk, nothing kept" for /data (see below).
+    // /data's volume. A disk that is there always answers for it, even if
+    // its platform key is unavailable. Never attempt userdata adoption or
+    // volume placement when the selected key source has already refused it.
     let had_disk = disk.is_some();
     if let Some(device) = disk.as_mut() {
-        data().set_root(root());
+        let device_root = root();
+        if !matches!(&device_root, mount::Root::Missing) {
+            // The installed apps move to Android's userdata partition once
+            // VioletOS has claimed it. Only a failed move is reported.
+            let adopted = device.adopt_userdata();
+            if adopted.starts_with(b"APPS MOVE") || adopted == b"USERDATA READ" {
+                diagnostic = adopted;
+            }
+        }
+        data().set_root(device_root);
         let wrong = data().open(device);
         if !wrong.is_empty() && diagnostic.is_empty() {
             diagnostic = wrong;
