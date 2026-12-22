@@ -8,6 +8,7 @@ import json
 import msvcrt
 import os
 from pathlib import Path
+import queue
 import re
 import socket
 import struct
@@ -20,32 +21,41 @@ RAM_SIZE = 1024**3
 
 
 class QMP:
-    def __init__(self, port: int, process: subprocess.Popen, timeout: float = 20):
-        deadline = time.monotonic() + timeout
-        while True:
-            if process.poll() is not None:
-                raise RuntimeError(
-                    "QEMU exited before its monitor opened; check guest.log"
-                )
-            try:
-                self.sock = socket.create_connection(("127.0.0.1", port), timeout=1)
-                break
-            except OSError:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("QEMU monitor did not open")
-                time.sleep(0.1)
-        self.sock.settimeout(15)
-        self.stream = self.sock.makefile("rwb", buffering=0)
-        self.next_id = 0
-        if "QMP" not in self._receive():
-            self.close()
-            raise RuntimeError("Unexpected QEMU monitor greeting")
-        self.command("qmp_capabilities")
+    """The monitor is carried over inherited child pipes, with no TCP listener."""
 
-    def _receive(self):
-        raw = self.stream.readline()
-        if not raw:
-            raise ConnectionError("QEMU monitor closed")
+    def __init__(self, process: subprocess.Popen, timeout: float = 20):
+        if process.stdin is None or process.stdout is None:
+            raise ValueError("QEMU monitor pipes are unavailable")
+        self.stdin = process.stdin
+        self.responses = queue.Queue()
+        self.next_id = 0
+        self.reader = threading.Thread(
+            target=self.read_monitor, args=(process.stdout,), daemon=True
+        )
+        self.reader.start()
+        try:
+            if "QMP" not in self._receive(time.monotonic() + timeout):
+                raise RuntimeError("Unexpected QEMU monitor greeting")
+            self.command("qmp_capabilities")
+        except BaseException:
+            self.close()
+            raise
+
+    def read_monitor(self, stream):
+        try:
+            with stream:
+                for line in stream:
+                    self.responses.put(line)
+        finally:
+            self.responses.put(None)
+
+    def _receive(self, deadline: float):
+        try:
+            raw = self.responses.get(timeout=max(0, deadline - time.monotonic()))
+        except queue.Empty:
+            raise TimeoutError("QEMU monitor did not respond; check guest.log") from None
+        if raw is None:
+            raise ConnectionError("QEMU monitor closed; check guest.log")
         return json.loads(raw)
 
     def command(self, name: str, **arguments):
@@ -53,9 +63,11 @@ class QMP:
         request = {"execute": name, "id": self.next_id}
         if arguments:
             request["arguments"] = arguments
-        self.stream.write(json.dumps(request).encode() + b"\r\n")
+        self.stdin.write(json.dumps(request).encode() + b"\r\n")
+        self.stdin.flush()
+        deadline = time.monotonic() + 15
         while True:
-            response = self._receive()
+            response = self._receive(deadline)
             if response.get("id") == self.next_id:
                 if "error" in response:
                     raise RuntimeError(f"QEMU {name}: {response['error']['desc']}")
@@ -75,8 +87,8 @@ class QMP:
         return int(match.group(1), 16)
 
     def close(self):
-        self.stream.close()
-        self.sock.close()
+        self.stdin.close()
+        self.reader.join(timeout=2)
 
 
 class GuestRAM:
@@ -267,16 +279,80 @@ def persistent_secret(path: Path, length: int) -> bytes:
     return value
 
 
-class SerialTransport:
-    """QEMU's existing six-byte touch report channel via a loopback socket."""
+def serial_listener() -> socket.socket:
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(4)
+        listener.settimeout(0.2)
+        return listener
+    except BaseException:
+        listener.close()
+        raise
 
-    def __init__(self, port: int, log_path: Path):
-        self.socket = socket.create_connection(("127.0.0.1", port), timeout=10)
+
+def tcp_peer_pid(connection: socket.socket) -> int | None:
+    """Use Windows' IPv4 owner-PID table to identify the connecting process."""
+    local_host, local_port = connection.getsockname()
+    peer_host, peer_port = connection.getpeername()
+    local_address = int.from_bytes(socket.inet_aton(local_host), "little")
+    peer_address = int.from_bytes(socket.inet_aton(peer_host), "little")
+    get_table = ctypes.WinDLL("iphlpapi", use_last_error=True).GetExtendedTcpTable
+    get_table.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD),
+                          wintypes.BOOL, wintypes.ULONG, ctypes.c_int, wintypes.ULONG]
+    get_table.restype = wintypes.DWORD
+    size = wintypes.DWORD()
+    # TCP_TABLE_OWNER_PID_CONNECTIONS (4), ERROR_INSUFFICIENT_BUFFER (122).
+    result = get_table(None, ctypes.byref(size), False, socket.AF_INET, 4, 0)
+    for _ in range(5):
+        if result != 122:
+            break
+        buffer = ctypes.create_string_buffer(size.value)
+        result = get_table(buffer, ctypes.byref(size), False, socket.AF_INET, 4, 0)
+    if result:
+        raise ctypes.WinError(result)
+    count = struct.unpack_from("<I", buffer)[0]
+    for index in range(count):
+        state, source, source_port, dest, dest_port, pid = struct.unpack_from(
+            "<6I", buffer, 4 + 24 * index
+        )
+        if (state == 5 and source == peer_address and dest == local_address
+                and socket.ntohs(source_port & 0xffff) == peer_port
+                and socket.ntohs(dest_port & 0xffff) == local_port):
+            return pid
+    return None
+
+
+class SerialTransport:
+    """Accept a serial connection only from the exact QEMU child."""
+
+    def __init__(self, listener: socket.socket, process: subprocess.Popen, log_path: Path):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and process.poll() is None:
+            try:
+                connection, _ = listener.accept()
+            except socket.timeout:
+                continue
+            try:
+                if tcp_peer_pid(connection) == process.pid and process.poll() is None:
+                    self.socket = connection
+                    break
+            except BaseException:
+                connection.close()
+                raise
+            connection.close()
+        else:
+            raise TimeoutError("QEMU serial connection from expected process did not open")
         self.socket.settimeout(0.5)
         self.stopped = threading.Event()
-        self.log = log_path.open("wb")
-        self.reader = threading.Thread(target=self.read_uart, daemon=True)
-        self.reader.start()
+        try:
+            self.log = log_path.open("wb")
+            self.reader = threading.Thread(target=self.read_uart, daemon=True)
+            self.reader.start()
+        except BaseException:
+            self.socket.close()
+            raise
 
     def read_uart(self):
         while not self.stopped.is_set():
