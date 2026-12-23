@@ -6,6 +6,10 @@ A package is a VPK2 record: header[24] | image[size] | signature trailer[80]
 (sign.py). inspect() checks a record's shape; given the pinned keys it also
 checks the publisher signature, as the supervisor does before running it.
 
+The header's code size is whole 4 KiB pages. Its low 12 bits count the blank
+pages the component starts with after its image (its .bss, and .data that ends
+in zeros): the supervisor maps them zeroed, and the package does not carry them.
+
 The header's ABI word also names the CPU architecture the image was built for
 (ARCH_ABI): nothing for AArch32, so every 32-bit package is byte for byte what
 it was, and 0x64 in the top byte for AArch64. The word is inside the signed
@@ -61,6 +65,19 @@ TRAILER = 80
 # supervisor.c TOTAL - 1: the most records a catalog may hold (parse).
 MAX_RECORDS = 31
 OWN_STACK = (4, 5, 6, 7, 8, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31)
+
+
+def split_code(word):
+    """(code bytes, blank pages after the image) of a header's code word."""
+    return word & ~0xFFF, word & 0xFFF
+
+
+def trim_blank(image, code):
+    """(image without its blank tail, blank pages to map after it). `image` runs
+    from the code to the end of .bss; what stays holds at least the code."""
+    kept = max(len(image.rstrip(b"\0")), code)
+    pages = lambda size: (size + 4095) // 4096
+    return image[:kept], pages(len(image)) - pages(kept)
 
 
 def package_window(identity):
@@ -151,8 +168,12 @@ def inspect(blob, keys=None, target=None, arch=None):
     ):
         raise ValueError("unsupported package or ABI")
     window = package_window(identity)
-    if not 0 < code <= size <= window or code % 4096 or len(blob) != HEADER + size + TRAILER:
+    code, blank = split_code(code)
+    if not 0 < code <= size or (size + 4095) // 4096 * 4096 + blank * 4096 > window or len(blob) != HEADER + size + TRAILER:
         raise ValueError("invalid segment sizes")
+    # Both end in a fixed footer, so neither has a blank tail to leave out.
+    if blank and (11 <= identity <= 14 or abi == touch_assets_abi(arch)):
+        raise ValueError("package with a footer cannot have blank pages")
     if identity == 4 and abi == touch_assets_abi(arch) and size - code < 32:
         raise ValueError("Touch package missing board asset digest")
     image = blob[HEADER : HEADER + size]

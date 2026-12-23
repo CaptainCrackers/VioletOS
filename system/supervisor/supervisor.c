@@ -420,6 +420,12 @@ static unsigned package_version(const struct package *p) {
   return version;
 }
 
+// A header's code size is whole pages; its low bits count the blank pages the
+// component starts with after its image (image/packages/package_format.py
+// split_code), which the package does not carry.
+static unsigned code_bytes(const struct package *p) { return p->code & ~(PAGE - 1u); }
+static unsigned blank_pages(const struct package *p) { return p->code & (PAGE - 1u); }
+
 // Services whose stack is kept out of their image (stack_top), so their
 // package may fill SERVICE_WINDOW. Everyone else keeps the 0x3e000 window
 // below the stack at 0x13e000 (Runtime: 0x38000, under its larger stack).
@@ -443,7 +449,7 @@ static bool touch_assets_match(const struct package *p) {
   static bool hashed;
   static unsigned char digest[32];
   size_t bytes = (uintptr_t)touch_assets_end - (uintptr_t)touch_assets;
-  if (!bytes || bytes > IPC_BUFFER - TOUCH_ASSET_VA || p->size - p->code < sizeof(digest))
+  if (!bytes || bytes > IPC_BUFFER - TOUCH_ASSET_VA || p->size - code_bytes(p) < sizeof(digest))
     return false;
   if (!hashed) {
     package_sha256(touch_assets, bytes, digest);
@@ -470,16 +476,17 @@ static bool valid_package(const struct package *p, unsigned limit) {
 #endif
   if (p->magic != 0x324b5056 ||
       !abi_ok || !p->id || p->id == PACKAGES ||
-      !allowed_id || !p->code || p->code % PAGE || p->size < p->code ||
+      !allowed_id || !code_bytes(p) || p->size < code_bytes(p) ||
       p->size > limit - sizeof(*p) - SIGNATURE ||
-      p->size > package_window(p->id))
+      p->size > package_window(p->id) ||
+      (p->size + PAGE - 1) / PAGE + blank_pages(p) > package_window(p->id) / PAGE)
     return false;
 #ifdef VIOLET_MOTO
-  if (p->id == TOUCH && p->abi == TOUCH_ASSET_ABI && !touch_assets_match(p))
+  if (p->id == TOUCH && p->abi == TOUCH_ASSET_ABI && (blank_pages(p) || !touch_assets_match(p)))
     return false;
 #endif
   if (p->id >= 11 && p->id < COUNT) {
-    if (p->size > 65512 || p->size < p->code + 20 ||
+    if (blank_pages(p) || p->size > 65512 || p->size < code_bytes(p) + 20 ||
         memcmp(p->bytes + p->size - 20, "APP1", 4))
       return false;
     const unsigned char *name = p->bytes + p->size - 16;
@@ -626,8 +633,7 @@ static void private_page(struct process *p, unsigned va,
 // packages may use the whole SERVICE_WINDOW.
 enum { STORAGE_STACK_TOP = 0x02400000, STORAGE_STACK_PAGES = 32 };
 // Storage's cipher scratch (services/storage/crypt/mod.rs SCRATCH, its
-// DATA_BATCH): zeroed private RAM outside its package, which as .bss would
-// count against the handset catalog's window.
+// DATA_BATCH): zeroed private RAM outside its image.
 enum { STORAGE_SCRATCH = 0x02800000, STORAGE_SCRATCH_PAGES = 4 };
 enum { RADIO_STACK_TOP = 0x02600000, RADIO_STACK_PAGES = 8 };
 enum { SERVICE_STACK_TOP = 0x02a00000 };
@@ -667,8 +673,10 @@ static void prepare_process(unsigned id) {
   for (unsigned off = 0; off < pkg->size; off += PAGE) {
     unsigned n = pkg->size - off;
     private_page(p, BASE + off, pkg->bytes + off, n > PAGE ? PAGE : n,
-                 off < pkg->code);
+                 off < code_bytes(pkg));
   }
+  for (unsigned i = 0, at = (pkg->size + PAGE - 1) & ~(PAGE - 1u); i < blank_pages(pkg); i++)
+    private_page(p, BASE + at + i * PAGE, 0, 0, false);
 #ifdef VIOLET_MOTO
   if (id == TOUCH && pkg->abi == TOUCH_ASSET_ABI) {
     unsigned bytes = (uintptr_t)touch_assets_end - (uintptr_t)touch_assets;
@@ -805,7 +813,7 @@ static void quit_app(unsigned id) {
   if (!p->running)
     return;
   check(seL4_TCB_Suspend(p->task.thread));
-  for (unsigned off = p->package->code; off < p->package->size; off += PAGE) {
+  for (unsigned off = code_bytes(p->package); off < p->package->size; off += PAGE) {
     unsigned n = p->package->size - off;
     fill_frame(p->frames[off / PAGE], p->package->bytes + off,
                n > PAGE ? PAGE : n);

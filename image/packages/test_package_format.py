@@ -307,6 +307,24 @@ class Format(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unsupported package or ABI"):
                 inspect(record(5, 32), arch=arch)
 
+    def test_blank_pages_after_the_image(self):
+        """Zeroed memory at the end is counted in the header, not carried."""
+        trim = package_format.trim_blank
+        self.assertEqual(trim(b"c" * 4096 + b"d" + bytes(8191), 4096), (b"c" * 4096 + b"d", 1))
+        self.assertEqual(trim(b"c" * 4096 + b"d" + bytes(100), 4096), (b"c" * 4096 + b"d", 0))
+        self.assertEqual(trim(b"c" * 4096 + bytes(1), 4096), (b"c" * 4096, 1))
+        self.assertEqual(trim(bytes(4096), 4096), (bytes(4096), 0))  # code is always carried
+        window = package_format.package_window(5) // 4096
+        for size, blank, fits in ((8192, window - 2, True), (8192, window - 1, False), (8193, window - 2, False)):
+            blob = self.keys.dev.sign(unsigned(5, size=size, code=4096 | blank), 1)
+            if fits:
+                self.assertEqual(inspect(blob, self.keys.points, "qemu"), 5)
+            else:
+                with self.assertRaisesRegex(ValueError, "invalid segment sizes"):
+                    inspect(blob)
+        with self.assertRaisesRegex(ValueError, "footer"):
+            inspect(self.keys.dev.sign(unsigned(11, code=4096 | 1), 1))
+
     def test_catalog_round_trip(self):
         blobs = [self.keys.dev.sign(unsigned(i, size=4096 + 4 * i + 1), i) for i in (1, 3, 4, 5, 7)]
         catalog = pack(blobs)

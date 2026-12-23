@@ -194,7 +194,7 @@ macro_rules! fs {
 impl<D: BlockDev + Clone> Vfs<D> {
     pub const fn new() -> Self {
         Vfs {
-            fs: Fs::new(volume::Slot(None)),
+            fs: Fs::new(volume::Slot(volume::Later::Empty)),
             ready: false,
             broken: false,
             epoch: 0,
