@@ -261,7 +261,8 @@ def kernel_compiler():
         return None
     args = shlex.split(line)
     incs = [a for a in args if a.startswith("-I") and ("libsel4" in a or "autoconf" in a or "gen_config" in a)]
-    return Path(args[0]), incs
+    # seL4's toolchain file runs the compiler through ccache when it finds one.
+    return Path(args[1] if Path(args[0]).name == "ccache" else args[0]), incs
 
 
 def c_flags(cc):

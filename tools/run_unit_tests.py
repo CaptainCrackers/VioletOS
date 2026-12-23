@@ -70,8 +70,19 @@ SYSTEM_INCLUDE_PREFIXES = (
 )
 
 
+def _absolute(tool: Path) -> Path:
+    """`tool` as an absolute path, without following links (a rustup proxy is told which tool
+    it is by its name). The Makefile's fallback is a path from the repository's root, and the
+    cargo tests and the tests of this runner start the tools from other folders."""
+    return Path(os.path.abspath(tool))
+
+
 def resolve_rustc(explicit: str | None = None) -> Path:
     """Locate host rustc (matching Makefile HOST_RUSTC fallback order)."""
+    return _absolute(_find_rustc(explicit))
+
+
+def _find_rustc(explicit: str | None = None) -> Path:
     candidates: list[str] = []
     if explicit:
         candidates.append(explicit)
@@ -99,6 +110,10 @@ def resolve_rustc(explicit: str | None = None) -> Path:
 
 def resolve_cargo(rustc_path: Path, explicit: str | None = None) -> Path:
     """Locate host cargo matching rustc."""
+    return _absolute(_find_cargo(rustc_path, explicit))
+
+
+def _find_cargo(rustc_path: Path, explicit: str | None = None) -> Path:
     if explicit and Path(explicit).exists():
         return Path(explicit)
     if os.environ.get("HOST_CARGO") and Path(os.environ["HOST_CARGO"]).exists():

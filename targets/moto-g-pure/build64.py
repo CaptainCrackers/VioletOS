@@ -237,6 +237,17 @@ def build(out, stock_path, probe_stage=None):
     # (image/packages/build.py).
     if os.environ.get("VIOLET_DISPLAY_OVERLAY") != "0":
         defines.append("-DVIOLET_DISPLAY_OVERLAY")
+    # VIOLET_NO_BLUETOOTH=1: an image without the Bluetooth service, for when
+    # the full catalog is over its limit (image/packages/package_format.py). The
+    # supervisor accepts the catalog without it, and the Open Runtime answers
+    # its apps that Bluetooth is off (image/packages/build.py). Never a release.
+    selected = SELECTED
+    if os.environ.get("VIOLET_NO_BLUETOOTH") == "1":
+        if os.environ.get("VIOLET_RELEASE") == "1":
+            sys.exit("VIOLET_NO_BLUETOOTH=1 is a bring-up image, never a release")
+        defines.append("-DVIOLET_NO_BLUETOOTH")
+        selected = SELECTED - {"bluetooth"}
+        print("VIOLET_NO_BLUETOOTH=1: this image has no Bluetooth service")
 
     def run(command, **kwargs):
         subprocess.run([str(c) for c in command], cwd=out, check=True, **kwargs)
@@ -255,7 +266,7 @@ def build(out, stock_path, probe_stage=None):
         obj = out / ("component-" + source.name + ".o")
         run(common + incs + defines + ["-DVIOLET_COMPONENT", "-I", out, "-I", platform_include, "-std=gnu11", "-c", source, "-o", obj])
         shims.append(obj)
-    packages.components(REPO, out, cc, common, incs, rustc, shims, None, SELECTED, HERE / "emmc.rs", "moto")
+    packages.components(REPO, out, cc, common, incs, rustc, shims, None, selected, HERE / "emmc.rs", "moto")
 
     # The supervisor: root task, built-in catalog, package verifier, boot history.
     (out / "catalog.S").write_text('.section .rodata.catalog,"a"\n.balign 4\n.global builtin_catalog,builtin_catalog_end\n'

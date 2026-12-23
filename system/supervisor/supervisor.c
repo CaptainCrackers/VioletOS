@@ -552,8 +552,13 @@ static bool parse(const struct archive *a, unsigned limit) {
   if (VM_AARCH64 && found[OPEN_RT] && !found[NET])
     return false;
   // Nor without the Bluetooth service, which holds its HCI and the host (services/bluetooth).
+  // A VIOLET_NO_BLUETOOTH=1 image has none by design (targets/moto-g-pure/build64.py):
+  // nobody maps the HCI pages, and its Open Runtime answers for the service
+  // itself (runtime/open/btremote.rs, cfg no_bluetooth).
+#ifndef VIOLET_NO_BLUETOOTH
   if (VM_AARCH64 && found[OPEN_RT] && !found[BT])
     return false;
+#endif
   // Nor without the file bridge, which holds its /data (services/files).
   if (VM_AARCH64 && found[OPEN_RT] && !found[FILES])
     return false;
