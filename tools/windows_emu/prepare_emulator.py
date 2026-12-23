@@ -16,14 +16,17 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
+import uuid
 import urllib.parse
 import urllib.request
 
 from emulator import CACHE, image_bundle
+from emulator_trust import QEMU_SHA, native_environment, seal_tree, system_directory, verify_tree
+from windows_qemu import check_regular, require_owner, validate_state_directory
 
 RELEASE = "https://tellviolet.com/download/mac/latest.json"
 QEMU_URL = "https://qemu.weilnetz.de/w64/2026/qemu-w64-setup-20261218.exe"
-QEMU_SHA = "43314f79211c787b33cbee2647fd7dadeb95d805643c34613279663177a1e64a"
 QEMU_BYTES = 199224856
 ZIP_URL = "https://github.com/ip7z/7zip/releases/download/26.06/7z2606-x64.msi"
 ZIP_SHA = "6dc822569e777d9a3ecd5ffcbc22b55600af87e6c5d9810a64e8566cf5a4af9f"
@@ -31,6 +34,7 @@ BUNDLE_PATH = "Violet Agent/Violet Agent.app/Contents/Resources/Emulator"
 
 
 def verified(path: Path, digest: str, size: int | None = None) -> bool:
+    check_regular(path)
     if not path.is_file() or (size is not None and path.stat().st_size != size):
         return False
     with path.open("rb") as file:
@@ -43,6 +47,7 @@ def fetch(
     if verified(destination, digest, size):
         return
     partial = destination.with_suffix(destination.suffix + ".partial")
+    check_regular(partial)
     print(f"Downloading {destination.name}", flush=True)
     if parallel > 1 and size is not None:
 
@@ -50,6 +55,7 @@ def fetch(
             first = index * size // parallel
             last = (index + 1) * size // parallel - 1
             segment = destination.with_suffix(destination.suffix + f".segment-{index}")
+            check_regular(segment)
             request = urllib.request.Request(
                 url, headers={"Range": f"bytes={first}-{last}"}
             )
@@ -94,7 +100,7 @@ def fetch(
 
 def extract_msi_cabinet(msi_path: Path, cabinet_path: Path):
     """Read the embedded cabinet through the Windows Installer read-only API."""
-    msi = ctypes.WinDLL("msi")
+    msi = ctypes.WinDLL(str(system_directory() / "msi.dll"))
     uint = ctypes.c_uint
     msi.MsiOpenDatabaseW.argtypes = [
         ctypes.c_wchar_p,
@@ -142,23 +148,35 @@ def extract_msi_cabinet(msi_path: Path, cabinet_path: Path):
                 msi.MsiCloseHandle(handle)
 
 
+def publish_tree(staged, destination):
+    # Retain previous cache data if it existed; never extract into it.
+    if destination.exists():
+        check_regular(destination, directory=True)
+        require_owner(destination)
+        destination.rename(destination.with_name(destination.name + ".previous-" + uuid.uuid4().hex))
+    staged.rename(destination)
+
+
 def archive_reader(cache: Path) -> Path:
     directory = cache / "7zip"
     executable = directory / "7z.exe"
     msi = cache / "7z2606-x64.msi"
     fetch(ZIP_URL, msi, ZIP_SHA)
-    if executable.is_file() and (directory / "7z.dll").is_file():
+    try:
+        verify_tree(directory, "7zip", ZIP_SHA)
         return executable
-    directory.mkdir(exist_ok=True)
-    cabinet = cache / "7zip.cab"
-    extract_msi_cabinet(msi, cabinet)
-    for name in ("7z.exe", "7z.dll"):
-        subprocess.run(
-            ["expand.exe", str(cabinet), f"-F:_{name}", str(directory)],
-            check=True,
-            stdout=subprocess.DEVNULL,
-        )
-        (directory / f"_{name}").replace(directory / name)
+    except (OSError, ValueError):
+        pass
+    with tempfile.TemporaryDirectory(dir=cache) as folder:
+        staged = Path(folder) / "7zip"
+        staged.mkdir()
+        cabinet = Path(folder) / "7zip.cab"
+        extract_msi_cabinet(msi, cabinet)
+        for name in ("7z.exe", "7z.dll"):
+            subprocess.run([str(system_directory() / "expand.exe"), str(cabinet), f"-F:_{name}", str(staged)], check=True, stdout=subprocess.DEVNULL, cwd=system_directory(), env=native_environment())
+            (staged / f"_{name}").replace(staged / name)
+        seal_tree(staged, "7zip", ZIP_SHA)
+        publish_tree(staged, directory)
     return executable
 
 
@@ -173,22 +191,17 @@ def qemu_runtime(cache: Path, archive: Path) -> Path:
     fetch(QEMU_URL, installer, QEMU_SHA, QEMU_BYTES, parallel=12)
     directory = cache / "qemu"
     executable = directory / "qemu-system-aarch64.exe"
-    if not executable.is_file():
-        directory.mkdir(exist_ok=True)
-        subprocess.run(
-            [
-                str(archive),
-                "x",
-                "-y",
-                f"-o{directory}",
-                str(installer),
-                "-bso0",
-                "-bsp0",
-            ],
-            check=True,
-        )
+    try:
+        verify_tree(directory, "qemu", QEMU_SHA)
+    except (OSError, ValueError):
+        with tempfile.TemporaryDirectory(dir=cache) as folder:
+            staged = Path(folder) / "qemu"
+            staged.mkdir()
+            subprocess.run([str(archive), "x", "-y", f"-o{staged}", str(installer), "-bso0", "-bsp0"], check=True, cwd=archive.parent, env=native_environment())
+            seal_tree(staged, "qemu", QEMU_SHA)
+            publish_tree(staged, directory)
     result = subprocess.run(
-        [str(executable), "--version"], check=True, text=True, capture_output=True
+        [str(executable), "--version"], check=True, text=True, capture_output=True, cwd=executable.parent, env=native_environment()
     )
     if "version 11.2.0" not in result.stdout:
         raise ValueError("Unexpected QEMU runtime version")
@@ -197,11 +210,21 @@ def qemu_runtime(cache: Path, archive: Path) -> Path:
 
 def release_bundle(cache: Path, archive: Path, refresh: bool) -> Path:
     manifest_path = cache / "release.json"
-    if manifest_path.is_file() and not refresh:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    else:
-        with urllib.request.urlopen(RELEASE, timeout=30) as response:
-            manifest = json.load(response)
+    existing = cache / "release-image" / BUNDLE_PATH
+    if not refresh:
+        try:
+            manifest = verify_tree(existing, "guest")
+            image_bundle(existing)
+            return existing
+        except (OSError, ValueError, KeyError):
+            pass
+    # An unsealed local release.json is never an authority for extraction.
+    request = urllib.request.Request(RELEASE, headers={"User-Agent": "VioletOS-Windows-Emulator/1.0", "Accept": "application/json"})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        origin = urllib.parse.urlparse(response.geturl())
+        if origin.scheme != "https" or origin.hostname not in ("tellviolet.com", "downloads.tellviolet.com"):
+            raise ValueError("Unexpected Violet release metadata origin")
+        manifest = json.load(response)
     version = manifest["version"]
     if not re.fullmatch(r"\d+\.\d+\.\d+", version):
         raise ValueError("Invalid Violet release version")
@@ -220,37 +243,29 @@ def release_bundle(cache: Path, archive: Path, refresh: bool) -> Path:
         raise ValueError("Violet download manifest is invalid")
     disk_image = cache / filename
     fetch(url, disk_image, digest, size)
-    if refresh and manifest_path.exists():
-        prior = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if prior["sha256"] != digest:
-            # Keep older images intact and stage the new image separately.
-            output = cache / f"release-image-{version}"
-        else:
-            output = cache / "release-image"
-    else:
-        output = cache / "release-image"
+    output = cache / "release-image"
+    if refresh and existing.exists():
+        try:
+            prior = verify_tree(existing, "guest")
+            if prior["sha256"] != digest:
+                output = cache / f"release-image-{version}"
+        except (OSError, ValueError, KeyError):
+            pass
     bundle = output / BUNDLE_PATH
     try:
+        verify_tree(bundle, "guest", manifest)
         image_bundle(bundle)
     except (OSError, ValueError, KeyError):
-        output.mkdir(exist_ok=True)
-        prefix = BUNDLE_PATH.replace("/", "\\")
-        subprocess.run(
-            [
-                str(archive),
-                "x",
-                "-y",
-                f"-o{output}",
-                str(disk_image),
-                prefix + "\\manifest.json",
-                prefix + "\\image\\*",
-                "-bso0",
-                "-bsp0",
-            ],
-            check=True,
-        )
-        image_bundle(bundle)
+        with tempfile.TemporaryDirectory(dir=cache) as folder:
+            staged = Path(folder) / "release-image"
+            staged.mkdir()
+            prefix = BUNDLE_PATH.replace("/", "\\")
+            subprocess.run([str(archive), "x", "-y", f"-o{staged}", str(disk_image), prefix + "\\manifest.json", prefix + "\\image\\*", "-bso0", "-bsp0"], check=True, cwd=archive.parent, env=native_environment())
+            image_bundle(staged / BUNDLE_PATH)
+            seal_tree(staged / BUNDLE_PATH, "guest", manifest)
+            publish_tree(staged, output)
     if output.name == "release-image":
+        check_regular(manifest_path)
         manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     print(f"Verified Violet {version} guest bundle", flush=True)
     return bundle
@@ -265,8 +280,8 @@ def main():
         help="Prepare the latest official release in a separate versioned folder",
     )
     args = parser.parse_args()
-    cache = args.cache.resolve()
-    cache.mkdir(parents=True, exist_ok=True)
+    cache = args.cache.absolute()
+    validate_state_directory(cache)
     archive = archive_reader(cache)
     qemu = qemu_runtime(cache, archive)
     bundle = release_bundle(cache, archive, args.refresh)

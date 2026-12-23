@@ -12,6 +12,11 @@ GUEST = 0x49128000
 COMMANDS = 0x49140000
 EVENTS = 0x49129000
 MASK = 0xFFFFFFFF
+CAP_TELEMETRY = 1 << 7
+TF_LOCKED = 1 << 0
+TF_COVERS = 1 << 3
+TF_ASLEEP = 1 << 4
+TF_FOCUSED = 1 << 5
 KEYS = {
     "Return": 0x28,
     "KP_Enter": 0x28,
@@ -38,6 +43,7 @@ class KeyboardRing:
         self.events = 0
         self.pending = None
         self.queue = deque()
+        self.recipient = None
         self.error = ""
         # RAM belongs to our paused QEMU before boot. Leave the touch/UART
         # fixture intact; only the command-ring header is initialized.
@@ -49,18 +55,53 @@ class KeyboardRing:
         magic, version, session, _, caps = struct.unpack(
             "<5I", self.ram.read(GUEST, 20)
         )
-        return (magic, version, session) == (MAGIC, VERSION, self.session) and bool(
-            caps & 2
+        return (magic, version, session) == (MAGIC, VERSION, self.session) and bool(caps & 2)
+
+    def current_recipient(self):
+        magic, version, session, _, caps = struct.unpack(
+            "<5I", self.ram.read(GUEST, 20)
         )
+        if (
+            (magic, version, session) != (MAGIC, VERSION, self.session)
+            or not caps & 2
+            or not caps & CAP_TELEMETRY
+        ):
+            return None
+        # The telemetry writer uses an odd/even seqlock; never trust a torn
+        # snapshot or an uninitialized foreground identifier.
+        snapshot = self.ram.read(GUEST + 0x80, 0x60)
+        before, flags, pid = struct.unpack_from("<III", snapshot)
+        after = struct.unpack("<I", self.ram.read(GUEST + 0x80, 4))[0]
+        if (
+            not before or before & 1 or before != after or not pid
+            or not flags & TF_FOCUSED or flags & (TF_LOCKED | TF_COVERS | TF_ASLEEP)
+        ):
+            return None
+        name = snapshot[0x20:0x40].split(b"\0", 1)[0]
+        mode = snapshot[0x40:0x60].split(b"\0", 1)[0]
+        if not name or mode not in (b"app", b"home"):
+            return None
+        return session, pid, name, mode
+
+    def cancel(self):
+        if self.queue:
+            self.error = "Queued keyboard input cancelled."
+        self.queue.clear()
+        self.recipient = None
 
     def _enqueue(self, operations):
-        if not self.ready():
-            self.error = "Phone keyboard is awaiting guest startup."
+        recipient = self.current_recipient()
+        if recipient is None:
+            self.cancel()
+            self.error = "Focus an unlocked phone text field before typing."
             return False
+        if self.recipient is not None and recipient != self.recipient:
+            self.cancel()
         if len(self.queue) + len(operations) > 256:
             self.error = "Phone keyboard queue is full."
             return False
         self.queue.extend(operations)
+        self.recipient = recipient
         return True
 
     def text(self, value):
@@ -84,7 +125,10 @@ class KeyboardRing:
 
     def poll(self):
         if not self.ready():
+            self.cancel()
             return
+        if self.recipient is not None and self.current_recipient() != self.recipient:
+            self.cancel()
         tail, event_head = struct.unpack("<II", self.ram.read(GUEST + 0x18, 8))
         available = (event_head - self.events) & MASK
         if available > 64:
@@ -109,6 +153,9 @@ class KeyboardRing:
                 self.error = "Phone keyboard acknowledgement timed out."
             return
         if not self.queue or tail != self.head:
+            return
+        if self.current_recipient() != self.recipient:
+            self.cancel()
             return
         op, arg0, arg1, payload = self.queue.popleft()
         request = (self.head + 1) & MASK or 1

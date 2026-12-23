@@ -40,6 +40,9 @@ from emulator_keyboard import (
     EVENTS,
     MAGIC,
     VERSION,
+    CAP_TELEMETRY,
+    TF_FOCUSED,
+    TF_LOCKED,
 )
 from windows_qemu import (MemoryWindow, StateLock, SerialTransport, dpapi,
                          persistent_secret, serial_listener)
@@ -191,7 +194,8 @@ class KeyboardTests(unittest.TestCase):
         ram = self.RAM()
         keyboard = KeyboardRing(ram)
         self.assertFalse(keyboard.text("early"))
-        ram.write(GUEST, struct.pack("<5I", MAGIC, VERSION, keyboard.session, 2, 2))
+        ram.write(GUEST, struct.pack("<5I", MAGIC, VERSION, keyboard.session, 2, 2 | CAP_TELEMETRY))
+        self.recipient(ram, 42)
         self.assertTrue(keyboard.text("héllo"))
         self.assertTrue(keyboard.key("BackSpace"))
         self.assertTrue(keyboard.key("Return"))
@@ -211,6 +215,29 @@ class KeyboardTests(unittest.TestCase):
             # The polling loop may immediately publish the next command.
         keyboard.poll()
         self.assertTrue(keyboard.idle)
+
+    @staticmethod
+    def recipient(ram, pid, flags=TF_FOCUSED, sequence=2):
+        ram.write(GUEST + 0x80, struct.pack("<III", sequence, flags, pid))
+        ram.write(GUEST + 0xa0, b"notes\0".ljust(32, b"\0"))
+        ram.write(GUEST + 0xc0, b"app\0".ljust(32, b"\0"))
+
+    def test_paste_cancels_on_recipient_change_lock_and_focus_loss(self):
+        for change in (lambda r, k: self.recipient(r, 43), lambda r, k: self.recipient(r, 42, TF_LOCKED), lambda r, k: self.recipient(r, 42, sequence=3), lambda r, k: k.cancel(), lambda r, k: r.put(GUEST + 8, k.session + 1)):
+            ram = self.RAM()
+            keyboard = KeyboardRing(ram)
+            ram.write(GUEST, struct.pack("<5I", MAGIC, VERSION, keyboard.session, 2, 2 | CAP_TELEMETRY))
+            self.recipient(ram, 42)
+            self.assertTrue(keyboard.text("x" * 80))
+            keyboard.poll()
+            self.assertEqual(keyboard.head, 1)
+            change(ram, keyboard)
+            ram.write(EVENTS, struct.pack("<IHHIi", 1, 1, 0, 1, 0))
+            ram.put(GUEST + 24, 1)
+            ram.put(GUEST + 28, 1)
+            keyboard.poll()
+            self.assertEqual(keyboard.head, 1)
+            self.assertFalse(keyboard.queue)
 
 
 class PrivateSerialTests(unittest.TestCase):
@@ -237,6 +264,10 @@ class PrivateSerialTests(unittest.TestCase):
                             self.assertEqual(unexpected.recv(1), b"")
                         except (ConnectionResetError, TimeoutError):
                             pass  # Windows may reset or defer closing an unaccepted socket.
+                        deadline = time.monotonic() + 5
+                        while log.stat().st_size < 5 and time.monotonic() < deadline:
+                            time.sleep(.02)
+                        self.assertEqual(log.read_bytes(), b"child")
                         serial.send(b"report")
                         self.assertEqual(child.wait(timeout=5), 0)
                         serial.reader.join(timeout=2)
@@ -250,6 +281,88 @@ class PrivateSerialTests(unittest.TestCase):
 
 
 class WindowsHostTests(unittest.TestCase):
+    def test_authenticated_tree_rejects_modified_or_extra_runtime_files(self):
+        from emulator_trust import seal_tree, verify_tree, tree_digest
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "qemu.exe").write_bytes(b"verified executable")
+            (root / "runtime.dll").write_bytes(b"verified library")
+            with patch.dict("emulator_trust.PINNED_TREES", {"qemu": tree_digest(root)}):
+                seal_tree(root, "qemu", "pinned archive")
+                self.assertEqual(verify_tree(root, "qemu", "pinned archive"), "pinned archive")
+                (root / "runtime.dll").write_bytes(b"replaced library")
+                with self.assertRaises(ValueError):
+                    verify_tree(root, "qemu", "pinned archive")
+                (root / "runtime.dll").write_bytes(b"verified library")
+                (root / "injected.dll").write_bytes(b"unexpected library")
+                with self.assertRaises(ValueError):
+                    verify_tree(root, "qemu", "pinned archive")
+
+    def test_custom_image_cannot_claim_existing_profile(self):
+        from emulator import bind_profile
+
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder)
+            persistent_secret(state / "root-key.dpapi", 32)
+            (state / "emulator.disk").touch()
+            with self.assertRaises(ValueError):
+                bind_profile(state, "custom-image")
+            bind_profile(state, "official")
+            with self.assertRaises(ValueError):
+                bind_profile(state, "custom-image")
+
+    def test_guest_board_bounds_and_rollback_floor(self):
+        import hashlib
+        import json
+        from emulator import image_bundle, machine_args
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            image = root / "image"
+            image.mkdir()
+            plan = {"board": "qemu64", "cores": 4, "image": "qemu64.bin", "load": 0x48000000, "entry": 0x48000000}
+            manifest = {"schemaVersion": 1, "arch": "aarch64", "memory": "1G", "board": "qemu64", "machine": "virt,gic-version=3", "cpu": "cortex-a53", "cores": 4, "imageDir": "image", "imagePlan": "image/qemu64.json", "initfs": "image/initfs.cpio"}
+            def write_bundle():
+                (image / "qemu64.json").write_text(json.dumps(plan), encoding="utf-8")
+                manifest["sha256"] = {key: hashlib.sha256((image / name).read_bytes()).hexdigest() for key, name in (("imagePlan", "qemu64.json"), ("image", "qemu64.bin"), ("initfs", "initfs.cpio"))}
+                (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            (image / "qemu64.bin").write_bytes(b"image")
+            (image / "initfs.cpio").write_bytes(b"initfs")
+            write_bundle()
+            (image / "rollback-floor").write_text("7", encoding="ascii")
+            with patch("emulator.ensure_disk"):
+                args = machine_args(root, root, 12345)
+            self.assertIn(f"loader,addr={0x47870004},data=7,data-len=4", args)
+            (image / "rollback-floor").write_text("4294967296", encoding="ascii")
+            with self.assertRaises(ValueError):
+                machine_args(root, root, 12345)
+            plan["entry"] = 0x48001000
+            write_bundle()
+            with self.assertRaises(ValueError):
+                image_bundle(root)
+            plan["entry"] = 0x48000000
+            (image / "qemu64.bin").write_bytes(b"x" * (0x1000000 + 1))
+            write_bundle()
+            with self.assertRaises(ValueError):
+                image_bundle(root)
+
+    def test_existing_disk_without_key_is_never_given_new_secret(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "root-key.dpapi"
+            with self.assertRaises(ValueError):
+                persistent_secret(path, 32, existing=True)
+            self.assertFalse(path.exists())
+
+    def test_unexpected_disk_type_is_rejected(self):
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder)
+            (state / "emulator.disk").mkdir()
+            with self.assertRaises(ValueError):
+                StateLock(state)
+
     def test_studio_preferences_retry_after_initial_refusal(self):
         from types import SimpleNamespace
         from unittest.mock import Mock, patch
@@ -271,7 +384,7 @@ class WindowsHostTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             state = Path(folder)
             args = ["emulator.py", "--state", folder, "--screenshot", str(state / "screen.png")]
-            with patch("sys.argv", args), patch("emulator.Emulator", side_effect=[first, second]), patch(
+            with patch("sys.argv", args), patch("emulator.resolve_launch", return_value=(None, None, state, "official")), patch("emulator.Emulator", side_effect=[first, second]), patch(
                 "emulator.apply_studio_preferences", side_effect=[StudioPreferencesRefused(), None]
             ) as apply, patch("emulator.time.sleep"):
                 main()

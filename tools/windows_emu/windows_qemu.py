@@ -11,6 +11,7 @@ from pathlib import Path
 import queue
 import re
 import socket
+import stat
 import struct
 import subprocess
 import threading
@@ -18,6 +19,66 @@ import time
 
 RAM_BASE = 0x40000000
 RAM_SIZE = 1024**3
+
+
+def check_regular(path: Path, directory=False):
+    """Reject reparse points and unexpected file kinds before opening state."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT or
+            not (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode))):
+        raise ValueError(f"Unexpected emulator state path: {path}")
+
+
+def require_owner(path: Path):
+    if not path.exists():
+        return
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel.LocalFree.restype = ctypes.c_void_p
+    advapi.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    advapi.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    advapi.GetNamedSecurityInfoW.argtypes = [wintypes.LPWSTR, ctypes.c_int, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    advapi.GetNamedSecurityInfoW.restype = wintypes.DWORD
+    advapi.EqualSid.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    token, owner, descriptor = wintypes.HANDLE(), ctypes.c_void_p(), ctypes.c_void_p()
+    if not advapi.OpenProcessToken(kernel.GetCurrentProcess(), 8, ctypes.byref(token)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        size = wintypes.DWORD()
+        advapi.GetTokenInformation(token, 1, None, 0, ctypes.byref(size))
+        if not size.value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        user = ctypes.create_string_buffer(size.value)
+        if not advapi.GetTokenInformation(token, 1, user, size, ctypes.byref(size)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        status = advapi.GetNamedSecurityInfoW(str(path), 1, 1, ctypes.byref(owner), None, None, None, ctypes.byref(descriptor))
+        if status:
+            raise ctypes.WinError(status)
+        sid = ctypes.cast(user, ctypes.POINTER(ctypes.c_void_p)).contents
+        if not owner.value or not advapi.EqualSid(owner, sid):
+            raise ValueError(f"Emulator state is owned by a different Windows account: {path}")
+    finally:
+        if descriptor.value:
+            kernel.LocalFree(descriptor)
+        kernel.CloseHandle(token)
+
+
+def validate_state_directory(path: Path):
+    for ancestor in reversed(path.absolute().parents):
+        check_regular(ancestor, directory=True)
+    check_regular(path, directory=True)
+    path.mkdir(parents=True, exist_ok=True)
+    check_regular(path, directory=True)
+    require_owner(path)
+    for name in ("root-key.dpapi", "root-key.next", "profile-binding.dpapi", "emulator.disk", "emulator.packages", "emulator.lock", "studio-pending", "guest.log", "guest-serial.log", "viewer-crash.log"):
+        check_regular(path / name)
+        require_owner(path / name)
 
 
 class QMP:
@@ -249,13 +310,17 @@ def dpapi(data: bytes, encrypt: bool) -> bytes:
             kernel.LocalFree(result.data)
 
 
-def persistent_secret(path: Path, length: int) -> bytes:
+def persistent_secret(path: Path, length: int, *, existing=False) -> bytes:
+    check_regular(path)
     if path.exists():
         value = dpapi(path.read_bytes(), False)
     else:
+        if existing:
+            raise ValueError("Existing emulator profile is missing its protected root key")
         value = os.urandom(length)
         temporary = path.with_suffix(".next")
-        temporary.write_bytes(dpapi(value, True))
+        with temporary.open("xb") as stream:
+            stream.write(dpapi(value, True))
         os.replace(temporary, path)
     if len(value) != length:
         raise ValueError(f"Invalid protected emulator state: {path.name}")
@@ -310,7 +375,7 @@ def tcp_peer_pid(connection: socket.socket) -> int | None:
 class SerialTransport:
     """Accept a serial connection only from the exact QEMU child."""
 
-    def __init__(self, listener: socket.socket, process: subprocess.Popen, log_path: Path):
+    def __init__(self, listener: socket.socket, process: subprocess.Popen, log_path: Path | None):
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline and process.poll() is None:
             try:
@@ -330,7 +395,7 @@ class SerialTransport:
         self.socket.settimeout(0.5)
         self.stopped = threading.Event()
         try:
-            self.log = log_path.open("wb")
+            self.log = log_path.open("wb") if log_path is not None else None
             self.reader = threading.Thread(target=self.read_uart, daemon=True)
             self.reader.start()
         except BaseException:
@@ -343,7 +408,9 @@ class SerialTransport:
                 data = self.socket.recv(8192)
                 if not data:
                     return
-                self.log.write(data)
+                if self.log is not None:
+                    self.log.write(data)
+                    self.log.flush()
             except socket.timeout:
                 continue
             except OSError:
@@ -356,14 +423,15 @@ class SerialTransport:
         self.stopped.set()
         self.socket.close()
         self.reader.join(timeout=2)
-        self.log.close()
+        if self.log is not None:
+            self.log.close()
 
 
 class StateLock:
     """A Windows kernel file lock prevents two hosts using the same guest disk."""
 
     def __init__(self, state: Path):
-        state.mkdir(parents=True, exist_ok=True)
+        validate_state_directory(state)
         self.file = (state / "emulator.lock").open("a+b")
         if self.file.tell() == 0:
             self.file.write(b"0")

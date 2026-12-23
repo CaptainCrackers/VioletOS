@@ -18,13 +18,19 @@ python tools/windows_emu/prepare_emulator.py
 python tools/windows_emu/emulator.py
 ```
 
-Preparation extracts the AArch64 guest from Violet's published Mac release and verifies its artifact checksums. It also obtains native QEMU and verifies the pinned archive checksums. The launcher itself performs no downloads; to use existing files offline:
+Preparation obtains release metadata over HTTPS, verifies the published DMG checksum, and extracts the AArch64 guest into a fresh staging directory. A Windows DPAPI-protected provenance record binds the bundle tree to that release metadata. The Windows QEMU and archive reader have pinned installer and extracted-tree hashes, including their DLLs. The launcher verifies these records before opening an established profile. Re-run preparation if a cached artifact fails verification.
+
+The launcher itself performs no downloads. To use existing files offline:
 
 ```powershell
 python tools/windows_emu/emulator.py --qemu C:\path\qemu-system-aarch64.exe --bundle C:\path\Emulator --state C:\path\profile
 ```
 
+Explicit unprepared executables are a user trust decision. An unprepared executable or guest bundle uses a separate identity-bound custom profile by default. If you supply `--state`, use a new directory or a matching custom profile. Established official profiles cannot be opened with custom artifacts. The launcher requires the existing protected root key when opening an existing disk and rejects unexpected file kinds, reparse points and state owned by another Windows account.
+
 The guest uses persistent encrypted storage and a Windows DPAPI-protected root key in the profile. A new profile imports Studio + Scrawl preferences through the existing guest mailbox, restarting the guest once if its new disk is not yet writable. Later launches preserve the settings you choose in the guest. The viewer supports touch, PC keyboard input, selectable audio devices, and optional microphone/speaker audio with echo cancellation. Click the guest home indicator or the Home button (Ctrl+H) to return to the app grid; ordinary touch swipes still work. Use `--live-audio` to enable audio at startup, or `--screenshot path.png` to capture the actual guest framebuffer and exit.
+
+Queued keyboard input stops when the foreground app, session, focus or lock state changes, when the viewer loses focus, or when navigation begins. The launcher validates the AArch64 board and image regions and forwards the optional verified-boot rollback floor. Raw QEMU and UART output is discarded by default. Use `--diagnostics` on a test profile to opt into persistent guest logs, which may contain sensitive guest data.
 
 ## Tests
 
