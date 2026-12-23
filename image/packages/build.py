@@ -363,7 +363,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         env_kv[env_file_var + ":sha"] = cas.sha256_file(p) if p and Path(p).is_file() else ""
     obj_hashes = [cas.sha256_file(o) for o in objects]
     transport_hash = cas.sha256_file(transport)
-    from package_format import package_abi, package_window, radio_abi, touch_assets_abi, trim_blank
+    from package_format import package_abi, package_window, radio_abi, touch_assets_abi, code_word, trim_zeros
 
     def _build_component(item):
         name = item["name"]
@@ -536,7 +536,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         ) if moto_radio else ld_text
         pub_hex = package_signer.keys[package_signer.key_id].hex()
         comp_digest = hashlib.sha256(json.dumps({
-            "v": 2,
+            "v": 3,
             "name": name,
             "id": item["id"],
             "title": item.get("title", ""),
@@ -671,7 +671,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 elf,
             ], env=env_snapshot)
             code_size, image = package_image(elf.read_bytes(), 0x02800000 if moto_radio else None)
-            blank = 0
+            word = code_word(code_size)
             if "entry" in item:
                 image += b"APP1" + item["title"].encode("ascii").ljust(16, b"\0")
                 if len(image) > 65512:
@@ -682,13 +682,13 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             if len(image) > window:
                 raise SystemExit(f"{name}: {len(image):#x} bytes, over its {window:#x}-byte package window")
             if "entry" not in item and not (target == "moto" and name == "touch"):
-                image, blank = trim_blank(image, code_size)
+                image, word = trim_zeros(image, code_size)
             header = struct.pack(
                 "<4s5I",
                 b"VPK2",
                 abi,
                 item["id"],
-                code_size | blank,
+                word,
                 len(image),
                 binascii.crc32(image),
             )

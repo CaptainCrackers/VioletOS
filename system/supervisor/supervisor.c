@@ -420,11 +420,14 @@ static unsigned package_version(const struct package *p) {
   return version;
 }
 
-// A header's code size is whole pages; its low bits count the blank pages the
-// component starts with after its image (image/packages/package_format.py
-// split_code), which the package does not carry.
-static unsigned code_bytes(const struct package *p) { return p->code & ~(PAGE - 1u); }
-static unsigned blank_pages(const struct package *p) { return p->code & (PAGE - 1u); }
+// A header's code word (image/packages/package_format.py split_code): the
+// code's size in whole pages, the zero bytes the package leaves out at the end
+// of its last page, and the blank pages mapped after the image.
+static unsigned code_bytes(const struct package *p) { return p->code & 0xff000; }
+static unsigned code_padding(const struct package *p) { return p->code >> 20; }
+static unsigned blank_pages(const struct package *p) { return p->code & 0xfff; }
+// The image's size in memory, before its blank pages.
+static unsigned image_bytes(const struct package *p) { return p->size + code_padding(p); }
 
 // Services whose stack is kept out of their image (stack_top), so their
 // package may fill SERVICE_WINDOW. Everyone else keeps the 0x3e000 window
@@ -476,17 +479,17 @@ static bool valid_package(const struct package *p, unsigned limit) {
 #endif
   if (p->magic != 0x324b5056 ||
       !abi_ok || !p->id || p->id == PACKAGES ||
-      !allowed_id || !code_bytes(p) || p->size < code_bytes(p) ||
+      !allowed_id || !code_bytes(p) || code_padding(p) % 8 ||
       p->size > limit - sizeof(*p) - SIGNATURE ||
-      p->size > package_window(p->id) ||
-      (p->size + PAGE - 1) / PAGE + blank_pages(p) > package_window(p->id) / PAGE)
+      p->size > package_window(p->id) || image_bytes(p) < code_bytes(p) ||
+      (image_bytes(p) + PAGE - 1) / PAGE + blank_pages(p) > package_window(p->id) / PAGE)
     return false;
 #ifdef VIOLET_MOTO
-  if (p->id == TOUCH && p->abi == TOUCH_ASSET_ABI && (blank_pages(p) || !touch_assets_match(p)))
+  if (p->id == TOUCH && p->abi == TOUCH_ASSET_ABI && (blank_pages(p) || code_padding(p) || !touch_assets_match(p)))
     return false;
 #endif
   if (p->id >= 11 && p->id < COUNT) {
-    if (blank_pages(p) || p->size > 65512 || p->size < code_bytes(p) + 20 ||
+    if (blank_pages(p) || code_padding(p) || p->size > 65512 || p->size < code_bytes(p) + 20 ||
         memcmp(p->bytes + p->size - 20, "APP1", 4))
       return false;
     const unsigned char *name = p->bytes + p->size - 16;
@@ -670,12 +673,14 @@ static void prepare_process(unsigned id) {
     t->caps = allocate(ram, seL4_CapTableObject, CAP_BITS);
   }
   t->thread = create(ram, seL4_TCBObject);
-  for (unsigned off = 0; off < pkg->size; off += PAGE) {
-    unsigned n = pkg->size - off;
-    private_page(p, BASE + off, pkg->bytes + off, n > PAGE ? PAGE : n,
-                 off < code_bytes(pkg));
+  for (unsigned off = 0; off < image_bytes(pkg); off += PAGE) {
+    // The code up to its padding, then the data, which follows it in the package.
+    bool code = off < code_bytes(pkg);
+    unsigned from = code ? off : off - code_padding(pkg);
+    unsigned n = (code ? code_bytes(pkg) - code_padding(pkg) : pkg->size) - from;
+    private_page(p, BASE + off, pkg->bytes + from, n > PAGE ? PAGE : n, code);
   }
-  for (unsigned i = 0, at = (pkg->size + PAGE - 1) & ~(PAGE - 1u); i < blank_pages(pkg); i++)
+  for (unsigned i = 0, at = (image_bytes(pkg) + PAGE - 1) & ~(PAGE - 1u); i < blank_pages(pkg); i++)
     private_page(p, BASE + at + i * PAGE, 0, 0, false);
 #ifdef VIOLET_MOTO
   if (id == TOUCH && pkg->abi == TOUCH_ASSET_ABI) {
