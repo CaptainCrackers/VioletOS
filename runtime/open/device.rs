@@ -4231,7 +4231,7 @@ impl Runtime {
                 }
             }
         }
-        for (k, v) in &self.ephemeral_settings {
+        for (k, v) in self.ephemeral_settings.iter() {
             if is_ephemeral_setting(k) && k.starts_with(prefix) {
                 out.push_str(k);
                 out.push('=');

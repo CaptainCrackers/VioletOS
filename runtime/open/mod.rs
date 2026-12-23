@@ -64,6 +64,7 @@ pub mod net;
 pub mod loopback;
 pub mod sockaddr;
 pub mod slots;
+pub mod small;
 pub mod scanout;
 pub mod sender;
 pub mod sockets;
@@ -415,7 +416,7 @@ pub struct Runtime {
     /// Ephemeral RAM-only shared keys (e.g. `agent.*` live UI IPC) so high-frequency
     /// updates never thrash UFS flash storage.
     screen_access: snapshot::ScreenAccess,
-    pub ephemeral_settings: alloc::collections::BTreeMap<String, String>,
+    pub ephemeral_settings: small::Small<String>,
     pub hotswap: hotswap::State,
     pub overlay: overlay::State,
     pub twin: twin::TwinState,
@@ -679,7 +680,7 @@ impl Runtime {
             tx_stats: (0..net::SLOTS).map(|_| None).collect(),
             last_sentinel: 0,
             screen_access: snapshot::ScreenAccess::default(),
-            ephemeral_settings: alloc::collections::BTreeMap::new(),
+            ephemeral_settings: small::Small::new(),
             hotswap: hotswap::State::new(),
             overlay: overlay::State::new(base_os_digest),
             twin: twin::TwinState::new(),
