@@ -112,3 +112,27 @@ Each step ships alone and is tested on the host ([tests/integration](../tests/in
 2. How many open files may one app hold? 256 handles for the phone and 64 per app is a guess; Ladybird's cache decides.
 3. Should the 32-bit system move to handles too, or keep today's client until it is retired?
 4. Does #373 merge first? Its returned write counts and staged replacement carry over; its shared-memory copy is replaced in step 4.
+
+
+## What was built
+
+All of the steps above are in this pull request, on top of #373's branch. Where the build differs from the text above, the build is right:
+
+| Step | Built as |
+| --- | --- |
+| Storage handles | `HOPEN`, `HCLOSE` and requests by handle in [vfs.rs](../services/storage/vfs.rs). A file that loses its name while open is kept under `/.vfs/open` and freed at its last close or at the next mount. A rename over an open file links the old file there first, so the rename stays one step. |
+| fsync from Storage's own count | Storage counts transactions and records, per handle, the one that last changed it. The bridge does not carry numbers; it remembers only "something was sent since the last commit" and assumes so after a restart. |
+| `who` on every request | The bridge names the app on every request it passes on, with `SHARED` only where the manifest shares a name. |
+| The bridge as policy and pass-through | Apps' paths go straight to Storage. The bridge still holds the system's own names (dot names, `networks`, `relay`) in memory and sends them whole: they are small, and the passcode's boot path depends on that load. |
+| Handles in the runtime | An open description carries Storage's handle. The copy made before unlink or rename is gone for `/data`. |
+| Waiting threads | `read`, `write`, `pread` and `pwrite` on an open `/data` file. Other calls still wait in the loop. |
+| No mirror, no 16 MiB bound | An app's file is never in the bridge's memory; its size is its quota's to bound. |
+| `MAP_SHARED` | Written back at `msync`, `munmap` and exit, from the mapping process's pages. Not one page cache shared between processes. |
+| Cache | None. Writes go through. No handset was measured, so nothing here says a cache is needed or not. |
+
+The open questions, as assumed for the build (none of them decided by the maintainer):
+
+1. **Write-through speed on the handsets**: not measured. Built without a cache; a read-ahead or write-behind cache can be added in the bridge later without changing any interface.
+2. **Handle counts**: 256 in all, 64 for one owner.
+3. **The 32-bit system**: unchanged. It keeps `/data` in the runtime's memory with the old client; Storage serves both.
+4. **#373**: this branch contains it. If #373 merges first, the diff here shrinks to the new work.

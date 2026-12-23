@@ -302,6 +302,18 @@ pub struct Thread {
 }
 
 pub type FileRef = Rc<RefCell<device::OpenFile>>;
+/// A writable MAP_SHARED mapping of a /data file Storage holds open
+/// (AArch64): [start, end) of the app's memory is the file from `offset`.
+/// What the app writes there goes to the file at msync and when the
+/// mapping goes (syscall.rs `sync_shared`). The description stays open
+/// with it, as a mapping outlives close().
+#[derive(Clone)]
+pub struct SharedFile {
+    pub start: vma::Va,
+    pub end: vma::Va,
+    pub file: FileRef,
+    pub offset: u64,
+}
 
 pub struct App {
     /// Started behind Home so that its first open is as quick as the next (`warm_tick`), and
@@ -314,6 +326,8 @@ pub struct App {
     pub cnode: u32,
     pub threads: Vec<Thread>,
     pub fds: Vec<Option<FileRef>>,
+    /// Its writable shared mappings of /data files (`SharedFile`).
+    pub shared_files: Vec<SharedFile>,
     pub cwd: String,
     pub events: alloc::collections::VecDeque<abi::InputEvent>,
     pub surface: Option<device::Surface>,
@@ -1100,6 +1114,7 @@ impl Runtime {
             cnode,
             threads: Vec::new(),
             fds: Vec::new(),
+            shared_files: Vec::new(),
             cwd,
             events: Default::default(),
             surface: None,
@@ -1313,6 +1328,12 @@ impl Runtime {
 
     /// Tear an app down: its threads stop and its memory returns to the pool.
     pub fn reap(&mut self, index: usize) {
+        // What it wrote into its shared file mappings is the files' (as an
+        // exit unmaps them on Linux), while its memory is still there.
+        #[cfg(target_arch = "aarch64")]
+        if self.apps[index].as_ref().is_some_and(|a| !a.shared_files.is_empty()) {
+            self.sync_shared(index, 0, vma::Va::MAX, true);
+        }
         // The programs an installed bundle's program started from its own
         // bundle (a browser's network, GPU and render processes) end with
         // it, as an app's processes do: an orphan the lifecycle freezes in

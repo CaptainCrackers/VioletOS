@@ -227,7 +227,8 @@ fn about_read(r: Message, want: usize, out: &mut Vec<u8>) -> Option<usize> {
 }
 /// The whole file.
 pub fn read(who: &Who, path: &str) -> Option<Vec<u8>> {
-    let size = stat(who, path).filter(|s| s.mode & S_IFMT != S_IFDIR)?.size;
+    // (Whole, in this process's memory: no more than a file in memory may be.)
+    let size = stat(who, path).filter(|s| s.mode & S_IFMT != S_IFDIR && s.size <= super::vma::FILE_MAX)?.size;
     read_at(who, path, 0, usize::try_from(size).ok()?)
 }
 pub fn create(who: &Who, path: &str, create: bool, truncate: bool, now: u32) -> bool {

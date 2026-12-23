@@ -648,6 +648,9 @@ impl Runtime {
                 if !app.space.room(v[0], end, 0) {
                     return Done(ENOMEM);
                 }
+                #[cfg(target_arch = "aarch64")]
+                self.sync_shared(i, v[0], end, true);
+                let app = self.apps[i].as_mut().unwrap();
                 app.space.remove(&mut self.k, &mut self.pool, v[0], end);
                 Done(0)
             }
@@ -690,6 +693,13 @@ impl Runtime {
                     app.space.discard(v[0], end);
                 }
                 Done(0)
+            }
+            // msync: what the app wrote into a shared mapping of a /data file
+            // goes to the file (and fsync makes it durable, as for write()).
+            #[cfg(target_arch = "aarch64")]
+            144 => {
+                let Some(end) = round_up(v[1], 4096).and_then(|l| v[0].checked_add(l)) else { return Done(ENOMEM) };
+                Done(self.sync_shared(i, v[0], end, false))
             }
             144 | 150 | 151 | 152 | 153 | 390 => Done(0),
             219 => Done(ENOSYS),
@@ -2177,6 +2187,12 @@ impl Runtime {
             let app = self.apps[i].as_ref().unwrap();
             crate::log!("jit: {} (pid {}) maps {} KiB of code memory", app.name, app.pid, len >> 10);
         }
+        // A mapping placed over a shared file mapping ends that one: its
+        // bytes go to the file first.
+        #[cfg(target_arch = "aarch64")]
+        if fixed && flags & MAP_FIXED_NOREPLACE == 0 && addr & 0xfff == 0 {
+            self.sync_shared(i, addr, addr.saturating_add(len), true);
+        }
         let app = self.apps[i].as_mut().unwrap();
         // A hint is taken above the low addresses (above 4 GiB for a 64-bit app,
         // whose regions are all there) and below the mmap area's top.
@@ -2295,12 +2311,41 @@ impl Runtime {
                 self.apps[i].as_mut().unwrap().space.back(start, start + len, object, page);
                 return address_answer(start);
             }
-            let data = match &f.borrow().kind {
-                #[cfg(target_arch = "aarch64")]
-                Kind::File { .. } if f.borrow().handle().is_some() => {
-                    if !super::shield::fd_reads(f.borrow().flags) { return Done(EACCES); }
-                    super::data::hread(f.borrow().handle().unwrap_or(0), offset as u64, usize::try_from(len).unwrap_or(usize::MAX)).ok()
+            // A /data file Storage holds open: read in a megabyte at a time
+            // (it may be larger than the runtime's heap). A writable shared
+            // mapping of it is written back (`sync_shared`).
+            #[cfg(target_arch = "aarch64")]
+            if let Some(h) = f.borrow().handle() {
+                if !super::shield::fd_reads(f.borrow().flags) { return Done(EACCES); }
+                let total = usize::try_from(len).unwrap_or(usize::MAX);
+                let mut done = 0;
+                while done < total {
+                    let want = (total - done).min(1 << 20);
+                    let Ok(piece) = super::data::hread(h, u64::from(offset) + done as u64, want) else { break };
+                    if piece.is_empty() {
+                        break; // past the file's end: zero pages
+                    }
+                    let at = start + done as Va;
+                    let mut ok = self.apps[i].as_mut().unwrap().space.poke(&mut self.k, &mut self.pool, at, &piece);
+                    while !ok && self.foreground == Some(i) && self.pool.available() == 0 && self.reclaim(None) {
+                        ok = self.apps[i].as_mut().unwrap().space.poke(&mut self.k, &mut self.pool, at, &piece);
+                    }
+                    if !ok {
+                        self.apps[i].as_mut().unwrap().space.remove(&mut self.k, &mut self.pool, start, start + len);
+                        return Done(ENOMEM);
+                    }
+                    done += piece.len();
+                    if piece.len() < want {
+                        break;
+                    }
                 }
+                if flags & MAP_SHARED != 0 && prot & 2 != 0 && super::shield::fd_writes(f.borrow().flags) {
+                    let shared = super::SharedFile { start, end: start + len, file: f.clone(), offset: u64::from(offset) };
+                    self.apps[i].as_mut().unwrap().shared_files.push(shared);
+                }
+                return address_answer(start);
+            }
+            let data = match &f.borrow().kind {
                 Kind::File { path } => {
                     // A mapping reads the file: not through a write-only descriptor (as on Linux).
                     if !super::shield::fd_reads(f.borrow().flags) { return Done(EACCES); }
@@ -2367,11 +2412,81 @@ impl Runtime {
     /// mimalloc copy instead. An old range that is not all mapped is EFAULT,
     /// which musl's pthread_getattr_np relies on to find the main thread's
     /// stack (AK::StackInfo): it probes downwards while the answer is ENOMEM.
+    /// msync, munmap and the end of a process: the bytes of the app's
+    /// writable shared mappings of /data files in [from, to) go to their
+    /// files (`SharedFile`), a piece at a time, each only if it differs
+    /// from what the file has, and never past the file's end (as on Linux).
+    /// `gone`: the mappings in the range end with it. 0, or EIO if Storage
+    /// refused a write (the owner's quota, a full volume).
+    #[cfg(target_arch = "aarch64")]
+    pub(super) fn sync_shared(&mut self, i: usize, from: Va, to: Va, gone: bool) -> i32 {
+        const PIECE: usize = super::data::proto::DATA_MAX;
+        let maps: Vec<super::SharedFile> = match self.apps[i].as_ref() {
+            Some(a) => a.shared_files.iter().filter(|m| m.start < to && from < m.end).cloned().collect(),
+            None => return 0,
+        };
+        let now = (self.clock(0) / 1_000_000_000) as u32;
+        let mut result = 0;
+        for m in &maps {
+            let Some(h) = m.file.borrow().handle() else { continue };
+            let (lo, hi) = (m.start.max(from), m.end.min(to));
+            let at = m.offset + (lo - m.start) as u64;
+            let size = super::data::hstat(h).map_or(0, |s| s.size);
+            let mut left = ((hi - lo) as u64).min(size.saturating_sub(at)) as usize;
+            let mut done = 0usize;
+            while left > 0 {
+                let n = left.min(PIECE);
+                // (A page the app unmapped or never touched reads as it is, or not at all.)
+                let Some(mine) = self.rd(i, lo + done as Va, n) else { break };
+                let same = super::data::hread(h, at + done as u64, n).is_ok_and(|theirs| theirs == mine);
+                if !same {
+                    match super::data::hwrite(h, at + done as u64, false, &mine, now) {
+                        Ok(w) if w.count == n => {}
+                        _ => {
+                            result = EIO;
+                            break;
+                        }
+                    }
+                    if let Some(path) = m.file.borrow().kind.clone_path() {
+                        self.fs.note_mutation(&path);
+                    }
+                }
+                done += n;
+                left -= n;
+            }
+        }
+        if gone {
+            if let Some(a) = self.apps[i].as_mut() {
+                // A mapping cut at one end keeps the rest; one cut in the
+                // middle is kept whole (its unmapped pages are not read).
+                a.shared_files.retain_mut(|m| {
+                    if from <= m.start && m.end <= to {
+                        return false;
+                    }
+                    if from <= m.start && m.start < to {
+                        m.offset += (to - m.start) as u64;
+                        m.start = to;
+                    } else if m.end <= to && from < m.end {
+                        m.end = from;
+                    }
+                    true
+                });
+            }
+        }
+        result
+    }
+
     fn mremap(&mut self, i: usize, old: Va, old_len: Va, new_len: Va, flags: u32) -> Outcome {
         if old & 0xfff != 0 || new_len == 0 || flags & !7 != 0 || (flags & 6 != 0 && flags & 1 == 0) {
             return Done(EINVAL);
         }
         let (Some(ol), Some(nl)) = (round_up(old_len, 4096), round_up(new_len, 4096)) else { return Done(EINVAL) };
+        // A shared file mapping that is resized is written back and followed
+        // no further: map the file again for the new range to be the file's.
+        #[cfg(target_arch = "aarch64")]
+        if self.apps[i].as_ref().is_some_and(|a| a.shared_files.iter().any(|m| m.start < old.saturating_add(ol) && old < m.end)) {
+            self.sync_shared(i, old, old.saturating_add(ol), true);
+        }
         let app = self.apps[i].as_mut().unwrap();
         let Some(old_end) = old.checked_add(ol) else { return Done(EFAULT) };
         if ol == 0 || !super::vma::permits(&app.space.vmas, old, ol as usize, super::vma::ANY) {
@@ -3935,6 +4050,7 @@ impl Runtime {
             cnode,
             threads: Vec::new(),
             fds: p.fds.clone(),
+            shared_files: p.shared_files.clone(),
             cwd: p.cwd.clone(),
             events: Default::default(),
             surface: None,
