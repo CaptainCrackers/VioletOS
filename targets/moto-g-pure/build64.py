@@ -55,7 +55,7 @@ KERNEL_STAGE = 0x43100000       # up to 1 MiB (the kernel's file part)
 TRAMPOLINE = 0x43000000
 TABLES_PA = 0x43004000          # five pages of boot page tables, after up to 16 KiB of trampoline
 ROOT_PA = 0x42800000            # kernel RAM 0x42700000-0x43c00000, clear of the loader image
-ROOT_BYTES = 0x200000           # the supervisor with its built-in catalog, then its stack
+ROOT_BYTES = 0x300000           # the supervisor with its built-in catalog, then its stack
 # The handset's packages (platform/sel4/loader/build.py).
 SELECTED = {"launcher", "runtime", "touch", "display", "storage", "power", "radio", "usb-diagnostics", "audio",
             "open", "camera", "sentinel", "procmgr", "net", "bluetooth", "files"}

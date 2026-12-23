@@ -279,7 +279,7 @@ def c_flags(cc):
 def compile_c(cas, common, incs, out, with_open):
     """Compile every C file the QEMU packages link; return (component objects, per-package extras, failures)."""
     include = REPO / "platform/sel4/include"
-    defines = ["-DNDEBUG", "-DROOT_BYTES=0x180000", "-DVIOLET_CORES=1", "-DVIOLET_QEMU"]
+    defines = ["-DNDEBUG", "-DROOT_BYTES=0x300000", "-DVIOLET_CORES=1", "-DVIOLET_QEMU"]
     sys.path.insert(0, str(REPO / "services/touch"))
     from firmware import prepare
     prepare(out, "qemu", None)  # firmware.h, for events.c
