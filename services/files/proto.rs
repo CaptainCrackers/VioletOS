@@ -41,7 +41,9 @@ const _: () = assert!(HEAD + OWNER_MAX + MANIFEST_MAX + 2 * PATH_MAX + 8 + DATA_
 pub const STATE: u32 = 1;
 /// Read /data from Storage (data.rs `load`): `value` files read, words [the
 /// status: 0, ENXIO for no data volume, another errno for a volume not read
-/// whole].
+/// whole]. `value` 1: the Open Runtime itself starts and holds no open file
+/// (Storage closes every handle; 0: the bridge alone started again, and the
+/// runtime's open files stay open).
 pub const LOAD: u32 = 2;
 /// One pass of the background write-back (data.rs `flush`).
 pub const PASS: u32 = 3;

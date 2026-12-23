@@ -68,6 +68,7 @@ pub const QUOTA: u32 = 13;
 /// Storage mounts the volume again (the epoch says so).
 pub const HOPEN: u32 = 14;
 /// Give a handle back (`HANDLE`).
+/// (Without `HANDLE` and with no path: every handle is closed.)
 pub const HCLOSE: u32 = 15;
 /// Make changes survive a power cut, if any are not yet committed: with
 /// `HANDLE`, that file's; without, anything's. Storage keeps the count of

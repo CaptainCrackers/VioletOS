@@ -145,6 +145,9 @@ impl Server {
             LOAD => {
                 let (files, status) = super::data::load_counted(&mut self.fs);
                 self.loaded = true;
+                if m.value == 1 && status == 0 {
+                    let _ = super::data::direct(&mut self.fs, vfs::HCLOSE, 0, 0, 0, 0, b"", b"", b"", &[], &mut []);
+                }
                 with_words(answer(Ok(files as u32)), &[status as u32])
             }
             // (Not while Storage works on an app's read or write: the pass

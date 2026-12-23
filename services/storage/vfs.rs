@@ -934,6 +934,23 @@ impl<D: BlockDev + Clone> Vfs<D> {
                 done(self.txn - 1)
             }
             HOPEN => self.hopen(r, path, who, win),
+            // With no handle: every one of them, for a client that starts
+            // and holds none (the Open Runtime after a restart of its own).
+            HCLOSE => {
+                if !who.is_empty() || !path.is_empty() {
+                    return Err(EACCES);
+                }
+                for at in 0..HANDLES {
+                    let h = self.opens[at];
+                    self.opens[at] = Open::FREE;
+                    if h.nonce != 0 && h.parked && !self.held(h.ino) {
+                        let t = Self::parked_name(h.ino);
+                        fs!(self.unlink(self.open_dir, &t.b[..t.n]));
+                        self.release(h.owner)?;
+                    }
+                }
+                done(0)
+            }
             LIST => self.list(r, path, who, win),
             READ => {
                 let (_, ino, n) = self.find(path)?;

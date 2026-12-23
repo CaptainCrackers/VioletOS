@@ -482,7 +482,8 @@ pub fn stored(path: &str, data: &[u8]) -> bool {
 /// (or Storage has no data volume): only then does a missing file mean it
 /// is not stored, which the passcode depends on (trusted_ui.rs `boot`).
 pub fn load(_fs: &mut Files) -> bool {
-    let r = call(request(LOAD, 0, 0, &[]));
+    // (1: this process starts; no descriptor of an earlier run is left.)
+    let r = call(request(LOAD, 1, 0, &[]));
     let status = if r.op == 0 { word(&r, 0) as i32 } else { r.op as i32 };
     state().loaded = true;
     crate::log!("/data: {} saved files, status {}", r.value, status);

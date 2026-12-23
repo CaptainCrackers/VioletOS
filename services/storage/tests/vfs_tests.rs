@@ -1057,10 +1057,16 @@ fn handles_are_bounded_for_each_owner_and_a_write_reports_the_quota_itself() {
     assert_eq!(e, EDQUOT);
     assert!(short || at % big.len() as u64 == 0);
     assert_eq!(c.hsize(o), Ok(at));
-    for h in held {
-        c.hclose(h).unwrap();
-    }
-    c.hclose(o).unwrap();
+    // A client that starts again closes them all at once, and the files
+    // without a name go with them.
+    c.call(REMOVE, 0, 0, 0, "notes.3", "", "", b"").unwrap();
+    let files = c.statfs("notes", "")[6];
+    assert_eq!(c.call(HCLOSE, 0, 0, 0, "", "", "notes", b""), Err(EACCES), "not an app's to ask");
+    c.call(HCLOSE, 0, 0, 0, "", "", "", b"").unwrap();
+    assert_eq!(c.hread(held[0], 0, 1), Err(EBADF));
+    assert_eq!(c.hread(o, 0, 1), Err(EBADF));
+    assert_eq!(c.statfs("notes", "")[6], files - 1);
+    c.hopen("notes", "notes.more", RW | CREATE).unwrap();
     c.fsck();
 }
 
