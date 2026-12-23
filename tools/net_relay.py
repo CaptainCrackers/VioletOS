@@ -474,8 +474,11 @@ class Relay(threading.Thread):
             frame = struct.pack("<HIHB", len(data) + 7, struct.unpack(">I", socket.inet_aton(h))[0], p, 0) + data
             if RX - ((rin - rout) & 0xFFFFFFFF) < len(frame):
                 continue  # the app is not reading: drop it
-            for k in range(0, len(frame)):
-                self.mem[base + TX + (rin + k) % RX] = frame[k]
+            at = rin % RX
+            first = min(len(frame), RX - at)
+            self.mem[base + TX + at:base + TX + at + first] = frame[:first]
+            if first < len(frame):
+                self.mem[base + TX:base + TX + len(frame) - first] = frame[first:]
             rin = (rin + len(frame)) & 0xFFFFFFFF
         self.put(slot, 9, rin)
 
@@ -542,12 +545,9 @@ class Relay(threading.Thread):
         # The magic goes in last: the layout words are there when it is seen.
         self.mem[4:20] = struct.pack("<IIII", 3, SLOTS, TX, RX)
         self.mem[0:4] = struct.pack("<I", MAGIC)
-        snapshot = getattr(self.mem, "begin_poll", None)
         while not self.stopped.is_set():
-            # Optional Windows guest-memory backend snapshots the small header
-            # region once instead of issuing many cross-process word reads.
-            if snapshot is not None:
-                snapshot(HEADERS, SLOTS * HEADER)
+            # Read each slot live: a guest can reuse it while an earlier slot
+            # in this poll is being serviced.
             self.finish()
             for slot in range(SLOTS):
                 seq = self.word(slot, 0)
