@@ -151,6 +151,14 @@ mod edge {
             let n = unsafe { encode_raw(WINDOW, r, path, data) };
             call_encoded(n, &mut self.0)
         }
+        fn call_full(&mut self, r: &Req, path: &[u8], path2: &[u8], who: &[u8], data: &[u8]) -> Reply {
+            settle();
+            let win = unsafe { core::slice::from_raw_parts_mut(WINDOW, writeback::proto::WINDOW) };
+            match writeback::proto::encode(win, r, path, path2, who, data) {
+                Some(n) => call_encoded(n, &mut self.0),
+                None => Reply { status: -36, epoch: 0, value: 0, more: false },
+            }
+        }
         /// The background pass: hand the request to Runtime and return; the
         /// answer is polled once per pass (`answer`).
         fn send(&mut self, r: &Req, path: &[u8], data: &[u8]) -> bool {
@@ -369,9 +377,11 @@ pub fn load_counted(fs: &mut Fs) -> (usize, i32) {
     let mut found = Err(0);
     // An error is tried again (Storage may be starting), unless it has no volume.
     for _ in 0..3 {
+        // The bridge holds the system's own names; the apps' files stay
+        // on the volume (services/files/server.rs `stored`).
         #[cfg(any(files_bridge, not(target_os = "none")))]
         {
-            found = saver().load_lazy(fs, &mut Storage(0));
+            found = saver().load_system(fs, &mut Storage(0));
         }
         #[cfg(not(any(files_bridge, not(target_os = "none"))))]
         {
@@ -386,6 +396,25 @@ pub fn load_counted(fs: &mut Fs) -> (usize, i32) {
     // Status -6: Storage has no data volume and nothing is kept. Any other
     // but 0: /data could not be read whole and nothing is written back.
     (found.unwrap_or(0), found.err().unwrap_or(0))
+}
+
+/// One request to Storage about a file the bridge does not hold (an app's:
+/// writeback.rs `direct`), for the app `who`; the answer's data is copied
+/// to the start of `out` and its length returned with the answer.
+#[cfg(any(files_bridge, not(target_os = "none")))]
+#[allow(clippy::too_many_arguments)]
+pub fn direct(fs: &mut Fs, op: u32, flags: u32, offset: u64, mode: u32, time: u32, path: &[u8], path2: &[u8], who: &[u8], data: &[u8], out: &mut [u8]) -> Result<(writeback::Reply, usize), i32> {
+    let mut port = Storage(0);
+    let a = saver().direct(fs, &mut port, op, flags, offset, mode, time, path, path2, who, data)?;
+    let d = writeback::Port::data(&port);
+    let n = d.len().min(out.len());
+    out[..n].copy_from_slice(&d[..n]);
+    Ok((a, n))
+}
+/// Is the write-back sending a file in pieces just now?
+#[cfg(any(files_bridge, not(target_os = "none")))]
+pub fn staging() -> bool {
+    saver().staging()
 }
 
 /// Stream a chunk of a disk-backed `/data` file directly from Storage (VioletFS).

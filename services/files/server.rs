@@ -10,6 +10,7 @@
 //! a listing of /data shows only what the app may see. Only a request that
 //! names no app (the runtime's own: its settings, the consent answers, the
 //! Bluetooth bonds, an uninstalled app's files) reaches all of /data.
+use super::data::writeback;
 use super::data::writeback::proto as vfs;
 use super::decide::{self, Origin, Profile};
 use super::fs::Fs;
@@ -79,6 +80,27 @@ pub fn allowed(a: &Asker, path: &str, write: bool) -> Result<(), i32> {
     decide::path_rule(&a.owner, &Profile::parse(&a.manifest, origin), path, write)
 }
 
+/// Who Storage is told a request about `path` is for, and SHARED if the
+/// app reaches the name by its manifest and not as its own (path_rule's
+/// `shared`): Storage checks the app's own names itself. The runtime's
+/// requests, and those of an owner Storage keeps no name for, name nobody.
+fn who_of<'a>(a: &'a Asker, path: &str) -> (&'a str, u32) {
+    if a.owner.is_empty() || a.owner.len() > 24 || a.owner.contains(['.', '/']) {
+        return ("", 0);
+    }
+    let name = path.strip_prefix("/data/").unwrap_or("").split('/').next().unwrap_or("");
+    (&a.owner, if super::common::covers(&a.owner, name) { 0 } else { vfs::SHARED })
+}
+/// The high word of the inode number of a file on the volume: apart from
+/// those of the files this process holds.
+const STORED_INODES: u32 = 1 << 8;
+const EXDEV: i32 = -18;
+const ENOTDIR: i32 = -20;
+const EISDIR: i32 = -21;
+fn word_of(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
+}
+
 fn wide(m: &Message, i: usize) -> u64 {
     word(m, i) as u64 | (word(m, i + 1) as u64) << 32
 }
@@ -136,7 +158,8 @@ impl Server {
                     None => answer(Ok(0)),
                 }
             }
-            STAT | READ | CREATE | WRITE | REPLACE | RESIZE | MKDIR | UNLINK | RENAME | LIST | STORED | FSYNC => self.file(m, win),
+            STAT | READ | CREATE | WRITE | REPLACE | RESIZE | MKDIR | UNLINK | RENAME | LIST | STORED | FSYNC | OPEN => self.file(m, win),
+            HREAD | HWRITE | HRESIZE | HSTAT | HCLOSE => self.by_handle(m, win),
             RELAY => self.relay(m, win),
             SECTORS => self.sectors(m, win),
             // A page-in's read, made while the Open Runtime serves on: the
@@ -171,12 +194,25 @@ impl Server {
         }) else {
             return answer(Err(EINVAL));
         };
-        let write = !matches!(m.op, STAT | READ | LIST | FSYNC);
+        let write = !matches!(m.op, STAT | READ | LIST | FSYNC) && (m.op != OPEN || m.value & (OPEN_MAKE | OPEN_EMPTY | OPEN_WRITE) != 0);
         let check = if m.op == FSYNC && path.is_empty() { Ok(()) } else { allowed(&a, &path, write) };
         if let Err(e) = check.and_then(|()| if m.op == RENAME { allowed(&a, &to, true) } else { Ok(()) }) {
             return answer(Err(e));
         }
         let runtime = a.owner.is_empty();
+        // An app's files are Storage's to hold, not this process's: only
+        // the system's own names (and everything, with no data volume) are
+        // in `fs` here.
+        let here = |p: &str| writeback::resident(p) || !super::data::kept();
+        if m.op == RENAME && here(&path) != here(&to) {
+            return answer(Err(EXDEV));
+        }
+        if m.op != FSYNC && !here(&path) {
+            return self.stored(m, &a, &path, &to, (at, len), win);
+        }
+        if m.op == OPEN {
+            return answer(Ok(0));
+        }
         let data = &win[at..at + len];
         match m.op {
             STAT => match self.fs.stat(&path) {
@@ -257,7 +293,18 @@ impl Server {
             LIST => {
                 // A listing of /data shows an app only what it may reach.
                 let mine = |name: &str| path != "/data" || allowed(&a, &alloc::format!("/data/{}", name), false).is_ok();
-                let names: alloc::vec::Vec<(String, bool)> = self.fs.list(&path).into_iter().filter(|(n, _)| mine(n)).collect();
+                let mut names = self.fs.list(&path);
+                if path == "/data" && super::data::kept() {
+                    // The system's names are here, the apps' on the volume.
+                    names.retain(|(n, _)| writeback::system_name(n));
+                    let (who, flags) = who_of(&a, "");
+                    match self.names(b"", who.as_bytes(), flags | vfs::SHARED, win) {
+                        Ok(stored) => names.extend(stored.into_iter().filter(|(n, _)| !writeback::system_name(n))),
+                        Err(e) => return answer(Err(e)),
+                    }
+                    names.sort();
+                }
+                let names: alloc::vec::Vec<(String, bool)> = names.into_iter().filter(|(n, _)| mine(n)).collect();
                 let mut at = 0;
                 let mut next = 0;
                 for (k, (name, dir)) in names.iter().enumerate().skip(m.value as usize) {
@@ -277,6 +324,182 @@ impl Server {
                     super::data::Sync::Later(id) => with_words(answer(Ok(1)), &[(self.starts & 0xff) << 24 | (id & 0xff_ffff)]),
                 }
             }
+            _ => answer(Err(EINVAL)),
+        }
+    }
+
+    /// A request about an app's path: the file is on the volume, and
+    /// Storage answers for it, told which app asks (`who_of`), so that its
+    /// own check of the app's names and the app's quota stand behind the
+    /// policy's path rule, which `file` has applied already.
+    fn stored(&mut self, m: &Message, a: &Asker, path: &str, to: &str, data: (usize, usize), win: &mut [u8]) -> Message {
+        let rel = |p: &str| p.strip_prefix("/data/").unwrap_or("").as_bytes().to_vec();
+        let (who, shared) = who_of(a, path);
+        let (p, who) = (rel(path), who.as_bytes());
+        let mut small = [0u8; 32];
+        let stat = |d: &[u8]| {
+            let w = |k: usize| u32::from_le_bytes(d[k..k + 4].try_into().unwrap());
+            [w(0), w(8), w(12), w(16), w(24), STORED_INODES]
+        };
+        match m.op {
+            STAT => match super::data::direct(&mut self.fs, vfs::STAT, shared, 0, 0, 0, &p, b"", who, &[], &mut small) {
+                Ok((_, 32)) => with_words(answer(Ok(0)), &stat(&small)),
+                Ok(_) => answer(Err(EIO)),
+                Err(e) => answer(Err(e)),
+            },
+            OPEN => {
+                let bit = |b: u32, f: u32| if m.value & b != 0 { f } else { 0 };
+                let flags = shared | bit(OPEN_MAKE, vfs::CREATE) | bit(OPEN_EMPTY, vfs::TRUNC) | bit(OPEN_NEW, vfs::EXCL) | bit(OPEN_READ, vfs::WANT_READ) | bit(OPEN_WRITE, vfs::WANT_WRITE);
+                match super::data::direct(&mut self.fs, vfs::HOPEN, flags, 0, 0o644, word(m, 0), &p, b"", who, &[], &mut small) {
+                    Ok((r, 32)) => {
+                        let s = stat(&small);
+                        with_words(answer(Ok(1)), &[r.value as u32, (r.value >> 32) as u32, s[0], s[1], s[2], s[3], s[4], s[5]])
+                    }
+                    Ok(_) => answer(Err(EIO)),
+                    Err(e) => answer(Err(e)),
+                }
+            }
+            READ => match super::data::direct(&mut self.fs, vfs::READ, shared, wide(m, 0), DATA_MAX as u32, 0, &p, b"", who, &[], &mut win[..DATA_MAX]) {
+                Ok((_, n)) => answer(Ok(n as u32)),
+                Err(e) => answer(Err(e)),
+            },
+            // open() by path, for a caller that keeps no handle.
+            CREATE => {
+                let flags = shared | if m.value & 1 != 0 { vfs::CREATE } else { 0 } | if m.value & 2 != 0 { vfs::TRUNC | vfs::WANT_WRITE } else { 0 };
+                match super::data::direct(&mut self.fs, vfs::HOPEN, flags, 0, 0o644, word(m, 0), &p, b"", who, &[], &mut small) {
+                    Ok((r, _)) => {
+                        let _ = super::data::direct(&mut self.fs, vfs::HCLOSE, vfs::HANDLE, 0, 0, 0, &r.value.to_le_bytes(), b"", b"", &[], &mut small);
+                        answer(Ok(0))
+                    }
+                    Err(_) => answer(Err(ENOENT)),
+                }
+            }
+            WRITE => {
+                let flags = shared | vfs::WRITE_RESULT | if word(m, 3) != 0 { vfs::APPEND } else { 0 };
+                let (at, len) = data;
+                if len == 0 {
+                    return match super::data::direct(&mut self.fs, vfs::STAT, shared, 0, 0, 0, &p, b"", who, &[], &mut small) {
+                        Ok(_) => with_words(answer(Ok(word(m, 0))), &[word(m, 1), 0]),
+                        Err(_) => answer(Err(EIO)),
+                    };
+                }
+                match super::data::direct(&mut self.fs, vfs::WRITE, flags, wide(m, 0), 0o644, word(m, 2), &p, b"", who, &win[at..at + len], &mut small) {
+                    Ok((r, 16)) => with_words(answer(Ok(word_of(&small, 0))), &[word_of(&small, 4), r.value as u32]),
+                    Ok(_) => answer(Err(EIO)),
+                    Err(e) => answer(Err(e)),
+                }
+            }
+            // A whole-file replacement goes to Storage as it comes, which
+            // shows it under its name only when the last piece is there.
+            REPLACE => {
+                let (offset, total) = (word(m, 0) as usize, m.value as usize);
+                let (at, len) = data;
+                if offset > total || len > total - offset || (len == 0 && total != 0) {
+                    return answer(Err(EINVAL));
+                }
+                if offset == 0 && super::data::staging() {
+                    // Storage stages one file at a time: the write-back's first.
+                    super::data::sync(&mut self.fs);
+                }
+                let flags = shared | vfs::FORCE | if offset == 0 { vfs::FIRST } else { 0 } | if offset + len == total { vfs::LAST } else { 0 };
+                answer(super::data::direct(&mut self.fs, vfs::PUT, flags, offset as u64, 0o644, word(m, 1), &p, b"", who, &win[at..at + len], &mut small).map(|_| 0))
+            }
+            RESIZE => answer(super::data::direct(&mut self.fs, vfs::TRUNCATE, shared, wide(m, 0), 0, word(m, 2), &p, b"", who, &[], &mut small).map(|_| 0)),
+            MKDIR => answer(super::data::direct(&mut self.fs, vfs::MKDIR, shared, 0, 0o755, 0, &p, b"", who, &[], &mut small).map(|_| 0)),
+            UNLINK => {
+                // unlink() is for files and rmdir() for folders; Storage has one request.
+                let dir = match super::data::direct(&mut self.fs, vfs::STAT, shared, 0, 0, 0, &p, b"", who, &[], &mut small) {
+                    Ok(_) => stat(&small)[0] & 0xf000 == 0x4000,
+                    Err(e) => return answer(Err(e)),
+                };
+                if dir != (m.value == 1) {
+                    return answer(Err(if dir { EISDIR } else { ENOTDIR }));
+                }
+                answer(super::data::direct(&mut self.fs, vfs::REMOVE, shared, 0, 0, 0, &p, b"", who, &[], &mut small).map(|_| 0))
+            }
+            // One request, one transaction: the new name has the old file
+            // or the new one after a power cut, never neither.
+            RENAME => answer(super::data::direct(&mut self.fs, vfs::RENAME, shared | who_of(a, to).1, 0, 0, 0, &p, &rel(to), who, &[], &mut small).map(|_| 0)),
+            LIST => {
+                let names = match self.names(&p, who, shared, win) {
+                    Ok(n) => n,
+                    Err(e) => return answer(Err(e)),
+                };
+                let (mut at, mut next) = (0, 0);
+                for (k, (name, dir)) in names.iter().enumerate().skip(m.value as usize) {
+                    if !put_name(&mut win[..DATA_MAX], &mut at, name, *dir) {
+                        next = k as u32;
+                        break;
+                    }
+                }
+                with_words(answer(Ok(next)), &[at as u32])
+            }
+            // Is the file exactly this? (The runtime's own question.)
+            STORED if a.owner.is_empty() => {
+                let (at, len) = data;
+                let want = win[at..at + len].to_vec();
+                let same = matches!(super::data::direct(&mut self.fs, vfs::READ, 0, 0, DATA_MAX as u32, 0, &p, b"", b"", &[], &mut win[..DATA_MAX]), Ok((_, n)) if n < DATA_MAX && win[..n] == want[..]);
+                answer(Ok(same as u32))
+            }
+            STORED => answer(Err(ENOENT)),
+            _ => answer(Err(EINVAL)),
+        }
+    }
+
+    /// The names in a folder on the volume, as `who` may see them.
+    fn names(&mut self, path: &[u8], who: &[u8], flags: u32, win: &mut [u8]) -> Result<alloc::vec::Vec<(String, bool)>, i32> {
+        let mut names = alloc::vec::Vec::new();
+        let mut cookie = 0;
+        loop {
+            let (r, n) = super::data::direct(&mut self.fs, vfs::LIST, flags, cookie, 0, 0, path, b"", who, &[], &mut win[..DATA_MAX])?;
+            let mut at = 0;
+            while let Some((e, to)) = vfs::entry(&win[..n], at) {
+                at = to;
+                if let Ok(name) = core::str::from_utf8(e.name) {
+                    names.push((String::from(name), e.mode & 0xf000 == 0x4000));
+                }
+            }
+            if !r.more {
+                return Ok(names);
+            }
+            cookie = r.value;
+        }
+    }
+
+    /// A request about a file Storage has open (OPEN's handle). The handle
+    /// is Storage's own, checked there; the Open Runtime keeps each with the
+    /// descriptor of the app that opened it.
+    fn by_handle(&mut self, m: &Message, win: &mut [u8]) -> Message {
+        let h = wide(m, 0).to_le_bytes();
+        let mut small = [0u8; 32];
+        let len = m.arg as usize;
+        match m.op {
+            HREAD => {
+                let want = (word(m, 4) as usize).min(DATA_MAX) as u32;
+                match super::data::direct(&mut self.fs, vfs::READ, vfs::HANDLE, wide(m, 2), want, 0, &h, b"", b"", &[], &mut win[..DATA_MAX]) {
+                    Ok((_, n)) => answer(Ok(n as u32)),
+                    Err(e) => answer(Err(e)),
+                }
+            }
+            HWRITE if len > DATA_MAX => answer(Err(EINVAL)),
+            HWRITE => {
+                let flags = vfs::HANDLE | if word(m, 5) != 0 { vfs::APPEND } else { 0 };
+                match super::data::direct(&mut self.fs, vfs::WRITE, flags, wide(m, 2), 0, word(m, 4), &h, b"", b"", &win[..len], &mut small) {
+                    Ok((r, 16)) => with_words(answer(Ok(r.value as u32)), &[word_of(&small, 0), word_of(&small, 4), word_of(&small, 8), word_of(&small, 12)]),
+                    Ok(_) => answer(Err(EIO)),
+                    Err(e) => answer(Err(e)),
+                }
+            }
+            HRESIZE => answer(super::data::direct(&mut self.fs, vfs::TRUNCATE, vfs::HANDLE, wide(m, 2), 0, word(m, 4), &h, b"", b"", &[], &mut small).map(|_| 0)),
+            HSTAT => match super::data::direct(&mut self.fs, vfs::STAT, vfs::HANDLE, 0, 0, 0, &h, b"", b"", &[], &mut small) {
+                Ok((_, 32)) => {
+                    let w = |k: usize| word_of(&small, k);
+                    with_words(answer(Ok(0)), &[w(0), w(8), w(12), w(16), w(24), STORED_INODES])
+                }
+                Ok(_) => answer(Err(EIO)),
+                Err(e) => answer(Err(e)),
+            },
+            HCLOSE => answer(super::data::direct(&mut self.fs, vfs::HCLOSE, vfs::HANDLE, 0, 0, 0, &h, b"", b"", &[], &mut small).map(|_| 0)),
             _ => answer(Err(EINVAL)),
         }
     }

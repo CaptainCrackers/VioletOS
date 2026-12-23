@@ -99,10 +99,27 @@ pub struct OpenFile {
     pub recv_timeout: u64,
     /// `(tx, rx)` ancillary FD queues for AF_UNIX stream socketpairs.
     pub unix_fds: Option<(FdQueue, FdQueue)>,
+    /// A `Kind::File` under /data that Storage holds open for this
+    /// description (AArch64: the file bridge's OPEN): reads, writes and
+    /// sizes go by the handle, so the description is the file itself, not
+    /// whatever its path names now. The path is kept for the policy.
+    pub stored: Option<Stored>,
+}
+/// Storage's handle of an open file; closed when the description goes.
+pub struct Stored(pub u64);
+impl Drop for Stored {
+    fn drop(&mut self) {
+        #[cfg(target_arch = "aarch64")]
+        super::data::hclose(self.0);
+    }
 }
 impl OpenFile {
     pub fn new(kind: Kind, flags: u32) -> Self {
-        Self { kind, offset: 0, flags, recv_timeout: 0, unix_fds: None }
+        Self { kind, offset: 0, flags, recv_timeout: 0, unix_fds: None, stored: None }
+    }
+    /// Storage's handle, if the file is one it holds open.
+    pub fn handle(&self) -> Option<u64> {
+        self.stored.as_ref().map(|s| s.0)
     }
 }
 impl Drop for OpenFile {
@@ -3124,6 +3141,8 @@ impl Runtime {
         let offset = f.offset;
         // Violet Shield judged a write-only open as a write only: it cannot read.
         let write_only = !super::shield::fd_reads(f.flags);
+        let handle = f.handle();
+        let _ = handle;
         let data: Vec<u8> = match &mut f.kind {
             Kind::UsbSerial(port) => {
                 if write_only || !self.serial_in_front(i, port.pid) || self.quarantined(i) || !self.holds(i, Cap::UsbSerial) {
@@ -3132,6 +3151,11 @@ impl Runtime {
                 match port.read(len as usize) { Ok(bytes) => bytes, Err(e) => return e }
             }
             Kind::File { .. } | Kind::Detached { .. } if write_only => return EBADF,
+            #[cfg(target_arch = "aarch64")]
+            Kind::File { .. } if handle.is_some() => match super::data::hread(handle.unwrap_or(0), offset, len.min(RW_SLICE) as usize) {
+                Ok(c) => c,
+                Err(_) => return EIO,
+            },
             Kind::File { path } => {
                 let who = self.who(i, path);
                 let Some(c) = self.fs.read_at_as(&who, path, offset, len.min(RW_SLICE) as usize) else { return EIO };

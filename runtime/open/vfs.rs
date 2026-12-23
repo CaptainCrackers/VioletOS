@@ -134,7 +134,7 @@ mod bridged {
             Files { local: Fs::new(image), twin_dirty: false, settings_dirty: false }
         }
         #[inline]
-        fn note_mutation(&mut self, path: &str) {
+        pub fn note_mutation(&mut self, path: &str) {
             match super::super::twin::classify_twin_path(path) {
                 super::super::twin::TwinPathKind::Tracked => self.twin_dirty = true,
                 super::super::twin::TwinPathKind::Settings => self.settings_dirty = true,

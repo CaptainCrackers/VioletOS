@@ -88,6 +88,34 @@ pub const STORED: u32 = 19;
 /// Contiguous pieces from one caller, published only on the last piece.
 pub const REPLACE: u32 = 20;
 
+// ---- an app's open files, which Storage holds (server.rs `stored`) ----
+
+/// open() of the path: `value` bits OPEN_MAKE, OPEN_EMPTY, OPEN_NEW (fail
+/// if it is there), OPEN_READ, OPEN_WRITE; words [now]. The answer's
+/// `value` 0: the bridge holds the file itself (a system name, or no data
+/// volume), and the requests by path above serve it. 1: Storage has it open,
+/// words [handle low, high, mode, size low, high, mtime, inode low, high];
+/// the handle names the file, whatever becomes of its name, until `HCLOSE`.
+pub const OPEN: u32 = 21;
+pub const OPEN_MAKE: u32 = 1;
+pub const OPEN_EMPTY: u32 = 2;
+pub const OPEN_NEW: u32 = 4;
+pub const OPEN_READ: u32 = 8;
+pub const OPEN_WRITE: u32 = 16;
+// The requests by handle carry no names: words [handle low, high, ...],
+// and `arg` bytes of data at the start of the window.
+/// words [.., offset low, high, how many]: `value` bytes in the window.
+pub const HREAD: u32 = 22;
+/// words [.., offset low, high, now, append]: `value` the count accepted
+/// (a short count is progress: the quota or the volume stopped it), words
+/// [the offset after it low, high, the file's size low, high].
+pub const HWRITE: u32 = 23;
+/// words [.., length low, high, now].
+pub const HRESIZE: u32 = 24;
+/// The answer's words as STAT's.
+pub const HSTAT: u32 = 25;
+pub const HCLOSE: u32 = 26;
+
 // ---- Storage itself, for what is still the Open Runtime's ----
 
 /// A request to Storage's filesystem server of `arg` bytes in the window

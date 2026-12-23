@@ -117,6 +117,21 @@ pub fn restart(b: &Rc<RefCell<Bridge>>, rt: &mut Runtime) {
     assert!(data::load(&mut rt.fs));
 }
 
+/// The power goes off now and the phone starts again: a new Storage on the
+/// disk as it was (what no commit covered is gone, and no file is open), a
+/// new bridge, /data read in.
+pub fn power_cut(b: &Rc<RefCell<Bridge>>, rt: &mut Runtime) {
+    let image = crate::storage::disk().expect("a disk").image();
+    crate::storage::start(crate::testdisk::TestDisk::from_image(image), crate::storage::mount::Root::Given(crate::storage::root_key()));
+    bridge::data::after_fault();
+    b.borrow_mut().server = bridge::server::Server::new(1);
+    data::host::set(Box::new(Wire(b.clone())));
+    let entropy: Vec<u8> = (0..bridge::data::writeback::proto::ENTROPY).map(|i| (i as u8).wrapping_mul(37) ^ 0xa5).collect();
+    let (info, _) = data::writeback::key_call(&mut data::Storage(0), data::writeback::proto::UNLOCK, &entropy).expect("the volume opens");
+    assert_eq!(info.state, data::writeback::proto::OPEN);
+    assert!(data::load(&mut rt.fs));
+}
+
 /// A raw request, as an Open Runtime that ignores datalink.rs could send it.
 pub fn ask(op: u32, value: u32, w: &[u32], paths: &bridge::proto::Paths, bytes: &[u8]) -> Message {
     data::host::with(|l| {

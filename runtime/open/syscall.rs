@@ -919,6 +919,8 @@ impl Runtime {
                 let size = {
                     let f = f.borrow();
                     match &f.kind {
+                        #[cfg(target_arch = "aarch64")]
+                        Kind::File { .. } if f.handle().is_some() => super::data::hstat(f.handle().unwrap_or(0)).map_or(0, |s| s.size) as i64,
                         Kind::File { path } => self.fs.stat_as(&self.who(i, path), path).map_or(0, |s| s.size) as i64,
                         Kind::MemFd { shm, .. } | Kind::Detached { shm, .. } => shm.size() as i64,
                         Kind::Dir { .. } => 0,
@@ -1145,6 +1147,17 @@ impl Runtime {
                     if let Some(e) = self.fd_write_error(i, &path, flags) { return Done(e); }
                 }
                 let now = (self.clock(0) / 1_000_000_000) as u32;
+                // An open /data file is resized as the file it is (Storage's
+                // handle), not as whatever its path names now.
+                #[cfg(target_arch = "aarch64")]
+                if matches!(n, 93 | 194) {
+                    if let Some(h) = self.file(i, a[0] as i32).and_then(|f| f.borrow().handle()) {
+                        // (Its size is Storage's to bound: the volume and the owner's quota.)
+                        let r = super::data::hresize(h, len, now);
+                        if r.is_ok() { self.fs.note_mutation(&path); }
+                        return Done(r.err().unwrap_or(0));
+                    }
+                }
                 let who = self.who(i, &path);
                 Done(self.fs.resize_as(&who, &path, len, now).err().unwrap_or(0))
             }
@@ -1665,6 +1678,26 @@ impl Runtime {
                         if existing.is_none() && flags & O_CREAT == 0 {
                             return Done(ENOENT);
                         }
+                        // A file under /data that is an app's: Storage opens
+                        // it, and the description holds its handle from here
+                        // on (an unlink or a rename over it leaves it whole).
+                        #[cfg(target_arch = "aarch64")]
+                        if super::vfs::bridged(&path) {
+                            use super::data::proto::{OPEN_EMPTY, OPEN_MAKE, OPEN_NEW, OPEN_READ, OPEN_WRITE};
+                            let bit = |on: bool, b: u32| if on { b } else { 0 };
+                            let bits = bit(flags & O_CREAT != 0, OPEN_MAKE) | bit(flags & O_TRUNC != 0, OPEN_EMPTY) | bit(flags & O_CREAT != 0 && flags & O_EXCL != 0, OPEN_NEW)
+                                | bit(super::shield::fd_reads(flags), OPEN_READ) | bit(super::shield::fd_writes(flags), OPEN_WRITE);
+                            match super::data::open(&self.who(i, &path), &path, bits, now) {
+                                Ok(super::data::Opened::Here) => {}
+                                Ok(super::data::Opened::Stored(h, _)) => {
+                                    if flags & O_TRUNC != 0 { self.fs.note_mutation(&path); }
+                                    let mut file = OpenFile::new(Kind::File { path }, flags);
+                                    file.stored = Some(super::device::Stored(h));
+                                    return Done(self.install(i, file, 0));
+                                }
+                                Err(e) => return Done(e),
+                            }
+                        }
                         if wants_write || existing.is_none() {
                             let who = self.who(i, &path);
                             if !self.fs.create_as(&who, &path, flags & O_CREAT != 0, flags & O_TRUNC != 0, now) {
@@ -1823,9 +1856,20 @@ impl Runtime {
                 if let Some(e) = self.fd_write_error(i, &path, flags) { return e; }
                 let now = (self.clock(0) / 1_000_000_000) as u32;
                 let who = self.who(i, &path);
+                #[cfg(target_arch = "aarch64")]
+                let stored = f.handle().map(|h| {
+                    // (Its size is Storage's to bound: the volume and the owner's quota.)
+                    let w = super::data::hwrite(h, at.unwrap_or(f.offset), flags & O_APPEND != 0, &data, now);
+                    if w.as_ref().is_ok_and(|w| w.count > 0) {
+                        self.fs.note_mutation(&path);
+                    }
+                    w
+                });
+                #[cfg(not(target_arch = "aarch64"))]
+                let stored: Option<Result<super::fileops::Written, i32>> = None;
                 // The offset is the app's: bounded and fallible (vma.rs
                 // `resize_file`), never a wrap or an abort.
-                let written = match self.fs.write_as(&who, &path, at.unwrap_or(f.offset), flags & O_APPEND != 0, &data, now) {
+                let written = match stored.unwrap_or_else(|| self.fs.write_as(&who, &path, at.unwrap_or(f.offset), flags & O_APPEND != 0, &data, now)) {
                     Ok(w) => w,
                     Err(e) => return e,
                 };
@@ -2211,6 +2255,11 @@ impl Runtime {
                 return address_answer(start);
             }
             let data = match &f.borrow().kind {
+                #[cfg(target_arch = "aarch64")]
+                Kind::File { .. } if f.borrow().handle().is_some() => {
+                    if !super::shield::fd_reads(f.borrow().flags) { return Done(EACCES); }
+                    super::data::hread(f.borrow().handle().unwrap_or(0), offset as u64, usize::try_from(len).unwrap_or(usize::MAX)).ok()
+                }
                 Kind::File { path } => {
                     // A mapping reads the file: not through a write-only descriptor (as on Linux).
                     if !super::shield::fd_reads(f.borrow().flags) { return Done(EACCES); }
@@ -2353,6 +2402,8 @@ impl Runtime {
     fn fstat(&mut self, i: usize, fd: i32, buf: Va) -> i32 {
         let Some(f) = self.file(i, fd) else { return EBADF };
         let st = match &f.borrow().kind {
+            #[cfg(target_arch = "aarch64")]
+            Kind::File { .. } if f.borrow().handle().is_some() => super::data::hstat(f.borrow().handle().unwrap_or(0)),
             Kind::File { path } | Kind::Dir { path, .. } => self.fs.stat_as(&self.who(i, path), path),
             Kind::Detached { shm, stat } => Some(fs::Stat { size: shm.size(), ..*stat }),
             Kind::MemFd { shm, .. } => Some(fs::Stat { mode: fs::S_IFREG | 0o600, size: shm.size(), mtime: 0, inode: fd as u64 + 1 }),
@@ -2571,7 +2622,8 @@ impl Runtime {
         }
         let mut files = Vec::new();
         for f in self.open_descriptions() {
-            if matches!(&f.borrow().kind, Kind::File { path: p } if p == path) && !files.iter().any(|o| Rc::ptr_eq(o, f)) {
+            // (A file Storage holds open stays whole there: nothing to keep.)
+            if f.borrow().stored.is_none() && matches!(&f.borrow().kind, Kind::File { path: p } if p == path) && !files.iter().any(|o| Rc::ptr_eq(o, f)) {
                 files.push(f.clone());
             }
         }

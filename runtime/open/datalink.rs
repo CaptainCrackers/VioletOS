@@ -247,6 +247,74 @@ pub fn write_at(who: &Who, path: &str, at: u64, append: bool, data: &[u8], now: 
         }
     }
 }
+
+// ---- an app's open files, which Storage holds (proto.rs OPEN) ----
+
+pub enum Opened {
+    /// The bridge holds the file itself: it is served by its path.
+    Here,
+    /// Storage has it open: the handle, and the file as it is.
+    Stored(u64, Stat),
+}
+fn stat_words(r: &Message, at: usize) -> Stat {
+    Stat { mode: word(r, at), size: wide(r, at + 1), mtime: word(r, at + 3), inode: wide(r, at + 4) }
+}
+/// open() of a path under /data for `who` (`bits`: proto.rs OPEN_*).
+pub fn open(who: &Who, path: &str, bits: u32, now: u32) -> Result<Opened, i32> {
+    let r = about(OPEN, who, path, "", &[], bits, &[now]);
+    match r.op {
+        0 if r.value == 0 => Ok(Opened::Here),
+        0 => Ok(Opened::Stored(wide(&r, 0), stat_words(&r, 2))),
+        e => Err(e as i32),
+    }
+}
+/// At most `len` bytes of the open file from `offset`.
+pub fn hread(h: u64, offset: u64, len: usize) -> Result<Vec<u8>, i32> {
+    let mut out = Vec::new();
+    loop {
+        let want = (len - out.len()).min(DATA_MAX);
+        let at = offset.saturating_add(out.len() as u64);
+        let r = call(request(HREAD, 0, 0, &[lo(h), hi(h), lo(at), hi(at), want as u32]));
+        match about_read(r, want, &mut out) {
+            None if out.is_empty() => return Err(r.op as i32),
+            Some(n) if n > 0 && out.len() < len => {}
+            _ => return Ok(out),
+        }
+    }
+}
+/// write() to the open file: a short count is progress (its owner's quota
+/// or the volume stopped it); nothing written at all is the error.
+pub fn hwrite(h: u64, at: u64, append: bool, data: &[u8], now: u32) -> Result<Written, i32> {
+    let mut written = Written { count: 0, end: at };
+    loop {
+        let piece = &data[written.count..data.len().min(written.count + DATA_MAX)];
+        // Appended pieces follow one another: only the first asks for the end.
+        let appending = append && written.count == 0;
+        window(|win| win[..piece.len()].copy_from_slice(piece));
+        let r = call(request(HWRITE, 0, piece.len() as u32, &[lo(h), hi(h), lo(written.end), hi(written.end), now, appending as u32]));
+        let count = r.value as usize;
+        if r.op != 0 || count > piece.len() || (count == 0 && !piece.is_empty()) {
+            return if written.count > 0 { Ok(written) } else { Err(if r.op == 0 { EIO } else { r.op as i32 }) };
+        }
+        written.count += count;
+        written.end = wide(&r, 0);
+        if count < piece.len() || written.count == data.len() {
+            return Ok(written);
+        }
+    }
+}
+pub fn hresize(h: u64, len: u64, now: u32) -> Result<(), i32> {
+    result(&call(request(HRESIZE, 0, 0, &[lo(h), hi(h), lo(len), hi(len), now]))).map(|_| ())
+}
+pub fn hstat(h: u64) -> Option<Stat> {
+    let r = call(request(HSTAT, 0, 0, &[lo(h), hi(h)]));
+    (r.op == 0).then(|| stat_words(&r, 0))
+}
+/// The description is gone: Storage frees the file if it has no name left.
+pub fn hclose(h: u64) {
+    call(request(HCLOSE, 0, 0, &[lo(h), hi(h)]));
+}
+
 /// Unlike write, a replacement must never publish a prefix.
 pub fn replace(who: &Who, path: &str, bytes: &[u8], now: u32) -> Result<(), i32> {
     let total = u32::try_from(bytes.len()).map_err(|_| super::vma::EFBIG)?;
