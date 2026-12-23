@@ -196,6 +196,12 @@ The **Open phone emulator** launcher now brings up an embedded phone panel besid
 
 The conversation composer includes voice status, microphone level, interruption and end-call controls. Voice uses the paired handset or embedded emulator's audio transport. With the embedded phone, start voice chat and tap the Agent microphone. Mute stops host microphone capture.
 
+### Standalone PC chat
+
+Open the companion directly, select **PC chat** in Connection & models, discover installed local Ollama models and choose **Start PC chat**. No phone or emulator is needed. PC conversations and archives use a separate Windows DPAPI-protected profile. Select **Voice chat** in the composer to opt into the PC's default microphone and speaker, with local recognition, speech synthesis, echo cancellation and interruptions. Use **End voice** to release the audio devices while keeping the text conversation. Run `prepare_voice.py` to install the required local speech and audio dependencies first.
+
+Launch directly into PC chat using `violet-desktop.exe --pc-chat MODEL` with the name of an installed local model.
+
 **Community apps** discovers public GitHub repositories tagged `violetos`. Select the handset architecture, download a compatible stable release with a published SHA-256 digest, and review the staged package in Your apps before installing. Python release assets are packaged for the guest without executing their code on Windows. Catalog requests and package preparation run in the background.
 ### Workspace
 

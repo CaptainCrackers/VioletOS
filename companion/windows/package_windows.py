@@ -42,6 +42,7 @@ FILES = (
     "companion/windows/tests/app_model_guest/main.py",
     "companion/windows/tests/app_model_guest/manifest.txt",
     "companion/windows/voice_worker.py",
+    "companion/windows/pc_audio.py",
     "companion/windows/voice-requirements.txt",
     "companion/windows/windows_qemu.py",
     "companion/windows/target/release/violet-desktop.exe",

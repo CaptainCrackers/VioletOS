@@ -18,6 +18,7 @@ mod app_model;
 pub mod chat;
 pub mod client;
 pub mod install;
+mod local_audio;
 pub mod pairing;
 pub mod profile;
 mod runtime_package;

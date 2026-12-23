@@ -622,6 +622,334 @@ pub enum ServiceUpdate {
     ArchiveError(String),
 }
 
+/// Local desktop conversations have their own encrypted profile and never
+/// create a handset connection or relay session.
+pub fn serve_desktop(
+    store: &Store,
+    profile: &mut Profile,
+    provider: Provider,
+    cancel: &AtomicBool,
+    commands: &mpsc::Receiver<ServiceCommand>,
+    mut notify: impl FnMut(ServiceUpdate),
+    voice_choice: Option<VoiceChoice>,
+) -> Result<()> {
+    use crate::local_audio::{AudioEvent, LocalAudio};
+    use crate::voice::VoiceTransport;
+    let new_id = || secure::hex(&secure::random::<16>());
+    if profile.chat.scope.is_empty() {
+        store.reset_conversation(profile, &new_id())?;
+    }
+    if profile.chat.recover() {
+        store.save(profile)?;
+    }
+    let status = |text: String| ServiceUpdate::Status { text, online: true };
+    notify(status("PC chat ready · no phone required".into()));
+    notify(ServiceUpdate::History(recent_history(profile)));
+    notify(ServiceUpdate::Archives(store.list_archives(profile)?));
+    let (done, responses) = mpsc::channel();
+    let _warmup = ModelWarmup::start(&provider, done.clone());
+    let mut worker: Option<Arc<AtomicBool>> = None;
+    let mut audio: Option<(Voice, LocalAudio)> = None;
+    let mut last_voice = VoiceStatus::DISABLED;
+    let mut start_voice = voice_choice;
+    let accept = |profile: &mut Profile, text: &str| -> Result<()> {
+        profile
+            .chat
+            .accept(&profile.chat.scope.clone(), &new_id(), text)
+            .map_err(crate::Error::from)?;
+        store.save(profile)
+    };
+    while !cancel.load(Ordering::Relaxed) {
+        if let Some(choice) = start_voice.take() {
+            if audio.is_none() {
+                match Voice::start(choice).and_then(|voice| Ok((voice, LocalAudio::start()?))) {
+                    Ok(session) => {
+                        audio = Some(session);
+                        notify(status("Starting PC microphone and speaker…".into()));
+                    }
+                    Err(error) => notify(status(format!("Voice unavailable: {error}"))),
+                }
+            }
+        }
+        for _ in 0..32 {
+            let command = match commands.try_recv() {
+                Ok(command) => command,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    if let Some(active) = &worker {
+                        active.store(true, Ordering::Relaxed);
+                    }
+                    return Ok(());
+                }
+            };
+            match command {
+                ServiceCommand::Text(text) => match accept(profile, &text) {
+                    Ok(()) => notify(ServiceUpdate::History(recent_history(profile))),
+                    Err(error) => notify(status(error.to_string())),
+                },
+                ServiceCommand::StartVoice(choice) => start_voice = Some(choice),
+                ServiceCommand::EndVoice => {
+                    audio = None;
+                    notify(status("PC voice ended".into()));
+                }
+                ServiceCommand::InterruptVoice | ServiceCommand::NewConversation => {
+                    if let Some(active) = &worker {
+                        active.store(true, Ordering::Relaxed);
+                    }
+                    if let Some((voice, transport)) = audio.as_mut() {
+                        voice.reset();
+                        transport.send(&json!({"ctl":{"type":"stop"}}))?;
+                    }
+                    if matches!(command, ServiceCommand::NewConversation) {
+                        store.reset_conversation(profile, &new_id())?;
+                        notify(ServiceUpdate::History(recent_history(profile)));
+                        notify(ServiceUpdate::Archives(store.list_archives(profile)?));
+                    }
+                }
+                ServiceCommand::ListArchives => {
+                    notify(ServiceUpdate::Archives(store.list_archives(profile)?))
+                }
+                ServiceCommand::ReadArchive(scope) => match store.read_archive(profile, &scope) {
+                    Ok(archive) => notify(ServiceUpdate::Archived(archive)),
+                    Err(error) => notify(ServiceUpdate::ArchiveError(error.to_string())),
+                },
+                ServiceCommand::ListApps | ServiceCommand::InstallPackage { .. } => {
+                    notify(status("Connect a Violet phone to manage its apps.".into()));
+                    notify(ServiceUpdate::PackageProgress(false));
+                }
+            }
+        }
+        let audio_result = (|| -> Result<()> {
+            if let Some((voice, transport)) = audio.as_mut() {
+                for _ in 0..64 {
+                    match transport.event()? {
+                        Some(AudioEvent::Ready) => voice.hello(true, false),
+                        Some(AudioEvent::Mic(record)) => {
+                            voice.microphone(&record, transport)?;
+                        }
+                        Some(AudioEvent::Receipt(packet)) => voice.report(&packet),
+                        Some(AudioEvent::Error(error)) => return Err(error.into()),
+                        None => break,
+                    }
+                }
+                if let Some(update) = voice.tick(transport)? {
+                    match update {
+                        VoiceUpdate::Transcript { text, interrupted } => {
+                            if interrupted {
+                                if let Some(active) = &worker {
+                                    active.store(true, Ordering::Relaxed);
+                                }
+                            }
+                            match accept(profile, &text) {
+                                Ok(()) => notify(ServiceUpdate::History(recent_history(profile))),
+                                Err(error) => notify(status(error.to_string())),
+                            }
+                        }
+                        VoiceUpdate::Error(error) => notify(status(error)),
+                        _ => (),
+                    }
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = audio_result {
+            audio = None;
+            notify(status(format!("Voice stopped: {error}")));
+        }
+        let current = audio
+            .as_ref()
+            .map_or(VoiceStatus::DISABLED, |(voice, _)| voice.status());
+        if current != last_voice {
+            last_voice = current;
+            notify(ServiceUpdate::Voice(current));
+        }
+        while let Ok(update) = responses.try_recv() {
+            match update {
+                ProviderUpdate::Partial(scope, id, text) => {
+                    if scope == profile.chat.scope
+                        && worker
+                            .as_ref()
+                            .is_some_and(|active| !active.load(Ordering::Relaxed))
+                    {
+                        if let Some((voice, _)) = audio.as_mut() {
+                            voice.stream_turn(&id, &text);
+                        }
+                        notify(ServiceUpdate::Partial { id, text });
+                    }
+                }
+                ProviderUpdate::Finished(scope, id, outcome) => {
+                    let stopped = worker
+                        .take()
+                        .is_some_and(|active| active.load(Ordering::Relaxed));
+                    let outcome = if stopped {
+                        Outcome::Failed("Interrupted".into())
+                    } else {
+                        outcome
+                    };
+                    if profile.chat.finish(&scope, &id, outcome.clone()) {
+                        store.save(profile)?;
+                        if let Some((voice, transport)) = audio.as_mut() {
+                            voice.complete_turn(
+                                &id,
+                                if let Outcome::Done(text) = &outcome {
+                                    Some(text)
+                                } else {
+                                    None
+                                },
+                                transport,
+                            )?;
+                        }
+                        notify(ServiceUpdate::History(recent_history(profile)));
+                    }
+                }
+                ProviderUpdate::Warmed => notify(status("Local model ready".into())),
+                _ => (),
+            }
+        }
+        if worker.is_none()
+            && !audio
+                .as_ref()
+                .is_some_and(|(voice, _)| voice.blocks_dispatch())
+        {
+            if let Some(turn) = profile.chat.dispatch() {
+                store.save(profile)?;
+                notify(ServiceUpdate::History(recent_history(profile)));
+                let scope = profile.chat.scope.clone();
+                let id = turn.id.clone();
+                let prompt = if matches!(provider, Provider::EchoTest) {
+                    format!("User: {}", turn.text)
+                } else {
+                    profile.chat.context(&turn)
+                };
+                if let Some((voice, _)) = audio.as_mut() {
+                    voice.set_turn(id.clone());
+                }
+                let stop = Arc::new(AtomicBool::new(false));
+                worker = Some(stop.clone());
+                let tx = done.clone();
+                let provider = provider.clone();
+                std::thread::spawn(move || {
+                    let outcome = match provider.reply(&prompt, stop, |text| {
+                        let _ = tx.send(ProviderUpdate::Partial(
+                            scope.clone(),
+                            id.clone(),
+                            text.to_owned(),
+                        ));
+                    }) {
+                        Ok(text) => Outcome::Done(text),
+                        Err(error) => Outcome::Failed(error.to_string()),
+                    };
+                    let _ = tx.send(ProviderUpdate::Finished(scope, id, outcome));
+                });
+            }
+        }
+        std::thread::sleep(Duration::from_millis(if audio.is_some() { 10 } else { 30 }));
+    }
+    if let Some(active) = worker {
+        active.store(true, Ordering::Relaxed);
+    }
+    if profile.chat.recover() {
+        store.save(profile)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod standalone_tests {
+    use super::*;
+
+    fn chat_round_trip(provider: Provider, prompt: &str, expected: &str) {
+        let root = std::env::temp_dir().join(format!(
+            "violet-pc-test-{}",
+            secure::hex(&secure::random::<8>())
+        ));
+        let (commands, incoming) = mpsc::channel();
+        let (notify, updates) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stopped = cancel.clone();
+        let location = root.clone();
+        let thread = std::thread::spawn(move || -> Result<()> {
+            let store = Store::open(location)?;
+            let mut profile = store.load()?;
+            serve_desktop(
+                &store,
+                &mut profile,
+                provider,
+                &stopped,
+                &incoming,
+                |event| {
+                    let _ = notify.send(event);
+                },
+                None,
+            )
+        });
+        let result = (|| -> Result<()> {
+            commands.send(ServiceCommand::Text(prompt.into()))?;
+            let deadline = Instant::now() + Duration::from_secs(240);
+            let done = loop {
+                let event =
+                    updates.recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
+                if let ServiceUpdate::History(turns) = event {
+                    if let Some(turn) = turns.last() {
+                        match &turn.outcome {
+                            Outcome::Done(text) => break text.clone(),
+                            Outcome::Failed(error) => return Err(error.clone().into()),
+                            _ => (),
+                        }
+                    }
+                }
+            };
+            assert!(done.contains(expected), "Unexpected local reply: {done}");
+            commands.send(ServiceCommand::NewConversation)?;
+            loop {
+                if let ServiceUpdate::Archives(archives) =
+                    updates.recv_timeout(Duration::from_secs(10))?
+                {
+                    if let Some(archive) = archives.first() {
+                        commands.send(ServiceCommand::ReadArchive(archive.scope.clone()))?;
+                        break;
+                    }
+                }
+            }
+            loop {
+                if let ServiceUpdate::Archived(archive) =
+                    updates.recv_timeout(Duration::from_secs(10))?
+                {
+                    assert_eq!(archive.turns[0].text, prompt);
+                    break;
+                }
+            }
+            Ok(())
+        })();
+        cancel.store(true, Ordering::Relaxed);
+        thread.join().unwrap().unwrap();
+        assert!(Store::open(root.clone())
+            .unwrap()
+            .load()
+            .unwrap()
+            .peer
+            .is_none());
+        std::fs::remove_dir_all(root).unwrap();
+        result.unwrap();
+    }
+
+    #[test]
+    fn standalone_chat_and_archive_without_handset() {
+        chat_round_trip(Provider::EchoTest, "Desktop only", "Desktop only");
+    }
+
+    #[test]
+    #[ignore = "requires a locally installed Ollama model"]
+    fn standalone_ollama_acceptance() {
+        let model = std::env::var("VIOLET_PC_TEST_MODEL").unwrap();
+        chat_round_trip(
+            Provider::Ollama { model },
+            "Reply with exactly VIOLET_PC_OK",
+            "VIOLET_PC_OK",
+        );
+    }
+}
+
 pub fn serve(
     client: Client,
     profile: &mut Profile,

@@ -388,6 +388,7 @@ struct Desktop {
     sidebar_visible: bool,
     phone_visible: bool,
     active_provider: Option<String>,
+    desktop_session: bool,
     missions: desktop_missions::MissionPage,
     community: desktop_community::CommunityPage,
     archives: Vec<ArchiveSummary>,
@@ -475,6 +476,7 @@ impl Desktop {
             sidebar_visible: true,
             phone_visible: true,
             active_provider: None,
+            desktop_session: false,
             missions: desktop_missions::MissionPage::new(),
             community: desktop_community::CommunityPage::new(),
             archives,
@@ -570,8 +572,20 @@ impl Desktop {
     }
 
     fn start_service(&mut self, selection: ProviderSelection) {
+        self.start_chat_service(selection, false);
+    }
+
+    fn start_chat_service(&mut self, selection: ProviderSelection, desktop: bool) {
         if self.busy {
             return;
+        }
+        self.desktop_session = desktop;
+        self.profile.history.clear();
+        self.archives.clear();
+        self.archive = None;
+        self.selected_archive = None;
+        if desktop {
+            self.phone_visible = false;
         }
         let (command_tx, command_rx) = mpsc::channel();
         self.service = Some(command_tx);
@@ -584,53 +598,68 @@ impl Desktop {
         let allow_app_model =
             self.allow_app_model && matches!(&selection, ProviderSelection::Ollama(_));
         self.start(move |store, profile, tx, cancel| {
-            let peer = profile.peer.as_ref().ok_or("Pair a Violet phone first")?;
-            let client = Client::connect(profile.identity(), peer);
             let provider = match selection {
                 ProviderSelection::Echo => Provider::EchoTest,
                 ProviderSelection::Ollama(model) => Provider::Ollama { model },
                 ProviderSelection::OpenAi => service::openai_provider()?,
             };
-            service::serve_with_voice(
-                client,
-                profile,
-                store,
-                provider,
-                cancel,
-                Some(&command_rx),
-                |event| match event {
-                    ServiceUpdate::Status { text, online } => notify(tx, &text, online),
-                    ServiceUpdate::History(turns) => {
-                        let _ = tx.send(Update::History(turns));
-                    }
-                    ServiceUpdate::Inventory(value) => {
-                        let _ = tx.send(Update::Apps(value));
-                    }
-                    ServiceUpdate::PackageProgress(active) => {
-                        let _ = tx.send(Update::PackageProgress(active));
-                    }
-                    ServiceUpdate::Voice(status) => {
-                        let _ = tx.send(Update::Voice(status));
-                    }
-                    ServiceUpdate::BuildProgress { id, stage } => {
-                        let _ = tx.send(Update::BuildProgress(id, stage));
-                    }
-                    ServiceUpdate::Partial { id, text } => {
-                        let _ = tx.send(Update::Partial(id, text));
-                    }
-                    ServiceUpdate::Archives(archives) => {
-                        let _ = tx.send(Update::Archives(archives));
-                    }
-                    ServiceUpdate::Archived(archive) => {
-                        let _ = tx.send(Update::Archived(archive));
-                    }
-                    ServiceUpdate::ArchiveError(error) => {
-                        let _ = tx.send(Update::ArchiveError(error));
-                    }
-                },
-                voice_choice,
-                allow_app_model,
-            )
+            let updates = |event| match event {
+                ServiceUpdate::Status { text, online } => notify(tx, &text, online),
+                ServiceUpdate::History(turns) => {
+                    let _ = tx.send(Update::History(turns));
+                }
+                ServiceUpdate::Inventory(value) => {
+                    let _ = tx.send(Update::Apps(value));
+                }
+                ServiceUpdate::PackageProgress(active) => {
+                    let _ = tx.send(Update::PackageProgress(active));
+                }
+                ServiceUpdate::Voice(status) => {
+                    let _ = tx.send(Update::Voice(status));
+                }
+                ServiceUpdate::BuildProgress { id, stage } => {
+                    let _ = tx.send(Update::BuildProgress(id, stage));
+                }
+                ServiceUpdate::Partial { id, text } => {
+                    let _ = tx.send(Update::Partial(id, text));
+                }
+                ServiceUpdate::Archives(archives) => {
+                    let _ = tx.send(Update::Archives(archives));
+                }
+                ServiceUpdate::Archived(archive) => {
+                    let _ = tx.send(Update::Archived(archive));
+                }
+                ServiceUpdate::ArchiveError(error) => {
+                    let _ = tx.send(Update::ArchiveError(error));
+                }
+            };
+            if desktop {
+                let local_store = Store::open(store.root().join("standalone"))?;
+                let mut local_profile = local_store.load()?;
+                service::serve_desktop(
+                    &local_store,
+                    &mut local_profile,
+                    provider,
+                    cancel,
+                    &command_rx,
+                    updates,
+                    voice_choice,
+                )
+            } else {
+                let peer = profile.peer.as_ref().ok_or("Pair a Violet phone first")?;
+                let client = Client::connect(profile.identity(), peer);
+                service::serve_with_voice(
+                    client,
+                    profile,
+                    store,
+                    provider,
+                    cancel,
+                    Some(&command_rx),
+                    updates,
+                    voice_choice,
+                    allow_app_model,
+                )
+            }
         });
         self.page = Page::Chat;
     }
@@ -912,6 +941,11 @@ impl Desktop {
                     self.online = online;
                 }
                 Update::Profile(profile) => {
+                    if self.desktop_session {
+                        self.profile.name = profile.name;
+                        self.profile.confirmed = profile.confirmed;
+                        continue;
+                    }
                     if profile.name.is_none() {
                         self.archives.clear();
                         self.archive = None;
@@ -973,7 +1007,17 @@ impl Desktop {
                 Update::BuiltPackage(path) => self.app_file = path.to_string_lossy().into_owned(),
                 Update::Models(models) => {
                     if !models.contains(&self.selected_model) {
-                        self.selected_model = models.first().cloned().unwrap_or_default();
+                        self.selected_model = models
+                            .iter()
+                            .find(|model| model.to_ascii_lowercase().contains("obliterated"))
+                            .or_else(|| {
+                                models
+                                    .iter()
+                                    .find(|model| model.to_ascii_lowercase().contains("uncensored"))
+                            })
+                            .or_else(|| models.first())
+                            .cloned()
+                            .unwrap_or_default();
                     }
                     self.local_models = models;
                 }
@@ -997,6 +1041,88 @@ impl Desktop {
 
     fn connection(&mut self, ui: &mut egui::Ui) {
         let colors = palette(ui);
+        if self.embedded_phone.is_none() {
+            ui.heading("PC chat");
+            card(ui).show(ui, |ui| {
+                ui.label(
+                    "Talk to Violet directly on this PC. No paired handset or emulator is needed.",
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(!self.busy, egui::Button::new("Discover models"))
+                        .clicked()
+                    {
+                        self.start(|_, _, tx, _| {
+                            let models = service::local_models()?;
+                            notify(
+                                tx,
+                                &format!("Found {} installed local models", models.len()),
+                                false,
+                            );
+                            let _ = tx.send(Update::Models(models));
+                            Ok(())
+                        });
+                    }
+                    ui.add_enabled_ui(!self.busy, |ui| {
+                        egui::ComboBox::from_id_salt("pc-model")
+                            .selected_text(if self.selected_model.is_empty() {
+                                "Choose model"
+                            } else {
+                                &self.selected_model
+                            })
+                            .show_ui(ui, |ui| {
+                                for model in &self.local_models {
+                                    ui.selectable_value(
+                                        &mut self.selected_model,
+                                        model.clone(),
+                                        model,
+                                    );
+                                }
+                            });
+                    });
+                });
+                ui.add_enabled(
+                    !self.busy,
+                    egui::Checkbox::new(&mut self.enable_voice, "Start with hands-free PC voice"),
+                );
+                ui.add_enabled_ui(!self.busy, |ui| {
+                    egui::ComboBox::from_id_salt("pc-voice")
+                        .selected_text(self.voice_choice.label())
+                        .show_ui(ui, |ui| {
+                            for choice in VoiceChoice::ALL {
+                                ui.selectable_value(&mut self.voice_choice, choice, choice.label());
+                            }
+                        });
+                });
+                if ui
+                    .add_enabled(
+                        !self.busy && !self.selected_model.is_empty(),
+                        primary(ui, "Start PC chat"),
+                    )
+                    .clicked()
+                {
+                    self.start_chat_service(
+                        ProviderSelection::Ollama(self.selected_model.clone()),
+                        true,
+                    );
+                }
+                ui.collapsing("Other providers", |ui| {
+                    if ui
+                        .add_enabled(!self.busy, egui::Button::new("Start PC OpenAI API chat"))
+                        .clicked()
+                    {
+                        self.start_chat_service(ProviderSelection::OpenAi, true);
+                    }
+                    if ui
+                        .add_enabled(!self.busy, egui::Button::new("Start PC echo test"))
+                        .clicked()
+                    {
+                        self.start_chat_service(ProviderSelection::Echo, true);
+                    }
+                });
+            });
+            ui.add_space(16.0);
+        }
         ui.heading("Your Violet phone");
         ui.add_space(8.0);
         if let Some(name) = &self.profile.name {
@@ -1004,7 +1130,7 @@ impl Desktop {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(name).strong().size(20.0));
                     ui.label(
-                        RichText::new(if self.online {
+                        RichText::new(if self.online && !self.desktop_session {
                             "Connected"
                         } else if self.profile.confirmed {
                             "Paired"
@@ -1012,7 +1138,7 @@ impl Desktop {
                             "Pending"
                         })
                         .small()
-                        .color(if self.online {
+                        .color(if self.online && !self.desktop_session {
                             colors.success
                         } else {
                             colors.muted
@@ -1206,7 +1332,13 @@ impl Desktop {
         card(ui).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 let text = match phase {
-                    VoicePhase::Ready => "Tap the phone microphone to talk",
+                    VoicePhase::Ready => {
+                        if self.desktop_session {
+                            "Starting microphone…"
+                        } else {
+                            "Tap the phone microphone to talk"
+                        }
+                    }
                     VoicePhase::Listening => "Listening",
                     VoicePhase::Capturing => "Hearing you",
                     VoicePhase::Recognizing => "Transcribing",
@@ -1271,7 +1403,7 @@ impl Desktop {
                     }
                 }
             });
-            if phase == VoicePhase::Ready {
+            if phase == VoicePhase::Ready && !self.desktop_session {
                 ui.label(
                     RichText::new("Open Agent on the paired phone or emulator to start listening.")
                         .small()
@@ -1678,7 +1810,7 @@ impl Desktop {
                     RichText::new(self.profile.name.as_deref().unwrap_or("No phone paired"))
                         .strong(),
                 );
-                ui.label(if self.online {
+                ui.label(if self.online && !self.desktop_session {
                     "Connected to your phone"
                 } else {
                     "Connect to your phone or start the emulator."
@@ -1700,8 +1832,15 @@ impl Desktop {
         if let Some(service) = self.service.as_ref() {
             let _ = service.send(ServiceCommand::ListArchives);
         } else if !self.busy {
-            self.start(|store, profile, tx, _| {
-                let _ = tx.send(Update::Archives(store.list_archives(profile)?));
+            let desktop = self.desktop_session;
+            self.start(move |store, profile, tx, _| {
+                let archives = if desktop {
+                    let local = Store::open(store.root().join("standalone"))?;
+                    local.list_archives(&local.load()?)?
+                } else {
+                    store.list_archives(profile)?
+                };
+                let _ = tx.send(Update::Archives(archives));
                 Ok(())
             });
         }
@@ -1713,8 +1852,15 @@ impl Desktop {
         if let Some(service) = self.service.as_ref() {
             let _ = service.send(ServiceCommand::ReadArchive(scope));
         } else if !self.busy {
+            let desktop = self.desktop_session;
             self.start(move |store, profile, tx, _| {
-                let _ = tx.send(Update::Archived(store.read_archive(profile, &scope)?));
+                let archive = if desktop {
+                    let local = Store::open(store.root().join("standalone"))?;
+                    local.read_archive(&local.load()?, &scope)?
+                } else {
+                    store.read_archive(profile, &scope)?
+                };
+                let _ = tx.send(Update::Archived(archive));
                 Ok(())
             });
         }
@@ -1865,7 +2011,7 @@ impl Desktop {
         ui.add_space(12.0);
         let available = self.profile.name.is_some() && !self.busy;
         let install_available = self.profile.name.is_some()
-            && (!self.busy || self.online && self.service.is_some())
+            && (!self.busy || self.online && self.service.is_some() && !self.desktop_session)
             && !self.package_installing;
         if !self.app_file.is_empty() {
             card(ui).show(ui, |ui| {
@@ -2575,6 +2721,10 @@ fn main() -> eframe::Result {
     };
     let emulator_session =
         (args.len() == 4 && args[2] == "--emulator-session").then(|| PathBuf::from(&args[3]));
+    let pc_model = args
+        .windows(2)
+        .find(|pair| pair[0] == "--pc-chat")
+        .map(|pair| pair[1].to_string_lossy().into_owned());
     let window_width = if emulator_session.is_some() {
         1280.0
     } else {
@@ -2593,6 +2743,14 @@ fn main() -> eframe::Result {
             "Violet for Windows"
         },
         options,
-        Box::new(move |cc| Ok(Box::new(Desktop::new(&cc.egui_ctx, root, emulator_session)))),
+        Box::new(move |cc| {
+            let mut desktop = Desktop::new(&cc.egui_ctx, root, emulator_session);
+            if let Some(model) = pc_model {
+                desktop.selected_model = model.clone();
+                desktop.local_models.push(model.clone());
+                desktop.start_chat_service(ProviderSelection::Ollama(model), true);
+            }
+            Ok(Box::new(desktop))
+        }),
     )
 }

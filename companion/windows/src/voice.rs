@@ -14,6 +14,18 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+pub trait VoiceTransport {
+    fn send(&mut self, message: &Value) -> Result<()>;
+    fn send_record(&mut self, record: &[u8]) -> Result<()>;
+}
+impl VoiceTransport for Client {
+    fn send(&mut self, message: &Value) -> Result<()> {
+        Client::send(self, message)
+    }
+    fn send_record(&mut self, record: &[u8]) -> Result<()> {
+        Client::send_record(self, record)
+    }
+}
 const SAMPLE_RATE: usize = 16_000;
 const MAX_MIC_BYTES: usize = SAMPLE_RATE * 20 * 2;
 const MAX_FRAME: usize = 8 * 1024 * 1024;
@@ -592,7 +604,7 @@ impl Voice {
         }
     }
 
-    fn pause(&mut self, client: &mut Client) -> Result<()> {
+    fn pause(&mut self, client: &mut impl VoiceTransport) -> Result<()> {
         if !self.paused && (self.waiting.is_some() || !self.speech.is_empty()) {
             client.send(&json!({"t":"audio","ctl":{"type":"pause"}}))?;
             self.paused = true;
@@ -600,7 +612,7 @@ impl Voice {
         Ok(())
     }
 
-    fn resume(&mut self, client: &mut Client) -> Result<bool> {
+    fn resume(&mut self, client: &mut impl VoiceTransport) -> Result<bool> {
         let resumed = self.paused;
         if resumed {
             client.send(&json!({"t":"audio","ctl":{"type":"resume"}}))?;
@@ -615,7 +627,7 @@ impl Voice {
             || self.voice_id.is_some())
     }
 
-    fn interrupt(&mut self, client: &mut Client) -> Result<bool> {
+    fn interrupt(&mut self, client: &mut impl VoiceTransport) -> Result<bool> {
         let active = self.voice_id.is_some()
             || !self.speech.is_empty()
             || !self.speech_queue.is_empty()
@@ -646,7 +658,7 @@ impl Voice {
         self.requested_at = Instant::now();
         Ok(())
     }
-    pub fn microphone(&mut self, record: &[u8], client: &mut Client) -> Result<bool> {
+    pub fn microphone(&mut self, record: &[u8], client: &mut impl VoiceTransport) -> Result<bool> {
         if self.dictation.is_some() || !self.listening || self.capture_pending() {
             return Ok(false);
         }
@@ -671,7 +683,7 @@ impl Voice {
         Ok(!was_paused && self.paused)
     }
 
-    pub fn mic_gate(&mut self, packet: &Value, client: &mut Client) -> Result<bool> {
+    pub fn mic_gate(&mut self, packet: &Value, client: &mut impl VoiceTransport) -> Result<bool> {
         self.listening = packet["listening"] == true;
         if packet["barge"] == true {
             self.interrupt(client)?;
@@ -724,7 +736,7 @@ impl Voice {
         &mut self,
         id: &str,
         reply: Option<&str>,
-        client: &mut Client,
+        client: &mut impl VoiceTransport,
     ) -> Result<bool> {
         if self.voice_id.as_deref() != Some(id) {
             return Ok(false);
@@ -756,7 +768,11 @@ impl Voice {
     }
     /// Start, finish or cancel the phone's separate composer dictation stream.
     /// The id binds every PCM record and result to the active dictation session.
-    pub fn dictation_control(&mut self, packet: &Value, client: &mut Client) -> Result<bool> {
+    pub fn dictation_control(
+        &mut self,
+        packet: &Value,
+        client: &mut impl VoiceTransport,
+    ) -> Result<bool> {
         let Some(id) = packet["id"].as_u64().and_then(|id| u32::try_from(id).ok()) else {
             return Ok(false);
         };
@@ -790,7 +806,7 @@ impl Voice {
         }
     }
 
-    fn tick_dictation(&mut self, client: &mut Client) -> Result<Option<Update>> {
+    fn tick_dictation(&mut self, client: &mut impl VoiceTransport) -> Result<Option<Update>> {
         loop {
             let response = match self.engine.responses.try_recv() {
                 Ok(response) => response,
@@ -839,7 +855,7 @@ impl Voice {
         Ok(None)
     }
 
-    pub fn tick(&mut self, client: &mut Client) -> Result<Option<Update>> {
+    pub fn tick(&mut self, client: &mut impl VoiceTransport) -> Result<Option<Update>> {
         if self.pending.is_some() && self.requested_at.elapsed() > Duration::from_secs(120) {
             return Err("Local speech request timed out".into());
         }
@@ -977,6 +993,111 @@ impl Voice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "uses the prepared local speech engine and synthetic PC microphone audio"]
+    fn desktop_voice_acceptance() {
+        #[derive(Default)]
+        struct Audio {
+            segment: Option<u32>,
+            paused: bool,
+            stopped: bool,
+        }
+        impl VoiceTransport for Audio {
+            fn send(&mut self, message: &Value) -> Result<()> {
+                match message["ctl"]["type"].as_str() {
+                    Some("pause") => self.paused = true,
+                    Some("stop") => {
+                        self.stopped = true;
+                        self.segment = None;
+                    }
+                    _ => (),
+                }
+                Ok(())
+            }
+            fn send_record(&mut self, record: &[u8]) -> Result<()> {
+                assert_eq!(record[0], 0x21);
+                self.segment = Some(u32::from_le_bytes(record[1..5].try_into().unwrap()));
+                Ok(())
+            }
+        }
+        let root = std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .map(PathBuf::from)
+            .find(|root| root.join("voice_worker.py").is_file())
+            .unwrap();
+        let waveform = |phrase: &str| {
+            let output = Command::new(root.join("target/voice-runtime/Scripts/python.exe"))
+                .current_dir(&root).args(["-B", "-c", "import sys, numpy as np; from voice_worker import sapi_synthesize; x=np.frombuffer(sapi_synthesize(sys.argv[1]),dtype='<i2'); sys.stdout.buffer.write(np.interp(np.arange(0,len(x),1.5),np.arange(len(x)),x).astype('<i2').tobytes())", phrase]).output().unwrap();
+            assert!(output.status.success());
+            output.stdout
+        };
+        let first = waveform("Hello Violet this is a desktop voice test");
+        let second = waveform("Wait I have a different question");
+        let mut audio = Audio::default();
+        let mut voice = Voice::start(VoiceChoice::Windows).unwrap();
+        voice.hello(true, false);
+        let feed = |voice: &mut Voice, audio: &mut Audio, samples: &[u8]| {
+            let mut pcm = vec![0; 6400];
+            pcm.extend_from_slice(samples);
+            pcm.resize(pcm.len() + 32000, 0);
+            for chunk in pcm.chunks(640) {
+                let mut record = vec![0x20];
+                record.extend_from_slice(chunk);
+                voice.microphone(&record, audio).unwrap();
+            }
+        };
+        let transcript = |voice: &mut Voice, audio: &mut Audio| {
+            let deadline = Instant::now() + Duration::from_secs(120);
+            loop {
+                assert!(Instant::now() < deadline, "Speech recognition timed out");
+                if let Some(Update::Transcript { text, interrupted }) = voice.tick(audio).unwrap() {
+                    break (text, interrupted);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        feed(&mut voice, &mut audio, &first);
+        let (text, _) = transcript(&mut voice, &mut audio);
+        assert!(text.to_lowercase().contains("desktop voice test"), "{text}");
+        voice.set_turn("one".into());
+        voice
+            .complete_turn(
+                "one",
+                Some("Hello, this is a longer reply to test natural interruption."),
+                &mut audio,
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while audio.segment.is_none() {
+            assert!(Instant::now() < deadline, "Speech synthesis timed out");
+            voice.tick(&mut audio).unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        feed(&mut voice, &mut audio, &second);
+        let (text, interrupted) = transcript(&mut voice, &mut audio);
+        assert!(text.to_lowercase().contains("different question"), "{text}");
+        assert!(interrupted && audio.paused && audio.stopped);
+        voice.set_turn("two".into());
+        voice
+            .complete_turn("two", Some("Of course. What is your question?"), &mut audio)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            assert!(Instant::now() < deadline, "Follow-up playback timed out");
+            if let Some(segment) = audio.segment.take() {
+                voice.report(&json!({"msg":{"type":"played","seg":segment,"done":true}}));
+            }
+            if matches!(
+                voice.tick(&mut audio).unwrap(),
+                Some(Update::PlaybackComplete)
+            ) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
     #[test]
     fn dictation_chunks_and_text_have_hard_limits() {
         let mut state = Dictation::default();
