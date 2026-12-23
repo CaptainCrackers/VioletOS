@@ -451,6 +451,10 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             or (arch == "aarch32" and name in ("runtime", "display", "storage", "radio", "audio", "touch", "power", "camera", "launcher"))
             or (target == "fogona" and name in ("fingerprint", "power", "touch", "storage", "radio", "display", "camera", "audio")) else "-Copt-level=s",
             "-Clto=fat",
+            # A component is under 1 MiB (package_window), so one instruction reaches
+            # any of its addresses instead of two. Not the handsets' Radio, whose
+            # private RAM is linked at 0x02800000.
+            *(["-Ccode-model=tiny"] if arch == "aarch64" and name != "radio" else []),
             *(["--cfg", "preserve_plain_volume"] if name == "storage" and target == "fogona" else []),
             *(["--cfg", "files_bridge"] if name == "files" else []),
             *(["--cfg", "open_runtime"] if name == "open" else []),
