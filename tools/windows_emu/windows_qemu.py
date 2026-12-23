@@ -179,8 +179,6 @@ class MemoryWindow:
 
     def __init__(self, guest: GuestRAM, address: int, size: int):
         self.guest, self.address, self.size = guest, address, size
-        self.cache_start = 0
-        self.cache = bytearray()
 
     def _span(self, key):
         if isinstance(key, int):
@@ -196,10 +194,7 @@ class MemoryWindow:
 
     def __getitem__(self, key):
         start, stop = self._span(key)
-        if self.cache_start <= start <= stop <= self.cache_start + len(self.cache):
-            data = bytes(self.cache[start - self.cache_start : stop - self.cache_start])
-        else:
-            data = self.guest.read(self.address + start, stop - start)
+        data = self.guest.read(self.address + start, stop - start)
         return data[0] if isinstance(key, int) else data
 
     def __setitem__(self, key, value):
@@ -208,18 +203,6 @@ class MemoryWindow:
         if len(data) != stop - start:
             raise ValueError("Guest memory windows cannot resize")
         self.guest.write(self.address + start, data)
-        # Host-owned ring counters are visible to subsequent operations in the
-        # current poll. Guest-owned words are refreshed on the next snapshot.
-        if self.cache_start <= start <= stop <= self.cache_start + len(self.cache):
-            self.cache[start - self.cache_start : stop - self.cache_start] = data
-        elif start < self.cache_start + len(self.cache) and stop > self.cache_start:
-            self.cache = bytearray()  # mixed overlap; read from RAM until the next poll
-
-    def begin_poll(self, offset: int, length: int):
-        if not 0 <= offset <= offset + length <= self.size:
-            raise ValueError("Snapshot outside guest memory window")
-        self.cache_start = offset
-        self.cache = bytearray(self.guest.read(self.address + offset, length))
 
     def flush(self):
         pass  # WriteProcessMemory has synchronously completed.

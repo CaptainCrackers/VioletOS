@@ -23,7 +23,7 @@ if sys.platform != "win32":
         unittest.main()
     raise unittest.SkipTest("Windows-only native QEMU host")
 
-from emulator import FRAME_ADDR, FRAME_BYTES, HEIGHT, WIDTH, home_indicator, home_swipe_reports, read_frame_snapshot
+from emulator import FRAME_ADDR, FRAME_BYTES, HEIGHT, WIDTH, STUDIO_PREFS, apply_studio_preferences, home_indicator, home_swipe_reports, read_frame_snapshot
 from emulator_audio import (
     AudioRing,
     EchoCanceller,
@@ -250,20 +250,49 @@ class PrivateSerialTests(unittest.TestCase):
 
 
 class WindowsHostTests(unittest.TestCase):
-    def test_snapshot_batches_headers_and_writes_remain_visible(self):
+    def test_studio_preferences_retry_after_initial_refusal(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+
+        guest = SimpleNamespace(ram=FakeGuest(), process=Mock())
+        guest.process.poll.return_value = None
+        with patch("emulator.push_memory", side_effect=[False, True]) as push, patch("emulator.time.sleep"):
+            apply_studio_preferences(guest)
+        self.assertEqual(push.call_count, 2)
+        for call in push.call_args_list:
+            self.assertEqual(call.args[1:], ("data/twin_prefs.blob", STUDIO_PREFS))
+
+    def test_first_boot_reopens_guest_after_preferences_refused(self):
+        from emulator import main, StudioPreferencesRefused
+        from unittest.mock import Mock, patch
+
+        first, second = Mock(), Mock()
+        second.frame.return_value = (1, Mock())
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder)
+            args = ["emulator.py", "--state", folder, "--screenshot", str(state / "screen.png")]
+            with patch("sys.argv", args), patch("emulator.Emulator", side_effect=[first, second]), patch(
+                "emulator.apply_studio_preferences", side_effect=[StudioPreferencesRefused(), None]
+            ) as apply, patch("emulator.time.sleep"):
+                main()
+            self.assertEqual(apply.call_count, 2)
+            self.assertFalse((state / "studio-pending").exists())
+            first.close.assert_called_once()
+            second.close.assert_called_once()
+            second.frame.return_value[1].save.assert_called_once()
+
+    def test_reads_and_writes_remain_live(self):
         guest = FakeGuest()
         view = MemoryWindow(guest, 4, 16)
-        view.begin_poll(0, 8)
         self.assertEqual(view[0:4], b"\x04\x05\x06\x07")
         self.assertEqual(view[4], 8)
-        self.assertEqual(guest.reads, 1)
+        self.assertEqual(guest.reads, 2)
         view[2:4] = b"XY"
         self.assertEqual(view[2:4], b"XY")
         self.assertEqual(guest.data[6:8], b"XY")
         guest.data[8] = 0xA5
-        view.begin_poll(0, 8)
         self.assertEqual(view[4], 0xA5)
-        self.assertEqual(guest.reads, 2)
+        self.assertEqual(guest.reads, 4)
 
     def test_memory_window_rejects_out_of_range_and_resizing(self):
         view = MemoryWindow(FakeGuest(), 4, 16)

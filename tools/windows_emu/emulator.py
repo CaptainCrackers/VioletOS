@@ -549,6 +549,23 @@ def view(emulator: Emulator, live_audio: bool = False):
             audio.close()
 
 
+class StudioPreferencesRefused(RuntimeError):
+    pass
+
+
+def apply_studio_preferences(guest, timeout=120):
+    """A first framebuffer may appear before the new guest disk is writable."""
+    window = MemoryWindow(guest.ram, RAM_BASE + WINDOW, 0x11000)
+    deadline = time.monotonic() + timeout
+    while (remaining := deadline - time.monotonic()) > 0:
+        if guest.process.poll() is not None:
+            raise RuntimeError("QEMU exited while applying Studio preferences")
+        if push_memory(window, "data/twin_prefs.blob", STUDIO_PREFS, first_timeout=remaining):
+            return
+        time.sleep(min(0.5, max(0, deadline - time.monotonic())))
+    raise StudioPreferencesRefused("Guest refused the initial Studio preferences")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qemu", type=Path, default=CACHE / "qemu/qemu-system-aarch64.exe")
@@ -564,23 +581,30 @@ def main():
         pending = state / "studio-pending"
         if not (state / "emulator.disk").exists():
             pending.touch()
-        guest = Emulator(args.qemu, args.bundle, state)
-        try:
-            guest.wait_frame()
-            if pending.exists():
-                window = MemoryWindow(guest.ram, RAM_BASE + WINDOW, 0x11000)
-                if not push_memory(window, "data/twin_prefs.blob", STUDIO_PREFS, first_timeout=120):
-                    raise RuntimeError("Guest refused the initial Studio preferences")
-                pending.unlink()
-            if args.screenshot:
-                time.sleep(15)
-                _, frame = guest.frame()
-                args.screenshot.parent.mkdir(parents=True, exist_ok=True)
-                frame.save(args.screenshot)
-            else:
-                view(guest, args.live_audio)
-        finally:
-            guest.close()
+        for attempt in range(2):
+            guest = Emulator(args.qemu, args.bundle, state)
+            try:
+                guest.wait_frame()
+                if pending.exists():
+                    try:
+                        apply_studio_preferences(guest, timeout=10 if attempt == 0 else 120)
+                    except (StudioPreferencesRefused, TimeoutError):
+                        if attempt == 0:
+                            # A new encrypted disk may need a reboot before its
+                            # settings mailbox accepts files. Keep the marker.
+                            continue
+                        raise
+                    pending.unlink()
+                if args.screenshot:
+                    time.sleep(15)
+                    _, frame = guest.frame()
+                    args.screenshot.parent.mkdir(parents=True, exist_ok=True)
+                    frame.save(args.screenshot)
+                else:
+                    view(guest, args.live_audio)
+                return
+            finally:
+                guest.close()
 
 
 if __name__ == "__main__":
