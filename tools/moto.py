@@ -8,6 +8,7 @@
                                    --seen-home when `try` could not see Home and you did
     tools/moto.py meter            how smooth the last movements were, per application
     tools/moto.py status           faults, the application in front, the last log lines
+    tools/moto.py pstore [--output FILE] [--from-file DUMP]   console dump or offline decode
     tools/moto.py shot NAME        a picture of the screen: build/phone/NAME.png
     tools/moto.py tap X Y          a tap, in logical pixels (360 x 800)
     tools/moto.py swipe X0 Y0 X1 Y1 [STEPS]   a drag, in logical pixels
@@ -32,6 +33,7 @@ put that handset in bootloader Fastboot before the first trial.
 Run from the VioletOS worktree with /usr/bin/python3 (it sources nothing: the build step
 reads ../violet-build-env.sh itself).
 """
+import argparse
 import hashlib
 import json
 import os
@@ -41,6 +43,7 @@ import time
 from pathlib import Path
 
 import usb_access
+import pstore_console
 
 ROOT = Path(__file__).resolve().parents[1]
 WORK = ROOT.parent
@@ -641,9 +644,42 @@ def cmd_smooth():
         raise SystemExit(1)
 
 
+def cmd_pstore(*args):
+    """Read the current console over authorised USB, or decode a saved memory region."""
+    parser = argparse.ArgumentParser(prog="moto.py pstore", description=cmd_pstore.__doc__)
+    parser.add_argument("--from-file", type=Path, help="Exact 64 KiB pstore memory region")
+    parser.add_argument("--output", type=Path, help="Create a new text archive instead of printing")
+    options = parser.parse_args(args)
+    try:
+        if options.from_file:
+            with options.from_file.open("rb") as source:
+                text = pstore_console.parse_console(source.read(pstore_console.REGION_SIZE + 1))
+        else:
+            if not HOST.exists() or HOST.stat().st_mtime < HOST_SOURCE.stat().st_mtime:
+                build_host()
+            result = subprocess.run([str(HOST), "log"], capture_output=True, timeout=30)
+            refused = usb_access.refusal(result.returncode, result.stderr)
+            if refused:
+                raise SystemExit(refused)
+            if result.returncode:
+                raise SystemExit("Failed to read the handset console")
+            if len(result.stdout) > pstore_console.CAPACITY:
+                raise ValueError("handset console exceeded its reserved capacity")
+            text = pstore_console.sanitize(result.stdout)
+        if options.output:
+            fd = os.open(options.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as archive:
+                archive.write(text)
+            print(f"Wrote console archive to {options.output}")
+        else:
+            print(text, end="\n" if text and not text.endswith("\n") else "")
+    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+        raise SystemExit(str(error)) from error
+
+
 COMMANDS = {"ship": cmd_ship, "build": cmd_build, "try": cmd_try, "install": cmd_install,
             "meter": cmd_meter,
-            "status": cmd_status, "shot": cmd_shot, "tap": cmd_tap, "swipe": cmd_swipe, "smooth": cmd_smooth,
+            "status": cmd_status, "pstore": cmd_pstore, "shot": cmd_shot, "tap": cmd_tap, "swipe": cmd_swipe, "smooth": cmd_smooth,
             "closes": lambda *a: sys.exit(1 if cmd_closes(*a) else 0)}
 
 if __name__ == "__main__":
