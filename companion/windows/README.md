@@ -202,6 +202,8 @@ Open the companion directly, select **PC chat** in Connection & models, discover
 
 Launch directly into PC chat using `violet-desktop.exe --pc-chat MODEL` with the name of an installed local model.
 
+Standalone PC chat also accepts explicit conversational build requests. For example, send **Build me an app: a touch counter**. Violet generates a local Python package, checks its syntax, and retains the complete source in the PC conversation's build folder. Expand **Review generated Python source** in the build card and choose **Use package in Your apps** to stage it for later installation. Review the package before connecting and installing on a phone; no generated source executes on Windows.
+
 **Community apps** discovers public GitHub repositories tagged `violetos`. Select the handset architecture, download a compatible stable release with a published SHA-256 digest, and review the staged package in Your apps before installing. Python release assets are packaged for the guest without executing their code on Windows. Catalog requests and package preparation run in the background.
 ### Workspace
 

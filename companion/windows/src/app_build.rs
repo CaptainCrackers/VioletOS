@@ -1,7 +1,7 @@
 //! Explicit conversation requests for local Python app builds.
 use crate::{secure, service, Result};
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
     sync::{atomic::AtomicBool, Arc},
     time::Duration,
@@ -11,6 +11,67 @@ pub(crate) struct BuiltApp {
     pub name: String,
     pub title: String,
     pub package: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct BuildArtifact {
+    pub id: String,
+    pub name: String,
+    pub title: String,
+    pub path: PathBuf,
+    pub source: String,
+}
+
+fn build_identity(root: &Path, scope: &str, id: &str) -> (String, PathBuf) {
+    let digest = secure::hex(&secure::sha256(&[scope.as_bytes(), id.as_bytes()]));
+    (
+        format!("app{}", &digest[..9]),
+        root.join("generated-apps").join(&digest),
+    )
+}
+
+pub(crate) fn artifact(
+    root: &Path,
+    scope: &str,
+    id: &str,
+    description: &str,
+) -> Result<BuildArtifact> {
+    let (name, directory) = build_identity(root, scope, id);
+    let path = directory.join("app.vbdl");
+    let size = std::fs::metadata(&path)?.len();
+    if size == 0 || size > 8 << 20 {
+        return Err("Generated package or source exceeds its size limit".into());
+    }
+    let title = app_title(description);
+    let package = std::fs::read(&path)?;
+    crate::install::validate_app(
+        &name,
+        &title,
+        &package,
+        &serde_json::json!({"arch":"aarch64","python":true,"python_https":true}),
+    )?;
+    let metadata = crate::bundle::parse_metadata(&package)?;
+    let entrypoint = metadata
+        .files
+        .iter()
+        .find(|entry| entry.path == metadata.entrypoint)
+        .ok_or("Generated bundle entrypoint missing")?;
+    if entrypoint.len > (128 << 10) + 32 {
+        return Err("Generated source exceeds its size limit".into());
+    }
+    let source = std::str::from_utf8(
+        package
+            .get(entrypoint.offset as usize..entrypoint.offset as usize + entrypoint.len as usize)
+            .ok_or("Generated source is outside the bundle")?,
+    )?
+    .to_owned();
+    Ok(BuildArtifact {
+        id: id.into(),
+        name,
+        title,
+        path,
+        source,
+    })
 }
 
 /// Recognize explicit build commands without routing ordinary chat into installation.
@@ -143,10 +204,8 @@ pub(crate) fn build(
                 .into(),
         );
     }
-    let digest = secure::hex(&secure::sha256(&[scope.as_bytes(), id.as_bytes()]));
-    let name = format!("app{}", &digest[..9]);
+    let (name, directory) = build_identity(root, scope, id);
     let title = app_title(description);
-    let directory = root.join("generated-apps").join(&digest);
     std::fs::create_dir_all(&directory)?;
     let package = directory.join("app.vbdl");
     let executable = std::env::current_exe()?;
@@ -204,6 +263,28 @@ pub(crate) fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn review_displays_packaged_code_and_rejects_corruption() {
+        let root = std::env::temp_dir().join(format!(
+            "violet-artifact-{}",
+            secure::hex(&secure::random::<8>())
+        ));
+        let (_, directory) = build_identity(&root, "scope", "turn");
+        std::fs::create_dir_all(directory.join("app.source")).unwrap();
+        let code = b"#!/bin/python3\nimport violet\n";
+        let mut package =
+            crate::bundle::encode_with("main.py", "", &[("main.py", 0o755, code)], true).unwrap();
+        let path = directory.join("app.vbdl");
+        std::fs::write(&path, &package).unwrap();
+        std::fs::write(directory.join("app.source/main.py"), "edited source").unwrap();
+        let review = artifact(&root, "scope", "turn", "Counter").unwrap();
+        assert_eq!(review.source.as_bytes(), code);
+        let last = package.len() - 1;
+        package[last] ^= 1;
+        std::fs::write(path, &package).unwrap();
+        assert!(artifact(&root, "scope", "turn", "Counter").is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn recognizes_explicit_commands_only() {
         assert_eq!(request("Build me an app: a stopwatch"), Some("a stopwatch"));

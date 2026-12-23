@@ -1,3 +1,4 @@
+pub use crate::app_build::BuildArtifact;
 use crate::{
     app_model::{AppModel, Backend as AppBackend},
     chat::{self, Outcome},
@@ -615,11 +616,29 @@ pub enum ServiceUpdate {
     Inventory(Value),
     PackageProgress(bool),
     BuildProgress { id: String, stage: BuildStage },
+    BuildArtifact(BuildArtifact),
     History(Vec<crate::chat::Turn>),
     Partial { id: String, text: String },
     Archives(Vec<ArchiveSummary>),
     Archived(ArchivedConversation),
     ArchiveError(String),
+}
+
+fn saved_build_artifacts(store: &Store, profile: &Profile, notify: &mut impl FnMut(ServiceUpdate)) {
+    for turn in profile.chat.turns.iter().rev().take(48) {
+        if let Outcome::Done(_) | Outcome::Failed(_) = turn.outcome {
+            if let Some(description) = crate::app_build::request(&turn.text) {
+                if let Ok(artifact) = crate::app_build::artifact(
+                    store.root(),
+                    &profile.chat.scope,
+                    &turn.id,
+                    description,
+                ) {
+                    notify(ServiceUpdate::BuildArtifact(artifact));
+                }
+            }
+        }
+    }
 }
 
 /// Local desktop conversations have their own encrypted profile and never
@@ -646,6 +665,7 @@ pub fn serve_desktop(
     notify(status("PC chat ready · no phone required".into()));
     notify(ServiceUpdate::History(recent_history(profile)));
     notify(ServiceUpdate::Archives(store.list_archives(profile)?));
+    saved_build_artifacts(store, profile, &mut notify);
     let (done, responses) = mpsc::channel();
     let _warmup = ModelWarmup::start(&provider, done.clone());
     let mut worker: Option<Arc<AtomicBool>> = None;
@@ -764,6 +784,46 @@ pub fn serve_desktop(
             notify(ServiceUpdate::Voice(current));
         }
         while let Ok(update) = responses.try_recv() {
+            let update = match update {
+                ProviderUpdate::Built(scope, id, result) => {
+                    let outcome = match result {
+                        Ok(app)
+                            if scope == profile.chat.scope
+                                && worker
+                                    .as_ref()
+                                    .is_some_and(|stop| !stop.load(Ordering::Relaxed)) =>
+                        {
+                            let artifact = profile
+                                .chat
+                                .turns
+                                .iter()
+                                .find(|turn| turn.id == id)
+                                .and_then(|turn| crate::app_build::request(&turn.text))
+                                .ok_or("App build turn unavailable")
+                                .and_then(|description| {
+                                    crate::app_build::artifact(
+                                        store.root(),
+                                        &scope,
+                                        &id,
+                                        description,
+                                    )
+                                    .map_err(|_| "The generated package could not be reviewed")
+                                });
+                            match artifact {
+                                Ok(artifact) => {
+                                    notify(ServiceUpdate::BuildArtifact(artifact));
+                                    Outcome::Done(format!("{} is built and ready to review. Connect a phone or emulator to install the package.", app.title))
+                                }
+                                Err(error) => Outcome::Failed(error.into()),
+                            }
+                        }
+                        Ok(_) => Outcome::Failed("App build stopped.".into()),
+                        Err(error) => Outcome::Failed(format!("App build failed: {error}")),
+                    };
+                    ProviderUpdate::Finished(scope, id, outcome)
+                }
+                other => other,
+            };
             match update {
                 ProviderUpdate::Partial(scope, id, text) => {
                     if scope == profile.chat.scope
@@ -828,6 +888,29 @@ pub fn serve_desktop(
                 worker = Some(stop.clone());
                 let tx = done.clone();
                 let provider = provider.clone();
+                if let Some(description) = crate::app_build::request(&turn.text) {
+                    let description = description.to_owned();
+                    let root = store.root().to_owned();
+                    notify(ServiceUpdate::BuildProgress {
+                        id: id.clone(),
+                        stage: BuildStage::Generating,
+                    });
+                    std::thread::spawn(move || {
+                        let result = match provider {
+                            Provider::Ollama { model } => crate::app_build::build(
+                                &model,
+                                &description,
+                                &root,
+                                &scope,
+                                &id,
+                                stop,
+                            ),
+                            _ => Err("Select a local Ollama model to build an app.".into()),
+                        };
+                        let _ = tx.send(ProviderUpdate::Built(scope, id, result));
+                    });
+                    continue;
+                }
                 std::thread::spawn(move || {
                     let outcome = match provider.reply(&prompt, stop, |text| {
                         let _ = tx.send(ProviderUpdate::Partial(
@@ -948,6 +1031,85 @@ mod standalone_tests {
             "VIOLET_PC_OK",
         );
     }
+
+    #[test]
+    #[ignore = "requires a locally installed Ollama model and Python builder"]
+    fn standalone_build_acceptance() {
+        let root = std::env::temp_dir().join(format!(
+            "violet-pc-build-{}",
+            secure::hex(&secure::random::<8>())
+        ));
+        let model = std::env::var("VIOLET_PC_TEST_MODEL").unwrap();
+        let (commands, incoming) = mpsc::channel();
+        let (notify, updates) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stopped = cancel.clone();
+        let location = root.clone();
+        let thread = std::thread::spawn(move || -> Result<()> {
+            let store = Store::open(location)?;
+            let mut profile = store.load()?;
+            serve_desktop(
+                &store,
+                &mut profile,
+                Provider::Ollama { model },
+                &stopped,
+                &incoming,
+                |event| {
+                    let _ = notify.send(event);
+                },
+                None,
+            )
+        });
+        let result = (|| -> Result<()> {
+            commands.send(ServiceCommand::Text(
+                "Build me an app: a simple counter showing the number of screen taps.".into(),
+            ))?;
+            let deadline = Instant::now() + Duration::from_secs(330);
+            let mut artifact = None;
+            loop {
+                match updates.recv_timeout(deadline.saturating_duration_since(Instant::now()))? {
+                    ServiceUpdate::BuildArtifact(value) => artifact = Some(value),
+                    ServiceUpdate::History(turns) => {
+                        if let Some(turn) = turns.last() {
+                            match &turn.outcome {
+                                Outcome::Failed(error) => return Err(error.clone().into()),
+                                Outcome::Done(text) => {
+                                    if !text.contains("ready to review") {
+                                        return Err("Standalone build did not complete".into());
+                                    }
+                                    break;
+                                }
+                                _ => (),
+                            }
+                        }
+                    }
+                    _ => (),
+                }
+            }
+            let artifact = artifact.ok_or("No review artifact")?;
+            if !artifact.path.is_file() || !artifact.source.contains("violet") {
+                return Err("Missing generated app package or source".into());
+            }
+            Ok(())
+        })();
+        cancel.store(true, Ordering::Relaxed);
+        thread.join().unwrap().unwrap();
+        if result.is_ok() {
+            let store = Store::open(root.clone()).unwrap();
+            let profile = store.load().unwrap();
+            assert!(profile.peer.is_none());
+            let mut artifacts = Vec::new();
+            saved_build_artifacts(&store, &profile, &mut |event| {
+                if let ServiceUpdate::BuildArtifact(artifact) = event {
+                    artifacts.push(artifact);
+                }
+            });
+            assert_eq!(artifacts.len(), 1);
+            drop(store);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+        result.unwrap();
+    }
 }
 
 pub fn serve(
@@ -1028,6 +1190,7 @@ pub fn serve_with_voice(
         online: false,
     });
     notify(ServiceUpdate::History(recent_history(profile)));
+    saved_build_artifacts(store, profile, &mut notify);
     loop {
         if cancel.load(Ordering::Relaxed) {
             if let Some(active) = worker.as_ref().filter(|_| live_install.is_none()) {
@@ -1511,6 +1674,22 @@ pub fn serve_with_voice(
                     } else {
                         match build {
                             Ok(app) => {
+                                if let Some(description) = profile
+                                    .chat
+                                    .turns
+                                    .iter()
+                                    .find(|turn| turn.id == id)
+                                    .and_then(|turn| crate::app_build::request(&turn.text))
+                                {
+                                    if let Ok(artifact) = crate::app_build::artifact(
+                                        store.root(),
+                                        &scope,
+                                        &id,
+                                        description,
+                                    ) {
+                                        notify(ServiceUpdate::BuildArtifact(artifact));
+                                    }
+                                }
                                 notify(ServiceUpdate::BuildProgress {
                                     id: id.clone(),
                                     stage: BuildStage::Installing,

@@ -220,6 +220,7 @@ enum Update {
     History(Vec<Turn>),
     Partial(String, String),
     BuildProgress(String, service::BuildStage),
+    BuildArtifact(service::BuildArtifact),
     Voice(violet_windows_companion::voice::VoiceStatus),
     Archives(Vec<ArchiveSummary>),
     Archived(ArchivedConversation),
@@ -229,6 +230,11 @@ enum Update {
     BuiltPackage(PathBuf),
     Models(Vec<String>),
     Done(std::result::Result<(), String>),
+}
+
+enum BuildCardAction {
+    Retry(String),
+    Stage(service::BuildArtifact),
 }
 
 struct EmbeddedPhone {
@@ -384,6 +390,7 @@ struct Desktop {
     profile: ViewProfile,
     partial: Option<(String, String)>,
     build_progress: Option<(String, service::BuildStage)>,
+    build_artifacts: std::collections::HashMap<String, service::BuildArtifact>,
     appearance: egui::ThemePreference,
     sidebar_visible: bool,
     phone_visible: bool,
@@ -472,6 +479,7 @@ impl Desktop {
             profile,
             partial: None,
             build_progress: None,
+            build_artifacts: Default::default(),
             appearance,
             sidebar_visible: true,
             phone_visible: true,
@@ -581,6 +589,7 @@ impl Desktop {
         }
         self.desktop_session = desktop;
         self.profile.history.clear();
+        self.build_artifacts.clear();
         self.archives.clear();
         self.archive = None;
         self.selected_archive = None;
@@ -619,6 +628,9 @@ impl Desktop {
                 }
                 ServiceUpdate::BuildProgress { id, stage } => {
                     let _ = tx.send(Update::BuildProgress(id, stage));
+                }
+                ServiceUpdate::BuildArtifact(artifact) => {
+                    let _ = tx.send(Update::BuildArtifact(artifact));
                 }
                 ServiceUpdate::Partial { id, text } => {
                     let _ = tx.send(Update::Partial(id, text));
@@ -972,6 +984,8 @@ impl Desktop {
                         self.build_progress = None;
                     }
                     let changed_conversation = !self.profile.history.is_empty() && turns.is_empty();
+                    self.build_artifacts
+                        .retain(|id, _| turns.iter().any(|turn| &turn.id == id));
                     self.profile.history = turns;
                     if changed_conversation {
                         if let Some(service) = &self.service {
@@ -983,7 +997,12 @@ impl Desktop {
                 Update::Voice(status) => self.voice_status = status,
                 Update::BuildProgress(id, stage) => {
                     self.build_progress = Some((id, stage));
-                    self.phone_visible = true;
+                    if !self.desktop_session {
+                        self.phone_visible = true;
+                    }
+                }
+                Update::BuildArtifact(artifact) => {
+                    self.build_artifacts.insert(artifact.id.clone(), artifact);
                 }
                 Update::Archives(archives) => {
                     if self
@@ -1482,8 +1501,8 @@ impl Desktop {
                     });
                     ui.add_space(7.0);
                     if service::is_app_build_request(&turn.text) {
-                        if self.build_card(ui, turn, connected) {
-                            retry = Some(turn.text.clone());
+                        if let Some(action) = self.build_card(ui, turn, connected) {
+                            retry = Some(action);
                         }
                     } else {
                         ui.label(
@@ -1519,9 +1538,8 @@ impl Desktop {
                     ui.add_space(17.0);
                 }
             });
-        if let Some(text) = retry {
-            self.message = text;
-            self.send_message();
+        if let Some(action) = retry {
+            self.build_action(action);
         }
         ui.add_space(6.0);
         self.voice_controls(ui, connected);
@@ -1564,14 +1582,36 @@ impl Desktop {
         });
     }
 
-    fn build_card(&self, ui: &mut egui::Ui, turn: &Turn, connected: bool) -> bool {
+    fn build_action(&mut self, action: BuildCardAction) {
+        match action {
+            BuildCardAction::Retry(text) => {
+                self.message = text;
+                self.send_message();
+                self.page = Page::Chat;
+            }
+            BuildCardAction::Stage(artifact) => {
+                self.app_name = artifact.name;
+                self.app_title = artifact.title;
+                self.app_file = artifact.path.to_string_lossy().into_owned();
+                self.page = Page::Apps;
+            }
+        }
+    }
+
+    fn build_card(
+        &self,
+        ui: &mut egui::Ui,
+        turn: &Turn,
+        connected: bool,
+    ) -> Option<BuildCardAction> {
         let colors = palette(ui);
         let stage = self
             .build_progress
             .as_ref()
             .filter(|(id, _)| *id == turn.id)
             .map(|(_, stage)| *stage);
-        let mut retry = false;
+        let artifact = self.build_artifacts.get(&turn.id);
+        let mut action = None;
         card(ui).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("App build").strong().color(colors.accent));
@@ -1582,7 +1622,15 @@ impl Desktop {
                             ui.spinner();
                         }
                         Outcome::Done(_) => {
-                            ui.label(RichText::new("Installed").small().color(colors.success));
+                            ui.label(
+                                RichText::new(if self.desktop_session {
+                                    "Package ready"
+                                } else {
+                                    "Installed"
+                                })
+                                .small()
+                                .color(colors.success),
+                            );
                         }
                         Outcome::Failed(_) => {
                             ui.label(
@@ -1609,9 +1657,13 @@ impl Desktop {
                     };
                     ui.label(text);
                     ui.label(
-                        RichText::new("Generate  ·  Validate  ·  Install")
-                            .small()
-                            .color(colors.muted),
+                        RichText::new(if self.desktop_session {
+                            "Generate  ·  Validate  ·  Review"
+                        } else {
+                            "Generate  ·  Validate  ·  Install"
+                        })
+                        .small()
+                        .color(colors.muted),
                     );
                 }
                 Outcome::Done(text) => {
@@ -1619,13 +1671,29 @@ impl Desktop {
                 }
                 Outcome::Failed(error) => {
                     ui.label(RichText::new(error).color(colors.danger));
-                    retry = ui
+                    if ui
                         .add_enabled(connected, egui::Button::new("Try again"))
-                        .clicked();
+                        .clicked()
+                    {
+                        action = Some(BuildCardAction::Retry(turn.text.clone()));
+                    }
+                }
+            }
+            if let Some(artifact) = artifact {
+                ui.collapsing("Review generated Python source", |ui| {
+                    egui::ScrollArea::both()
+                        .id_salt(&turn.id)
+                        .max_height(200.0)
+                        .show(ui, |ui| {
+                            ui.monospace(&artifact.source);
+                        });
+                });
+                if ui.button("Use package in Your apps").clicked() {
+                    action = Some(BuildCardAction::Stage(artifact.clone()));
                 }
             }
         });
-        retry
+        action
     }
 
     fn sidebar(&mut self, ui: &mut egui::Ui) {
@@ -1979,14 +2047,12 @@ impl Desktop {
             .filter(|turn| service::is_app_build_request(&turn.text))
             .take(6);
         for turn in builds {
-            if self.build_card(ui, turn, connected) {
-                retry = Some(turn.text.clone());
+            if let Some(action) = self.build_card(ui, turn, connected) {
+                retry = Some(action);
             }
         }
-        if let Some(text) = retry {
-            self.message = text;
-            self.send_message();
-            self.page = Page::Chat;
+        if let Some(action) = retry {
+            self.build_action(action);
         }
         if !self
             .profile
@@ -2682,6 +2748,25 @@ mod workspace_tests {
         assert!(take_send_key(&mut events));
         assert_eq!(events.len(), 2);
         assert!(!take_send_key(&mut events));
+    }
+
+    #[test]
+    fn reviewed_build_stages_package_without_contacting_phone() {
+        let ctx = egui::Context::default();
+        let mut desktop = fixture(&ctx);
+        desktop.desktop_session = true;
+        desktop.build_action(BuildCardAction::Stage(service::BuildArtifact {
+            id: "turn".into(),
+            name: "app123".into(),
+            title: "Counter".into(),
+            path: PathBuf::from("counter.vbdl"),
+            source: "import violet".into(),
+        }));
+        assert!(desktop.page == Page::Apps);
+        assert_eq!(desktop.app_name, "app123");
+        assert_eq!(desktop.app_title, "Counter");
+        assert_eq!(desktop.app_file, "counter.vbdl");
+        assert!(!desktop.package_installing);
     }
 
     #[test]
