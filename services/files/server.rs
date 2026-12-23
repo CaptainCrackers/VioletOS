@@ -28,6 +28,10 @@ struct Replacement {
 }
 
 pub struct Server {
+    /// What HSEND handed to Storage (HREAD or HWRITE), until HTAKE.
+    sent: Option<u32>,
+    /// A pass of the write-back is owed before the next HSEND.
+    owed: bool,
     replacement: Option<Replacement>,
     pub fs: Fs,
     /// This thread's starts (process.rs): in every answer's `arg`.
@@ -107,7 +111,7 @@ fn wide(m: &Message, i: usize) -> u64 {
 
 impl Server {
     pub fn new(starts: u32) -> Server {
-        Server { replacement: None, fs: Fs::new(&[]), starts, loaded: false, served: 0, refused: 0 }
+        Server { sent: None, owed: false, replacement: None, fs: Fs::new(&[]), starts, loaded: false, served: 0, refused: 0 }
     }
 
     /// The write-back's state, for every answer's `key`.
@@ -143,8 +147,13 @@ impl Server {
                 self.loaded = true;
                 with_words(answer(Ok(files as u32)), &[status as u32])
             }
+            // (Not while Storage works on an app's read or write: the pass
+            // would wait for it, and the runtime with it.)
             PASS => {
-                super::data::flush(&mut self.fs);
+                if !super::data::job_busy() {
+                    super::data::flush(&mut self.fs);
+                    self.owed = false;
+                }
                 answer(Ok(0))
             }
             SYNC => answer(Ok(super::data::sync(&mut self.fs) as u32)),
@@ -160,6 +169,38 @@ impl Server {
             }
             STAT | READ | CREATE | WRITE | REPLACE | RESIZE | MKDIR | UNLINK | RENAME | LIST | STORED | FSYNC | OPEN => self.file(m, win),
             HREAD | HWRITE | HRESIZE | HSTAT | HCLOSE => self.by_handle(m, win),
+            HSEND if self.owed && super::data::busy() => answer(Ok(0)),
+            HSEND => {
+                let (h, len) = (wide(m, 0), m.arg as usize);
+                let sent = match m.value {
+                    HREAD => super::data::direct_send(vfs::READ, vfs::HANDLE, wide(m, 2), (word(m, 4) as usize).min(DATA_MAX) as u32, 0, h, &[]),
+                    HWRITE if len <= DATA_MAX => {
+                        let flags = vfs::HANDLE | if word(m, 5) != 0 { vfs::APPEND } else { 0 };
+                        super::data::direct_send(vfs::WRITE, flags, wide(m, 2), 0, word(m, 4), h, &win[..len])
+                    }
+                    _ => return answer(Err(EINVAL)),
+                };
+                // The write-back takes its turn between two of these.
+                self.owed |= sent && super::data::busy();
+                self.sent = sent.then_some(m.value);
+                answer(Ok(sent as u32))
+            }
+            HTAKE => {
+                let Some((r, data)) = super::data::direct_take() else { return answer(Ok(0)) };
+                let what = self.sent.take();
+                if r.status != 0 {
+                    return answer(Err(r.status));
+                }
+                match what {
+                    Some(HREAD) => {
+                        let n = data.len().min(DATA_MAX);
+                        win[..n].copy_from_slice(&data[..n]);
+                        with_words(answer(Ok(1)), &[n as u32])
+                    }
+                    Some(HWRITE) if data.len() == 16 => with_words(answer(Ok(1)), &[r.value as u32, word_of(&data, 0), word_of(&data, 4), word_of(&data, 8), word_of(&data, 12)]),
+                    _ => answer(Err(EIO)),
+                }
+            }
             RELAY => self.relay(m, win),
             SECTORS => self.sectors(m, win),
             // A page-in's read, made while the Open Runtime serves on: the

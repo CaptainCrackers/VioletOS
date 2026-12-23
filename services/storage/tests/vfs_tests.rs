@@ -1105,3 +1105,53 @@ fn after_any_cut_the_volume_is_a_prefix_of_what_was_done_and_no_open_file_is_lef
     });
     assert!(images > 100, "{images}");
 }
+
+/// A file is as large as the volume and its owner's quota let it be: far
+/// past the 16 MiB a file in memory could be, written and read by handle
+/// in requests of one window. 20 MiB here; STORAGE_BIG_MIB=300 for a
+/// download of 300 MiB (a third of a gigabyte of memory for the disk).
+#[test]
+fn an_open_file_grows_past_16_mib_and_reads_back() {
+    let mib: usize = std::env::var("STORAGE_BIG_MIB").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
+    let total = mib << 20;
+    #[allow(non_snake_case)]
+    let TOTAL = total;
+    let blocks = total / 4096;
+    let dev = disk(blocks + blocks / 4 + 2048);
+    let mut c = Client::open(&dev).unwrap();
+    c.call(QUOTA, 0, (blocks + blocks / 8 + 512) as u64, 16, "notes.bin", "", "", b"").unwrap();
+    let h = c.hopen("notes", "notes.bin", RW | CREATE).unwrap();
+    let piece = |k: usize| -> Vec<u8> { (0..DATA_MAX).map(|i| ((i * 31 + k * 7919) >> 3) as u8).collect() };
+    let (mut at, mut k) = (0usize, 0);
+    while at < TOTAL {
+        let p = piece(k);
+        let n = p.len().min(TOTAL - at);
+        assert_eq!(c.hwrite(h, at as u64, 0, &p[..n]), Ok(n as u64), "at {at}");
+        at += n;
+        k += 1;
+    }
+    assert_eq!(c.hsize(h), Ok(TOTAL as u64));
+    c.hsync(h).unwrap();
+    // The quota stops it, with a short count first.
+    let mut more = 0u64;
+    let e = loop {
+        match c.hwrite(h, 0, APPEND, &piece(0)) {
+            Ok(n) => more += n,
+            Err(e) => break e,
+        }
+    };
+    assert_eq!(e, EDQUOT);
+    assert!(more > 0 && (more as usize) < TOTAL / 4, "{more}");
+    c.call(TRUNCATE, HANDLE, TOTAL as u64, 0, &id(h), "", "", b"").unwrap();
+    c.hclose(h).unwrap();
+    c.commit().unwrap();
+    drop(c);
+    let mut c = Client::open(&dev).unwrap();
+    let h = c.hopen("notes", "notes.bin", WANT_READ).unwrap();
+    assert_eq!(c.hsize(h), Ok(TOTAL as u64));
+    for k in [0, 1, TOTAL / DATA_MAX / 2, TOTAL / DATA_MAX - 1, TOTAL / DATA_MAX] {
+        let n = DATA_MAX.min(TOTAL - k * DATA_MAX);
+        assert!(c.hread(h, (k * DATA_MAX) as u64, DATA_MAX as u32).unwrap() == piece(k)[..n], "piece {k}");
+    }
+    c.fsck();
+}

@@ -512,6 +512,87 @@ fn an_open_file_outlives_its_name_and_a_rename_over_it() {
     assert_eq!(rt.fs.list_as(&Who::RUNTIME, "/data").len(), 1);
 }
 
+/// A download written as an app writes it (write() calls larger than one
+/// request on an open file, each handed to Storage a piece at a time while
+/// the loop serves on: Wait::File) with another app's read going on beside
+/// it. The bridge holds none of it. (The emulator's volume is 2 MiB; a
+/// file past the old 16 MiB bound is Storage's test,
+/// services/storage/tests/vfs_tests.rs.)
+#[test]
+fn a_large_download_goes_to_the_volume_a_piece_a_pass_while_other_calls_are_served() {
+    use crate::storage::writeback::{proto::{Req, HELLO, QUOTA}, Port};
+    const MIB: usize = 256 << 10;
+    let (mut rt, b) = fb::phone_with(16 * 2048, vec![notes(), weather()]);
+    let (me, other) = (rt.who(0, "/data/notes"), rt.who(1, "/data/weather"));
+    // Room for it (a handset's quota is the whole volume; a test volume's is not).
+    let mut port = crate::storage::Port;
+    let epoch = port.call(&Req { op: HELLO, ..Req::default() }, b"", &[]).epoch;
+    assert_eq!(port.call(&Req { op: QUOTA, epoch, offset: 400, mode: 64, ..Req::default() }, b"notes.bin", &[]).status, 0);
+    assert!(rt.fs.replace("/data/weather.db", &vec![9; 100_000], 1));
+    let open = |who: &Who, path: &str, bits: u32| match fb::data::open(who, path, bits, 1) {
+        Ok(fb::data::Opened::Stored(h, _)) => h,
+        _ => panic!("{path} opens on the volume"),
+    };
+    let h = open(&me, "/data/notes.bin", proto::OPEN_MAKE | proto::OPEN_READ | proto::OPEN_WRITE);
+    let theirs = open(&other, "/data/weather.db", proto::OPEN_READ);
+    let block = |k: usize| -> Vec<u8> { (0..MIB).map(|i| (i as u32).wrapping_mul(2654435761).wrapping_add(k as u32 * 40503) as u8 ^ (i >> 11) as u8).collect() };
+    let alive = |_: u32| true;
+    let run = |id: u32| -> (fb::data::Job, usize) {
+        for passes in 1..10_000 {
+            fb::data::files_tick(alive);
+            fb::data::flush(&mut fb::Files::new(&[]));
+            if let Some(done) = fb::data::finished(id) {
+                return (done.expect("the job is done"), passes);
+            }
+        }
+        panic!("the job never finished");
+    };
+    let total = 5 * MIB;
+    let mut end = 0u64;
+    for k in 0..total / MIB {
+        let write = fb::data::submit(1, fb::data::Job::Write { h, at: end, append: false, data: block(k), done: 0, end, now: 2 });
+        // The other app's read waits its turn among the pieces, and gets it.
+        let read = fb::data::submit(2, fb::data::Job::Read { h: theirs, at: 0, len: 100_000, out: Vec::new() });
+        assert!(fb::data::files_busy());
+        fb::data::files_tick(alive);
+        assert!(fb::data::finished(write).is_none(), "Storage works on the first piece while the loop goes on");
+        let (fb::data::Job::Write { done, end: e, .. }, passes) = run(write) else { panic!() };
+        assert_eq!((done, e), (MIB, end + MIB as u64));
+        assert!(passes > MIB / proto::DATA_MAX, "a piece a pass, not the whole write in one call: {passes}");
+        let (fb::data::Job::Read { out, .. }, _) = run(read) else { panic!() };
+        assert_eq!(out, vec![9; 100_000]);
+        end = e;
+    }
+    assert!(!fb::data::files_busy());
+    assert_eq!(fb::data::hstat(h).map(|s| s.size), Some(total as u64));
+    assert!(b.borrow().server.fs.list("/data").is_empty(), "none of it is in the bridge");
+    // A job of a process that is gone is dropped; one nobody asked is EIO.
+    let orphan = fb::data::submit(7, fb::data::Job::Read { h, at: 0, len: 10, out: Vec::new() });
+    fb::data::files_tick(|pid| pid != 7);
+    assert!(!fb::data::files_busy());
+    assert!(matches!(fb::data::finished(orphan), Some(Err(proto::EIO))));
+    // Past the quota: the count that fitted, then the error.
+    assert_eq!(port.call(&Req { op: QUOTA, epoch, offset: (total / 4096 + 40) as u64, mode: 64, ..Req::default() }, b"notes.bin", &[]).status, 0);
+    let over = fb::data::submit(1, fb::data::Job::Write { h, at: end, append: true, data: block(0), done: 0, end, now: 3 });
+    let (fb::data::Job::Write { done, .. }, _) = run(over) else { panic!() };
+    assert!(done > 0 && done < MIB && done % 4096 == 0, "{done}");
+    let over = fb::data::submit(1, fb::data::Job::Write { h, at: 0, append: true, data: block(0), done: 0, end: 0, now: 3 });
+    assert!((0..100).find_map(|_| { fb::data::files_tick(alive); fb::data::finished(over) }).is_some_and(|r| matches!(r, Err(-122))));
+    // It is all there after a power cut that follows an fsync, read back
+    // by another megabyte-sized read.
+    fb::data::hclose(h);
+    fb::data::hclose(theirs);
+    assert!(fb::data::sync(&mut rt.fs));
+    fb::power_cut(&b, &mut rt);
+    let h = open(&me, "/data/notes.bin", proto::OPEN_READ);
+    for k in [0, 2, 4] {
+        let read = fb::data::submit(1, fb::data::Job::Read { h, at: (k * MIB) as u64, len: MIB, out: Vec::new() });
+        let (fb::data::Job::Read { out, .. }, _) = run(read) else { panic!() };
+        assert!(out == block(k), "piece {k}");
+    }
+    fb::data::hclose(h);
+}
+
 /// fsync's answer is Storage's commit, not the bridge's memory of one: a
 /// bridge that faulted and started again cannot say 0 for a write nothing
 /// committed. What fsync answered 0 for is there after a power cut; what

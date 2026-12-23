@@ -224,6 +224,11 @@ pub enum Wait {
     /// volume and committed (data.rs `fsync`), which the loop carries on
     /// between other calls.
     Sync { id: u32 },
+    /// A read or write of an open /data file that Storage works on while
+    /// the loop serves other calls (AArch64: datalink.rs `submit`, job
+    /// `job`). `buf`: where a read's bytes go; `moves`: the descriptor's
+    /// offset follows (not pread or pwrite).
+    File { job: u32, fd: i32, buf: vma::Va, moves: bool },
     /// A present waiting for the panel to scan past its rows (scanout.rs);
     /// answers the write with `result`.
     Present { result: i32 },
@@ -1669,7 +1674,7 @@ impl Runtime {
                     Wait::Present { result } | Wait::Held { result } => result,
                     Wait::Vsync { .. } => 0,
                     Wait::Signal => syscall::EAGAIN,
-                    Wait::Sync { .. } => syscall::EIO,
+                    Wait::Sync { .. } | Wait::File { .. } => syscall::EIO,
                     Wait::Page => PAGE_RESUME,
                 };
                 self.wake(index, slot, result);
@@ -2832,6 +2837,15 @@ impl Runtime {
                     sys::relieve();
                 }
             }
+            // Apps' reads and writes of their open files: Storage's answer to
+            // the piece it has, and the next piece handed over (Wait::File).
+            if data::files_busy() {
+                let apps = &self.apps;
+                data::files_tick(|pid| apps.iter().flatten().any(|a| a.pid == pid));
+                if handled > 0 && data::files_busy() {
+                    sys::relieve();
+                }
+            }
             self.page_ins();
             let t = sys::now_ns();
             self.meter.rest_ns += t.wrapping_sub(rest);
@@ -2972,7 +2986,7 @@ impl Runtime {
             let Some(app) = self.apps[index].as_ref().filter(|a| a.life.state != lifecycle::State::Frozen) else { continue };
             let Some(w) = app.threads.get(slot).and_then(|t| t.wait.as_ref()) else { continue };
             match w {
-                Wait::Futex { .. } | Wait::Sleep | Wait::Frozen | Wait::Present { .. } | Wait::Signal | Wait::Consent { .. } | Wait::Sync { .. } | Wait::Page => {}
+                Wait::Futex { .. } | Wait::Sleep | Wait::Frozen | Wait::Present { .. } | Wait::Signal | Wait::Consent { .. } | Wait::Sync { .. } | Wait::File { .. } | Wait::Page => {}
                 Wait::Vsync { .. } => wake = wake.min(next_frame.max(now + 500_000)),
                 Wait::Yield => wake = now,
                 w if !polled(app, w) => {}
@@ -2984,6 +2998,9 @@ impl Runtime {
         }
         if memory::pagein::busy() {
             wake = wake.min(now + 200_000); // a fill (or the bundle check) with Storage: its answer
+        }
+        if data::files_busy() {
+            wake = wake.min(now + 100_000); // a thread waits for Storage's answer to its read or write
         }
         if data::wanted() {
             wake = wake.min(now + 100_000); // a sync waits on the write-back's passes

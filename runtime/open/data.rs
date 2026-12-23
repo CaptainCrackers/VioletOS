@@ -105,12 +105,80 @@ mod edge {
         Reply { status: a.status, epoch: a.epoch, value: a.value, more: a.more }
     }
 
+    /// An app's read or write of an open file, asked of Storage and not
+    /// waited for (`job_send`: the file bridge's HSEND), its Runtime ticket
+    /// while Storage works; its answer and data if another use of the
+    /// window had to wait for it first (`settle`), until `job_take`.
+    static mut JOB: Option<u32> = None;
+    static mut JOB_LANDED: Option<(Reply, alloc::vec::Vec<u8>)> = None;
+    fn job() -> &'static mut Option<u32> {
+        unsafe { &mut *core::ptr::addr_of_mut!(JOB) }
+    }
+    fn job_landed() -> &'static mut Option<(Reply, alloc::vec::Vec<u8>)> {
+        unsafe { &mut *core::ptr::addr_of_mut!(JOB_LANDED) }
+    }
+    fn job_reply(p: &Message) -> (Reply, alloc::vec::Vec<u8>) {
+        let mut len = 0;
+        let r = reply_of(p, &mut len);
+        (r, unsafe { core::slice::from_raw_parts(WINDOW.add(REPLY), len.min(writeback::proto::DATA_MAX)) }.to_vec())
+    }
+    fn settle_job() {
+        let Some(ticket) = job().take() else { return };
+        let p = loop {
+            let p = Message::new(POLL, 0, ticket).call(super::super::sys::SLOT_RUNTIME);
+            if p.op != BUSY {
+                break p;
+            }
+            super::super::sys::pause();
+        };
+        *job_landed() = Some(job_reply(&p));
+    }
+    /// The request handed to Runtime's Storage lane, and this returns:
+    /// `job_take` has its answer. False while an earlier one is not taken.
+    pub fn job_send(r: &Req, path: &[u8], data: &[u8]) -> bool {
+        if job().is_some() || job_landed().is_some() {
+            return false;
+        }
+        settle();
+        let win = unsafe { core::slice::from_raw_parts_mut(WINDOW, writeback::proto::WINDOW) };
+        let Some(n) = writeback::proto::encode(win, r, path, b"", b"", data) else {
+            *job_landed() = Some((Reply { status: -22, epoch: 0, value: 0, more: false }, alloc::vec::Vec::new()));
+            return true;
+        };
+        let p = Message::new(EXECUTE, APPSTORE, VFS).with_arg(n as u32).call(super::super::sys::SLOT_RUNTIME);
+        if p.op == OK {
+            *job() = Some(p.value);
+        } else {
+            *job_landed() = Some(job_reply(&p));
+        }
+        true
+    }
+    /// The answer to `job_send` and its data: None while Storage works;
+    /// EIO if none was asked (a bridge started again has none).
+    pub fn job_take() -> Option<(Reply, alloc::vec::Vec<u8>)> {
+        if let Some(got) = job_landed().take() {
+            return Some(got);
+        }
+        let Some(ticket) = *job() else { return Some((Reply { status: super::super::syscall::EIO, epoch: 0, value: 0, more: false }, alloc::vec::Vec::new())) };
+        let p = Message::new(POLL, 0, ticket).call(super::super::sys::SLOT_RUNTIME);
+        if p.op == BUSY {
+            return None;
+        }
+        *job() = None;
+        Some(job_reply(&p))
+    }
+    /// Is Storage working on `job_send`'s request?
+    pub fn job_busy() -> bool {
+        job().is_some()
+    }
+
     /// Wait for the background write-back's request on its way, if there is
     /// one, and keep its answer for the write-back: the window is free after.
     /// Everything else that uses the window calls this first (appstore.rs,
     /// update.rs, the synchronous requests here).
     pub fn settle() {
         settle_read();
+        settle_job();
         let Some(ticket) = (unsafe { TICKET.take() }) else { return };
         let p = loop {
             let p = Message::new(POLL, 0, ticket).call(super::super::sys::SLOT_RUNTIME);
@@ -293,6 +361,8 @@ mod edge {
         unsafe {
             LANDED = None;
             *read() = None;
+            *job() = None;
+            core::ptr::write(core::ptr::addr_of_mut!(JOB_LANDED), None);
             // Not dropped: the bytes were on the heap that is forgotten.
             core::ptr::write(core::ptr::addr_of_mut!(READ_LANDED), None);
         }
@@ -410,6 +480,24 @@ pub fn direct(fs: &mut Fs, op: u32, flags: u32, offset: u64, mode: u32, time: u3
     let n = d.len().min(out.len());
     out[..n].copy_from_slice(&d[..n]);
     Ok((a, n))
+}
+/// An app's read or write of an open file handed to Storage and not waited
+/// for (the answer: `job_take`). False: not now (the write-back's own
+/// request or an earlier one is on its way, or there is no volume).
+#[cfg(any(files_bridge, not(target_os = "none")))]
+pub fn direct_send(op: u32, flags: u32, offset: u64, mode: u32, time: u32, handle: u64, data: &[u8]) -> bool {
+    if job_busy() {
+        return false;
+    }
+    let Some(r) = saver().direct_req(op, flags, offset, mode, time) else { return false };
+    job_send(&r, &handle.to_le_bytes(), data)
+}
+/// Its answer, once Storage gave it.
+#[cfg(any(files_bridge, not(target_os = "none")))]
+pub fn direct_take() -> Option<(writeback::Reply, Vec<u8>)> {
+    let got = job_take()?;
+    saver().direct_landed(got.0.status);
+    Some(got)
 }
 /// Is the write-back sending a file in pieces just now?
 #[cfg(any(files_bridge, not(target_os = "none")))]
@@ -544,6 +632,13 @@ fn result((r, used): writeback::Synced, app: usize, limit: &mut Limiter) -> i32 
         Err(why) => why as i32,
     }
 }
+/// Threads never wait for a read or write of a file here (AArch64 only:
+/// datalink.rs `submit`).
+pub fn files_busy() -> bool {
+    false
+}
+pub fn files_tick(_alive: impl Fn(u32) -> bool) {}
+
 /// A sync waits for its answer: the loop runs the write-back every pass
 /// and wakes soon.
 pub fn wanted() -> bool {

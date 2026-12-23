@@ -89,8 +89,12 @@ struct State {
     restarts: u32,
     /// /data was loaded (`load`), so a restarted bridge loads it again.
     loaded: bool,
+    /// Apps' reads and writes of open files that Storage works on while
+    /// the loop serves other calls (`submit`), oldest first.
+    jobs: Vec<Entry>,
+    next_job: u32,
 }
-const FRESH: State = State { flags: 0, starts: 0, restarts: 0, loaded: false };
+const FRESH: State = State { flags: 0, starts: 0, restarts: 0, loaded: false, jobs: Vec::new(), next_job: 0 };
 #[cfg(target_os = "none")]
 struct Shared(core::cell::UnsafeCell<State>);
 #[cfg(target_os = "none")]
@@ -313,6 +317,114 @@ pub fn hstat(h: u64) -> Option<Stat> {
 /// The description is gone: Storage frees the file if it has no name left.
 pub fn hclose(h: u64) {
     call(request(HCLOSE, 0, 0, &[lo(h), hi(h)]));
+}
+
+// ---- reads and writes the caller's thread waits for (mod.rs Wait::File) ----
+
+/// A read or write of an open file, as far as it has got.
+pub enum Job {
+    /// At most `len` bytes from `at`: `out` so far.
+    Read { h: u64, at: u64, len: usize, out: Vec<u8> },
+    /// `data` at `at` (or at the end, `append`): `done` bytes accepted,
+    /// `end` the offset after them.
+    Write { h: u64, at: u64, append: bool, data: Vec<u8>, done: usize, end: u64, now: u32 },
+}
+struct Entry {
+    id: u32,
+    /// The process that waits for it: a job nobody waits for is dropped.
+    pid: u32,
+    job: Job,
+    /// Its request is with Storage (one at a time: HSEND).
+    sent: bool,
+    result: Option<Result<(), i32>>,
+}
+/// A read or write for a thread of process `pid` that waits for it: the
+/// loop carries it on a piece a pass (`files_tick`) and `finished` has it.
+pub fn submit(pid: u32, job: Job) -> u32 {
+    let s = state();
+    s.next_job = s.next_job % 0x7fff_ffff + 1;
+    s.jobs.push(Entry { id: s.next_job, pid, job, sent: false, result: None });
+    s.next_job
+}
+/// The job, when it is done: for a read its bytes, for a write its count
+/// and end; the error if nothing was read or written at all.
+pub fn finished(id: u32) -> Option<Result<Job, i32>> {
+    let s = state();
+    let Some(k) = s.jobs.iter().position(|e| e.id == id) else { return Some(Err(EIO)) };
+    let r = s.jobs[k].result?;
+    let e = s.jobs.remove(k);
+    Some(r.map(|()| e.job))
+}
+/// Is a job waiting for Storage or for its turn? The loop comes round soon.
+pub fn files_busy() -> bool {
+    state().jobs.iter().any(|e| e.result.is_none())
+}
+/// One pass of the loop: the answer to the piece Storage has, if it is
+/// there, and the next piece (of that job, or of the next in turn) handed
+/// over. `alive`: is the process still there to wait for its job?
+pub fn files_tick(alive: impl Fn(u32) -> bool) {
+    state().jobs.retain(|e| e.sent || alive(e.pid));
+    if let Some(k) = state().jobs.iter().position(|e| e.sent) {
+        let r = call(request(HTAKE, 0, 0, &[]));
+        if r.op == 0 && r.value == 0 {
+            return; // Storage works on it
+        }
+        let e = &mut state().jobs[k];
+        e.sent = false;
+        match &mut e.job {
+            Job::Read { len, out, .. } => {
+                let want = (*len - out.len()).min(DATA_MAX);
+                let n = if r.op == 0 { (word(&r, 0) as usize).min(want) } else { 0 };
+                window(|win| out.extend_from_slice(&win[..n]));
+                if r.op != 0 && out.is_empty() {
+                    e.result = Some(Err(r.op as i32));
+                } else if r.op != 0 || n < want || out.len() >= *len {
+                    e.result = Some(Ok(()));
+                }
+            }
+            Job::Write { data, done, end, .. } => {
+                let piece = (data.len() - *done).min(DATA_MAX);
+                let count = if r.op == 0 { (word(&r, 0) as usize).min(piece) } else { 0 };
+                if count > 0 {
+                    *done += count;
+                    *end = wide(&r, 1);
+                }
+                if count == 0 && *done == 0 {
+                    e.result = Some(Err(if r.op == 0 { EIO } else { r.op as i32 }));
+                } else if count < piece || *done == data.len() {
+                    e.result = Some(Ok(()));
+                }
+            }
+        }
+        // The one served goes to the back: each waiting job gets its turn.
+        let e = state().jobs.remove(k);
+        if e.result.is_none() || alive(e.pid) {
+            state().jobs.push(e);
+        }
+    }
+    let Some(k) = state().jobs.iter().position(|e| e.result.is_none()) else { return };
+    let r = match &state().jobs[k].job {
+        Job::Read { h, at, len, out } => {
+            let (at, want) = (at.saturating_add(out.len() as u64), (*len - out.len()).min(DATA_MAX));
+            call(request(HSEND, HREAD, 0, &[lo(*h), hi(*h), lo(at), hi(at), want as u32]))
+        }
+        Job::Write { h, at, append, data, done, end, now } => {
+            let piece = &data[*done..data.len().min(*done + DATA_MAX)];
+            window(|win| win[..piece.len()].copy_from_slice(piece));
+            let at = if *done == 0 { *at } else { *end };
+            call(request(HSEND, HWRITE, piece.len() as u32, &[lo(*h), hi(*h), lo(at), hi(at), *now, (*append && *done == 0) as u32]))
+        }
+    };
+    let e = &mut state().jobs[k];
+    match r.op {
+        0 => e.sent = r.value == 1,
+        // Refused outright: what it had got so far is its answer.
+        err => e.result = Some(match &e.job {
+            Job::Read { out, .. } if !out.is_empty() => Ok(()),
+            Job::Write { done, .. } if *done > 0 => Ok(()),
+            _ => Err(err as i32),
+        }),
+    }
 }
 
 /// Unlike write, a replacement must never publish a prefix.

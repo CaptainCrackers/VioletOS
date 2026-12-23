@@ -115,6 +115,18 @@ pub const HRESIZE: u32 = 24;
 /// The answer's words as STAT's.
 pub const HSTAT: u32 = 25;
 pub const HCLOSE: u32 = 26;
+/// HREAD or HWRITE (`value` says which; the words and data as theirs)
+/// handed to Storage and not waited for: the bridge returns at once and
+/// Storage works while the Open Runtime serves its other apps. The answer's
+/// `value` 1: sent (`HTAKE` has the answer); 0: not now, ask again (the
+/// write-back's own request, or an earlier HSEND, is with Storage).
+pub const HSEND: u32 = 27;
+/// The answer to HSEND: `value` 0 while Storage works; 1 with, for a read,
+/// words [how many bytes] in the window, for a write words [the count
+/// accepted, the offset after it low, high, the file's size low, high]. An
+/// error if Storage refused it, or none was asked (a bridge started again
+/// has none: EIO).
+pub const HTAKE: u32 = 28;
 
 // ---- Storage itself, for what is still the Open Runtime's ----
 

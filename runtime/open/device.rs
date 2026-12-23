@@ -2903,6 +2903,37 @@ impl Runtime {
             }
             Wait::Present { result } => (!self.present_pending(i)).then_some(*result),
             Wait::Sync { id } => super::data::answer(*id, i),
+            #[cfg(not(target_arch = "aarch64"))]
+            Wait::File { .. } => Some(super::syscall::EIO),
+            #[cfg(target_arch = "aarch64")]
+            Wait::File { job, fd, buf, moves } => {
+                let done = super::data::finished(*job)?;
+                let f = self.file(i, *fd);
+                Some(match done {
+                    Err(e) => e,
+                    Ok(super::data::Job::Read { at, out, .. }) => {
+                        let app = self.apps[i].as_mut().unwrap();
+                        if !app.space.write(&mut self.k, &mut self.pool, *buf, &out) {
+                            return Some(super::syscall::EFAULT);
+                        }
+                        if let Some(f) = f.filter(|_| *moves) {
+                            f.borrow_mut().offset = at + out.len() as u64;
+                        }
+                        out.len() as i32
+                    }
+                    Ok(super::data::Job::Write { done, end, .. }) => {
+                        if let Some(f) = f {
+                            if *moves {
+                                f.borrow_mut().offset = end;
+                            }
+                            if let Some(path) = f.borrow().kind.clone_path() {
+                                self.fs.note_mutation(&path);
+                            }
+                        }
+                        done as i32
+                    }
+                })
+            }
             Wait::Vsync { after, ptr } => {
                 if self.beam.frame <= *after {
                     return None;

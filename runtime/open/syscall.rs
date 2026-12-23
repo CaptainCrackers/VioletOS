@@ -310,7 +310,7 @@ impl Runtime {
         let vfork_child = app.threads.get(slot).is_some_and(|t| t.sig.vfork.is_some());
         let outcome = match outcome {
             // A vfork child's descriptors are only its own while it calls: it may not wait on one.
-            Block(w, _) if vfork_child && !matches!(w, Wait::Sleep | Wait::Yield | Wait::Futex { .. } | Wait::Signal | Wait::Frozen | Wait::Sync { .. }) => Done(EAGAIN),
+            Block(w, _) if vfork_child && !matches!(w, Wait::Sleep | Wait::Yield | Wait::Futex { .. } | Wait::Signal | Wait::Frozen | Wait::Sync { .. } | Wait::File { .. }) => Done(EAGAIN),
             o => o,
         };
         match outcome {
@@ -810,8 +810,14 @@ impl Runtime {
                 }
                 Done(0)
             }
-            3 => self.read(i, a[0] as i32, v[1], a[2]),
+            3 => {
+                #[cfg(target_arch = "aarch64")]
+                if let Some(o) = self.stored_io(i, a[0] as i32, v[1], a[2], false, None) { return o; }
+                self.read(i, a[0] as i32, v[1], a[2])
+            }
             4 => {
+                #[cfg(target_arch = "aarch64")]
+                if let Some(o) = self.stored_io(i, a[0] as i32, v[1], a[2], true, None) { return o; }
                 let r = self.write(i, a[0] as i32, v[1], a[2], None);
                 let blocking_audio = r == EAGAIN && self.file(i, a[0] as i32).map_or(false, |f| {
                     let f = f.borrow();
@@ -896,6 +902,8 @@ impl Runtime {
             }
             180 | 181 => {
                 let offset = u64::from(a[4]) | u64::from(a[5]) << 32;
+                #[cfg(target_arch = "aarch64")]
+                if let Some(o) = self.stored_io(i, a[0] as i32, v[1], a[2], n == 181, Some(offset)) { return o; }
                 let Some(f) = self.file(i, a[0] as i32) else { return Done(EBADF) };
                 // A socket has no offset, as on Linux (and pwrite is not a way around send).
                 if matches!(f.borrow().kind, Kind::Tcp { .. } | Kind::Udp { .. }) { return Done(ESPIPE); }
@@ -1737,6 +1745,39 @@ impl Runtime {
             _ if path == "/proc/sys/vm/overcommit_memory" => Some(String::from("0\n")),
             _ => None,
         }
+    }
+
+    /// read, write, pread or pwrite of a /data file Storage holds open: the
+    /// thread waits (Wait::File) while Storage reads or writes, and the loop
+    /// serves every other call meanwhile. None: not such a file, or nothing
+    /// to wait for (the call goes its usual way).
+    #[cfg(target_arch = "aarch64")]
+    fn stored_io(&mut self, i: usize, fd: i32, buf: Va, len: u32, write: bool, at: Option<u64>) -> Option<Outcome> {
+        let f = self.file(i, fd)?;
+        let (h, flags, offset, path) = {
+            let f = f.borrow();
+            (f.handle()?, f.flags, f.offset, f.kind.clone_path()?)
+        };
+        if len == 0 {
+            return None;
+        }
+        let len = len.min(super::device::RW_SLICE);
+        let pid = self.apps[i].as_ref()?.pid;
+        let job = if write {
+            if let Some(e) = self.fd_write_error(i, &path, flags) { return Some(Done(e)); }
+            let Some(data) = self.rd(i, buf, len as usize) else {
+                let readable = self.apps[i].as_ref().map_or(false, |a| super::vma::permits(&a.space.vmas, buf, len as usize, 7));
+                return Some(Done(if readable { ENOMEM } else { EFAULT }));
+            };
+            let now = (self.clock(0) / 1_000_000_000) as u32;
+            let at = at.unwrap_or(offset);
+            super::data::Job::Write { h, at, append: flags & O_APPEND != 0, data, done: 0, end: at, now }
+        } else {
+            // Violet Shield judged a write-only open as a write only: it cannot read.
+            if !super::shield::fd_reads(flags) { return Some(Done(EBADF)); }
+            super::data::Job::Read { h, at: at.unwrap_or(offset), len: len as usize, out: Vec::new() }
+        };
+        Some(Block(Wait::File { job: super::data::submit(pid, job), fd, buf, moves: at.is_none() }, None))
     }
 
     fn read(&mut self, i: usize, fd: i32, buf: Va, len: u32) -> Outcome {
@@ -3067,7 +3108,7 @@ impl Runtime {
     /// connect under way, a vfork parent).
     fn interruptible(&self, i: usize, slot: usize, w: &Wait) -> bool {
         let vfork_parent = self.apps[i].as_ref().is_some_and(|a| matches!(a.threads[slot].sig.waiting, signal::WaitFor::Vfork { .. }));
-        !vfork_parent && !matches!(w, Wait::Frozen | Wait::Held { .. } | Wait::Present { .. } | Wait::Connect { .. } | Wait::Sync { .. } | Wait::Page | Wait::Yield)
+        !vfork_parent && !matches!(w, Wait::Frozen | Wait::Held { .. } | Wait::Present { .. } | Wait::Connect { .. } | Wait::Sync { .. } | Wait::File { .. } | Wait::Page | Wait::Yield)
     }
 
     /// Resume a stopped thread at `ctx`, through the handler of the next

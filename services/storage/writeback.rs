@@ -521,6 +521,23 @@ impl Saver {
         }
         if a.status == 0 { Ok(a) } else { Err(a.status) }
     }
+    /// The head of a request `direct` would make, for a client that sends
+    /// it itself and does not wait (the file bridge's HSEND): None while
+    /// the write-back's own request is on its way, or with no volume. What
+    /// it changes waits for a commit as `direct`'s changes do; its answer's
+    /// status goes to `direct_landed`.
+    pub fn direct_req(&mut self, op: u32, flags: u32, offset: u64, mode: u32, time: u32) -> Option<Req> {
+        if !self.ready || self.flight.is_some() {
+            return None;
+        }
+        self.dirty |= !matches!(op, LIST | READ | STAT | STATFS);
+        Some(Req { op, flags, offset, len: 0, mode, time, epoch: self.epoch })
+    }
+    pub fn direct_landed(&mut self, status: i32) {
+        if status == ESTALE {
+            self.ready = false;
+        }
+    }
     /// A file is on its way to Storage in pieces (`pass`): nothing else
     /// may send a file in pieces until it is there (Storage stages one).
     pub fn staging(&self) -> bool {
