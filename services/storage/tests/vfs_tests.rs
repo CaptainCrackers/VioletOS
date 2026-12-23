@@ -884,3 +884,224 @@ fn a_damaged_file_or_folder_is_named_and_set_aside() {
     c.hello();
     assert_eq!(c.read(".record"), Err(EIO), "still there, still damaged");
 }
+
+// ---- open files (HOPEN and requests by handle) ----
+
+fn id(h: u64) -> String {
+    // A handle travels where the path does: its 8 bytes.
+    unsafe { String::from_utf8_unchecked(h.to_le_bytes().to_vec()) }
+}
+impl Client {
+    fn hopen(&mut self, who: &str, path: &str, flags: u32) -> Result<u64, i32> {
+        self.call(HOPEN, flags, 0, 0o644, path, "", who, b"").map(|r| r.0)
+    }
+    fn hread(&mut self, h: u64, at: u64, len: u32) -> Result<Vec<u8>, i32> {
+        self.call(READ, HANDLE, at, len, &id(h), "", "", b"").map(|r| r.1)
+    }
+    fn hwrite(&mut self, h: u64, at: u64, flags: u32, data: &[u8]) -> Result<u64, i32> {
+        self.call(WRITE, HANDLE | flags, at, 0, &id(h), "", "", data).map(|r| r.0)
+    }
+    fn hclose(&mut self, h: u64) -> Result<(), i32> {
+        self.call(HCLOSE, HANDLE, 0, 0, &id(h), "", "", b"").map(|_| ())
+    }
+    fn hsync(&mut self, h: u64) -> Result<u64, i32> {
+        self.call(FSYNC, HANDLE, 0, 0, &id(h), "", "", b"").map(|r| r.0)
+    }
+    fn hsize(&mut self, h: u64) -> Result<u64, i32> {
+        self.call(STAT, HANDLE, 0, 0, &id(h), "", "", b"").map(|r| r.0)
+    }
+}
+const RW: u32 = WANT_READ | WANT_WRITE;
+
+#[test]
+fn a_handle_names_the_file_through_a_rename_and_after_its_name_is_gone() {
+    let dev = disk(512);
+    let mut c = Client::open(&dev).unwrap();
+    assert_eq!(c.hopen("notes", "notes/a", RW), Err(ENOENT));
+    c.call(MKDIR, 0, 0, 0o755, "notes", "", "notes", b"").unwrap();
+    let h = c.hopen("notes", "notes/a", RW | CREATE).unwrap();
+    assert_eq!(c.hopen("notes", "notes/a", RW | CREATE | EXCL), Err(EEXIST));
+    assert_eq!(c.hwrite(h, 0, 0, b"hello "), Ok(6));
+    assert_eq!(c.hwrite(h, 0, APPEND, b"world"), Ok(5));
+    assert_eq!(c.hread(h, 0, 64).unwrap(), b"hello world");
+    // Renamed: the handle follows the file, not the name.
+    c.call(RENAME, 0, 0, 0, "notes/a", "notes/b", "notes", b"").unwrap();
+    assert_eq!(c.hwrite(h, 0, APPEND, b"!"), Ok(1));
+    assert_eq!(c.call(READ, 0, 0, 64, "notes/b", "", "notes", b"").unwrap().1, b"hello world!");
+    // Removed: the file is still the handle's, and the name is free for another.
+    let files = c.statfs("notes", "")[6];
+    c.call(REMOVE, 0, 0, 0, "notes/b", "", "notes", b"").unwrap();
+    assert_eq!(c.call(STAT, 0, 0, 0, "notes/b", "", "notes", b""), Err(ENOENT));
+    assert_eq!(c.hread(h, 6, 64).unwrap(), b"world!");
+    assert_eq!(c.statfs("notes", "")[6], files, "still charged to its owner");
+    let other = c.hopen("notes", "notes/b", RW | CREATE).unwrap();
+    assert_eq!(c.hwrite(other, 0, 0, b"new"), Ok(3));
+    assert_eq!(c.hread(h, 0, 5).unwrap(), b"hello");
+    // /.vfs is nobody's to read, the file without a name included.
+    assert_eq!(c.call(LIST, 0, 0, 0, ".vfs/open", "", "", b""), Err(ENOENT));
+    // The last close frees it.
+    c.hclose(h).unwrap();
+    assert_eq!(c.statfs("notes", "")[6], files, "the folder and the new file");
+    assert_eq!(c.hread(h, 0, 5), Err(EBADF), "a closed handle is no handle");
+    assert_eq!(c.hread(other, 0, 5).unwrap(), b"new");
+    c.hclose(other).unwrap();
+    c.fsck();
+}
+
+#[test]
+fn a_file_replaced_under_an_open_handle_stays_that_handle_s() {
+    let dev = disk(512);
+    let mut c = Client::open(&dev).unwrap();
+    c.put("notes.db", b"old contents").unwrap();
+    let h = c.hopen("notes", "notes.db", WANT_READ).unwrap();
+    assert_eq!(c.hwrite(h, 0, 0, b"x"), Err(EBADF), "opened for reading");
+    // A rename over it, and a whole-file replacement of what took its place.
+    c.put("notes.tmp", b"second").unwrap();
+    c.call(RENAME, 0, 0, 0, "notes.tmp", "notes.db", "notes", b"").unwrap();
+    assert_eq!(c.hread(h, 0, 64).unwrap(), b"old contents");
+    let h2 = c.hopen("notes", "notes.db", WANT_READ).unwrap();
+    c.put("notes.db", b"third").unwrap();
+    assert_eq!(c.hread(h2, 0, 64).unwrap(), b"second");
+    assert_eq!(c.hread(h, 0, 64).unwrap(), b"old contents");
+    assert_eq!(c.call(READ, 0, 0, 64, "notes.db", "", "", b"").unwrap().1, b"third");
+    c.hclose(h).unwrap();
+    c.hclose(h2).unwrap();
+    c.call(COMMIT, 0, 0, 0, "", "", "", b"").unwrap();
+    c.fsck();
+    // Nothing without a name is left on the volume.
+    let mut c = Client::open(&dev).unwrap();
+    assert_eq!(c.call(READ, 0, 0, 64, "notes.db", "", "", b"").unwrap().1, b"third");
+    assert_eq!(c.statfs("notes", "")[6], 1, "one file is the owner's");
+}
+
+#[test]
+fn fsync_of_a_handle_commits_what_storage_knows_is_not_committed() {
+    let dev = disk(512);
+    let mut c = Client::open(&dev).unwrap();
+    let h = c.hopen("notes", "notes.log", RW | CREATE).unwrap();
+    assert_eq!(c.hwrite(h, 0, 0, b"one"), Ok(3));
+    let n = c.hsync(h).unwrap();
+    // Nothing changed since: no commit, the same number.
+    dev.record();
+    assert_eq!(c.hsync(h), Ok(n));
+    assert_eq!(dev.log_len(), 0, "an fsync with nothing to commit writes nothing");
+    // Another file's change is not this handle's to wait for...
+    c.put("notes.other", b"x").unwrap();
+    assert_eq!(c.hsync(h), Ok(n));
+    // ...but a sync of everything commits it.
+    assert_eq!(c.call(FSYNC, 0, 0, 0, "", "", "", b"").map(|r| r.0), Ok(n + 1));
+    assert_eq!(c.hwrite(h, 0, APPEND, b" two"), Ok(4));
+    assert_eq!(c.hsync(h), Ok(n + 2));
+    let durable = dev.image();
+    assert_eq!(c.hwrite(h, 0, APPEND, b" lost"), Ok(5));
+    drop(c);
+    // After a cut: what fsync answered for is there, the rest is not.
+    let cut = TestDisk::from_image(durable);
+    let mut c = Client::open(&cut).unwrap();
+    assert_eq!(c.call(READ, 0, 0, 64, "notes.log", "", "", b"").unwrap().1, b"one two");
+    assert_eq!(c.call(READ, 0, 0, 64, "notes.other", "", "", b"").unwrap().1, b"x");
+}
+
+#[test]
+fn a_cut_with_files_open_and_unnamed_leaves_none_of_them() {
+    let dev = disk(512);
+    let mut c = Client::open(&dev).unwrap();
+    c.put("notes.a", &bytes(1, 30_000)).unwrap();
+    c.call(COMMIT, 0, 0, 0, "", "", "", b"").unwrap();
+    let free = c.statfs("", "")[1];
+    let h = c.hopen("notes", "notes.a", RW).unwrap();
+    c.call(REMOVE, 0, 0, 0, "notes.a", "", "notes", b"").unwrap();
+    c.call(COMMIT, 0, 0, 0, "", "", "", b"").unwrap();
+    assert_eq!(c.hread(h, 0, 4).unwrap(), &bytes(1, 30_000)[..4]);
+    let durable = dev.image();
+    drop(c);
+    // The power goes with the handle open: the next mount frees the file.
+    let cut = TestDisk::from_image(durable);
+    let mut c = Client::open(&cut).unwrap();
+    assert_eq!(c.call(STAT, 0, 0, 0, "notes.a", "", "", b""), Err(ENOENT));
+    assert_eq!(c.hread(h, 0, 4), Err(EBADF), "no handle outlives a mount");
+    c.call(COMMIT, 0, 0, 0, "", "", "", b"").unwrap();
+    assert!(c.statfs("", "")[1] > free, "its blocks came back");
+    assert_eq!(c.statfs("notes", "")[6], 0);
+    c.fsck();
+}
+
+#[test]
+fn handles_are_bounded_for_each_owner_and_a_write_reports_the_quota_itself() {
+    let dev = disk(512);
+    let mut c = Client::open(&dev).unwrap();
+    let mut held = Vec::new();
+    for k in 0..HANDLES_EACH {
+        held.push(c.hopen("notes", &format!("notes.{k}"), RW | CREATE).unwrap());
+    }
+    assert_eq!(c.hopen("notes", "notes.more", RW | CREATE), Err(EMFILE));
+    assert_eq!(c.call(STAT, 0, 0, 0, "notes.more", "", "", b""), Err(ENOENT), "refused before it was made");
+    // Another app is not held up by it.
+    let o = c.hopen("other", "other.a", RW | CREATE).unwrap();
+    // An app's own names only, as for every request made for an app.
+    assert_eq!(c.hopen("other", "notes.1", WANT_READ), Err(ENOENT));
+    assert_eq!(c.hopen("other", ".settings", RW | CREATE), Err(ENOENT));
+    // write() itself says how much fitted, then that nothing does.
+    let big = bytes(3, 56 * 1024);
+    let (mut at, mut short) = (0u64, false);
+    let e = loop {
+        match c.hwrite(o, at, 0, &big) {
+            Ok(n) => {
+                short |= (n as usize) < big.len();
+                at += n;
+            }
+            Err(e) => break e,
+        }
+        assert!(at < 64 << 20);
+    };
+    assert_eq!(e, EDQUOT);
+    assert!(short || at % big.len() as u64 == 0);
+    assert_eq!(c.hsize(o), Ok(at));
+    for h in held {
+        c.hclose(h).unwrap();
+    }
+    c.hclose(o).unwrap();
+    c.fsck();
+}
+
+#[test]
+fn after_any_cut_the_volume_is_a_prefix_of_what_was_done_and_no_open_file_is_left() {
+    let dev = disk(256);
+    let mut c = Client::open(&dev).unwrap();
+    c.put("notes.old", &bytes(5, 20_000)).unwrap();
+    c.commit().unwrap();
+    // (Writes of a block or less: a longer one may be cut to a prefix.)
+    // The volume after each request, in the order they were made: Storage
+    // may commit between any two (when it needs the blocks a commit frees).
+    let mut states = vec![c.tree()];
+    dev.record();
+    let h = c.hopen("notes", "notes.a", RW | CREATE).unwrap();
+    states.push(c.tree());
+    assert_eq!(c.hwrite(h, 0, 0, &bytes(6, 4_000)), Ok(4_000));
+    states.push(c.tree());
+    c.call(RENAME, 0, 0, 0, "notes.a", "notes.b", "notes", b"").unwrap();
+    states.push(c.tree());
+    c.hsync(h).unwrap();
+    // An open file loses its name to a rename over it, then is written on.
+    let old = c.hopen("notes", "notes.old", RW).unwrap();
+    c.call(RENAME, 0, 0, 0, "notes.b", "notes.old", "notes", b"").unwrap();
+    states.push(c.tree());
+    assert_eq!(c.hwrite(old, 0, APPEND, b"still mine"), Ok(10));
+    assert_eq!(c.hread(old, 20_000, 64).unwrap(), b"still mine");
+    assert_eq!(c.hwrite(h, 0, APPEND, b"more"), Ok(4));
+    states.push(c.tree());
+    c.call(FSYNC, 0, 0, 0, "", "", "", b"").unwrap();
+    c.hclose(old).unwrap();
+    c.hclose(h).unwrap();
+    c.commit().unwrap();
+    assert_eq!(states.last(), Some(&c.tree()));
+    let s = dev.0.borrow();
+    let images = sweep_par(&s.base, &s.log, |cut, image| {
+        let mut c = Client::open(&TestDisk::from_image(image)).unwrap_or_else(|e| panic!("cut {cut}: {e}"));
+        let t = c.tree();
+        assert!(states.contains(&t), "cut {cut}: a state the requests never made: {:?}", t.iter().map(|(k, v)| (k.clone(), v.as_ref().map(|d| (d.len(), d.iter().map(|&b| b as u64).sum::<u64>())))).collect::<Vec<_>>());
+        assert_eq!(c.statfs("notes", "")[6] as usize, t.len(), "cut {cut}: the owner is charged for a file without a name");
+        c.fsck();
+    });
+    assert!(images > 100, "{images}");
+}
