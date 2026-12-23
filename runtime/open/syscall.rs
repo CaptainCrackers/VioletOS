@@ -920,7 +920,7 @@ impl Runtime {
                     let f = f.borrow();
                     match &f.kind {
                         Kind::File { path } => self.fs.stat_as(&self.who(i, path), path).map_or(0, |s| s.size) as i64,
-                        Kind::MemFd { shm, .. } => shm.size() as i64,
+                        Kind::MemFd { shm, .. } | Kind::Detached { shm, .. } => shm.size() as i64,
                         Kind::Dir { .. } => 0,
                         _ => return Done(ESPIPE),
                     }
@@ -1063,10 +1063,13 @@ impl Runtime {
                 if let Some(o) = self.gate_change(i, &p) { return o; } // Violet Shield
                 if let Err(e) = self.path_allowed(i, &p, true) { return Done(e); } // policy (manifest.rs)
                 let who = self.who(i, &p);
-                let kept = if dir { None } else { self.keep_open(i, &p) };
+                let kept = match self.keep_open(i, &p, dir) {
+                    Ok(k) => k,
+                    Err(e) => return Done(e),
+                };
                 Done(match self.fs.unlink_as(&who, &p, dir) {
                     Ok(()) => {
-                        if let Some(k) = kept { self.detach(k); }
+                        if let Some(k) = kept { k.detach(); }
                         0
                     }
                     Err(e) => e,
@@ -1080,10 +1083,13 @@ impl Runtime {
                 if let Some(o) = self.gate_rename(i, &from, &to) { return o; }
                 if let Err(e) = self.path_allowed(i, &from, true).and(self.path_allowed(i, &to, true)) { return Done(e); } // policy
                 let who = self.who(i, if from.starts_with(super::data::DIR) { &from } else { &to });
-                let kept = if from == to { None } else { self.keep_open(i, &to) };
+                let kept = match self.keep_open(i, &to, from == to) {
+                    Ok(k) => k,
+                    Err(e) => return Done(e),
+                };
                 Done(match self.fs.rename_as(&who, &from, &to) {
                     Ok(()) => {
-                        if let Some(k) = kept { self.detach(k); }
+                        if let Some(k) = kept { k.detach(); }
                         self.retarget(&from, &to);
                         0
                     }
@@ -1112,6 +1118,10 @@ impl Runtime {
                     let f = f.borrow();
                     match &f.kind {
                         Kind::File { path } => path.clone(),
+                        Kind::Detached { shm, .. } => {
+                            if !super::shield::fd_writes(f.flags) { return Done(EBADF); }
+                            return Done(shm.resize(len).err().unwrap_or(0));
+                        }
                         Kind::MemFd { shm, seals } => {
                             let s = *seals.borrow();
                             let cur = shm.size();
@@ -1815,14 +1825,14 @@ impl Runtime {
                 let who = self.who(i, &path);
                 // The offset is the app's: bounded and fallible (vma.rs
                 // `resize_file`), never a wrap or an abort.
-                let end = match self.fs.write_as(&who, &path, at.unwrap_or(f.offset), flags & O_APPEND != 0, &data, now) {
-                    Ok(end) => end,
+                let written = match self.fs.write_as(&who, &path, at.unwrap_or(f.offset), flags & O_APPEND != 0, &data, now) {
+                    Ok(w) => w,
                     Err(e) => return e,
                 };
-                if at.is_none() {
-                    f.offset = end;
+                if at.is_none() && written.count > 0 {
+                    f.offset = written.end;
                 }
-                len as i32
+                written.count as i32
             }
             Kind::Screen => {
                 if data.len() < 24 {
@@ -1862,10 +1872,17 @@ impl Runtime {
                 }
                 len as i32
             }
-            Kind::MemFd { shm, seals } => {
-                let (shm, s) = (shm.clone(), *seals.borrow());
+            Kind::MemFd { .. } | Kind::Detached { .. } => {
+                let (shm, s) = match &f.kind {
+                    Kind::MemFd { shm, seals } => (shm.clone(), *seals.borrow()),
+                    Kind::Detached { shm, .. } if super::shield::fd_writes(flags) => (shm.clone(), 0),
+                    _ => return EBADF,
+                };
                 if s & 8 != 0 {
                     return EPERM;
+                }
+                if data.is_empty() {
+                    return 0;
                 }
                 let start = if flags & O_APPEND != 0 { shm.size() } else { at.unwrap_or(f.offset) };
                 let end = start.saturating_add(data.len() as u64);
@@ -2201,7 +2218,8 @@ impl Runtime {
                     let who = self.who(i, &path);
                     self.fs.read_at_as(&who, &path, offset as u64, usize::try_from(len).unwrap_or(usize::MAX))
                 }
-                Kind::MemFd { shm, .. } => Some(shm.read(u64::from(offset), usize::try_from(len).unwrap_or(usize::MAX))),
+                Kind::Detached { .. } if !super::shield::fd_reads(f.borrow().flags) => return Done(EACCES),
+                Kind::Detached { shm, .. } | Kind::MemFd { shm, .. } => Some(shm.read(u64::from(offset), usize::try_from(len).unwrap_or(usize::MAX))),
                 _ => return Done(ENODEV),
             };
             // Shared mappings of other files are not written back.
@@ -2336,6 +2354,7 @@ impl Runtime {
         let Some(f) = self.file(i, fd) else { return EBADF };
         let st = match &f.borrow().kind {
             Kind::File { path } | Kind::Dir { path, .. } => self.fs.stat_as(&self.who(i, path), path),
+            Kind::Detached { shm, stat } => Some(fs::Stat { size: shm.size(), ..*stat }),
             Kind::MemFd { shm, .. } => Some(fs::Stat { mode: fs::S_IFREG | 0o600, size: shm.size(), mtime: 0, inode: fd as u64 + 1 }),
             // Sockets and pipes say what they are, as on Linux: a helper that
             // takes over a descriptor (Ladybird's take_over_socket_from_system_server)
@@ -2521,71 +2540,57 @@ fn ctx_of(r: &sys::Regs) -> signal::Context {
 
 /// Open files whose name an unlink or rename is about to take, with what
 /// they hold (`Runtime::keep_open`).
-pub(super) struct Kept {
+struct Kept {
     files: Vec<FileRef>,
-    data: Vec<u8>,
+    shm: Rc<super::memory::Shm>,
+    stat: fs::Stat,
+}
+impl Kept {
+    /// Nothing fallible remains after the namespace operation succeeds.
+    fn detach(self) {
+        for f in self.files {
+            f.borrow_mut().kind = Kind::Detached { shm: self.shm.clone(), stat: self.stat };
+        }
+    }
 }
 
 impl Runtime {
-    /// Every open file (each shared description once) named `path`.
-    fn open_as(&self, path: &str) -> Vec<FileRef> {
-        let mut out: Vec<FileRef> = Vec::new();
-        for app in self.apps.iter().flatten() {
-            for f in app.fds.iter().flatten() {
-                if matches!(&f.borrow().kind, Kind::File { path: p } if p == path) && !out.iter().any(|o| Rc::ptr_eq(o, f)) {
-                    out.push(f.clone());
-                }
-            }
-        }
-        out
+    /// Include the descriptor tables temporarily saved during vfork.
+    fn open_descriptions(&self) -> impl Iterator<Item = &FileRef> {
+        self.apps.iter().flatten().flat_map(|app| {
+            let saved = app.threads.iter().filter_map(|t| t.sig.vfork.as_ref()).flat_map(|v| v.fds.iter());
+            app.fds.iter().chain(saved).flatten()
+        })
     }
 
-    /// Before `path` loses its name (unlink, or a rename over it): if it is
-    /// open, its contents, so the open files keep them as Linux keeps an
-    /// unlinked inode (`detach`). A cache that renames a finished entry over
-    /// a name another writer still has open, or SQLite's journals, rely on it.
-    fn keep_open(&self, i: usize, path: &str) -> Option<Kept> {
-        let files = self.open_as(path);
+    /// Before unlink or replacement, prepare one object for all open
+    /// descriptions. A failed read or allocation must leave the name intact.
+    fn keep_open(&self, i: usize, path: &str, skip: bool) -> Result<Option<Kept>, i32> {
+        if skip {
+            return Ok(None);
+        }
+        let mut files = Vec::new();
+        for f in self.open_descriptions() {
+            if matches!(&f.borrow().kind, Kind::File { path: p } if p == path) && !files.iter().any(|o| Rc::ptr_eq(o, f)) {
+                files.push(f.clone());
+            }
+        }
         if files.is_empty() {
-            return None;
+            return Ok(None);
         }
         let who = self.who(i, path);
-        let size = self.fs.stat_as(&who, path)?.size.min(super::vma::FILE_MAX);
-        let mut data = Vec::new();
-        while (data.len() as u64) < size {
-            let c = self.fs.read_at_as(&who, path, data.len() as u64, (size - data.len() as u64).min(u64::from(super::device::RW_SLICE)) as usize)?;
-            if c.is_empty() {
-                break;
-            }
-            data.extend_from_slice(&c);
-        }
-        Some(Kept { files, data })
+        let stat = self.fs.stat_as(&who, path).ok_or(EIO)?;
+        let shm = super::memory::Shm::preserve(stat.size, |at, len| self.fs.read_at_as(&who, path, at, len))?;
+        Ok(Some(Kept { files, shm: Rc::new(shm), stat }))
     }
 
-    /// The name is gone: the open files become anonymous ones (memfd) with
-    /// the contents they had, so reads, writes and fstat go on working. If
-    /// no memory is left for that, they stay as they were (EIO later).
-    fn detach(&mut self, k: Kept) {
-        let Ok(shm) = super::memory::Shm::new() else { return };
-        if !k.data.is_empty() && shm.write(0, &k.data).is_err() {
-            return;
-        }
-        let shm = Rc::new(shm);
-        for f in k.files {
-            f.borrow_mut().kind = Kind::MemFd { shm: shm.clone(), seals: Rc::new(RefCell::new(0)) };
-        }
-    }
-
-    /// After a rename the open files follow their file: `from`, or anything
-    /// under it when it was a directory, is now under `to`.
-    fn retarget(&mut self, from: &str, to: &str) {
-        for app in self.apps.iter().flatten() {
-            for f in app.fds.iter().flatten() {
-                let mut f = f.borrow_mut();
-                if let Kind::File { path } | Kind::Dir { path, .. } = &mut f.kind {
-                    if let Some(p) = fs::Fs::renamed_path(path, from, to) {
-                        *path = p;
-                    }
+    /// The source's open files follow their name after a successful rename.
+    fn retarget(&self, from: &str, to: &str) {
+        for f in self.open_descriptions() {
+            let mut f = f.borrow_mut();
+            if let Kind::File { path } | Kind::Dir { path, .. } = &mut f.kind {
+                if let Some(p) = fs::Fs::renamed_path(path, from, to) {
+                    *path = p;
                 }
             }
         }

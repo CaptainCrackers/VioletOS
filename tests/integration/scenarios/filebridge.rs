@@ -49,8 +49,8 @@ fn an_apps_calls_reach_only_its_own_view() {
     }
     let me = rt.who(0, "/data/notes");
     assert!(rt.fs.create_as(&me, "/data/notes", true, true, 2));
-    assert_eq!(rt.fs.write_as(&me, "/data/notes", 0, false, b"hello", 2), Ok(5));
-    assert_eq!(rt.fs.write_as(&me, "/data/notes", 0, true, b", world", 2), Ok(12));
+    assert_eq!(rt.fs.write_as(&me, "/data/notes", 0, false, b"hello", 2).map(|w| w.end), Ok(5));
+    assert_eq!(rt.fs.write_as(&me, "/data/notes", 0, true, b", world", 2).map(|w| w.end), Ok(12));
     assert_eq!(rt.fs.read_at_as(&me, "/data/notes", 0, 64).as_deref(), Some(&b"hello, world"[..]));
     assert_eq!(rt.fs.read_at_as(&me, "/data/notes", 7, 3).as_deref(), Some(&b"wor"[..]));
     assert!(rt.fs.mkdir_as(&me, "/data/notes.d").is_ok());
@@ -103,14 +103,14 @@ fn files_go_through_the_bridge_and_come_back_after_a_restart() {
     // a move in from /tmp (the runtime's) and one out to /tmp.
     let big: Vec<u8> = (0..70_000u32).map(|i| (i * 7 % 251) as u8).collect();
     assert!(rt.fs.create_as(&me, "/data/notes.big", true, true, 5));
-    assert_eq!(rt.fs.write_as(&me, "/data/notes.big", 0, false, &big, 5), Ok(big.len() as u64));
+    assert_eq!(rt.fs.write_as(&me, "/data/notes.big", 0, false, &big, 5).map(|w| w.end), Ok(big.len() as u64));
     assert_eq!(rt.fs.stat_as(&me, "/data/notes.big").map(|s| s.size), Some(big.len() as u64));
     assert_eq!(rt.fs.read_at_as(&me, "/data/notes.big", 0, 1 << 20).as_deref(), Some(&big[..]));
     assert_eq!(rt.fs.rename_as(&me, "/data/notes.big", "/data/notes.bigger"), Ok(()));
     assert!(rt.fs.stat_as(&me, "/data/notes.big").is_none());
     assert_eq!(rt.fs.mkdir_as(&me, "/data/notes"), Ok(()));
     assert!(rt.fs.create_as(&me, "/data/notes/a.txt", true, false, 6));
-    assert_eq!(rt.fs.write_as(&me, "/data/notes/a.txt", 3, false, b"abc", 6), Ok(6));
+    assert_eq!(rt.fs.write_as(&me, "/data/notes/a.txt", 3, false, b"abc", 6).map(|w| w.end), Ok(6));
     assert_eq!(rt.fs.resize_as(&me, "/data/notes/a.txt", 5, 6), Ok(()));
     assert!(rt.fs.local_mut().replace("/tmp/x", b"from tmp", 7));
     assert_eq!(rt.fs.rename_as(&me, "/tmp/x", "/data/notes.moved"), Ok(()));
@@ -295,6 +295,107 @@ fn the_bridge_writes_an_update_itself() {
 }
 
 #[test]
+fn replacements_publish_only_complete_bytes() {
+    let (mut rt, b) = fb::phone(vec![notes(), weather()]);
+    let path = "/data/notes.db";
+    let me = rt.who(0, path);
+    assert!(rt.fs.replace(path, b"old", 1));
+    assert!(fb::data::sync(&mut rt.fs));
+    let piece = |owner: &str, at: u32, bytes: &[u8]| {
+        let paths = proto::Paths { owner, origin: 2, manifest: "", path, path2: "" };
+        fb::ask(proto::REPLACE, 6, &[at, 2], &paths, bytes).op as i32
+    };
+    assert_eq!(piece("notes", 0, b"abc"), 0);
+    assert_eq!(b.borrow().server.fs.contents(path), Some(&b"old"[..]));
+    assert!(b.borrow().server.fs.changed.is_empty());
+    assert_eq!(piece("weather", 3, b"def"), ENOENT);
+    assert_eq!(piece("notes", 3, b"def"), proto::EINVAL);
+    assert_eq!(piece("notes", 0, b"abc"), 0);
+    assert_eq!(piece("notes", 2, b"def"), proto::EINVAL);
+    assert_eq!(piece("notes", 0, b"abc"), 0);
+    fb::restart(&b, &mut rt);
+    assert_eq!(rt.fs.read_at_as(&me, path, 0, 6).as_deref(), Some(&b"old"[..]));
+    let payload = vec![7; proto::DATA_MAX + 3];
+    assert!(rt.fs.replace("/tmp/new", &payload, 3));
+    let other = rt.who(1, path);
+    assert_eq!(rt.fs.rename_as(&other, "/tmp/new", path), Err(ENOENT));
+    assert_eq!(rt.fs.local().contents("/tmp/new"), Some(payload.as_slice()));
+    assert_eq!(rt.fs.read_at_as(&me, path, 0, 6).as_deref(), Some(&b"old"[..]));
+    rt.fs.rename_as(&me, "/tmp/new", path).unwrap();
+    assert!(rt.fs.absent("/tmp/new"));
+    fb::restart(&b, &mut rt);
+    assert_eq!(rt.fs.read_at_as(&me, path, 0, payload.len()), Some(payload));
+    assert!(rt.fs.replace(path, b"", 4));
+    assert_eq!(rt.fs.stat_as(&me, path).unwrap().size, 0);
+}
+
+#[test]
+fn empty_writes_validate_without_touching_contents_or_metadata() {
+    let (mut rt, b) = fb::phone(vec![notes(), weather()]);
+    let me = rt.who(0, "/data/notes");
+    let other = rt.who(1, "/data/notes");
+    for (path, size) in [("/tmp/local", 3), ("/data/notes", 3), ("/data/notes.db", 80000)] {
+        assert!(rt.fs.replace(path, &vec![5; size], 1));
+        assert!(fb::data::sync(&mut rt.fs));
+        let before = rt.fs.stat_as(&me, path).unwrap();
+        for append in [false, true] {
+            let w = rt.fs.write_as(&me, path, u64::MAX, append, &[], 8).unwrap();
+            assert_eq!((w.count, w.end), (0, u64::MAX));
+        }
+        let after = rt.fs.stat_as(&me, path).unwrap();
+        assert_eq!((after.size, after.mtime), (before.size, before.mtime));
+        assert_eq!(rt.fs.read_at_as(&me, path, 0, size), Some(vec![5; size]));
+    }
+    assert_eq!(rt.fs.write_as(&other, "/data/notes", 0, false, &[], 9), Err(ENOENT));
+    let bridge = b.borrow();
+    assert_eq!(bridge.server.fs.remote_size("/data/notes.db"), Some(80000));
+    assert!(bridge.server.fs.changed.is_empty());
+}
+
+#[test]
+fn quota_returns_the_accepted_count_and_append_position() {
+    // Stop both within the first window and on the request after it.
+    for extra_blocks in [13, 14] {
+        check_quota(extra_blocks);
+    }
+}
+
+fn check_quota(extra_blocks: usize) {
+    use crate::storage::writeback::{proto::{le32, Req, HELLO, STATFS, QUOTA, EDQUOT}, Port};
+    let (mut rt, b) = fb::phone(vec![notes(), weather()]);
+    let path = "/data/notes.db";
+    let me = rt.who(0, path);
+    let other = rt.who(1, path);
+    let original = 20 * 4096;
+    assert!(rt.fs.replace(path, &vec![3; original], 1));
+    assert!(fb::data::sync(&mut rt.fs));
+    // Include any pointer blocks Storage charges to the owner.
+    let mut port = crate::storage::Port;
+    let epoch = port.call(&Req { op: HELLO, ..Req::default() }, b"", &[]).epoch;
+    let stat = Req { op: STATFS, epoch, ..Req::default() };
+    assert_eq!(port.call(&stat, b"notes.db", &[]).status, 0);
+    let blocks = le32(port.data(), 16) as usize + extra_blocks;
+    let quota = Req { op: QUOTA, epoch, offset: blocks as u64, mode: 8, ..Req::default() };
+    assert_eq!(port.call(&quota, b"notes.db", &[]).status, 0);
+    assert_eq!(rt.fs.write_as(&other, path, 0, true, b"x", 2), Err(ENOENT));
+    let w = rt.fs.write_as(&me, path, 7, true, &vec![9; proto::DATA_MAX + 1], 2).unwrap();
+    let accepted = extra_blocks * 4096;
+    let end = (original + accepted) as u64;
+    assert_eq!((w.count, w.end), (accepted, end));
+    assert_eq!(rt.fs.write_as(&me, path, w.end, false, b"x", 3), Err(EDQUOT));
+    assert_eq!(b.borrow().server.fs.remote_size(path), Some(end));
+    assert!(b.borrow().server.fs.changed.is_empty());
+    fb::restart(&b, &mut rt);
+    assert_eq!(rt.fs.stat_as(&me, path).unwrap().size, end);
+    assert_eq!(rt.fs.read_at_as(&me, path, original as u64 - 1, 2), Some(vec![3, 9]));
+    assert_eq!(rt.fs.read_at_as(&me, path, end - 1, 2), Some(vec![9]));
+    rt.fs.resize_as(&me, path, 11, 4).unwrap();
+    assert_eq!(b.borrow().server.fs.remote_size(path), Some(11));
+    fb::restart(&b, &mut rt);
+    assert_eq!(rt.fs.read_at_as(&me, path, 0, 20), Some(vec![3; 11]));
+}
+
+#[test]
 fn large_files_are_evicted_after_commit_and_streamed_from_storage() {
     let (mut rt, b) = fb::phone(vec![notes()]);
     let me = rt.who(0, "/data/notes");
@@ -303,7 +404,7 @@ fn large_files_are_evicted_after_commit_and_streamed_from_storage() {
     assert!(rt.fs.create_as(&me, path, true, true, 1));
     let mut off = 0u64;
     for chunk in payload.chunks(32 * 1024) {
-        let end = rt.fs.write_as(&me, path, off, false, chunk, 1).expect("write");
+        let end = rt.fs.write_as(&me, path, off, false, chunk, 1).expect("write").end;
         off = end;
     }
     assert_eq!(off, payload.len() as u64);
@@ -326,10 +427,10 @@ fn large_files_are_evicted_after_commit_and_streamed_from_storage() {
     let me = rt.who(0, "/data/notes");
     assert_eq!(b.borrow().server.fs.remote_size(path), Some(payload.len() as u64));
     assert_eq!(rt.fs.read_at_as(&me, path, 70_000, 32).as_deref(), Some(&payload[70_000..70_032]));
-    // In-place overwrite materializes cleanly, writes, and evicts again after sync.
-    assert_eq!(rt.fs.write_as(&me, path, 70_000, false, b"VIOLETOS", 2), Ok(70_008));
-    assert!(fb::data::sync(&mut rt.fs));
+    // Storage writes in place. No copy is needed even before sync.
+    assert_eq!(rt.fs.write_as(&me, path, 70_000, false, b"VIOLETOS", 2).map(|w| w.end), Ok(70_008));
     assert_eq!(b.borrow().server.fs.remote_size(path), Some(payload.len() as u64));
+    assert!(fb::data::sync(&mut rt.fs));
     assert_eq!(rt.fs.read_at_as(&me, path, 70_000, 8).as_deref(), Some(&b"VIOLETOS"[..]));
 }
 
@@ -349,7 +450,7 @@ fn opening_a_large_stored_file_keeps_its_bytes() {
     assert!(rt.fs.create_as(&me, path, true, true, 1));
     let mut off = 0u64;
     for chunk in payload.chunks(32 * 1024) {
-        off = rt.fs.write_as(&me, path, off, false, chunk, 1).expect("write");
+        off = rt.fs.write_as(&me, path, off, false, chunk, 1).expect("write").end;
     }
     assert!(fb::data::sync(&mut rt.fs));
     assert_eq!(b.borrow().server.fs.remote_size(path), Some(payload.len() as u64));

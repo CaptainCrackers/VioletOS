@@ -394,7 +394,36 @@ pub fn read_chunk(fs: &mut Fs, path: &str, offset: u64, max_len: usize) -> Resul
     saver().read_chunk(fs, &mut Storage(0), path, offset, max_len)
 }
 
-/// Materialize a disk-backed `/data` file into RAM before an in-place write/resize/rename.
+/// Mutate a disk-only file in Storage. The bridge keeps only its current
+/// metadata. A short write is progress, including when quota stops it.
+#[cfg(any(files_bridge, not(target_os = "none")))]
+pub fn write_at(fs: &mut Fs, path: &str, at: u64, append: bool, data: &[u8], now: u32) -> Result<super::fileops::Written, i32> {
+    let Some(size) = fs.remote_size(path).filter(|_| !data.is_empty()) else {
+        return fs.write_at(path, at, append, data, now);
+    };
+    let start = if append { size } else { at };
+    if start.saturating_add(data.len() as u64) > super::vma::FILE_MAX {
+        return Err(super::vma::EFBIG);
+    }
+    let (count, end, size) = saver().write_remote(fs, &mut Storage(0), path, at, append, data, now)?;
+    fs.loaded_remote(path, size, now);
+    Ok(super::fileops::Written { count, end })
+}
+
+#[cfg(any(files_bridge, not(target_os = "none")))]
+pub fn resize(fs: &mut Fs, path: &str, len: u64, now: u32) -> Result<(), i32> {
+    if fs.remote_size(path).is_none() {
+        return fs.resize(path, len, now);
+    }
+    if len > super::vma::FILE_MAX {
+        return Err(super::vma::EFBIG);
+    }
+    saver().resize_remote(fs, &mut Storage(0), path, len, now)?;
+    fs.loaded_remote(path, len, now);
+    Ok(())
+}
+
+/// Materialize a disk-backed `/data` file into RAM before renaming it.
 #[cfg(any(files_bridge, not(target_os = "none")))]
 pub fn materialize(fs: &mut Fs, path: &str) -> Result<(), i32> {
     let Some(size) = fs.remote_size(path) else { return Ok(()) };

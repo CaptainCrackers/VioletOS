@@ -17,6 +17,7 @@
 //!
 //! The names are data.rs's, so mod.rs, syscall.rs, device.rs, power.rs,
 //! guard.rs, appstore.rs and update.rs call them as they do on AArch32.
+use super::fileops::Written;
 use super::fs::{Stat, S_IFDIR, S_IFMT};
 use super::{Files, Who};
 use crate::protocol::Message;
@@ -228,22 +229,38 @@ pub fn read(who: &Who, path: &str) -> Option<Vec<u8>> {
 pub fn create(who: &Who, path: &str, create: bool, truncate: bool, now: u32) -> bool {
     about(CREATE, who, path, "", &[], create as u32 | (truncate as u32) << 1, &[now]).op == 0
 }
-pub fn write_at(who: &Who, path: &str, at: u64, append: bool, data: &[u8], now: u32) -> Result<u64, i32> {
-    let mut end = at;
-    let mut first = true;
-    for piece in data.chunks(DATA_MAX) {
-        // After the first piece each goes where the last ended (an append included).
-        let (offset, appending) = if first { (at, append) } else { (end, false) };
-        first = false;
-        let r = about(WRITE, who, path, "", piece, 0, &[lo(offset), hi(offset), now, appending as u32]);
-        end = result(&r).map(|v| v as u64 | (word(&r, 0) as u64) << 32)?;
+pub fn write_at(who: &Who, path: &str, at: u64, append: bool, data: &[u8], now: u32) -> Result<Written, i32> {
+    let mut written = Written { count: 0, end: at };
+    // One request even for an empty write: the bridge still checks access.
+    loop {
+        let piece = &data[written.count..data.len().min(written.count + DATA_MAX)];
+        let appending = append && written.count == 0;
+        let r = about(WRITE, who, path, "", piece, 0, &[lo(written.end), hi(written.end), now, appending as u32]);
+        let count = word(&r, 1) as usize;
+        if r.op != 0 || count > piece.len() || (count == 0 && !piece.is_empty()) {
+            return if written.count > 0 { Ok(written) } else { Err(if r.op == 0 { EIO } else { r.op as i32 }) };
+        }
+        written.count += count;
+        written.end = r.value as u64 | (word(&r, 0) as u64) << 32;
+        if count < piece.len() || written.count == data.len() {
+            return Ok(written);
+        }
     }
-    if data.is_empty() {
-        let r = about(WRITE, who, path, "", &[], 0, &[lo(at), hi(at), now, append as u32]);
-        end = result(&r).map(|v| v as u64 | (word(&r, 0) as u64) << 32)?;
-    }
-    Ok(end)
 }
+/// Unlike write, a replacement must never publish a prefix.
+pub fn replace(who: &Who, path: &str, bytes: &[u8], now: u32) -> Result<(), i32> {
+    let total = u32::try_from(bytes.len()).map_err(|_| super::vma::EFBIG)?;
+    let mut offset = 0;
+    loop {
+        let end = (offset + DATA_MAX).min(bytes.len());
+        result(&about(REPLACE, who, path, "", &bytes[offset..end], total, &[offset as u32, now]))?;
+        if end == bytes.len() {
+            return Ok(());
+        }
+        offset = end;
+    }
+}
+
 pub fn resize(who: &Who, path: &str, len: u64, now: u32) -> Result<(), i32> {
     result(&about(RESIZE, who, path, "", &[], 0, &[lo(len), hi(len), now])).map(|_| ())
 }

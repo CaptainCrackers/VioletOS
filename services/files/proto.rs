@@ -68,7 +68,7 @@ pub const READ: u32 = 11;
 /// open()'s part: `value` bit 0 make it, bit 1 empty it; words [now].
 pub const CREATE: u32 = 12;
 /// The data at words [offset low, high, now, append]: `value` and words
-/// [0] the offset after it (low, high).
+/// [0] the offset after it (low, high), word [1] the count accepted.
 pub const WRITE: u32 = 13;
 /// words [length low, high, now].
 pub const RESIZE: u32 = 14;
@@ -84,6 +84,9 @@ pub const LIST: u32 = 18;
 /// Whether the volume holds exactly the data for the path (fileops.rs
 /// `saved`): `value` 1 or 0. The runtime's own files only.
 pub const STORED: u32 = 19;
+/// Whole-file replacement: value total length, words [offset, mtime].
+/// Contiguous pieces from one caller, published only on the last piece.
+pub const REPLACE: u32 = 20;
 
 // ---- Storage itself, for what is still the Open Runtime's ----
 

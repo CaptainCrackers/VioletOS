@@ -17,7 +17,17 @@ use super::proto::*;
 use super::Message;
 use alloc::string::String;
 
+/// The runtime sends a replacement in consecutive calls on its sole
+/// endpoint. This one private buffer never has a name or enters write-back.
+struct Replacement {
+    asker: Asker,
+    path: String,
+    total: usize,
+    bytes: alloc::vec::Vec<u8>,
+}
+
 pub struct Server {
+    replacement: Option<Replacement>,
     pub fs: Fs,
     /// This thread's starts (process.rs): in every answer's `arg`.
     pub starts: u32,
@@ -46,6 +56,7 @@ fn under_data(path: &str) -> bool {
 
 /// Who a request is for: an app's owner name and its manifest's origin
 /// and text (proto.rs `Paths`); no owner is the runtime itself.
+#[derive(PartialEq, Eq)]
 pub struct Asker {
     pub owner: String,
     pub origin: u8,
@@ -74,7 +85,7 @@ fn wide(m: &Message, i: usize) -> u64 {
 
 impl Server {
     pub fn new(starts: u32) -> Server {
-        Server { fs: Fs::new(&[]), starts, loaded: false, served: 0, refused: 0 }
+        Server { replacement: None, fs: Fs::new(&[]), starts, loaded: false, served: 0, refused: 0 }
     }
 
     /// The write-back's state, for every answer's `key`.
@@ -85,7 +96,13 @@ impl Server {
     }
 
     pub fn handle(&mut self, m: &Message, win: &mut [u8]) -> Message {
+        if m.op != REPLACE || word(m, 0) == 0 {
+            self.replacement = None;
+        }
         let mut r = self.answer(m, win);
+        if r.op != 0 {
+            self.replacement = None;
+        }
         if r.op == 0 {
             self.served = self.served.wrapping_add(1);
         } else {
@@ -119,7 +136,7 @@ impl Server {
                     None => answer(Ok(0)),
                 }
             }
-            STAT | READ | CREATE | WRITE | RESIZE | MKDIR | UNLINK | RENAME | LIST | STORED | FSYNC => self.file(m, win),
+            STAT | READ | CREATE | WRITE | REPLACE | RESIZE | MKDIR | UNLINK | RENAME | LIST | STORED | FSYNC => self.file(m, win),
             RELAY => self.relay(m, win),
             SECTORS => self.sectors(m, win),
             // A page-in's read, made while the Open Runtime serves on: the
@@ -195,20 +212,40 @@ impl Server {
                 false => answer(Err(ENOENT)),
             },
             WRITE => {
-                if let Err(e) = super::data::materialize(&mut self.fs, &path) {
-                    return answer(Err(e));
-                }
-                match self.fs.write_at(&path, wide(m, 0), word(m, 3) != 0, data, word(m, 2)) {
-                    Ok(end) => with_words(answer(Ok(end as u32)), &[(end >> 32) as u32]),
+                match super::data::write_at(&mut self.fs, &path, wide(m, 0), word(m, 3) != 0, data, word(m, 2)) {
+                    Ok(w) => with_words(answer(Ok(w.end as u32)), &[(w.end >> 32) as u32, w.count as u32]),
                     Err(e) => answer(Err(e)),
                 }
             }
-            RESIZE => {
-                if let Err(e) = super::data::materialize(&mut self.fs, &path) {
-                    return answer(Err(e));
+            REPLACE => {
+                let offset = word(m, 0) as usize;
+                let total = m.value as usize;
+                if total as u64 > super::vma::FILE_MAX {
+                    return answer(Err(super::vma::EFBIG));
                 }
-                answer(self.fs.resize(&path, wide(m, 0), word(m, 2)).map(|()| 0))
+                if offset > total || data.len() > total - offset || (data.is_empty() && total != 0) {
+                    return answer(Err(EINVAL));
+                }
+                let mut staged = match self.replacement.take() {
+                    Some(s) if s.asker == a && s.path == path && s.total == total && s.bytes.len() == offset => s,
+                    None if offset == 0 => {
+                        let mut bytes = alloc::vec::Vec::new();
+                        if bytes.try_reserve_exact(total).is_err() {
+                            return answer(Err(super::vma::ENOSPC));
+                        }
+                        Replacement { asker: a, path, total, bytes }
+                    }
+                    _ => return answer(Err(EINVAL)),
+                };
+                staged.bytes.extend_from_slice(data);
+                if staged.bytes.len() == total {
+                    answer(self.fs.publish(&staged.path, staged.bytes, word(m, 1), || Ok(())).map(|_| 0))
+                } else {
+                    self.replacement = Some(staged);
+                    answer(Ok(0))
+                }
             }
+            RESIZE => answer(super::data::resize(&mut self.fs, &path, wide(m, 0), word(m, 2)).map(|()| 0)),
             MKDIR => answer(self.fs.mkdir(&path).map(|()| 0)),
             UNLINK => answer(self.fs.unlink(&path, m.value == 1).map(|()| 0)),
             RENAME => {

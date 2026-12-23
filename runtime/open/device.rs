@@ -26,6 +26,9 @@ pub const RW_SLICE: u32 = 1 << 20;
 
 pub enum Kind {
     File { path: String },
+    /// An open regular file after its last name was removed. Descriptions
+    /// share the same contents but retain their access modes and positions.
+    Detached { shm: Rc<super::memory::Shm>, stat: super::fs::Stat },
     Dir { path: String, entries: Vec<(String, bool)>, pos: usize },
     Screen,
     /// 48 kHz s16 PCM to the Audio service; `pending` holds a partial frame,
@@ -3128,13 +3131,13 @@ impl Runtime {
                 }
                 match port.read(len as usize) { Ok(bytes) => bytes, Err(e) => return e }
             }
-            Kind::File { .. } if write_only => return EBADF,
+            Kind::File { .. } | Kind::Detached { .. } if write_only => return EBADF,
             Kind::File { path } => {
                 let who = self.who(i, path);
                 let Some(c) = self.fs.read_at_as(&who, path, offset, len.min(RW_SLICE) as usize) else { return EIO };
                 c
             }
-            Kind::MemFd { shm, .. } => shm.read(offset, len.min(RW_SLICE) as usize),
+            Kind::MemFd { shm, .. } | Kind::Detached { shm, .. } => shm.read(offset, len.min(RW_SLICE) as usize),
             Kind::Dir { .. } => return EISDIR,
             Kind::Null | Kind::Log => Vec::new(),
             Kind::Random => {
@@ -3303,13 +3306,12 @@ impl Runtime {
             }
             _ => return EBADF,
         };
-        if matches!(f.kind, Kind::File { .. }) {
-            f.offset += data.len() as u64;
-        }
-        drop(f);
         let app = self.apps[i].as_mut().unwrap();
         if !app.space.write(&mut self.k, &mut self.pool, buf, &data) {
             return EFAULT;
+        }
+        if matches!(f.kind, Kind::File { .. } | Kind::Detached { .. }) {
+            f.offset += data.len() as u64;
         }
         data.len() as i32
     }
