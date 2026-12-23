@@ -5,6 +5,8 @@
 //! map memory on demand. Built-in apps keep using Runtime, which knows this
 //! process as client 9 (OPEN_APPS).
 pub mod abi;
+#[cfg(target_os = "none")]
+mod credential_runtime;
 #[cfg(target_arch = "aarch64")]
 pub mod abi64;
 /// What differs between AArch32 and AArch64 (runtime/arch), pure code.

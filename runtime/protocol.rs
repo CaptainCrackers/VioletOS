@@ -665,6 +665,8 @@ pub const SCREEN_OS_BACK: u32 = 0x5c0f;
 /// trusted.rs CAP_USB: the person's answer, and the passcode, on Display
 /// (INVALID: there is no disk to keep it on).
 pub const SCREEN_USB: u32 = 0x5c10;
+/// Fresh app credential authorization from trusted Display.
+pub const SCREEN_VAULT_QUERY: u32 = 0x5c11;
 /// What Display says a computer on the cable may do, in one word of its
 /// status page: USB_TAG and the USB_* bits. Each bit is a permission, so a
 /// blank page, a word from something else or a Display that has not got there
@@ -777,6 +779,9 @@ pub const EV_AGENT_OPEN: u32 = 1024;
 pub const EV_AGENT_AWAY: u32 = 2048;
 /// Display revoked an active screen-share grant (band indicator tap, lock, sleep, etc.).
 pub const EV_SCREEN_REVOKED: u32 = 4096;
+/// Consent answer belonging to a protected app update, never an ordinary grant.
+pub const EV_CREDENTIAL_MIGRATION: u32 = 1 << 15;
+pub const CAP_CREDENTIAL_MIGRATION: u32 = 1 << 23;
 /// Voice glow state flags in SCREEN_SYNC request tail[4].
 pub const VOICE_ACTIVE: u8 = 1;
 pub const VOICE_MUTED: u8 = 2;
