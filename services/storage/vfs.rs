@@ -249,7 +249,7 @@ impl<D: BlockDev + Clone> Vfs<D> {
             open_dir: 0,
             opens: [Open::FREE; HANDLES],
             nonce: 0,
-            txn: 1,
+            txn: 0, // (1 from each mount: `setup`. The server starts as zeros.)
             changed: false,
         }
     }
@@ -752,7 +752,7 @@ impl<D: BlockDev + Clone> Vfs<D> {
                 if h.last == self.txn {
                     self.sync()?;
                 }
-                Ok((self.txn - 1, 0, false))
+                Ok((self.txn.saturating_sub(1), 0, false))
             }
             _ => Err(EINVAL),
         }
@@ -932,7 +932,7 @@ impl<D: BlockDev + Clone> Vfs<D> {
                 if self.changed {
                     self.sync()?;
                 }
-                done(self.txn - 1)
+                done(self.txn.saturating_sub(1))
             }
             HOPEN => self.hopen(r, path, who, win),
             // With no handle: every one of them, for a client that starts
