@@ -92,6 +92,8 @@ pub mod lifecycle;
 pub mod meter;
 pub mod waitset;
 pub mod vma;
+#[allow(dead_code)] // (32-bit: /data is in the runtime, nothing is mapped from Storage)
+mod mapsync;
 pub mod signal;
 pub mod entropy;
 pub mod resume;
@@ -304,17 +306,13 @@ pub struct Thread {
 }
 
 pub type FileRef = Rc<RefCell<device::OpenFile>>;
-/// A writable MAP_SHARED mapping of a /data file Storage holds open
-/// (AArch64): [start, end) of the app's memory is the file from `offset`.
-/// What the app writes there goes to the file at msync and when the
-/// mapping goes (syscall.rs `sync_shared`). The description stays open
-/// with it, as a mapping outlives close().
+/// A MAP_SHARED mapping of a /data file Storage holds open (AArch64;
+/// mapsync.rs has the rules). The description stays open with it, as a
+/// mapping outlives close().
 #[derive(Clone)]
 pub struct SharedFile {
-    pub start: vma::Va,
-    pub end: vma::Va,
+    pub map: mapsync::Map,
     pub file: FileRef,
-    pub offset: u64,
 }
 
 pub struct App {
@@ -328,7 +326,7 @@ pub struct App {
     pub cnode: u32,
     pub threads: Vec<Thread>,
     pub fds: Vec<Option<FileRef>>,
-    /// Its writable shared mappings of /data files (`SharedFile`).
+    /// Its shared mappings of /data files (`SharedFile`).
     pub shared_files: Vec<SharedFile>,
     pub cwd: String,
     pub events: alloc::collections::VecDeque<abi::InputEvent>,

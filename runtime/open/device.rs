@@ -2921,7 +2921,10 @@ impl Runtime {
                         }
                         out.len() as i32
                     }
-                    Ok(super::data::Job::Write { done, end, .. }) => {
+                    Ok(super::data::Job::Write { h, data, done, end, .. }) => {
+                        if done > 0 {
+                            self.file_written(h, end - done as u64, &data[..done]);
+                        }
                         if let Some(f) = f {
                             if *moves {
                                 f.borrow_mut().offset = end;

@@ -127,7 +127,7 @@ All of the steps above are in this pull request, on top of #373's branch. Where 
 | Handles in the runtime | An open description carries Storage's handle. The copy made before unlink or rename is gone for `/data`. |
 | Waiting threads | `read`, `write`, `pread` and `pwrite` on an open `/data` file. Other calls still wait in the loop. |
 | No mirror, no 16 MiB bound | An app's file is never in the bridge's memory; its size is its quota's to bound. |
-| `MAP_SHARED` | Written back at `msync`, `munmap` and exit, from the mapping process's pages. Not one page cache shared between processes. |
+| `MAP_SHARED` | Each mapping is its process's own pages. Writes to the file are copied into its mappings at once; `msync`, `munmap`, `execve` and exit write back only what the process changed ([mapsync.rs](../runtime/open/mapsync.rs)). Not one page cache shared between processes. |
 | Cache | None. Writes go through. No handset was measured, so nothing here says a cache is needed or not. |
 
 The open questions, as assumed for the build (none of them decided by the maintainer):

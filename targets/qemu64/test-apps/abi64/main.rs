@@ -92,8 +92,9 @@ fn file_progress() -> std::io::Result<()> {
     assert_eq!(f.metadata()?.len(), 0);
     assert_eq!(f.stream_position()?, 1234);
 
-    // Evict, then use a sparse offset so the second window alone exceeds
-    // the file limit. No 16 MiB buffer or large disk is needed.
+    // A write that crosses 16 MiB, the bound of a file kept in memory, is
+    // taken whole: /data's files are Storage's. The offset is sparse, so
+    // no large disk is needed.
     f.rewind()?;
     f.write_all(&vec![3; 80 * 1024])?;
     f.sync_all()?;
@@ -102,14 +103,14 @@ fn file_progress() -> std::io::Result<()> {
     let start = limit - window as u64;
     let payload = vec![7; window + 1];
     f.seek(SeekFrom::Start(start))?;
-    assert_eq!(f.write(&payload)?, window);
-    assert_eq!(f.stream_position()?, limit);
-    assert_eq!(f.metadata()?.len(), limit);
+    assert_eq!(f.write(&payload)?, window + 1);
+    assert_eq!(f.stream_position()?, limit + 1);
+    assert_eq!(f.metadata()?.len(), limit + 1);
     f.rewind()?;
-    assert_eq!(f.write_at(&payload, start)?, window);
+    assert_eq!(f.write_at(&payload, start)?, window + 1);
     assert_eq!(f.stream_position()?, 0);
     let mut last = [0];
-    assert_eq!(f.read_at(&mut last, limit - 1)?, 1);
+    assert_eq!(f.read_at(&mut last, limit)?, 1);
     assert_eq!(last, [7]);
     f.set_len(80 * 1024)?;
     f.write_at(b"old", 0)?;

@@ -68,7 +68,7 @@ The 32-bit Open Runtime keeps `/data` and Storage's window itself (`mod.rs` sele
 - A program under `/data` does not run on AArch64 (`execve` answers `EACCES`, a launch that it is not a file): programs are loaded from the Open Runtime's own files. No shipped app runs one.
 
 - The system's own names are still held in memory and sent whole. They are small; moving them to the same pass-through would let `fs.rs` leave this process.
-- A writable `MAP_SHARED` mapping of a `/data` file is written back at `msync`, `munmap` and exit (runtime/open/syscall.rs `sync_shared`), from the mapping process's own pages: two processes mapping one file do not see each other's writes until then.
+- A `MAP_SHARED` mapping of a `/data` file is the mapping process's own pages, kept the file's by two rules ([runtime/open/mapsync.rs](../../runtime/open/mapsync.rs)): what is written to the file (`write`, `pwrite`, a truncation, another mapping's write-back) is copied into every mapping of it at once, and `msync`, `munmap`, `execve` and exit write back only the bytes the process itself changed. So no write-back puts an old byte over a newer one. Unlike Linux, what a process writes into a mapping is seen by `read` and by other mappings only after its write-back.
 - `readv`, `writev`, `ftruncate` and directory calls still wait for Storage in the Open Runtime's loop; `read`, `write`, `pread` and `pwrite` do not.
 - The 32-bit Open Runtime has none of this: it keeps `/data` in memory as before.
 - The large-file code of the earlier design (`remote_size`, `load_lazy`, `write_remote`, eviction after commit) is no longer reached from here and can be removed.

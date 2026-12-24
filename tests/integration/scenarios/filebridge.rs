@@ -512,6 +512,175 @@ fn an_open_file_outlives_its_name_and_a_rename_over_it() {
     assert_eq!(rt.fs.list_as(&Who::RUNTIME, "/data").len(), 1);
 }
 
+/// The memory of the test's processes, as mapsync.rs sees an app's.
+#[derive(Default)]
+struct Memory(std::collections::BTreeMap<(usize, u64), u8>);
+impl Memory {
+    /// mmap: the file's bytes are read in, as syscall.rs `mmap` does.
+    fn map(&mut self, who: usize, start: u64, len: u64, h: u64, offset: u64) -> (usize, fb::mapsync::Map) {
+        let bytes = fb::data::hread(h, offset, len as usize).unwrap();
+        for k in 0..len {
+            self.0.insert((who, start + k), bytes.get(k as usize).copied().unwrap_or(0));
+        }
+        let ino = fb::data::hstat(h).unwrap().inode;
+        (who, fb::mapsync::Map { start, end: start + len, ino, handle: h, offset, writes: true })
+    }
+    fn poke(&mut self, who: usize, va: u64, data: &[u8]) {
+        for (k, b) in data.iter().enumerate() {
+            *self.0.get_mut(&(who, va + k as u64)).expect("mapped") = *b;
+        }
+    }
+    fn unmap(&mut self, who: usize, from: u64, to: u64) {
+        self.0.retain(|&(w, va), _| w != who || va < from || va >= to);
+    }
+}
+impl fb::mapsync::Mem for Memory {
+    fn read(&mut self, who: usize, va: u64, len: usize) -> Option<Vec<u8>> {
+        (0..len as u64).map(|k| self.0.get(&(who, va + k)).copied()).collect()
+    }
+    fn write(&mut self, who: usize, va: u64, data: &[u8]) {
+        for (k, b) in data.iter().enumerate() {
+            if let Some(at) = self.0.get_mut(&(who, va + k as u64)) {
+                *at = *b;
+            }
+        }
+    }
+}
+struct Stored;
+impl fb::mapsync::Store for Stored {
+    fn size(&mut self, h: u64) -> u64 {
+        fb::data::hstat(h).map_or(0, |s| s.size)
+    }
+    fn read(&mut self, h: u64, at: u64, len: usize) -> Option<Vec<u8>> {
+        fb::data::hread(h, at, len).ok()
+    }
+    fn write(&mut self, h: u64, at: u64, data: &[u8]) -> bool {
+        fb::data::hwrite(h, at, false, data, 9).is_ok_and(|w| w.count == data.len())
+    }
+}
+
+/// A shared mapping of a /data file never puts an old byte over a newer
+/// one: what is written to the file reaches its mappings at once, and a
+/// write-back sends only what its own process changed (mapsync.rs, the
+/// rules syscall.rs applies at write, ftruncate, msync, munmap and exit),
+/// over the shipped bridge and Storage.
+#[test]
+fn a_shared_mapping_written_back_keeps_what_was_written_to_the_file_since() {
+    use fb::mapsync::{cut, sync, unmap, written, Mem};
+    let (rt, _b) = fb::phone_with(16 * 2048, vec![notes()]);
+    let me = rt.who(0, "/data/notes");
+    let rw = proto::OPEN_READ | proto::OPEN_WRITE | proto::OPEN_MAKE;
+    let Ok(fb::data::Opened::Stored(h, stat)) = fb::data::open(&me, "/data/notes.map", rw, 1) else { panic!("open") };
+    let all = |h: u64| fb::data::hread(h, 0, 1 << 20).unwrap();
+    const PAGE: u64 = 4096;
+    fb::data::hwrite(h, 0, false, &vec![b'.'; 3 * PAGE as usize], 1).unwrap();
+    let mut mem = Memory::default();
+    // write(): what the runtime does after Storage took the bytes.
+    let write = |maps: &[(usize, fb::mapsync::Map)], mem: &mut Memory, at: u64, data: &[u8]| {
+        fb::data::hwrite(h, at, false, data, 2).unwrap();
+        written(maps, None, stat.inode, at, data, mem);
+    };
+
+    // 1. A write() to the file while it is mapped, then munmap.
+    let mut maps = vec![mem.map(0, 0x10000, 3 * PAGE, h, 0)];
+    mem.poke(0, 0x10000 + 5, b"MAP"); // the app writes into the mapping
+    write(&maps, &mut mem, PAGE, b"WRITE"); // and to the file, in a page the mapping left alone
+    write(&maps, &mut mem, 100, b"SAME PAGE"); // and in the page it changed
+    assert_eq!(mem.read(0, 0x10000 + PAGE, 5).as_deref(), Some(&b"WRITE"[..]), "the mapping shows the write");
+    assert!(sync(&maps, 0, 0x10000, 0x10000 + 3 * PAGE, 56 << 10, &mut mem, &mut Stored));
+    let file = all(h);
+    assert_eq!(&file[5..8], b"MAP");
+    assert_eq!(&file[PAGE as usize..PAGE as usize + 5], b"WRITE", "munmap put the old page over the write");
+    assert_eq!(&file[100..109], b"SAME PAGE");
+    assert_eq!(file.iter().filter(|&&b| b != b'.').count(), 3 + 5 + 9);
+
+    // 2. Two processes map it (a fork: the child's mappings are the parent's)
+    // and each changes its own bytes of one page. The child ends first.
+    maps.push((1, fb::mapsync::Map { ..maps[0].1 }));
+    for k in 0..3 * PAGE {
+        let b = mem.0[&(0, 0x10000 + k)];
+        mem.0.insert((1, 0x10000 + k), b);
+    }
+    mem.poke(1, 0x10000 + 2 * PAGE, b"CHILD");
+    mem.poke(0, 0x10000 + 2 * PAGE + 64, b"PARENT");
+    assert!(sync(&maps, 1, 0, u64::MAX, 56 << 10, &mut mem, &mut Stored));
+    assert_eq!(mem.read(0, 0x10000 + 2 * PAGE, 5).as_deref(), Some(&b"CHILD"[..]), "the parent's mapping has the child's bytes");
+    assert_eq!(mem.read(0, 0x10000 + 2 * PAGE + 64, 6).as_deref(), Some(&b"PARENT"[..]), "and still its own");
+    maps.pop();
+    mem.unmap(1, 0, u64::MAX);
+    assert!(sync(&maps, 0, 0, u64::MAX, 56 << 10, &mut mem, &mut Stored));
+    let file = all(h);
+    assert_eq!(&file[2 * PAGE as usize..2 * PAGE as usize + 5], b"CHILD", "the parent's old copy undid the child's write");
+    assert_eq!(&file[2 * PAGE as usize + 64..2 * PAGE as usize + 70], b"PARENT");
+
+    // 3. Both changed the same bytes: the later write-back is the file, and
+    // nothing else of the page moves.
+    maps.push(mem.map(1, 0x80000, PAGE, h, 2 * PAGE));
+    mem.poke(0, 0x10000 + 2 * PAGE + 200, b"first");
+    mem.poke(1, 0x80000 + 200, b"LATER");
+    assert!(sync(&maps, 0, 0, u64::MAX, 56 << 10, &mut mem, &mut Stored));
+    assert_eq!(&all(h)[2 * PAGE as usize + 200..2 * PAGE as usize + 205], b"first");
+    // (Linux has one page for both: the first write-back is the bytes there.)
+    assert_eq!(mem.read(1, 0x80000 + 200, 5).as_deref(), Some(&b"first"[..]));
+    mem.poke(1, 0x80000 + 200, b"LATER");
+    assert!(sync(&maps, 1, 0, u64::MAX, 56 << 10, &mut mem, &mut Stored));
+    let file = all(h);
+    assert_eq!(&file[2 * PAGE as usize + 200..2 * PAGE as usize + 205], b"LATER");
+    assert_eq!(&file[2 * PAGE as usize..2 * PAGE as usize + 5], b"CHILD");
+    maps.pop();
+
+    // 4. The file is cut and grows again: what was cut off stays cut off,
+    // and a write-back never makes the file longer.
+    fb::data::hresize(h, PAGE, 3).unwrap();
+    cut(&maps, stat.inode, PAGE, &mut mem);
+    fb::data::hresize(h, 2 * PAGE, 3).unwrap();
+    mem.poke(0, 0x10000 + 2 * PAGE + 9, b"past the end");
+    assert!(sync(&maps, 0, 0, u64::MAX, 56 << 10, &mut mem, &mut Stored));
+    let file = all(h);
+    assert_eq!(file.len(), 2 * PAGE as usize);
+    assert!(file[PAGE as usize..].iter().all(|&b| b == 0), "bytes cut off came back from the mapping");
+    assert_eq!(&file[5..8], b"MAP");
+
+    // 5. The middle page is unmapped and something else is mapped there:
+    // the mapping is two, and neither is that page.
+    let mut mine: Vec<fb::mapsync::Map> = maps.iter().map(|(_, m)| *m).collect();
+    unmap(&mut mine, 0x10000 + PAGE, 0x10000 + 2 * PAGE);
+    assert_eq!(mine.len(), 2);
+    assert_eq!((mine[0].start, mine[0].end, mine[0].offset), (0x10000, 0x10000 + PAGE, 0));
+    assert_eq!((mine[1].start, mine[1].end, mine[1].offset), (0x10000 + 2 * PAGE, 0x10000 + 3 * PAGE, 2 * PAGE));
+    let maps: Vec<_> = mine.into_iter().map(|m| (0, m)).collect();
+    mem.poke(0, 0x10000 + PAGE, b"another mapping's bytes");
+    mem.poke(0, 0x10000, b"kept");
+    assert!(sync(&maps, 0, 0, u64::MAX, 56 << 10, &mut mem, &mut Stored));
+    let file = all(h);
+    assert_eq!(&file[..4], b"kept");
+    assert!(file[PAGE as usize..].iter().all(|&b| b == 0), "memory that is no longer the file's was written to it");
+    fb::data::hclose(h);
+}
+
+/// What the emulator's abi64 app does to one file (targets/qemu64/test-apps/
+/// abi64/main.rs `file_progress`), at the bridge: a write that crosses the
+/// old 16 MiB bound is taken whole.
+#[test]
+fn a_write_across_the_old_16_mib_bound_is_taken_whole() {
+    let (rt, _b) = fb::phone_with(16 * 2048, vec![notes()]);
+    let me = rt.who(0, "/data/notes");
+    let rw = proto::OPEN_READ | proto::OPEN_WRITE | proto::OPEN_MAKE | proto::OPEN_EMPTY;
+    let Ok(fb::data::Opened::Stored(h, _)) = fb::data::open(&me, "/data/notes.progress", rw, 1) else { panic!("open") };
+    assert_eq!(fb::data::hwrite(h, 0, false, &vec![3; 80 * 1024], 1).map(|w| w.count), Ok(80 * 1024));
+    assert!(fb::data::sync(&mut { rt }.fs));
+    let (limit, window) = (16u64 << 20, 56usize * 1024);
+    let start = limit - window as u64;
+    let payload = vec![7; window + 1];
+    let w = fb::data::hwrite(h, start, false, &payload, 2).unwrap();
+    assert_eq!((w.count, w.end), (window + 1, limit + 1));
+    assert_eq!(fb::data::hstat(h).map(|s| s.size), Some(limit + 1));
+    assert_eq!(fb::data::hread(h, limit - 1, 2).as_deref(), Ok(&[7, 7][..]));
+    assert_eq!(fb::data::hresize(h, 80 * 1024, 3), Ok(()));
+    assert_eq!(fb::data::hstat(h).map(|s| s.size), Some(80 * 1024));
+    fb::data::hclose(h);
+}
+
 /// A download written as an app writes it (write() calls larger than one
 /// request on an open file, each handed to Storage a piece at a time while
 /// the loop serves on: Wait::File) with another app's read going on beside
