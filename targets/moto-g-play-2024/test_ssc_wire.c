@@ -169,6 +169,16 @@ static void test_strict_status_is_transactional(void)
     assert(ssc_decode_accel_event(&b, valid, sizeof(valid), 20, &sample) == SSC_OK);
     assert(sample.timestamp == 20 && sample.status == 3 && b.accepted == 1);
 
+    /* Preserve an earlier reading and keep the refusal counter saturated. */
+    assert(ssc_accel_bind(&b, &suid, UINT64_MAX) == SSC_OK);
+    b.last_timestamp = 19;
+    b.accepted = 7;
+    b.refused = UINT32_MAX;
+    assert(ssc_decode_accel_event(&b, unreliable, sizeof(unreliable), 20, &sample) == SSC_E_STATUS);
+    assert(b.last_timestamp == 19 && b.accepted == 7 && b.refused == UINT32_MAX);
+    assert(ssc_decode_accel_event(&b, valid, sizeof(valid), 20, &sample) == SSC_OK);
+    assert(b.last_timestamp == 20 && b.accepted == 8 && b.refused == UINT32_MAX);
+
     /* The batch interface intentionally passes through the reliability flag. */
     assert(ssc_accel_bind(&b, &suid, UINT64_MAX) == SSC_OK);
     unsigned events = 0;

@@ -573,7 +573,8 @@ int ssc_decode_accel_events(struct ssc_accel_binding *b, const uint8_t *p, size_
     if (data_events) *data_events = got_data;
     if (got_data > 0) {
         b->last_timestamp = pending.last_timestamp;
-        b->accepted += got_data > UINT32_MAX - b->accepted ? UINT32_MAX - b->accepted : got_data;
+        uint32_t room = UINT32_MAX - b->accepted;
+        b->accepted += got_data > room ? room : got_data;
         return SSC_OK;
     }
     if (b->refused < 0xffffffffu) b->refused++;
