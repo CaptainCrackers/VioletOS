@@ -107,6 +107,23 @@ class FogonaHost(unittest.TestCase):
         self.assertIn(b"healthy", done.stdout)
         self.assertNotIn(b"Kernel", done.stdout)
 
+    def test_retained_snapshot_needs_a_clear_unlocked_screen(self):
+        import pstore_console
+        for state in (OFF, LOCKED, PAD):
+            with self.subTest(state=state):
+                result = Phone(state).run(FOGONA, "pstore")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, b"")
+        result = Phone(ON).run(FOGONA, "pstore")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = pstore_console.parse_history(result.stdout)
+        self.assertIn("Boot 9:", report)
+        self.assertIn("0x0000000100000004", report)
+        self.assertIn("0x0000000200000008", report)
+        old = Phone(ON, old="1").run(FOGONA, "pstore")
+        self.assertNotEqual(old.returncode, 0)
+        self.assertEqual(old.stdout, b"")
+
     def test_nothing_is_refused_with_it_on(self):
         for args in (["log"], ["all"], ["wifi-health"], ["touch", "1", "2", "1"], ["fp", "ids"],
                      ["bundle-push=notes:Notes"], ["data-push=music/a.mp3"]):

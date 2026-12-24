@@ -13,6 +13,7 @@
  *   FAKE_LOG       a file with one line for every request, and every block taken */
 #include "libusb.h"
 #include "usb_access.h"
+#include "crash_history.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -127,6 +128,14 @@ int libusb_control_transfer(libusb_device_handle *h, uint8_t bm, uint8_t b, uint
         if (index == 28) memcpy(data + 12, &w, 4);
         /* gate.rs status_word: the rest are zeros unless it may see the screen */
         if (index == 0 && !env("FAKE_OLD") && (w & 7) == 7) memcpy(data, &magic, 4);
+    } else if (bm == 0xc0 && b == 0x52 && value == 0xffff && !pure()) {
+        if (env("FAKE_OLD") || length < sizeof(struct fg_history)) return 0;
+        struct fg_history history = {0};
+        fg_history_clear(&history);
+        fg_history_append(&history, (struct fg_record){
+            9, FG_HISTORY_FAULT, 7, 5, 0x100000004ull, 0x200000008ull});
+        memcpy(data, &history, sizeof(history));
+        n = (int)sizeof(history);
     } else if (bm == 0xc0 && (b == 0x51 || b == 0x52 || b == 0x57) && !pure()) {
         static unsigned char out[4096];
         unsigned all = b == 0x51 ? status_text(out, sizeof out, word, healthy)

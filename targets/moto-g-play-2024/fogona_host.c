@@ -11,6 +11,7 @@
  * (README "USB access"); standard error then says what to do on the phone.
  */
 #include <libusb.h>
+#include "crash_history.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -266,7 +267,8 @@ int main(int argc, char **argv) {
             fprintf(stderr, "%s\n", access ? SAY_LOCKED : SAY_OFF);
     } else if (strcmp(cmd, "pstore") == 0) {
         /* One fixed-size snapshot gated by the USB access policy. No partial archive on refusal. */
-        unsigned char snapshot[272];
+        ask = ASK_GLASS;
+        unsigned char snapshot[sizeof(struct fg_history)];
         rc = libusb_control_transfer(h, 0xc0, 0x52, 0xffff, 0, snapshot, sizeof(snapshot), 1000);
         if (rc == (int)sizeof(snapshot)) {
             rc = fwrite(snapshot, 1, sizeof(snapshot), stdout) == sizeof(snapshot) ? 0 : -1;
