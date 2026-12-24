@@ -73,6 +73,7 @@ shipped! {
     loopback = "../../../runtime/open/loopback.rs";
     sockaddr = "../../../runtime/open/sockaddr.rs";
     slots = "../../../runtime/open/slots.rs";
+    small = "../../../runtime/open/small.rs";
     names = "../../../runtime/open/names.rs";
     sntp = "../../../runtime/open/sntp.rs";
     inflate = "../../../runtime/open/inflate.rs";

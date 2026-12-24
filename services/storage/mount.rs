@@ -209,10 +209,12 @@ pub struct Mount {
     pub vfs: vfs::Vfs<Extent>,
     lent: *mut Disk,
     /// Where /data is this boot and whether it may still be made there
-    /// (`place`); None once refused.
-    place: Option<(Place, bool)>,
+    /// (`place`); empty once refused.
+    place: volume::Later<(Place, bool)>,
     root: Root,
-    preserve_plain_volume: bool,
+    /// Whether an earlier plaintext volume is kept: empty is the build's own
+    /// setting (cfg preserve_plain_volume), so that this starts as zeros.
+    preserve_plain_volume: volume::Later<bool>,
     /// The volume key, once the volume is open.
     key: Option<VolumeKey>,
     credential: credential_store::StorageVault,
@@ -292,10 +294,16 @@ fn apps_mac(fs: &super::violetfs::Fs<volume::Stack<Extent>>, generation: u32, di
 
 impl Mount {
     pub const fn new() -> Self {
-        Self::with_plain_volume_policy(cfg!(preserve_plain_volume))
+        Mount { vfs: vfs::Vfs::new(), lent: core::ptr::null_mut(), place: volume::Later::Empty, root: Root::Missing, preserve_plain_volume: volume::Later::Empty, key: None, credential: credential_store::StorageVault::new(), throttle: Throttle::new() }
     }
-    pub const fn with_plain_volume_policy(preserve_plain_volume: bool) -> Self {
-        Mount { vfs: vfs::Vfs::new(), lent: core::ptr::null_mut(), place: None, root: Root::Missing, preserve_plain_volume, key: None, credential: credential_store::StorageVault::new(), throttle: Throttle::new() }
+    #[cfg(test)]
+    pub const fn with_plain_volume_policy(preserve: bool) -> Self {
+        let mut m = Self::new();
+        m.preserve_plain_volume = volume::Later::Held(preserve);
+        m
+    }
+    fn preserves_plain_volume(&self) -> bool {
+        self.preserve_plain_volume.as_ref().map_or(cfg!(preserve_plain_volume), |p| *p)
     }
     pub fn set_root(&mut self, root: Root) {
         self.credential.detach();
@@ -338,7 +346,7 @@ impl Mount {
             Err(why) => self.vfs.refuse(why),
             Ok((p, fresh)) => {
                 d.use_data(p);
-                self.place = Some((p, fresh));
+                self.place = volume::Later::Held((p, fresh));
                 self.vfs.refuse(b"DATA LOCKED");
                 return b"";
             }
@@ -502,14 +510,14 @@ impl Mount {
                 Err(e) => self.refused(e, &mut keyed, root),
             };
         }
-        let Some((p, mut fresh)) = self.place else { return closed(self.vfs.diag()) };
+        let Some(&(p, mut fresh)) = self.place.as_ref() else { return closed(self.vfs.diag()) };
         let mut raw = Extent(at);
         let head = match volume::head(&mut raw) {
             Ok(h) => h,
             Err(why) => return closed(why),
         };
         // Fogona bring-up images used this same volume for saved networks and files.
-        if self.preserve_plain_volume && head == Head::Plain {
+        if self.preserves_plain_volume() && head == Head::Plain {
             return closed(b"DATA NEEDS MIGRATION");
         }
         let params = crypt::params(&mut keyed, root);
@@ -528,7 +536,7 @@ impl Mount {
                 return closed(b"DATA PLACE WRITE");
             }
             fresh = true;
-            self.place = Some((p, true));
+            self.place = volume::Later::Held((p, true));
             if raw.disk().and_then(|d| legacy::erase(d)).is_err() || volume::erase(&mut raw).is_err() {
                 return closed(b"DATA ERASE");
             }
@@ -582,7 +590,7 @@ impl Mount {
             if let Ok(d) = raw.disk() {
                 let _ = write_record(d, p, true);
             }
-            self.place = Some((p, false));
+            self.place = volume::Later::Held((p, false));
         }
         self.key = Some(key);
         let mut a = answer(proto::OPEN, crypt::params(&mut keyed, root).ok(), b"");
