@@ -21,6 +21,17 @@ std::thread_local! {
     static ENTROPY_SEED: std::cell::Cell<u8> = const { std::cell::Cell::new(3) };
 }
 
+/// Storage's server is a 55 KB static. While it starts as zeros its package
+/// does not carry it; a single nonzero byte adds all of it. If this fails, a
+/// field you added starts nonzero: volume.rs `Later` is an Option that does not.
+#[test]
+fn the_server_starts_as_zeros() {
+    static mut SERVER: Mount = Mount::new();
+    let at = core::ptr::addr_of!(SERVER) as *const u8;
+    let nonzero: Vec<usize> = (0..core::mem::size_of::<Mount>()).filter(|&i| unsafe { at.add(i).read_volatile() } != 0).collect();
+    assert_eq!(nonzero, [0usize; 0], "offsets of the nonzero bytes in Mount");
+}
+
 struct Boot {
     m: Box<Mount>,
     d: Disk,
