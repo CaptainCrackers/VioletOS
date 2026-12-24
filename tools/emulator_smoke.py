@@ -128,6 +128,18 @@ class Control:
         return self.wait(response)
 
 
+def check_c64(log, pid):
+    """Require the guest probe's own completion marker and the launched parent's exit."""
+    records = crash_records(log, pid)
+    if any(record["kind"] == "fault" or record["status"] != 0 for record in records):
+        raise RuntimeError("C64 probe faulted or exited unsuccessfully")
+    if not records:
+        return None
+    if not any(line.strip().endswith("c64 done") for line in log.splitlines()):
+        raise RuntimeError("C64 exited before reporting completion")
+    return True
+
+
 def run_apps(guest, output, selected, dwell):
     control = Control(guest)
     epoch = control.wait(control.ready, timeout=120)
@@ -156,20 +168,33 @@ def run_apps(guest, output, selected, dwell):
                 app = next((item for item in current["apps"] if item["name"] == name), None)
                 return app if app and app["pid"] == pid and app["fg"] else None
 
-            control.wait(foreground, timeout=15)
-            def new_frame():
-                sequence, frame = guest.frame()
-                if sequence != before or frame.tobytes() != previous_frame.tobytes():
-                    return frame
-                return None
+            if name == "c64":
+                # targets/qemu64/test-apps/c64 is a console ABI probe. It may
+                # finish before an interactive foreground frame is observed.
+                def completed():
+                    _, log, overrun = read_log_delta(guest.ram, cursor)
+                    if overrun:
+                        raise RuntimeError("C64 diagnostic log was overwritten")
+                    return check_c64(log, pid)
 
-            control.wait(new_frame, timeout=15)
-            time.sleep(dwell)
-            if control.epoch() != epoch or foreground() is None:
-                raise RuntimeError("App exited or lost foreground during smoke test")
-            _, frame = guest.frame()
-            frame.save(output / f"{index:02d}-{name}.png")
-            result["status"] = "passed"
+                control.wait(completed, timeout=60)
+                result["check"] = "abi"
+                result["status"] = "passed"
+            else:
+                control.wait(foreground, timeout=15)
+                def new_frame():
+                    sequence, frame = guest.frame()
+                    if sequence != before or frame.tobytes() != previous_frame.tobytes():
+                        return frame
+                    return None
+
+                control.wait(new_frame, timeout=15)
+                time.sleep(dwell)
+                if control.epoch() != epoch or foreground() is None:
+                    raise RuntimeError("App exited or lost foreground during smoke test")
+                _, frame = guest.frame()
+                frame.save(output / f"{index:02d}-{name}.png")
+                result["status"] = "passed"
         except (OSError, RuntimeError, ValueError, TimeoutError, KeyError) as error:
             result["error"] = str(error)[:256]
             try:

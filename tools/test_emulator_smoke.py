@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 from emulator_smoke import (
     COMMANDS, EVENTS, GUEST, HOST, LARGE_RESPONSE, LOG_CAPACITY, LOG_RING,
-    MAGIC, VERSION, Control, crash_records, read_log_delta,
+    MAGIC, VERSION, Control, check_c64, crash_records, read_log_delta,
 )
 
 
@@ -43,6 +43,15 @@ class RAM:
 
 
 class SmokeTests(unittest.TestCase):
+    def test_c64_requires_completion_and_own_clean_exit(self):
+        marker = "c64 done" + chr(10)
+        self.assertIsNone(check_c64(marker + "other (pid 5) exited with status 0", 9))
+        self.assertTrue(check_c64(marker + "c64 (pid 9) exited with status 0", 9))
+        for log in ("c64 (pid 9) exited with status 0", marker + "c64 (pid 9) exited with status 1",
+                    marker + "c64 (pid 9): fault 5 at pc 0x1111"):
+            with self.subTest(log=log), self.assertRaises(RuntimeError):
+                check_c64(log, 9)
+
     def test_control_reads_inline_and_large_responses(self):
         ram = RAM()
         ram.write(GUEST, struct.pack("<6I", MAGIC, VERSION, 42, 2, 4, 1))
