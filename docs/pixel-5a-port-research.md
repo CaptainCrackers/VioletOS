@@ -63,11 +63,12 @@ and firmware paths can be isolated. Count accelerator and speech buffers in
 the memory budget. Keep personal prompts and recorded audio out of shared
 test results.
 
-The Motorola Signature 27 and OnePlus 16 are candidates for newer Snapdragon
-research. The Pixel 11 Pro XL needs a separate Tensor investigation. The REDMAGIC
-11 Pro and 12 Pro are useful thermal reference devices. These are research
-candidates only. Check the exact model and region for vendor-supported OS
-installation, owner-key support and firmware maintenance before buying.
+For a higher-end target, investigate an unlockable Motorola or OnePlus
+Snapdragon flagship first. A recent Pixel Pro XL with Tensor requires its own
+board and firmware investigation. Include actively cooled gaming phones in the
+thermal comparison when available. Check the exact retail variant for owner
+keys, authorised OS installation, sustained thermal performance and firmware
+support before buying.
 
 ## Hand-off for a volunteer with a device
 
