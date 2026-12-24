@@ -253,7 +253,9 @@ class PrivateSerialTests(unittest.TestCase):
                     "s=socket.create_connection(('127.0.0.1',int(sys.argv[1]))); "
                     "s.sendall(b'child'); s.recv(6); s.close()"
                 )
-                child = subprocess.Popen([sys.executable, "-c", code, str(address[1])],
+                # Windows venv launchers delegate to a second process. Start the
+                # interpreter directly so the child PID actually owns the socket.
+                child = subprocess.Popen([sys._base_executable, "-c", code, str(address[1])],
                                          creationflags=subprocess.CREATE_NO_WINDOW)
                 try:
                     log = Path(directory) / "uart.log"

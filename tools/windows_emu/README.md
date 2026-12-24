@@ -8,6 +8,34 @@ The standalone Windows host belongs in this directory. It boots the VioletOS AAr
 - Platform-specific tests self-skip before importing Windows APIs on other hosts. Keep shared protocol tests cross-platform.
 - Use the Studio visual defaults for a fresh emulator state and preserve subsequent user preferences.
 
+## Review this PR on Windows
+
+Use an ordinary Windows x64 account with Git and 64-bit Python 3.12 (including pip and Tk).
+From a clean checkout of the revision under review, run this at the repository root:
+
+~~~powershell
+python -B tools/windows_emu/review.py
+~~~
+
+The command creates a temporary Python environment, installs binary wheels,
+runs the shared relay, push and Windows host tests, prepares verified QEMU
+and the official guest, and boots a disposable profile with live audio off.
+First use needs internet access for packages, QEMU, 7-Zip and the Violet release.
+Allow several minutes. The temporary environment and profile are removed at exit.
+Verified downloads stay in tools/windows_emu/target/emulator-cache for reuse.
+
+Success exits 0 and writes result.json and guest.png in a new
+tools/windows_emu/target/review-* folder. Inspect the screenshot for a usable
+Home screen. The automated check catches blank or wrong-sized frames.
+On failure, share the failing step, commit and test output after checking for
+personal paths. Keep disks and keys private. Use --host-only for tests without
+preparing or starting the guest.
+
+For a manual check, follow the launch steps below with a fresh --state
+directory. Open Notes, paste a long sentence and switch apps mid-paste. Check
+that the remaining text stops. Close and reopen the same profile to check
+persistence. Use disposable data throughout.
+
 ## Run on Windows
 
 Requires 64-bit Windows, Python 3.12 with Tk, and native QEMU for Windows. From the repository root:
