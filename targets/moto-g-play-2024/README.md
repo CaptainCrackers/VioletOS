@@ -510,6 +510,13 @@ physical press and release on Settings, then confirm the Settings launch in
 the Open Runtime log. The host’s `touch` command needs [USB access](#usb-access);
 the panel goes on working beside it.
 
+### Crash history
+
+Settings > About > Crash Logs shows retained service faults and supervisor stops.
+Use [the archive and test guide](crash-history.md) to read the history over USB
+or decode it offline. Retention depends on the firmware preserving RAM during a
+warm reset. Hardware verification is pending.
+
 ### USB access
 
 For a timed developer build that uses the port for a serial adapter, see

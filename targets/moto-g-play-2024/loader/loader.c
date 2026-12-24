@@ -19,7 +19,7 @@ typedef unsigned char u8;
 
 #define PSTORE_CONSOLE      0xaf000000ul
 #include "../reset_trace.h"
-#define PSTORE_CONSOLE_SIZE FG_TRACE_OFFSET
+#define PSTORE_CONSOLE_SIZE FG_HISTORY_OFFSET
 #define PSTORE_SIG          0x43474244u
 
 #ifndef ROOT_PA

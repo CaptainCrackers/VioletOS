@@ -6,7 +6,7 @@
 
 #define PSTORE_SIG 0x43474244u
 #include <fogona_reset_trace.h>
-#define PSTORE_LIMIT (FG_TRACE_OFFSET - 16u)
+#define PSTORE_LIMIT (FG_HISTORY_OFFSET - 16u)
 
 #ifdef CONFIG_PRINTING
 static void pstore_raw_putc(unsigned char c)

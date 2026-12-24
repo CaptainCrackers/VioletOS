@@ -1309,6 +1309,10 @@ fn is_ephemeral_setting(k: &str) -> bool {
     k.starts_with("agent.") || k.starts_with("sound.") || k.starts_with("ui.")
 }
 
+#[cfg(fogona_usb_status)]
+#[path = "crash_history.rs"]
+mod crash_history;
+
 impl Runtime {
     /// The voice agent has a Mac: "peer" in its state, /data/agent.
     pub fn agent_paired(&self) -> bool {
@@ -3473,6 +3477,27 @@ impl Runtime {
             Some("power") if matches!(line.split_whitespace().nth(1), Some("off" | "reboot" | "sheet")) => self.power_command(i, &mut words),
             Some("location") if words.next().is_none() && self.foreground == Some(i) && self.focused && !super::trusted_ui::covers() => self.location.read(i, sys::now_ns()),
             Some("location") => String::from("unavailable\n"),
+            #[cfg(fogona_usb_status)]
+            Some("crash-history") => {
+                let clear = match (words.next(), words.next()) {
+                    (None, None) => false,
+                    (Some("clear"), None) => true,
+                    _ => return String::from("error usage\n"),
+                };
+                // PC and LR are private. Check the image identity as well as
+                // focus on every read and clear, even on a developer build.
+                let image = self.profile(i).origin == super::policy::Origin::Image;
+                let trusted = self.apps[i].as_ref().is_some_and(|a| {
+                    a.path == "/apps/settings"
+                        && (!self.fs.from_layer(&a.path) || self.is_authentic_layer(&a.path, &a.digest))
+                });
+                let system = self.holds(i, Cap::System);
+                if !image || !trusted || !system || !self.focused || self.foreground != Some(i) || self.power.asleep
+                        || super::trusted_ui::locked() || super::trusted_ui::covers() {
+                    return String::from("error denied\n");
+                }
+                crash_history::command(clear)
+            }
             // What the phone is (Settings › About › Device).
             Some("device") if words.next().is_none() => line_nl(device_label(cfg!(fogona_board), cfg!(moto_board))),
             Some("apps") => {

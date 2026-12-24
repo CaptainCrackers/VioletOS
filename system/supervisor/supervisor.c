@@ -3856,6 +3856,10 @@ void root_main(seL4_BootInfo *bi) {
         if (!open_fault[0] || seL4_MessageInfo_get_label(msg)) {
           open_fault[1] = seL4_MessageInfo_get_label(msg);
           for (unsigned i = 0; i < 4; i++) open_fault[2 + i] = seL4_GetMR(i);
+#ifdef VIOLET_FOGONA
+          if (open_fault[1] == seL4_Fault_VMFault)
+            fg_record_fault(OPEN_RT, open_fault[1]);
+#endif
         }
         open_fault[0] = 0x544c4146; // "FALT"
 #ifdef VIOLET_MOTO
@@ -3875,6 +3879,10 @@ void root_main(seL4_BootInfo *bi) {
         last_fault[0] = (unsigned)badge - 16;
         last_fault[1] = seL4_MessageInfo_get_label(msg);
         for (unsigned i = 0; i < 4; i++) last_fault[2 + i] = (unsigned)seL4_GetMR(i);
+#ifdef VIOLET_FOGONA
+        if (last_fault[1] == seL4_Fault_VMFault)
+          fg_record_fault(last_fault[0], last_fault[1]);
+#endif
         // A process manager panic: in place of the handler's pc and stack,
         // the return addresses it found on its stack, two to a word
         // ((address - 0x100000) / 4, low half first; README "Faults").

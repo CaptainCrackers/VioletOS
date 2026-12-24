@@ -66,8 +66,11 @@ pub enum Action {
     RestoreHome(String),
     /// "passcode set" or "passcode off": the system's own keypad takes the screen.
     Passcode(&'static str),
+    /// The user confirmed deletion of the retained fault records.
+    ClearHistory,
+    ReadHistory,
     PowerOff,
-    /// The page of one application was opened: what it may use is read.
+    /// Refresh private information for the newly opened page.
     App,
     /// Application `name` may use capability `cap` (a word of `pages::MAY`), or not.
     May(String, &'static str, bool),
@@ -100,6 +103,7 @@ pub enum Page {
     Passcode,
     Time,
     Power,
+    CrashLogs,
     About,
     Apps,
     /// One application (Settings › Applications › one): which is `Menu::app`.
@@ -184,6 +188,7 @@ enum Act {
     AskDelete(usize),
     RestoreHome(usize),
     AskDeleteAll,
+    AskClearHistory,
     AskPowerOff,
     /// "Build one": the agent is asked for an application.
     Build,
@@ -341,6 +346,7 @@ fn title(page: Page) -> &'static str {
         Page::Passcode => "Passcode",
         Page::Time => "Date and time",
         Page::Power => "Power",
+        Page::CrashLogs => "Crash Logs",
         Page::About => "About",
         Page::Apps => "Applications",
         Page::App => "Application",
@@ -702,6 +708,22 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
             out.push(rows(None, vec![(Row::new("Power off").icon("power").trail(Trail::Chevron), Act::AskPowerOff)]));
             out
         }
+        Page::CrashLogs => {
+            if st.history.is_empty() {
+                return vec![Part::Note("Crash history is unavailable. Unlock the phone and reopen this page on a supported device.")];
+            }
+            let mut parts = Vec::new();
+            for group in st.history.chunk_by(|_, next| !next.0.starts_with("Boot ")) {
+                let entries = group.iter().map(|(key, value)| info_row(key, value)).collect();
+                parts.push(rows(None, entries));
+            }
+            if st.history.len() > 1 {
+                parts.push(rows(None, vec![(Row::new("Clear crash logs").icon("trash"), Act::AskClearHistory)]));
+            } else if st.history[0].0 == "Last boot" {
+                parts.push(Part::Note("No retained records. A cold start can erase this history."));
+            }
+            parts
+        }
         Page::About => {
             let mut second = vec![
                 info("Battery", &pages::battery_line(st)),
@@ -712,10 +734,14 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
             if let Some(phase) = st.usb_phase {
                 second.push(info("USB startup", &usb_line(phase)));
             }
-            vec![
+            let mut parts = vec![
                 rows(None, vec![info("System", "VioletOS"), info("Device", &device_name()), info("Kernel", "seL4 · AArch64")]),
                 rows(None, second),
-            ]
+            ];
+            if st.usb_phase.is_some() {
+                parts.push(rows(None, vec![nav("Crash Logs", "info", String::new(), Act::Open(Page::CrashLogs))]));
+            }
+            parts
         }
         Page::Apps if st.installed.is_empty() => vec![
             Part::Empty("No applications yet"),
@@ -1881,6 +1907,10 @@ impl Menu {
     }
 
     /// Privacy is open (in view or under the page in view): who was allowed what is read.
+    pub fn viewing_crashes(&self) -> bool {
+        self.page() == Page::CrashLogs
+    }
+
     pub fn on_privacy(&self) -> bool {
         self.stack.iter().any(|(p, _)| *p == Page::Privacy)
     }
@@ -3055,6 +3085,7 @@ impl Menu {
                 // (the connection test runs when its page opens; Privacy reads who was allowed what)
                 match page {
                     Page::NetTest => Some(Action::NetTest),
+                    Page::CrashLogs => Some(Action::ReadHistory),
                     Page::Privacy => Some(Action::App),
                     _ => None,
                 }
@@ -3121,6 +3152,11 @@ impl Menu {
                 let all: Vec<String> = st.installed.iter().map(|a| a.name.clone()).collect();
                 let ask = Dialog::new(format!("Delete all {} applications?", all.len()), "They cannot be brought back.", "Delete all", Tone::Fault);
                 self.dialog = Some((ask, Action::Uninstall(all)));
+                None
+            }
+            Act::AskClearHistory => {
+                self.dialog = Some((Dialog::new("Clear crash logs?", "Remove all retained crash records from this phone.",
+                                                "Clear", Tone::Fault), Action::ClearHistory));
                 None
             }
             Act::AskPowerOff => {
@@ -3515,6 +3551,26 @@ mod tests {
 
     /// settings.js `root`: the third group is Look, Colours, Display, Home screen, Sound and
     /// touch (there was one door, "Appearance"); the agent's row says On.
+    #[test]
+    fn crash_page_shows_records_only_on_a_supported_board_and_confirms_clear() {
+        let _held = look::hold_worn();
+        look::wear(Settings::default());
+        let mut status = Status::default();
+        let actions = |page_id, st: &Status| {
+            page(page_id, st).into_iter().flat_map(|part| match part {
+                Part::Rows { rows, .. } => rows.into_iter().map(|(_, action)| action).collect::<Vec<_>>(),
+                _ => Vec::new(),
+            }).collect::<Vec<_>>()
+        };
+        assert!(!actions(Page::About, &status).contains(&Act::Open(Page::CrashLogs)));
+        status.usb_phase = Some(1);
+        assert!(actions(Page::About, &status).contains(&Act::Open(Page::CrashLogs)));
+        status.history = pages::crash_rows("Last boot|Unknown\n");
+        assert!(!actions(Page::CrashLogs, &status).contains(&Act::AskClearHistory));
+        status.history = pages::crash_rows("Last boot|Service fault\nBoot 9|Service fault\nPC|0x1000\nLR|0x1200\n");
+        assert!(actions(Page::CrashLogs, &status).contains(&Act::AskClearHistory));
+    }
+
     #[test]
     fn the_first_page_has_the_reference_s_rows() {
         let _held = look::hold_worn();

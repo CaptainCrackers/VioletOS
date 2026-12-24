@@ -1,5 +1,5 @@
 #pragma once
-#include "reset_trace.h"
+#include "crash_history.h"
 #include "gpu_handoff.h"
 #include "usb_schedule.h"
 #include "usb_access.h"
@@ -330,6 +330,53 @@ static volatile unsigned fg_usb_polls;
 static struct fg_trace fg_previous;
 static volatile struct fg_trace *const fg_trace =
     (volatile struct fg_trace *)(FG_VA_LOG + FG_TRACE_OFFSET);
+static volatile struct fg_history *const fg_history =
+    (volatile struct fg_history *)(FG_VA_LOG + FG_HISTORY_OFFSET);
+/* Only the Open Runtime (never a guest app) shares this page. The request
+ * word is the only input. It cannot supply an offset, address or byte count. */
+static volatile unsigned *fg_history_page;
+/* The timer and fault handler can pre-empt each other. Never spin while
+ * handling a fault. Skip a busy USB snapshot and retry clear on the next tick. */
+static unsigned fg_history_busy;
+static int fg_history_take(void) {
+  return !__atomic_exchange_n(&fg_history_busy, 1u, __ATOMIC_ACQUIRE);
+}
+static void fg_history_release(void) {
+  __atomic_store_n(&fg_history_busy, 0u, __ATOMIC_RELEASE);
+}
+
+static void fg_publish_history(void) {
+  if (!fg_history_page || !fg_log_mapped) return;
+  volatile unsigned *page = fg_history_page;
+  unsigned generation = __atomic_load_n(page, __ATOMIC_RELAXED) & ~1u;
+  __atomic_store_n(page, generation + 1, __ATOMIC_RELAXED);
+  __atomic_thread_fence(__ATOMIC_RELEASE);
+  __atomic_store_n(page + 1, fg_trace->epoch, __ATOMIC_RELAXED);
+  const volatile unsigned char *src = (const volatile unsigned char *)fg_history;
+  for (unsigned i = 0; i < sizeof(*fg_history) / 4; ++i) {
+    unsigned v = 0;
+    for (unsigned byte = 0; byte < 4; ++byte)
+      v |= (unsigned)src[4 * i + byte] << (8 * byte);
+    __atomic_store_n(page + 4 + i, v, __ATOMIC_RELAXED);
+  }
+  __atomic_store_n(page, generation == 0xfffffffeu ? 2u : generation + 2, __ATOMIC_RELEASE);
+}
+
+static void fg_record_fault(unsigned service, unsigned label) {
+  if (!fg_log_mapped || service >= sizeof(procs) / sizeof(procs[0]) ||
+      !procs[service].task.thread) return;
+  seL4_UserContext regs = {0};
+  /* AArch64 context layout as in runtime/arch/mod.rs. Read only a
+   * faulting service, after the supervisor has consumed its message. */
+  if (seL4_TCB_ReadRegisters(procs[service].task.thread, 0, 0,
+                             sizeof(regs) / sizeof(seL4_Word), &regs) != seL4_NoError) return;
+  if (!fg_history_take()) return;
+  fg_history_append(fg_history, (struct fg_record){
+      fg_trace->epoch, FG_HISTORY_FAULT, service, label, regs.pc, regs.x30});
+  fg_publish_history();
+  fg_history_release();
+}
+
 #ifdef FOGONA_USB_HOST
 static unsigned fg_scratch[4];
 static char fg_usb_stack[16384] __attribute__((aligned(16)));
@@ -1523,10 +1570,19 @@ static void fg_handle_setup(void) {
     if (bReq == 0x52) {
       /* Loader + seL4 pstore console log (0xaf000000). */
       unsigned len = 0;
-      if (fg_log_mapped) {
+      if (wVal == 0xffffu) {
+        if (fg_log_mapped && wLen >= sizeof(*fg_history) && fg_history_take()) {
+          if (fg_history_valid(fg_history)) {
+            const volatile unsigned char *src = (const volatile unsigned char *)fg_history;
+            len = sizeof(*fg_history);
+            for (unsigned i = 0; i < len; ++i) fg_ep0_data_buf[i] = src[i];
+          }
+          fg_history_release();
+        }
+      } else if (fg_log_mapped) {
         volatile unsigned *hdr = (volatile unsigned *)FG_VA_LOG;
         volatile unsigned char *data = (volatile unsigned char *)(FG_VA_LOG + 12);
-        unsigned total = (hdr[0] == 0x43474244u && hdr[2] < 0x10000u - 16u) ? hdr[2] : 0;
+        unsigned total = (hdr[0] == 0x43474244u && hdr[2] <= FG_HISTORY_OFFSET - 16u) ? hdr[2] : 0;
         unsigned off = (unsigned)wVal * 256u;
         len = off < total ? total - off : 0;
         if (len > wLen) len = wLen;
@@ -1700,6 +1756,13 @@ static void fg_do_reset(unsigned mode) {
   if (mode == 2) {
     /* Mirror the PMIC bootloader request in Qualcomm IMEM. */
     fg_wr32(FG_VA_IMEM + 0x65cul, 0x77665500u);
+  }
+  /* A stop also uses the reset path. Preserve its more specific cause. */
+  if (!fg_stopping && fg_log_mapped && fg_history_take()) {
+    fg_history_append(fg_history, (struct fg_record){
+        fg_trace->epoch, mode == 2 ? FG_HISTORY_BOOTLOADER : FG_HISTORY_RESTART, 0, 0, 0, 0});
+    fg_publish_history();
+    fg_history_release();
   }
   seL4_DebugPutChar(0x04);
 }
@@ -2000,6 +2063,16 @@ void fogona_usb_tick(void) {
   fg_tk_ticks++;
   fogona_thermal_guard();
   if (fg_log_mapped && !(fg_tk_ticks & 31u)) {
+    unsigned clear = fg_history_page ? __atomic_load_n(fg_history_page + 2, __ATOMIC_ACQUIRE) : 0;
+    if (clear && fg_history_take()) {
+      /* A crash between confirmation and this tick must survive. */
+      if (clear == __atomic_load_n(fg_history_page, __ATOMIC_ACQUIRE)) {
+        fg_history_clear(fg_history);
+        fg_publish_history();
+      }
+      __atomic_store_n(fg_history_page + 2, 0u, __ATOMIC_RELEASE);
+      fg_history_release();
+    }
     fg_trace->tk = fg_tk_ticks;
     fg_trace->usb = fg_usb_polls;
     fg_trace->wire_stage = fg_wire_stage;
@@ -2168,6 +2241,12 @@ static void fg_stop_record(void) {
 }
 void fogona_on_stop(void) {
   fg_stopping = 1; /* from here the cable has the health text and a restart */
+  if (fg_log_mapped && fg_history_take()) {
+    fg_history_append(fg_history, (struct fg_record){
+        fg_trace->epoch, FG_HISTORY_STOP, 0, 0, 0, stop_caller});
+    fg_publish_history();
+    fg_history_release();
+  }
   fg_stop_record();
   fg_bar(9, 0xffff3030u); /* bright red = stop() hit */
   unsigned long long start = vm_counter();
@@ -2258,6 +2337,8 @@ static void fogona_wire_devices(void) {
   fg_healthy = 0;
   fg_usb_ready = 0;
   fg_usb_polls = 0;
+  fg_history_page = 0;
+  fg_history_busy = 0;
   fg_log_mapped = 0;
   fg_open_log_mapped = 0;
   fg_touch_mbox_mapped = 0;
@@ -2751,6 +2832,13 @@ static void fogona_open_memory(struct task *t) {
   seL4_CPtr usb_status = create(ram, seL4_ARM_SmallPageObject);
   map_shared(usb_status, &bootstrap, 0x0e007000u, seL4_AllRights);
   map_shared(usb_status, t, 0x09b10000u, seL4_CanRead);
+  seL4_CPtr history = create(ram, seL4_ARM_SmallPageObject);
+  map_shared(history, &bootstrap, 0x0e016000u, seL4_AllRights);
+  map_shared(history, t, 0x09b20000u, seL4_AllRights);
+  fg_history_page = (volatile unsigned *)0x0e016000u;
+  __atomic_store_n(fg_history_page, 0u, __ATOMIC_RELAXED);
+  __atomic_store_n(fg_history_page + 2, 0u, __ATOMIC_RELEASE);
+  fg_publish_history();
   fg_usb_public_phase = (volatile unsigned *)0x0e007000u;
   /* Installs over USB (fogona-host bundle-push): a control page and a 64 KiB
    * data window, filled here by endpoint 0's DMA and read by the Open Runtime
@@ -2881,7 +2969,9 @@ static void fogona_display_map(void) {
   fg_trace->wire_stage = 9;
   __asm__ volatile("dsb sy" ::: "memory");
   fg_trace->magic = FG_TRACE_MAGIC;
+  if (!fg_history_valid(fg_history)) fg_history_clear(fg_history);
   fg_log_mapped = 1;
+  fg_publish_history();
 #ifdef FOGONA_GPU
   /* Map the GPU's DRAM uncached into the GPU service after Camera
    * (0xf0000000..0xf0ffffff), strictly ascending: 0xf1000000..0xf1ffffff here and

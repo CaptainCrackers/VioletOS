@@ -53,7 +53,15 @@ static inline enum fg_usb_answer fg_usb_may(unsigned bmReq, unsigned bReq, unsig
   if (bmReq == 0xc0u) switch (bReq) {
     case 0x51: return on ? FG_USB_YES : FG_USB_HEALTH;
     case 0x48: ok = on || setup; break; /* installs: the serials */
-    case 0x52: ok = on || (test && fg_usb_silent(word)); break; /* the kernel's log */
+    case 0x52:
+      /* VCH1 includes code addresses. Require positive, unlocked consent
+       * even on the test image; the legacy log keeps its existing policy. */
+      if (wVal == 0xffffu)
+        ok = (bits & (FG_USB_ON | FG_USB_UNLOCKED | FG_USB_CLEAR)) ==
+             (FG_USB_ON | FG_USB_UNLOCKED | FG_USB_CLEAR);
+      else
+        ok = on || (test && fg_usb_silent(word));
+      break; /* the kernel's log */
     case 0x57: ok = on; break; /* Wi-Fi counters */
     case 0x55: ok = glass; break; /* the screen */
   }

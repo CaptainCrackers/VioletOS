@@ -165,6 +165,7 @@ pub fn parse_shield_mode(text: &str) -> Option<usize> {
 
 #[derive(Clone, Default, PartialEq)]
 pub struct Status {
+    pub history: Vec<(String, String)>,
     /// What the shield does, a place in `SHIELD_MODES`; None while the runtime has not said.
     pub shield_mode: Option<usize>,
     /// The application whose page is open (Settings › Applications › one), and what it may use.
@@ -422,5 +423,32 @@ mod tests {
         assert_eq!(st.cell_bars, 4);
         assert_eq!(st.cell_apn, "fast.t-mobile.com");
         assert_eq!(cellular_summary(&st), "T-Mobile \u{00b7} LTE");
+    }
+}
+
+/// The runtime supplies a fixed header and at most eight four-line records.
+pub fn crash_rows(data: &str) -> Vec<(String, String)> {
+    let mut rows = Vec::new();
+    for line in data.lines() {
+        let Some((key, value)) = line.split_once('|') else { return Vec::new() };
+        if rows.len() >= 33 || key.is_empty() || value.is_empty() || key.len() > 24 ||
+            value.len() > 24 || !line.bytes().all(|b| (32..=126).contains(&b)) {
+            return Vec::new();
+        }
+        rows.push((key.to_owned(), value.to_owned()));
+    }
+    rows
+}
+
+#[cfg(test)]
+mod crash_page_tests {
+    use super::*;
+    #[test]
+    fn only_bounded_rows_are_displayed() {
+        assert!(crash_rows("error denied").is_empty());
+        assert!(crash_rows("PC|0x11\nLR|\0").is_empty());
+        assert!(crash_rows(&"PC|0x11\n".repeat(34)).is_empty());
+        let rows = crash_rows("Last boot|Service fault\nPC|0x1234\nLR|0x4567\n");
+        assert_eq!(rows[1], ("PC".into(), "0x1234".into()));
     }
 }

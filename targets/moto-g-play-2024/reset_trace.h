@@ -3,6 +3,9 @@
 
 /* Numeric heartbeat at the end of the reserved ramoops console. Each aligned
  * word is independent so a watchdog between stores can leave adjacent samples. */
+/* Reserve a separate tail for structured records. The loader and the kernel
+ * both reset the text console, but neither resets the history or heartbeat. */
+#define FG_HISTORY_OFFSET 0xfc00u
 #define FG_TRACE_OFFSET 0xffc0u
 #define FG_TRACE_MAGIC 0x46545231u
 #define FG_TRACE_VERSION 2u

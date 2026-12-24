@@ -264,6 +264,16 @@ int main(int argc, char **argv) {
         status_value("usb_test_image", &test);
         if (rc == 0 && status_value("usb_access", &access) && access != 1 && !(access && test))
             fprintf(stderr, "%s\n", access ? SAY_LOCKED : SAY_OFF);
+    } else if (strcmp(cmd, "pstore") == 0) {
+        /* One fixed-size snapshot gated by the USB access policy. No partial archive on refusal. */
+        unsigned char snapshot[272];
+        rc = libusb_control_transfer(h, 0xc0, 0x52, 0xffff, 0, snapshot, sizeof(snapshot), 1000);
+        if (rc == (int)sizeof(snapshot)) {
+            rc = fwrite(snapshot, 1, sizeof(snapshot), stdout) == sizeof(snapshot) ? 0 : -1;
+        } else if (rc >= 0) {
+            fprintf(stderr, "No retained history available on this build.\n");
+            rc = -1;
+        }
     } else if (strcmp(cmd, "log") == 0) {
         rc = dump_req(h, 0x52);
     } else if (strcmp(cmd, "all") == 0) {
@@ -441,7 +451,7 @@ int main(int argc, char **argv) {
         if (rc == 0) fprintf(stderr, "Sent reboot (0x5f)\n");
     } else {
         rc = LIBUSB_ERROR_INVALID_PARAM;
-        fprintf(stderr, "Usage: %s [--location HEX] [list|status|wifi-health|log|all|touch X Y DOWN|fp ...|screenshot OUT|bundle-push=NAME[:TITLE] < FILE|data-push=RELPATH < FILE|mic-record|mic-stop|mic-play|reboot-bootloader|reboot]\n", argv[0]);
+        fprintf(stderr, "Usage: %s [--location HEX] [list|status|wifi-health|log|pstore|all|touch X Y DOWN|fp ...|screenshot OUT|bundle-push=NAME[:TITLE] < FILE|data-push=RELPATH < FILE|mic-record|mic-stop|mic-play|reboot-bootloader|reboot]\n", argv[0]);
     }
 
     /* Nothing refuses `status`: a stall there is a fault of the cable or the phone. */
