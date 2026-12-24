@@ -573,7 +573,7 @@ int ssc_decode_accel_events(struct ssc_accel_binding *b, const uint8_t *p, size_
     if (data_events) *data_events = got_data;
     if (got_data > 0) {
         b->last_timestamp = pending.last_timestamp;
-        if (b->accepted < 0xffffffffu) b->accepted += got_data;
+        b->accepted += got_data > UINT32_MAX - b->accepted ? UINT32_MAX - b->accepted : got_data;
         return SSC_OK;
     }
     if (b->refused < 0xffffffffu) b->refused++;
@@ -583,12 +583,18 @@ int ssc_decode_accel_events(struct ssc_accel_binding *b, const uint8_t *p, size_
 int ssc_decode_accel_event(struct ssc_accel_binding *b, const uint8_t *p, size_t n,
                            uint64_t now, struct ssc_accel_sample *o)
 {
+    /* This entry point requires reliable samples. Commit replay state
+     * only after its stricter status check, so a corrected copy can arrive. */
+    if (!b) return SSC_E_ARG;
+    struct ssc_accel_binding pending = *b;
     unsigned data_events = 0;
-    int rc = ssc_decode_accel_events(b, p, n, now, o, &data_events);
+    int rc = ssc_decode_accel_events(&pending, p, n, now, o, &data_events);
     if (rc == SSC_OK && o->status < 1) {
         zero(o, sizeof(*o));
+        if (b->refused < UINT32_MAX) b->refused++;
         return SSC_E_STATUS;
     }
+    *b = pending;
     return rc;
 }
 
