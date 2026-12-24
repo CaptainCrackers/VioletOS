@@ -53,7 +53,7 @@ python -B tools/windows_emu/smoke.py --output tools/windows_emu/target/smoke
 The harness discovers guest app identifiers, launches each app through the same VSHM control ABI as the Mac host, checks its foreground process and boot epoch, and returns Home between apps. It writes per-app timing and crash/exit records to `report.json` and screenshots of each successful app to a unique output directory. Use `--apps notes calculator` for focused testing. A failed app causes a nonzero exit status; raw guest logs are not copied into the report. The shared protocol and diagnostic tests can run on any host with `python -B tools/test_emulator_smoke.py`.
 
 The installed identifier c64 runs the guest's C ABI self-test. It normally exits
-before a second foreground check. Its pass condition is the completion marker
+before a second foreground check. Its pass condition is the six expected diagnostic lines
 from this launch plus a clean exit for the launched PID. A missing marker, a
 fault, a nonzero exit or an overwritten log fails the test. Interactive apps
 still have to present a frame and remain in the foreground.

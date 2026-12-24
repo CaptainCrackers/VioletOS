@@ -128,6 +128,17 @@ class Control:
         return self.wait(response)
 
 
+# Guest ABI probe output, matching targets/qemu/test_system.py C64_LINES.
+C64_MARKERS = (
+    "c64: fork 1 child exit 27, parent kept 1 10 3, fp 1",
+    "c64: above 4 GiB 1",
+    "c64: reserve 64 GiB 1",
+    "c64: fixed 1 copy 4 'high', low word -1 errno 14",
+    "c64: wx refused 1 1",
+    "c64 done",
+)
+
+
 def check_c64(log, pid):
     """Require the guest probe's own completion marker and the launched parent's exit."""
     records = crash_records(log, pid)
@@ -135,8 +146,12 @@ def check_c64(log, pid):
         raise RuntimeError("C64 probe faulted or exited unsuccessfully")
     if not records:
         return None
-    if not any(line.strip().endswith("c64 done") for line in log.splitlines()):
-        raise RuntimeError("C64 exited before reporting completion")
+    # The probe returns 0 even if an individual ABI assertion printed 0.
+    # Check all its verdicts in order, tolerating a logger prefix on each line.
+    lines = iter(log.splitlines())
+    for expected in C64_MARKERS:
+        if not any(line.rstrip().endswith(expected) for line in lines):
+            raise RuntimeError(f"C64 missing expected result: {expected}")
     return True
 
 

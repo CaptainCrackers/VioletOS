@@ -4,7 +4,7 @@ import unittest
 from types import SimpleNamespace
 
 from emulator_smoke import (
-    COMMANDS, EVENTS, GUEST, HOST, LARGE_RESPONSE, LOG_CAPACITY, LOG_RING,
+    C64_MARKERS, COMMANDS, EVENTS, GUEST, HOST, LARGE_RESPONSE, LOG_CAPACITY, LOG_RING,
     MAGIC, VERSION, Control, check_c64, crash_records, read_log_delta,
 )
 
@@ -44,7 +44,11 @@ class RAM:
 
 class SmokeTests(unittest.TestCase):
     def test_c64_requires_completion_and_own_clean_exit(self):
-        marker = "c64 done" + chr(10)
+        marker = "\n".join(C64_MARKERS) + "\n"
+        clean = "c64 (pid 9) exited with status 0"
+        for missing in C64_MARKERS:
+            with self.subTest(missing=missing), self.assertRaises(RuntimeError):
+                check_c64(marker.replace(missing, "unexpected verdict") + clean, 9)
         self.assertIsNone(check_c64(marker + "other (pid 5) exited with status 0", 9))
         self.assertTrue(check_c64(marker + "c64 (pid 9) exited with status 0", 9))
         for log in ("c64 (pid 9) exited with status 0", marker + "c64 (pid 9) exited with status 1",
