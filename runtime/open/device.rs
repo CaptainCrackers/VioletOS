@@ -26,6 +26,9 @@ pub const RW_SLICE: u32 = 1 << 20;
 
 pub enum Kind {
     File { path: String },
+    /// An open regular file after its last name was removed. Descriptions
+    /// share the same contents but retain their access modes and positions.
+    Detached { shm: Rc<super::memory::Shm>, stat: super::fs::Stat },
     Dir { path: String, entries: Vec<(String, bool)>, pos: usize },
     Screen,
     /// 48 kHz s16 PCM to the Audio service; `pending` holds a partial frame,
@@ -96,10 +99,27 @@ pub struct OpenFile {
     pub recv_timeout: u64,
     /// `(tx, rx)` ancillary FD queues for AF_UNIX stream socketpairs.
     pub unix_fds: Option<(FdQueue, FdQueue)>,
+    /// A `Kind::File` under /data that Storage holds open for this
+    /// description (AArch64: the file bridge's OPEN): reads, writes and
+    /// sizes go by the handle, so the description is the file itself, not
+    /// whatever its path names now. The path is kept for the policy.
+    pub stored: Option<Stored>,
+}
+/// Storage's handle of an open file; closed when the description goes.
+pub struct Stored(pub u64);
+impl Drop for Stored {
+    fn drop(&mut self) {
+        #[cfg(target_arch = "aarch64")]
+        super::data::hclose(self.0);
+    }
 }
 impl OpenFile {
     pub fn new(kind: Kind, flags: u32) -> Self {
-        Self { kind, offset: 0, flags, recv_timeout: 0, unix_fds: None }
+        Self { kind, offset: 0, flags, recv_timeout: 0, unix_fds: None, stored: None }
+    }
+    /// Storage's handle, if the file is one it holds open.
+    pub fn handle(&self) -> Option<u64> {
+        self.stored.as_ref().map(|s| s.0)
     }
 }
 impl Drop for OpenFile {
@@ -2883,6 +2903,40 @@ impl Runtime {
             }
             Wait::Present { result } => (!self.present_pending(i)).then_some(*result),
             Wait::Sync { id } => super::data::answer(*id, i),
+            #[cfg(not(target_arch = "aarch64"))]
+            Wait::File { .. } => Some(super::syscall::EIO),
+            #[cfg(target_arch = "aarch64")]
+            Wait::File { job, fd, buf, moves } => {
+                let done = super::data::finished(*job)?;
+                let f = self.file(i, *fd);
+                Some(match done {
+                    Err(e) => e,
+                    Ok(super::data::Job::Read { at, out, .. }) => {
+                        let app = self.apps[i].as_mut().unwrap();
+                        if !app.space.write(&mut self.k, &mut self.pool, *buf, &out) {
+                            return Some(super::syscall::EFAULT);
+                        }
+                        if let Some(f) = f.filter(|_| *moves) {
+                            f.borrow_mut().offset = at + out.len() as u64;
+                        }
+                        out.len() as i32
+                    }
+                    Ok(super::data::Job::Write { h, data, done, end, .. }) => {
+                        if done > 0 {
+                            self.file_written(h, end - done as u64, &data[..done]);
+                        }
+                        if let Some(f) = f {
+                            if *moves {
+                                f.borrow_mut().offset = end;
+                            }
+                            if let Some(path) = f.borrow().kind.clone_path() {
+                                self.fs.note_mutation(&path);
+                            }
+                        }
+                        done as i32
+                    }
+                })
+            }
             Wait::Vsync { after, ptr } => {
                 if self.beam.frame <= *after {
                     return None;
@@ -3121,6 +3175,8 @@ impl Runtime {
         let offset = f.offset;
         // Violet Shield judged a write-only open as a write only: it cannot read.
         let write_only = !super::shield::fd_reads(f.flags);
+        let handle = f.handle();
+        let _ = handle;
         let data: Vec<u8> = match &mut f.kind {
             Kind::UsbSerial(port) => {
                 if write_only || !self.serial_in_front(i, port.pid) || self.quarantined(i) || !self.holds(i, Cap::UsbSerial) {
@@ -3128,13 +3184,18 @@ impl Runtime {
                 }
                 match port.read(len as usize) { Ok(bytes) => bytes, Err(e) => return e }
             }
-            Kind::File { .. } if write_only => return EBADF,
+            Kind::File { .. } | Kind::Detached { .. } if write_only => return EBADF,
+            #[cfg(target_arch = "aarch64")]
+            Kind::File { .. } if handle.is_some() => match super::data::hread(handle.unwrap_or(0), offset, len.min(RW_SLICE) as usize) {
+                Ok(c) => c,
+                Err(_) => return EIO,
+            },
             Kind::File { path } => {
                 let who = self.who(i, path);
                 let Some(c) = self.fs.read_at_as(&who, path, offset, len.min(RW_SLICE) as usize) else { return EIO };
                 c
             }
-            Kind::MemFd { shm, .. } => shm.read(offset, len.min(RW_SLICE) as usize),
+            Kind::MemFd { shm, .. } | Kind::Detached { shm, .. } => shm.read(offset, len.min(RW_SLICE) as usize),
             Kind::Dir { .. } => return EISDIR,
             Kind::Null | Kind::Log => Vec::new(),
             Kind::Random => {
@@ -3303,13 +3364,12 @@ impl Runtime {
             }
             _ => return EBADF,
         };
-        if matches!(f.kind, Kind::File { .. }) {
-            f.offset += data.len() as u64;
-        }
-        drop(f);
         let app = self.apps[i].as_mut().unwrap();
         if !app.space.write(&mut self.k, &mut self.pool, buf, &data) {
             return EFAULT;
+        }
+        if matches!(f.kind, Kind::File { .. } | Kind::Detached { .. }) {
+            f.offset += data.len() as u64;
         }
         data.len() as i32
     }
